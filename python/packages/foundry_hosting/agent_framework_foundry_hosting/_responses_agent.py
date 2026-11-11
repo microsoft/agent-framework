@@ -688,7 +688,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 # below so its partial output is not misreported as a failure.
                 return
 
-            for event in tracker.close():
+            for event in tracker.close(final_answer=True):
                 yield event
 
             if cancellation_signal.is_set() and context.client_cancelled:
@@ -699,7 +699,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 # selecting the terminal event. Same ``client_cancelled`` gate as above.
                 return
 
-            tracker.discard_pending_container_file_citations()
+            tracker.discard_pending_citations()
             incomplete_reason = tracker.incomplete_reason
             if tracker.oauth_consent_requested or incomplete_reason is not None:
                 yield response_event_stream.emit_incomplete(reason=incomplete_reason, usage=tracker.usage)
@@ -1124,7 +1124,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                                 yield event
                         if context.shutdown.is_set() or cancellation_signal.is_set():
                             continue
-                        for event in tracker.close():
+                        # Unfinished provider outputs end at a function result, so text is still
+                        # active here only when it ends the finished answer.
+                        for event in tracker.close(final_answer=True):
                             yield event
                         private_metadata = _hosted_internal_metadata(response_event_stream)
                         private_metadata[_HOSTED_PROVIDER_OUTPUT_COUNT_KEY] = output_count
@@ -1517,7 +1519,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 yield from tracker.close()
             except Exception as close_error:
                 _log_response_failure("failed tracker cleanup", response_id, close_error)
-            tracker.discard_pending_container_file_citations()
+            tracker.discard_pending_citations()
         if public_message is not None:
             message = public_message
         elif isinstance(ex, _PublicResponseFailure):

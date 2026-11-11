@@ -22,6 +22,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, is_dataclass
 from decimal import Decimal
 from typing import Any, Generic, Literal, TypeVar, cast
+from urllib.parse import urlparse
 
 from agent_framework import (
     AgentResponse,
@@ -111,6 +112,7 @@ _HOSTED_CONVERSATION_COMMITTED_KEY = "_foundry_conversation_committed"
 _HOSTED_PROVIDER_OUTPUT_COUNT_KEY = "_foundry_provider_output_count"
 _HOSTED_PROVIDER_USAGE_KEY = "_foundry_provider_usage"
 _PENDING_CONTAINER_FILE_CITATIONS_KEY = "_foundry_pending_container_file_citations"
+_PENDING_URL_CITATIONS_KEY = "_foundry_pending_url_citations"
 _CONTAINER_FILE_CITATIONS_KEY = "container_file_citations"
 _PUBLIC_STREAM_FAILURE_MESSAGE = "An internal server error occurred."
 
@@ -239,6 +241,33 @@ def _container_file_citations_from_function_result(content: Content) -> list[_Co
                 )
             )
 
+    return citations
+
+
+def _url_citations_from_function_result(content: Content) -> dict[str, str]:
+    """Collect the web sources cited by a function result, keyed by URL in first-seen order with their titles."""
+    candidates: list[Any] = list(content.annotations or [])
+    for item in content.items or []:
+        candidates.extend(item.annotations or [])
+
+    citations: dict[str, str] = {}
+    for annotation in candidates:
+        if not isinstance(annotation, Mapping):
+            continue
+        annotation_mapping = cast(Mapping[str, Any], annotation)
+        if annotation_mapping.get("type") != "citation" or annotation_mapping.get("file_id"):
+            continue
+        url = annotation_mapping.get("url")
+        if not isinstance(url, str) or url in citations:
+            continue
+        try:
+            scheme = urlparse(url).scheme.lower()
+        except ValueError:
+            continue
+        if scheme not in {"http", "https"}:
+            continue
+        title = annotation_mapping.get("title")
+        citations[url] = title if isinstance(title, str) else ""
     return citations
 
 
@@ -686,6 +715,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._outstanding_computer_calls: set[str] = set()
         self._oauth_consent_requests: set[tuple[str, str]] = set()
         self._pending_container_file_citations: dict[str, _ContainerFileCitation] = {}
+        self._pending_url_citations: dict[str, str] = {}
         self._text_annotations: list[ResponsesAnnotation] = []
         self._message_text_annotations: dict[int, list[ResponsesAnnotation]] = {}
         # Set when an agent update reports the model stopped early (content filter, token
@@ -725,6 +755,21 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                     file_id=file_id,
                     filename=filename,
                 )
+        persisted_url_citations = _hosted_internal_metadata(stream).get(_PENDING_URL_CITATIONS_KEY)
+        if persisted_url_citations is not None:
+            if not isinstance(persisted_url_citations, Sequence) or isinstance(
+                persisted_url_citations, (str, bytes, bytearray)
+            ):
+                raise RuntimeError("The persisted URL citations are invalid.")
+            for raw_url_citation in cast(Sequence[Any], persisted_url_citations):
+                if not isinstance(raw_url_citation, Mapping):
+                    raise RuntimeError("The persisted URL citations are invalid.")
+                url_citation = cast(Mapping[str, Any], raw_url_citation)
+                url = url_citation.get("url")
+                title = url_citation.get("title")
+                if not isinstance(url, str) or not url or not isinstance(title, str):
+                    raise RuntimeError("The persisted URL citations are invalid.")
+                self._pending_url_citations.setdefault(url, title)
         for item in stream.response.get("output", []):
             if not isinstance(item, Mapping):
                 continue
@@ -918,6 +963,11 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 for citation in citations:
                     self._pending_container_file_citations[citation.filename] = citation
                 self._persist_pending_container_file_citations()
+            url_citations = _url_citations_from_function_result(content)
+            if url_citations:
+                for url, title in url_citations.items():
+                    self._pending_url_citations.setdefault(url, title)
+                self._persist_pending_url_citations()
             async for event in self._stream.output_item_function_call_output(
                 content.call_id,  # type: ignore[arg-type]
                 _json_safe_to_str(content.result),
@@ -1164,14 +1214,20 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             # response stream isn't broken by one unsupported content item.
             logger.warning(f"Content type '{content.type}' is not supported yet. This is usually safe to ignore.")
 
-    def close(self) -> Generator[ResponseStreamEvent]:
-        """Flush any remaining active builder without discarding recoverable state."""
-        yield from self._close()
+    def close(self, *, final_answer: bool = False) -> Generator[ResponseStreamEvent]:
+        """Flush any remaining active builder without discarding recoverable state.
 
-    def discard_pending_container_file_citations(self) -> None:
+        Set ``final_answer`` only when the active text ends the agent's answer, so pending tool-result
+        sources attach there instead of to interim text.
+        """
+        yield from self._close(attach_sources=final_answer)
+
+    def discard_pending_citations(self) -> None:
         """Discard unmatched citations immediately before a terminal response event."""
         self._pending_container_file_citations.clear()
         self._persist_pending_container_file_citations()
+        self._pending_url_citations.clear()
+        self._persist_pending_url_citations()
 
     # -- Private open/close helpers --
 
@@ -1260,9 +1316,9 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._active_id = content.call_id or f"{content.server_name or 'default'}::{content.tool_name}"
         yield self._mcp_builder.emit_added()
 
-    def _close(self) -> Generator[ResponseStreamEvent]:
+    def _close(self, *, attach_sources: bool = False) -> Generator[ResponseStreamEvent]:
         if self._active_type in {"text", "refusal"}:
-            yield from self._close_message_content()
+            yield from self._close_message_content(attach_sources=attach_sources)
             if self._message_item is not None:
                 message_done = self._message_item.emit_done()
                 if self._message_text_annotations:
@@ -1320,13 +1376,15 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._active_message_id = None
         self._accumulated.clear()
 
-    def _close_message_content(self) -> Generator[ResponseStreamEvent]:
+    def _close_message_content(self, *, attach_sources: bool = False) -> Generator[ResponseStreamEvent]:
         accumulated = "".join(self._accumulated)
         if self._active_type == "text" and self._text_content is not None:
             annotations = list(self._text_annotations)
             for annotation in self._container_file_annotations_for_text(accumulated):
                 if annotation not in annotations:
                     annotations.append(annotation)
+            if attach_sources:
+                annotations.extend(self._source_url_annotations_for_text(accumulated, annotations))
             yield self._text_content.emit_text_done(accumulated)
             for annotation in annotations:
                 yield self._text_content.emit_annotation_added(annotation)
@@ -1391,6 +1449,37 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         if annotations:
             self._persist_pending_container_file_citations()
         return annotations
+
+    def _source_url_annotations_for_text(
+        self,
+        text: str,
+        existing: Sequence[ResponsesAnnotation],
+    ) -> list[UrlCitationBody]:
+        """Cite pending tool-result sources at the end of the final answer text, without claiming a supported span."""
+        if not text or not self._pending_url_citations:
+            return []
+        cited_urls = {
+            cast(Mapping[str, Any], annotation).get("url")
+            for annotation in existing
+            if cast(Mapping[str, Any], annotation).get("type") == "url_citation"
+        }
+        end_index = len(text)
+        annotations = [
+            UrlCitationBody(type="url_citation", url=url, title=title, start_index=end_index, end_index=end_index)
+            for url, title in self._pending_url_citations.items()
+            if url not in cited_urls
+        ]
+        self._pending_url_citations.clear()
+        self._persist_pending_url_citations()
+        return annotations
+
+    def _persist_pending_url_citations(self) -> None:
+        if not self._pending_url_citations:
+            _hosted_internal_metadata(self._stream).pop(_PENDING_URL_CITATIONS_KEY, None)
+            return
+        _hosted_internal_metadata(self._stream)[_PENDING_URL_CITATIONS_KEY] = [
+            {"url": url, "title": title} for url, title in self._pending_url_citations.items()
+        ]
 
     def _persist_pending_container_file_citations(self) -> None:
         if not self._pending_container_file_citations:
