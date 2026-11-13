@@ -62,7 +62,4 @@
   <ItemGroup Condition="'$(InjectSharedPromptCache)' == 'true'">
     <Compile Include="$(MSBuildThisFileDirectory)\..\..\src\Shared\PromptCache\*.cs" LinkBase="Shared\PromptCache" />
   </ItemGroup>
-  <ItemGroup Condition="'$(InjectSharedDecisionChat)' == 'true'">
-    <Compile Include="$(MSBuildThisFileDirectory)\..\..\src\Shared\DecisionChat\*.cs" LinkBase="Shared\DecisionChat" />
-  </ItemGroup>
 </Project>
