@@ -61,6 +61,10 @@ Both approaches use the same tenacity primitives:
 Chat clients raise ChatClientException and keep the provider's error on
 __cause__, so a 429 from the OpenAI SDK arrives as a ChatClientException whose
 __cause__ is openai.RateLimitError. is_rate_limit_error() checks for that.
+
+The OpenAI SDK under these clients also retries a 429 on its own (max_retries,
+2 by default), so each tenacity attempt can be up to three requests. Set
+max_retries=0 on the OpenAI client if tenacity should be the only retry policy.
 """
 
 logger = logging.getLogger(__name__)
