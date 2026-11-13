@@ -2535,9 +2535,9 @@ class TestAgentSessionPersistence:
         server = _make_server(
             agent,
             session_store=SessionStore(),
-            history_source="service",
-            background_source="provider",
-            options=ResponsesServerOptions(resilient_background=True),
+            history_source="inference_service",
+            background_source="inference_service",
+            resilient_background=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
         )
         request = CreateResponse(input="hello", store=True, background=True)
@@ -5501,6 +5501,152 @@ class TestStreaming:
         events = [event async for event in discarded.handle(Content.from_text("Later."), message_id="msg_later")]
         events.extend(discarded.close(final_answer=True))
         assert not any(event["type"] == "response.output_text.annotation.added" for event in events)
+
+    @pytest.mark.parametrize("final_already_cites", [False, True])
+    async def test_pending_sources_deduplicate_across_final_message_parts_only(self, final_already_cites: bool) -> None:
+        stream = ResponseEventStream(response_id="resp_multipart_citations")
+        stream.emit_created()
+        stream.emit_in_progress()
+        tracker = _OutputItemTracker(stream)
+        _ = [event async for event in tracker.handle(Content.from_text("Interim", annotations=[_url_citation()]))]
+        _ = list(tracker.close())
+        _ = [event async for event in tracker.handle(_web_search_result("call_1"))]
+        update = AgentResponseUpdate(
+            contents=[
+                Content.from_text("First", annotations=[_url_citation()] if final_already_cites else None),
+                Content.from_text(" final"),
+            ],
+            role="assistant",
+            message_id="final",
+        )
+        events = [event async for event in tracker.handle_update(update, complete_message=True)]
+        events.extend(tracker.close(final_answer=True))
+
+        annotations = [
+            event["annotation"] for event in events if event["type"] == "response.output_text.annotation.added"
+        ]
+        expected = (
+            [
+                _expected_url_citation(),
+                _expected_url_citation(url=_DOCS_SOURCE_URL, title="What's New", start_index=6, end_index=6),
+            ]
+            if final_already_cites
+            else _expected_source_citations(" final")
+        )
+        assert annotations == expected
+        message = next(
+            event["item"]
+            for event in events
+            if event["type"] == "response.output_item.done" and event["item"]["type"] == "message"
+        )
+        parts = [part for part in message["content"] if part["type"] == "output_text"]
+        assert [part["annotations"] for part in parts] == (
+            [[expected[0]], [expected[1]]] if final_already_cites else [[], expected]
+        )
+
+    async def test_pending_source_limits_apply_across_results_and_recovery(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("agent_framework_foundry_hosting._responses_shared._MAX_PENDING_URL_CITATIONS", 2)
+        monkeypatch.setattr("agent_framework_foundry_hosting._responses_shared._MAX_PENDING_URL_CITATION_BYTES", 64)
+        stream = ResponseEventStream(response_id="resp_source_limits")
+        stream.emit_created()
+        stream.emit_in_progress()
+        tracker = _OutputItemTracker(stream)
+        first = Content.from_function_result(
+            "call_1",
+            result=[
+                Content.from_text(
+                    "Result",
+                    annotations=[
+                        Annotation(type="citation", url="https://example.test/1", title="A"),
+                        Annotation(type="citation", url="https://example.test/too-large", title="x" * 64),
+                    ],
+                )
+            ],
+        )
+        _ = [event async for event in tracker.handle(first)]
+        recovered = _OutputItemTracker(stream)
+        second = Content.from_function_result(
+            "call_2",
+            result=[
+                Content.from_text(
+                    "Result",
+                    annotations=[
+                        Annotation(type="citation", url="https://example.test/2", title="B"),
+                        Annotation(type="citation", url="https://example.test/3", title="C"),
+                    ],
+                )
+            ],
+        )
+        _ = [event async for event in recovered.handle(second)]
+        events = [event async for event in recovered.handle(Content.from_text("Done."), message_id="final")]
+        events.extend(recovered.close(final_answer=True))
+
+        annotations = [
+            event["annotation"]["url"]
+            for event in events
+            if event["type"] == "response.output_text.annotation.added"
+            and event["annotation"]["type"] == "url_citation"
+        ]
+        assert annotations == [
+            "https://example.test/1",
+            "https://example.test/2",
+        ]
+        assert "excess sources were skipped" in caplog.text
+
+    async def test_pending_source_byte_limit_counts_utf8_and_skips_oversized_entries(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("agent_framework_foundry_hosting._responses_shared._MAX_PENDING_URL_CITATION_BYTES", 33)
+        stream = ResponseEventStream(response_id="resp_source_bytes")
+        stream.emit_created()
+        stream.emit_in_progress()
+        tracker = _OutputItemTracker(stream)
+        result = Content.from_function_result(
+            "call_1",
+            result=[
+                Content.from_text(
+                    "Result",
+                    annotations=[
+                        Annotation(type="citation", url="https://x", title="\U0001f30e" * 4),
+                        Annotation(type="citation", url="https://y"),
+                        Annotation(type="citation", url="http://z"),
+                    ],
+                )
+            ],
+        )
+        _ = [event async for event in tracker.handle(result)]
+        recovered = _OutputItemTracker(stream)
+        events = [event async for event in recovered.handle(Content.from_text("Done."), message_id="final")]
+        events.extend(recovered.close(final_answer=True))
+
+        assert [
+            event["annotation"]["url"]
+            for event in events
+            if event["type"] == "response.output_text.annotation.added"
+            and event["annotation"]["type"] == "url_citation"
+        ] == ["https://x", "http://z"]
+
+    async def test_recovery_bounds_previously_persisted_sources(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("agent_framework_foundry_hosting._responses_shared._MAX_PENDING_URL_CITATIONS", 2)
+        stream = ResponseEventStream(response_id="resp_oversized_source_snapshot")
+        stream.emit_created()
+        stream.emit_in_progress()
+        _hosted_internal_metadata(stream)["_foundry_pending_url_citations"] = [
+            {"url": f"https://example.test/{index}", "title": str(index)} for index in range(3)
+        ]
+
+        recovered = _OutputItemTracker(stream)
+        events = [event async for event in recovered.handle(Content.from_text("Done."), message_id="final")]
+        events.extend(recovered.close(final_answer=True))
+
+        assert [
+            event["annotation"]["url"]
+            for event in events
+            if event["type"] == "response.output_text.annotation.added"
+            and event["annotation"]["type"] == "url_citation"
+        ] == ["https://example.test/0", "https://example.test/1"]
 
     async def test_pending_container_file_citation_survives_tracker_recovery(self) -> None:
         stream = ResponseEventStream(response_id="resp_container_file")
