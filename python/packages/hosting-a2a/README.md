@@ -60,7 +60,7 @@ The helpers have an exhaustive set of built-in parsing behaviors:
 
 | Mode | Automatic behavior |
 | --- | --- |
-| `text` | Uses A2A text parts and Agent Framework text content |
+| `text`, `text/plain`, `text/*` | Uses A2A text parts and Agent Framework text content |
 | `application/json` | Parses JSON text into an A2A data part and parses A2A data into typed workflow input |
 | `application/octet-stream` | Uses raw byte parts |
 | Concrete media types such as `image/png` or `audio/wav` | Preserves matching raw or URL parts |
@@ -70,6 +70,18 @@ Custom mode strings may still be advertised. They pass validation when the
 native part already carries that exact media type, but conversion raises when
 it would need to synthesize that representation without a built-in parser.
 Configured mode values must be non-empty strings.
+
+Parts with a `text/` media type, such as `text/markdown`, are accepted by the
+generic text modes above or by their explicit media type. Text parts without
+a media type use `text/plain`. Explicit non-text media types must match the
+advertised modes. Agent text output stays a text part when
+a generic text mode is advertised, even alongside `application/json`. JSON
+parsing is used only when no generic text mode is advertised. Default card
+modes remain `text`.
+
+Receiving a part already labeled `text/markdown` does not imply that the
+helpers format arbitrary agent output as Markdown. Concrete formats outside
+the built-in modes require application-owned output conversion.
 
 ## Supported interfaces
 

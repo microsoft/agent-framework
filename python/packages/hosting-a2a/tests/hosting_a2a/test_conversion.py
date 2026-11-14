@@ -17,7 +17,7 @@ from agent_framework import (
 )
 from agent_framework.security import ContentLabel, IntegrityLabel, LabelTrackingFunctionMiddleware
 from google.protobuf.json_format import MessageToDict, ParseDict
-from pytest import raises
+from pytest import mark, raises
 
 from agent_framework_hosting_a2a import (
     a2a_from_run,
@@ -148,6 +148,66 @@ def test_a2a_to_run_validates_advertised_input_modes() -> None:
     assert a2a_to_run(message, input_modes=[" audio/* "])["messages"]
 
 
+@mark.parametrize("media_type", ["", "text/plain", "text/markdown"])
+@mark.parametrize("input_mode", ["text", "text/plain", "text/*", " TEXT/PLAIN "])
+def test_a2a_to_run_accepts_text_modes(media_type: str, input_mode: str) -> None:
+    message = A2AMessage(
+        message_id="message-1",
+        role=Role.ROLE_USER,
+        parts=[Part(text="hello", media_type=media_type)],
+    )
+
+    messages = a2a_to_run(message, input_modes=[input_mode])["messages"]
+
+    assert isinstance(messages, list)
+    assert isinstance(messages[0], Message)
+    assert messages[0].text == "hello"
+
+
+@mark.parametrize("media_type", ["application/json", "image/png"])
+@mark.parametrize("input_mode", ["text", "text/plain", "text/*"])
+def test_a2a_to_run_rejects_non_text_media_type_for_text_modes(media_type: str, input_mode: str) -> None:
+    message = A2AMessage(
+        message_id="message-1",
+        role=Role.ROLE_USER,
+        parts=[Part(text="hello", media_type=media_type)],
+    )
+
+    with raises(ValueError, match=media_type):
+        a2a_to_run(message, input_modes=[input_mode])
+
+
+@mark.parametrize("media_type", ["text/markdown", "TEXT/MARKDOWN", " text/markdown "])
+def test_a2a_to_run_validates_explicit_text_media_type(media_type: str) -> None:
+    message = A2AMessage(
+        message_id="message-1",
+        role=Role.ROLE_USER,
+        parts=[Part(text="# Hello", media_type=media_type)],
+    )
+
+    assert a2a_to_run(message, input_modes=["text/markdown"])["messages"]
+    with raises(ValueError, match=media_type):
+        a2a_to_run(message, input_modes=["text/html"])
+    with raises(ValueError, match="text/plain"):
+        a2a_to_run(
+            A2AMessage(message_id="message-2", role=Role.ROLE_USER, parts=[Part(text="hello")]),
+            input_modes=["text/markdown"],
+        )
+
+
+@mark.parametrize("media_type", ["application/json", "image/png"])
+def test_a2a_to_run_accepts_explicit_non_text_media_type(media_type: str) -> None:
+    part = Part(text="payload", media_type=media_type)
+    message = A2AMessage(message_id="message-1", role=Role.ROLE_USER, parts=[part])
+
+    messages = a2a_to_run(message, input_modes=[media_type])["messages"]
+
+    assert isinstance(messages, list)
+    assert isinstance(messages[0], Message)
+    assert messages[0].text == "payload"
+    assert messages[0].contents[0].raw_representation == part
+
+
 def test_a2a_from_run_converts_final_response() -> None:
     response = AgentResponse(
         messages=[
@@ -185,6 +245,26 @@ def test_a2a_from_run_converts_streaming_update() -> None:
 
     assert len(parts) == 1
     assert parts[0].text == "chunk"
+
+
+@mark.parametrize(
+    "result",
+    [
+        AgentResponse(messages=[Message("assistant", ["hello"])]),
+        Message("assistant", ["hello"]),
+        AgentResponseUpdate(role="assistant", contents=[Content.from_text("hello")]),
+    ],
+)
+@mark.parametrize(
+    "output_modes",
+    [["text"], ["text/plain"], ["text/*"], [" TEXT/PLAIN "], ["application/json", "text/plain"]],
+)
+def test_a2a_from_run_emits_text_for_text_modes(result, output_modes: list[str]) -> None:
+    parts = a2a_from_run(result, output_modes=output_modes)
+
+    assert len(parts) == 1
+    assert parts[0].WhichOneof("content") == "text"
+    assert parts[0].text == "hello"
 
 
 def test_a2a_from_run_preserves_empty_text_part() -> None:
@@ -244,9 +324,10 @@ def test_a2a_from_run_parses_json_text_for_json_output_mode() -> None:
         a2a_from_run(Message("assistant", ["not json"]), output_modes=["application/json"])
 
 
-def test_a2a_from_run_rejects_text_for_incompatible_output_mode() -> None:
+@mark.parametrize("output_mode", ["application/octet-stream", "text/markdown", "application/x-custom"])
+def test_a2a_from_run_rejects_unsupported_text_conversion(output_mode: str) -> None:
     with raises(ValueError, match="cannot be converted"):
-        a2a_from_run(Message("assistant", ["hello"]), output_modes=["application/octet-stream"])
+        a2a_from_run(Message("assistant", ["hello"]), output_modes=[output_mode])
 
 
 def test_a2a_from_run_rejects_invalid_data_uri() -> None:
@@ -291,7 +372,8 @@ def test_a2a_to_workflow_run_rejects_invalid_structured_input() -> None:
         )
 
 
-def test_a2a_to_workflow_run_supports_text_and_binary_inputs() -> None:
+@mark.parametrize("input_mode", ["text", "text/plain", "text/*"])
+def test_a2a_to_workflow_run_supports_text_and_binary_inputs(input_mode: str) -> None:
     @executor(id="text")
     async def text_input(value: str, ctx: WorkflowContext[object, str]) -> None:
         await ctx.yield_output(value)
@@ -307,6 +389,7 @@ def test_a2a_to_workflow_run_supports_text_and_binary_inputs() -> None:
         a2a_to_workflow_run(
             A2AMessage(message_id="text", role=Role.ROLE_USER, parts=[Part(text="hello")]),
             text_workflow,
+            input_modes=[input_mode],
         )
         == "hello"
     )
@@ -356,14 +439,26 @@ def test_a2a_from_workflow_run_converts_public_outputs() -> None:
     assert parts[3].text == "from agent"
 
 
-def test_a2a_from_workflow_run_serializes_structured_output_for_text_mode() -> None:
+@mark.parametrize("output_mode", ["text", "text/plain", "text/*"])
+def test_a2a_from_workflow_run_serializes_structured_output_for_text_mode(output_mode: str) -> None:
     result = WorkflowRunResult([WorkflowEvent("output", {"count": 2}, executor_id="structured")])
 
-    text_parts = a2a_from_workflow_run(result, output_modes=["text"])
+    text_parts = a2a_from_workflow_run(result, output_modes=[output_mode])
     json_parts = a2a_from_workflow_run(result, output_modes=["application/json"])
 
     assert text_parts[0].text == '{"count":2}'
     assert MessageToDict(json_parts[0].data) == {"count": 2.0}
+
+
+@mark.parametrize("output_modes", [["text/plain"], ["text/*"], ["text/plain", "application/json"]])
+def test_a2a_from_workflow_run_emits_text_for_text_modes(output_modes: list[str]) -> None:
+    result = WorkflowRunResult([WorkflowEvent("output", "hello", executor_id="text")])
+
+    parts = a2a_from_workflow_run(result, output_modes=output_modes)
+
+    assert len(parts) == 1
+    assert parts[0].WhichOneof("content") == "text"
+    assert parts[0].text == "hello"
 
 
 def test_a2a_from_workflow_run_rejects_pending_input() -> None:

@@ -55,12 +55,13 @@ A2A routes, and the binding must match the protocol actually served there
 (commonly `JSONRPC`, `HTTP+JSON`, or `GRPC`).
 
 A2A mode strings are extensible, but automatic parsing is intentionally
-limited to `text`, `application/json`, `application/octet-stream`, and
-pass-through concrete media types (with wildcard validation such as
-`image/*`). JSON-only output parses Agent Framework JSON text into native A2A
-data parts; structured workflow output becomes a data part, or JSON text when
-only `text` is advertised. Custom modes are accepted when a native part already
-carries that media type, and otherwise raise instead of guessing a serializer.
+limited to `text` (including `text/plain` and `text/*`), `application/json`,
+`application/octet-stream`, and pass-through concrete media types (with
+wildcard validation such as `image/*`). JSON-only output parses Agent Framework
+JSON text into native A2A data parts; structured workflow output becomes a
+data part, or JSON text when only a generic text mode is advertised. Custom
+modes are accepted when a native part already carries that media type, and
+otherwise raise instead of guessing a serializer.
 
 Workflow mode inference is conservative: string schemas map to `text`, binary
 strings to `application/octet-stream`, and JSON-compatible schemas to
