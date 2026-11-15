@@ -815,3 +815,21 @@ class TestSerializationMixin:
         assert data["type"] == "location"
         assert data["coordinates"] == [12.34, 56.78]
         assert data["labels"] == ["alpha", "beta"]
+
+    def test_nested_tuple_serialization(self):
+        """Test that tuples nested inside lists and dictionaries are properly serialized."""
+
+        class Container(SerializationMixin):
+            def __init__(self, items: list[tuple[int, int]], mapping: dict[str, tuple[str, str]]):
+                self.items = items
+                self.mapping = mapping
+
+        obj = Container(
+            items=[(1, 2), (3, 4)],
+            mapping={"coords": ("x", "y")},
+        )
+        data = obj.to_dict()
+
+        assert data["type"] == "container"
+        assert data["items"] == [[1, 2], [3, 4]]
+        assert data["mapping"] == {"coords": ["x", "y"]}
