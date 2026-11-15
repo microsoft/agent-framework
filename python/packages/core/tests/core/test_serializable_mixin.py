@@ -818,3 +818,27 @@ class TestSerializationMixin:
 
         restored = SlotBacked.from_dict(data)
         assert restored.value == "hello"
+
+    def test_slot_fields_respect_exclusion_and_private_rules(self):
+        """Test that slot-backed fields respect DEFAULT_EXCLUDE, explicit exclude, and private prefixes."""
+
+        class SlotExclusions(SerializationMixin):
+            __slots__ = ("public_field", "secret_field", "_private_field")
+            DEFAULT_EXCLUDE = {"secret_field"}
+
+            def __init__(self, public_field: str, secret_field: str, private_field: str):
+                self.public_field = public_field
+                self.secret_field = secret_field
+                self._private_field = private_field
+
+        obj = SlotExclusions(public_field="pub", secret_field="sec", private_field="priv")
+        data = obj.to_dict()
+
+        assert data["type"] == "slot_exclusions"
+        assert data["public_field"] == "pub"
+        assert "secret_field" not in data
+        assert "_private_field" not in data
+
+        # Test explicit exclude
+        data_excluded = obj.to_dict(exclude={"public_field"})
+        assert "public_field" not in data_excluded
