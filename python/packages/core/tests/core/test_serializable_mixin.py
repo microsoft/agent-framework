@@ -864,3 +864,28 @@ class TestSerializationMixin:
         assert restored.x == 1.5
         assert restored.y == 2.5
         assert restored.z == 3.5
+
+    def test_slot_inheritance_hierarchy_serialization(self):
+        """Test serialization across class hierarchies with mixed slots and regular attributes."""
+
+        class BaseSlot(SerializationMixin):
+            __slots__ = ("base_id",)
+
+            def __init__(self, base_id: str):
+                self.base_id = base_id
+
+        class DerivedWithDict(BaseSlot):
+            def __init__(self, base_id: str, derived_name: str):
+                super().__init__(base_id)
+                self.derived_name = derived_name
+
+        obj = DerivedWithDict(base_id="b1", derived_name="d1")
+        data = obj.to_dict()
+
+        assert data["type"] == "derived_with_dict"
+        assert data["base_id"] == "b1"
+        assert data["derived_name"] == "d1"
+
+        restored = DerivedWithDict.from_dict(data)
+        assert restored.base_id == "b1"
+        assert restored.derived_name == "d1"
