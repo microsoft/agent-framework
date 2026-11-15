@@ -848,3 +848,21 @@ class TestSerializationMixin:
         assert data["type"] == "edge_cases"
         assert data["empty"] == []
         assert data["single"] == [42]
+
+    def test_mixed_tuple_and_list_serialization(self):
+        """Test that mixed list-of-tuples and tuple-of-lists serialize to list-of-lists."""
+
+        class Mixed(SerializationMixin):
+            def __init__(self, tuple_of_lists: tuple[list[int], ...], list_of_tuples: list[tuple[str, ...]]):
+                self.tuple_of_lists = tuple_of_lists
+                self.list_of_tuples = list_of_tuples
+
+        obj = Mixed(
+            tuple_of_lists=([1, 2], [3, 4]),
+            list_of_tuples=[("a", "b"), ("c", "d")],
+        )
+        data = obj.to_dict()
+
+        assert data["type"] == "mixed"
+        assert data["tuple_of_lists"] == [[1, 2], [3, 4]]
+        assert data["list_of_tuples"] == [["a", "b"], ["c", "d"]]
