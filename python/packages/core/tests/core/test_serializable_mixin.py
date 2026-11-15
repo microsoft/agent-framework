@@ -842,3 +842,25 @@ class TestSerializationMixin:
         # Test explicit exclude
         data_excluded = obj.to_dict(exclude={"public_field"})
         assert "public_field" not in data_excluded
+
+    def test_slot_fields_to_json_and_from_json_round_trip(self):
+        """Test that slot-backed objects round trip correctly through to_json and from_json."""
+
+        class Point3D(SerializationMixin):
+            __slots__ = ("x", "y", "z")
+
+            def __init__(self, x: float, y: float, z: float):
+                self.x = x
+                self.y = y
+                self.z = z
+
+        pt = Point3D(1.5, 2.5, 3.5)
+        raw_json = pt.to_json()
+        parsed = json.loads(raw_json)
+
+        assert parsed == {"type": "point3_d", "x": 1.5, "y": 2.5, "z": 3.5}
+
+        restored = Point3D.from_json(raw_json)
+        assert restored.x == 1.5
+        assert restored.y == 2.5
+        assert restored.z == 3.5
