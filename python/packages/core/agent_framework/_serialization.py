@@ -178,15 +178,15 @@ def _serialize_value(
             attribute_name=attribute_name,
             active_container_ids=active_container_ids,
         )
-    if isinstance(value, list):
-        value_as_list = cast(list[Any], value)
-        container_id = id(value_as_list)
+    if isinstance(value, (list, tuple)):
+        value_as_sequence = cast(list[Any] | tuple[Any, ...], value)
+        container_id = id(value_as_sequence)
         if container_id in active_container_ids:
             raise ValueError("Circular reference detected")
         active_container_ids.add(container_id)
         try:
             serialized_list: list[Any] = []
-            for item in value_as_list:
+            for item in value_as_sequence:
                 serialized = _serialize_value(
                     item,
                     exclude=exclude,
