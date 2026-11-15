@@ -800,3 +800,21 @@ class TestSerializationMixin:
         assert input_data == original_input
         assert input_data["config"] == {"base": True}
         assert "injected" not in input_data["config"]
+
+    def test_to_dict_includes_slot_fields(self):
+        """Test that to_dict includes public fields defined in __slots__."""
+
+        class SlotBacked(SerializationMixin):
+            __slots__ = ("value",)
+
+            def __init__(self, value: str):
+                self.value = value
+
+        obj = SlotBacked("hello")
+        data = obj.to_dict()
+
+        assert data["type"] == "slot_backed"
+        assert data["value"] == "hello"
+
+        restored = SlotBacked.from_dict(data)
+        assert restored.value == "hello"
