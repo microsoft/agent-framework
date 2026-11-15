@@ -833,3 +833,18 @@ class TestSerializationMixin:
         assert data["type"] == "container"
         assert data["items"] == [[1, 2], [3, 4]]
         assert data["mapping"] == {"coords": ["x", "y"]}
+
+    def test_empty_and_single_element_tuple_serialization(self):
+        """Test that empty and single-element tuples are serialized properly."""
+
+        class EdgeCases(SerializationMixin):
+            def __init__(self, empty: tuple[()], single: tuple[int]):
+                self.empty = empty
+                self.single = single
+
+        obj = EdgeCases(empty=(), single=(42,))
+        data = obj.to_dict()
+
+        assert data["type"] == "edge_cases"
+        assert data["empty"] == []
+        assert data["single"] == [42]
