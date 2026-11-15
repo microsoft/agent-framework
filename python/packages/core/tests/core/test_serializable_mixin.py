@@ -800,3 +800,18 @@ class TestSerializationMixin:
         assert input_data == original_input
         assert input_data["config"] == {"base": True}
         assert "injected" not in input_data["config"]
+
+    def test_tuple_attribute_serialization(self):
+        """Test that tuple attributes are serialized to JSON-compatible lists."""
+
+        class Location(SerializationMixin):
+            def __init__(self, coordinates: tuple[float, float], labels: tuple[str, ...]):
+                self.coordinates = coordinates
+                self.labels = labels
+
+        loc = Location(coordinates=(12.34, 56.78), labels=("alpha", "beta"))
+        data = loc.to_dict()
+
+        assert data["type"] == "location"
+        assert data["coordinates"] == [12.34, 56.78]
+        assert data["labels"] == ["alpha", "beta"]
