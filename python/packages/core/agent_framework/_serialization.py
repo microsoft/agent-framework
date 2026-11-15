@@ -164,7 +164,11 @@ def _serialize_value(
     active_container_ids: set[int] | None = None,
     stringify_dict_keys: bool = False,
 ) -> Any:
-    """Recursively serialize a value while preserving skip semantics."""
+    """Recursively serialize a value while preserving skip semantics.
+
+    Supports JSON-compatible scalars, serializable objects, mappings, and sequences
+    including lists and tuples.
+    """
     if active_container_ids is None:
         active_container_ids = set()
     if type(value) in _JSON_SCALAR_TYPES:
