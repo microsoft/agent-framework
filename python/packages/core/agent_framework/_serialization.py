@@ -441,7 +441,8 @@ class SerializationMixin:
 
         This method performs deep serialization, automatically converting nested
         ``SerializationProtocol`` objects, lists, and dictionaries containing
-        serializable objects. Non-serializable objects are skipped with debug logging.
+        serializable objects. Attributes stored in either ``__dict__`` or ``__slots__``
+        are included. Non-serializable objects are skipped with debug logging.
 
         Fields marked in ``DEFAULT_EXCLUDE`` and ``INJECTABLE`` are automatically
         excluded from the output, as are any private attributes (starting with '_').
