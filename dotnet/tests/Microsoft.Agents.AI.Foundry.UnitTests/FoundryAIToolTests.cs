@@ -97,10 +97,10 @@ public class FoundryAIToolTests
 
             """;
 
-        using var handler = new HttpHandlerAssert(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        using var handler = new HttpHandlerAssert(_ => new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent(Output, Encoding.UTF8, "text/event-stream"),
-        }));
+        });
 #pragma warning disable CA5399
         using var httpClient = new HttpClient(handler);
 #pragma warning restore CA5399
