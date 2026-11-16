@@ -100,9 +100,12 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
             };
             pendingMessages.Add(responseMessage);
 
-            await this.ContinueTurnAsync(
-                pendingMessages, ctx, this._currentTurnEmitEvents ?? false, ct,
-                (responseMessage, response, request.ToolCall.CallId)).ConfigureAwait(false);
+            if (!this.HasOutstandingRequests)
+            {
+                await this.ContinueTurnAsync(
+                    pendingMessages, ctx, this._currentTurnEmitEvents ?? false, ct,
+                    (responseMessage, response, request.ToolCall.CallId)).ConfigureAwait(false);
+            }
 
             // Clear the buffered turn messages because they were consumed by ContinueTurnAsync.
             return null;
