@@ -60,7 +60,7 @@ from starlette.datastructures import QueryParams
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response, StreamingResponse
 
-from agent_framework_foundry_hosting import AgentTurn, InvocationsHostServer, StoreProvider
+from agent_framework_foundry_hosting import InvocationsHostServer, ParsedHostedAgentRequest, StoreProvider
 from agent_framework_foundry_hosting._invocations_shared import invocation_partition_key
 from agent_framework_foundry_hosting._shared import FoundryAgentSessionStore
 
@@ -730,18 +730,18 @@ class TestParsedRequests:
         agent.default_options = {"store": False, "temperature": 0.2}
         request = _make_request({"prompt": "hello"})
 
-        def turn(prompt: str) -> AgentTurn:
-            return AgentTurn(
+        def turn(prompt: str) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest(
                 messages=[Message(role="user", contents=[Content.from_text(prompt)])],
                 options=source_options,
                 stream=stream,
             )
 
-        def parse(incoming: Request) -> AgentTurn:
+        def parse(incoming: Request) -> ParsedHostedAgentRequest:
             assert incoming is request
             return turn("hello")
 
-        async def parse_async(incoming: Request) -> AgentTurn:
+        async def parse_async(incoming: Request) -> ParsedHostedAgentRequest:
             assert incoming is request
             return turn((await incoming.json())["prompt"])
 
@@ -804,7 +804,9 @@ class TestParsedRequests:
 
     async def test_custom_parser_background_is_rejected(self) -> None:
         agent = _make_agent(response_text="ok")
-        server = InvocationsHostServer(agent, parse_input=lambda _request: AgentTurn(messages="hi", background=True))
+        server = InvocationsHostServer(
+            agent, parse_input=lambda _request: ParsedHostedAgentRequest(messages="hi", background=True)
+        )
         with _request_context(session_id="background"):
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
         assert response.status_code == 400
@@ -820,11 +822,11 @@ class TestParsedRequests:
         with _request_context(session_id="invalid"):
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
         assert response.status_code == 400
-        assert json.loads(bytes(response.body)) == {"error": "parse_input must return AgentTurn."}
+        assert json.loads(bytes(response.body)) == {"error": "parse_input must return ParsedHostedAgentRequest."}
         assert agent.calls == []
 
     async def test_parser_failure_is_logged_but_not_exposed(self, caplog: pytest.LogCaptureFixture) -> None:
-        def broken_parser(_request: Request) -> AgentTurn:
+        def broken_parser(_request: Request) -> ParsedHostedAgentRequest:
             raise RuntimeError("internal parser secret")
 
         server = InvocationsHostServer(_make_agent(response_text="ok"), parse_input=broken_parser)
@@ -898,14 +900,14 @@ class TestParsedRequests:
         server = InvocationsHostServer(
             create_agent,
             agent_session_store_provider=provider,
-            parse_input=lambda _request: AgentTurn(messages="hi", options={field: value}, stream=stream),
+            parse_input=lambda _request: ParsedHostedAgentRequest(messages="hi", options={field: value}, stream=stream),
         )
         with _request_context(session_id="unsafe-options"):
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
         assert response.status_code == 400
         assert response.media_type == "application/json"
         assert json.loads(bytes(response.body)) == {
-            "error": f"AgentTurn.options cannot set host- or agent-controlled fields: {field}."
+            "error": f"ParsedHostedAgentRequest.options cannot set host- or agent-controlled fields: {field}."
         }
         assert factory_calls == []
         assert agent.calls == []
@@ -916,7 +918,9 @@ class TestParsedRequests:
         agent = _NoOptionsAgent()
         server = InvocationsHostServer(
             agent,
-            parse_input=lambda _request: AgentTurn(messages="hello", options={"temperature": 0.8}, stream=stream),
+            parse_input=lambda _request: ParsedHostedAgentRequest(
+                messages="hello", options={"temperature": 0.8}, stream=stream
+            ),
         )
         with _request_context(session_id="unsupported"):
             response = await server._handle_invoke(_make_request({"messages": "hello"}))  # pyright: ignore[reportPrivateUsage]
@@ -932,7 +936,9 @@ class TestParsedRequests:
         server = InvocationsHostServer(
             lambda request: _NoOptionsAgent(),
             agent_session_store_provider=provider,
-            parse_input=lambda _request: AgentTurn(messages="hi", options={"temperature": 0.8}, stream=True),
+            parse_input=lambda _request: ParsedHostedAgentRequest(
+                messages="hi", options={"temperature": 0.8}, stream=True
+            ),
         )
         with _request_context(session_id="factory-options"):
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]

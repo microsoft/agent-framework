@@ -84,7 +84,7 @@ from openai.types.responses.response_input_item_param import ResponseInputItemPa
 from openai.types.responses.response_usage import ResponseUsage as OpenAIResponseUsage
 from pydantic import TypeAdapter
 
-from agent_framework_foundry_hosting import AgentTurn, ResponsesHostServer, ResponsesRequest
+from agent_framework_foundry_hosting import ParsedHostedAgentRequest, ResponsesHostServer, ResponsesRequest
 from agent_framework_foundry_hosting._responses_shared import (
     _INCOMPLETE_REASON_KEY,  # pyright: ignore[reportPrivateUsage]
     _LATEST_CHECKPOINT_ID_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -810,9 +810,11 @@ class _ConflictingConversationStore(SessionStore):
 _SESSION_STORE_UNSET = object()
 
 
-def _temperature_turn(request: ResponsesRequest) -> AgentTurn:
+def _temperature_turn(request: ResponsesRequest) -> ParsedHostedAgentRequest:
     """Parse the request input and forward its temperature as an explicit run option."""
-    return AgentTurn(messages=request.request["input"], options={"temperature": request.request["temperature"]})
+    return ParsedHostedAgentRequest(
+        messages=request.request["input"], options={"temperature": request.request["temperature"]}
+    )
 
 
 def _make_server(agent: Any, **kwargs: Any) -> ResponsesHostServer:
@@ -2288,12 +2290,12 @@ class TestAgentSessionPersistence:
         defaults = dict(agent.default_options)
         seen: list[ResponsesRequest] = []
 
-        def build_turn(request: ResponsesRequest) -> AgentTurn:
+        def build_turn(request: ResponsesRequest) -> ParsedHostedAgentRequest:
             seen.append(request)
             options = {"temperature": request.request["temperature"]}
-            return AgentTurn(messages=f"parsed: {request.request['input']}", options=options)
+            return ParsedHostedAgentRequest(messages=f"parsed: {request.request['input']}", options=options)
 
-        async def parse_async(request: ResponsesRequest) -> AgentTurn:
+        async def parse_async(request: ResponsesRequest) -> ParsedHostedAgentRequest:
             return build_turn(request)
 
         server = _make_server(agent, parse_input=parse_async if is_async else build_turn)
@@ -2310,7 +2312,7 @@ class TestAgentSessionPersistence:
         client = _RecordingHistoryClient()
         server = _make_server(
             Agent(client=client),
-            parse_input=lambda request: AgentTurn(messages=f"parsed: {request.request['input']}"),
+            parse_input=lambda request: ParsedHostedAgentRequest(messages=f"parsed: {request.request['input']}"),
         )
         first = await _post_json(server, {"input": "first", "model": "test-model"})
         second = await _post_json(
@@ -2326,11 +2328,15 @@ class TestAgentSessionPersistence:
     @pytest.mark.parametrize(
         ("turn", "payload", "error"),
         [
-            (AgentTurn(messages="x", stream=True), {"stream": False}, "AgentTurn.stream=True"),
-            (AgentTurn(messages="x", background=True), {}, "AgentTurn.background=True"),
-            (AgentTurn(messages="x", options={"store": True}), {}, "host- or agent-controlled"),
-            (AgentTurn(messages="x", options={"session_id": "forged"}), {}, "host- or agent-controlled"),
-            ("not a turn", {}, "parse_input must return AgentTurn"),
+            (
+                ParsedHostedAgentRequest(messages="x", stream=True),
+                {"stream": False},
+                "ParsedHostedAgentRequest.stream=True",
+            ),
+            (ParsedHostedAgentRequest(messages="x", background=True), {}, "ParsedHostedAgentRequest.background=True"),
+            (ParsedHostedAgentRequest(messages="x", options={"store": True}), {}, "host- or agent-controlled"),
+            (ParsedHostedAgentRequest(messages="x", options={"session_id": "forged"}), {}, "host- or agent-controlled"),
+            ("not a turn", {}, "parse_input must return ParsedHostedAgentRequest"),
         ],
     )
     async def test_parse_input_contract_failures_are_public(
@@ -2350,7 +2356,7 @@ class TestAgentSessionPersistence:
     ) -> None:
         private_error_detail = "parse-input-secret at C:\\sensitive\\parse_input.py"
 
-        def parse_input(_request: Any) -> AgentTurn:
+        def parse_input(_request: Any) -> ParsedHostedAgentRequest:
             raise RuntimeError(private_error_detail)
 
         agent = _make_agent()
@@ -2423,7 +2429,7 @@ class TestAgentSessionPersistence:
         server = _make_server(
             agent,
             history_source="agent_managed",
-            parse_input=lambda _request: AgentTurn(messages="hello", options={"temperature": 0.8}),
+            parse_input=lambda _request: ParsedHostedAgentRequest(messages="hello", options={"temperature": 0.8}),
         )
         response = await _post_json(server, {"input": "hello"})
 
@@ -5201,7 +5207,7 @@ class TestNonStreaming:
         )
         server = _make_server(
             agent,
-            parse_input=lambda request: AgentTurn(
+            parse_input=lambda request: ParsedHostedAgentRequest(
                 messages=request.request["input"],
                 options={
                     "temperature": request.request["temperature"],
@@ -5254,7 +5260,7 @@ class TestStreaming:
         )
         server = _make_server(
             agent,
-            parse_input=lambda request: AgentTurn(
+            parse_input=lambda request: ParsedHostedAgentRequest(
                 messages=request.request["input"],
                 options={
                     "temperature": request.request["temperature"],
@@ -9491,7 +9497,9 @@ class TestAgentLifecycle:
         )
         server = _make_server(
             factory,
-            parse_input=lambda request: AgentTurn(messages=request.request["input"], options={"temperature": 0.2}),
+            parse_input=lambda request: ParsedHostedAgentRequest(
+                messages=request.request["input"], options={"temperature": 0.2}
+            ),
         )
         for text in ("first", "second"):
             result = await _post(server, input_text=text, temperature=0.7, max_output_tokens=17, stream=stream)

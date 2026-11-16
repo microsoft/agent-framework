@@ -8,7 +8,7 @@ from agent_framework import Agent
 from agent_framework.foundry import FoundryChatClient
 from agent_framework.openai import OpenAIChatOptions
 from agent_framework_foundry_hosting import (
-    AgentTurn,
+    ParsedHostedAgentRequest,
     ResponsesHostServer,
     ResponsesRequest,
     response_input_messages,
@@ -19,13 +19,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
-async def parse_input(request: ResponsesRequest) -> AgentTurn:
+async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
     """Forward the caller's temperature; keep the agent's own output-token default."""
     options: OpenAIChatOptions = {}
     temperature = request.request.get("temperature")
     if temperature is not None:
         options["temperature"] = temperature
-    return AgentTurn(messages=await response_input_messages(request), options=dict(options))
+    return ParsedHostedAgentRequest(messages=await response_input_messages(request), options=dict(options))
 
 
 def main() -> None:

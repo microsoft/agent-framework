@@ -31,8 +31,8 @@ The old parser keywords and request-type name have no compatibility aliases.
 
 Agent input handling is unified across `ResponsesHostServer` and `InvocationsHostServer` (breaking, no aliases):
 
-- Agent parsers on both hosts return `AgentTurn(messages, options={}, stream=None, background=None)`.
-  Replace `InvocationRun` with `AgentTurn`.
+- Agent parsers on both hosts return `ParsedHostedAgentRequest(messages, options={}, stream=None, background=None)`.
+  Replace `InvocationRun` with `ParsedHostedAgentRequest`.
 - The `prepare_options` hook is removed from agent hosts and `ResponsesWorkflowHostServer`. Build run options in
   `parse_input` (agents) or `WorkflowTurn.client_kwargs` (workflows) instead.
 - Request fields are no longer forwarded as agent run options by default. Responses fields such as `temperature`,
@@ -409,9 +409,9 @@ unchanged `default_options` apply. The `extra_fields` policy reports unconsumed 
 ignores them, `"ignore"` drops them silently and `"error"` fails the response.
 
 To accept caller settings, supply a sync or async `parse_input(request: ResponsesRequest)` that returns
-`AgentTurn(messages, options={}, stream=None, background=None)`. `messages` replace the current-turn input (stored
-history is still prepended), and a copy of `options` is passed as this turn's run options without changing the
-agent's `default_options`. `stream` and `background`, when set, must match the request flags. Options cannot contain
+`ParsedHostedAgentRequest(messages, options={}, stream=None, background=None)`. `messages` replace the current-turn
+input (stored history is still prepended), and a copy of `options` is passed as this turn's run options without
+changing the agent's `default_options`. `stream` and `background`, when set, must match the request flags. Options cannot contain
 platform IDs, storage flags, private continuation fields, `extra_body` or agent execution controls; only a `RawAgent`
 accepts run options, so other agents fail when the parser returns any. Developer defaults also cannot use the
 `extra_body` transport channel for host-controlled fields on explicit history modes or unstored requests. See the
@@ -575,9 +575,10 @@ MAF `Message` or `Content` object, or a non-empty list of them. Other keys are n
 `extra_fields` policy reports them (`"warn"` default, `"ignore"` or `"error"`). Invocations does not support
 background execution, so `background: true` is rejected.
 
-Applications can supply a sync or async `parse_input(request)` that returns the same `AgentTurn(messages, options,
-stream)` used by the Responses host, to accept their own JSON shape and explicit run options. A **copy** of the
-options is used for this turn without changing the agent's `default_options`. The host rejects reserved
+Applications can supply a sync or async `parse_input(request)` that returns
+`ParsedHostedAgentRequest(messages, options, stream)`, the same type used by the Responses host, to accept their own
+JSON shape and explicit run options. A **copy** of the options is used for this turn without changing the agent's
+`default_options`. The host rejects reserved
 platform/session fields, `store`, `extra_body`, and private continuation fields; callers cannot select another
 sandbox or enable downstream service continuation through runtime options. It also rejects agent execution
 controls: `additional_function_arguments`, `function_invocation_kwargs`, `client_kwargs`, `middleware`, `session`,

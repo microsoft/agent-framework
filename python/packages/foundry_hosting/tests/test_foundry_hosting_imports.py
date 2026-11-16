@@ -67,11 +67,11 @@ def test_native_workflow_and_storage_exports_match_runtime_and_typing_namespace(
 
     for name in (
         "AgentSessionStoreProvider",
-        "AgentTurn",
         "CheckpointStoreProvider",
         "ContextScopedStoreProvider",
         "FoundryAgentSessionStore",
         "FoundryCheckpointStore",
+        "ParsedHostedAgentRequest",
         "StoreProvider",
         "WorkflowTurn",
         "WorkflowSource",

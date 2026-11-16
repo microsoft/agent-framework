@@ -7,7 +7,7 @@ from typing import Any
 
 from agent_framework import Agent, InMemoryHistoryProvider
 from agent_framework.foundry import FoundryChatClient, FoundryChatOptions
-from agent_framework_foundry_hosting import AgentTurn, InvocationsHostServer
+from agent_framework_foundry_hosting import InvocationsHostServer, ParsedHostedAgentRequest
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
 from starlette.requests import Request
@@ -20,7 +20,7 @@ ALLOWED_OPTIONS = {"temperature", "max_tokens"}
 
 
 # 1. Map the application's JSON payload to typed MAF inputs and explicit run options.
-async def parse_input(request: Request) -> AgentTurn:
+async def parse_input(request: Request) -> ParsedHostedAgentRequest:
     """Map application-specific JSON to a validated agent turn."""
     payload: Any = await request.json()
     if not isinstance(payload, dict) or not isinstance(payload.get("prompt"), str):
@@ -35,7 +35,7 @@ async def parse_input(request: Request) -> AgentTurn:
     stream = payload.get("stream", False)
     if not isinstance(stream, bool):
         raise ValueError("stream must be a boolean.")
-    return AgentTurn(messages=payload["prompt"], options=options, stream=stream)
+    return ParsedHostedAgentRequest(messages=payload["prompt"], options=options, stream=stream)
 
 
 # 3. Persist the agent's own conversation history without provider-managed storage.

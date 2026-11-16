@@ -84,8 +84,8 @@ from ._scope import FoundryRequestScope
 from ._shared import (
     AgentSessionStoreProvider,
     AgentSource,
-    AgentTurn,
     ExtraFieldsPolicy,
+    ParsedHostedAgentRequest,
     ResponsesRequest,
     StoreProvider,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
@@ -240,7 +240,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         sse_keep_alive_interval_seconds: int | None = None,
         shutdown_grace_period_seconds: int = 10,
         resilient_background: bool = False,
-        parse_input: Callable[[ResponsesRequest], AgentTurn | Awaitable[AgentTurn]] | None = None,
+        parse_input: Callable[[ResponsesRequest], ParsedHostedAgentRequest | Awaitable[ParsedHostedAgentRequest]]
+        | None = None,
         extra_fields: ExtraFieldsPolicy = "warn",
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
         agent_server_kwargs: Mapping[str, Any] | None = None,
@@ -308,14 +309,15 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 This regular-agent adapter currently recovers only saved inference-service continuations,
                 so it requires inference-service history and background. This does not start background
                 execution or guarantee exactly-once effects.
-            parse_input: Sync or async parser receiving the `ResponsesRequest` and returning `AgentTurn`.
+            parse_input: Sync or async parser receiving the `ResponsesRequest` and returning `ParsedHostedAgentRequest`.
                 Without a parser, the host converts this turn's Responses `input` (including approval replies)
                 and passes no run options; request settings such as `temperature` or `tools` are not forwarded.
-                A parser's `AgentTurn.messages` replace this turn's converted input; host-managed history is
-                still prepended. Use `response_input_messages(request)` to reuse the standard conversion.
-                Approval continuations require the default parser. `AgentTurn.options` are passed to a
-                `RawAgent` as run options; other agents reject non-empty options. `AgentTurn.stream` and
-                `AgentTurn.background` must be `None` or match the request's flags, which the SDK owns.
+                A parser's `ParsedHostedAgentRequest.messages` replace this turn's converted input;
+                host-managed history is still prepended. Use `response_input_messages(request)` to reuse
+                the standard conversion.
+                Approval continuations require the default parser. `ParsedHostedAgentRequest.options` are passed to a
+                `RawAgent` as run options; other agents reject non-empty options. `ParsedHostedAgentRequest.stream` and
+                `ParsedHostedAgentRequest.background` must be `None` or match the request's flags, which the SDK owns.
             extra_fields: Policy for request fields the default parser does not consume, such as `temperature`,
                 `tools`, or `extra_body` entries: `"warn"` (default) logs and ignores them, `"ignore"` drops
                 them silently, and `"error"` fails the response. It has no effect when `parse_input` is supplied.
@@ -461,7 +463,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             self._agent_stack = None
             await stack.aclose()
 
-    async def _parse_turn(self, request: CreateResponse, hosted_request: ResponsesRequest) -> AgentTurn | None:
+    async def _parse_turn(
+        self, request: CreateResponse, hosted_request: ResponsesRequest
+    ) -> ParsedHostedAgentRequest | None:
         """Apply the custom parser contract, or the default parser's extra-field policy."""
         try:
             if self._parse_input is None:
@@ -473,7 +477,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 parsed = getattr(turn, name)
                 if parsed is not None and parsed != requested:
                     raise ValueError(
-                        f"AgentTurn.{name}={parsed} does not match the Responses request {name}={requested}."
+                        f"ParsedHostedAgentRequest.{name}={parsed} does not match "
+                        f"the Responses request {name}={requested}."
                     )
             validate_run_options(turn.options)
             return turn
@@ -558,7 +563,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         agent: SupportsAgentRun,
         configuration: _AgentConfiguration,
         resources: AsyncExitStack,
-        turn: AgentTurn | None,
+        turn: ParsedHostedAgentRequest | None,
     ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
         # Lazy-enter the agent (and any MCP tools it owns). The MCP client wraps gateway
         # consent failures (and other connection-time errors) in AgentFrameworkException; if
@@ -826,7 +831,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         cancellation_signal: asyncio.Event,
         agent: SupportsAgentRun,
         configuration: _AgentConfiguration,
-        turn: AgentTurn | None,
+        turn: ParsedHostedAgentRequest | None,
     ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
         """Handle a regular (non-workflow) agent.
 

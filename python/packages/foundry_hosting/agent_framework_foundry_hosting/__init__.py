@@ -15,11 +15,11 @@ if TYPE_CHECKING:
     from ._scope import FoundryRequestScope
     from ._shared import (
         AgentSessionStoreProvider,
-        AgentTurn,
         CheckpointStoreProvider,
         ContextScopedStoreProvider,
         FoundryAgentSessionStore,
         FoundryCheckpointStore,
+        ParsedHostedAgentRequest,
         ResponsesRequest,
         StoreProvider,
         WorkflowSource,
@@ -35,7 +35,6 @@ except importlib.metadata.PackageNotFoundError:
 
 _LAZY_EXPORTS: Final[dict[str, str]] = {
     "AgentSessionStoreProvider": "._shared",
-    "AgentTurn": "._shared",
     "CheckpointStoreProvider": "._shared",
     "ContextScopedStoreProvider": "._shared",
     "FoundryAgentSessionStore": "._shared",
@@ -44,6 +43,7 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
     "FoundryToolbox": "._toolbox",
     "InvocationsHostServer": "._invocations_agent",
     "InvocationsWorkflowHostServer": "._invocations_workflow",
+    "ParsedHostedAgentRequest": "._shared",
     "ResponsesHostServer": "._responses_agent",
     "ResponsesRequest": "._shared",
     "ResponsesWorkflowHostServer": "._responses_workflow",
@@ -55,7 +55,6 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
 
 __all__ = [
     "AgentSessionStoreProvider",
-    "AgentTurn",
     "CheckpointStoreProvider",
     "ContextScopedStoreProvider",
     "FoundryAgentSessionStore",
@@ -64,6 +63,7 @@ __all__ = [
     "FoundryToolbox",
     "InvocationsHostServer",
     "InvocationsWorkflowHostServer",
+    "ParsedHostedAgentRequest",
     "ResponsesHostServer",
     "ResponsesRequest",
     "ResponsesWorkflowHostServer",

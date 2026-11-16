@@ -58,12 +58,12 @@ remain experimental. Separate classes do not require separate distribution packa
 ### Request adaptation and construction
 
 Use `parse_input` for custom input adaptation across both protocols. Agent parsers on both protocols return
-the shared `AgentTurn(messages, options, stream, background)`; workflow parsers return `WorkflowTurn`
+the shared `ParsedHostedAgentRequest(messages, options, stream, background)`; workflow parsers return `WorkflowTurn`
 containing either typed start input or complete pending replies.
 Parsing does not replace the host's checkpoint and pending-authority validation.
 Default agent parsers consume only the input and host-owned protocol fields; other request fields are never
 forwarded implicitly as run options. An `extra_fields` policy (`warn` by default, `ignore`, or `error`)
-reports them. Explicit run options come only from a custom parser's `AgentTurn.options` (agents) or
+reports them. Explicit run options come only from a custom parser's `ParsedHostedAgentRequest.options` (agents) or
 `WorkflowTurn.client_kwargs` (workflows); there is no separate option hook.
 Use `ResponsesRequest` for the Responses wrapper, including factory inputs.
 Do not retain aliases for the former parser keywords or request-type name.

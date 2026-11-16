@@ -11,7 +11,7 @@ import pytest
 from azure.ai.agentserver.responses import ResponseContext
 from azure.ai.agentserver.responses.models import CreateResponse
 
-from agent_framework_foundry_hosting import AgentTurn, ResponsesRequest, response_input_messages
+from agent_framework_foundry_hosting import ParsedHostedAgentRequest, ResponsesRequest, response_input_messages
 from agent_framework_foundry_hosting._scope import FoundryRequestScope
 from agent_framework_foundry_hosting._shared import (
     apply_extra_fields_policy,
@@ -124,18 +124,20 @@ def test_extra_fields_policy_warns_ignores_or_rejects(caplog: pytest.LogCaptureF
 
 
 async def test_parse_agent_turn_accepts_sync_and_async_parsers() -> None:
-    async def parse_async(request: str) -> AgentTurn:
-        return AgentTurn(messages=request)
+    async def parse_async(request: str) -> ParsedHostedAgentRequest:
+        return ParsedHostedAgentRequest(messages=request)
 
-    assert (await parse_agent_turn(lambda request: AgentTurn(messages=request), "sync")).messages == "sync"
+    assert (
+        await parse_agent_turn(lambda request: ParsedHostedAgentRequest(messages=request), "sync")
+    ).messages == "sync"
     assert (await parse_agent_turn(parse_async, "async")).messages == "async"
-    with pytest.raises(TypeError, match="parse_input must return AgentTurn"):
+    with pytest.raises(TypeError, match="parse_input must return ParsedHostedAgentRequest"):
         await parse_agent_turn(lambda _request: cast(Any, "hello"), "invalid")
 
 
-def test_agent_turn_accepts_typed_messages_with_independent_defaults() -> None:
-    first = AgentTurn(messages="hello")
-    second = AgentTurn(messages="world", stream=True, background=False)
+def test_parsed_hosted_agent_request_accepts_typed_messages_with_independent_defaults() -> None:
+    first = ParsedHostedAgentRequest(messages="hello")
+    second = ParsedHostedAgentRequest(messages="world", stream=True, background=False)
     assert first.messages == "hello"
     assert first.options == second.options == {}
     assert first.options is not second.options
@@ -156,6 +158,6 @@ def test_agent_turn_accepts_typed_messages_with_independent_defaults() -> None:
         ({"messages": "hello", "background": 1}, "background"),
     ],
 )
-def test_agent_turn_rejects_invalid_parser_values(kwargs: dict[str, Any], error: str) -> None:
+def test_parsed_hosted_agent_request_rejects_invalid_parser_values(kwargs: dict[str, Any], error: str) -> None:
     with pytest.raises(TypeError, match=error):
-        AgentTurn(**cast(Any, kwargs))
+        ParsedHostedAgentRequest(**cast(Any, kwargs))

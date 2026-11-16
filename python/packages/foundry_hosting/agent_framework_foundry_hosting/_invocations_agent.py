@@ -40,8 +40,8 @@ from ._scope import FoundryRequestScope
 from ._shared import (
     AgentSessionStoreProvider,
     AgentSource,
-    AgentTurn,
     ExtraFieldsPolicy,
+    ParsedHostedAgentRequest,
     StoreProvider,
     accepts_run_options,
     apply_extra_fields_policy,
@@ -95,7 +95,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
         *,
         openapi_spec: dict[str, Any] | None = None,
         agent_session_store_provider: StoreProvider[SessionStore] | None = None,
-        parse_input: Callable[[Request], AgentTurn | Awaitable[AgentTurn]] | None = None,
+        parse_input: Callable[[Request], ParsedHostedAgentRequest | Awaitable[ParsedHostedAgentRequest]] | None = None,
         extra_fields: ExtraFieldsPolicy = "warn",
         legacy_wire_format: bool = False,
         sse_keep_alive_interval_seconds: int | None = None,
@@ -117,10 +117,11 @@ class InvocationsHostServer(InvocationAgentServerHost):
             openapi_spec: Application OpenAPI specification forwarded to AgentServer.
             agent_session_store_provider: Conversation session storage. Defaults to Foundry storage when
                 hosted and file-backed storage locally. Default stores expire 30 days after the last write.
-            parse_input: Sync or async parser receiving the Starlette `Request` and returning `AgentTurn`.
+            parse_input: Sync or async parser receiving the Starlette `Request` and returning a
+                `ParsedHostedAgentRequest`.
                 Without a parser, accept a JSON object with required `messages` (a string, a serialized MAF
                 message or content object, or a list of them) and optional boolean `stream`. Run options
-                are never read from the request by default; return them in `AgentTurn.options` from a
+                are never read from the request by default; return them in `ParsedHostedAgentRequest.options` from a
                 custom parser. Background execution is not supported by the Invocations protocol.
             extra_fields: Policy for request fields the default parser does not consume: `"warn"` logs and
                 ignores them, `"ignore"` drops them silently, and `"error"` rejects the request with 400.
@@ -228,7 +229,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
                         f"session persistence also failed: {str(exc) or type(exc).__name__}"
                     ) from exc
 
-    async def _parse(self, request: Request) -> AgentTurn:
+    async def _parse(self, request: Request) -> ParsedHostedAgentRequest:
         if self._parse_input is not None:
             parsed = await parse_agent_turn(self._parse_input, request)
         else:
@@ -247,7 +248,9 @@ class InvocationsHostServer(InvocationAgentServerHost):
             apply_extra_fields_policy(
                 self._extra_fields, (key for key in body if key not in _DEFAULT_REQUEST_FIELDS), protocol="Invocations"
             )
-            parsed = AgentTurn(messages=_default_messages(body["messages"]), stream=stream, background=background)
+            parsed = ParsedHostedAgentRequest(
+                messages=_default_messages(body["messages"]), stream=stream, background=background
+            )
         if parsed.background:
             raise ValueError("Invocations agent hosting does not support background execution.")
         validate_run_options(parsed.options)

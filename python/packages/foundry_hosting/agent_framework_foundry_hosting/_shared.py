@@ -165,7 +165,7 @@ class WorkflowTurn(Generic[InputT]):
 
 
 @dataclass(frozen=True)
-class AgentTurn:
+class ParsedHostedAgentRequest:
     """One hosted agent turn parsed from a Responses or Invocations request.
 
     Both agent hosts accept a sync or async ``parse_input(request)`` returning this type.
@@ -198,23 +198,25 @@ class AgentTurn:
                 and all(isinstance(message, (str, Content, Message)) for message in self.messages)
             )
         ):
-            raise TypeError("AgentTurn.messages must be a string, Content, Message, or a sequence of them.")
+            raise TypeError(
+                "ParsedHostedAgentRequest.messages must be a string, Content, Message, or a sequence of them."
+            )
         if not isinstance(self.options, Mapping) or any(not isinstance(key, str) for key in self.options):
-            raise TypeError("AgentTurn.options must be a mapping with string keys.")
+            raise TypeError("ParsedHostedAgentRequest.options must be a mapping with string keys.")
         if self.stream is not None and not isinstance(self.stream, bool):
-            raise TypeError("AgentTurn.stream must be a boolean or None.")
+            raise TypeError("ParsedHostedAgentRequest.stream must be a boolean or None.")
         if self.background is not None and not isinstance(self.background, bool):
-            raise TypeError("AgentTurn.background must be a boolean or None.")
+            raise TypeError("ParsedHostedAgentRequest.background must be a boolean or None.")
 
 
 async def parse_agent_turn(
-    parser: Callable[[RequestT], AgentTurn | Awaitable[AgentTurn]], request: RequestT
-) -> AgentTurn:
+    parser: Callable[[RequestT], ParsedHostedAgentRequest | Awaitable[ParsedHostedAgentRequest]], request: RequestT
+) -> ParsedHostedAgentRequest:
     """Run a sync or async developer parser and validate its result type."""
     result = parser(request)
     parsed = await result if inspect.isawaitable(result) else result
-    if not isinstance(parsed, AgentTurn):
-        raise TypeError("parse_input must return AgentTurn.")
+    if not isinstance(parsed, ParsedHostedAgentRequest):
+        raise TypeError("parse_input must return ParsedHostedAgentRequest.")
     return parsed
 
 
@@ -340,7 +342,8 @@ def validate_run_options(options: Mapping[str, Any]) -> None:
     reserved = (_HOST_CONTROLLED_FIELDS | _AGENT_CONTROLLED_FIELDS).intersection(options)
     if reserved:
         raise ValueError(
-            f"AgentTurn.options cannot set host- or agent-controlled fields: {', '.join(sorted(reserved))}."
+            "ParsedHostedAgentRequest.options cannot set host- or agent-controlled fields: "
+            f"{', '.join(sorted(reserved))}."
         )
 
 

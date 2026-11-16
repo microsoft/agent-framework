@@ -3,7 +3,7 @@
 [`main.py`](main.py) hosts an Agent Framework agent using the Foundry
 Invocations protocol. The sample accepts application JSON with a `prompt`
 field rather than the host's default `messages` field. Its `parse_input`
-callback returns `AgentTurn(messages, options, stream)` and accepts only
+callback returns `ParsedHostedAgentRequest(messages, options, stream)` and accepts only
 `temperature` and `max_tokens` options from the caller. The host also rejects
 platform IDs, `store`, and private continuation options even if a parser
 tries to return them. The agent keeps `store=False` as a
