@@ -1,7 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
@@ -17,7 +16,9 @@ internal sealed class AIContentExternalHandler<TRequestContent, TResponseContent
 {
     private readonly PortBinding? _portBinding;
     private readonly string _portId;
-    private ConcurrentDictionary<string, TRequestContent> _pendingRequests = new();
+    private ConcurrentOrderedDictionary<string, RequestState> _pendingRequests = new();
+
+    internal sealed record RequestState(TRequestContent Request, int Order, TResponseContent? Response = null);
 
     public AIContentExternalHandler(ref ProtocolBuilder protocolBuilder, string portId, bool intercepted, Func<TResponseContent, IWorkflowContext, CancellationToken, ValueTask> handler)
     {
@@ -45,20 +46,11 @@ internal sealed class AIContentExternalHandler<TRequestContent, TResponseContent
         }
     }
 
-    public bool HasPendingRequests => !this._pendingRequests.IsEmpty;
+    public bool HasPendingRequests => this._pendingRequests.ToArray().Any(item => item.Value.Response is null);
 
-    public Task ProcessRequestContentsAsync(Dictionary<string, TRequestContent> requests, IWorkflowContext context, CancellationToken cancellationToken = default)
+    public ValueTask ProcessRequestContentAsync(string id, TRequestContent requestContent, IWorkflowContext context, int order = 0, CancellationToken cancellationToken = default)
     {
-        IEnumerable<Task> requestTasks = from string requestId in requests.Keys
-                                         select this.ProcessRequestContentAsync(requestId, requests[requestId], context, cancellationToken)
-                                                    .AsTask();
-
-        return Task.WhenAll(requestTasks);
-    }
-
-    public ValueTask ProcessRequestContentAsync(string id, TRequestContent requestContent, IWorkflowContext context, CancellationToken cancellationToken = default)
-    {
-        if (!this._pendingRequests.TryAdd(id, requestContent))
+        if (!this._pendingRequests.TryAdd(id, new(requestContent, order)))
         {
             // Request is already pending; treat as an idempotent re-emission.
             // Do not repost to the sink because request IDs must remain unique while pending.
@@ -76,7 +68,36 @@ internal sealed class AIContentExternalHandler<TRequestContent, TResponseContent
     }
 
     public bool MarkRequestAsHandled(string id, [NotNullWhen(true)] out TRequestContent? request)
-        => this._pendingRequests.TryRemove(id, out request);
+    {
+        if (this._pendingRequests.TryRemove(id, out RequestState? state))
+        {
+            request = state.Request;
+            return true;
+        }
+
+        request = null;
+        return false;
+    }
+
+    public bool TryRecordResponse(string id, TResponseContent response)
+    {
+        while (this._pendingRequests.TryGetValue(id, out RequestState? state) && state.Response is null)
+        {
+            if (this._pendingRequests.TryUpdate(id, state with { Response = response }, state))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public (TRequestContent Request, TResponseContent Response, int Order)[] TakeResponses()
+    {
+        return this._pendingRequests.TryDrain(state => state.Response is not null, out var entries)
+            ? entries.Select(item => (item.Value.Request, item.Value.Response!, item.Value.Order)).ToArray()
+            : [];
+    }
 
     [MemberNotNullWhen(false, nameof(_portBinding))]
     private bool IsIntercepted => this._portBinding == null;
@@ -87,20 +108,19 @@ internal sealed class AIContentExternalHandler<TRequestContent, TResponseContent
 
     public async ValueTask OnCheckpointingAsync(string id, IWorkflowContext context, CancellationToken cancellationToken = default)
     {
-        Dictionary<string, TRequestContent> pendingRequestsCopy = new(this._pendingRequests);
-        await context.QueueStateUpdateAsync(MakeKey(id), pendingRequestsCopy, cancellationToken: cancellationToken)
+        await context.QueueStateUpdateAsync(MakeKey(id), this._pendingRequests.ToArray(), cancellationToken: cancellationToken)
                      .ConfigureAwait(false);
     }
 
     public async ValueTask OnCheckpointRestoredAsync(string id, IWorkflowContext context, CancellationToken cancellationToken = default)
     {
-        Dictionary<string, TRequestContent>? loadedState =
-            await context.ReadStateAsync<Dictionary<string, TRequestContent>>(MakeKey(id), cancellationToken: cancellationToken)
+        KeyValuePair<string, RequestState>[]? loadedState =
+            await context.ReadStateAsync<KeyValuePair<string, RequestState>[]>(MakeKey(id), cancellationToken: cancellationToken)
                          .ConfigureAwait(false);
 
         if (loadedState != null)
         {
-            this._pendingRequests = new ConcurrentDictionary<string, TRequestContent>(loadedState);
+            this._pendingRequests = new ConcurrentOrderedDictionary<string, RequestState>(loadedState);
         }
     }
 }

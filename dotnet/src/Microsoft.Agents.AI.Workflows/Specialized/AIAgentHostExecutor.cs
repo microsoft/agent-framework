@@ -84,32 +84,12 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
         IWorkflowContext context,
         CancellationToken cancellationToken)
     {
-        if (!this._userInputHandler!.MarkRequestAsHandled(response.RequestId, out var request))
+        if (!this._userInputHandler!.TryRecordResponse(response.RequestId, response))
         {
             throw new InvalidOperationException($"No pending ToolApprovalRequest found with id '{response.RequestId}'.");
         }
 
-        // Merge the external response with any already-buffered regular messages so mixed-content
-        // resumes can be processed in one invocation.
-        return this.ProcessTurnMessagesAsync(async (pendingMessages, ctx, ct) =>
-        {
-            ChatMessage responseMessage = new(ChatRole.User, [response])
-            {
-                CreatedAt = DateTimeOffset.UtcNow,
-                MessageId = Guid.NewGuid().ToString("N"),
-            };
-            pendingMessages.Add(responseMessage);
-
-            if (!this.HasOutstandingRequests)
-            {
-                await this.ContinueTurnAsync(
-                    pendingMessages, ctx, this._currentTurnEmitEvents ?? false, ct,
-                    (responseMessage, response, request.ToolCall.CallId)).ConfigureAwait(false);
-            }
-
-            // Clear the buffered turn messages because they were consumed by ContinueTurnAsync.
-            return null;
-        }, context, cancellationToken);
+        return this.ResumeWithResponsesAsync(context, cancellationToken);
     }
 
     private ValueTask HandleFunctionResultAsync(
@@ -117,23 +97,50 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
         IWorkflowContext context,
         CancellationToken cancellationToken)
     {
-        if (!this._functionCallHandler!.MarkRequestAsHandled(result.CallId))
+        if (!this._functionCallHandler!.TryRecordResponse(result.CallId, result))
         {
             throw new InvalidOperationException($"No pending FunctionCall found with id '{result.CallId}'.");
         }
 
-        // Merge the external response with any already-buffered regular messages so mixed-content
-        // resumes can be processed in one invocation.
+        return this.ResumeWithResponsesAsync(context, cancellationToken);
+    }
+
+    private ValueTask ResumeWithResponsesAsync(IWorkflowContext context, CancellationToken cancellationToken)
+    {
+        if (this.HasOutstandingRequests)
+        {
+            return default;
+        }
+
         return this.ProcessTurnMessagesAsync(async (pendingMessages, ctx, ct) =>
         {
-            pendingMessages.Add(new ChatMessage(ChatRole.Tool, [result])
+            List<(AIContent Request, AIContent Response, int Order)> responses = [];
+            responses.AddRange(this._userInputHandler!.TakeResponses().Select(item => ((AIContent)item.Request, (AIContent)item.Response, item.Order)));
+            responses.AddRange(this._functionCallHandler!.TakeResponses().Select(item => ((AIContent)item.Request, (AIContent)item.Response, item.Order)));
+            if (responses.Count == 0)
             {
-                AuthorName = this._agent.Name ?? this._agent.Id,
-                CreatedAt = DateTimeOffset.UtcNow,
-                MessageId = Guid.NewGuid().ToString("N"),
-            });
+                return pendingMessages;
+            }
 
-            await this.ContinueTurnAsync(pendingMessages, ctx, this._currentTurnEmitEvents ?? false, ct).ConfigureAwait(false);
+            List<(ChatMessage Message, ToolApprovalResponseContent Response, string CallId)> answeredApprovals = [];
+            foreach (var item in responses.OrderBy(item => item.Order))
+            {
+                bool isFunctionResult = item.Response is FunctionResultContent;
+                ChatMessage message = new(isFunctionResult ? ChatRole.Tool : ChatRole.User, [item.Response])
+                {
+                    AuthorName = isFunctionResult ? this._agent.Name ?? this._agent.Id : null,
+                    CreatedAt = DateTimeOffset.UtcNow,
+                    MessageId = Guid.NewGuid().ToString("N"),
+                };
+                pendingMessages.Add(message);
+                if (item.Response is ToolApprovalResponseContent approval &&
+                    item.Request is ToolApprovalRequestContent request)
+                {
+                    answeredApprovals.Add((message, approval, request.ToolCall.CallId));
+                }
+            }
+
+            await this.ContinueTurnAsync(pendingMessages, ctx, this._currentTurnEmitEvents ?? false, ct, answeredApprovals).ConfigureAwait(false);
 
             // Clear the buffered turn messages because they were consumed by ContinueTurnAsync.
             return null;
@@ -187,13 +194,13 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
         IWorkflowContext context,
         bool emitEvents,
         CancellationToken cancellationToken,
-        (ChatMessage Message, ToolApprovalResponseContent Response, string CallId)? answeredApproval = null)
+        IReadOnlyList<(ChatMessage Message, ToolApprovalResponseContent Response, string CallId)>? answeredApprovals = null)
     {
         this._currentTurnEmitEvents = emitEvents;
         if (this._options.ForwardIncomingMessages)
         {
-            List<ChatMessage> incomingMessages = answeredApproval is { } answer
-                ? messages.Where(m => !ReferenceEquals(m, answer.Message)).ToList()
+            List<ChatMessage> incomingMessages = answeredApprovals is not null
+                ? messages.Where(m => !answeredApprovals.Any(answer => ReferenceEquals(m, answer.Message))).ToList()
                 : messages;
             if (incomingMessages.Count > 0)
             {
@@ -212,12 +219,18 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
         // causes invalid request errors when the receiving agent uses the Responses API,
         // because these item types are not valid as input items.
         List<ChatMessage> forwardableMessages = FilterForwardableMessages(response.Messages);
-        if (answeredApproval is { } approval)
+        if (answeredApprovals is not null)
         {
             // Other agents received the approval request; they also need its answer before the tool result.
-            ChatMessage completedAnswer = approval.Message.Clone();
-            completedAnswer.Contents = [CreateCompletedApprovalResponse(approval.Response, approval.CallId, response.Messages)];
-            forwardableMessages.InsertRange(0, FilterForwardableMessages([completedAnswer]));
+            List<ChatMessage> completedAnswers = [];
+            foreach (var approval in answeredApprovals)
+            {
+                ChatMessage completedAnswer = approval.Message.Clone();
+                completedAnswer.Contents = [CreateCompletedApprovalResponse(approval.Response, approval.CallId, response.Messages)];
+                completedAnswers.Add(completedAnswer);
+            }
+
+            forwardableMessages.InsertRange(0, FilterForwardableMessages(completedAnswers));
         }
 
         if (forwardableMessages.Count > 0)

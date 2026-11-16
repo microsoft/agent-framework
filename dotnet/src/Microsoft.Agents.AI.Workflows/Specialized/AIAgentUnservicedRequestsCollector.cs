@@ -14,18 +14,29 @@ internal sealed class AIAgentUnservicedRequestsCollector(AIContentExternalHandle
 {
     private readonly Dictionary<string, ToolApprovalRequestContent> _userInputRequests = [];
     private readonly Dictionary<string, FunctionCallContent> _functionCalls = [];
+    private readonly List<AIContent> _requestsInOrder = [];
 
     public Task SubmitAsync(IWorkflowContext context, CancellationToken cancellationToken)
     {
-        Task userInputTask = userInputHandler != null && this._userInputRequests.Count > 0
-                           ? userInputHandler.ProcessRequestContentsAsync(this._userInputRequests, context, cancellationToken)
-                           : Task.CompletedTask;
+        List<Task> tasks = [];
+        for (int order = 0; order < this._requestsInOrder.Count; order++)
+        {
+            AIContent content = this._requestsInOrder[order];
+            if (content is ToolApprovalRequestContent approval && userInputHandler is not null &&
+                this._userInputRequests.TryGetValue(approval.RequestId, out var pendingApproval) &&
+                ReferenceEquals(approval, pendingApproval))
+            {
+                tasks.Add(userInputHandler.ProcessRequestContentAsync(approval.RequestId, approval, context, order, cancellationToken).AsTask());
+            }
+            else if (content is FunctionCallContent call && functionCallHandler is not null &&
+                this._functionCalls.TryGetValue(call.CallId, out var pendingCall) &&
+                ReferenceEquals(call, pendingCall))
+            {
+                tasks.Add(functionCallHandler.ProcessRequestContentAsync(call.CallId, call, context, order, cancellationToken).AsTask());
+            }
+        }
 
-        Task functionCallTask = functionCallHandler != null && this._functionCalls.Count > 0
-                              ? functionCallHandler.ProcessRequestContentsAsync(this._functionCalls, context, cancellationToken)
-                              : Task.CompletedTask;
-
-        return Task.WhenAll(userInputTask, functionCallTask);
+        return Task.WhenAll(tasks);
     }
 
     public void ProcessAgentResponseUpdate(AgentResponseUpdate update, Func<FunctionCallContent, bool>? functionCallFilter = null)
@@ -47,6 +58,7 @@ internal sealed class AIAgentUnservicedRequestsCollector(AIContentExternalHandle
 
                 // It is an error to simultaneously have multiple outstanding user input requests with the same ID.
                 this._userInputRequests.Add(userInputRequest.RequestId, userInputRequest);
+                this._requestsInOrder.Add(userInputRequest);
             }
             else if (content is ToolApprovalResponseContent userInputResponse)
             {
@@ -67,6 +79,7 @@ internal sealed class AIAgentUnservicedRequestsCollector(AIContentExternalHandle
                     }
 
                     this._functionCalls.Add(functionCall.CallId, functionCall);
+                    this._requestsInOrder.Add(functionCall);
                 }
             }
             else if (content is FunctionResultContent functionResult)
