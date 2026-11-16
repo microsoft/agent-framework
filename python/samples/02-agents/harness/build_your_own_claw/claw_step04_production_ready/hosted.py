@@ -23,7 +23,7 @@ Observability requires no exporter setup here. Agent Framework is natively instr
 default), and the Foundry hosting runtime collects and exports the traces, metrics, and logs — so
 there is no ``configure_otel_providers()`` call. When deployed, Foundry injects
 ``APPLICATIONINSIGHTS_CONNECTION_STRING`` automatically. To capture prompt/response content, set
-``ENABLE_SENSITIVE_DATA=true`` (see ``agent.yaml``). Because the exporters are Foundry-managed, run
+``ENABLE_SENSITIVE_DATA=true`` (see ``azure.yaml``). Because the exporters are Foundry-managed, run
 this host with ``azd ai agent run`` to see telemetry; running it directly won't export anything.
 
 File access and shell are disabled on the hosted container (see ``enable_file_access`` /

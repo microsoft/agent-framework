@@ -2,7 +2,7 @@
 
 This directory contains samples that demonstrate how to use hosted [Agent Framework](https://github.com/microsoft/agent-framework) agents with different capabilities and configurations on Foundry using the Foundry Hosting Agent service. Each sample includes a README with instructions on how to set up, run, and interact with the agent.
 
-> [IMPORTANT] Migrating from Protocol version 1.0.0 to 2.0.0: Foundry Hosting Agents service has been updated to use Protocol version 2.0.0. If your application is using Protocol version 1.0.0, please upgrade to Protocol version 2.0.0 in your `agent.manifest.yaml` or `agent.yaml` and upgrade to the latest `agent-framework-foundry-hosting` package. `agent-framework-foundry-hosting==1.0.0a260625` is the last version that supports Protocol version 1.0.0.
+> [IMPORTANT] Migrating from Protocol version 1.0.0 to 2.0.0: Foundry Hosting Agents service has been updated to use Protocol version 2.0.0. Migrate your deployment configuration to `azure.yaml`, set its protocol version to 2.0.0, and upgrade to the latest `agent-framework-foundry-hosting` package. `agent-framework-foundry-hosting==1.0.0a260625` is the last version that supports Protocol version 1.0.0.
 >
 > The `agent-framework-foundry-hosting` Python API surface is intended to remain stable, but protocol 1.0.0 and 2.0.0 are incompatible.
 ## Samples
@@ -22,6 +22,7 @@ This directory contains samples that demonstrate how to use hosted [Agent Framew
 | 9 | [Foundry Memory](responses/foundry_memory/) | An agent with persistent semantic memory backed by a Microsoft Foundry Memory Store, using `FoundryMemoryProvider` to remember user facts across sessions. |
 | 10 | [Monty CodeAct](responses/monty_codeact/) | An agent with a Monty-backed CodeAct context provider, exposing a single `execute_code` tool that runs Python in a [pydantic-monty](https://github.com/pydantic/monty) interpreter and invokes typed host tools (`compute`, `fetch_data`) from inside the sandbox. Uses the beta `agent-framework-monty` package. |
 | 11 | [Foundry Toolbox MCP Skills](responses/foundry_toolbox_mcp_skills/) | An agent that discovers MCP-based skills attached to a Foundry Toolbox and serves them via `SkillsProvider(MCPSkillsSource(...))`, fetching `SKILL.md` bodies and supplementary resources on demand. |
+| 12 | [Declarative Customer Support](responses/declarative_customer_support/) | A hosted declarative customer-support workflow. |
 | 13 | [Custom Storage](responses/custom_storage/) | Trusted user-and-sandbox session snapshots with create-only/ETag writes and managed-identity Cosmos authentication; local snapshots need no account. |
 | 14 | [Resilient Long-Running Workflow](responses/resilient_long_running_workflow/) | A model-free native background workflow that pairs each outer response snapshot with its exact scoped checkpoint for crash recovery. |
 | 15 | [Long-Running Agent (steering gated)](responses/steerable_long_running_agent/) | A working long-running Responses agent with ordinary background polling; steering currently fails at host construction until a patched AgentServer SDK is published and verified. |
@@ -97,27 +98,36 @@ to workspace, package or sample `pyproject.toml` files.
 
 1. **Azure Developer CLI (`azd`)**
 
-    - [Install azd](https://learn.microsoft.com/en-us/azure/developer/azure-developer-cli/install-azd) and the AI agent extension: `azd ext install azure.ai.agents`
+    - [Install azd](https://learn.microsoft.com/en-us/azure/developer/azure-developer-cli/install-azd) 1.36.0 or later and the Foundry extensions: `azd ext install microsoft.foundry`
     - Authenticated: `azd auth login`
 
 2. **Azure Subscription**
 
 #### Create a new project
 
-**No cloning required**. Create a new folder, point azd at the manifest on GitHub.
+**No cloning required.** Create an empty folder and initialize the Basic sample from its unified `azure.yaml`:
 
 ```bash
 mkdir hosted-agent-framework-agent && cd hosted-agent-framework-agent
 
-# Initialize from the manifest
-azd ai agent init -m https://github.com/microsoft/agent-framework/blob/main/python/samples/04-hosting/foundry-hosted-agents/responses/basic/agent.manifest.yaml
+# Initialize the project in this folder
+azd ai agent init -t https://github.com/microsoft/agent-framework/blob/main/python/samples/04-hosting/foundry-hosted-agents/responses/basic/azure.yaml --src .
 ```
 
-Follow the instructions from `azd ai agent init` to complete the agent initialization. If you don't have an existing Foundry project and a model deployment, `azd ai agent init` will guide you through creating them.
+For another sample, replace `responses/basic` in the URL with its directory, such as `invocations/basic` or
+`responses/files`. Follow the initialization prompts. To reuse an existing project and model deployment, add
+`--model-deployment <deployment-name>` and select that project. Use `--agent-name <unique-name>` to avoid creating a
+new version of an existing agent with the same name. The selected model deployment is stored in the azd environment as
+`AZURE_AI_MODEL_DEPLOYMENT_NAME`; the sample's `azure.yaml` passes it to the agent.
+
+Run subsequent `azd` commands from the directory containing the initialized `azure.yaml`. The
+[azure.yaml reference](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/azure-yaml-reference)
+describes the project and agent services.
 
 #### Provision Azure Resources
 
-> This step is only needed if you don't have an existing Foundry project and model deployment.
+> Review the `ai-project` service before provisioning. A declared model deployment can create resources and incur
+> charges even when using an existing project. Skip this step when the required resources already exist.
 
 Run the following command to provision the necessary Azure resources:
 
@@ -136,21 +146,17 @@ This will create the following Azure resources:
 
 #### Set Environment Variables
 
+Initialization configures the selected Foundry project and model in the azd environment. To change the model
+deployment after initialization, set the value used by `azure.yaml`:
+
 ```bash
-export FOUNDRY_PROJECT_ENDPOINT="https://<account>.services.ai.azure.com/api/projects/<project>"
-export FOUNDRY_MODEL="<your-model-deployment-name>"
-# And any other environment variables required by the sample
+azd env set AZURE_AI_MODEL_DEPLOYMENT_NAME "<your-model-deployment-name>"
 ```
 
-Or in PowerShell:
-
-```powershell
-$env:FOUNDRY_PROJECT_ENDPOINT="https://<account>.services.ai.azure.com/api/projects/<project>"
-$env:FOUNDRY_MODEL="<your-model-deployment-name>"
-# And any other environment variables required by the sample
-```
-
-> Note: The environment variables set above are only for the current session. You will need to set them again if you open a new terminal session. if you want to set the environment variables permanently in the azd environment, you can use `azd env set <name> <value>`.
+Set any additional sample-specific variables with `azd env set <name> <value>` as described in that sample's README.
+For direct Python runs, use `FOUNDRY_PROJECT_ENDPOINT` and `FOUNDRY_MODEL` in the shell or the sample's `.env` file.
+Container samples use Azure Container Registry remote builds; the deploying identity needs permission to run ACR Tasks.
+Set `docker.remoteBuild` to `false` in `azure.yaml` to build locally with Docker instead.
 
 #### Running the Agent Host
 
@@ -267,7 +273,9 @@ Once you've tested locally, deploy to Microsoft Foundry.
 
 If you already have a Foundry project and the necessary Azure resources provisioned, you can skip the setup steps and proceed directly to deploying the agent.
 
-After running `azd ai agent init -m <agent.manifest.yaml>` and following the prompts to configure your agent, you will have a project ready for deployment.
+Initialize the selected sample with `azd ai agent init -t <azure.yaml> --src .`, adding
+`--model-deployment <deployment-name>` to reuse a model in the existing project. Review the project and model
+configuration before provisioning or deploying.
 
 ### Setting Up a New Foundry Project
 
@@ -281,11 +289,13 @@ Once the project is setup and resources are provisioned, you can deploy the agen
 azd deploy
 ```
 
-> The Foundry hosting infrastructure will inject the following environment variables into your agent at runtime:
+> The Foundry hosting infrastructure injects the following environment variables into your agent at runtime:
 >
 > - `FOUNDRY_PROJECT_ENDPOINT`: The endpoint URL for the Foundry project where the agent is deployed.
-> - `AZURE_AI_MODEL_DEPLOYMENT_NAME`: The azd-managed model deployment name configured by `azd ai agent init`. Sample code prefers `FOUNDRY_MODEL` for local runs and falls back to this hosted value.
 > - `APPLICATIONINSIGHTS_CONNECTION_STRING`: The connection string for Application Insights to enable telemetry for your agent.
+>
+> The sample's `azure.yaml` supplies `AZURE_AI_MODEL_DEPLOYMENT_NAME` from the azd environment. Sample code prefers
+> `FOUNDRY_MODEL` for local runs and falls back to this hosted value.
 
 This will package your agent and deploy it to the Foundry environment, making it accessible through the Foundry project endpoint. Once it's deployed, you can also access the agent through the Foundry UI.
 

@@ -5,8 +5,6 @@
 # To include a file that is excluded by default, use negation: !filename
 
 # azd tooling files
-agent.yaml
-agent.manifest.yaml
 azure.yaml
 .agentignore
 

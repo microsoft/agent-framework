@@ -1,5 +1,9 @@
 .venv
 __pycache__
+.azure
+.git
+.env
+.env.*
 *.pyc
 *.pyo
 *.pyd

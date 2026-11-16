@@ -23,6 +23,9 @@ Set `FOUNDRY_PROJECT_ENDPOINT` and `FOUNDRY_MODEL`, plus either
 `TOOLBOX_ENDPOINT` or `TOOLBOX_NAME`. The Toolbox needs a code-interpreter tool;
 see the [Toolbox sample](../foundry_toolbox/). Authenticate local runs with
 `az login`. Deployed runs use the sandbox's managed identity.
+This sample's `azure.yaml` declares an `agent-tools` toolbox with code interpreter
+and web search and deploys it before the agent. For local runs, that toolbox must
+already exist, or you must provide the endpoint of another compatible toolbox.
 
 `ResponsesHostServer(agent=create_agent, history_source="host_managed")` creates
 fresh clients and a Toolbox MCP connection for each request and closes their

@@ -21,7 +21,7 @@ whether it uses that provider or downstream service storage; the host does not f
 stored requests. In none of these cases is the caller's `response.id` the
 downstream service ID.
 
-Run one entry point at a time. The deployment manifest targets `main.py`; select another script to deploy a different
+Run one entry point at a time. `azure.yaml` targets `main.py`; select another script to deploy a different
 mode. Set `FOUNDRY_PROJECT_ENDPOINT` and `FOUNDRY_MODEL` in `.env`, then run `python main.py`.
 Follow the [parent hosting guide](../../README.md) for local and deployed setup.
 

@@ -5,3 +5,6 @@ __pycache__
 *.pyd
 .Python
 .env
+.env.example
+toolbox.yaml
+scripts
