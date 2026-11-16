@@ -62,7 +62,14 @@ Defenses (in priority order):
   Windows, a timed-out persistent session is closed even if the interrupted
   command emits its completion marker. The next command starts a fresh shell;
   shell-local variables and working-directory changes from that session are lost.
-- **Output truncation** to 64 KiB (head + tail with marker).
+- **Bounded output capture** with independent `max_stdout_bytes` and
+  `max_stderr_bytes` settings, each defaulting to 64 KiB and requiring a positive
+  value. Beginning and end portions are retained while excess bytes
+  are discarded as the streams are read. Capture uses additional bounded
+  read/decoding buffers; truncation notices and UTF-8 replacement can make the
+  returned text larger than the data allowance. This is not a whole-process
+  memory limit. Container memory limits do not cover the agent's host-side
+  output buffers; enforce host resource limits separately.
 - **Audit hook** (`on_command=…`) for SIEM / append-only logs.
 - **Optional command-pattern filter** via `ShellPolicy(denylist=[...],
   allowlist=[...])`. **Empty by default.** This is a UX pre-filter, not a
@@ -95,12 +102,56 @@ Expose this tool to the agent through `shell.as_function()` and handle its
 approval requests with human review. Calling `shell.run()` directly does not
 request approval.
 
+### Output limits
+
+Both `LocalShellTool` and `DockerShellTool` accept separate limits for normal
+output (`stdout`) and error output (`stderr`):
+
+```python
+from agent_framework.tools import DockerShellTool, LocalShellTool
+
+local_shell = LocalShellTool(max_stdout_bytes=16 * 1024, max_stderr_bytes=4 * 1024)
+docker_shell = DockerShellTool(
+    docker_binary="/usr/bin/docker", max_stdout_bytes=16 * 1024, max_stderr_bytes=4 * 1024
+)
+```
+
+These settings limit retained output, not how much a command may produce.
+Persistent sessions keep the existing normal-output interruption threshold of
+four times `max_stdout_bytes`. Changing `max_stderr_bytes` does not change that
+threshold or introduce an error-output interruption rule. Stateless commands
+are not stopped solely because either output allowance is exceeded.
+
 ### Cross-OS
 
 - **Windows**: `pwsh -NoProfile -Command -` (falls back to `powershell.exe`).
 - **Linux / macOS**: `/bin/bash --noprofile --norc` (falls back to `/bin/sh`).
 - Override via the `shell=` constructor argument or the
   `AGENT_FRAMEWORK_SHELL` environment variable.
+- **Full paths required**: `shell=`, `AGENT_FRAMEWORK_SHELL`, and the
+  `docker_binary` of `DockerShellTool` must be full paths, such as
+  `/usr/bin/zsh` or `C:\Program Files\PowerShell\7\pwsh.exe`. On Windows the
+  path must also include the file extension. Short names (`zsh`) and relative
+  paths (`bin/zsh`, `.\pwsh.exe`) are rejected, because they could pick up a
+  file in the current directory. On Windows, wrap a path that contains spaces
+  in double quotes when passing it as a string, for example
+  `"C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo`, or pass `shell=` as a
+  list.
+- **Default shell lookup**: the Windows default (`pwsh.exe`, then
+  `powershell.exe`) is looked up only in the fully qualified entries of
+  `PATH`. The current directory and relative `PATH` entries are never
+  searched.
+- **Shell `PATH`**: before the shell starts, empty and relative entries (such
+  as `.` or `bin`) are removed from its `PATH`, so commands it runs are never
+  looked up in the current directory. On Windows,
+  `NoDefaultCurrentDirectoryInExePath=1` is also set, so `cmd.exe` runs a
+  program from the working directory only when the command gives its relative
+  path (for example `.\tool`). On Linux and macOS, `LocalShellTool` raises
+  `ValueError` if no full directory path is left in `PATH` (for example
+  `clean_env=True` without a `PATH` in `env`), because an empty or missing
+  `PATH` would search the current directory. This can't be turned off.
+- A path, like a `PATH` match, shows only that the file exists, not that it can
+  be trusted, so keep `PATH` and the directories on it protected.
 
 ## `ShellEnvironmentProvider` — context provider
 
@@ -150,6 +201,7 @@ from agent_framework.tools import DockerShellTool
 
 async def main() -> None:
     async with DockerShellTool(
+        docker_binary="/usr/bin/docker",  # full path to the container runtime
         image="mcr.microsoft.com/azurelinux/base/core:3.0",
         approval_mode="never_require",  # container is the boundary
     ) as shell:
@@ -169,8 +221,11 @@ Defaults applied to every container:
 - `--memory 512m`, `--pids-limit 256`, ephemeral `tmpfs /tmp`.
 
 To expose a host directory, pass `host_workdir="/path"` (mounted
-read-only by default; `mount_readonly=False` to allow writes). Swap the
-container runtime with `docker_binary="podman"`.
+read-only by default; `mount_readonly=False` to allow writes).
+`docker_binary` is required and must be the full path to the container
+runtime (for example `docker_binary="/usr/bin/podman"` to use Podman). On
+Windows include the extension, for example
+`C:\Program Files\Docker\Docker\resources\bin\docker.exe`.
 
 Applications that must pass additional Docker options can use
 `unsafe_extra_run_args`. These trusted setup options are appended verbatim
