@@ -28,6 +28,14 @@ def test_create_conversation_rejects_non_string_metadata_values():
         store.create_conversation(metadata={"agent_id": 7})
 
 
+def test_create_conversation_rejects_non_string_metadata_keys():
+    """A metadata key that is not a string is rejected instead of coerced."""
+    store = InMemoryConversationStore()
+
+    with pytest.raises(ConversationMetadataValidationError):
+        store.create_conversation(metadata={1: "first", "1": "second"})  # type: ignore[dict-item]
+
+
 def test_create_conversation_accepts_none_metadata():
     """An explicit ``None`` is normalized to an empty map."""
     store = InMemoryConversationStore()

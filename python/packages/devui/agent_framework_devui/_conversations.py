@@ -71,12 +71,17 @@ def validate_conversation_metadata(metadata: Any) -> dict[str, str]:
         return {}
     if not isinstance(metadata, dict):
         raise ConversationMetadataValidationError("metadata must be an object mapping string keys to string values")
+    invalid_keys = [key for key in metadata if not isinstance(key, str)]
+    if invalid_keys:
+        raise ConversationMetadataValidationError(
+            "metadata keys must be strings; invalid keys: " + ", ".join(sorted(repr(key) for key in invalid_keys))
+        )
     invalid_values = [key for key, value in metadata.items() if not isinstance(value, str)]
     if invalid_values:
         raise ConversationMetadataValidationError(
-            "metadata values must be strings; invalid keys: " + ", ".join(sorted(str(key) for key in invalid_values))
+            "metadata values must be strings; invalid keys: " + ", ".join(sorted(invalid_values))
         )
-    return {str(key): value for key, value in metadata.items()}
+    return dict(metadata)
 
 
 def _stored_metadata(metadata: Any) -> dict[str, str]:
