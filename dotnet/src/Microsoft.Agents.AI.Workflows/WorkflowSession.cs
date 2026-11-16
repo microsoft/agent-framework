@@ -380,6 +380,8 @@ internal sealed class WorkflowSession : AgentSession
     /// </summary>
     private AIContent[] CreateRequestContentForDelivery(ExternalRequest request)
     {
+        ArgumentNullException.ThrowIfNull(request);
+
         // If the request payload is a higher-layer envelope (e.g., a declarative
         // ExternalInputRequest), surface its inner FCC/TARC to the host on the wire.
         if (this.TryGetRequestEnvelope(request, out IExternalRequestEnvelope? envelope))
