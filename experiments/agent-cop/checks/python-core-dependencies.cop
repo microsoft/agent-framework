@@ -1,0 +1,16 @@
+import code
+import python
+
+predicate isFrameworkDistribution(string) =>
+    string:matches('(?i)^agent[-_.]+framework($|[-_.]+)')
+
+predicate isCoreProject(Project) =>
+    Project.Name:matches('(?i)^agent[-_.]+framework[-_.]+core$')
+
+predicate dependsOnFramework(Project) =>
+    Project.References:any(isFrameworkDistribution)
+
+let violations = python.parse().Projects:isCoreProject:dependsOnFramework
+    :toWarning('Core should not require another Agent Framework distribution')
+
+command MAIN = CHECK(violations)

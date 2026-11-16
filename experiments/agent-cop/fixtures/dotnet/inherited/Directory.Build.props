@@ -1,0 +1,5 @@
+<Project>
+  <ItemGroup>
+    <ProjectReference Include="../Provider/Provider.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,18 @@
+import code
+import files
+
+type File : TextFilePosition = { filePath => item.Path, line => 1 }
+
+predicate isProject(File) => File.Extension == '.csproj'
+predicate isReadme(File) => File.Name == 'README.md'
+
+let disk : Filesystem = provider('filesystem')
+let allFiles = disk.Files
+let readmeFolders : [string] = allFiles.Where(isReadme).Select(item.Folder)
+
+predicate isMissingReadme(File) => !(readmeFolders:contains(File.Folder))
+
+let violations = allFiles:isProject:isMissingReadme
+    :toWarning('Sample project folder has no README.md')
+
+command MAIN = CHECK(violations)

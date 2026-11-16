@@ -1,0 +1,4 @@
+[project]
+name = "Agent_Framework_Core"
+version = "1.0.0"
+dependencies = ["Agent_Framework_Foundry>=1"]
