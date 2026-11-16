@@ -577,9 +577,11 @@ internal sealed class WorkflowSession : AgentSession
                         {
                             deliveredResponseIds.Add(externalResponse.RequestId);
                         }
-                        else if (matchedResponseDispatch.Any(response =>
-                                     deliveredResponseIds.Contains(response.RequestId) &&
-                                     response.ConsumerExecutorIds.Contains(executorInvoked.ExecutorId, StringComparer.Ordinal)))
+
+                        // A consumer can handle the wrapped response directly.
+                        if (matchedResponseDispatch.Any(response =>
+                                deliveredResponseIds.Contains(response.RequestId) &&
+                                response.ConsumerExecutorIds.Contains(executorInvoked.ExecutorId, StringComparer.Ordinal)))
                         {
                             matchedConsumerExecutorsInFlight.Add(executorInvoked.ExecutorId);
                         }
