@@ -140,6 +140,54 @@ class TestEnsureData:
         rows = [{"task_id": "v1", "Question": "q", "Final answer": "a", "Level": 1, "file_name": ""}]
         pq.write_table(pa.Table.from_pylist(rows), validation / f"metadata-{index:05d}-of-{total:05d}.parquet")
 
+    def _write_named_shard(self, validation: Path, name: str) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        rows = [{"task_id": "v1", "Question": "q", "Final answer": "a", "Level": 1, "file_name": ""}]
+        pq.write_table(pa.Table.from_pylist(rows), validation / name)
+
+    def test_sharded_family_with_a_dashed_prefix_is_still_counted(self, tmp_path, monkeypatch):
+        """A family whose prefix carries extra name parts must not slip past as unsharded.
+
+        The loader globs every metadata*.parquet file, so
+        metadata-2023-validation-00000-of-00002.parquet belongs to a sharded
+        family even though its prefix has more than one dash separated part.
+        """
+        pytest.importorskip("pyarrow")
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        from agent_framework_lab_gaia.gaia import GAIA
+
+        validation = tmp_path / "2023" / "validation"
+        validation.mkdir(parents=True)
+        self._write_named_shard(validation, "metadata-2023-validation-00000-of-00002.parquet")
+
+        runner = GAIA(data_dir=str(tmp_path))
+        with pytest.raises(RuntimeError, match="HF_TOKEN"):
+            runner._ensure_data()
+
+        self._write_named_shard(validation, "metadata-2023-validation-00001-of-00002.parquet")
+        assert runner._ensure_data() == tmp_path
+
+    def test_corrupt_shard_disqualifies_a_complete_looking_family(self, tmp_path, monkeypatch):
+        """A shard that cannot be read must force the download path.
+
+        The loader skips a shard whose read fails and would run the benchmark
+        over the remaining shards, so a complete looking name is not enough.
+        """
+        pytest.importorskip("pyarrow")
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        from agent_framework_lab_gaia.gaia import GAIA
+
+        validation = tmp_path / "2023" / "validation"
+        validation.mkdir(parents=True)
+        self._write_shard(validation, 0, 2)
+        (validation / "metadata-00001-of-00002.parquet").write_bytes(b"this is not a parquet file")
+
+        runner = GAIA(data_dir=str(tmp_path))
+        with pytest.raises(RuntimeError, match="HF_TOKEN"):
+            runner._ensure_data()
+
     def test_sharded_family_missing_shard_zero_forces_download(self, tmp_path, monkeypatch):
         """A family holding every index except zero must not count as complete."""
         pytest.importorskip("pyarrow")
