@@ -12,6 +12,7 @@ azure.yaml
 .env
 .env.*
 .azure/
+.agent_configs/
 .git/
 
 # Python
@@ -22,6 +23,7 @@ venv/
 *.pyo
 .mypy_cache/
 .pytest_cache/
+.ruff_cache/
 
 # .NET
 bin/

@@ -8,3 +8,7 @@ __pycache__
 *.pyo
 *.pyd
 .Python
+.agent_configs
+venv
+.pytest_cache
+.ruff_cache

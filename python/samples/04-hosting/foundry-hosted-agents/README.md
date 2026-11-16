@@ -124,6 +124,10 @@ Run subsequent `azd` commands from the directory containing the initialized `azu
 [azure.yaml reference](https://learn.microsoft.com/en-us/azure/foundry/agents/concepts/azure-yaml-reference)
 describes the project and agent services.
 
+The templates' `.azdignore` files exclude local environment files, virtual environments, caches, and azd state
+while retaining `.env.example`. The corresponding `.dockerignore` or `.agentignore` files protect the deployment
+package. Review these rules before adding other files containing credentials.
+
 #### Provision Azure Resources
 
 > Review the `ai-project` service before provisioning. A declared model deployment can create resources and incur

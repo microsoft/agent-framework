@@ -8,3 +8,10 @@ __pycache__
 .env.example
 skills
 toolbox.yaml
+.azure
+.agent_configs
+.git
+venv
+.pytest_cache
+.ruff_cache
+.env.*
