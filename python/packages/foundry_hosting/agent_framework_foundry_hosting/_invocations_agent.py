@@ -119,7 +119,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
                 hosted and file-backed storage locally. Default stores expire 30 days after the last write.
             parse_input: Sync or async parser receiving the Starlette `Request` and returning a
                 `ParsedHostedAgentRequest`.
-                Without a parser, accept a JSON object with required `messages` (a string, a serialized MAF
+                Without a parser, accept a JSON object with required `messages` (a string, a serialized Microsoft Agent Framework
                 message or content object, or a list of them) and optional boolean `stream`. Run options
                 are never read from the request by default; return them in `ParsedHostedAgentRequest.options` from a
                 custom parser. Background execution is not supported by the Invocations protocol.

@@ -173,7 +173,7 @@ class ParsedHostedAgentRequest:
     ``background`` are host transport controls and are never passed as run options.
 
     Args:
-        messages: MAF message input for this turn, as accepted by ``agent.run``.
+        messages: Microsoft Agent Framework message input for this turn, as accepted by ``agent.run``.
         options: Run options for this turn, separate from the agent's defaults. The default parsers
             never populate them; a custom parser owns which request values become run options.
         stream: Whether the caller receives a streamed response. ``None`` uses the protocol default:
@@ -325,7 +325,7 @@ class ResponsesRequest:
 
 
 async def response_input_messages(request: ResponsesRequest) -> list[Message]:
-    """Convert only this Responses turn's input items to MAF messages.
+    """Convert only this Responses turn's input items to Microsoft Agent Framework messages.
 
     Use this in a custom ``parse_input`` for agents or legacy message-input workflows.
     It does not load outer history, restore checkpoints, resolve native approval replies,
@@ -544,7 +544,7 @@ def prepare_workflow_kwargs(
 ) -> tuple[WorkflowInvocationKwargs, WorkflowInvocationKwargs]:
     """Separate model options, explicit tool kwargs, and trusted current-call context.
 
-    Agent executors use MAF checkpoint history, not downstream service storage.
+    Agent executors use Microsoft Agent Framework checkpoint history, not downstream service storage.
     Applications keep tool context in ``function_invocation_kwargs``; generation
     options cannot become workflow, agent lifecycle, or storage controls.
     ``Agent`` uses its existing middleware boundary without changing defaults.

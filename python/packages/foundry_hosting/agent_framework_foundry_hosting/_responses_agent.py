@@ -262,7 +262,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         Keyword Args:
             prefix: The URL prefix for the server.
             response_store: Optional response store for caller-facing persistence and history.
-            agent_session_store_provider: Optional provider for MAF agent session storage.
+            agent_session_store_provider: Optional provider for Microsoft Agent Framework agent session storage.
                 Stores the complete native session, including pending approvals, before an
                 approval request is published. If omitted, uses `AgentSessionStoreProvider`.
             allowed_oauth_consent_origins: Optional exact HTTPS origins allowed for OAuth consent links.
@@ -279,12 +279,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                   `HistoryProvider` or fixed downstream continuation default conflicts with this mode.
                 - `"inference_service"`: Send only this request's input. On caller `store=True`, run the inner
                   client with `store=True` and save its issued `service_session_id` in the host's
-                  private MAF session store. The next stored request resumes that provider thread;
+                  private Microsoft Agent Framework session store. The next stored request resumes that provider thread;
                   it must not branch an already-used provider conversation.
                 - `"agent_managed"`: Send only this request's input and preserve the agent's developer-owned
                   storage choice on stored requests. With an `InMemoryHistoryProvider` and
                   `default_options={"store": False}`, the provider loads prior messages from
-                  the host-persisted MAF `AgentSession`. With `default_options={"store": True}`,
+                  the host-persisted Microsoft Agent Framework `AgentSession`. With `default_options={"store": True}`,
                   the downstream service retains history instead.
 
                 For example, after a stored response to "My name is Ada", a stored follow-up
@@ -1133,7 +1133,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
 
             if provider_background:
                 if session_storage is None or not isinstance(agent, RawAgent):
-                    raise RuntimeError("Provider background requires a stored MAF agent session.")
+                    raise RuntimeError("Provider background requires a stored Microsoft Agent Framework agent session.")
                 output_count = _hosted_internal_metadata(response_event_stream).get(
                     _HOSTED_PROVIDER_OUTPUT_COUNT_KEY, 0
                 )
