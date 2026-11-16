@@ -3,9 +3,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
-using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -37,9 +35,7 @@ internal sealed class InvokeMcpToolExecutor(
     private const string LegacyApprovalSnapshotStateKey = "_approvalSnapshot";
     private const string ListToolsToolName = "tools/list";
 
-    private static readonly byte[] s_processHeaderFingerprintKey = CreateProcessHeaderFingerprintKey();
-
-    private readonly byte[] _approvalHeaderFingerprintKey = (byte[])(approvalHeaderFingerprintKey ?? s_processHeaderFingerprintKey).Clone();
+    private readonly McpApprovalFingerprinter _approvalFingerprinter = new(approvalHeaderFingerprintKey);
 
     /// <summary>
     /// Snapshots of evaluated parameters captured at approval-request time, keyed by
@@ -206,16 +202,16 @@ internal sealed class InvokeMcpToolExecutor(
             }
 
             // A different key cannot authenticate the checkpoint's fingerprint; require the host to restore the original key.
-            byte[] currentKeyId = this.ComputeHeaderFingerprint(approvalResponse.RequestId, headers: null, keyIdentifier: true);
-            if (!FixedTimeEquals(snapshot.HeaderFingerprintKeyId, currentKeyId))
+            byte[] currentKeyId = this._approvalFingerprinter.ComputeHeaderFingerprint(this.Id, approvalResponse.RequestId, headers: null, keyIdentifier: true);
+            if (!McpApprovalFingerprinter.FixedTimeEquals(snapshot.HeaderFingerprintKeyId, currentKeyId))
             {
                 // Do not continue when the original key cannot authenticate this checkpoint.
                 throw this.Exception("The MCP approval header fingerprint key is missing or has changed. Restore the original key to resume the approval.");
             }
 
             headers = this.GetHeaders();
-            byte[] currentFingerprint = this.ComputeHeaderFingerprint(approvalResponse.RequestId, headers, keyIdentifier: false);
-            if (!FixedTimeEquals(snapshot.HeaderFingerprint, currentFingerprint))
+            byte[] currentFingerprint = this._approvalFingerprinter.ComputeHeaderFingerprint(this.Id, approvalResponse.RequestId, headers, keyIdentifier: false);
+            if (!McpApprovalFingerprinter.FixedTimeEquals(snapshot.HeaderFingerprint, currentFingerprint))
             {
                 // Changed transport credentials invalidate the old consent, so request approval again.
                 this.RemoveApprovalSnapshot(approvalResponse.RequestId);
@@ -401,8 +397,8 @@ internal sealed class InvokeMcpToolExecutor(
         {
             ConnectionNameValidated = true,
             RequiresHeaderReapprovalAfterRestore = requiresHeaderFingerprint,
-            HeaderFingerprintKeyId = requiresHeaderFingerprint ? this.ComputeHeaderFingerprint(requestId, headers: null, keyIdentifier: true) : null,
-            HeaderFingerprint = requiresHeaderFingerprint ? this.ComputeHeaderFingerprint(requestId, headers, keyIdentifier: false) : null,
+            HeaderFingerprintKeyId = requiresHeaderFingerprint ? this._approvalFingerprinter.ComputeHeaderFingerprint(this.Id, requestId, headers: null, keyIdentifier: true) : null,
+            HeaderFingerprint = requiresHeaderFingerprint ? this._approvalFingerprinter.ComputeHeaderFingerprint(this.Id, requestId, headers, keyIdentifier: false) : null,
             AutoSend = autoSend,
             ToolDefinitionFingerprint = toolDefinitionFingerprint,
             ToolDefinitionJson = toolDefinitionJson,
@@ -452,72 +448,6 @@ internal sealed class InvokeMcpToolExecutor(
     {
         this._approvalSnapshots.TryRemove(requestId, out _);
         this._approvalHeaderSnapshots.TryRemove(requestId, out _);
-    }
-
-    private static byte[] CreateProcessHeaderFingerprintKey()
-    {
-        // The default supports restores within this process; hosts can provide a stable key for cross-process restores.
-        byte[] key = new byte[32];
-        using RandomNumberGenerator random = RandomNumberGenerator.Create();
-        random.GetBytes(key);
-        return key;
-    }
-
-    private static bool FixedTimeEquals(byte[] left, byte[] right)
-    {
-        if (left.Length != right.Length)
-        {
-            return false;
-        }
-
-        // Compare every byte so a matching prefix does not shorten the comparison.
-        int difference = 0;
-        for (int index = 0; index < left.Length; index++)
-        {
-            difference |= left[index] ^ right[index];
-        }
-
-        return difference == 0;
-    }
-
-    private byte[] ComputeHeaderFingerprint(string requestId, Dictionary<string, string>? headers, bool keyIdentifier)
-    {
-        // Bind the digest to this request and normalize header names and ordering for stable comparisons.
-        using MemoryStream stream = new();
-        using (Utf8JsonWriter writer = new(stream))
-        {
-            writer.WriteStartArray();
-            writer.WriteStringValue(keyIdentifier ? "mcp-header-fingerprint-key-v1" : "mcp-header-fingerprint-v1");
-            writer.WriteStringValue(this.Id);
-            writer.WriteStringValue(requestId);
-            if (!keyIdentifier)
-            {
-                if (headers is null)
-                {
-                    writer.WriteNullValue();
-                }
-                else
-                {
-                    writer.WriteStartArray();
-                    foreach (KeyValuePair<string, string> header in headers
-                        .OrderBy(header => header.Key, StringComparer.OrdinalIgnoreCase)
-                        .ThenBy(header => header.Key, StringComparer.Ordinal))
-                    {
-                        writer.WriteStartArray();
-                        writer.WriteStringValue(header.Key.ToUpperInvariant());
-                        writer.WriteStringValue(header.Value);
-                        writer.WriteEndArray();
-                    }
-
-                    writer.WriteEndArray();
-                }
-            }
-
-            writer.WriteEndArray();
-        }
-
-        using HMACSHA256 hmac = new(this._approvalHeaderFingerprintKey);
-        return hmac.ComputeHash(stream.ToArray());
     }
 
     private async ValueTask<ToolDefinitionSnapshot> GetToolDefinitionSnapshotAsync(
@@ -577,7 +507,7 @@ internal sealed class InvokeMcpToolExecutor(
                         throw this.Exception($"The MCP server returned an invalid input schema for tool '{toolName}'.");
                     }
 
-                    matchingTool = new ToolDefinitionSnapshot(ComputeToolDefinitionFingerprint(tool), tool.GetRawText());
+                    matchingTool = new ToolDefinitionSnapshot(McpApprovalFingerprinter.ComputeToolDefinitionFingerprint(tool), tool.GetRawText());
                 }
             }
         }
@@ -593,55 +523,6 @@ internal sealed class InvokeMcpToolExecutor(
         }
 
         return matchingTool;
-    }
-
-    private static string ComputeToolDefinitionFingerprint(JsonElement tool)
-    {
-        // Include the complete published definition so changes to annotations and other metadata invalidate approval.
-        using MemoryStream stream = new();
-        using (Utf8JsonWriter writer = new(stream))
-        {
-            WriteCanonicalJson(writer, tool);
-        }
-
-#if NET
-        return Convert.ToHexString(SHA256.HashData(stream.ToArray()));
-#else
-        using SHA256 sha256 = SHA256.Create();
-        return BitConverter.ToString(sha256.ComputeHash(stream.ToArray())).Replace("-", string.Empty);
-#endif
-    }
-
-    private static void WriteCanonicalJson(Utf8JsonWriter writer, JsonElement value)
-    {
-        switch (value.ValueKind)
-        {
-            case JsonValueKind.Object:
-                // Object property order is immaterial, while array order remains part of the definition.
-                writer.WriteStartObject();
-                foreach (JsonProperty property in value.EnumerateObject().OrderBy(property => property.Name, StringComparer.Ordinal))
-                {
-                    writer.WritePropertyName(property.Name);
-                    WriteCanonicalJson(writer, property.Value);
-                }
-
-                writer.WriteEndObject();
-                break;
-
-            case JsonValueKind.Array:
-                writer.WriteStartArray();
-                foreach (JsonElement element in value.EnumerateArray())
-                {
-                    WriteCanonicalJson(writer, element);
-                }
-
-                writer.WriteEndArray();
-                break;
-
-            default:
-                value.WriteTo(writer);
-                break;
-        }
     }
 
     private async ValueTask ProcessResultAsync(
