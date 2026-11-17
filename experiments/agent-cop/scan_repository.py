@@ -1,11 +1,12 @@
 # Copyright (c) Microsoft. All rights reserved.
 # ruff: file-ignore[implicit-namespace-package] - standalone experiment script, not an importable package.
 
-r"""Run Cop's built-in C# and Python packages against a clean Agent Framework snapshot.
+r"""Run Cop's built-in packages and the MAF rule programs against a clean Agent Framework snapshot.
 
-The snapshot is exported with ``git archive`` into a temporary directory under this
-experiment, so Cop never writes into the working checkout. Two Cop defects are worked
-around so the Python packages can complete:
+The MAF programs under ``rules/`` are read from this checkout, so they can be evaluated
+against any exported commit. The snapshot is exported with ``git archive`` into a
+temporary directory under this experiment, so Cop never writes into the working
+checkout. Two Cop defects are worked around so the Python packages can complete:
 
 * ``# type: ignore`` comments crash Cop's Python worker, so the marker is rewritten to
   ``# type- ignore`` in the copy. Line numbers are preserved.
@@ -26,11 +27,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 REPOSITORY = ROOT.parent.parent
-PACKAGES = {
-    "csharp-checks": "dotnet/src",
-    "csharp-library-checks": "dotnet/src",
-    "python-checks": "python/packages",
-    "python-library-checks": "python/packages",
+RULES = ROOT / "rules"
+# Name -> (built-in package name or .cop program path, target inside the snapshot).
+PACKAGES: dict[str, tuple[str | Path, str]] = {
+    "csharp-checks": ("csharp-checks", "dotnet/src"),
+    "csharp-library-checks": ("csharp-library-checks", "dotnet/src"),
+    "python-checks": ("python-checks", "python/packages"),
+    "python-library-checks": ("python-library-checks", "python/packages"),
+    "maf-csharp-profile": (RULES / "csharp-profile" / "maf-csharp-profile.cop", "dotnet/src"),
+    "maf-csharp-rules": (RULES / "csharp-rules" / "maf-csharp-rules.cop", "dotnet"),
+    "maf-python-rules": (RULES / "python-rules" / "maf-python-rules.cop", "python/packages"),
 }
 FINDING = re.compile(r"^(?P<path>.+?)\((?P<line>\d+)\): \w+: (?P<text>.*?)(?: \[(?P<rule>[^\]]+)\])?$")
 TYPE_IGNORE = re.compile(r"#(\s*)type:(\s*)ignore")
@@ -95,19 +101,27 @@ def main() -> None:
     parser.add_argument("output", type=Path, help="directory that receives JSON findings and summary.json")
     parser.add_argument("--commit", default="HEAD", help="commit to export (default: HEAD)")
     parser.add_argument("--cop", default=os.environ.get("COP_EXE", "cop"), help="Cop executable")
+    parser.add_argument(
+        "--package",
+        action="append",
+        choices=list(PACKAGES),
+        help="package or MAF program to run; repeat to select several (default: all)",
+    )
     arguments = parser.parse_args()
+    selected = arguments.package or list(PACKAGES)
     arguments.output.mkdir(parents=True, exist_ok=True)
 
-    packages: dict[str, object] = {}
+    packages: dict[str, dict[str, object]] = {}
     summary: dict[str, object] = {"commit": arguments.commit, "packages": packages}
     with tempfile.TemporaryDirectory(prefix="agent-cop-scan-", dir=ROOT) as temporary:
         snapshot = Path(temporary) / "snapshot"
         _export_snapshot(arguments.commit, snapshot)
         summary["python_unscanned"] = _prepare_python(snapshot)
-        for package, target in PACKAGES.items():
+        for package in selected:
+            program, target = PACKAGES[package]
             started = time.perf_counter()
             result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - arguments are fixed package names and caller paths
-                [arguments.cop, "run", package, "-t", str(snapshot / target), "-f", "json"],
+                [arguments.cop, "run", str(program), "-t", str(snapshot / target), "-f", "json"],
                 capture_output=True,
                 check=False,
                 text=True,
@@ -128,6 +142,10 @@ def main() -> None:
             }
             print(f"{package}: exit {result.returncode}, {len(findings)} findings, {elapsed}s")  # ruff: ignore[print]
     (arguments.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    failed = [name for name, result in packages.items() if result["exit_code"] not in {0, 1}]
+    if failed:
+        # Cop exits 1 for findings and 2 for errors; report errors instead of hiding them in summary.json.
+        print(f"WARNING: Cop errored for {', '.join(failed)}; see the matching .stderr.txt files.")  # ruff: ignore[print]
 
 
 if __name__ == "__main__":
