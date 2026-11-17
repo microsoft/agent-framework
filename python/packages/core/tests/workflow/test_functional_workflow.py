@@ -2651,13 +2651,15 @@ class TestAsAgent:
 class TestConcurrencyGuard:
     @pytest.mark.parametrize("as_agent", [False, True])
     @pytest.mark.parametrize("cancel", [False, True])
-    async def test_close_racing_active_pull_preserves_guard(self, as_agent: bool, cancel: bool):
+    @pytest.mark.parametrize("finalize", [False, True])
+    async def test_close_racing_active_pull_preserves_guard(self, as_agent: bool, cancel: bool, finalize: bool):
         started = asyncio.Event()
         release = asyncio.Event()
         stopped = asyncio.Event()
         calls: list[int] = []
+        storage = InMemoryCheckpointStorage()
 
-        @built_workflow
+        @built_workflow(checkpoint_storage=storage)
         async def wf(value: int) -> str:
             calls.append(value)
             if value == 1:
@@ -2686,6 +2688,12 @@ class TestConcurrencyGuard:
                 await runner.run(2)
             assert calls == [1]
 
+            if finalize:
+                with pytest.raises(RuntimeError, match="already running"):
+                    await stream.get_final_response()
+                with pytest.raises(RuntimeError, match="Workflow is already running"):
+                    await runner.run(2)
+
             if cancel:
                 pull.cancel()
                 with pytest.raises(asyncio.CancelledError):
@@ -2695,8 +2703,19 @@ class TestConcurrencyGuard:
                 await asyncio.wait_for(pull, timeout=5)
             assert stopped.is_set()
 
-            # Retry close after the pending pull settles, without draining the stream.
-            await stream.close()
+            if finalize:
+                result = await stream.get_final_response()
+                if not cancel:
+                    if isinstance(result, WorkflowRunResult):
+                        assert result.get_outputs() == ["result: 1"]
+                        assert result.get_final_state() == WorkflowRunState.IDLE
+                    else:
+                        assert result.text == "result: 1"
+                    # Finalization must finish the run, including work after the output yield.
+                    assert len(await storage.list_checkpoints(workflow_name=wf.name)) == 1
+            else:
+                # Retry close after the pending pull settles, without draining the stream.
+                await stream.close()
             await runner.run(2)
             assert calls == [1, 2]
 

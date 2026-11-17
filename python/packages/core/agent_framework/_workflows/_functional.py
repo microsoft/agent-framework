@@ -2070,7 +2070,7 @@ class FunctionalWorkflow:
                 released = True
                 self._is_running = False
 
-        async def run_guarded() -> AsyncGenerator[WorkflowEvent[Any], None]:
+        async def run_guarded() -> AsyncGenerator[WorkflowEvent[Any]]:
             try:
                 async with aclosing(
                     self._run_core(
@@ -2161,7 +2161,7 @@ class FunctionalWorkflow:
         checkpoint_storage: CheckpointStorage | None = None,
         streaming: bool = False,
         **kwargs: Any,
-    ) -> AsyncGenerator[WorkflowEvent[Any], None]:
+    ) -> AsyncGenerator[WorkflowEvent[Any]]:
         storage = checkpoint_storage or self._checkpoint_storage
         dependencies = self._discover_workflow_dependencies(self._func)
         step_wrappers, _ = dependencies
