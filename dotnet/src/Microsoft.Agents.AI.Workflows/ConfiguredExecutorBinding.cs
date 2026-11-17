@@ -21,14 +21,16 @@ internal record ConfiguredExecutorBinding(Configured<Executor> ConfiguredExecuto
         if (this.ConfiguredExecutor.Raw is IResettableExecutor resettable)
         {
             await resettable.ResetAsync().ConfigureAwait(false);
+            return true;
         }
 
         return false;
     }
 
     /// <inheritdoc/>
-    public override bool SupportsConcurrentSharedExecution => true;
+    public override bool SupportsConcurrentSharedExecution =>
+        this.ConfiguredExecutor.Raw is not Executor executor || executor.IsCrossRunShareable;
 
     /// <inheritdoc/>
-    public override bool SupportsResetting => false;
+    public override bool SupportsResetting => this.ConfiguredExecutor.Raw is IResettableExecutor;
 }
