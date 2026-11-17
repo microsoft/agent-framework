@@ -11,7 +11,7 @@ import tempfile
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from agent_framework import AgentResponseUpdate, Content
@@ -635,6 +635,70 @@ def test_streaming_response_does_not_hardcode_acao_header():
         )
 
 
+def test_streaming_response_omits_connection_specific_header(monkeypatch: pytest.MonkeyPatch):
+    """A streaming /v1/responses must not set a connection-specific Connection header.
+
+    RFC 9113 section 8.2.2 forbids connection-specific header fields such as
+    `Connection: keep-alive` in HTTP/2 and HTTP/3. Persistent connections are the
+    default in HTTP/1.1, and transport-level connection headers are managed by
+    the ASGI server. The endpoint must omit the Connection header while preserving
+    Cache-Control and X-Response-ID.
+    """
+    server = _server_with_mock_agent(auth_token="s3cret")
+    mock_executor = MagicMock()
+    mock_executor.get_entity_info.return_value = MagicMock(name="Mock", type="agent")
+    monkeypatch.setattr(server, "_ensure_executor", AsyncMock(return_value=mock_executor))
+
+    async def _dummy_stream(executor: Any, request: Any, response_id: str) -> AsyncGenerator[str]:
+        yield "data: {}\n\n"
+
+    monkeypatch.setattr(server, "_stream_with_cancellation", _dummy_stream)
+    app = server.get_app()
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.post(
+            "/v1/responses",
+            json={"metadata": {"entity_id": "mock"}, "input": "hello", "stream": True},
+            headers={"Authorization": "Bearer s3cret"},
+        )
+
+        assert response.status_code == 200
+        assert "text/event-stream" in response.headers.get("content-type", "")
+        assert "connection" not in {k.lower() for k in response.headers}, (
+            "Streaming response includes connection-specific 'Connection' header"
+        )
+        assert response.headers.get("cache-control") == "no-cache"
+        assert "x-response-id" in {k.lower() for k in response.headers}
+
+
+def test_streaming_response_openai_proxy_mode_omits_connection_specific_header(monkeypatch: pytest.MonkeyPatch):
+    """A streaming /v1/responses in OpenAI proxy mode must not set Connection: keep-alive."""
+    server = _server_with_mock_agent(auth_token="s3cret")
+    mock_openai_executor = MagicMock()
+    mock_openai_executor.is_configured = True
+    monkeypatch.setattr(server, "_ensure_openai_executor", AsyncMock(return_value=mock_openai_executor))
+
+    async def _dummy_stream(executor: Any, request: Any) -> AsyncGenerator[str]:
+        yield "data: {}\n\n"
+
+    monkeypatch.setattr(server, "_stream_openai_execution", _dummy_stream)
+    app = server.get_app()
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.post(
+            "/v1/responses",
+            json={"metadata": {"entity_id": "mock"}, "input": "hello", "stream": True},
+            headers={"Authorization": "Bearer s3cret", "X-Proxy-Backend": "openai"},
+        )
+
+        assert response.status_code == 200
+        assert "text/event-stream" in response.headers.get("content-type", "")
+        assert "connection" not in {k.lower() for k in response.headers}, (
+            "Streaming response in OpenAI proxy mode includes connection-specific 'Connection' header"
+        )
+        assert response.headers.get("cache-control") == "no-cache"
+
+
 def test_unsupported_conversation_item_content_returns_client_error():
     """Posting an item whose content parts are all unsupported is a client error on an
     existing conversation; 404 stays reserved for a missing conversation."""
@@ -727,6 +791,99 @@ def test_cors_default_does_not_allow_arbitrary_origin_even_on_localhost():
             "*",
             "https://evil.example",
         )
+
+
+def _assert_anti_framing_headers(response: Any) -> None:
+    assert response.headers.get("content-security-policy") == "frame-ancestors 'none'"
+    assert response.headers.get("x-frame-options") == "DENY"
+
+
+def test_responses_forbid_framing_with_auth():
+    """Every DevUI response must stop other sites from embedding DevUI in an iframe (clickjacking).
+
+    This includes the UI shell, assets, and responses rejected by auth or Host validation.
+    """
+    server = _server_with_mock_agent(host="127.0.0.1", auth_token="s3cret")
+    app = server.get_app()
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        shell = client.get("/")
+        assert shell.status_code == 200
+        _assert_anti_framing_headers(shell)
+
+        asset = client.get("/assets/index.js")
+        assert asset.status_code == 200
+        _assert_anti_framing_headers(asset)
+
+        missing_asset = client.get("/assets/does-not-exist.js")
+        assert missing_asset.status_code == 404
+        _assert_anti_framing_headers(missing_asset)
+
+        health = client.get("/health")
+        assert health.status_code == 200
+        _assert_anti_framing_headers(health)
+
+        unauthenticated = client.get("/v1/entities")
+        assert unauthenticated.status_code == 401
+        _assert_anti_framing_headers(unauthenticated)
+
+        authenticated = client.get("/v1/entities", headers={"Authorization": "Bearer s3cret"})
+        assert authenticated.status_code == 200
+        _assert_anti_framing_headers(authenticated)
+
+        bad_host = client.get("/", headers={"Host": "attacker.example"})
+        assert bad_host.status_code == 400
+        _assert_anti_framing_headers(bad_host)
+
+
+def test_responses_forbid_framing_without_auth(monkeypatch):
+    """Anti-framing headers are applied even when auth is disabled."""
+    monkeypatch.delenv("DEVUI_AUTH_TOKEN", raising=False)
+    server = _server_with_mock_agent(host="127.0.0.1", auth_enabled=False)
+    app = server.get_app()
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        shell = client.get("/")
+        assert shell.status_code == 200
+        _assert_anti_framing_headers(shell)
+
+        entities = client.get("/v1/entities")
+        assert entities.status_code == 200
+        _assert_anti_framing_headers(entities)
+
+
+def test_anti_framing_keeps_existing_content_security_policy(monkeypatch):
+    """A CSP set by a route is kept, and the anti-framing policy is added once next to it."""
+    monkeypatch.delenv("DEVUI_AUTH_TOKEN", raising=False)
+    server = _server_with_mock_agent(host="127.0.0.1", auth_enabled=False)
+    app = server.get_app()
+
+    from fastapi.responses import PlainTextResponse
+    from starlette.routing import Route
+
+    def own_policy(request: Any) -> PlainTextResponse:
+        return PlainTextResponse("ok", headers={"Content-Security-Policy": "default-src 'self'"})
+
+    def same_policy(request: Any) -> PlainTextResponse:
+        return PlainTextResponse("ok", headers={"Content-Security-Policy": "frame-ancestors 'none'"})
+
+    # Insert ahead of the UI mount at "/", which would otherwise match first.
+    app.router.routes.insert(0, Route("/custom-policy", own_policy))
+    app.router.routes.insert(0, Route("/same-policy", same_policy))
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        custom = client.get("/custom-policy")
+        assert custom.status_code == 200
+        assert custom.headers.get_list("content-security-policy") == [
+            "default-src 'self'",
+            "frame-ancestors 'none'",
+        ]
+        assert custom.headers.get("x-frame-options") == "DENY"
+
+        same = client.get("/same-policy")
+        assert same.status_code == 200
+        assert same.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+        assert same.headers.get("x-frame-options") == "DENY"
 
 
 def test_devserver_requires_auth_by_default(monkeypatch):
