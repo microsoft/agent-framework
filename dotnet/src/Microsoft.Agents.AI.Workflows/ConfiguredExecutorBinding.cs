@@ -7,11 +7,11 @@ using Microsoft.Shared.Diagnostics;
 namespace Microsoft.Agents.AI.Workflows;
 
 // TODO: Unwrap the Configured object, just like for SubworkflowBinding
-internal record ConfiguredExecutorBinding(Configured<Executor> ConfiguredExecutor, Type ExecutorType)
+internal record ConfiguredExecutorBinding(Configured<Executor> ConfiguredExecutor, Type ExecutorType, object? RawValueOverride = null)
     : ExecutorBinding(Throw.IfNull(ConfiguredExecutor).Id,
                            ConfiguredExecutor.BoundFactoryAsync,
                            ExecutorType,
-                           ConfiguredExecutor.Raw)
+                           RawValueOverride ?? ConfiguredExecutor.Raw)
 {
     /// <inheritdoc/>
     public override bool IsSharedInstance { get; } = ConfiguredExecutor.Raw is Executor;

@@ -138,6 +138,82 @@ public sealed class WorkflowExecutorStateTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task FunctionBinding_RequiresResetSupportForReuseAsync(bool returnsOutput)
+    {
+        // Arrange
+        List<string> messages = [];
+        ExecutorBinding binding = CreateFunctionBinding(returnsOutput, threadsafe: false, messages.Add);
+        Workflow workflow = new WorkflowBuilder(binding).Build();
+        await using (Run first = await InProcessExecution.RunAsync(workflow, "first"))
+        {
+        }
+
+        // Act
+        async Task reuseAsync()
+        {
+            await using Run second = await InProcessExecution.RunAsync(workflow, "second");
+        }
+
+        // Assert
+        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(reuseAsync);
+        Assert.Contains("Cannot reuse Workflow", exception.Message);
+        Assert.Equal(["first"], messages);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task FunctionBinding_ConcurrentExecutionHonorsSharingDeclarationAsync(bool returnsOutput, bool threadsafe)
+    {
+        // Arrange
+        int invocations = 0;
+        ExecutorBinding binding = CreateFunctionBinding(
+            returnsOutput, threadsafe, _ => Interlocked.Increment(ref invocations));
+        Workflow workflow = new WorkflowBuilder(binding).Build();
+
+        // Act
+        async Task runAsync()
+        {
+            await using Run run = await InProcessExecution.Concurrent.RunAsync(workflow, "value");
+        }
+
+        // Assert
+        if (threadsafe)
+        {
+            await Task.WhenAll(runAsync(), runAsync());
+            Assert.Equal(2, invocations);
+        }
+        else
+        {
+            InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(runAsync);
+            Assert.Contains("not supporting concurrent: function", exception.Message);
+            Assert.Equal(0, invocations);
+        }
+    }
+
+    [Fact]
+    public async Task FactoryBinding_CreatesNewExecutorForEachSessionAsync()
+    {
+        // Arrange
+        Func<string, string, ValueTask<BufferedMessagesExecutor>> factory = (_, _) => new(new BufferedMessagesExecutor());
+        AIAgent agent = new WorkflowBuilder(factory.BindExecutor("buffer")).Build().AsAIAgent();
+        AgentSession firstSession = await agent.CreateSessionAsync();
+        AgentSession secondSession = await agent.CreateSessionAsync();
+
+        // Act
+        AgentResponse first = await agent.RunAsync("first", firstSession);
+        AgentResponse second = await agent.RunAsync("second", secondSession);
+
+        // Assert
+        Assert.Equal("first", first.Text);
+        Assert.Equal("second", second.Text);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task HostedSharedExecutor_RequiresResetSupportBetweenSessionsAsync(bool streaming)
     {
         // Arrange
@@ -312,6 +388,21 @@ public sealed class WorkflowExecutorStateTests
         // Assert
         Assert.Equal("second", second.Text);
         Assert.Equal("next", resumedSecond.Text);
+    }
+
+    private static ExecutorBinding CreateFunctionBinding(bool returnsOutput, bool threadsafe, Action<string> onMessage)
+    {
+        if (returnsOutput)
+        {
+            Func<string, string> handler = message =>
+            {
+                onMessage(message);
+                return message;
+            };
+            return handler.BindAsExecutor("function", threadsafe: threadsafe);
+        }
+
+        return onMessage.BindAsExecutor("function", threadsafe: threadsafe);
     }
 
     private sealed class ResetTrackingExecutor() : Executor("reset"), IResettableExecutor
