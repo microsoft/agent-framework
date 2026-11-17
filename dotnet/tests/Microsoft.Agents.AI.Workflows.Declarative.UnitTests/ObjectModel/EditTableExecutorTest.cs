@@ -24,9 +24,11 @@ namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.ObjectModel;
 public sealed class EditTableExecutorTest(ITestOutputHelper output) : WorkflowActionExecutorTest(output)
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task RemoveWithUnsetResultPreservesSensitivityAfterRestoreAsync(bool snapshot)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task RemoveWithUnsetResultPreservesSensitivityAfterRestoreAsync(bool snapshot, bool clearScope)
     {
         // Arrange
         EditTable model = this.CreateModel(
@@ -48,6 +50,8 @@ public sealed class EditTableExecutorTest(ITestOutputHelper output) : WorkflowAc
             }
         }
         Assert.True(checkpoints.Count >= 4);
+        SensitivityLevel expectedSensitivity = clearScope ? SensitivityLevel.None : SensitivityLevel.Sensitive;
+        Assert.Equal(expectedSensitivity, firstState.GetSensitivity("Result"));
         WorkflowFormulaState restoredState = new(RecalcEngineFactory.Create());
 
         // Act
@@ -59,7 +63,8 @@ public sealed class EditTableExecutorTest(ITestOutputHelper output) : WorkflowAc
         }
 
         // Assert
-        Assert.Equal(SensitivityLevel.Sensitive, restoredState.GetSensitivity("Result"));
+        Assert.Equal(expectedSensitivity, restoredState.GetSensitivity("Result"));
+        Assert.Equal(expectedSensitivity, restoredState.GetScopeSensitivity(VariableScopeNames.Local));
         Assert.IsType<BlankValue>(restoredState.Get("Result"));
         Assert.DoesNotContain("Result", restoredState.Keys(VariableScopeNames.Local));
 
@@ -78,7 +83,23 @@ public sealed class EditTableExecutorTest(ITestOutputHelper output) : WorkflowAc
                 }
                 Assert.DoesNotContain("Result", await context.ReadStateKeysAsync(VariableScopeNames.Local, cancellationToken));
             });
-            return new WorkflowBuilder(root).AddEdge(root, initialize).AddEdge(initialize, remove).AddEdge(remove, inspect).Build();
+            WorkflowBuilder builder = new WorkflowBuilder(root).AddEdge(root, initialize).AddEdge(initialize, remove);
+            if (clearScope)
+            {
+                ClearAllVariables clearModel = AssignParent<ClearAllVariables>(new ClearAllVariables.Builder
+                {
+                    Id = "clear",
+                    Variables = EnumExpression<VariablesToClearWrapper>.Literal(
+                        VariablesToClearWrapper.Get(VariablesToClear.ConversationScopedVariables)),
+                });
+                ClearAllVariablesExecutor clear = new(clearModel, state);
+                builder.AddEdge(remove, clear).AddEdge(clear, inspect);
+            }
+            else
+            {
+                builder.AddEdge(remove, inspect);
+            }
+            return builder.Build();
         }
     }
 

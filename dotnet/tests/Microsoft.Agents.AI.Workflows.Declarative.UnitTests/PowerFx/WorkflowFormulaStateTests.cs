@@ -223,6 +223,61 @@ public class WorkflowFormulaStateTests
     }
 
     [Theory]
+    [InlineData(VariableScopeNames.Local, false)]
+    [InlineData(VariableScopeNames.Topic, false)]
+    [InlineData(VariableScopeNames.Global, false)]
+    [InlineData(VariableScopeNames.Local, true)]
+    [InlineData(VariableScopeNames.Topic, true)]
+    [InlineData(VariableScopeNames.Global, true)]
+    public async Task ClearScopeAsync_ClearsSensitivityOnlyEntriesAsync(string scope, bool snapshot)
+    {
+        // Arrange
+        string canonicalScope = WorkflowFormulaState.GetScopeName(scope);
+        string otherScope = string.Equals(canonicalScope, VariableScopeNames.Local, StringComparison.Ordinal)
+            ? VariableScopeNames.Global : VariableScopeNames.Local;
+        Dictionary<(string? Scope, string Key), PortableValue> values = new()
+        {
+            [(VariableScopeNames.Topic, "Result")] = new("native"),
+        };
+        Dictionary<(string? Scope, string Key), SensitivityLevel> sensitivities = [];
+        Mock<IWorkflowContext> source = CreateStateContext(values, sensitivities);
+        DeclarativeWorkflowContext context = new(source.Object, this.State);
+        foreach (string targetScope in new[] { canonicalScope, otherScope })
+        {
+            this.State.SetSensitivity("Result", targetScope, SensitivityLevel.Sensitive);
+            await WorkflowFormulaState.QueueSensitivityUpdateAsync(source.Object, "Result", targetScope,
+                SensitivityLevel.Sensitive, delete: false, CancellationToken.None);
+        }
+        await context.QueueStateUpdateAsync("Existing", "value", scope, SensitivityLevel.Sensitive);
+
+        // Act
+        await context.QueueClearScopeAsync(scope);
+        WorkflowFormulaState restored = new(RecalcEngineFactory.Create());
+        if (snapshot)
+        {
+            await restored.RestoreSnapshotAsync(source.Object, CancellationToken.None);
+        }
+        else
+        {
+            await restored.RestoreCheckpointAsync(source.Object, CancellationToken.None);
+        }
+
+        // Assert
+        Assert.Equal(SensitivityLevel.None, this.State.GetSensitivity("Result", scope));
+        Assert.Equal(SensitivityLevel.None, this.State.GetScopeSensitivity(scope));
+        Assert.Equal(SensitivityLevel.None, restored.GetSensitivity("Result", scope));
+        Assert.Equal(SensitivityLevel.None, restored.GetScopeSensitivity(scope));
+        Assert.DoesNotContain("Result", this.State.Keys(scope));
+        Assert.DoesNotContain("Result", restored.Keys(scope));
+        Assert.False(values.ContainsKey((canonicalScope, "Result")));
+        Assert.IsType<BlankValue>(restored.Get("Existing", scope));
+        Assert.Equal(SensitivityLevel.Sensitive, restored.GetSensitivity("Result", otherScope));
+        Assert.Equal("native", values[(VariableScopeNames.Topic, "Result")].As<string>());
+        source.Verify(c => c.QueueStateUpdateAsync(
+            "Result", It.IsAny<UnassignedValue>(), canonicalScope, It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task RestoreAsync_FiltersSensitivityOnlyEnvironmentEntriesAsync(bool snapshot)

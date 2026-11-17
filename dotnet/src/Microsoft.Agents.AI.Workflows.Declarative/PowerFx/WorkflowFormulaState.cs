@@ -60,6 +60,8 @@ internal sealed class WorkflowFormulaState
 
     public IEnumerable<string> Keys(string scopeName) => this.GetScope(scopeName).Keys;
 
+    public IEnumerable<string> SensitivityKeys(string scopeName) => this.GetScope(scopeName).Sensitivities.Keys;
+
     public FormulaValue Get(string variableName, string? scopeName = null)
     {
         if (this.GetScope(scopeName).TryGetValue(variableName, out FormulaValue? value))
