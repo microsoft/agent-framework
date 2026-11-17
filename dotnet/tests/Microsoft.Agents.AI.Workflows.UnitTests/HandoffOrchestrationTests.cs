@@ -917,8 +917,10 @@ public class HandoffOrchestrationTests
         Assert.Contains("thirdAgent", result[5].AuthorName);
     }
 
-    [Fact]
-    public async Task Handoffs_TwoTransfers_SecondAgentUserApproval_ResponseServedByThirdAgentAsync()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Handoffs_TwoTransfers_SecondAgentUserApproval_ResponseServedByThirdAgentAsync(bool jsonCheckpoint)
     {
         var initialAgent = new ChatClientAgent(new MockChatClient((messages, options) =>
         {
@@ -964,7 +966,9 @@ public class HandoffOrchestrationTests
             .WithHandoff(secondAgent, thirdAgent)
             .Build();
 
-        CheckpointManager checkpointManager = CheckpointManager.CreateInMemory();
+        CheckpointManager checkpointManager = jsonCheckpoint
+            ? CheckpointManager.CreateJson(new InMemoryJsonStore())
+            : CheckpointManager.CreateInMemory();
         const ExecutionEnvironment Environment = ExecutionEnvironment.InProcess_Lockstep;
 
         (string updateText, List<ChatMessage>? result, CheckpointInfo? lastCheckpoint, List<RequestInfoEvent> requests) =
@@ -1033,8 +1037,10 @@ public class HandoffOrchestrationTests
         static bool SomeOtherFunction() => true;
     }
 
-    [Fact]
-    public async Task Handoffs_TwoTransfers_SecondAgentToolCall_ResponseServedByThirdAgentAsync()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Handoffs_TwoTransfers_SecondAgentToolCall_ResponseServedByThirdAgentAsync(bool jsonCheckpoint)
     {
         var initialAgent = new ChatClientAgent(new MockChatClient((messages, options) =>
         {
@@ -1082,7 +1088,9 @@ public class HandoffOrchestrationTests
             .WithHandoff(secondAgent, thirdAgent)
             .Build();
 
-        CheckpointManager checkpointManager = CheckpointManager.CreateInMemory();
+        CheckpointManager checkpointManager = jsonCheckpoint
+            ? CheckpointManager.CreateJson(new InMemoryJsonStore())
+            : CheckpointManager.CreateInMemory();
         const ExecutionEnvironment Environment = ExecutionEnvironment.InProcess_Lockstep;
 
         (string updateText, List<ChatMessage>? result, CheckpointInfo? lastCheckpoint, List<RequestInfoEvent> requests) =

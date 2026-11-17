@@ -581,6 +581,85 @@ public class AIAgentHostExecutorTests : AIAgentHostingExecutorTestsBase
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Test_AgentHostExecutor_MixedResponseBatch_SurvivesCheckpointAsync(bool streaming)
+    {
+        // Arrange
+        ToolApprovalRequestContent first = new("shared-id", new FunctionCallContent("c1", "echo"));
+        FunctionCallContent second = new("shared-id", "external");
+        ToolApprovalRequestContent third = new("request-3", new FunctionCallContent("c3", "echo"));
+        List<ChatMessage> agentMessages = [new(ChatRole.Assistant, [first, second, third])];
+        MixedContentAgent agent = new(agentMessages, TestAgentId, TestAgentName);
+        Workflow workflow = AgentWorkflowBuilder.BuildSequential(agent);
+        InProcessExecutionEnvironment environment = InProcessExecution.OffThread.WithCheckpointing(CheckpointManager.CreateJson(new InMemoryJsonStore()));
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(30));
+        List<ExternalRequest> requests = [];
+        CheckpointInfo? partialCheckpoint = null;
+        await using (StreamingRun run = await environment.RunStreamingAsync(workflow, new List<ChatMessage> { new(ChatRole.User, "Run all tools") }))
+        {
+            Assert.True(await run.TrySendMessageAsync(new TurnToken(emitEvents: streaming)));
+            await foreach (WorkflowEvent evt in run.WatchStreamAsync(blockOnPendingRequest: false, cts.Token))
+            {
+                Assert.IsNotType<ExecutorFailedEvent>(evt);
+                Assert.IsNotType<WorkflowErrorEvent>(evt);
+                if (evt is RequestInfoEvent requestInfo)
+                {
+                    requests.Add(requestInfo.Request);
+                }
+            }
+
+            Assert.Equal(3, requests.Count);
+
+            // Act
+            await run.SendResponseAsync(requests[2].CreateResponse(third.CreateResponse(approved: true)));
+            await foreach (WorkflowEvent evt in run.WatchStreamAsync(blockOnPendingRequest: true, cts.Token))
+            {
+                Assert.IsNotType<ExecutorFailedEvent>(evt);
+                Assert.IsNotType<WorkflowErrorEvent>(evt);
+                if (evt is SuperStepCompletedEvent step && step.CompletionInfo?.Checkpoint is { } checkpoint)
+                {
+                    partialCheckpoint = checkpoint;
+                    break;
+                }
+            }
+
+            Assert.Single(agent.ReceivedMessages);
+        }
+
+        Assert.NotNull(partialCheckpoint);
+        agentMessages.Clear();
+        agentMessages.Add(new(ChatRole.Assistant,
+        [
+            new FunctionCallContent("c1", "echo") { InformationalOnly = true },
+            new FunctionCallContent("c3", "echo") { InformationalOnly = true },
+        ]));
+        agentMessages.Add(new(ChatRole.Tool, [new FunctionResultContent("c1", "a"), new FunctionResultContent("c3", "c")]));
+        await using (StreamingRun resumed = await environment.ResumeStreamingAsync(workflow, partialCheckpoint))
+        {
+            await resumed.SendResponseAsync(requests[1].CreateResponse(new FunctionResultContent(second.CallId, "b")));
+            await resumed.SendResponseAsync(requests[0].CreateResponse(first.CreateResponse(approved: true)));
+            await foreach (WorkflowEvent evt in resumed.WatchStreamAsync(blockOnPendingRequest: false, cts.Token))
+            {
+                Assert.IsNotType<ExecutorFailedEvent>(evt);
+                Assert.IsNotType<WorkflowErrorEvent>(evt);
+            }
+        }
+
+        // Assert
+        List<ChatMessage> resumedMessages = Assert.Single(agent.ReceivedMessages.Skip(1));
+        Assert.Equal([ChatRole.User, ChatRole.Tool, ChatRole.User], resumedMessages.Select(message => message.Role));
+        Assert.Equal(
+            ["c1", "shared-id", "c3"],
+            resumedMessages.SelectMany(message => message.Contents).Select(content => content switch
+            {
+                ToolApprovalResponseContent approval => approval.ToolCall.CallId,
+                FunctionResultContent result => result.CallId,
+                _ => throw new InvalidOperationException("Unexpected response content."),
+            }));
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
@@ -884,7 +963,7 @@ public class AIAgentHostExecutorTests : AIAgentHostingExecutorTestsBase
             => new(new MixedContentSession());
 
         protected override ValueTask<JsonElement> SerializeSessionCoreAsync(AgentSession session, JsonSerializerOptions? jsonSerializerOptions = null, CancellationToken cancellationToken = default)
-            => default;
+            => new(JsonSerializer.SerializeToElement(new Dictionary<string, object?>(), jsonSerializerOptions));
 
         protected override Task<AgentResponse> RunCoreAsync(IEnumerable<ChatMessage> messages, AgentSession? session = null, AgentRunOptions? options = null, CancellationToken cancellationToken = default)
         {
