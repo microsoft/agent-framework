@@ -2497,7 +2497,7 @@ class TestAgentSessionPersistence:
             response = await _post(server, temperature=0.5)
 
         assert response.json()["status"] == "completed"
-        assert ("not used by the default input parser: temperature" in caplog.text) is warn
+        assert ("not allowed by the default input parser: temperature" in caplog.text) is warn
 
     @pytest.mark.parametrize(
         ("finish_reason", "expected_status"),

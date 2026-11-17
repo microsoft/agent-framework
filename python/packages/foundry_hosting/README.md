@@ -39,6 +39,9 @@ Agent input handling is unified across `ResponsesHostServer` and `InvocationsHos
   `max_output_tokens` and `extra_body`, and unknown Invocations JSON keys, are reported by the new
   `extra_fields` policy: `"warn"` (default) logs and ignores them, `"ignore"` drops them silently, and `"error"`
   rejects the request with HTTP 400 before starting a streaming or non-streaming response. The policy has no effect when `parse_input` is supplied.
+  The fields accepted by the default parsers are published as `RESPONSES_ALLOWED_REQUEST_FIELDS` and
+  `INVOCATIONS_ALLOWED_REQUEST_FIELDS` (also available from `agent_framework.foundry`). The Responses set also
+  applies to keys nested in `extra_body`. Protocol schema and value validation still apply to accepted fields.
 - The default Invocations body is `{"messages": ..., "stream": false}`; `message` is renamed to `messages` and the
   `options` key is no longer consumed.
 

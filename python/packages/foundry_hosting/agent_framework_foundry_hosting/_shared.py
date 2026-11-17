@@ -71,6 +71,10 @@ from azure.ai.agentserver.responses import ResponseContext, ResponsesServerOptio
 from azure.ai.agentserver.responses.models import CreateResponse, Item
 from typing_extensions import TypeVar
 
+from ._request_fields import (
+    _HOST_CONTROLLED_FIELDS,  # pyright: ignore[reportPrivateUsage]
+    RESPONSES_ALLOWED_REQUEST_FIELDS,
+)
 from ._scope import FoundryRequestScope
 
 logger = logging.getLogger(__name__)
@@ -231,28 +235,6 @@ def apply_extra_fields_policy(policy: ExtraFieldsPolicy, fields: Iterable[str], 
     logger.warning("%s They will be ignored. Supply parse_input to consume them.", message)
 
 
-_HOST_CONTROLLED_FIELDS = frozenset({
-    "agent",
-    "agent_reference",
-    "agent_session_id",
-    "background",
-    "call_id",
-    "continuation_token",
-    "conversation",
-    "conversation_id",
-    "extra_body",
-    "input",
-    "previous_response_id",
-    "response_id",
-    "service_session_id",
-    "session_id",
-    "store",
-    "stream",
-    "user",
-    "user_id",
-})
-
-
 _AGENT_CONTROLLED_FIELDS = frozenset({
     "additional_function_arguments",
     "client_kwargs",
@@ -266,21 +248,17 @@ _AGENT_CONTROLLED_FIELDS = frozenset({
 })
 
 
-# Protocol fields that the Responses host or SDK consumes; they are not extra model settings.
-_RESPONSES_PROTOCOL_FIELDS = _HOST_CONTROLLED_FIELDS | {"metadata", "model", "stream_options"}
-
-
 def response_extra_fields(request: CreateResponse) -> list[str]:
     """Name caller-supplied Responses fields that the default agent parser does not consume."""
     names: set[str] = set()
     for name, value in request.items():
-        if value is None or name in _RESPONSES_PROTOCOL_FIELDS:
+        if value is None or name in RESPONSES_ALLOWED_REQUEST_FIELDS:
             continue
         names.add(name)
     extra_body = request.get("extra_body")
     if isinstance(extra_body, Mapping):
         names.update(
-            str(key) for key in cast(Mapping[object, object], extra_body) if key not in _RESPONSES_PROTOCOL_FIELDS
+            str(key) for key in cast(Mapping[object, object], extra_body) if key not in RESPONSES_ALLOWED_REQUEST_FIELDS
         )
     return sorted(names)
 

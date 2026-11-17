@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Final
 if TYPE_CHECKING:
     from ._invocations_agent import InvocationsHostServer
     from ._invocations_workflow import InvocationsWorkflowHostServer
+    from ._request_fields import INVOCATIONS_ALLOWED_REQUEST_FIELDS, RESPONSES_ALLOWED_REQUEST_FIELDS
     from ._responses_agent import ResponsesHostServer
     from ._responses_workflow import ResponsesWorkflowHostServer
     from ._scope import FoundryRequestScope
@@ -34,6 +35,8 @@ except importlib.metadata.PackageNotFoundError:
     __version__ = "0.0.0"
 
 _LAZY_EXPORTS: Final[dict[str, str]] = {
+    "INVOCATIONS_ALLOWED_REQUEST_FIELDS": "._request_fields",
+    "RESPONSES_ALLOWED_REQUEST_FIELDS": "._request_fields",
     "AgentSessionStoreProvider": "._shared",
     "CheckpointStoreProvider": "._shared",
     "ContextScopedStoreProvider": "._shared",
@@ -54,6 +57,8 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
 }
 
 __all__ = [
+    "INVOCATIONS_ALLOWED_REQUEST_FIELDS",
+    "RESPONSES_ALLOWED_REQUEST_FIELDS",
     "AgentSessionStoreProvider",
     "CheckpointStoreProvider",
     "ContextScopedStoreProvider",

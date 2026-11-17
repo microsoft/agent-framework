@@ -35,6 +35,28 @@ def test_package_import_is_lazy() -> None:
     subprocess.run([sys.executable, "-I", "-c", code], check=True)
 
 
+def test_allowed_request_field_exports_do_not_load_protocol_modules() -> None:
+    code = textwrap.dedent(
+        """
+        import sys
+
+        from agent_framework_foundry_hosting import (
+            INVOCATIONS_ALLOWED_REQUEST_FIELDS,
+            RESPONSES_ALLOWED_REQUEST_FIELDS,
+        )
+
+        assert isinstance(INVOCATIONS_ALLOWED_REQUEST_FIELDS, frozenset)
+        assert isinstance(RESPONSES_ALLOWED_REQUEST_FIELDS, frozenset)
+        assert {"messages", "stream"} <= INVOCATIONS_ALLOWED_REQUEST_FIELDS
+        assert {"input", "stream"} <= RESPONSES_ALLOWED_REQUEST_FIELDS
+        assert "agent_framework_foundry_hosting._shared" not in sys.modules
+        assert "agent_framework_foundry_hosting._invocations_agent" not in sys.modules
+        assert "agent_framework_foundry_hosting._responses_agent" not in sys.modules
+        """
+    )
+    subprocess.run([sys.executable, "-I", "-c", code], check=True)
+
+
 @pytest.mark.parametrize("protocol", ["Responses", "Invocations"])
 @pytest.mark.parametrize("workflow_first", [False, True])
 def test_protocol_hosts_import_independently_in_either_order(protocol: str, workflow_first: bool) -> None:
@@ -79,6 +101,8 @@ def test_native_workflow_and_storage_exports_match_runtime_and_typing_namespace(
         "response_input_messages",
         "ResponsesWorkflowHostServer",
         "InvocationsWorkflowHostServer",
+        "INVOCATIONS_ALLOWED_REQUEST_FIELDS",
+        "RESPONSES_ALLOWED_REQUEST_FIELDS",
     ):
         assert name in hosting.__all__
         assert name in dir(hosting)

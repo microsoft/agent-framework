@@ -44,6 +44,8 @@ _IMPORTS: dict[str, tuple[str, str]] = {
     "ContextScopedStoreProvider": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "FoundryRequestScope": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "FoundryToolbox": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
+    "INVOCATIONS_ALLOWED_REQUEST_FIELDS": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
+    "RESPONSES_ALLOWED_REQUEST_FIELDS": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "FoundryLocalChatOptions": ("agent_framework_foundry_local", "agent-framework-foundry-local"),
     "FoundryLocalClient": ("agent_framework_foundry_local", "agent-framework-foundry-local"),
     "FoundryLocalSettings": ("agent_framework_foundry_local", "agent-framework-foundry-local"),

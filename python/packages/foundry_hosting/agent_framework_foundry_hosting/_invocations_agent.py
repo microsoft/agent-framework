@@ -36,6 +36,7 @@ from ._invocations_shared import (
     invocation_partition_key,
     invocation_request_scope,
 )
+from ._request_fields import INVOCATIONS_ALLOWED_REQUEST_FIELDS
 from ._scope import FoundryRequestScope
 from ._shared import (
     AgentSessionStoreProvider,
@@ -55,8 +56,6 @@ from ._shared import (
 )
 
 logger = logging.getLogger(__name__)
-
-_DEFAULT_REQUEST_FIELDS = frozenset({"messages", "stream", "background"})
 
 
 class _UnsupportedAgentOptions(TypeError):
@@ -246,7 +245,9 @@ class InvocationsHostServer(InvocationAgentServerHost):
             if not isinstance(background, bool):
                 raise ValueError("background must be a boolean.")
             apply_extra_fields_policy(
-                self._extra_fields, (key for key in body if key not in _DEFAULT_REQUEST_FIELDS), protocol="Invocations"
+                self._extra_fields,
+                (key for key in body if key not in INVOCATIONS_ALLOWED_REQUEST_FIELDS),
+                protocol="Invocations",
             )
             parsed = ParsedHostedAgentRequest(
                 messages=_default_messages(body["messages"]), stream=stream, background=background
