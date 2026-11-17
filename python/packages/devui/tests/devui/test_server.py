@@ -852,6 +852,40 @@ def test_responses_forbid_framing_without_auth(monkeypatch):
         _assert_anti_framing_headers(entities)
 
 
+def test_anti_framing_keeps_existing_content_security_policy(monkeypatch):
+    """A CSP set by a route is kept, and the anti-framing policy is added once next to it."""
+    monkeypatch.delenv("DEVUI_AUTH_TOKEN", raising=False)
+    server = _server_with_mock_agent(host="127.0.0.1", auth_enabled=False)
+    app = server.get_app()
+
+    from fastapi.responses import PlainTextResponse
+    from starlette.routing import Route
+
+    def own_policy(request: Any) -> PlainTextResponse:
+        return PlainTextResponse("ok", headers={"Content-Security-Policy": "default-src 'self'"})
+
+    def same_policy(request: Any) -> PlainTextResponse:
+        return PlainTextResponse("ok", headers={"Content-Security-Policy": "frame-ancestors 'none'"})
+
+    # Insert ahead of the UI mount at "/", which would otherwise match first.
+    app.router.routes.insert(0, Route("/custom-policy", own_policy))
+    app.router.routes.insert(0, Route("/same-policy", same_policy))
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        custom = client.get("/custom-policy")
+        assert custom.status_code == 200
+        assert custom.headers.get_list("content-security-policy") == [
+            "default-src 'self'",
+            "frame-ancestors 'none'",
+        ]
+        assert custom.headers.get("x-frame-options") == "DENY"
+
+        same = client.get("/same-policy")
+        assert same.status_code == 200
+        assert same.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+        assert same.headers.get("x-frame-options") == "DENY"
+
+
 def test_devserver_requires_auth_by_default(monkeypatch):
     """A bare DevServer() must reject unauthenticated /v1/* requests.
 

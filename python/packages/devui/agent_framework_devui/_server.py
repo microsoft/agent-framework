@@ -32,6 +32,8 @@ from .models._discovery_models import Deployment, DeploymentConfig, DiscoveryRes
 
 logger = logging.getLogger(__name__)
 
+_FRAME_ANCESTORS_NONE_POLICY = "frame-ancestors 'none'"
+
 
 def _extract_error_details(body: object) -> tuple[str | None, str | None, str | None]:
     """Extract typed OpenAI-style error payload fields."""
@@ -526,7 +528,10 @@ class DevServer:
         @app.middleware("http")
         async def anti_framing_middleware(request: Request, call_next: Callable[[Request], Awaitable[Any]]) -> Any:
             response = await call_next(request)
-            response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+            # Append rather than overwrite so any CSP set by a route stays enforced;
+            # browsers apply every Content-Security-Policy header.
+            if _FRAME_ANCESTORS_NONE_POLICY not in response.headers.getlist("Content-Security-Policy"):
+                response.headers.append("Content-Security-Policy", _FRAME_ANCESTORS_NONE_POLICY)
             response.headers["X-Frame-Options"] = "DENY"
             return response
 
