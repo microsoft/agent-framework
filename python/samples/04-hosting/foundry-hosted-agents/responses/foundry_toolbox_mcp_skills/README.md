@@ -67,7 +67,7 @@ Each file includes a unique `*-CANARY-*` token that the model is asked to echo, 
 
 - Python 3.12+
 - A Microsoft Foundry project with a deployed model (e.g., `gpt-5`)
-- **Azure Developer CLI (`azd`)** 1.25+ with the unified Foundry extension bundle:
+- **Azure Developer CLI (`azd`)** 1.36.0+ with the unified Foundry extension bundle:
   ```bash
   azd extension install microsoft.foundry
   ```
@@ -76,6 +76,19 @@ Each file includes a unique `*-CANARY-*` token that the model is asked to echo, 
 ### Required RBAC
 
 Your identity (and, in production, the Managed Identity running the container) needs the **Foundry User** role (formerly *Azure AI User*) on the Foundry project. This covers creating skills, creating the toolbox, and discovering skills over MCP at runtime.
+
+## Initialize the sample
+
+Create a project directory and initialize it from the sample's `azure.yaml`:
+
+```bash
+mkdir hosted-toolbox-mcp-skills && cd hosted-toolbox-mcp-skills
+azd ai agent init -t https://github.com/microsoft/agent-framework/blob/main/python/samples/04-hosting/foundry-hosted-agents/responses/foundry_toolbox_mcp_skills/azure.yaml --src .
+```
+
+Select the Foundry project and model deployment when prompted, then run the
+following commands in that directory against the same project. The toolbox
+endpoint is configured after the toolbox is created.
 
 ## Building the toolbox from zero
 
@@ -154,7 +167,7 @@ Because skills are loaded on demand, a canary token in a response proves the mod
 
 Once tested locally, deploy to Microsoft Foundry by following the [Deploying the Agent to Foundry](../../README.md#deploying-the-agent-to-foundry) section of the parent README.
 
-Make sure the skills and toolbox exist in the **same** Foundry project you deploy to (run the steps above against it first), and that `TOOLBOX_ENDPOINT` is set in your `azd` environment so it is injected into the hosted container per [`agent.manifest.yaml`](agent.manifest.yaml):
+Make sure the skills and toolbox exist in the **same** Foundry project you deploy to (run the steps above against it first), and that `TOOLBOX_ENDPOINT` is set in your `azd` environment so it is passed to the hosted container by [`azure.yaml`](azure.yaml):
 
 ```bash
 azd env set TOOLBOX_ENDPOINT "<versioned-endpoint-from-step-2>"
@@ -166,4 +179,4 @@ resource access are distinct permission checks; successful discovery alone does
 not prove a skill body can be loaded. Provisioning skills, Toolbox resources and
 permissions requires external setup and is not exercised by offline checks.
 
-> The bundled `skills/` folder and `toolbox.yaml` are authoring inputs only; they are excluded from the deployed container via [`.azdignore`](.azdignore) / [`.dockerignore`](.dockerignore). The running agent discovers everything it needs from the toolbox MCP endpoint.
+> The bundled `skills/` folder and `toolbox.yaml` are authoring inputs only; they are excluded from the deployed container via [`.dockerignore`](.dockerignore). The running agent discovers everything it needs from the toolbox MCP endpoint.

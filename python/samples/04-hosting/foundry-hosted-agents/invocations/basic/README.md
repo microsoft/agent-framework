@@ -188,6 +188,6 @@ created hosted session and a matching routed query, as described above.
 Local requests retain the SDK's single-user session fallback.
 
 For hosted deployment, use the parent guide with `workflow.py` as the Python
-entrypoint (or the container command). The existing basic manifest and
-Dockerfile still launch `main.py`; change the entrypoint deliberately rather
-than expecting this alternative to replace the agent sample.
+entrypoint (or the container command). The existing `azure.yaml` and Dockerfile
+still launch `main.py`; change the entrypoint deliberately rather than
+expecting this alternative to replace the agent sample.
