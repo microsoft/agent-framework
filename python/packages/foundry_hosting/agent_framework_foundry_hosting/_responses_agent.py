@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 from collections.abc import (
     AsyncGenerator,
@@ -40,7 +41,7 @@ from agent_framework import (
 from agent_framework._telemetry import mark_feature_used
 from agent_framework._tools import _load_pending_approval_requests  # pyright: ignore[reportPrivateUsage]
 from agent_framework.exceptions import AgentFrameworkException
-from azure.ai.agentserver.core import get_request_context
+from azure.ai.agentserver.core import create_error_response, get_request_context
 from azure.ai.agentserver.responses import (
     ResponseContext,
     ResponseProviderProtocol,
@@ -55,6 +56,9 @@ from azure.ai.agentserver.responses.models import (
     ResponseStreamEvent,
 )
 from azure.ai.agentserver.responses.streaming._checkpoint import ResponseCheckpointEvent
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.requests import Request
+from starlette.responses import Response
 
 from ._feature_usage import FeatureIndex
 from ._responses_shared import (
@@ -320,7 +324,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 `ParsedHostedAgentRequest.background` must be `None` or match the request's flags, which the SDK owns.
             extra_fields: Policy for request fields the default parser does not consume, such as `temperature`,
                 `tools`, or `extra_body` entries: `"warn"` (default) logs and ignores them, `"ignore"` drops
-                them silently, and `"error"` fails the response. It has no effect when `parse_input` is supplied.
+                them silently, and `"error"` returns HTTP 400 before starting a streaming or non-streaming response.
+                It has no effect when `parse_input` is supplied.
             log_level: Logging level forwarded unchanged to AgentServer. `None` preserves the SDK default.
             agent_server_kwargs: Caller-owned settings expanded into the AgentServer SDK constructor.
                 Hosting does not validate their contents or mutate the mapping. SDK errors propagate.
@@ -407,6 +412,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         self._background_source: Literal["host_managed", "inference_service"] = background_source
         self._parse_input = parse_input
         self._extra_fields: ExtraFieldsPolicy = extra_fields
+        if parse_input is None and extra_fields == "error":
+            normalized_prefix = prefix.strip()
+            if normalized_prefix and not normalized_prefix.startswith("/"):
+                normalized_prefix = f"/{normalized_prefix}"
+            self._create_response_path = f"{normalized_prefix.rstrip('/')}/responses"
+            self.add_middleware(BaseHTTPMiddleware, dispatch=self._validate_extra_fields_request)
         self._host_options = options
         self._uses_agent_server_history = (
             configuration.agent_server_history if configuration is not None else history_source == "host_managed"
@@ -431,6 +442,27 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         self.response_handler(self._handle_response)
 
         mark_feature_used(FeatureIndex.FOUNDRY_HOSTING)
+
+    async def _validate_extra_fields_request(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        """Reject unused fields before the SDK creates a response or starts streaming."""
+        path = request.scope["path"].removeprefix(request.scope.get("root_path", ""))
+        if request.method == "POST" and path == self._create_response_path:
+            try:
+                payload = await request.json()
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                # Let the SDK report malformed JSON using its normal validation contract.
+                return await call_next(request)
+            if isinstance(payload, dict):
+                try:
+                    apply_extra_fields_policy(
+                        "error", response_extra_fields(cast(CreateResponse, payload)), protocol="Responses"
+                    )
+                except ValueError as exc:
+                    logger.warning("%s", exc)
+                    return create_error_response(
+                        "unsupported_parameter", str(exc), status_code=400, error_type="invalid_request_error"
+                    )
+        return await call_next(request)
 
     async def _ensure_agent_ready(self) -> None:
         """Lazily enter the agent's async context exactly once.

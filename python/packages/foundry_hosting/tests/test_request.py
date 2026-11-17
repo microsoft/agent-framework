@@ -118,7 +118,8 @@ def test_extra_fields_policy_warns_ignores_or_rejects(caplog: pytest.LogCaptureF
     apply_extra_fields_policy("warn", [], protocol="Responses")
     assert caplog.text == ""
     apply_extra_fields_policy("warn", ["tools", "temperature"], protocol="Responses")
-    assert "Responses request fields are not used by the default input parser: temperature, tools." in caplog.text
+    expected_message = "These Responses request fields are not allowed by the default input parser: temperature, tools."
+    assert expected_message in caplog.text
     with pytest.raises(ValueError, match="Supply parse_input"):
         apply_extra_fields_policy("error", ["temperature"], protocol="Invocations")
 

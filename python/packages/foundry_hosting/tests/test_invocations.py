@@ -856,7 +856,7 @@ class TestParsedRequests:
                 assert response.status_code == 400
                 assert not isinstance(response, StreamingResponse)
                 assert json.loads(bytes(response.body)) == {
-                    "error": "Invocations request fields are not used by the default input parser: "
+                    "error": "These Invocations request fields are not allowed by the default input parser: "
                     "options, temperature. Supply parse_input to consume them."
                 }
                 assert agent.calls == []
@@ -865,7 +865,7 @@ class TestParsedRequests:
                 assert await _success_text(response) == "ok"
                 assert agent.calls[-1]["options"] is None
 
-        warned = "Invocations request fields are not used by the default input parser: options, temperature."
+        warned = "These Invocations request fields are not allowed by the default input parser: options, temperature."
         assert (warned in caplog.text) is (policy == "warn")
 
     @pytest.mark.parametrize("stream", [False, True])

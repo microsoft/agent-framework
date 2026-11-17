@@ -2298,7 +2298,7 @@ class TestAgentSessionPersistence:
         async def parse_async(request: ResponsesRequest) -> ParsedHostedAgentRequest:
             return build_turn(request)
 
-        server = _make_server(agent, parse_input=parse_async if is_async else build_turn)
+        server = _make_server(agent, parse_input=parse_async if is_async else build_turn, extra_fields="error")
         response = await _post_json(server, {"input": "hello", "model": "test-model", "temperature": 0.8})
 
         assert response.json()["status"] == "completed"
@@ -2437,13 +2437,53 @@ class TestAgentSessionPersistence:
         assert "Only a RawAgent accepts run options" in response.json()["error"]["message"]
         assert agent.calls == []
 
-    async def test_extra_fields_error_policy_rejects_request(self) -> None:
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("extra", [{"new": "testing"}, {"temperature": 0.8}, {"extra_body": {"new": "testing"}}])
+    @pytest.mark.parametrize("prefix", ["", "v1/"])
+    async def test_extra_fields_error_policy_rejects_request(
+        self, stream: bool, extra: dict[str, Any], prefix: str
+    ) -> None:
+        agent = _StrictCustomAgent()
+        server = _make_server(agent, history_source="agent_managed", extra_fields="error", prefix=prefix)
+        path = "/v1/responses" if prefix else "/responses"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+            response = await client.post(path, json={"input": "hello", "stream": stream, **extra})
+
+        assert response.status_code == 400
+        assert response.headers["content-type"] == "application/json"
+        assert response.json()["error"]["code"] == "unsupported_parameter"
+        assert response.json()["error"]["type"] == "invalid_request_error"
+        assert "Supply parse_input" in response.json()["error"]["message"]
+        assert ("temperature" if "temperature" in extra else "new") in response.json()["error"]["message"]
+        assert agent.calls == []
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_extra_fields_error_policy_accepts_consumed_fields(self, stream: bool) -> None:
         agent = _StrictCustomAgent()
         server = _make_server(agent, history_source="agent_managed", extra_fields="error")
-        response = await _post_json(server, {"input": "hello", "temperature": 0.8})
 
-        assert response.json()["status"] == "failed"
-        assert "temperature. Supply parse_input" in response.json()["error"]["message"]
+        response = await _post_json(
+            server, {"input": "hello", "stream": stream, "model": "test-model", "metadata": {"key": "value"}}
+        )
+
+        assert response.status_code == 200
+        assert len(agent.calls) == 1
+        if stream:
+            assert response.headers["content-type"].startswith("text/event-stream")
+            assert "event: response.completed" in response.text
+        else:
+            assert response.json()["status"] == "completed"
+
+    @pytest.mark.parametrize(("body", "code"), [("{", "invalid_request_error"), ("[]", "invalid_request")])
+    async def test_extra_fields_error_policy_preserves_sdk_body_validation(self, body: str, code: str) -> None:
+        agent = _StrictCustomAgent()
+        server = _make_server(agent, history_source="agent_managed", extra_fields="error")
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+            response = await client.post("/responses", content=body, headers={"content-type": "application/json"})
+
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == code
         assert agent.calls == []
 
     @pytest.mark.parametrize(("policy", "warn"), [("warn", True), ("ignore", False)])

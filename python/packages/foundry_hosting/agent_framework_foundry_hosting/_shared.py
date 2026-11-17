@@ -225,7 +225,7 @@ def apply_extra_fields_policy(policy: ExtraFieldsPolicy, fields: Iterable[str], 
     names = sorted(set(fields))
     if not names or policy == "ignore":
         return
-    message = f"{protocol} request fields are not used by the default input parser: {', '.join(names)}."
+    message = f"These {protocol} request fields are not allowed by the default input parser: {', '.join(names)}."
     if policy == "error":
         raise ValueError(f"{message} Supply parse_input to consume them.")
     logger.warning("%s They will be ignored. Supply parse_input to consume them.", message)

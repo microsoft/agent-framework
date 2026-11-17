@@ -38,7 +38,7 @@ Agent input handling is unified across `ResponsesHostServer` and `InvocationsHos
 - Request fields are no longer forwarded as agent run options by default. Responses fields such as `temperature`,
   `max_output_tokens` and `extra_body`, and unknown Invocations JSON keys, are reported by the new
   `extra_fields` policy: `"warn"` (default) logs and ignores them, `"ignore"` drops them silently, and `"error"`
-  rejects the request. `extra_fields` replaces `unsupported_options`.
+  rejects the request with HTTP 400 before starting a streaming or non-streaming response. The policy has no effect when `parse_input` is supplied.
 - The default Invocations body is `{"messages": ..., "stream": false}`; `message` is renamed to `messages` and the
   `options` key is no longer consumed.
 
