@@ -31,28 +31,40 @@ namespace Microsoft.Agents.AI.Foundry.Hosting;
 /// with agent-framework <see cref="AIAgent"/> instances, enabling agent-framework agents and workflows
 /// to be hosted as Azure Foundry Hosted Agents.
 /// </summary>
-internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler
+/// <remarks>
+/// Disposing the handler disposes the telemetry wrapper it added to an agent it reuses for every run. Dependency
+/// injection does this at shutdown, after AgentServer has stopped the runs still in flight.
+/// </remarks>
+internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, IDisposable
 {
     private const string LatestWorkflowCheckpointIdMetadataKey = "_last_checkpoint_id";
     private const string UserPartitionName = "user";
     private const string ConsentLinkRejectedMessage = "The OAuth consent request was rejected by the consent link policy.";
 
     private readonly IServiceProvider _serviceProvider;
+    private readonly FoundryHostedAgentSource _agentSource;
     private readonly ILogger<AgentFrameworkResponseHandler> _logger;
     private readonly FoundryResponsesServerOptions _options;
     private readonly FoundryToolboxService? _toolboxService;
+    private readonly object _servedAgentGate = new();
+    private volatile AIAgent? _servedAgent;
+    private IDisposable? _hostingTelemetry;
+    private bool _disposed;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AgentFrameworkResponseHandler"/> class
-    /// that resolves agents from keyed DI services.
+    /// that serves the agent supplied by <paramref name="agentSource"/>.
     /// </summary>
-    /// <param name="serviceProvider">The service provider for resolving agents.</param>
+    /// <param name="serviceProvider">The service provider each response run creates its DI scope from.</param>
+    /// <param name="agentSource">Supplies the agent this container serves.</param>
     /// <param name="logger">The logger instance.</param>
     public AgentFrameworkResponseHandler(
         IServiceProvider serviceProvider,
+        FoundryHostedAgentSource agentSource,
         ILogger<AgentFrameworkResponseHandler> logger)
         : this(
             serviceProvider,
+            agentSource,
             logger,
             new FoundryResponsesServerOptions())
     {
@@ -60,9 +72,10 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AgentFrameworkResponseHandler"/> class
-    /// that resolves agents from keyed DI services.
+    /// that serves the agent supplied by <paramref name="agentSource"/>.
     /// </summary>
-    /// <param name="serviceProvider">The service provider for resolving agents.</param>
+    /// <param name="serviceProvider">The service provider each response run creates its DI scope from.</param>
+    /// <param name="agentSource">Supplies the agent this container serves.</param>
     /// <param name="logger">The logger instance.</param>
     /// <param name="foundryResponsesOptions">
     /// Hosting options, used to read whether resilient background responses are enabled.
@@ -70,15 +83,18 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler
     /// <param name="toolboxService">Optional Foundry Toolbox service providing MCP tools.</param>
     public AgentFrameworkResponseHandler(
         IServiceProvider serviceProvider,
+        FoundryHostedAgentSource agentSource,
         ILogger<AgentFrameworkResponseHandler> logger,
         FoundryResponsesServerOptions foundryResponsesOptions,
         FoundryToolboxService? toolboxService = null)
     {
         _ = Throw.IfNull(serviceProvider);
+        _ = Throw.IfNull(agentSource);
         _ = Throw.IfNull(logger);
         _ = Throw.IfNull(foundryResponsesOptions);
 
         this._serviceProvider = serviceProvider;
+        this._agentSource = agentSource;
         this._logger = logger;
         this._options = foundryResponsesOptions;
         this._toolboxService = toolboxService;
@@ -90,13 +106,11 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler
         ResponseContext context,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        // 1. Resolve agent
-        var agent = this.ResolveAgent(request);
-        var sessionStore = this.ResolveSessionStore(request);
-
-        // 2. Resolve the per-request hosted user identity, so the session can be
+        // 1. Resolve the per-request hosted user identity, so the session can be
         // loaded from a per-user partition. Fresh sessions are tagged once; resumed sessions are
         // validated against the live request to detect cross-user session leaks and in-process tampering.
+        // This runs before any agent or store is created, so a rejected request never invokes a
+        // caller-supplied agent or session store factory.
         string? resolvedUserId = context.PlatformContext?.UserIdKey;
         if (string.IsNullOrWhiteSpace(resolvedUserId))
         {
@@ -113,6 +127,21 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler
                 "The Foundry platform did not provide a user identity for the current request. " +
                 "Ensure the x-agent-user-id header is present.");
         }
+
+        // 2. Get the agent and session store for a DI scope owned by this response run. The scope
+        // covers the whole enumeration, not the HTTP request: background runs continue after the
+        // HTTP response is sent, and recovery runs have no HTTP request at all. A scoped or transient
+        // agent, and a scoped or transient session store, are therefore created per run and disposed
+        // when the event stream ends. The container serves one agent, so the request does not select it.
+        AsyncServiceScope serviceScope = this._serviceProvider.CreateAsyncScope();
+        await using var configuredServiceScope = serviceScope.ConfigureAwait(false);
+        IServiceProvider services = serviceScope.ServiceProvider;
+        FoundryHostedAgentSource.Lease agentLease = await this._agentSource.AcquireAsync(services).ConfigureAwait(false);
+        await using var configuredAgentLease = agentLease.ConfigureAwait(false);
+        ServedAgentLease servedAgentLease = this.GetServedAgent(agentLease.Agent);
+        using var configuredServedAgentLease = servedAgentLease;
+        AIAgent agent = servedAgentLease.Agent;
+        AgentSessionStore sessionStore = ResolveSessionStore(services);
 
         // When resolvedUserId is null here the container is NOT hosted by Foundry (local
         // development: docker run / dotnet run outside the platform, so no x-agent-user-id header).
@@ -161,22 +190,19 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler
             session ??= await agent.CreateSessionAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        // Capture the platform per-request call id (x-agent-foundry-call-id, protocol 2.0.0 only).
-        // It is re-applied to the ambient HostedCallContext immediately before each outbound egress
-        // point below: AsyncLocal writes made in this streaming iterator are reverted across yield
-        // boundaries, so a single up-front assignment would be lost before the toolbox/MCP calls run.
-        var platformCallId = context.PlatformContext?.CallId;
-        var toolboxRequestScope = this._toolboxService?.CreateRequestScope()
-            ?? FoundryToolboxService.RequestToolboxScope.CreateInactive();
+        // Every toolbox connection opened for this response belongs to this scope and ends with the response,
+        // so no MCP session is shared with another response or caller. The scope binds each connection to the
+        // platform per-request call id (x-agent-foundry-call-id, protocol 2.0.0 only), which the toolbox proxy
+        // uses to resolve the caller.
+        var toolboxRequestScope = this._toolboxService?.CreateRequestScope(context.PlatformContext?.CallId)
+            ?? FoundryToolboxService.ToolboxRequestScope.CreateInactive();
         await using var configuredToolboxRequestScope = toolboxRequestScope.ConfigureAwait(false);
-        HostedCallContext.CallId = platformCallId;
-        HostedCallContext.ToolboxCacheScopeId = toolboxRequestScope?.Id;
 
         // Stamp/validate the hosted identity only when one was resolved. Locally (non-hosted) there is
         // no user identity, so there is nothing to partition or tamper-check and the session is shared.
         if (session is not null && resolvedUserId is not null)
         {
-            string? existingUserId = session.GetHostedUserId();
+            string? existingUserId = session.GetFoundryHostedUserId();
             if (existingUserId is null)
             {
                 // Fresh path: the session has no hosted context yet (either freshly created here,
@@ -255,19 +281,44 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler
             this._options);
         chatOptions.Instructions = request.Instructions;
 
-        // Inject pre-registered Foundry Toolbox tools when the toolbox service is available.
+        // A resilient turn defers to recovery when the host shuts down; any other turn ends incomplete.
+        bool isResilientTurn = this.ShouldPersistForResilience(request) || context.IsRecovery;
+
+        // Open the pre-registered Foundry toolboxes for this response when the toolbox service is available.
         if (this._toolboxService is not null)
         {
-            // Re-apply the call id: the EmitCreated/EmitInProgress yields above reverted the ambient
-            // value, and the toolbox tools/list + consent egress below must carry it per request.
-            HostedCallContext.CallId = platformCallId;
-            HostedCallContext.ToolboxCacheScopeId = toolboxRequestScope?.Id;
+            // Opening toolboxes waits on the network before the agent runs, so it observes shutdown itself rather
+            // than holding the response through the transport timeouts. A shutdown here ends the turn the same way
+            // as one during the agent run below, before the agent or its session has advanced, so nothing is saved.
+            ToolboxRequestResolution toolboxResolution = ToolboxRequestResolution.Empty;
+            bool shutdownDuringToolboxOpen = false;
+            using (var toolboxOpenCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, context.Shutdown))
+            {
+                try
+                {
+                    toolboxResolution = await toolboxRequestScope.ResolveAsync(toolboxOpenCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (context.IsShutdownRequested)
+                {
+                    shutdownDuringToolboxOpen = true;
+                }
+            }
 
-            var toolboxResolution = await this.ResolveToolboxToolsAsync(
-                this._toolboxService,
-                cancellationToken).ConfigureAwait(false);
+            if (shutdownDuringToolboxOpen)
+            {
+                if (isResilientTurn)
+                {
+                    LogShutdownDeferredForRecovery(this._logger);
+                    await context.ExitForRecoveryAsync(cancellationToken).ConfigureAwait(false);
+                    yield break;
+                }
 
-            // A toolbox that still needs OAuth consent stops this turn instead of silently running
+                LogShutdownEmittingIncomplete(this._logger);
+                yield return stream.EmitIncomplete();
+                yield break;
+            }
+
+            // A toolbox that needs this caller's OAuth consent stops the turn instead of silently running
             // without its tools: the user completes consent out of band, then re-sends the request.
             if (toolboxResolution.Consents.Count > 0)
             {
@@ -342,8 +393,6 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler
         // process crash can reload a recent session snapshot. Workflow supersteps use a stronger
         // boundary below: save the session, record its workflow checkpoint id in internal response
         // metadata, then ask AgentServer to persist the matching ResponseObject snapshot.
-        bool isResilientTurn = this.ShouldPersistForResilience(request) || context.IsRecovery;
-
         bool emittedTerminal = false;
         bool notAllowedStoreUsageDetected = false;
 
@@ -367,12 +416,6 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler
         {
             while (true)
             {
-                // Re-apply the call id before each pull from the agent stream: the per-event yields
-                // below revert the ambient AsyncLocal, but the MCP tools/call egress that happens
-                // inside MoveNextAsync must carry the platform call id on every request.
-                HostedCallContext.CallId = platformCallId;
-                HostedCallContext.ToolboxCacheScopeId = toolboxRequestScope?.Id;
-
                 bool shutdownDetected = false;
                 IReadOnlyList<McpConsentInfo>? pendingConsents = null;
                 ResponseStreamEvent? failedEvent = null;
@@ -597,7 +640,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler
                 McpConsentContext.Current.Value = previousConsentState;
             }
 
-            // Only after the the agent ran when can check precisely if the session had been used to store messages in the backend for validation.
+            // Only after the agent ran when can check precisely if the session had been used to store messages in the backend for validation.
             if (CheckNotAllowedStoreUsage())
             {
                 notAllowedStoreUsageDetected = true;
@@ -717,49 +760,13 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler
     }
 
     /// <summary>
-    /// Resolves the pre-registered Foundry toolbox tools to add to this request.
-    /// </summary>
-    /// <returns>
-    /// The tools to add, or the OAuth consents still outstanding.
-    /// </returns>
-    private async ValueTask<ToolboxRequestResolution> ResolveToolboxToolsAsync(
-        FoundryToolboxService toolboxService,
-        CancellationToken cancellationToken)
-    {
-        // Retry any pre-registered toolbox that was deferred at startup because it could not be
-        // enumerated without a per-user context (non-consent failure). The request's egress now
-        // carries the platform-injected per-user isolation key, so a delegated tool source can
-        // enumerate as the user — or report that it needs OAuth consent, which is then surfaced
-        // by ResolvePendingConsentsAsync below.
-        await toolboxService
-            .RetryDeferredToolboxesAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        // Resolve any pre-registered toolbox that was awaiting user OAuth consent at startup
-        // (CONSENT_REQUIRED at tools/list time). If consent is still outstanding, surface it to
-        // the caller as an oauth_consent_request and stop: the user completes consent out of band,
-        // then re-sends the request, at which point enumeration succeeds and the tools appear.
-        var pendingConsents = await toolboxService
-            .ResolvePendingConsentsAsync(cancellationToken)
-            .ConfigureAwait(false);
-        if (pendingConsents.Count > 0)
-        {
-            return new(Tools: [], Consents: pendingConsents);
-        }
-
-        return new(
-            Tools: [.. toolboxService.Tools, .. toolboxService.GetCurrentRequestTools()],
-            Consents: []);
-    }
-
-    /// <summary>
     /// Emits the terminal events for a turn that stops on OAuth consent: one <c>oauth_consent_request</c>
     /// item per consent, then <c>response.incomplete</c>.
     /// </summary>
     /// <remarks>
     /// When any consent link fails the consent link policy, only <c>response.failed</c> is emitted, so
-    /// no link from that turn is surfaced. A pre-registered toolbox that is awaiting consent stays
-    /// pending, so a later request retries it.
+    /// no link from that turn is surfaced. Every later response opens the toolbox again, so it discovers
+    /// the tools once the caller has consented.
     /// </remarks>
     private IEnumerable<ResponseStreamEvent> EmitConsentRequiredResponse(
         ResponseEventStream stream,
@@ -875,121 +882,111 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler
     private bool ShouldPersistForResilience(CreateResponse request)
         => this._options.ResilientBackground && request.Background == true && request.Store != false;
 
-    /// <summary>
-    /// Resolves an <see cref="AIAgent"/> from the request.
-    /// Tries <c>agent.name</c> first, then falls back to <c>metadata["entity_id"]</c>.
-    /// If neither is present, attempts to resolve a default (non-keyed) <see cref="AIAgent"/>.
-    /// </summary>
-    private AIAgent ResolveAgent(CreateResponse request)
+    /// <inheritdoc/>
+    public void Dispose()
     {
-        var agentName = GetAgentName(request);
-
-        if (!string.IsNullOrEmpty(agentName))
+        IDisposable? hostingTelemetry;
+        lock (this._servedAgentGate)
         {
-            var agent = this._serviceProvider.GetKeyedService<AIAgent>(agentName);
-            if (agent is not null)
-            {
-                string storageIdentity = FoundryHostingAgent.ResolveSessionStorageIdentity(
-                    agent,
-                    agentName,
-                    this._serviceProvider.GetService<AIAgent>());
-                return this.PrepareResolvedAgent(agent, storageIdentity);
-            }
-
-            LogKeyedAgentNotFound(this._logger, agentName);
+            this._disposed = true;
+            hostingTelemetry = this._hostingTelemetry;
+            this._hostingTelemetry = null;
         }
 
-        // Try non-keyed default
-        var defaultAgent = this._serviceProvider.GetService<AIAgent>();
-        if (defaultAgent is not null)
-        {
-            string storageIdentity = FoundryHostingAgent.ResolveSessionStorageIdentity(
-                defaultAgent,
-                registrationKey: null,
-                defaultAgent);
-            return this.PrepareResolvedAgent(defaultAgent, storageIdentity);
-        }
-
-        var errorMessage = string.IsNullOrEmpty(agentName)
-            ? "No agent name specified in the request (via agent.name or metadata[\"entity_id\"]) and no default AIAgent is registered."
-            : $"Agent '{agentName}' not found. Ensure it is registered via builder.AddFoundryResponses(agent) or services.AddKeyedSingleton<AIAgent>(\"{agentName}\", ...).";
-
-        throw new InvalidOperationException(errorMessage);
+        hostingTelemetry?.Dispose();
     }
 
-    private AIAgent PrepareResolvedAgent(AIAgent agent, string sessionStorageIdentity)
+    /// <summary>
+    /// Gets the agent to serve a run with: the agent supplied by the agent source, wrapped with what hosting
+    /// adds to every run.
+    /// </summary>
+    /// <remarks>
+    /// An agent reused for every run is wrapped once, telemetry included, and the wrapper is reused. Each
+    /// <see cref="OpenTelemetryAgent"/> registers a meter and an activity source for the whole process until it
+    /// is disposed. Hosting creates a separate wrapper for each per-run agent after applying its other wrappers,
+    /// then disposes that telemetry before the factory-created agent at the end of the run.
+    /// </remarks>
+    /// <param name="agent">The agent supplied by the agent source for the current run.</param>
+    /// <returns>A lease that disposes telemetry hosting added for this run.</returns>
+    private ServedAgentLease GetServedAgent(AIAgent agent)
+    {
+        if (this._agentSource.CreatesAgentPerRun)
+        {
+            AIAgent prepared = this.PrepareAgent(agent);
+            if (!this._options.RequireOpenTelemetryAgent)
+            {
+                return new ServedAgentLease(prepared);
+            }
+
+            AIAgent instrumented = ServiceCollectionExtensions.ApplyOpenTelemetry(prepared);
+            IDisposable? ownedTelemetry = ReferenceEquals(instrumented, prepared) ? null : instrumented as IDisposable;
+            return new ServedAgentLease(instrumented, ownedTelemetry);
+        }
+
+        if (this._servedAgent is { } servedAgent)
+        {
+            return new ServedAgentLease(servedAgent);
+        }
+
+        lock (this._servedAgentGate)
+        {
+            ObjectDisposedException.ThrowIf(this._disposed, this);
+            if (this._servedAgent is null)
+            {
+                AIAgent prepared = this.PrepareAgent(agent);
+                AIAgent instrumented = ServiceCollectionExtensions.ApplyOpenTelemetry(prepared);
+
+                // An agent that brought its own telemetry is returned unchanged, and that telemetry is the
+                // caller's to dispose.
+                this._hostingTelemetry = ReferenceEquals(instrumented, prepared) ? null : instrumented as IDisposable;
+                this._servedAgent = instrumented;
+            }
+
+            return new ServedAgentLease(this._servedAgent);
+        }
+    }
+
+    /// <summary>
+    /// Wraps an agent with what hosting adds to every run apart from telemetry: the hosted-agent
+    /// <c>User-Agent</c>, Foundry workflow checkpointing, and its session storage identity.
+    /// </summary>
+    /// <param name="agent">The agent supplied by the agent source.</param>
+    /// <returns>The wrapped agent.</returns>
+    private FoundryHostingAgent PrepareAgent(AIAgent agent)
     {
         ServiceCollectionExtensions.TryApplyUserAgent(agent);
 
-        AIAgent prepared = ServiceCollectionExtensions.ApplyWorkflowCheckpointing(
-            agent,
-            this._serviceProvider.GetService<ILoggerFactory>());
-        prepared = new FoundryHostingAgent(prepared, sessionStorageIdentity);
-
-        return ServiceCollectionExtensions.ApplyOpenTelemetry(prepared);
+        // Apply checkpoint storage before hosting adds telemetry. A factory-supplied wrapper is left unchanged,
+        // because only the workflow agent itself can be copied with different checkpoint storage.
+        AIAgent prepared = agent.WithFoundryCheckpointing(this._serviceProvider);
+        return new FoundryHostingAgent(prepared, FoundryHostingAgent.ResolveSessionStorageIdentity(agent));
     }
 
     /// <summary>
-    /// Resolves an <see cref="AIAgent"/> from the request.
-    /// Tries <c>agent.name</c> first, then falls back to <c>metadata["entity_id"]</c>.
-    /// If neither is present, attempts to resolve a default (non-keyed) <see cref="AIAgent"/>.
+    /// Resolves the <see cref="AgentSessionStore"/> for the current run. <c>AddFoundryResponses</c> registers
+    /// the default store unless the caller registered one, so this fails only for a handler built without it.
     /// </summary>
-    private AgentSessionStore ResolveSessionStore(CreateResponse request)
-    {
-        var agentName = GetAgentName(request);
-
-        if (!string.IsNullOrEmpty(agentName))
-        {
-            var sessionStore = this._serviceProvider.GetKeyedService<AgentSessionStore>(agentName);
-            if (sessionStore is not null)
-            {
-                return sessionStore;
-            }
-
-            LogKeyedSessionStoreNotFound(this._logger, agentName);
-        }
-
-        // Try non-keyed default
-        var defaultSessionStore = this._serviceProvider.GetService<AgentSessionStore>();
-        if (defaultSessionStore is not null)
-        {
-            return defaultSessionStore;
-        }
-
-        var errorMessage = string.IsNullOrEmpty(agentName)
-            ? "No agent name specified in the request (via agent.name or metadata[\"entity_id\"]) and no default AgentSessionStore is registered."
-            : $"AgentSessionStore for agent '{agentName}' not found. Ensure it is registered via builder.AddFoundryResponses(agent, agentSessionStore) or services.AddKeyedSingleton<AgentSessionStore>(\"{agentName}\", ...).";
-
-        throw new InvalidOperationException(errorMessage);
-    }
-
-    private static string? GetAgentName(CreateResponse request)
-    {
-        // Try agent.name from AgentReference
-        var agentName = request.AgentReference?.Name;
-
-        // Fall back to "model" field (OpenAI clients send the agent name as the model)
-        if (string.IsNullOrEmpty(agentName))
-        {
-            agentName = request.Model;
-        }
-
-        // Fall back to metadata["entity_id"]
-        if (string.IsNullOrEmpty(agentName) && request.Metadata?.AdditionalProperties is not null)
-        {
-            request.Metadata.AdditionalProperties.TryGetValue("entity_id", out agentName);
-        }
-
-        return agentName;
-    }
+    /// <param name="services">The service provider of the DI scope owned by the current response run.</param>
+    private static AgentSessionStore ResolveSessionStore(IServiceProvider services) =>
+        services.GetService<AgentSessionStore>()
+            ?? throw new InvalidOperationException(
+                "No AgentSessionStore is registered. Register one with AddFoundryAgentSessionStore, or pass one to AddFoundryResponses.");
 
     /// <summary>
-    /// The toolbox outcome for one request. A non-empty <see cref="Consents"/> stops the turn for OAuth consent, and
-    /// <see cref="Tools"/> holds the toolbox tools to add to the run.
+    /// Holds the agent served for one run and disposes a telemetry wrapper created for that run only.
     /// </summary>
-    private readonly record struct ToolboxRequestResolution(
-        IReadOnlyList<AITool> Tools,
-        IReadOnlyList<McpConsentInfo> Consents);
+    private sealed class ServedAgentLease(AIAgent agent, IDisposable? ownedTelemetry = null) : IDisposable
+    {
+        private IDisposable? _ownedTelemetry = ownedTelemetry;
+
+        internal AIAgent Agent { get; } = agent;
+
+        public void Dispose()
+        {
+            this._ownedTelemetry?.Dispose();
+            this._ownedTelemetry = null;
+        }
+    }
 
     [LoggerMessage(
         EventId = 0,
@@ -1031,9 +1028,4 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler
         string toolName,
         string toolboxName,
         string responseId);
-
-    [LoggerMessage(LogLevel.Warning, "Agent '{AgentName}' not found in keyed services. Attempting default resolution.", EventId = 0)]
-    private static partial void LogKeyedAgentNotFound(ILogger logger, string agentName);
-    [LoggerMessage(LogLevel.Warning, "SessionStore for agent '{AgentName}' not found in keyed services. Attempting default resolution.", EventId = 0)]
-    private static partial void LogKeyedSessionStoreNotFound(ILogger logger, string agentName);
 }

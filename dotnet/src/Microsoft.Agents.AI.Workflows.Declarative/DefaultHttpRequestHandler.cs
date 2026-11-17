@@ -3,7 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
-using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -43,6 +43,10 @@ namespace Microsoft.Agents.AI.Workflows.Declarative;
 /// disables the client's independent timeout so longer workflow deadlines are honored.
 /// </para>
 /// <para>
+/// Response bodies are limited to 10 MiB after any decompression performed by the HTTP pipeline.
+/// Responses exceeding this limit throw <see cref="HttpRequestException"/> before string decoding.
+/// </para>
+/// <para>
 /// Redirects are handled explicitly so each destination is checked against the allowlist and workflow-supplied
 /// headers are not forwarded. Before sending, the pipeline must terminate in a supported HTTP transport with
 /// automatic redirects and cookies disabled. Unsupported transports are rejected. Application-owned delegating
@@ -52,8 +56,9 @@ namespace Microsoft.Agents.AI.Workflows.Declarative;
 public sealed class DefaultHttpRequestHandler : IHttpRequestHandler
 {
     private const int MaxAutomaticRedirections = 50;
+    private const int MaxResponseBodySize = 10 * 1024 * 1024;
 
-    private readonly HashSet<string> _allowedHosts;
+    private readonly AllowedHttpHosts _allowedHosts;
     private readonly IHttpMessageHandlerFactory _httpMessageHandlerFactory;
     private readonly string _httpClientName;
 
@@ -83,32 +88,7 @@ public sealed class DefaultHttpRequestHandler : IHttpRequestHandler
     {
         Throw.IfNull(allowedHosts);
         Throw.IfNull(httpMessageHandlerFactory);
-        this._allowedHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string host in allowedHosts)
-        {
-            string hostName = host;
-            int port = 443;
-            if (!string.IsNullOrWhiteSpace(host) && Uri.CheckHostName(host) == UriHostNameType.Unknown)
-            {
-                int separator = host.LastIndexOf(':');
-                if (separator > 0 && (host.StartsWith("[", StringComparison.Ordinal) || host.IndexOf(':') == separator))
-                {
-                    hostName = host.Substring(0, separator);
-                    if (!int.TryParse(host.Substring(separator + 1), NumberStyles.None, CultureInfo.InvariantCulture, out port))
-                    {
-                        port = -1;
-                    }
-                }
-            }
-
-            if (string.IsNullOrWhiteSpace(hostName) || Uri.CheckHostName(hostName) == UriHostNameType.Unknown ||
-                port is < 1 or > 65535)
-            {
-                throw new ArgumentException("Allowed hosts must be DNS names or IP literals with an optional port from 1 to 65535, without schemes, paths, or wildcards. IPv6 literals with a port must be bracketed.", nameof(allowedHosts));
-            }
-
-            this._allowedHosts.Add(NormalizeDestination(new UriBuilder(Uri.UriSchemeHttps, hostName, port).Uri));
-        }
+        this._allowedHosts = new(allowedHosts);
 
         this._httpMessageHandlerFactory = httpMessageHandlerFactory;
         this._httpClientName = httpClientName ?? string.Empty;
@@ -155,13 +135,13 @@ public sealed class DefaultHttpRequestHandler : IHttpRequestHandler
 
         for (int redirectCount = 0; redirectCount <= MaxAutomaticRedirections; redirectCount++)
         {
-            if (!this._allowedHosts.Contains(NormalizeDestination(currentUri)))
+            if (!this._allowedHosts.Contains(currentUri))
             {
                 throw new HttpRequestException("The request host and port are not in the allowed hosts list.");
             }
 
             HttpMessageHandler messageHandler = this._httpMessageHandlerFactory.CreateHandler(this._httpClientName);
-            ValidateTransport(messageHandler);
+            HttpTransportValidation.Validate(messageHandler);
             using HttpClient client = new(messageHandler, disposeHandler: false);
             if (timeoutCts is not null)
             {
@@ -181,9 +161,14 @@ public sealed class DefaultHttpRequestHandler : IHttpRequestHandler
                 continue;
             }
 
-            string? body = httpResponse.Content is null
-                ? null
-                : await ReadResponseBodyAsStringAsync(httpResponse.Content, effectiveToken).ConfigureAwait(false);
+            effectiveToken.ThrowIfCancellationRequested();
+            string? body = null;
+            if (httpResponse.Content is not null)
+            {
+                body = httpRequest.Method == HttpMethod.Head || httpResponse.StatusCode == HttpStatusCode.NotModified
+                    ? string.Empty
+                    : await ReadResponseBodyAsStringAsync(httpResponse.Content, effectiveToken).ConfigureAwait(false);
+            }
 
             Dictionary<string, IReadOnlyList<string>> headers = new(StringComparer.OrdinalIgnoreCase);
             AppendHeaders(headers, httpResponse.Headers);
@@ -204,62 +189,82 @@ public sealed class DefaultHttpRequestHandler : IHttpRequestHandler
         throw new HttpRequestException($"The maximum number of HTTP redirects ({MaxAutomaticRedirections}) was exceeded.");
     }
 
-    private static void ValidateTransport(HttpMessageHandler handler)
-    {
-        while (handler is DelegatingHandler delegatingHandler)
-        {
-            handler = delegatingHandler.InnerHandler
-                ?? throw new InvalidOperationException("The HTTP handler pipeline must have a primary handler.");
-        }
-
-        bool allowAutoRedirect;
-        bool useCookies;
-        if (handler is HttpClientHandler httpClientHandler)
-        {
-            allowAutoRedirect = httpClientHandler.AllowAutoRedirect;
-            useCookies = httpClientHandler.UseCookies;
-        }
-#if NET
-        else if (handler is SocketsHttpHandler socketsHttpHandler)
-        {
-            allowAutoRedirect = socketsHttpHandler.AllowAutoRedirect;
-            useCookies = socketsHttpHandler.UseCookies;
-        }
-#endif
-        else
-        {
-            throw new InvalidOperationException("The HTTP handler pipeline must use a supported primary HTTP handler.");
-        }
-
-        if (allowAutoRedirect || useCookies)
-        {
-            throw new InvalidOperationException("The primary HTTP handler must disable automatic redirects and cookies.");
-        }
-    }
-
     private static async Task<string> ReadResponseBodyAsStringAsync(HttpContent content, CancellationToken cancellationToken)
     {
-#if NET
-        return await content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+#if NET9_0_OR_GREATER
+        await content.LoadIntoBufferAsync(MaxResponseBodySize, cancellationToken).ConfigureAwait(false);
 #else
-        Task<string> readTask = content.ReadAsStringAsync();
-        Task cancellationTask = Task.Delay(Timeout.Infinite, cancellationToken);
+        Task readTask = content.LoadIntoBufferAsync(MaxResponseBodySize);
+        using CancellationTokenSource cancellationWaitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task cancellationTask = Task.Delay(Timeout.Infinite, cancellationWaitCts.Token);
         Task completedTask = await Task.WhenAny(readTask, cancellationTask).ConfigureAwait(false);
-        if (completedTask == readTask)
+        cancellationWaitCts.Cancel();
+        if (completedTask != readTask)
         {
-            return await readTask.ConfigureAwait(false);
+            content.Dispose();
+            _ = readTask.ContinueWith(
+                static task => _ = task.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new OperationCanceledException(cancellationToken);
         }
 
-        content.Dispose();
-        _ = readTask.ContinueWith(
-            static task => _ = task.Exception,
-            CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-
+        await readTask.ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        throw new OperationCanceledException(cancellationToken);
 #endif
+
+        // Copying buffered content to a counting sink checks its actual size without another body allocation.
+        using ResponseBodySizeValidator validator = new();
+#if NET
+        await content.CopyToAsync(validator, cancellationToken).ConfigureAwait(false);
+#else
+        await content.CopyToAsync(validator).ConfigureAwait(false);
+#endif
+        cancellationToken.ThrowIfCancellationRequested();
+
+#if NET
+        string body = await content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+#else
+        string body = await content.ReadAsStringAsync().ConfigureAwait(false);
+#endif
+        cancellationToken.ThrowIfCancellationRequested();
+        return body;
+    }
+
+    private sealed class ResponseBodySizeValidator : Stream
+    {
+        private long _bytesWritten;
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (count > MaxResponseBodySize - this._bytesWritten)
+            {
+                throw new HttpRequestException($"The HTTP response body exceeds the maximum size of {MaxResponseBodySize} bytes.");
+            }
+
+            this._bytesWritten += count;
+        }
     }
 
     private static HttpRequestMessage BuildHttpRequestMessage(HttpRequestInfo request)
@@ -327,9 +332,6 @@ public sealed class DefaultHttpRequestHandler : IHttpRequestHandler
             nameof(value),
             $"HTTP header '{name}' contains invalid characters.");
     }
-
-    private static string NormalizeDestination(Uri uri) =>
-        $"{uri.IdnHost.TrimEnd('.')}:{uri.Port.ToString(CultureInfo.InvariantCulture)}";
 
     private static Uri CreateAbsoluteUri(string requestUri)
     {
