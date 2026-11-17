@@ -189,6 +189,73 @@ public class WorkflowFormulaStateTests
     }
 
     [Theory]
+    [InlineData(VariableScopeNames.Local, false)]
+    [InlineData(VariableScopeNames.Global, false)]
+    [InlineData(VariableScopeNames.System, false)]
+    [InlineData(VariableScopeNames.Local, true)]
+    [InlineData(VariableScopeNames.Global, true)]
+    [InlineData(VariableScopeNames.System, true)]
+    public async Task RestoreAsync_RestoresSensitivityWithoutCreatingValuesAsync(string scope, bool snapshot)
+    {
+        // Arrange
+        Dictionary<(string? Scope, string Key), PortableValue> values = [];
+        Dictionary<(string? Scope, string Key), SensitivityLevel> sensitivities = new()
+        {
+            [(WorkflowFormulaState.GetSensitivityScopeName(scope), "Result")] = SensitivityLevel.Sensitive,
+        };
+        IWorkflowContext context = CreateStateContext(values, sensitivities).Object;
+
+        // Act
+        if (snapshot)
+        {
+            await this.State.RestoreSnapshotAsync(context, CancellationToken.None);
+        }
+        else
+        {
+            await this.State.RestoreCheckpointAsync(context, CancellationToken.None);
+        }
+
+        // Assert
+        Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("Result", scope));
+        Assert.IsType<BlankValue>(this.State.Get("Result", scope));
+        Assert.DoesNotContain("Result", this.State.Keys(scope));
+        Assert.Empty(values);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RestoreAsync_FiltersSensitivityOnlyEnvironmentEntriesAsync(bool snapshot)
+    {
+        // Arrange
+        Dictionary<(string? Scope, string Key), PortableValue> values = [];
+        string scope = WorkflowFormulaState.GetSensitivityScopeName(VariableScopeNames.Environment);
+        Dictionary<(string? Scope, string Key), SensitivityLevel> sensitivities = new()
+        {
+            [(scope, "Allowed")] = SensitivityLevel.Sensitive,
+            [(scope, "Excluded")] = SensitivityLevel.Sensitive,
+        };
+        IWorkflowContext context = CreateStateContext(values, sensitivities).Object;
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(), restorableEnvironmentVariables: ["Allowed"]);
+
+        // Act
+        if (snapshot)
+        {
+            await state.RestoreSnapshotAsync(context, CancellationToken.None);
+        }
+        else
+        {
+            await state.RestoreCheckpointAsync(context, CancellationToken.None);
+        }
+
+        // Assert
+        Assert.Equal(SensitivityLevel.Sensitive, state.GetSensitivity("Allowed", VariableScopeNames.Environment));
+        Assert.Equal(SensitivityLevel.None, state.GetSensitivity("Excluded", VariableScopeNames.Environment));
+        Assert.Empty(state.Keys(VariableScopeNames.Environment));
+        Assert.Empty(values);
+    }
+
+    [Theory]
     [InlineData(VariableScopeNames.Local, VariableScopeNames.Topic, false, false)]
     [InlineData(VariableScopeNames.Topic, VariableScopeNames.Local, false, false)]
     [InlineData(VariableScopeNames.Local, VariableScopeNames.Topic, true, false)]

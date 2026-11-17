@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Workflows.Checkpointing;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
+using Microsoft.Agents.AI.Workflows.Declarative.Interpreter;
 using Microsoft.Agents.AI.Workflows.Declarative.Kit;
 using Microsoft.Agents.AI.Workflows.Declarative.ObjectModel;
 using Microsoft.Agents.AI.Workflows.Declarative.PowerFx;
@@ -22,6 +23,65 @@ namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.ObjectModel;
 /// </summary>
 public sealed class EditTableExecutorTest(ITestOutputHelper output) : WorkflowActionExecutorTest(output)
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoveWithUnsetResultPreservesSensitivityAfterRestoreAsync(bool snapshot)
+    {
+        // Arrange
+        EditTable model = this.CreateModel(
+            nameof(RemoveWithUnsetResultPreservesSensitivityAfterRestoreAsync), "MyTable", TableChangeType.Remove,
+            ValueExpression.Expression("If(Env.Setting, Table({id: 1}))"), "Result");
+        WorkflowFormulaState firstState = new(RecalcEngineFactory.Create());
+        firstState.Set("Setting", FormulaValue.New(false), VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        CheckpointManager manager = CheckpointManager.CreateJson(new InMemoryJsonStore(), DeclarativeWorkflowJsonOptions.Default);
+        List<CheckpointInfo> checkpoints = [];
+        await using (StreamingRun run = await InProcessExecution.RunStreamingAsync(BuildWorkflow(firstState), firstState, manager))
+        {
+            await foreach (WorkflowEvent evt in run.WatchStreamAsync())
+            {
+                Assert.False(evt is WorkflowErrorEvent, (evt as WorkflowErrorEvent)?.Exception?.ToString());
+                if (evt is SuperStepCompletedEvent { CompletionInfo.Checkpoint: { } checkpoint })
+                {
+                    checkpoints.Add(checkpoint);
+                }
+            }
+        }
+        Assert.True(checkpoints.Count >= 4);
+        WorkflowFormulaState restoredState = new(RecalcEngineFactory.Create());
+
+        // Act
+        await using StreamingRun resumed = await InProcessExecution.ResumeStreamingAsync(
+            BuildWorkflow(restoredState), checkpoints[^2], manager);
+        await foreach (WorkflowEvent evt in resumed.WatchStreamAsync())
+        {
+            Assert.False(evt is WorkflowErrorEvent, (evt as WorkflowErrorEvent)?.Exception?.ToString());
+        }
+
+        // Assert
+        Assert.Equal(SensitivityLevel.Sensitive, restoredState.GetSensitivity("Result"));
+        Assert.IsType<BlankValue>(restoredState.Get("Result"));
+        Assert.DoesNotContain("Result", restoredState.Keys(VariableScopeNames.Local));
+
+        Workflow BuildWorkflow(WorkflowFormulaState state)
+        {
+            TestWorkflowExecutor root = new();
+            DelegateActionExecutor initialize = new("initialize", state, async (context, _, cancellationToken) =>
+                await context.QueueStateUpdateAsync("MyTable", state.Engine.Eval("Table({id: 1})"),
+                    VariableScopeNames.Local, cancellationToken));
+            EditTableExecutor remove = new(model, state);
+            DelegateActionExecutor inspect = new("inspect", state, async (context, _, cancellationToken) =>
+            {
+                if (snapshot)
+                {
+                    await state.RestoreSnapshotAsync(context, cancellationToken);
+                }
+                Assert.DoesNotContain("Result", await context.ReadStateKeysAsync(VariableScopeNames.Local, cancellationToken));
+            });
+            return new WorkflowBuilder(root).AddEdge(root, initialize).AddEdge(initialize, remove).AddEdge(remove, inspect).Build();
+        }
+    }
+
     [Theory]
     [InlineData(SensitivityLevel.None)]
     [InlineData(SensitivityLevel.Sensitive)]
