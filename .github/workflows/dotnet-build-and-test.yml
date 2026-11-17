@@ -105,8 +105,7 @@ jobs:
         include:
           - { targetFramework: "net11.0", os: "ubuntu-latest", configuration: Release }
           - { targetFramework: "net10.0", os: "ubuntu-latest", configuration: Release }
-          - { targetFramework: "net9.0", os: "windows-latest", configuration: Debug }
-          - { targetFramework: "net8.0", os: "ubuntu-latest", configuration: Release }
+          - { targetFramework: "net10.0", os: "windows-latest", configuration: Debug }
           - { targetFramework: "net472", os: "windows-latest", configuration: Release }
 
     runs-on: ${{ matrix.os }}
