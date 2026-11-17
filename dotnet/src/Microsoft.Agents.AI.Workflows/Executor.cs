@@ -33,6 +33,11 @@ internal sealed class DelayedExternalRequestContext : IExternalRequestContext
             this.TargetSink is null
                 ? throw new InvalidOperationException("The external request sink has not been registered yet.")
                 : this.TargetSink.PostAsync(request);
+
+        public bool TryCancelRequest(string requestId) =>
+            this.TargetSink is null
+                ? throw new InvalidOperationException("The external request sink has not been registered yet.")
+                : this.TargetSink.TryCancelRequest(requestId);
     }
 
     private readonly Dictionary<string, (RequestPort Port, DelayRegisteredSink Sink)> _requestPorts = [];

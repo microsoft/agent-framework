@@ -76,6 +76,19 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
 
     internal void ResetChat(ResetChatSignal signal, IWorkflowContext context)
     {
+        foreach (var item in this._pendingRequests.ToArray())
+        {
+            if (item.Response is null)
+            {
+                _ = item.Request switch
+                {
+                    ToolApprovalRequestContent approval => this._userInputHandler!.TryCancelRequest(approval.RequestId),
+                    FunctionCallContent function => this._functionCallHandler!.TryCancelRequest(function.CallId),
+                    _ => throw new InvalidOperationException("Unexpected pending request content."),
+                };
+            }
+        }
+
         this._session = null;
         this._currentTurnEmitEvents = null;
         this._pendingRequests.Clear();

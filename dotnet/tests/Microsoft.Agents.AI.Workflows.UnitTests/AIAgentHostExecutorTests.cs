@@ -724,45 +724,79 @@ public class AIAgentHostExecutorTests : AIAgentHostingExecutorTestsBase
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public async Task Test_AgentHostExecutor_ResetClearsPartiallyAnsweredRequestsAsync(bool streaming, bool answerApproval)
+    public async Task Test_AgentHostExecutor_ResetRetiresPartiallyAnsweredRequestsAsync(bool streaming, bool answerApproval)
     {
         // Arrange
         ToolApprovalRequestContent approval = new("request-1", new FunctionCallContent("c1", "echo"));
         FunctionCallContent functionCall = new("c2", "external");
         List<ChatMessage> agentMessages = [new(ChatRole.Assistant, [approval, functionCall])];
         MixedContentAgent agent = new(agentMessages, TestAgentId, TestAgentName);
-        TestRunContext testContext = new();
         AIAgentHostExecutor executor = new(agent, new() { EmitAgentUpdateEvents = streaming });
-        testContext.ConfigureExecutor(executor);
-        IWorkflowContext context = testContext.BindWorkflowContext(executor.Id);
-        await executor.TakeTurnAsync(new(), context);
-        ExternalRequest[] requests = testContext.ExternalRequests.ToArray();
-        Assert.Equal(2, requests.Length);
-        ExternalResponse[] responses =
-        [
-            requests[0].CreateResponse(approval.CreateResponse(approved: false)),
-            requests[1].CreateResponse(new FunctionResultContent(functionCall.CallId, "retained external result")),
-        ];
-        var partial = await executor.Router.RouteMessageAsync(responses[answerApproval ? 0 : 1], context);
-        Assert.Null(partial?.Exception);
-        Assert.Single(agent.ReceivedMessages);
-
-        // Act
-        var reset = await executor.Router.RouteMessageAsync(new ResetChatSignal(), context);
-
-        // Assert
-        Assert.Null(reset?.Exception);
-        foreach (ExternalResponse response in responses)
+        Workflow workflow = new WorkflowBuilder(executor).Build();
+        InProcessRunner runner = InProcessRunner.CreateTopLevelRunner(workflow, CheckpointManager.CreateJson(new InMemoryJsonStore()));
+        ISuperStepRunner stepRunner = runner;
+        List<WorkflowEvent> events = [];
+        runner.OutgoingEvents.EventRaised += (_, evt) =>
         {
-            var stale = await executor.Router.RouteMessageAsync(response, context);
-            Assert.NotNull(stale);
-            Assert.IsType<InvalidOperationException>(stale.Exception);
-        }
+            events.Add(evt);
+            return default;
+        };
 
-        agentMessages.Clear();
-        agentMessages.Add(new(ChatRole.Assistant, "New conversation"));
-        await executor.TakeTurnAsync(new(), context);
-        Assert.Empty(Assert.Single(agent.ReceivedMessages.Skip(1)));
+        try
+        {
+            Assert.True(await runner.EnqueueMessageAsync(new TurnToken()));
+            Assert.True(await stepRunner.RunSuperStepAsync(default));
+            ExternalRequest[] requests = events.OfType<RequestInfoEvent>().Select(evt => evt.Request).ToArray();
+            Assert.Equal(2, requests.Length);
+            ExternalResponse[] responses =
+            [
+                requests[0].CreateResponse(approval.CreateResponse(approved: false)),
+                requests[1].CreateResponse(new FunctionResultContent(functionCall.CallId, "retained external result")),
+            ];
+            await stepRunner.EnqueueResponseAsync(responses[answerApproval ? 0 : 1]);
+            Assert.True(await stepRunner.RunSuperStepAsync(default));
+            Assert.True(stepRunner.HasUnservicedRequests);
+            Assert.Single(agent.ReceivedMessages);
+            await runner.RestoreCheckpointAsync(runner.Checkpoints[^1]);
+
+            ExternalRequest unrelated = ExternalRequest.Create(RequestPort.Create<string, int>("unrelated-port"), "Other executor's question", "unrelated-id");
+            await runner.RunContext.PostAsync(unrelated);
+
+            // Act
+            Assert.True(await runner.EnqueueMessageAsync(new ResetChatSignal()));
+            Assert.True(await stepRunner.RunSuperStepAsync(default));
+
+            // Assert
+            var resetState = await runner.RunContext.ExportStateAsync();
+            Assert.Equal(unrelated.RequestId, Assert.Single(resetState.OutstandingRequests).RequestId);
+            Assert.True(runner.RunContext.CompleteRequest(unrelated.RequestId));
+            Assert.False(stepRunner.HasUnservicedRequests);
+
+            await runner.CheckpointAsync();
+            await runner.RestoreCheckpointAsync(runner.Checkpoints[^1]);
+            Assert.False(stepRunner.HasUnservicedRequests);
+
+            foreach (ExternalResponse response in responses)
+            {
+                await stepRunner.EnqueueResponseAsync(response);
+                InvalidOperationException stale = await Assert.ThrowsAsync<InvalidOperationException>(
+                    () => stepRunner.RunSuperStepAsync(default).AsTask());
+                Assert.Contains("No pending request with ID", stale.Message);
+            }
+
+            agentMessages.Clear();
+            agentMessages.Add(new(ChatRole.Assistant, "New conversation"));
+            Assert.True(await runner.EnqueueMessageAsync(new TurnToken()));
+            Assert.True(await stepRunner.RunSuperStepAsync(default));
+            Assert.Empty(Assert.Single(agent.ReceivedMessages.Skip(1)));
+            Assert.False(stepRunner.HasUnservicedRequests);
+            Assert.Empty(events.OfType<ExecutorFailedEvent>());
+            Assert.Empty(events.OfType<WorkflowErrorEvent>());
+        }
+        finally
+        {
+            await runner.RequestEndRunAsync();
+        }
     }
 
     #region FilterForwardableMessages tests

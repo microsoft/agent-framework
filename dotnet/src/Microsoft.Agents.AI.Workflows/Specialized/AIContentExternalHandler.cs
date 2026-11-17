@@ -46,6 +46,9 @@ internal sealed class AIContentExternalHandler<TRequestContent, TResponseContent
              ? context.SendMessageAsync(requestContent, cancellationToken: cancellationToken)
              : this._portBinding.PostRequestAsync(requestContent, this.CreateExternalRequestId(id), cancellationToken);
 
+    public bool TryCancelRequest(string id)
+        => !this.IsIntercepted && this._portBinding.Sink.TryCancelRequest(this.CreateExternalRequestId(id));
+
     [MemberNotNullWhen(false, nameof(_portBinding))]
     private bool IsIntercepted => this._portBinding == null;
 
