@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -18,98 +19,79 @@ namespace Microsoft.Agents.AI.Workflows.Declarative;
 /// </summary>
 /// <remarks>
 /// <para>
-/// This handler supports per-request authentication via an optional <c>httpClientProvider</c> callback that
-/// returns a pre-configured <see cref="HttpClient"/> for a given request (e.g. authenticated, custom handler).
-/// When the provider returns <see langword="null"/>, or no provider is supplied, a shared internal <see cref="HttpClient"/>
-/// is used.
+/// This handler obtains a handler pipeline from the application-owned <see cref="IHttpMessageHandlerFactory"/>
+/// and creates and disposes an HTTP client for each request, including redirects, without disposing the pipeline.
+/// The factory manages the lifetime of the underlying HTTP handlers.
+/// Configure the named pipeline with automatic redirects and cookies disabled. Authentication handlers must
+/// bind credentials to the intended origin on each request, including redirects; do not put credentials in
+/// headers when multiple origins are allowed. Client configuration registered through
+/// <see cref="IHttpClientFactory"/> does not apply; configure headers and authentication in delegating handlers.
+/// </para>
+/// <para>
+/// Requests must use HTTP or HTTPS and target a host explicitly allowed by the application, including after
+/// redirects. Every constructor requires an explicit allowlist; an empty list rejects all requests.
+/// Host matching is exact and case-insensitive, with internationalized names and trailing DNS dots normalized;
+/// wildcards and implicit subdomains are not supported. Entries may include a port; omitted ports default to 443.
+/// Authorization matches the host and port, independently of whether HTTP or HTTPS is used.
+/// The allowlist is copied at construction and applies before creating a client.
+/// Workflow-supplied Host headers are rejected; the transport derives the authority from the request URL.
+/// DNS resolution and network routing are delegated to the HTTP transport, not classified by this handler.
 /// </para>
 /// <para>
 /// The handler applies the per-request <see cref="HttpRequestInfo.Timeout"/> using a linked <see cref="CancellationTokenSource"/>
-/// so it does not mutate <see cref="HttpClient.Timeout"/> on shared instances.
+/// for the entire operation, including redirects and response body reads. A positive per-request timeout
+/// disables the client's independent timeout so longer workflow deadlines are honored.
 /// </para>
 /// <para>
-/// Redirects are handled by this handler only when using its internally owned client, which disables automatic
-/// redirects so per-request headers are not forwarded to redirect destinations. If a supplied client returns a
-/// redirect response, this handler does not follow it because the client's redirect behavior is opaque. Supplied
-/// clients should disable automatic redirects and handle redirect responses before returning them to this handler.
-/// The provider is invoked for redirect destinations, but redirects that would switch from the internally owned
-/// client to a provider-supplied client are rejected before sending the redirected request.
+/// Response bodies are limited to 10 MiB after any decompression performed by the HTTP pipeline.
+/// Responses exceeding this limit throw <see cref="HttpRequestException"/> before string decoding.
+/// </para>
+/// <para>
+/// Redirects are handled explicitly so each destination is checked against the allowlist and workflow-supplied
+/// headers are not forwarded. Before sending, the pipeline must terminate in a supported HTTP transport with
+/// automatic redirects and cookies disabled. Unsupported transports are rejected. Application-owned delegating
+/// handlers must preserve the validated destination and must not follow redirects themselves.
 /// </para>
 /// </remarks>
-public sealed class DefaultHttpRequestHandler : IHttpRequestHandler, IAsyncDisposable
+public sealed class DefaultHttpRequestHandler : IHttpRequestHandler
 {
     private const int MaxAutomaticRedirections = 50;
+    private const int MaxResponseBodySize = 10 * 1024 * 1024;
 
-    private readonly Func<HttpRequestInfo, CancellationToken, Task<HttpClient?>>? _httpClientProvider;
-    private readonly Lazy<HttpClient> _ownedHttpClient;
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="DefaultHttpRequestHandler"/> class that uses an
-    /// internally owned <see cref="HttpClient"/> for all requests. The internal client is disposed
-    /// when <see cref="DisposeAsync"/> is called.
-    /// </summary>
-    public DefaultHttpRequestHandler()
-        : this(httpClientProvider: null)
-    {
-    }
+    private readonly AllowedHttpHosts _allowedHosts;
+    private readonly IHttpMessageHandlerFactory _httpMessageHandlerFactory;
+    private readonly string _httpClientName;
 
     /// <summary>
-    /// Initializes a new instance of the <see cref="DefaultHttpRequestHandler"/> class that uses the
-    /// supplied <see cref="HttpClient"/> for all requests.
+    /// Initializes a new instance of the <see cref="DefaultHttpRequestHandler"/> class with allowed hosts
+    /// and an application-owned HTTP message handler factory.
     /// </summary>
-    /// <param name="httpClient">
-    /// The <see cref="HttpClient"/> to use for all requests. The caller retains ownership of this
-    /// instance; it is not disposed by <see cref="DisposeAsync"/>.
+    /// <param name="allowedHosts">
+    /// The exact DNS names or IP literals, optionally including a port, the application permits.
+    /// Omitted ports default to 443. Use brackets around IPv6 literals when specifying a port.
+    /// Schemes, paths, and wildcards are not supported. An empty collection rejects all requests.
+    /// The collection is copied.
     /// </param>
-    /// <exception cref="ArgumentNullException"><paramref name="httpClient"/> is <see langword="null"/>.</exception>
-    public DefaultHttpRequestHandler(HttpClient httpClient)
-        : this(CreateSingleClientProvider(httpClient))
-    {
-    }
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="DefaultHttpRequestHandler"/> class that selects
-    /// an <see cref="HttpClient"/> per request via a caller-supplied callback — for example, to route
-    /// different URLs through differently authenticated clients.
-    /// </summary>
-    /// <param name="httpClientProvider">
-    /// An optional callback invoked for each request. The callback receives the <see cref="HttpRequestInfo"/>
-    /// and should return a pre-configured <see cref="HttpClient"/> (e.g. with authentication or a custom
-    /// transport). Return <see langword="null"/> to fall back to the handler's shared internal
-    /// <see cref="HttpClient"/>.
+    /// <param name="httpMessageHandlerFactory">
+    /// The factory supplying pooled handler pipelines. The primary handler must be a
+    /// <see cref="HttpClientHandler"/> or, on .NET, a <c>SocketsHttpHandler</c>,
+    /// with automatic redirects and cookies disabled. Bind authentication to the intended origin in a
+    /// delegating handler. The application owns the factory and its handlers.
     /// </param>
-    /// <remarks>
-    /// <para>
-    /// <b>Redirects</b>: the callback is also invoked for redirect destinations when the internally owned client
-    /// follows a redirect. It may reject a destination by throwing, or return <see langword="null"/> to continue
-    /// using the internally owned client. Returning a client for a redirect destination causes an
-    /// <see cref="HttpRequestException"/>; redirects cannot change the selected client.
-    /// </para>
-    /// <para>
-    /// <b>Ownership</b>: the caller is solely responsible for the lifetime of clients returned by this
-    /// callback. <see cref="DefaultHttpRequestHandler"/> will <b>not</b> dispose provider-returned
-    /// clients; only the handler's internally owned fallback client is disposed by <see cref="DisposeAsync"/>.
-    /// </para>
-    /// <para>
-    /// <b>Reuse</b>: callers are expected to cache and reuse clients (for example, keyed by base URL or
-    /// auth scope) across requests. Returning a newly allocated <see cref="HttpClient"/> on every
-    /// invocation will leak sockets and handler resources.
-    /// </para>
-    /// </remarks>
-    public DefaultHttpRequestHandler(Func<HttpRequestInfo, CancellationToken, Task<HttpClient?>>? httpClientProvider)
+    /// <param name="httpClientName">The configured client name, or <see langword="null"/> for the default client.</param>
+    /// <exception cref="ArgumentNullException">An argument other than <paramref name="httpClientName"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">An allowed host is invalid.</exception>
+    public DefaultHttpRequestHandler(
+        IEnumerable<string> allowedHosts,
+        IHttpMessageHandlerFactory httpMessageHandlerFactory,
+        string? httpClientName = null)
     {
-        this._httpClientProvider = httpClientProvider;
-        this._ownedHttpClient = new Lazy<HttpClient>(CreateOwnedHttpClient, LazyThreadSafetyMode.ExecutionAndPublication);
-    }
+        Throw.IfNull(allowedHosts);
+        Throw.IfNull(httpMessageHandlerFactory);
+        this._allowedHosts = new(allowedHosts);
 
-    private static Func<HttpRequestInfo, CancellationToken, Task<HttpClient?>> CreateSingleClientProvider(HttpClient httpClient)
-    {
-        if (httpClient is null)
-        {
-            throw new ArgumentNullException(nameof(httpClient));
-        }
-
-        return (_, _) => Task.FromResult<HttpClient?>(httpClient);
+        this._httpMessageHandlerFactory = httpMessageHandlerFactory;
+        this._httpClientName = httpClientName ?? string.Empty;
     }
 
     /// <inheritdoc/>
@@ -132,6 +114,17 @@ public sealed class DefaultHttpRequestHandler : IHttpRequestHandler, IAsyncDispo
 
         HttpRequestInfo currentRequest = CreateCanonicalRequestInfo(request, out Uri currentUri);
 
+        if (request.Headers is not null)
+        {
+            foreach (KeyValuePair<string, string> header in request.Headers)
+            {
+                if (string.Equals(header.Key, "Host", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new HttpRequestException("Request headers must not override the Host header.");
+                }
+            }
+        }
+
         using CancellationTokenSource? timeoutCts = request.Timeout is { } timeout && timeout > TimeSpan.Zero
             ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
             : null;
@@ -142,17 +135,18 @@ public sealed class DefaultHttpRequestHandler : IHttpRequestHandler, IAsyncDispo
 
         for (int redirectCount = 0; redirectCount <= MaxAutomaticRedirections; redirectCount++)
         {
-            HttpClient? providedClient = null;
-            if (this._httpClientProvider is not null)
+            if (!this._allowedHosts.Contains(currentUri))
             {
-                providedClient = await this._httpClientProvider(currentRequest, effectiveToken).ConfigureAwait(false);
-                if (redirectCount > 0 && providedClient is not null)
-                {
-                    throw new HttpRequestException("Redirects that change the HTTP client are not allowed.");
-                }
+                throw new HttpRequestException("The request host and port are not in the allowed hosts list.");
             }
 
-            HttpClient client = providedClient ?? this._ownedHttpClient.Value;
+            HttpMessageHandler messageHandler = this._httpMessageHandlerFactory.CreateHandler(this._httpClientName);
+            HttpTransportValidation.Validate(messageHandler);
+            using HttpClient client = new(messageHandler, disposeHandler: false);
+            if (timeoutCts is not null)
+            {
+                client.Timeout = Timeout.InfiniteTimeSpan;
+            }
 
             using HttpRequestMessage httpRequest = BuildHttpRequestMessage(currentRequest);
 
@@ -160,17 +154,21 @@ public sealed class DefaultHttpRequestHandler : IHttpRequestHandler, IAsyncDispo
                 .SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, effectiveToken)
                 .ConfigureAwait(false);
 
-            if (providedClient is null &&
-                TryCreateRedirectRequest(httpResponse, currentRequest, currentUri, out HttpRequestInfo? redirectRequest, out Uri? redirectUri))
+            if (TryCreateRedirectRequest(httpResponse, currentRequest, currentUri, out HttpRequestInfo? redirectRequest, out Uri? redirectUri))
             {
                 currentRequest = redirectRequest;
                 currentUri = redirectUri;
                 continue;
             }
 
-            string? body = httpResponse.Content is null
-                ? null
-                : await ReadResponseBodyAsStringAsync(httpResponse.Content, effectiveToken).ConfigureAwait(false);
+            effectiveToken.ThrowIfCancellationRequested();
+            string? body = null;
+            if (httpResponse.Content is not null)
+            {
+                body = httpRequest.Method == HttpMethod.Head || httpResponse.StatusCode == HttpStatusCode.NotModified
+                    ? string.Empty
+                    : await ReadResponseBodyAsStringAsync(httpResponse.Content, effectiveToken).ConfigureAwait(false);
+            }
 
             Dictionary<string, IReadOnlyList<string>> headers = new(StringComparer.OrdinalIgnoreCase);
             AppendHeaders(headers, httpResponse.Headers);
@@ -193,38 +191,80 @@ public sealed class DefaultHttpRequestHandler : IHttpRequestHandler, IAsyncDispo
 
     private static async Task<string> ReadResponseBodyAsStringAsync(HttpContent content, CancellationToken cancellationToken)
     {
-#if NET
-        return await content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+#if NET9_0_OR_GREATER
+        await content.LoadIntoBufferAsync(MaxResponseBodySize, cancellationToken).ConfigureAwait(false);
 #else
-        Task<string> readTask = content.ReadAsStringAsync();
-        Task cancellationTask = Task.Delay(Timeout.Infinite, cancellationToken);
+        Task readTask = content.LoadIntoBufferAsync(MaxResponseBodySize);
+        using CancellationTokenSource cancellationWaitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task cancellationTask = Task.Delay(Timeout.Infinite, cancellationWaitCts.Token);
         Task completedTask = await Task.WhenAny(readTask, cancellationTask).ConfigureAwait(false);
-        if (completedTask == readTask)
+        cancellationWaitCts.Cancel();
+        if (completedTask != readTask)
         {
-            return await readTask.ConfigureAwait(false);
+            content.Dispose();
+            _ = readTask.ContinueWith(
+                static task => _ = task.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new OperationCanceledException(cancellationToken);
         }
 
-        content.Dispose();
-        _ = readTask.ContinueWith(
-            static task => _ = task.Exception,
-            CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-
+        await readTask.ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        throw new OperationCanceledException(cancellationToken);
 #endif
+
+        // Copying buffered content to a counting sink checks its actual size without another body allocation.
+        using ResponseBodySizeValidator validator = new();
+#if NET
+        await content.CopyToAsync(validator, cancellationToken).ConfigureAwait(false);
+#else
+        await content.CopyToAsync(validator).ConfigureAwait(false);
+#endif
+        cancellationToken.ThrowIfCancellationRequested();
+
+#if NET
+        string body = await content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+#else
+        string body = await content.ReadAsStringAsync().ConfigureAwait(false);
+#endif
+        cancellationToken.ThrowIfCancellationRequested();
+        return body;
     }
 
-    /// <inheritdoc/>
-    public ValueTask DisposeAsync()
+    private sealed class ResponseBodySizeValidator : Stream
     {
-        if (this._ownedHttpClient.IsValueCreated)
+        private long _bytesWritten;
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
         {
-            this._ownedHttpClient.Value.Dispose();
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
         }
 
-        return default;
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (count > MaxResponseBodySize - this._bytesWritten)
+            {
+                throw new HttpRequestException($"The HTTP response body exceeds the maximum size of {MaxResponseBodySize} bytes.");
+            }
+
+            this._bytesWritten += count;
+        }
     }
 
     private static HttpRequestMessage BuildHttpRequestMessage(HttpRequestInfo request)
@@ -293,23 +333,17 @@ public sealed class DefaultHttpRequestHandler : IHttpRequestHandler, IAsyncDispo
             $"HTTP header '{name}' contains invalid characters.");
     }
 
-    private static HttpClient CreateOwnedHttpClient()
-    {
-        HttpClientHandler handler = new()
-        {
-            AllowAutoRedirect = false,
-            UseCookies = false,
-            CheckCertificateRevocationList = true
-        };
-
-        return new HttpClient(handler);
-    }
-
     private static Uri CreateAbsoluteUri(string requestUri)
     {
         if (!Uri.TryCreate(requestUri, UriKind.Absolute, out Uri? uri))
         {
             throw new ArgumentException("Request URL must be an absolute URL.", nameof(requestUri));
+        }
+
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new HttpRequestException("Request URLs must use HTTP or HTTPS.");
         }
 
         return uri;
@@ -348,6 +382,7 @@ public sealed class DefaultHttpRequestHandler : IHttpRequestHandler, IAsyncDispo
         redirectUri = response.Headers.Location.IsAbsoluteUri
             ? response.Headers.Location
             : new Uri(currentUri, response.Headers.Location);
+        redirectUri = CreateAbsoluteUri(redirectUri.ToString());
 
         if (IsHttpsToHttpRedirect(currentUri, redirectUri))
         {
