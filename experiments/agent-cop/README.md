@@ -1,19 +1,78 @@
 # Agent Cop quality pilot
 
-This is a non-blocking experiment, not a CI policy. Agent Cop can express useful
-repository-specific checks, but this version is **not ready for required
-enforcement** in Agent Framework. The pilot found missed dependency violations,
-false positives, and a Python parser failure. Keep the existing analyzers and
-tests; revisit Cop after these gaps are addressed and a CI run is measured.
+This is a non-blocking experiment, not a CI policy. Agent Cop was run over the
+whole Agent Framework .NET and Python source trees with its built-in C# and
+Python packages, and three repository-specific rules were written and tested.
+Cop is **not ready for required enforcement** here: of 8,274 findings on the
+repository, triage found no correctness defects and only three cosmetic issues.
+Most findings duplicate or contradict policies that MAF already enforces
+with Ruff, Pyright, and .NET analyzers. One package crashed, and the Python
+packages needed source rewrites to finish. Keep the existing analyzers and
+tests; revisit Cop after the defects below are fixed and a CI run is measured.
 
-## Findings
+## Results on Agent Framework
 
-The pilot used Agent Framework commit `cf5ea1979562efaf993fb3d37958de0c52d612cc`
-and Agent Cop `2026.11.9.2+af7a85fd9af0cd079d0b49bc2e4f129e078b10ce`.
-The reported baseline scans used `--scope full` on isolated copies.
-The results establish no confirmed actionable repository violations.
+`scan_repository.py` exported commit `cf5ea1979562efaf993fb3d37958de0c52d612cc`
+to an isolated snapshot and ran Agent Cop
+`2026.11.9.2+af7a85fd9af0cd079d0b49bc2e4f129e078b10ce` on Windows. Times are
+single warm local runs, not CI cost.
 
-| Candidate | Observed result | Seeded cases and limitations |
+| Package | Target | Outcome | Findings (production / tests / samples) |
+| --- | --- | --- | --- |
+| `csharp-checks` | `dotnet/src` | Completed in 25 s, but reported 9,996 source-analysis errors because it cannot evaluate MAF's MSBuild imports or restore references. | 3,215 / 0 / 0 |
+| `csharp-library-checks` | `dotnet/src` | Crashed in Cop's own package: `isConstructorWithOptions` expects `Constructor`, got `CSharpMethod`. | none |
+| `python-checks` | `python/packages` | Completed in 36 s only after the workarounds below. | 865 / 3,278 / 222 |
+| `python-library-checks` | `python/packages` | Completed in 31 s with the same workarounds. | 92 / 602 / 0 |
+
+Python scans initially failed on the first file containing `# type: ignore`
+(`AttributeError: 'TypeIgnore' object has no attribute 'col_offset'`). The
+marker had to be rewritten in 266 source and stub files. Cop then failed on
+lone UTF-16 surrogate literals (`Cannot read incomplete UTF-16 JSON text`), so
+four files, including production `core/agent_framework/_skills.py`, were left
+unscanned.
+
+### C# triage
+
+| Rules | Count | Assessment |
+| --- | --- | --- |
+| `var-declarations` | 1,767 | Conflicts with MAF policy: `.editorconfig` sets every `csharp_style_var_*` option to `none`. |
+| `base-exception-catches`, `undisposed-new` | 124 | Overlap rules MAF disables (`CA1031`, `CA2000`). Sampled disposal findings were false positives: sources wrapped in `using var` or stored and disposed later. |
+| `public-method-documented`, `public-property-documented`, `public-documented` | 295 | False positives: all 24 sampled findings were internal types. The build already requires XML docs (`GenerateDocumentationFile` with warnings as errors). |
+| `uninstantiated-internal` and other semantic rules | 167+ | Unreliable with 9,996 unresolved symbols. Samples include JSON-deserialized models and attributes. |
+| `no-swallow-cancellation` | 17 | Sampled catches are filtered with `when` or intentionally fall through to shutdown handling. |
+| `sync-over-async-calls` | 4 | One is already suppressed with `VSTHRD002` in `PurviewWrapper.Dispose`. Three block inside Aspire's synchronous `ApplicationStopping` callback; valid but apparently intentional. |
+| `file-header-required`, `no-trailing-whitespace` | 5 | **Three real cosmetic issues**: a blank line before the header in `ParseValueExecutor.cs`, and trailing spaces on two lines of the shared sample `WorkflowRunner.cs`. The other two trailing spaces sit inside LLM prompt literals, so removing them changes prompt text. |
+| Naming, parameter-count, and single-type-per-file rules | 600+ | Style policies MAF has not adopted; not triaged individually. |
+
+### Python triage
+
+Of 4,365 `python-checks` findings, 3,278 are in tests and 222 in samples or
+example scripts. The 865 production findings break down as follows:
+
+| Rules | Count | Assessment |
+| --- | --- | --- |
+| `silenced-exceptions` | 316 | Noisy: about three quarters of the handlers log or re-raise. MAF's Ruff configuration already selects Bugbear and Bandit checks. |
+| `missing-function-docstring`, `missing-class-docstring` | 180 | Ruff pydocstyle (`D`, Google convention) already enforces docstrings. Cop reports at class level without naming the method and includes private classes. |
+| `type-comparison` | 126 | 115 are intentional exact-type checks such as `type(value) is bool`, which Ruff `E721` allows. 11 are false positives on function names containing `type`, for example `_get_event_type(event) == ...`. |
+| `print-calls` | 31 | 15 are already suppressed for Ruff `T201`. 16 are in the AG-UI example server and GAIA lab command-line output. |
+| `global-statement` | 18 | 15 are intentional module-level settings singletons such as `OBSERVABILITY_SETTINGS`. 3 are false positives on docstring text. |
+| `no-eval` | 17 | 16 are PowerFx `engine.eval` method calls. The one built-in `eval` is already suppressed for Ruff `S307` and Bandit `B307`. |
+| `old-style-format`, `too-many-params`, `empty-except-body`, `range-len-pattern` | 176 | Style preferences that MAF's Ruff configuration does not select; not triaged individually. |
+
+`python-library-checks` applies Azure SDK client conventions. Of 92 production
+findings, 75 ask client constructors or async methods to accept `**kwargs`,
+which contradicts `python/CODING_STANDARD.md`: "`**kwargs` is an escape route,
+not the default shape for known data."
+
+## Repository-specific rules
+
+Three custom rules in `checks/` express MAF policies that the built-in packages
+do not. Each ran with `--scope full` against an isolated copy of its real MAF
+target, and the fixtures in `fixtures/` probe the edge cases that real
+repository code can contain. These rules also found no confirmed actionable
+violations.
+
+| Rule | Result on MAF | Fixture cases and limitations |
 | --- | --- | --- |
 | .NET abstractions dependency boundary | No warnings for `Microsoft.Agents.AI.Abstractions.csproj`. | Four direct project/package references were reported. An inherited `ProjectReference` and a property-expanded `PackageReference` were missed; MSBuild evaluates both. Malformed XML terminated Cop with an unhandled exception and a nonzero exit code. |
 | Python core dependency boundary | One warning on the core `pyproject.toml`, a false positive: the `all` extra intentionally includes other framework distributions. | Required and normalized-name dependencies were detected, but Cop combines required and optional dependencies in `Project.References`, so the rule cannot distinguish them. |
@@ -24,8 +83,7 @@ The built-in Python `bare-except-clauses` check exited 2 on valid
 attribute 'col_offset'`. This reproduced on
 `python/packages/core/agent_framework/_agent_hooks.py` and a minimal fixture.
 Ruff's `E722` check completed on that source without findings; both tools
-detected a seeded bare `except`. The failed Cop scan is not a comparable
-successful full-source scan.
+detected a seeded bare `except`.
 
 Three warm, local Windows runs took 0.36-0.38 seconds for the .NET boundary,
 0.82-0.84 seconds for Python metadata, and 0.41-0.42 seconds for the sample
@@ -51,10 +109,18 @@ The machine also had .NET SDK 8.0.428 and Ruff 0.17.4.
 Cop restores matching-release packages into its user package cache on first use.
 The binary checksum above does not independently verify restored packages.
 
-From the repository root in PowerShell, set the executable path and run:
+To rerun the full-repository scan, set the executable path and pass an output
+directory outside the checkout. The script writes each package's raw JSON
+findings, its standard error, and `summary.json` with per-rule counts by area:
 
 ```powershell
 $env:COP_EXE = 'C:\path\to\cop.exe'
+python .\experiments\agent-cop\scan_repository.py <output-dir> --commit cf5ea1979562efaf993fb3d37958de0c52d612cc
+```
+
+To verify the custom rules and fixtures, run from the repository root:
+
+```powershell
 & $env:COP_EXE verify .\experiments\agent-cop\checks --strict-structure
 python .\experiments\agent-cop\tests\test_experiment.py
 ```
