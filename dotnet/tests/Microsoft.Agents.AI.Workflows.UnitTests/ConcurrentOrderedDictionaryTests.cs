@@ -66,6 +66,39 @@ public class ConcurrentOrderedDictionaryTests
     }
 
     [Fact]
+    public void QueriesReflectUpdatesAndClearAllowsOrderedReuse()
+    {
+        // Arrange
+        ConcurrentOrderedDictionary<string, int> dictionary = new();
+        Assert.True(dictionary.TryAdd("first", 1));
+        Assert.True(dictionary.TryAdd("second", 2));
+        int visited = 0;
+
+        // Act
+        Assert.True(dictionary.Any(_ =>
+        {
+            visited++;
+            return true;
+        }));
+        Assert.True(dictionary.TryUpdate("first", 3, 1));
+
+        // Assert
+        Assert.Equal(1, visited);
+        Assert.False(dictionary.Any(value => value == 1));
+
+        // Act
+        dictionary.Clear();
+
+        // Assert
+        Assert.True(dictionary.IsEmpty);
+        Assert.False(dictionary.Any(_ => true));
+        Assert.True(dictionary.TryAdd("second", 4));
+        Assert.True(dictionary.TryAdd("first", 5));
+        Assert.Equal(["second", "first"], dictionary.ToArray().Select(item => item.Key));
+        Assert.Equal([4, 5], dictionary.ToArray().Select(item => item.Value));
+    }
+
+    [Fact]
     public async Task ConcurrentWritesAndSnapshotsKeepKeysAndValuesAlignedAsync()
     {
         // Arrange
@@ -81,6 +114,7 @@ public class ConcurrentOrderedDictionaryTests
                 int key = (worker * EntriesPerWorker) + index;
                 Assert.True(dictionary.TryAdd(key, key));
                 Assert.True(dictionary.TryUpdate(key, -key, key));
+                Assert.True(dictionary.Any(value => value == -key));
                 KeyValuePair<int, int>[] current = dictionary.ToArray();
                 Assert.Equal(current.Length, current.Select(item => item.Key).Distinct().Count());
             }

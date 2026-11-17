@@ -46,7 +46,9 @@ internal sealed class AIContentExternalHandler<TRequestContent, TResponseContent
         }
     }
 
-    public bool HasPendingRequests => this._pendingRequests.ToArray().Any(item => item.Value.Response is null);
+    public bool HasPendingRequests => this._pendingRequests.Any(state => state.Response is null);
+
+    public void ClearPendingRequests() => this._pendingRequests.Clear();
 
     public ValueTask ProcessRequestContentAsync(string id, TRequestContent requestContent, IWorkflowContext context, int order = 0, CancellationToken cancellationToken = default)
     {

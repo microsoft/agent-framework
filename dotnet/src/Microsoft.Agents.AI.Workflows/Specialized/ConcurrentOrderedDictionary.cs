@@ -57,6 +57,39 @@ internal sealed class ConcurrentOrderedDictionary<TKey, TValue>
     }
 
     /// <summary>
+    /// Checks whether any value satisfies the predicate without creating a snapshot.
+    /// </summary>
+    public bool Any(Func<TValue, bool> predicate)
+    {
+        lock (this._syncLock)
+        {
+            foreach (TValue value in this._items.Values)
+            {
+                if (predicate(value))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Removes all entries under the collection lock.
+    /// </summary>
+    public void Clear()
+    {
+        lock (this._syncLock)
+        {
+            this._items.Clear();
+#if !NET9_0_OR_GREATER
+            this._keys.Clear();
+#endif
+        }
+    }
+
+    /// <summary>
     /// Adds an entry at the end if the key is not already present.
     /// </summary>
     public bool TryAdd(TKey key, TValue value)
@@ -143,10 +176,7 @@ internal sealed class ConcurrentOrderedDictionary<TKey, TValue>
             }
 
             entries = this.ToArray();
-            this._items.Clear();
-#if !NET9_0_OR_GREATER
-            this._keys.Clear();
-#endif
+            this.Clear();
             return true;
         }
     }

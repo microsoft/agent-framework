@@ -77,6 +77,8 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
     {
         this._session = null;
         this._currentTurnEmitEvents = null;
+        this._userInputHandler?.ClearPendingRequests();
+        this._functionCallHandler?.ClearPendingRequests();
     }
 
     private ValueTask HandleUserInputResponseAsync(
@@ -248,10 +250,17 @@ internal class AIAgentHostExecutor : ChatProtocolExecutor
     }
 
     protected override ValueTask TakeTurnAsync(List<ChatMessage> messages, IWorkflowContext context, bool? emitEvents, CancellationToken cancellationToken = default)
-        => this.ContinueTurnAsync(messages,
-                                  context,
-                                  TurnExtensions.ShouldEmitStreamingEvents(turnTokenSetting: emitEvents, this._options.EmitAgentUpdateEvents),
-                                  cancellationToken);
+    {
+        if (this.HasOutstandingRequests)
+        {
+            throw new InvalidOperationException($"Cannot start a new turn for agent '{this.Id}' while external responses are pending.");
+        }
+
+        return this.ContinueTurnAsync(messages,
+                                      context,
+                                      TurnExtensions.ShouldEmitStreamingEvents(turnTokenSetting: emitEvents, this._options.EmitAgentUpdateEvents),
+                                      cancellationToken);
+    }
 
     /// <summary>
     /// Preserves the external approval decision while using tool details from the agent's completed output

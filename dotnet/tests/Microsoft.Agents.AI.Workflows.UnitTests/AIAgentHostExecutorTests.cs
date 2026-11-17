@@ -395,13 +395,14 @@ public class AIAgentHostExecutorTests : AIAgentHostingExecutorTestsBase
 
             // Act
             await run.SendResponseAsync(requests[1].CreateResponse(secondApproval.CreateResponse(approved: true)));
-            await foreach (WorkflowEvent evt in run.WatchStreamAsync(blockOnPendingRequest: false, cts.Token))
+            await foreach (WorkflowEvent evt in run.WatchStreamAsync(blockOnPendingRequest: true, cts.Token))
             {
                 Assert.IsNotType<ExecutorFailedEvent>(evt);
                 Assert.IsNotType<WorkflowErrorEvent>(evt);
                 if (evt is SuperStepCompletedEvent step && step.CompletionInfo?.Checkpoint is { } checkpoint)
                 {
                     partialCheckpoint = checkpoint;
+                    break;
                 }
             }
 
@@ -577,6 +578,112 @@ public class AIAgentHostExecutorTests : AIAgentHostingExecutorTestsBase
                 FunctionResultContent result => result.CallId,
                 _ => throw new InvalidOperationException("Unexpected response content."),
             }));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Test_AgentHostExecutor_RejectsNewTurnWhileResponsesArePendingAsync(bool streaming, bool partiallyAnswered)
+    {
+        // Arrange
+        FunctionCallContent functionCall = new("c1", "external");
+        ToolApprovalRequestContent approval = new("request-2", new FunctionCallContent("c2", "echo"));
+        List<ChatMessage> agentMessages = [new(ChatRole.Assistant, [functionCall, approval])];
+        MixedContentAgent agent = new(agentMessages, TestAgentId, TestAgentName);
+        TestRunContext testContext = new();
+        AIAgentHostExecutor executor = new(agent, new() { EmitAgentUpdateEvents = streaming });
+        testContext.ConfigureExecutor(executor);
+        IWorkflowContext context = testContext.BindWorkflowContext(executor.Id);
+        await executor.TakeTurnAsync(new(), context);
+        ExternalRequest[] requests = testContext.ExternalRequests.ToArray();
+        Assert.Equal(2, requests.Length);
+        ExternalResponse functionResponse = requests[0].CreateResponse(new FunctionResultContent(functionCall.CallId, "external result"));
+        if (partiallyAnswered)
+        {
+            var partial = await executor.Router.RouteMessageAsync(functionResponse, context);
+            Assert.Null(partial?.Exception);
+        }
+
+        await executor.Router.RouteMessageAsync(new ChatMessage(ChatRole.User, "buffered question"), context);
+        agentMessages.Clear();
+        agentMessages.Add(new(ChatRole.Assistant, [new ToolApprovalRequestContent("new-request", new FunctionCallContent("new-call", "echo"))]));
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => executor.TakeTurnAsync(new(emitEvents: !streaming), context).AsTask());
+
+        // Assert
+        Assert.Contains("pending", exception.Message);
+        Assert.Single(agent.ReceivedMessages);
+        Assert.Equal(2, testContext.ExternalRequests.Count);
+
+        // Act
+        agentMessages.Clear();
+        agentMessages.Add(new(ChatRole.Assistant, [new FunctionCallContent("c2", "echo") { InformationalOnly = true }]));
+        agentMessages.Add(new(ChatRole.Tool, [new FunctionResultContent("c2", "approved result")]));
+        if (!partiallyAnswered)
+        {
+            var partial = await executor.Router.RouteMessageAsync(functionResponse, context);
+            Assert.Null(partial?.Exception);
+        }
+
+        var completed = await executor.Router.RouteMessageAsync(requests[1].CreateResponse(approval.CreateResponse(approved: true)), context);
+
+        // Assert
+        Assert.Null(completed?.Exception);
+        List<ChatMessage> resumed = Assert.Single(agent.ReceivedMessages.Skip(1));
+        Assert.Equal("buffered question", resumed[0].Text);
+        Assert.Equal("c1", Assert.IsType<FunctionResultContent>(Assert.Single(resumed[1].Contents)).CallId);
+        Assert.Equal("request-2", Assert.IsType<ToolApprovalResponseContent>(Assert.Single(resumed[2].Contents)).RequestId);
+        Assert.Equal(streaming, testContext.Events.OfType<AgentResponseUpdateEvent>().Any());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Test_AgentHostExecutor_ResetClearsPartiallyAnsweredRequestsAsync(bool streaming, bool answerApproval)
+    {
+        // Arrange
+        ToolApprovalRequestContent approval = new("request-1", new FunctionCallContent("c1", "echo"));
+        FunctionCallContent functionCall = new("c2", "external");
+        List<ChatMessage> agentMessages = [new(ChatRole.Assistant, [approval, functionCall])];
+        MixedContentAgent agent = new(agentMessages, TestAgentId, TestAgentName);
+        TestRunContext testContext = new();
+        AIAgentHostExecutor executor = new(agent, new() { EmitAgentUpdateEvents = streaming });
+        testContext.ConfigureExecutor(executor);
+        IWorkflowContext context = testContext.BindWorkflowContext(executor.Id);
+        await executor.TakeTurnAsync(new(), context);
+        ExternalRequest[] requests = testContext.ExternalRequests.ToArray();
+        Assert.Equal(2, requests.Length);
+        ExternalResponse[] responses =
+        [
+            requests[0].CreateResponse(approval.CreateResponse(approved: false)),
+            requests[1].CreateResponse(new FunctionResultContent(functionCall.CallId, "retained external result")),
+        ];
+        var partial = await executor.Router.RouteMessageAsync(responses[answerApproval ? 0 : 1], context);
+        Assert.Null(partial?.Exception);
+        Assert.Single(agent.ReceivedMessages);
+
+        // Act
+        var reset = await executor.Router.RouteMessageAsync(new ResetChatSignal(), context);
+
+        // Assert
+        Assert.Null(reset?.Exception);
+        foreach (ExternalResponse response in responses)
+        {
+            var stale = await executor.Router.RouteMessageAsync(response, context);
+            Assert.NotNull(stale);
+            Assert.IsType<InvalidOperationException>(stale.Exception);
+        }
+
+        agentMessages.Clear();
+        agentMessages.Add(new(ChatRole.Assistant, "New conversation"));
+        await executor.TakeTurnAsync(new(), context);
+        Assert.Empty(Assert.Single(agent.ReceivedMessages.Skip(1)));
     }
 
     #region FilterForwardableMessages tests
