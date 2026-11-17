@@ -2,13 +2,13 @@
 
 This is a non-blocking experiment, not a CI policy. Agent Cop was run over the
 whole Agent Framework .NET and Python source trees with its built-in C# and
-Python packages, and three repository-specific rules were written and tested.
-Cop is **not ready for required enforcement** here: of 8,274 findings on the
-repository, triage found no correctness defects and only three cosmetic issues.
+Python packages. Cop is **not ready for required enforcement** here: of 8,274
+findings on the repository, triage found no correctness defects and only three
+cosmetic issues.
 Most findings duplicate or contradict policies that MAF already enforces
 with Ruff, Pyright, and .NET analyzers. One package crashed, and the Python
 packages needed source rewrites to finish. Keep the existing analyzers and
-tests; revisit Cop after the defects below are fixed and a CI run is measured.
+tests; revisit Cop after its analysis defects are fixed and a CI run is measured.
 
 ## Results on Agent Framework
 
@@ -64,41 +64,10 @@ findings, 75 ask client constructors or async methods to accept `**kwargs`,
 which contradicts `python/CODING_STANDARD.md`: "`**kwargs` is an escape route,
 not the default shape for known data."
 
-## Repository-specific rules
-
-Three custom rules in `checks/` express MAF policies that the built-in packages
-do not. Each ran with `--scope full` against an isolated copy of its real MAF
-target, and the fixtures in `fixtures/` probe the edge cases that real
-repository code can contain. These rules also found no confirmed actionable
-violations.
-
-| Rule | Result on MAF | Fixture cases and limitations |
-| --- | --- | --- |
-| .NET abstractions dependency boundary | No warnings for `Microsoft.Agents.AI.Abstractions.csproj`. | Four direct project/package references were reported. An inherited `ProjectReference` and a property-expanded `PackageReference` were missed; MSBuild evaluates both. Malformed XML terminated Cop with an unhandled exception and a nonzero exit code. |
-| Python core dependency boundary | One warning on the core `pyproject.toml`, a false positive: the `all` extra intentionally includes other framework distributions. | Required and normalized-name dependencies were detected, but Cop combines required and optional dependencies in `Project.References`, so the rule cannot distinguish them. |
-| .NET sample README presence | 92 warnings for project files without a README in the same directory. | At least 11 projects are linked from their parent `02-agents/Agents/README.md` and are therefore false positives for this policy. The other 81 warnings were not individually triaged. A README in a target's root and a missing root README are both covered by fixtures. |
-
-The built-in Python `bare-except-clauses` check exited 2 on valid
-`# type: ignore` syntax with `AttributeError: 'TypeIgnore' object has no
-attribute 'col_offset'`. This reproduced on
-`python/packages/core/agent_framework/_agent_hooks.py` and a minimal fixture.
-Ruff's `E722` check completed on that source without findings; both tools
-detected a seeded bare `except`.
-
-Three warm, local Windows runs took 0.36-0.38 seconds for the .NET boundary,
-0.82-0.84 seconds for Python metadata, and 0.41-0.42 seconds for the sample
-README rule. These are elapsed process times for different target scopes, not
-comparative benchmarks or CI cost. No hosted CI run or CI cost was measured.
-
 ## Existing checks
 
-Ruff already checks bare `except` via `E722`, as compared above, and Pyright
-checks Python source types. .NET builds enable .NET analyzers and use additional
-analyzer packages; MSBuild's evaluated item lists expose the inherited and
-property-expanded references that the XML rule missed. Python and .NET tests
-remain necessary for behavioral correctness. Pyright, .NET analyzers, and the
-existing behavioral suites were not run against these seeded policy fixtures,
-so this pilot does not establish whether they enforce the proposed boundaries.
+Ruff and Pyright check Python code, while .NET builds enable .NET analyzers.
+Python and .NET tests remain necessary for behavioral correctness.
 
 ## Reproduce
 
@@ -117,39 +86,3 @@ findings, its standard error, and `summary.json` with per-rule counts by area:
 $env:COP_EXE = 'C:\path\to\cop.exe'
 python .\experiments\agent-cop\scan_repository.py <output-dir> --commit cf5ea1979562efaf993fb3d37958de0c52d612cc
 ```
-
-To verify the custom rules and fixtures, run from the repository root:
-
-```powershell
-& $env:COP_EXE verify .\experiments\agent-cop\checks --strict-structure
-python .\experiments\agent-cop\tests\test_experiment.py
-```
-
-The fixture suite copies the fixtures into a temporary directory under this
-experiment and removes it afterward. Tests for known defects intentionally
-assert the observed incorrect behavior; update them when retesting a fixed Cop
-release. Cop writes imported package instructions into the target's
-`.github/instructions` directory, even for an ordinary check, so do not point
-these commands at a live checkout. In this release, temporary targets under
-Windows `%LOCALAPPDATA%` can also cause package-feed discovery to exceed its
-directory limit; the fixture runner uses a repository-local temporary directory.
-
-To reproduce the baseline observations, prepare three new isolated target
-directories under the repository:
-
-1. Copy the abstractions project's `.csproj` into one directory.
-2. Copy `python/packages/core/pyproject.toml` into another.
-3. Copy only `*.csproj` and `README.md` files from `dotnet/samples` into the
-   third directory, preserving relative paths.
-
-Run the corresponding check against each copy:
-
-```powershell
-& $env:COP_EXE .\experiments\agent-cop\checks\dotnet-abstractions.cop -t <abstractions-copy> -f json --scope full
-& $env:COP_EXE .\experiments\agent-cop\checks\python-core-dependencies.cop -t <python-metadata-copy> -f json --scope full
-& $env:COP_EXE .\experiments\agent-cop\checks\dotnet-sample-readmes.cop -t <sample-copy> -f json --scope full
-```
-
-Replace the placeholders with actual paths. Exit code 1 means warnings were
-reported; a parsing failure is not a clean result. Remove the isolated copies
-afterward, including the instructions generated inside them.

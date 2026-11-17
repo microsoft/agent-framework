@@ -1,7 +1,0 @@
-[project]
-name = "agent-framework-core"
-version = "1.0.0"
-dependencies = ["pydantic>=2"]
-
-[project.optional-dependencies]
-all = ["agent-framework-foundry>=1"]

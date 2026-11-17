@@ -1,8 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <ProviderPackage>Microsoft.Agents.AI.OpenAI</ProviderPackage>
-  </PropertyGroup>
-  <ItemGroup>
-    <PackageReference Include="$(ProviderPackage)" />
-  </ItemGroup>
-</Project>

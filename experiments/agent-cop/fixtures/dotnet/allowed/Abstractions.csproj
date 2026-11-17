@@ -1,7 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <ItemGroup>
-    <PackageReference Include="Microsoft.Extensions.AI.Abstractions" />
-    <ProjectReference Update="existing.csproj" />
-    <ProjectReference Remove="removed.csproj" />
-  </ItemGroup>
-</Project>

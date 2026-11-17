@@ -1,8 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <ItemGroup>
-    <ProjectReference Include="../Provider/Provider.csproj" />
-    <ProjectReference Include="$(ProviderProject)" Condition="'$(UseProvider)' == 'true'" />
-    <PackageReference Include="Microsoft.Agents.AI.OpenAI" />
-    <PackageReference Include="microsoft.agents.ai" />
-  </ItemGroup>
-</Project>
