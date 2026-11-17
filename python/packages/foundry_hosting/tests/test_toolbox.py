@@ -626,7 +626,6 @@ async def test_web_search_without_prose_keeps_structured_result(content: list[di
     [
         ("content_first", ["Search prose"]),
         ("content_only", ["Search prose"]),
-        ("structured_only", ['{"annotations": [{"type": "url_citation", "url": "https://example.test"}]}']),
         ("both", ["Search prose", '{"annotations": [{"type": "url_citation", "url": "https://example.test"}]}']),
     ],
 )
@@ -643,6 +642,51 @@ async def test_other_mcp_content_modes_replace_citation_handling(mode: str, expe
     assert isinstance(result, list)
     assert [item.text for item in result] == expected
     assert all(item.annotations is None for item in result)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_structured_only_citations_reach_hosted_final_answer(stream: bool) -> None:
+    citation = {
+        "type": "url_citation",
+        "url": "https://example.test/source",
+        "title": "Source",
+        "start_index": 0,
+        "end_index": 4,
+    }
+    structured = {"summary": "Structured search result", "annotations": [citation]}
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {
+        "content": [{"type": "text", "text": "Hidden search prose", "_meta": {"annotations": [citation]}}],
+        "structuredContent": structured,
+    }
+    model = ToolboxApprovalClient("learn___microsoft_docs_search")
+    async with toolbox_connection(server, tool_result_content="structured_only") as toolbox:
+        host = ResponsesHostServer(agent=Agent(client=model, tools=toolbox))
+        response, events = await post_consent_response(host, {"input": "Search", "stream": stream, "store": False})
+
+    assert response["status"] == "completed", response
+    expected = {
+        "type": "url_citation",
+        "url": "https://example.test/source",
+        "title": "Source",
+        "start_index": 4,
+        "end_index": 4,
+    }
+    message = next(item for item in response["output"] if item["type"] == "message")
+    assert message["content"][0]["text"] == "done"
+    assert message["content"][0]["annotations"] == [expected]
+    if stream:
+        annotations = [
+            event["annotation"] for event in events if event["type"] == "response.output_text.annotation.added"
+        ]
+        assert annotations == [expected]
+    model_results = [
+        content for message in model.calls[1] for content in message.contents if content.type == "function_result"
+    ]
+    assert len(model_results) == 1
+    assert model_results[0].result == json.dumps(structured)
+    assert len(server.calls) == 1
 
 
 async def test_custom_mcp_result_parser_overrides_toolbox_projection() -> None:

@@ -204,7 +204,8 @@ Callers pick an explicit policy:
   are attached without spans to the selected structured result, when present.
 - ``content_first``: use ``content`` when non-empty, else ``structuredContent``
 - ``content_only``: ignore ``structuredContent`` for the model-visible result
-- ``structured_only``: ignore ``content`` for the model-visible result
+- ``structured_only``: ignore ``content`` for the model-visible result; attach recognized citations from
+  structured and content metadata without spans to the selected structured result
 - ``both``: append serialized ``structuredContent`` after ``content`` blocks
 
 The full MCP payload is still retained on the Host channel regardless of mode.
@@ -292,12 +293,15 @@ def _project_mcp_url_citations(
     mcp_type: types.CallToolResult,
     content_items: list[Content],
     structured_block: Content | None,
+    *,
+    structured_only: bool = False,
 ) -> list[Content] | None:
-    """Keep cited text content before structured content and attach its URL citations as annotations.
+    """Attach URL citations to the selected MCP result content.
 
-    When there is no text content, attach recognized citations without spans to the structured block, if present.
-    Returns ``None`` when the result is an error or has no recognized ``url_citation`` entries. ``content_items``
-    must hold exactly one parsed item per MCP content block.
+    Keep cited text before structured content unless only structured content is selected. When text is not
+    selected, attach recognized citations without spans to the structured block, if present. Returns ``None``
+    when the result is an error or has no recognized ``url_citation`` entries. ``content_items`` must hold
+    exactly one parsed item per MCP content block.
     """
     if mcp_type.is_error:
         return None
@@ -313,7 +317,7 @@ def _project_mcp_url_citations(
     ):
         return None
     has_text_content = any(item.type == "text" and item.text for item in content_items)
-    if not has_text_content and structured_block is not None:
+    if structured_block is not None and (structured_only or not has_text_content):
         citations: list[Annotation] = []
         seen: set[_MCPCitationKey] = set()
         all_annotations = [
@@ -1678,6 +1682,8 @@ class MCPTool:
         elif mode == "content_only":
             pass
         elif mode == "structured_only":
+            if structured_block is not None:
+                _project_mcp_url_citations(mcp_type, result, structured_block, structured_only=True)
             result = [structured_block] if structured_block is not None else []
         elif mode == "content_first":
             if not result and structured_block is not None:

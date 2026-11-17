@@ -1504,6 +1504,71 @@ def test_structured_first_attaches_unspanned_citations_without_search_text(conte
     assert result[0].annotations == [{"type": "citation", "url": "https://example.test/source", "title": "Source"}]
 
 
+def test_structured_only_retains_unspanned_citations_from_result_metadata():
+    shared = {
+        "type": "url_citation",
+        "url": "https://example.test/shared",
+        "title": "Shared",
+        "start_index": 0,
+        "end_index": 4,
+    }
+    aggregate = {"type": "url_citation", "url": "https://example.test/aggregate"}
+    block = {"type": "url_citation", "url": "https://example.test/block", "start_index": 0, "end_index": 4}
+    resource = {"type": "url_citation", "url": "https://example.test/resource"}
+    structured = {"annotations": [shared, aggregate, {"type": "url_citation", "url": "  "}]}
+    mcp_result = types.CallToolResult(
+        content=[
+            types.TextContent(type="text", text="Hidden prose", _meta={"annotations": [shared, block]}),
+            types.EmbeddedResource(
+                type="resource",
+                resource=types.TextResourceContents(
+                    uri="file://search.txt",
+                    text="Hidden resource",
+                    _meta={"annotations": [resource]},
+                ),
+            ),
+        ],
+        structured_content=structured,
+        _meta={"source": "server"},
+    )
+    tool = MCPTool(name="helper", tool_result_content="structured_only")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+
+    result = tool._parse_tool_result_from_mcp(mcp_result)
+
+    assert len(result) == 1
+    assert result[0].text == json.dumps(structured)
+    assert result[0].additional_properties["_meta"] == {"source": "server"}
+    assert result[0].annotations == [
+        {"type": "citation", "url": "https://example.test/shared", "title": "Shared"},
+        {"type": "citation", "url": "https://example.test/aggregate"},
+        {"type": "citation", "url": "https://example.test/block"},
+        {"type": "citation", "url": "https://example.test/resource"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("structured", "is_error"),
+    [
+        (None, False),
+        ({"annotations": [{"type": "url_citation", "url": "https://example.test/source"}]}, True),
+    ],
+)
+def test_structured_only_does_not_publish_citations_without_a_successful_structured_result(structured, is_error):
+    citation = {"type": "url_citation", "url": "https://example.test/source"}
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="Hidden prose", _meta={"annotations": [citation]})],
+        structured_content=structured,
+        is_error=is_error,
+    )
+    tool = MCPTool(name="helper", tool_result_content="structured_only")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+
+    result = tool._parse_tool_result_from_mcp(mcp_result)
+
+    assert len(result) == 1
+    assert result[0].text == (json.dumps(structured) if structured is not None else "null")
+    assert result[0].annotations is None
+
+
 async def test_generated_mcp_tool_preserves_complete_host_payload_once() -> None:
     """The generated FunctionTool path retains one complete, persistent Host payload."""
     file_meta = {

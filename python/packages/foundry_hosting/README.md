@@ -147,8 +147,9 @@ general-purpose MCP approval policy.
 `FoundryToolbox` and generic MCP tools use the default `structured_first` result handling for Toolbox search results.
 When a result contains text content and `url_citation` annotations, the text stays visible to the model before the
 structured JSON, and the citations are attached to the tool result. If the result has citations but no text content,
-they are attached without spans to the selected structured result. Another `tool_result_content` mode or a custom
-`parse_tool_results` replaces this handling, and hosted answers then receive no Toolbox citations.
+they are attached without spans to the selected structured result. With `structured_only`, only the structured JSON
+is model-visible, while recognized citations from structured and content metadata are attached without spans.
+The other `tool_result_content` modes and custom `parse_tool_results` bypass this built-in citation handling.
 
 ## Agent instances and factories
 
