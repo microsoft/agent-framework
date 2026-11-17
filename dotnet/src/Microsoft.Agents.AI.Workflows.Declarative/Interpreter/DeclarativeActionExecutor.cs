@@ -160,6 +160,22 @@ internal abstract class DeclarativeActionExecutor : Executor<ActionExecutorResul
         return result.Value;
     }
 
+    protected TableValue GetTableValue(FormulaValue value, PropertyPath path, SensitivityLevel sensitivity)
+    {
+        if (value is TableValue tableValue)
+        {
+            return tableValue;
+        }
+
+        if (sensitivity == SensitivityLevel.Sensitive)
+        {
+            Trace.TraceWarning("Table evaluation returned an empty table for reference: {0}.", path);
+            return FormulaValue.NewTable(value.Type is TableType tableType ? tableType.ToRecord() : RecordType.Empty());
+        }
+
+        throw this.Exception($"Require '{path}' to be a table, not: '{value.GetType().Name}'.");
+    }
+
     protected DeclarativeActionException Exception(string text, Exception? exception = null)
     {
         string message = $"Unexpected workflow failure during {this.Model.GetType().Name} [{this.Id}]: {text}";

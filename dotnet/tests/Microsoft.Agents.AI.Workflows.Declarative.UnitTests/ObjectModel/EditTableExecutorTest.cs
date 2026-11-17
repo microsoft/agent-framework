@@ -20,6 +20,79 @@ namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.ObjectModel;
 /// </summary>
 public sealed class EditTableExecutorTest(ITestOutputHelper output) : WorkflowActionExecutorTest(output)
 {
+    [Theory]
+    [InlineData("Table({id: 1})")]
+    [InlineData("Blank()")]
+    [InlineData("\"sample\"")]
+    public async Task EditWithLabeledTargetPreservesSensitivityAsync(string expression)
+    {
+        // Arrange
+        this.State.Set("MyTable", this.State.Engine.Eval(expression), sensitivity: SensitivityLevel.Sensitive);
+        EditTable model = this.CreateModel(
+            nameof(EditWithLabeledTargetPreservesSensitivityAsync), "MyTable", TableChangeType.Clear, (DataValue?)null);
+        EditTableExecutor action = new(model, this.State);
+
+        // Act
+        await this.ExecuteAsync(action);
+
+        // Assert
+        Assert.Empty(Assert.IsAssignableFrom<TableValue>(this.State.Get("MyTable")).Rows);
+        Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("MyTable"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoveWithConditionalValuePreservesSensitivityAsync(bool setting)
+    {
+        // Arrange
+        this.State.Set("MyTable", this.State.Engine.Eval("Table({id: 1})"));
+        this.State.Set("Result", FormulaValue.New("existing-value"));
+        this.State.Set("Setting", FormulaValue.New(setting), VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        EditTable model = this.CreateModel(
+            nameof(RemoveWithConditionalValuePreservesSensitivityAsync),
+            "MyTable",
+            TableChangeType.Remove,
+            ValueExpression.Expression("If(Env.Setting, Table({id: 1}))"),
+            "Result");
+
+        // Act
+        await this.ExecuteAsync(new EditTableExecutor(model, this.State));
+
+        // Assert
+        TableValue result = Assert.IsAssignableFrom<TableValue>(this.State.Get("MyTable"));
+        Assert.Equal(setting ? 0 : 1, result.Rows.Count());
+        Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("MyTable"));
+        Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("Result"));
+        if (setting)
+        {
+            Assert.Empty(Assert.IsAssignableFrom<RecordValue>(this.State.Get("Result")).Fields);
+        }
+        else
+        {
+            Assert.Equal("existing-value", Assert.IsType<StringValue>(this.State.Get("Result")).Value);
+        }
+    }
+
+    [Fact]
+    public async Task RemoveWithSharedResultVariablePreservesAssignmentOrderAsync()
+    {
+        // Arrange
+        this.State.Set("MyTable", this.State.Engine.Eval("Table({id: 1})"));
+        EditTable model = this.CreateModel(
+            nameof(RemoveWithSharedResultVariablePreservesAssignmentOrderAsync),
+            "MyTable",
+            TableChangeType.Remove,
+            ValueExpression.Expression("Table({id: 1})"),
+            "MyTable");
+
+        // Act
+        await this.ExecuteAsync(new EditTableExecutor(model, this.State));
+
+        // Assert
+        Assert.Empty(Assert.IsAssignableFrom<RecordValue>(this.State.Get("MyTable")).Fields);
+    }
+
     [Fact]
     public void InvalidModelNullItemsVariable() =>
         // Arrange, Act, Assert

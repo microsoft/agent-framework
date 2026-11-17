@@ -21,11 +21,8 @@ internal sealed class EditTableV2Executor(EditTableV2 model, WorkflowFormulaStat
         Throw.IfNull(this.Model.ItemsVariable, $"{nameof(this.Model)}.{nameof(this.Model.ItemsVariable)}");
 
         FormulaValue table = context.ReadState(this.Model.ItemsVariable);
-        if (table is not TableValue tableValue)
-        {
-            throw this.Exception($"Require '{this.Model.ItemsVariable.Path}' to be a table, not: '{table.GetType().Name}'.");
-        }
         SensitivityLevel tableSensitivity = this.GetSensitivity(this.Model.ItemsVariable);
+        TableValue tableValue = this.GetTableValue(table, this.Model.ItemsVariable, tableSensitivity);
 
         EditTableOperation? changeType = this.Model.ChangeType;
         if (changeType is AddItemOperation addItemOperation)
@@ -62,8 +59,8 @@ internal sealed class EditTableV2Executor(EditTableV2 model, WorkflowFormulaStat
             if (expressionResult.Value.ToFormula() is TableValue removeItemTable)
             {
                 await tableValue.RemoveAsync(removeItemTable.Rows.Select(row => row.Value), all: true, cancellationToken).ConfigureAwait(false);
-                await this.AssignAsync(this.Model.ItemsVariable, tableValue, context, mutationSensitivity).ConfigureAwait(false);
             }
+            await this.AssignAsync(this.Model.ItemsVariable, tableValue, context, mutationSensitivity).ConfigureAwait(false);
         }
         else if (changeType is TakeLastItemOperation takeLastOperation)
         {
