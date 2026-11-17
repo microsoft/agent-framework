@@ -56,15 +56,13 @@ internal sealed class EditTableExecutor(EditTable model, WorkflowFormulaState st
                 if (removeResult.Value is TableDataValue removeItemTable)
                 {
                     await tableValue.RemoveAsync(removeItemTable?.Values.Select(row => row.ToRecordValue()), all: true, cancellationToken).ConfigureAwait(false);
-                }
-                await this.AssignAsync(variablePath, tableValue, context, removeSensitivity).ConfigureAwait(false);
-                if (removeResult.Value is TableDataValue)
-                {
+                    await this.AssignAsync(variablePath, tableValue, context, removeSensitivity).ConfigureAwait(false);
                     await this.AssignAsync(this.Model.ResultVariable?.Path, RecordValue.Empty(), context, removeSensitivity).ConfigureAwait(false);
                 }
-                else if (removeSensitivity == SensitivityLevel.Sensitive && this.Model.ResultVariable?.Path is PropertyPath resultPath)
+                else
                 {
-                    await this.AssignAsync(resultPath, context.ReadState(resultPath), context, removeSensitivity).ConfigureAwait(false);
+                    await this.PropagateSensitivityAsync(variablePath, context, removeSensitivity, cancellationToken).ConfigureAwait(false);
+                    await this.PropagateSensitivityAsync(this.Model.ResultVariable?.Path, context, removeSensitivity, cancellationToken).ConfigureAwait(false);
                 }
                 break;
             case TableChangeType.Clear:

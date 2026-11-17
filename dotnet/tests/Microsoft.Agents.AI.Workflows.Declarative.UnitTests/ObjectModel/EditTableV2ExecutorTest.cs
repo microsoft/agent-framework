@@ -2,11 +2,15 @@
 
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
+using Microsoft.Agents.AI.Workflows.Declarative.Kit;
 using Microsoft.Agents.AI.Workflows.Declarative.ObjectModel;
+using Microsoft.Agents.AI.Workflows.Declarative.PowerFx;
 using Microsoft.Agents.ObjectModel;
 using Microsoft.PowerFx.Types;
+using Moq;
 
 namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.ObjectModel;
 
@@ -15,6 +19,41 @@ namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.ObjectModel;
 /// </summary>
 public sealed class EditTableV2ExecutorTest(ITestOutputHelper output) : WorkflowActionExecutorTest(output)
 {
+    [Theory]
+    [InlineData(SensitivityLevel.None)]
+    [InlineData(SensitivityLevel.Sensitive)]
+    public async Task RemoveWithBlankValueDoesNotQueueValueUpdatesAsync(SensitivityLevel sensitivity)
+    {
+        // Arrange
+        FormulaValue table = this.State.Engine.Eval("Table({id: 1})");
+        this.State.Set("MyTable", table);
+        this.State.Set("Setting", FormulaValue.New(false), VariableScopeNames.Environment, sensitivity);
+        this.State.Bind();
+        EditTableV2 model = this.CreateModel(
+            nameof(RemoveWithBlankValueDoesNotQueueValueUpdatesAsync), "MyTable",
+            new RemoveItemOperation.Builder
+            {
+                Value = ValueExpression.Expression("If(Env.Setting, Table({id: 1}))").ToBuilder()
+            }.Build());
+        EditTableV2Executor action = new(model, this.State);
+        Mock<IWorkflowContext> context = new();
+
+        // Act
+        await action.HandleAsync(new ActionExecutorResult(action.Id), context.Object);
+
+        // Assert
+        context.Verify(c => c.QueueStateUpdateAsync(
+            It.IsAny<string>(), It.IsAny<object>(), VariableScopeNames.Local, It.IsAny<CancellationToken>()), Times.Never);
+        Assert.Same(table, this.State.Get("MyTable"));
+        Assert.Equal(sensitivity, this.State.GetSensitivity("MyTable"));
+        if (sensitivity == SensitivityLevel.Sensitive)
+        {
+            context.Verify(c => c.QueueStateUpdateAsync(
+                "MyTable", sensitivity, WorkflowFormulaState.GetSensitivityScopeName(VariableScopeNames.Local),
+                It.IsAny<CancellationToken>()), Times.Once);
+        }
+    }
+
     [Theory]
     [InlineData("Table({id: 1})")]
     [InlineData("Blank()")]

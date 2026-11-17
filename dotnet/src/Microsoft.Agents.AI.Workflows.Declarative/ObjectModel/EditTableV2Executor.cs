@@ -59,8 +59,12 @@ internal sealed class EditTableV2Executor(EditTableV2 model, WorkflowFormulaStat
             if (expressionResult.Value.ToFormula() is TableValue removeItemTable)
             {
                 await tableValue.RemoveAsync(removeItemTable.Rows.Select(row => row.Value), all: true, cancellationToken).ConfigureAwait(false);
+                await this.AssignAsync(this.Model.ItemsVariable, tableValue, context, mutationSensitivity).ConfigureAwait(false);
             }
-            await this.AssignAsync(this.Model.ItemsVariable, tableValue, context, mutationSensitivity).ConfigureAwait(false);
+            else
+            {
+                await this.PropagateSensitivityAsync(this.Model.ItemsVariable, context, mutationSensitivity, cancellationToken).ConfigureAwait(false);
+            }
         }
         else if (changeType is TakeLastItemOperation takeLastOperation)
         {
