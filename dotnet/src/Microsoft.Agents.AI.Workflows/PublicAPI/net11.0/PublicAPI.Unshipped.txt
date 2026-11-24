@@ -9,3 +9,5 @@ Microsoft.Agents.AI.Workflows.AIAgentHostResponse.ForwardableMessages.get -> Sys
 Microsoft.Agents.AI.Workflows.AIAgentHostResponse.CurrentTurnMessages.get -> System.Collections.Generic.IReadOnlyList<Microsoft.Extensions.AI.ChatMessage!>!
 Microsoft.Agents.AI.Workflows.IExternalRequestEnvelopeWithContext
 Microsoft.Agents.AI.Workflows.IExternalRequestEnvelopeWithContext.GetRequestContext() -> System.Collections.Generic.IReadOnlyList<Microsoft.Extensions.AI.TextContent!>!
+const Microsoft.Agents.AI.Workflows.WorkflowAgentAdditionalProperties.ExecutorId = "executorId" -> string!
+Microsoft.Agents.AI.Workflows.WorkflowAgentAdditionalProperties
