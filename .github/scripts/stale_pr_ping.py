@@ -6,10 +6,18 @@ After a repository or organization member's latest conversation comment, warn
 and apply 'requested-info' after the warning threshold, then close after the
 closing threshold without activity. Member-authored and 'dont-close'-labeled
 pull requests are exempt. Membership uses GitHub's exact MEMBER association.
+
+STALE_PR_MODE selects how changes are made:
+- "run" (default): decide and apply changes in one pass.
+- "plan": decide changes with a read-only token and write them as JSON to the
+  "actions" step output. Nothing is changed.
+- "apply": read planned changes from STALE_PR_ACTIONS and apply each one only if
+  the pull request is still open and has not changed since it was planned.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -24,6 +32,8 @@ MEMBER_ASSOCIATION = "MEMBER"
 REQUESTED_INFO_LABEL = "requested-info"
 DONT_CLOSE_LABEL = "dont-close"
 WARNING_MARKER = "<!-- stale-pr-warning -->"
+# Only warnings posted by the workflow itself count; anyone can paste the marker.
+WARNING_AUTHOR = "github-actions[bot]"
 WARNING_THRESHOLD_DAYS = 4
 CLOSING_THRESHOLD_DAYS = 4
 WARNING_COMMENT = (
@@ -71,8 +81,13 @@ def get_latest_comment_with_retry(
 
 
 def has_warning_marker(comment: IssueComment | None) -> bool:
-    """Return whether a comment is the automated warning."""
-    return bool(comment and WARNING_MARKER in (comment.body or ""))
+    """Return whether a comment is the automated warning posted by the workflow."""
+    return bool(
+        comment
+        and comment.user is not None
+        and comment.user.login == WARNING_AUTHOR
+        and WARNING_MARKER in (comment.body or "")
+    )
 
 
 def is_exempt(pull_request: PullRequest) -> bool:
@@ -292,7 +307,146 @@ def get_runtime_thresholds() -> tuple[int, int]:
     return threshold, threshold
 
 
+ACTION_CLEAR = "clear-requested-info"
+ACTION_RESTORE = "restore-requested-info"
+ACTION_CLOSE = "close"
+ACTION_WARN = "warn"
+ACTIONS = (ACTION_CLEAR, ACTION_RESTORE, ACTION_CLOSE, ACTION_WARN)
+MODES = ("run", "plan", "apply")
+
+
+def decide_action(
+    pull_request: PullRequest,
+    latest_comment: IssueComment | None,
+    now: datetime,
+    warning_threshold_days: int,
+    closing_threshold_days: int,
+) -> str | None:
+    """Return the lifecycle action a pull request needs, if any."""
+    has_requested_info = any(
+        label.name == REQUESTED_INFO_LABEL
+        for label in pull_request.labels
+    )
+    has_marker = has_warning_marker(latest_comment)
+
+    if has_requested_info and not has_marker:
+        return ACTION_CLEAR
+    if has_marker and not has_requested_info:
+        return ACTION_RESTORE
+    if should_close(pull_request, latest_comment, now, closing_threshold_days):
+        return ACTION_CLOSE
+    if should_warn(pull_request, latest_comment, now, warning_threshold_days):
+        return ACTION_WARN
+    return None
+
+
+def perform_action(
+    action: str,
+    pull_request: PullRequest,
+    dry_run: bool,
+    closing_threshold_days: int,
+) -> bool:
+    """Apply one lifecycle action. Returns True on success."""
+    if action == ACTION_CLEAR:
+        return clear_requested_info(pull_request, dry_run)
+    if action == ACTION_RESTORE:
+        return restore_requested_info(pull_request, dry_run)
+    if action == ACTION_CLOSE:
+        return close(pull_request, dry_run)
+    if action == ACTION_WARN:
+        return warn(pull_request, dry_run, closing_threshold_days)
+    raise ValueError(f"Unknown action: {action}")
+
+
+def write_step_output(name: str, value: str) -> None:
+    """Write a single-line step output when running in GitHub Actions."""
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if output_path:
+        with open(output_path, "a", encoding="utf-8") as output:
+            output.write(f"{name}={value}\n")
+
+
+def load_planned_actions() -> list[dict]:
+    """Read and validate planned actions from STALE_PR_ACTIONS."""
+    raw = os.environ.get("STALE_PR_ACTIONS", "").strip() or "[]"
+    try:
+        planned = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"ERROR: STALE_PR_ACTIONS is not valid JSON: {exc}")
+        sys.exit(1)
+
+    def is_valid(entry: object) -> bool:
+        return (
+            isinstance(entry, dict)
+            and entry.get("action") in ACTIONS
+            and isinstance(entry.get("number"), int)
+            and not isinstance(entry.get("number"), bool)
+            and isinstance(entry.get("updated_at"), str)
+        )
+
+    if not isinstance(planned, list) or not all(is_valid(entry) for entry in planned):
+        print("ERROR: STALE_PR_ACTIONS must be a list of planned actions")
+        sys.exit(1)
+    return planned
+
+
+def record_result(
+    action: str,
+    number: int,
+    succeeded: bool,
+    warned: list[int],
+    closed: list[int],
+    failed: list[int],
+) -> None:
+    if not succeeded:
+        failed.append(number)
+    elif action == ACTION_WARN:
+        warned.append(number)
+    elif action == ACTION_CLOSE:
+        closed.append(number)
+
+
+def apply_planned_actions(
+    repo,
+    dry_run: bool,
+    closing_threshold_days: int,
+) -> tuple[int, list[int], list[int], list[int]]:
+    """Apply planned actions to pull requests that have not changed since planning."""
+    warned: list[int] = []
+    closed: list[int] = []
+    failed: list[int] = []
+    planned = load_planned_actions()
+    for entry in planned:
+        number = entry["number"]
+        try:
+            pull_request = repo.get_pull(number)
+        except GithubException as exc:
+            print(f"  ERROR: Failed to read PR #{number}: {exc}")
+            failed.append(number)
+            continue
+
+        updated_at = pull_request.updated_at.astimezone(timezone.utc).isoformat()
+        if pull_request.state != "open" or updated_at != entry["updated_at"]:
+            print(f"  Skipping PR #{number}: it changed after the plan was made")
+            continue
+
+        record_result(
+            entry["action"],
+            number,
+            perform_action(entry["action"], pull_request, dry_run, closing_threshold_days),
+            warned,
+            closed,
+            failed,
+        )
+    return len(planned), warned, closed, failed
+
+
 def main() -> None:
+    mode = os.environ.get("STALE_PR_MODE", "run").lower()
+    if mode not in MODES:
+        print(f"ERROR: STALE_PR_MODE must be one of {', '.join(MODES)}, got '{mode}'")
+        sys.exit(1)
+
     token = os.environ.get("GITHUB_TOKEN")
     if not token:
         print("ERROR: GITHUB_TOKEN environment variable is required")
@@ -312,10 +466,20 @@ def main() -> None:
     g = Github(auth=Auth.Token(token))
     repo = g.get_repo(repository)
 
+    if mode == "apply":
+        planned_count, warned, closed, failed = apply_planned_actions(
+            repo,
+            dry_run,
+            closing_threshold_days,
+        )
+        print_summary(f"Applied {planned_count} planned actions", warned, closed, failed)
+        return
+
     now = datetime.now(timezone.utc)
-    warned = []
-    closed = []
-    failed = []
+    warned: list[int] = []
+    closed: list[int] = []
+    failed: list[int] = []
+    planned: list[dict] = []
     scanned = 0
 
     print(
@@ -339,52 +503,56 @@ def main() -> None:
             failed.append(pull_request.number)
             continue
 
-        has_requested_info = any(
-            label.name == REQUESTED_INFO_LABEL
-            for label in pull_request.labels
-        )
-        has_marker = has_warning_marker(latest_comment)
-
-        if has_requested_info and not has_marker:
-            if not clear_requested_info(pull_request, dry_run):
-                failed.append(pull_request.number)
-            continue
-
-        if has_marker and not has_requested_info:
-            if not restore_requested_info(pull_request, dry_run):
-                failed.append(pull_request.number)
-            continue
-
-        if should_close(
-            pull_request,
-            latest_comment,
-            now,
-            closing_threshold_days,
-        ):
-            if close(pull_request, dry_run):
-                closed.append(pull_request.number)
-            else:
-                failed.append(pull_request.number)
-            continue
-
-        if should_warn(
+        action = decide_action(
             pull_request,
             latest_comment,
             now,
             warning_threshold_days,
-        ):
-            if warn(
-                pull_request,
-                dry_run,
-                closing_threshold_days,
-            ):
-                warned.append(pull_request.number)
-            else:
-                failed.append(pull_request.number)
+            closing_threshold_days,
+        )
+        if action is None:
             continue
 
+        if mode == "plan":
+            print(f"  Planned '{action}' for PR #{pull_request.number}")
+            planned.append({
+                "number": pull_request.number,
+                "action": action,
+                "updated_at": pull_request.updated_at.astimezone(timezone.utc).isoformat(),
+            })
+            continue
+
+        record_result(
+            action,
+            pull_request.number,
+            perform_action(action, pull_request, dry_run, closing_threshold_days),
+            warned,
+            closed,
+            failed,
+        )
+
+    if mode == "plan":
+        write_step_output("actions", json.dumps(planned, separators=(",", ":")))
+        print_summary(
+            f"Scanned {scanned} PRs, planned {len(planned)} actions",
+            warned,
+            closed,
+            failed,
+        )
+        return
+
+    print_summary(f"Scanned {scanned} PRs", warned, closed, failed)
+
+
+def print_summary(
+    prefix: str,
+    warned: list[int],
+    closed: list[int],
+    failed: list[int],
+) -> None:
+    """Print results and exit with an error when any pull request failed."""
     print(
-        f"\nDone. Scanned {scanned} PRs, warned {len(warned)}, "
+        f"\nDone. {prefix}, warned {len(warned)}, "
         f"closed {len(closed)}, failed {len(failed)}."
     )
     if warned:

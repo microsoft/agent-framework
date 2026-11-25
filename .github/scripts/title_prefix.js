@@ -148,6 +148,47 @@ function getCurrentTitle(context) {
   }
 }
 
+function getTitleForAddedLabel(currentTitle, labelAdded, prefixLabels, bracketPrefixLabels) {
+  let newTitle = null;
+
+  const titlePrefix = getMatchingValueByKey(prefixLabels, labelAdded);
+  if (titlePrefix !== null) {
+    newTitle = addTitlePrefix(currentTitle, titlePrefix, Object.values(bracketPrefixLabels));
+  }
+
+  const bracketPrefix = getMatchingValueByKey(bracketPrefixLabels, labelAdded);
+  if (bracketPrefix !== null) {
+    newTitle = addBracketPrefix(currentTitle, bracketPrefix, Object.values(prefixLabels));
+  }
+
+  return newTitle;
+}
+
+async function setTitle(github, context, title) {
+  switch (context.eventName) {
+    case 'issues':
+      await github.rest.issues.update({
+        issue_number: context.issue.number,
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        title,
+      });
+      break;
+
+    case 'pull_request_target':
+      await github.rest.pulls.update({
+        pull_number: context.issue.number,
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        title,
+      });
+      break;
+
+    default:
+      throw new Error(`Unrecognized eventName: ${context.eventName}`);
+  }
+}
+
 async function updateTitleForAddedLabel({
   github,
   context,
@@ -161,17 +202,7 @@ async function updateTitleForAddedLabel({
   }
 
   const currentTitle = getCurrentTitle(context);
-  let newTitle = null;
-
-  const titlePrefix = getMatchingValueByKey(prefixLabels, labelAdded);
-  if (titlePrefix !== null) {
-    newTitle = addTitlePrefix(currentTitle, titlePrefix, Object.values(bracketPrefixLabels));
-  }
-
-  const bracketPrefix = getMatchingValueByKey(bracketPrefixLabels, labelAdded);
-  if (bracketPrefix !== null) {
-    newTitle = addBracketPrefix(currentTitle, bracketPrefix, Object.values(prefixLabels));
-  }
+  const newTitle = getTitleForAddedLabel(currentTitle, labelAdded, prefixLabels, bracketPrefixLabels);
 
   if (newTitle === null) {
     core.info(`No title prefix configured for label "${labelAdded}".`);
@@ -183,29 +214,42 @@ async function updateTitleForAddedLabel({
     return { updated: false, newTitle };
   }
 
-  switch (context.eventName) {
-    case 'issues':
-      await github.rest.issues.update({
-        issue_number: context.issue.number,
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        title: newTitle,
-      });
-      break;
+  await setTitle(github, context, newTitle);
+  return { updated: true, newTitle };
+}
 
-    case 'pull_request_target':
-      await github.rest.pulls.update({
-        pull_number: context.issue.number,
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        title: newTitle,
-      });
-      break;
-
-    default:
-      throw new Error(`Unrecognized eventName: ${context.eventName}`);
+/**
+ * Add title prefixes for labels that this run just added. Labels added with the built-in
+ * token do not trigger the labeled workflow, so labeling workflows call this directly.
+ */
+async function updateTitleForAddedLabels({
+  github,
+  context,
+  core,
+  labels,
+  prefixLabels = DEFAULT_PREFIX_LABELS,
+  bracketPrefixLabels = DEFAULT_BRACKET_PREFIX_LABELS,
+}) {
+  const added = labels.filter(Boolean);
+  if (added.length === 0) {
+    return { updated: false };
   }
 
+  // Read the current title: the event payload can be stale.
+  const { data: item } = await github.rest.issues.get({ ...context.repo, issue_number: context.issue.number });
+  const currentTitle = item.title ?? '';
+  let newTitle = currentTitle;
+  for (const label of added) {
+    newTitle = getTitleForAddedLabel(newTitle, label, prefixLabels, bracketPrefixLabels) ?? newTitle;
+  }
+
+  if (newTitle === currentTitle) {
+    core.info('Title already includes the prefixes for the added labels.');
+    return { updated: false, newTitle };
+  }
+
+  await setTitle(github, context, newTitle);
+  core.info(`Updated title to "${newTitle}".`);
   return { updated: true, newTitle };
 }
 
@@ -250,4 +294,5 @@ module.exports = {
   hasBracketPrefix,
   syncBreakingChangeLabelFromTitle,
   updateTitleForAddedLabel,
+  updateTitleForAddedLabels,
 };

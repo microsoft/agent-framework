@@ -12,6 +12,8 @@ on:
   schedule:
     - cron: "17 11 * * 2"
 
+permissions: {}
+
 jobs:
   analyze:
     name: Analyze

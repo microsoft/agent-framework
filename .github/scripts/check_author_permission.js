@@ -1,18 +1,22 @@
 // Copyright (c) Microsoft. All rights reserved.
 
+// Repository roles that count as maintainers. GitHub reports `maintain` and
+// custom write-based roles as `write` in the legacy `permission` field.
+const TRUSTED_PERMISSIONS = new Set(['admin', 'write']);
+
 /**
- * Resolve the issue or pull request author and check their team membership.
+ * Resolve the issue or pull request author and check whether they have write
+ * access (or higher) to the repository. Works with the built-in GITHUB_TOKEN.
  *
  * @param {object} opts
  * @param {object} opts.github - Octokit REST client from actions/github-script
  * @param {object} opts.context - GitHub Actions context
  * @param {object} opts.core - GitHub Actions core toolkit
- * @param {string} opts.teamSlug - Team slug to check membership against
  * @param {string|number} opts.issueNumber - Issue or pull request number to resolve author for
  * @param {string} [opts.username] - Explicit user to check instead of the issue or pull request author
- * @returns {Promise<{author: string|null, isTeamMember: boolean}>}
+ * @returns {Promise<{author: string|null, hasWriteAccess: boolean}>}
  */
-async function checkTeamMembership({ github, context, core, teamSlug, issueNumber, username = '' }) {
+async function checkAuthorPermission({ github, context, core, issueNumber, username = '' }) {
   let author = username.trim() || (
     context.payload.issue?.user?.login ??
     context.payload.pull_request?.user?.login
@@ -39,38 +43,30 @@ async function checkTeamMembership({ github, context, core, teamSlug, issueNumbe
 
   if (!author) {
     core.setFailed('Could not determine issue author (user may be deleted).');
-    return { author: null, isTeamMember: false };
+    return { author: null, hasWriteAccess: false };
   }
 
+  let hasWriteAccess = false;
   try {
-    await github.rest.teams.getByName({
-      org: context.repo.owner,
-      team_slug: teamSlug,
-    });
-  } catch (error) {
-    core.setFailed(`Team lookup failed for ${teamSlug}: ${error.message}`);
-    throw error;
-  }
-
-  let isTeamMember = false;
-  try {
-    const teamMembership = await github.rest.teams.getMembershipForUserInOrg({
-      org: context.repo.owner,
-      team_slug: teamSlug,
+    const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
       username: author,
     });
-    isTeamMember = teamMembership.data.state === 'active';
+    hasWriteAccess = TRUSTED_PERMISSIONS.has(data.permission);
   } catch (error) {
     if (error.status === 404) {
-      core.info(`Author ${author} is not a member of team ${teamSlug}.`);
-      isTeamMember = false;
+      hasWriteAccess = false;
     } else {
-      core.setFailed(`Team membership lookup failed for ${author}: ${error.message}`);
+      core.setFailed(`Repository permission lookup failed for ${author}: ${error.message}`);
       throw error;
     }
   }
 
-  return { author, isTeamMember };
+  if (!hasWriteAccess) {
+    core.info(`Author ${author} does not have write access to the repository.`);
+  }
+  return { author, hasWriteAccess };
 }
 
-module.exports = checkTeamMembership;
+module.exports = checkAuthorPermission;

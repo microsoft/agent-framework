@@ -16,17 +16,25 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   check-format:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { dotnet: "11.0", configuration: Release, os: ubuntu-latest }
+          # Pin the SDK image by digest; update the digest when changing the version.
+          - dotnet: "11.0"
+            sdk-image: mcr.microsoft.com/dotnet/sdk:11.0@sha256:2794448a07118a6eaf00f29ab5d2bf44928517ce5ff86505a63a69230374f599
+            configuration: Release
+            os: ubuntu-latest
 
     runs-on: ${{ matrix.os }}
     env:
       NUGET_CERT_REVOCATION_MODE: offline
+      SDK_IMAGE: ${{ matrix.sdk-image }}
 
     steps:
       - name: Check out code
@@ -97,7 +105,7 @@ jobs:
 
       - name: Pull container dotnet/sdk:${{ matrix.dotnet }}
         if: steps.find-csproj.outputs.csproj_files != ''
-        run: docker pull mcr.microsoft.com/dotnet/sdk:${{ matrix.dotnet }}
+        run: docker pull "$SDK_IMAGE"
 
       # This step will run dotnet format on each of the unique csproj files and fail if any changes are made
       - name: Run dotnet format
@@ -108,5 +116,5 @@ jobs:
           set -f
           for csproj in $CSPROJ_FILES; do
             echo "Running dotnet format on $csproj"
-            docker run --rm -v "$(pwd):/app" -w /app mcr.microsoft.com/dotnet/sdk:${{ matrix.dotnet }} dotnet format "$csproj" --verify-no-changes --verbosity diagnostic
+            docker run --rm -v "$(pwd):/app" -w /app "$SDK_IMAGE" dotnet format "$csproj" --verify-no-changes --verbosity diagnostic
           done

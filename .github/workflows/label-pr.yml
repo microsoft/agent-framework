@@ -4,19 +4,22 @@
 # To use this workflow, you will need to set up a .github/labeler.yml
 # file with configuration.  For more information, see:
 # https://github.com/actions/labeler
+#
+# This workflow never checks out or runs pull request code. It reads the changed
+# file list and title through the API and uses the built-in token.
 
 name: Label pull request
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, edited]
 
+permissions: {}
+
 jobs:
   add_label:
     runs-on: ubuntu-latest
-    environment: github-app-auth
     permissions:
       contents: read
-      id-token: write
       issues: write
       pull-requests: write
 
@@ -25,35 +28,31 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
-          sparse-checkout: |
-            .github/actions/github-app-token
-            .github/scripts
+          sparse-checkout: .github/scripts
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Get GitHub automation token
-        id: github-auth
-        uses: ./.github/actions/github-app-token
-        with:
-          mode: ${{ vars.GH_APP_AUTH_MODE }}
-          azure-client-id: ${{ secrets.GH_APP_AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.GH_APP_AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.GH_APP_AZURE_SUBSCRIPTION_ID }}
-          key-vault-name: ${{ secrets.GH_APP_KEY_VAULT_NAME }}
-          key-name: ${{ secrets.GH_APP_KEY_NAME }}
-          github-app-client-id: ${{ secrets.GH_APP_CLIENT_ID }}
-          github-app-installation-id: ${{ secrets.GH_APP_INSTALLATION_ID }}
-          repository: ${{ github.repository }}
-          fallback-token: ${{ secrets.GH_ACTIONS_PR_WRITE }}
-
-      - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
-        with:
-          repo-token: ${{ steps.github-auth.outputs.token }}
+      - id: labeler
+        uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
 
       - name: "PR: add breaking change label from title"
+        id: breaking
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          github-token: ${{ steps.github-auth.outputs.token }}
           script: |
             const { syncBreakingChangeLabelFromTitle } = require('./.github/scripts/title_prefix.js');
-            await syncBreakingChangeLabelFromTitle({ github, context, core });
+            const { added } = await syncBreakingChangeLabelFromTitle({ github, context, core });
+            core.setOutput('added', added ? 'breaking change' : '');
+
+      # Labels added with the built-in token do not trigger label-title-prefix.yml, so add prefixes here.
+      - name: "PR: add title prefixes"
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          NEW_LABELS: ${{ steps.labeler.outputs.new-labels }}
+          BREAKING_LABEL: ${{ steps.breaking.outputs.added }}
+        with:
+          script: |
+            const { updateTitleForAddedLabels } = require('./.github/scripts/title_prefix.js');
+            const labels = [...process.env.NEW_LABELS.split(','), process.env.BREAKING_LABEL].map(label => label.trim());
+            await updateTitleForAddedLabels({ github, context, core, labels });

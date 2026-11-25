@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
 import stale_pr_ping
 from stale_pr_ping import (
+    ACTION_CLEAR,
+    ACTION_WARN,
     CLOSING_COMMENT,
     CLOSING_THRESHOLD_DAYS,
     DONT_CLOSE_LABEL,
@@ -98,6 +101,9 @@ def main_context(monkeypatch):
     monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
     monkeypatch.delenv("DAYS_THRESHOLD", raising=False)
     monkeypatch.delenv("DRY_RUN", raising=False)
+    monkeypatch.delenv("STALE_PR_MODE", raising=False)
+    monkeypatch.delenv("STALE_PR_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     return SimpleNamespace(
         github=github,
         repo=repo,
@@ -190,6 +196,8 @@ class TestPolicy:
         [
             (_warning_comment(), True),
             (_make_comment(body="regular comment"), False),
+            (_make_comment("external", WARNING_MARKER), False),
+            (_make_comment(None, WARNING_MARKER), False),
             (None, False),
         ],
     )
@@ -722,3 +730,112 @@ class TestMain:
         assert "Scanned 2 PRs, warned 1, closed 0, failed 1" in output
         assert "Warned: #42" in output
         assert "Failed: #41" in output
+
+
+class TestPlanAndApply:
+    def test_plan_mode_writes_actions_without_changes(
+        self,
+        main_context,
+        monkeypatch,
+        tmp_path,
+    ):
+        output = tmp_path / "output"
+        monkeypatch.setenv("STALE_PR_MODE", "plan")
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+        updated_at = NOW - timedelta(days=WARNING_THRESHOLD_DAYS)
+        to_warn = _make_pull_request(
+            comments=[_member_comment()],
+            number=41,
+            updated_at=updated_at,
+        )
+        to_clear = _make_pull_request(
+            labels=[REQUESTED_INFO_LABEL],
+            comments=[_make_comment(body="author update")],
+            number=42,
+            updated_at=updated_at,
+        )
+        main_context.repo.get_pulls.return_value = [to_warn, to_clear]
+
+        main()
+
+        for pull_request in (to_warn, to_clear):
+            pull_request.create_issue_comment.assert_not_called()
+            pull_request.add_to_labels.assert_not_called()
+            pull_request.remove_from_labels.assert_not_called()
+            pull_request.edit.assert_not_called()
+        name, value = output.read_text().strip().split("=", 1)
+        assert name == "actions"
+        assert json.loads(value) == [
+            {"number": 41, "action": ACTION_WARN, "updated_at": updated_at.isoformat()},
+            {"number": 42, "action": ACTION_CLEAR, "updated_at": updated_at.isoformat()},
+        ]
+
+    def test_apply_mode_skips_changed_or_closed_prs(
+        self,
+        main_context,
+        monkeypatch,
+        capsys,
+    ):
+        planned_at = NOW - timedelta(days=WARNING_THRESHOLD_DAYS)
+        unchanged = _make_pull_request(number=41, updated_at=planned_at)
+        unchanged.state = "open"
+        changed = _make_pull_request(number=42, updated_at=NOW)
+        changed.state = "open"
+        closed_pr = _make_pull_request(number=43, updated_at=planned_at)
+        closed_pr.state = "closed"
+        pulls = {41: unchanged, 42: changed, 43: closed_pr}
+        main_context.repo.get_pull.side_effect = pulls.__getitem__
+        monkeypatch.setenv("STALE_PR_MODE", "apply")
+        monkeypatch.setenv("STALE_PR_ACTIONS", json.dumps([
+            {"number": number, "action": ACTION_WARN, "updated_at": planned_at.isoformat()}
+            for number in pulls
+        ]))
+
+        main()
+
+        main_context.repo.get_pulls.assert_not_called()
+        unchanged.create_issue_comment.assert_called_once()
+        unchanged.add_to_labels.assert_called_once_with(REQUESTED_INFO_LABEL)
+        for pull_request in (changed, closed_pr):
+            pull_request.create_issue_comment.assert_not_called()
+            pull_request.add_to_labels.assert_not_called()
+        output = capsys.readouterr().out
+        assert "Applied 3 planned actions, warned 1, closed 0, failed 0" in output
+
+    @pytest.mark.parametrize(
+        "actions",
+        [
+            "not json",
+            '{"number": 1}',
+            '[{"number": 1, "action": "delete", "updated_at": "x"}]',
+            '[{"number": "1", "action": "warn", "updated_at": "x"}]',
+            '[{"number": true, "action": "warn", "updated_at": "x"}]',
+        ],
+    )
+    def test_apply_mode_rejects_invalid_actions(
+        self,
+        main_context,
+        monkeypatch,
+        actions,
+    ):
+        monkeypatch.setenv("STALE_PR_MODE", "apply")
+        monkeypatch.setenv("STALE_PR_ACTIONS", actions)
+
+        with pytest.raises(SystemExit):
+            main()
+
+        main_context.repo.get_pull.assert_not_called()
+
+    def test_invalid_mode_stops_before_github(
+        self,
+        main_context,
+        monkeypatch,
+        capsys,
+    ):
+        monkeypatch.setenv("STALE_PR_MODE", "delete")
+
+        with pytest.raises(SystemExit):
+            main()
+
+        main_context.github.assert_not_called()
+        assert "STALE_PR_MODE" in capsys.readouterr().out

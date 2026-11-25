@@ -6,7 +6,8 @@ name: Issue Routing
 run-name: "Issue Routing #${{ inputs.issue_number || github.event.issue.number }}"
 description: Screen issue reports, route Features, and attempt local Bug reproduction without service credentials.
 on:
-  # Route new issues and issues whose type is set later (for example by label-issues.yml).
+  # Route new issues and issues whose type is set later by a person. label-issues.yml sets
+  # types with the built-in token, which does not trigger `typed`, so it starts this workflow itself.
   issues:
     types: [opened, typed]
   # Re-run when the reporter replies to a request for details; prepare rechecks this.
@@ -23,6 +24,11 @@ on:
         required: true
         type: boolean
         default: true
+      automatic:
+        description: Apply the same checks as automatic runs (used by label-issues)
+        required: false
+        type: boolean
+        default: false
   roles: all
   needs: [prepare]
   reaction: none
@@ -271,7 +277,7 @@ safe-outputs:
     target: ${{ needs.prepare.outputs.issue_number }}
     max: 1
     hide-older-comments: false
-# Preparation runs first and keeps App/team credentials out of the agent job.
+# Preparation runs first, with read-only access, before the agent job.
 jobs:
   prepare:
     # Ignore comments early unless they are a reporter reply on a `requested-info` issue.
@@ -281,65 +287,41 @@ jobs:
       !github.event.issue.pull_request &&
       contains(github.event.issue.labels.*.name, 'requested-info'))
     runs-on: ubuntu-latest
-    environment: github-app-auth
     permissions:
       actions: read
       contents: read
       issues: read
-      id-token: write
     outputs:
       should_route: ${{ steps.issue.outputs.should_route }}
       issue_number: ${{ steps.issue.outputs.issue_number }}
       issue_type: ${{ steps.issue.outputs.issue_type }}
     steps:
-      # Load the trusted issue checks and the shared App-token action.
+      # Load the trusted issue checks.
       - name: Checkout trusted issue checks
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: |
-            .github/actions/github-app-token
-            .github/scripts
-      # Read issue details and, for automatic runs, check the author's developer team.
-      # Manual runs still need the token for issue details, but bypass the team check.
-      - name: Get team-membership token
-        id: github-auth
-        uses: ./.github/actions/github-app-token
-        with:
-          mode: ${{ vars.GH_APP_AUTH_MODE }}
-          azure-client-id: ${{ secrets.GH_APP_AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.GH_APP_AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.GH_APP_AZURE_SUBSCRIPTION_ID }}
-          key-vault-name: ${{ secrets.GH_APP_KEY_VAULT_NAME }}
-          key-name: ${{ secrets.GH_APP_KEY_NAME }}
-          github-app-client-id: ${{ secrets.GH_APP_CLIENT_ID }}
-          github-app-installation-id: ${{ secrets.GH_APP_INSTALLATION_ID }}
-          repository: ${{ github.repository }}
-          issues-permission: read
-          pull-requests-permission: read
-          fallback-token: ${{ secrets.GH_ACTIONS_PR_WRITE }}
-      # Validate the number, reject PRs, apply stop labels, and check author eligibility.
-      # Automatic runs also skip issues that an earlier run already routed, using
-      # the workflow token to read earlier runs of this workflow.
-      # Export only the issue number/type and the decision, never the credentials.
+          sparse-checkout: .github/scripts
+      # Validate the number, reject PRs, apply stop labels, and check author eligibility
+      # (automatic runs skip authors with write access). Automatic runs also skip issues
+      # that an earlier run already routed. Uses the read-only workflow token.
+      # Export only the issue number/type and the decision.
       - name: Validate issue and author
         id: issue
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           ISSUE_NUMBER: ${{ inputs.issue_number }}
-          TEAM_NAME: ${{ secrets.DEVELOPER_TEAM }}
-          ACTIONS_TOKEN: ${{ github.token }}
+          AUTOMATIC: ${{ inputs.automatic }}
         with:
-          github-token: ${{ steps.github-auth.outputs.token }}
           script: |
             const prepareIssueRouting = require('./.github/scripts/issue-routing-prepare.js');
             await prepareIssueRouting({
               github,
-              actionsGithub: getOctokit(process.env.ACTIONS_TOKEN),
+              actionsGithub: github,
               context,
               core,
               issueNumber: process.env.ISSUE_NUMBER,
-              teamSlug: process.env.TEAM_NAME,
+              automatic: process.env.AUTOMATIC === 'true',
             });
   # The compiler supplies the agent job; add preparation and read-only GitHub access.
   agent:
@@ -527,7 +509,7 @@ Add the matched route's labels. Add optional topic labels only with strong
 evidence and high confidence, and only from `topics` on matching routes.
 Do not invent owners/labels or remove other assignees. If no language can be
 determined, leave ownership for maintainer triage. The preparation job checks
-author/team eligibility; do not try to read team membership or credentials.
+author eligibility; do not try to read repository permissions or credentials.
 
 Do not set or change issue priority, and do not add priority labels. Reproduction
 shows confidence in a finding, not its impact or urgency; maintainers choose
