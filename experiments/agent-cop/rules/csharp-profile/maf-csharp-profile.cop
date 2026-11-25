@@ -1,0 +1,33 @@
+# Copyright (c) Microsoft. All rights reserved.
+
+# Built-in csharp-checks, minus rules that contradict Agent Framework's .NET policy
+# (dotnet/.editorconfig) or that the cf5ea19 triage found unreliable.
+
+import code
+import csharp-checks
+
+let maf-csharp-profile = csharp-checks
+    # csharp_style_var_* = false:none — var is allowed.
+    - var-declarations
+    # CA1031 and CA2000 are disabled; sampled disposal findings were false positives.
+    - base-exception-catches
+    - undisposed-new
+    # CA1054 family (URI parameters) is disabled.
+    - uri-tostring
+    # Flags internal types; the build already enforces XML docs via GenerateDocumentationFile.
+    - public-method-documented
+    - public-property-documented
+    - public-documented
+    # Semantic rule; unreliable while Cop cannot evaluate MAF's MSBuild imports.
+    - uninstantiated-internal
+    # Naming and shape styles MAF has not adopted; IDE1006 enforces the repo's naming rules.
+    - single-type-per-file
+    - bool-property-naming
+    - bool-parameter-naming
+    - method-name-casing
+    - extension-class-naming
+    - namespace-segments
+    - max-parameters
+    - ctor-parameter-count
+
+command MAIN = CHECK(maf-csharp-profile)
