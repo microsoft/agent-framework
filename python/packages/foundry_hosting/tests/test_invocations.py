@@ -192,6 +192,20 @@ class _ContextAgent(_FakeAgent):
         return _gen()
 
 
+class _UnusedChatClient(BaseChatClient[Any]):
+    """Fail if an invalid agent reaches model execution."""
+
+    def _inner_get_response(
+        self,
+        *,
+        messages: Sequence[Message],
+        stream: bool,
+        options: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+        raise AssertionError("The agent should be rejected before inference.")
+
+
 def _make_agent(
     *,
     response_text: str | None = None,
@@ -644,6 +658,23 @@ class TestInit:
         server = InvocationsHostServer(_make_agent(response_text="hi"))
         assert server._agent is not None  # pyright: ignore[reportPrivateUsage]
 
+    @pytest.mark.parametrize(
+        "default_options",
+        [
+            {"background": True},
+            {"extra_body": {"background": True}},
+        ],
+    )
+    def test_rejects_background_enabled_agent_defaults(self, default_options: dict[str, Any]) -> None:
+        agent = Agent(client=_UnusedChatClient(), default_options=default_options)
+        with pytest.raises(ValueError, match="Invocations agent hosting does not support background execution"):
+            InvocationsHostServer(agent)
+
+    def test_allows_disabled_background_agent_default(self) -> None:
+        agent = Agent(client=_UnusedChatClient(), default_options={"background": False, "store": False})
+        server = InvocationsHostServer(agent)
+        assert server._agent is agent  # pyright: ignore[reportPrivateUsage]
+
     @pytest.mark.parametrize("agent", [None, 42])
     def test_rejects_invalid_agent_source(self, agent: Any) -> None:
         with pytest.raises(TypeError, match="agent must be an agent instance or a callable"):
@@ -717,6 +748,53 @@ class TestWorkflowAgentRejection:
             else:
                 assert response.status_code == 500
             run.assert_not_called()
+
+
+class TestBackgroundDefaults:
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("async_factory", [False, True])
+    async def test_rejects_factory_agent_background_default_before_dispatch(
+        self, stream: bool, async_factory: bool
+    ) -> None:
+        agent = Agent(client=_UnusedChatClient(), default_options={"background": True})
+        factory_calls: list[str] = []
+        provider = _SessionStoreProvider(_mock_session_store())
+
+        def create_agent(*, request: Request) -> Agent[Any]:
+            factory_calls.append("created")
+            return agent
+
+        async def create_agent_async(*, request: Request) -> Agent[Any]:
+            factory_calls.append("created")
+            return agent
+
+        server = InvocationsHostServer(
+            create_agent_async if async_factory else create_agent,
+            agent_session_store_provider=provider,
+        )
+        with _request_context(session_id="background-default"), patch.object(agent, "run") as run:
+            response = await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
+                _make_request({"messages": "hello", "stream": stream})
+            )
+            if stream:
+                assert isinstance(response, StreamingResponse)
+                assert _parse_sse_events(await _collect_stream(response)) == [
+                    (
+                        "error",
+                        {
+                            "message": "Agent invocation failed.",
+                            "code": "invocation_failed",
+                            "status": 500,
+                        },
+                    )
+                ]
+            else:
+                assert response.status_code == 500
+                assert json.loads(bytes(response.body)) == {"error": "Agent invocation failed."}
+            run.assert_not_called()
+
+        assert factory_calls == ["created"]
+        assert provider.contexts == []
 
 
 class TestParsedRequests:

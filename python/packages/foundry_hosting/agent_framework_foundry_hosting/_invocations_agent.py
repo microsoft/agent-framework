@@ -16,7 +16,7 @@ from contextvars import Token
 from copy import deepcopy
 from typing import Any, Literal, cast
 
-from agent_framework import AgentSession, Content, Message, ResponseStream, SessionStore, SupportsAgentRun
+from agent_framework import AgentSession, Content, Message, RawAgent, ResponseStream, SessionStore, SupportsAgentRun
 from agent_framework._telemetry import mark_feature_used
 from azure.ai.agentserver.core import (
     FoundryAgentRequestContext,
@@ -60,6 +60,19 @@ logger = logging.getLogger(__name__)
 
 class _UnsupportedAgentOptions(TypeError):
     """The agent cannot accept the run options returned by ``parse_input``."""
+
+
+def _validate_invocations_agent_defaults(agent: SupportsAgentRun) -> None:
+    if not isinstance(agent, RawAgent):
+        return
+    extra_body = agent.default_options.get("extra_body")
+    if agent.default_options.get("background") is True or (
+        isinstance(extra_body, Mapping) and extra_body.get("background") is True
+    ):
+        raise ValueError(
+            "Invocations agent hosting does not support background execution; "
+            "remove `background=True` from the agent's default_options or extra_body."
+        )
 
 
 def _default_message(value: object) -> str | Message | Content:
@@ -141,6 +154,8 @@ class InvocationsHostServer(InvocationAgentServerHost):
                 or the extra-fields policy is invalid.
         """
         validate_agent_source(agent)
+        if is_agent(agent):
+            _validate_invocations_agent_defaults(agent)
         if parse_input is not None and not callable(parse_input):
             raise TypeError("parse_input must be a callable.")
         if not isinstance(legacy_wire_format, bool):
@@ -187,6 +202,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
         async with AsyncExitStack() as resources:
             if self._owns_request_agent and isinstance(agent, AbstractAsyncContextManager):
                 await resources.enter_async_context(agent)
+            _validate_invocations_agent_defaults(agent)
             yield agent
 
     @asynccontextmanager

@@ -576,7 +576,8 @@ Locally, the platform session ID is used unchanged.
 By default, `POST /invocations` accepts `{"messages": "Hi", "stream": false}`. `messages` is a string, a serialized
 MAF `Message` or `Content` object, or a non-empty list of them. Other keys are not used as run options; the
 `extra_fields` policy reports them (`"warn"` default, `"ignore"` or `"error"`). Invocations does not support
-background execution, so `background: true` is rejected.
+background execution, so `background: true` is rejected. A `RawAgent` must not enable background execution in
+`default_options` or `extra_body`; `background=False` remains valid.
 
 Applications can supply a sync or async `parse_input(request)` that returns
 `ParsedHostedAgentRequest(messages, options, stream)`, the same type used by the Responses host, to accept their own
