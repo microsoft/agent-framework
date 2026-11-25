@@ -67,18 +67,8 @@ jobs:
             const added = await addIssueLabels({ github, context, labels: process.env.LABELS });
             core.setOutput('added', JSON.stringify(added));
 
-      # Labels added with the built-in token do not trigger label-title-prefix.yml, so add prefixes here.
-      - name: Add title prefixes
-        continue-on-error: true
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          ADDED_LABELS: ${{ steps.labels.outputs.added }}
-        with:
-          script: |
-            const { updateTitleForAddedLabels } = require('./.github/scripts/title_prefix.js');
-            await updateTitleForAddedLabels({ github, context, core, labels: JSON.parse(process.env.ADDED_LABELS) });
-
-      # Run after labeling so fallback API failures do not prevent labels.
+      # Run after labeling so fallback API failures do not prevent labels, and before title prefixes
+      # because the type is read from a title with at most one language prefix.
       - name: Set missing issue type
         id: issue_type
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -87,6 +77,18 @@ jobs:
             const setMissingIssueType = require('./.github/scripts/set_missing_issue_type.js');
             const type = await setMissingIssueType({ github, context, core });
             core.setOutput('type', type ?? '');
+
+      # Labels added with the built-in token do not trigger label-title-prefix.yml, so add prefixes here.
+      - name: Add title prefixes
+        if: ${{ !cancelled() && steps.labels.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ADDED_LABELS: ${{ steps.labels.outputs.added }}
+        with:
+          script: |
+            const { updateTitleForAddedLabels } = require('./.github/scripts/title_prefix.js');
+            await updateTitleForAddedLabels({ github, context, core, labels: JSON.parse(process.env.ADDED_LABELS) });
 
       # A type set with the built-in token does not trigger other workflows, so start routing here.
       - name: Start issue routing

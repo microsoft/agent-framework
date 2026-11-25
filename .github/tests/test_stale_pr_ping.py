@@ -195,6 +195,7 @@ class TestPolicy:
         ("comment", "expected"),
         [
             (_warning_comment(), True),
+            (_make_comment("agent-framework-automation[bot]", WARNING_MARKER), True),
             (_make_comment(body="regular comment"), False),
             (_make_comment("external", WARNING_MARKER), False),
             (_make_comment(None, WARNING_MARKER), False),

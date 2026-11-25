@@ -33,7 +33,9 @@ REQUESTED_INFO_LABEL = "requested-info"
 DONT_CLOSE_LABEL = "dont-close"
 WARNING_MARKER = "<!-- stale-pr-warning -->"
 # Only warnings posted by the workflow itself count; anyone can paste the marker.
-WARNING_AUTHOR = "github-actions[bot]"
+# "[bot]" logins can't be taken by user accounts. The previous automation App is kept so its
+# outstanding warnings still count; remove it once no open pull request relies on them.
+WARNING_AUTHORS = frozenset({"github-actions[bot]", "agent-framework-automation[bot]"})
 WARNING_THRESHOLD_DAYS = 4
 CLOSING_THRESHOLD_DAYS = 4
 WARNING_COMMENT = (
@@ -85,7 +87,7 @@ def has_warning_marker(comment: IssueComment | None) -> bool:
     return bool(
         comment
         and comment.user is not None
-        and comment.user.login == WARNING_AUTHOR
+        and comment.user.login in WARNING_AUTHORS
         and WARNING_MARKER in (comment.body or "")
     )
 

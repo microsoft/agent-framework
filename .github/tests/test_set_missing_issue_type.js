@@ -132,3 +132,32 @@ it('starts issue routing only after setting a type', async () => {
     inputs: { issue_number: '123', preview: 'false', automatic: 'true' },
   }]);
 });
+
+it('sets the type before title prefixes for issues labeled with both languages', async () => {
+  // Execute the actual github-script steps of the apply job in workflow order, with API mocks.
+  const workflow = readFileSync(path.join(__dirname, '../workflows/label-issues.yml'), 'utf8');
+  const names = ['Add labels', 'Set missing issue type', 'Add title prefixes']
+    .sort((a, b) => workflow.indexOf(`- name: ${a}\n`) - workflow.indexOf(`- name: ${b}\n`));
+  const issue = { title: '[Bug]: broken', type: null };
+  const mocks = createMocks(issue);
+  mocks.context.eventName = 'issues';
+  mocks.github.rest.issues.addLabels = async () => {};
+  mocks.github.rest.issues.update = async (params) => {
+    mocks.updates.push(params);
+    if (params.title) issue.title = params.title;
+  };
+  const requireScript = (name) => {
+    if (name.endsWith('issue_labels.js')) return require('../scripts/issue_labels.js');
+    if (name.endsWith('title_prefix.js')) return require('../scripts/title_prefix.js');
+    return setMissingIssueType;
+  };
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  for (const name of names) {
+    await new AsyncFunction('github', 'context', 'core', 'require', 'process', stepScript(name))(
+      mocks.github, mocks.context, { ...mocks.core, setOutput() {} }, requireScript,
+      { env: { LABELS: '["python",".NET"]', ADDED_LABELS: '["python",".NET"]' } },
+    );
+  }
+  assert.ok(mocks.updates.some((update) => update.type === 'Bug'), 'issue type was not set');
+  assert.match(issue.title, /^(?:Python|\.NET): (?:Python|\.NET): \[Bug\]: broken$/);
+});
