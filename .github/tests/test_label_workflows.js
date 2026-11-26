@@ -57,10 +57,17 @@ it('gates PR write jobs on a separate read-only file check', () => {
     assert.match(checkJob, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
     assert.match(checkJob, /persist-credentials: false/);
     assert.match(checkJob, /allowed: \$\{\{ steps\.check\.outputs\.allowed \}\}/);
+    assert.match(checkJob, /head_sha: \$\{\{ steps\.check\.outputs\.head_sha \}\}/);
+    assert.match(checkJob, /base_sha: \$\{\{ steps\.check\.outputs\.base_sha \}\}/);
     assert.match(checkJob, /await checkPRWorkflowChanges\(\{ github, context, core \}\)/);
     const mutationJob = workflow.slice(workflow.indexOf(`\n  ${writeJob}:`));
     assert.match(mutationJob, /needs: check_workflow_changes/);
     assert.match(mutationJob, /if: .*needs\.check_workflow_changes\.outputs\.allowed == 'true'/);
+    assert.match(mutationJob, /await assertPRRevisionMatches\(\{/);
+    const firstMutation = writeJob === 'add_label'
+      ? mutationJob.indexOf('uses: actions/labeler@')
+      : mutationJob.indexOf('name: "PR: update title"');
+    assert.ok(mutationJob.indexOf('Verify PR revision is unchanged') < firstMutation);
   }
   const issueJob = titleWorkflow.slice(
     titleWorkflow.indexOf('\n  issue_title_prefix:'),

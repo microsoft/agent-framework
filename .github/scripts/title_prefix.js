@@ -118,16 +118,17 @@ function addTitlePrefix(title, prefix, bracketPrefixes = Object.values(DEFAULT_B
 function hasBracketPrefix(title, bracketPrefix, titlePrefixes = Object.values(DEFAULT_PREFIX_LABELS)) {
   const bracketPrefixPattern = escapeRegExp(bracketPrefix);
   const leadingBracketPrefix = new RegExp(`^${bracketPrefixPattern}(?=\\s|$)`, 'i');
-  if (leadingBracketPrefix.test(title)) {
-    return true;
+  while (title) {
+    if (leadingBracketPrefix.test(title)) {
+      return true;
+    }
+    const leadingTitlePrefix = parseLeadingTitlePrefix(title, titlePrefixes);
+    if (!leadingTitlePrefix) {
+      return false;
+    }
+    title = leadingTitlePrefix.rest;
   }
-
-  const leadingTitlePrefix = parseLeadingTitlePrefix(title, titlePrefixes);
-  if (!leadingTitlePrefix) {
-    return false;
-  }
-
-  return leadingBracketPrefix.test(leadingTitlePrefix.rest);
+  return false;
 }
 
 function addBracketPrefix(title, bracketPrefix, titlePrefixes = Object.values(DEFAULT_PREFIX_LABELS)) {

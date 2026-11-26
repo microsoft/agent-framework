@@ -44,7 +44,10 @@ for (const [name, files, allowed] of [
       },
     });
     assert.equal(result, allowed);
-    assert.deepEqual(outputs, allowed ? [['allowed', 'false'], ['allowed', 'true']] : [['allowed', 'false']]);
+    assert.deepEqual(outputs, allowed
+      ? [['allowed', 'false'], ['head_sha', ''], ['base_sha', ''], ['head_sha', 'head'],
+        ['base_sha', 'base'], ['allowed', 'true']]
+      : [['allowed', 'false'], ['head_sha', ''], ['base_sha', '']]);
     assert.equal(notices.length, allowed ? 0 : 1);
   });
 }
@@ -75,6 +78,44 @@ for (const failure of ['metadata API', 'file-list API', 'over limit', 'incomplet
       context: { repo: { owner: 'microsoft', repo: 'agent-framework' }, issue: { number: 123 } },
       core: { setOutput: (key, value) => { outputs.push([key, value]); }, notice() {} },
     }), /unavailable|Cannot inspect|changed during inspection/);
-    assert.deepEqual(outputs, [['allowed', 'false']]);
+    assert.deepEqual(outputs, [['allowed', 'false'], ['head_sha', ''], ['base_sha', '']]);
   });
 }
+
+for (const changedRevision of ['head', 'base']) {
+  it(`refuses mutations when the PR ${changedRevision} changed after inspection`, async () => {
+    const { assertPRRevisionMatches } = require('../scripts/check_pr_workflow_changes.js');
+    await assert.rejects(assertPRRevisionMatches({
+      github: { rest: { pulls: { get: async () => ({ data: {
+        head: { sha: changedRevision === 'head' ? 'new-head' : 'head' },
+        base: { sha: changedRevision === 'base' ? 'new-base' : 'base' },
+      } }) } } },
+      context: { repo: { owner: 'microsoft', repo: 'agent-framework' }, issue: { number: 123 } },
+      expectedHeadSha: 'head',
+      expectedBaseSha: 'base',
+    }), /changed after workflow inspection/);
+  });
+}
+
+it('allows mutations when inspected PR revisions still match', async () => {
+  const { assertPRRevisionMatches } = require('../scripts/check_pr_workflow_changes.js');
+  await assertPRRevisionMatches({
+    github: { rest: { pulls: { get: async () => ({ data: {
+      head: { sha: 'head' },
+      base: { sha: 'base' },
+    } }) } } },
+    context: { repo: { owner: 'microsoft', repo: 'agent-framework' }, issue: { number: 123 } },
+    expectedHeadSha: 'head',
+    expectedBaseSha: 'base',
+  });
+});
+
+it('refuses mutations when inspected PR revisions are missing', async () => {
+  const { assertPRRevisionMatches } = require('../scripts/check_pr_workflow_changes.js');
+  await assert.rejects(assertPRRevisionMatches({
+    github: { rest: { pulls: { get: async () => { assert.fail('Unexpected metadata read'); } } } },
+    context: { repo: { owner: 'microsoft', repo: 'agent-framework' }, issue: { number: 123 } },
+    expectedHeadSha: '',
+    expectedBaseSha: 'base',
+  }), /Missing inspected PR head or base SHA/);
+});

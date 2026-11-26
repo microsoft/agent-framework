@@ -21,6 +21,8 @@ jobs:
       pull-requests: read
     outputs:
       allowed: ${{ steps.check.outputs.allowed }}
+      head_sha: ${{ steps.check.outputs.head_sha }}
+      base_sha: ${{ steps.check.outputs.base_sha }}
     steps:
       # Read the guard from the PR base, never from the proposed changes.
       - name: Checkout trusted scripts
@@ -59,6 +61,23 @@ jobs:
           sparse-checkout: .github/scripts
           fetch-depth: 1
           persist-credentials: false
+
+      # The PR may have changed while this write job waited in the queue.
+      - name: Verify PR revision is unchanged
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          EXPECTED_HEAD_SHA: ${{ needs.check_workflow_changes.outputs.head_sha }}
+          EXPECTED_BASE_SHA: ${{ needs.check_workflow_changes.outputs.base_sha }}
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const { assertPRRevisionMatches } = require('./.github/scripts/check_pr_workflow_changes.js');
+            await assertPRRevisionMatches({
+              github,
+              context,
+              expectedHeadSha: process.env.EXPECTED_HEAD_SHA,
+              expectedBaseSha: process.env.EXPECTED_BASE_SHA,
+            });
 
       # Add labels based on the paths changed in the PR.
       - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0

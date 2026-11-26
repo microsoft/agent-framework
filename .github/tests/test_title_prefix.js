@@ -2,7 +2,33 @@
 
 const assert = require('node:assert/strict');
 const { it } = require('node:test');
-const { syncTitleFromLabels } = require('../scripts/title_prefix.js');
+const {
+  hasBracketPrefix,
+  syncBreakingChangeLabelFromTitle,
+  syncTitleFromLabels,
+} = require('../scripts/title_prefix.js');
+
+for (const title of [
+  'Python: .NET: [BREAKING] API change',
+  '.NET: Python: [BREAKING] API change',
+]) {
+  it(`recognizes a breaking-change title with chained language prefixes: ${title}`, async () => {
+    assert.equal(hasBracketPrefix(title, '[BREAKING]'), true);
+
+    const labels = [];
+    const result = await syncBreakingChangeLabelFromTitle({
+      github: { rest: { issues: { addLabels: async ({ labels: added }) => labels.push(...added) } } },
+      context: {
+        repo: { owner: 'microsoft', repo: 'agent-framework' },
+        issue: { number: 123 },
+        payload: { pull_request: { title, labels: [] } },
+      },
+      core: { info() {} },
+    });
+    assert.deepEqual(result, { added: true });
+    assert.deepEqual(labels, ['breaking change']);
+  });
+}
 
 for (const eventName of ['issues', 'pull_request_target']) {
   it(`updates ${eventName} titles from live labels without duplicate prefixes`, async () => {
