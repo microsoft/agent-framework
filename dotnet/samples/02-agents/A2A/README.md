@@ -15,6 +15,7 @@ See the README.md for each sample for the prerequisites for that sample.
 |Sample|Description|
 |---|---|
 |[A2A Agent Basic Usage](./A2AAgent_BasicUsage/)|Send a single message to an existing A2A agent using default settings and display the response.|
+|[A2A Agent Logging](./A2AAgent_Logging/)|Enable console logging for agent runs with LoggingAgent and for A2A protocol diagnostics.|
 |[A2A Agent as a Function Tool](./A2AAgent_AsFunctionTool/)|This sample demonstrates how to expose an A2A agent as a single function tool that another AI agent can call.|
 |[A2A Agent Skills](./A2AAgent_Skills/)|This sample demonstrates how to expose each skill advertised by an A2A agent as a separate function tool.|
 |[A2A Agent Polling For Task Completion](./A2AAgent_PollingForTaskCompletion/)|This sample demonstrates how to poll for long-running task completion using continuation tokens with an A2A agent.|
