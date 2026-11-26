@@ -7,7 +7,10 @@ root = ["."]
 [rules]
 # Signature/cast/overload noise -- off for samples.
 invalid-argument-type = "ignore"
-invalid-return-type = "ignore"
+# The former invalid-return-type rule covered all three return diagnostics.
+invalid-explicit-return = "ignore"
+invalid-implicit-return = "ignore"
+invalid-generator-return-type = "ignore"
 no-matching-overload = "ignore"
 invalid-assignment = "ignore"
 invalid-typed-dict-field = "ignore"

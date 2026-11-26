@@ -1480,7 +1480,7 @@ def test_snapshot_media_round_trips_through_installed_protocol():
         "id": "m1",
         "content": [{"type": "binary", "mimeType": "image/png", "url": "https://example.com/image.png"}],
     }
-    event = MessagesSnapshotEvent(messages=_project_host_payload_history([message]))
+    event = MessagesSnapshotEvent.model_validate({"messages": _project_host_payload_history([message])})
     assert _event_messages_to_snapshot_dicts(list(event.messages)) == [message]
 
 
@@ -1511,7 +1511,7 @@ def test_snapshot_projection_preserves_media_kind(
     assert part["source"]["mimeType"] == expected_mime
     assert agui_messages_to_snapshot_format(projected) == stored
     if installed_protocol_v1:
-        event = MessagesSnapshotEvent(type="MESSAGES_SNAPSHOT", messages=projected)
+        event = MessagesSnapshotEvent.model_validate({"type": "MESSAGES_SNAPSHOT", "messages": projected})
         assert _event_messages_to_snapshot_dicts(list(event.messages)) == stored
 
     monkeypatch.setattr(utils, "_AGUI_PROTOCOL_V1", False)

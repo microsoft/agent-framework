@@ -162,7 +162,7 @@ def test_experimental_class_warns_on_instantiation_and_not_on_definition() -> No
     assert not caught
 
     with warnings.catch_warnings(record=True) as caught:
-        instantiation_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+        instantiation_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
         instance = ExperimentalClass(4)
         second_instance = ExperimentalClass(5)
 
@@ -193,7 +193,7 @@ def test_experimental_abc_subclass_warning_points_at_user_file() -> None:
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        subclass_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+        subclass_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
         class Concrete(ExperimentalABC):
             def do(self) -> int:

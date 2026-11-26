@@ -568,7 +568,7 @@ class TestWorkflowAgent:
                 assert response.type == "function_approval_response"
                 assert response.id == approval_id  # type: ignore[attr-defined]
                 approved = bool(response.approved)  # type: ignore[attr-defined]
-                tool_name = original_request.function_call.name  # type: ignore[attr-defined, union-attr]  # ty: ignore[missing-attribute]
+                tool_name = original_request.function_call.name  # type: ignore[attr-defined, union-attr]  # ty: ignore[missing-union-attribute]
                 await ctx.yield_output(
                     AgentResponse(
                         messages=[
@@ -642,7 +642,7 @@ class TestWorkflowAgent:
                 assert response.type == "function_approval_response"
                 assert response.id == approval_id  # type: ignore[attr-defined]
                 approved = bool(response.approved)  # type: ignore[attr-defined]
-                tool_name = original_request.function_call.name  # type: ignore[attr-defined, union-attr]  # ty: ignore[missing-attribute]
+                tool_name = original_request.function_call.name  # type: ignore[attr-defined, union-attr]  # ty: ignore[missing-union-attribute]
                 await ctx.yield_output(
                     AgentResponse(
                         messages=[

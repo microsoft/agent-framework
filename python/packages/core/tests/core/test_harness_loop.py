@@ -1680,7 +1680,7 @@ async def test_turn_scoped_after_run_sees_run_options() -> None:
 
     await agent.run(  # type: ignore[call-overload]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
         "start",
-        options={"custom_flag": "yes"},  # type: ignore[typeddict-unknown-key]  # ty: ignore[invalid-typed-dict-key]
+        options={"custom_flag": "yes"},  # type: ignore[typeddict-unknown-key]  # ty: ignore[unknown-typed-dict-constructor-key]
     )
 
     assert provider.seen_options == [{"custom_flag": "yes"}]

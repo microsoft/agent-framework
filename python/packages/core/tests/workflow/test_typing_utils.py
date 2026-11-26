@@ -132,20 +132,20 @@ def test_resolve_type_annotation_string_custom_type() -> None:
     assert result is MyCustomType
 
     result = resolve_type_annotation("MyCustomType | str", {"MyCustomType": MyCustomType, "str": str})
-    assert set(result.__args__) == {MyCustomType, str}  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+    assert set(result.__args__) == {MyCustomType, str}  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_resolve_type_annotation_string_typing_union() -> None:
     """Test resolve_type_annotation resolves Union[] syntax in strings."""
     result = resolve_type_annotation("Union[str, int]", {"str": str, "int": int})
-    assert set(result.__args__) == {str, int}  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+    assert set(result.__args__) == {str, int}  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_resolve_type_annotation_string_optional() -> None:
     """Test resolve_type_annotation resolves Optional[] syntax in strings."""
     result = resolve_type_annotation("Optional[str]", {"str": str})
-    assert str in result.__args__  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
-    assert type(None) in result.__args__  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+    assert str in result.__args__  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert type(None) in result.__args__  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_resolve_type_annotation_unresolvable_raises() -> None:

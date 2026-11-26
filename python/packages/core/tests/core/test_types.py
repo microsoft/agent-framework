@@ -253,8 +253,8 @@ def test_data_content_bytes():
     # Check the type and content
     assert content.type == "data"
     assert content.uri == "data:application/octet-stream;base64,dGVzdA=="
-    assert content.media_type.startswith("application/") is True  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
-    assert content.media_type.startswith("image/") is False  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+    assert content.media_type.startswith("application/") is True  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert content.media_type.startswith("image/") is False  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert content.additional_properties["version"] == 1
 
     # Ensure the instance is of type BaseContent
@@ -1240,9 +1240,9 @@ def test_function_approval_serialization_roundtrip():
     # Test that the basic properties match
     assert loaded.id == req.id
     assert loaded.additional_properties == req.additional_properties
-    assert loaded.function_call.call_id == req.function_call.call_id  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
-    assert loaded.function_call.name == req.function_call.name  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
-    assert loaded.function_call.arguments == req.function_call.arguments  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+    assert loaded.function_call.call_id == req.function_call.call_id  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert loaded.function_call.name == req.function_call.name  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert loaded.function_call.arguments == req.function_call.arguments  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     # Skip the BaseModel validation test since we're no longer using Pydantic
     # The Content union will need to be handled differently when we fully migrate
@@ -3864,8 +3864,8 @@ def test_function_approval_response_content_serialization():
         },
     }
     response_content = Content.from_dict(response_data)
-    assert response_content.function_call.type == "function_call"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
-    assert response_content.function_call.call_id == "call123"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+    assert response_content.function_call.type == "function_call"  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert response_content.function_call.call_id == "call123"  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     # Test to_dict with FunctionCallContent object
     response_dict = response_content.to_dict()
@@ -4490,7 +4490,7 @@ def test_content_roundtrip_serialization(content_class: type[Content], init_kwar
             assert hasattr(reconstructed, "media_type")
             assert reconstructed.media_type == init_kwargs.get("media_type")
             # Verify the uri contains the encoded data
-            assert reconstructed.uri.startswith(f"data:{init_kwargs.get('media_type')};base64,")  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+            assert reconstructed.uri.startswith(f"data:{init_kwargs.get('media_type')};base64,")  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
             continue
 
         reconstructed_value = getattr(reconstructed, key)
@@ -4640,7 +4640,7 @@ def test_parse_result_pydantic_model_in_list():
     assert isinstance(parsed, list)
     assert len(parsed) == 1
     assert parsed[0].type == "text"
-    assert parsed[0].text.startswith("[")  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+    assert parsed[0].text.startswith("[")  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert "cloudy" in parsed[0].text  # type: ignore[operator]  # pyrefly: ignore[not-iterable]  # ty: ignore[unsupported-operator]
     assert "sunny" in parsed[0].text  # type: ignore[operator]  # pyrefly: ignore[not-iterable]  # ty: ignore[unsupported-operator]
 
