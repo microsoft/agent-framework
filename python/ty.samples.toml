@@ -14,8 +14,8 @@ invalid-typed-dict-field = "ignore"
 not-subscriptable = "ignore"
 missing-argument = "ignore"
 unknown-argument = "ignore"
-invalid-key = "ignore"
+invalid-typed-dict-key = "ignore"
 redundant-cast = "ignore"
 unused-type-ignore-comment = "ignore"
-# Kept on (real bugs a reader would hit): unresolved-import, unresolved-attribute,
+# Kept on (real bugs a reader would hit): import-not-found, missing-attribute,
 # not-iterable, invalid-await.

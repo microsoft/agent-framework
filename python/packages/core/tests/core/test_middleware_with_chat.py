@@ -94,7 +94,7 @@ class TestChatMiddleware:
                 execution_order.append("chat_middleware_after")
 
         # Add middleware to chat client
-        chat_client_base.chat_middleware = [LoggingChatMiddleware()]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.chat_middleware = [LoggingChatMiddleware()]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Execute chat client directly
         messages = [Message(role="user", contents=["test message"])]
@@ -167,7 +167,7 @@ class TestChatMiddleware:
                 messages=[Message(role="assistant", contents=["MiddlewareTypes overridden response"])],
                 response_id="middleware-response-123",
             )
-            context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Add middleware to chat client
         chat_client_base.chat_middleware = [cast(ChatMiddlewareTypes, response_override_middleware)]
@@ -298,7 +298,7 @@ class TestChatMiddleware:
             def upper_case_update(update: ChatResponseUpdate) -> ChatResponseUpdate:
                 for content in update.contents:
                     if content.type == "text":
-                        content.text = content.text.upper()  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+                        content.text = content.text.upper()  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
                 return update
 
             context.stream_transform_hooks.append(upper_case_update)
@@ -316,7 +316,7 @@ class TestChatMiddleware:
 
         # Verify we got updates
         assert len(updates) > 0
-        assert all(update.text == update.text.upper() for update in updates)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert all(update.text == update.text.upper() for update in updates)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Verify middleware executed
         assert execution_order == ["streaming_before", "streaming_after"]
@@ -473,7 +473,7 @@ class TestChatMiddleware:
         messages = [Message(role="user", contents=["test message"])]
         response = await chat_client_base.get_response(  # type: ignore[call-overload, var-annotated]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
             messages,
-            options={"temperature": 0.7, "max_tokens": 100, "custom_param": "test_value"},  # type: ignore[typeddict-unknown-key]  # ty: ignore[invalid-key]
+            options={"temperature": 0.7, "max_tokens": 100, "custom_param": "test_value"},  # type: ignore[typeddict-unknown-key]  # ty: ignore[invalid-typed-dict-key]
         )
 
         # Verify response

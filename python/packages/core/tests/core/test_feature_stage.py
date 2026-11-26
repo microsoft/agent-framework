@@ -98,7 +98,7 @@ def test_experimental_decorator_accepts_feature_enum() -> None:
     assert len(caught) == 1
     assert f"[{AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value}]" in str(caught[0].message)
     assert "skill_function" in str(caught[0].message)
-    assert skill_function.__feature_id__ == AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert skill_function.__feature_id__ == AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 def test_experimental_function_warns_on_call_and_not_on_definition() -> None:
@@ -126,8 +126,8 @@ def test_experimental_function_warns_on_call_and_not_on_definition() -> None:
     assert len(caught) == 1
     assert f"[{AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value}]" in str(caught[0].message)
     assert "my_function" in str(caught[0].message)
-    assert my_function.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert my_function.__feature_id__ == AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert my_function.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert my_function.__feature_id__ == AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert my_function.__doc__ is not None
     lines = my_function.__doc__.splitlines()
     warning_index = next(i for i, line in enumerate(lines) if line == ".. warning:: Experimental")
@@ -162,7 +162,7 @@ def test_experimental_class_warns_on_instantiation_and_not_on_definition() -> No
     assert not caught
 
     with warnings.catch_warnings(record=True) as caught:
-        instantiation_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        instantiation_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         instance = ExperimentalClass(4)
         second_instance = ExperimentalClass(5)
 
@@ -173,8 +173,8 @@ def test_experimental_class_warns_on_instantiation_and_not_on_definition() -> No
     assert caught[0].lineno == instantiation_line
     assert instance.value == 4
     assert second_instance.value == 5
-    assert ExperimentalClass.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert ExperimentalClass.__feature_id__ == AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert ExperimentalClass.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert ExperimentalClass.__feature_id__ == AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 def test_experimental_abc_subclass_warning_points_at_user_file() -> None:
@@ -193,7 +193,7 @@ def test_experimental_abc_subclass_warning_points_at_user_file() -> None:
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        subclass_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        subclass_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
 
         class Concrete(ExperimentalABC):
             def do(self) -> int:
@@ -312,8 +312,8 @@ def test_release_candidate_internal_helper_adds_metadata_without_runtime_warning
 
     assert instance.value == 5
     assert not caught
-    assert ReleaseCandidateClass.__feature_stage__ == "release_candidate"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert ReleaseCandidateClass.__feature_id__ == HelperReleaseCandidateFeature.RC_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert ReleaseCandidateClass.__feature_stage__ == "release_candidate"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert ReleaseCandidateClass.__feature_id__ == HelperReleaseCandidateFeature.RC_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert ReleaseCandidateClass.__doc__ is not None
     assert ".. note:: Release candidate" in ReleaseCandidateClass.__doc__
 
@@ -373,7 +373,7 @@ def test_experimental_staticmethod_warns_when_decorator_wraps_descriptor() -> No
     assert len(caught) == 1
     assert f"[{AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value}]" in str(caught[0].message)
     assert "Example.value" in str(caught[0].message)
-    assert Example.value.__feature_id__ == AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert Example.value.__feature_id__ == AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert Example.value.__doc__ is not None
     lines = Example.value.__doc__.splitlines()
     warning_index = next(i for i, line in enumerate(lines) if line == ".. warning:: Experimental")
@@ -405,7 +405,7 @@ def test_experimental_classmethod_warns_when_decorator_wraps_descriptor() -> Non
     assert len(caught) == 1
     assert f"[{AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value}]" in str(caught[0].message)
     assert "Example.value" in str(caught[0].message)
-    assert Example.value.__func__.__feature_id__ == AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert Example.value.__func__.__feature_id__ == AlternateExperimentalFeature.EXPERIMENTAL_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert Example.value.__doc__ is not None
     lines = Example.value.__doc__.splitlines()
     warning_index = next(i for i, line in enumerate(lines) if line == ".. warning:: Experimental")
@@ -434,7 +434,7 @@ def test_feature_id_allows_lowercase_values() -> None:
     assert len(caught) == 1
     assert "[skills]" in str(caught[0].message)
     assert "lowercase_feature" in str(caught[0].message)
-    assert lowercase_feature.__feature_id__ == "skills"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert lowercase_feature.__feature_id__ == "skills"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 def test_experimental_decorator_allows_string_feature_id_at_runtime() -> None:
@@ -453,7 +453,7 @@ def test_experimental_decorator_allows_string_feature_id_at_runtime() -> None:
     assert len(caught) == 1
     assert "[STRING_FEATURE]" in str(caught[0].message)
     assert "skill_function" in str(caught[0].message)
-    assert skill_function.__feature_id__ == "STRING_FEATURE"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert skill_function.__feature_id__ == "STRING_FEATURE"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 def test_experimental_decorator_allows_other_enum_values_at_runtime() -> None:
@@ -472,7 +472,7 @@ def test_experimental_decorator_allows_other_enum_values_at_runtime() -> None:
     assert len(caught) == 1
     assert f"[{AlternateExperimentalFeature.ALTERNATE_FEATURE.value}]" in str(caught[0].message)
     assert "my_function" in str(caught[0].message)
-    assert my_function.__feature_id__ == AlternateExperimentalFeature.ALTERNATE_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert my_function.__feature_id__ == AlternateExperimentalFeature.ALTERNATE_FEATURE.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 def test_release_candidate_decorator_allows_string_feature_id_at_runtime() -> None:
@@ -484,8 +484,8 @@ def test_release_candidate_decorator_allows_string_feature_id_at_runtime() -> No
             """A release-candidate class."""
 
     assert not caught
-    assert ReleaseCandidateClass.__feature_stage__ == "release_candidate"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert ReleaseCandidateClass.__feature_id__ == "RC_FEATURE"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert ReleaseCandidateClass.__feature_stage__ == "release_candidate"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert ReleaseCandidateClass.__feature_id__ == "RC_FEATURE"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 def test_feature_id_stringifies_non_string_enum_values() -> None:
@@ -509,4 +509,4 @@ def test_feature_id_stringifies_non_string_enum_values() -> None:
     assert len(caught) == 1
     assert "[1]" in str(caught[0].message)
     assert "numeric_feature" in str(caught[0].message)
-    assert numeric_feature.__feature_id__ == "1"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert numeric_feature.__feature_id__ == "1"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]

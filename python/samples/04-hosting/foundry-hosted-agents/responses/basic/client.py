@@ -21,7 +21,7 @@ def main() -> None:
             allow_preview=True,
         ) as project,
     ):
-        openai = project.get_openai_client(  # ty: ignore[unresolved-attribute]  # pyrefly: ignore
+        openai = project.get_openai_client(  # ty: ignore[missing-attribute]  # pyrefly: ignore
             agent_name=os.environ["FOUNDRY_AGENT_NAME"]
         )
         conversation = openai.conversations.create()

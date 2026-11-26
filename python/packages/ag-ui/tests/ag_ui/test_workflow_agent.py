@@ -702,7 +702,7 @@ async def test_workflow_snapshot_preserves_streamed_reasoning() -> None:
 
     # The reasoning really did stream ...
     reasoning_deltas = [
-        event.delta  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        event.delta  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         for event in events
         if event.type == "REASONING_MESSAGE_CONTENT"
     ]

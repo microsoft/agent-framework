@@ -100,8 +100,9 @@ def _create_client(
         )
     if not isinstance(redis_client, Redis):
         raise TypeError("Redis vector stores require a standalone redis.asyncio.Redis client.")
-    kwargs = cast(dict[str, Any], redis_client.connection_pool.connection_kwargs)  # pyright: ignore[reportUnknownMemberType]
-    if kwargs.get("decode_responses", False) or kwargs.get("protocol", 2) != 2:
+    connection_pool: Any = redis_client.connection_pool
+    kwargs: dict[str, Any] = connection_pool.connection_kwargs
+    if kwargs.get("decode_responses") or kwargs.get("protocol", 2) != 2:
         raise ValueError("Redis vector stores require decode_responses=False and RESP protocol=2.")
     try:
         encoding = lookup(kwargs.get("encoding", "utf-8")).name
@@ -706,17 +707,16 @@ class RedisCollection(BaseVectorCollection[str, ModelT], BaseVectorSearch[str, M
         names = [field.storage_name or field.name for field in fields]
         records: list[dict[str, Any] | None] = []
         for start in range(0, len(keys), _BATCH_SIZE):
+            pipeline: Any
             async with self.redis_client.pipeline(transaction=False) as pipeline:
                 for key in keys[start : start + _BATCH_SIZE]:
                     if not key.startswith(self.key_prefix):
                         raise IntegrationInvalidResponseException("Redis returned a key outside the collection prefix.")
                     if self.storage_type == "hash":
                         pipeline.exists(key)
-                        pipeline.hmget(key, names)  # pyright: ignore[reportUnknownMemberType]
+                        pipeline.hmget(key, names)
                     else:
-                        pipeline.execute_command(  # pyright: ignore[reportUnknownMemberType]
-                            "JSON.GET", key, *[f"$.{name}" for name in names]
-                        )
+                        pipeline.execute_command("JSON.GET", key, *[f"$.{name}" for name in names])
                 responses = await pipeline.execute()
             if self.storage_type == "hash":
                 responses = [
@@ -750,17 +750,16 @@ class RedisCollection(BaseVectorCollection[str, ModelT], BaseVectorSearch[str, M
         redis_keys = [self._prepare_key(key) for key in keys]
         await self._require_index()
         for start in range(0, len(records), _BATCH_SIZE):
+            pipeline: Any
             async with self.redis_client.pipeline(transaction=True) as pipeline:
                 for key, record in zip(
                     redis_keys[start : start + _BATCH_SIZE], records[start : start + _BATCH_SIZE], strict=True
                 ):
                     if self.storage_type == "hash":
                         pipeline.delete(key)
-                        pipeline.hset(key, mapping=record)  # pyright: ignore[reportUnknownMemberType]
+                        pipeline.hset(key, mapping=record)
                     else:
-                        pipeline.execute_command(  # pyright: ignore[reportUnknownMemberType]
-                            "JSON.SET", key, "$", msgspec.json.encode(record)
-                        )
+                        pipeline.execute_command("JSON.SET", key, "$", msgspec.json.encode(record))
                 await pipeline.execute()
         return keys
 

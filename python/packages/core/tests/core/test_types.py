@@ -253,8 +253,8 @@ def test_data_content_bytes():
     # Check the type and content
     assert content.type == "data"
     assert content.uri == "data:application/octet-stream;base64,dGVzdA=="
-    assert content.media_type.startswith("application/") is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert content.media_type.startswith("image/") is False  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert content.media_type.startswith("application/") is True  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+    assert content.media_type.startswith("image/") is False  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
     assert content.additional_properties["version"] == 1
 
     # Ensure the instance is of type BaseContent
@@ -1240,9 +1240,9 @@ def test_function_approval_serialization_roundtrip():
     # Test that the basic properties match
     assert loaded.id == req.id
     assert loaded.additional_properties == req.additional_properties
-    assert loaded.function_call.call_id == req.function_call.call_id  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert loaded.function_call.name == req.function_call.name  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert loaded.function_call.arguments == req.function_call.arguments  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert loaded.function_call.call_id == req.function_call.call_id  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+    assert loaded.function_call.name == req.function_call.name  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+    assert loaded.function_call.arguments == req.function_call.arguments  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
 
     # Skip the BaseModel validation test since we're no longer using Pydantic
     # The Content union will need to be handled differently when we fully migrate
@@ -3864,8 +3864,8 @@ def test_function_approval_response_content_serialization():
         },
     }
     response_content = Content.from_dict(response_data)
-    assert response_content.function_call.type == "function_call"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert response_content.function_call.call_id == "call123"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert response_content.function_call.type == "function_call"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+    assert response_content.function_call.call_id == "call123"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
 
     # Test to_dict with FunctionCallContent object
     response_dict = response_content.to_dict()
@@ -4490,7 +4490,7 @@ def test_content_roundtrip_serialization(content_class: type[Content], init_kwar
             assert hasattr(reconstructed, "media_type")
             assert reconstructed.media_type == init_kwargs.get("media_type")
             # Verify the uri contains the encoded data
-            assert reconstructed.uri.startswith(f"data:{init_kwargs.get('media_type')};base64,")  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+            assert reconstructed.uri.startswith(f"data:{init_kwargs.get('media_type')};base64,")  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
             continue
 
         reconstructed_value = getattr(reconstructed, key)
@@ -4506,16 +4506,16 @@ def test_content_roundtrip_serialization(content_class: type[Content], init_kwar
                 # Compare each item by serializing the reconstructed object
                 assert len(reconstructed_value) == len(value)
                 for orig_dict, recon_obj in zip(value, reconstructed_value):
-                    recon_dict = recon_obj.to_dict()  # ty: ignore[unresolved-attribute]
+                    recon_dict = recon_obj.to_dict()  # ty: ignore[missing-attribute]
                     # Compare all keys from original dict (reconstructed may have extra default fields)
-                    for k, v in orig_dict.items():  # ty: ignore[unresolved-attribute]
+                    for k, v in orig_dict.items():  # ty: ignore[missing-attribute]
                         assert k in recon_dict, f"Key '{k}' missing from reconstructed dict"
                         # For nested lists, recursively compare
                         if isinstance(v, list) and v and isinstance(v[0], dict):
                             assert len(recon_dict[k]) == len(v)
                             for orig_item, recon_item in zip(v, recon_dict[k]):
                                 # Compare essential keys, ignoring fields like additional_properties
-                                for item_key, item_val in orig_item.items():  # ty: ignore[unresolved-attribute]
+                                for item_key, item_val in orig_item.items():  # ty: ignore[missing-attribute]
                                     assert item_key in recon_item
                                     assert recon_item[item_key] == item_val
                         else:
@@ -4640,7 +4640,7 @@ def test_parse_result_pydantic_model_in_list():
     assert isinstance(parsed, list)
     assert len(parsed) == 1
     assert parsed[0].type == "text"
-    assert parsed[0].text.startswith("[")  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert parsed[0].text.startswith("[")  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
     assert "cloudy" in parsed[0].text  # type: ignore[operator]  # pyrefly: ignore[not-iterable]  # ty: ignore[unsupported-operator]
     assert "sunny" in parsed[0].text  # type: ignore[operator]  # pyrefly: ignore[not-iterable]  # ty: ignore[unsupported-operator]
 
@@ -5748,7 +5748,7 @@ class TestResponseStreamTransformHooks:
 
         collected: list[str] = []
         async for update in stream:
-            collected.append(update.text or "")  # ty: ignore[unresolved-attribute]
+            collected.append(update.text or "")  # ty: ignore[missing-attribute]
 
         assert collected == ["UPDATE_0", "UPDATE_1"]
 
@@ -5789,7 +5789,7 @@ class TestResponseStreamTransformHooks:
 
         collected: list[str] = []
         async for update in stream:
-            collected.append(update.text or "")  # ty: ignore[unresolved-attribute]
+            collected.append(update.text or "")  # ty: ignore[missing-attribute]
 
         assert collected == ["update_0", "update_1"]
 
@@ -5825,7 +5825,7 @@ class TestResponseStreamTransformHooks:
 
         collected: list[str] = []
         async for update in stream:
-            collected.append(update.text or "")  # ty: ignore[unresolved-attribute]
+            collected.append(update.text or "")  # ty: ignore[missing-attribute]
 
         assert collected == ["async_update_0", "async_update_1"]
 
@@ -6461,7 +6461,7 @@ class TestResponseStreamResultHooks:
 
         final = await stream.get_final_response()
 
-        assert final.additional_properties["processed"] is True  # ty: ignore[unresolved-attribute]
+        assert final.additional_properties["processed"] is True  # ty: ignore[missing-attribute]
 
     async def test_result_hook_can_transform_result(self) -> None:
         """Result hook can transform the final result."""
@@ -6477,7 +6477,7 @@ class TestResponseStreamResultHooks:
 
         final = await stream.get_final_response()
 
-        assert final.text == "[update_0update_1]"  # ty: ignore[unresolved-attribute]
+        assert final.text == "[update_0update_1]"  # ty: ignore[missing-attribute]
 
     async def test_multiple_result_hooks_chained(self) -> None:
         """Multiple result hooks are called in order."""
@@ -6496,7 +6496,7 @@ class TestResponseStreamResultHooks:
 
         final = await stream.get_final_response()
 
-        assert final.text == "prefix_update_0_suffix"  # ty: ignore[unresolved-attribute]
+        assert final.text == "prefix_update_0_suffix"  # ty: ignore[missing-attribute]
 
     async def test_result_hook_returning_none_keeps_previous(self) -> None:
         """Result hook returning None keeps the previous value."""
@@ -6544,7 +6544,7 @@ class TestResponseStreamResultHooks:
 
         final = await stream.get_final_response()
 
-        assert final.text == "async_update_0update_1"  # ty: ignore[unresolved-attribute]
+        assert final.text == "async_update_0update_1"  # ty: ignore[missing-attribute]
 
 
 class TestResponseStreamGatesAndBuffering:
@@ -7024,7 +7024,7 @@ class TestResponseStreamFinalizer:
 
         final = await stream.get_final_response()
 
-        assert final.text == "async_update_0update_1"  # ty: ignore[unresolved-attribute]
+        assert final.text == "async_update_0update_1"  # ty: ignore[missing-attribute]
 
     async def test_finalized_only_once(self) -> None:
         """Finalizer is only called once even with multiple get_final_response calls."""

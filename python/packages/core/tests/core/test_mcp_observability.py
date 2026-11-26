@@ -186,7 +186,7 @@ async def test_mcp_initialize_span(span_exporter: InMemorySpanExporter):
     span = init_spans[0]
     assert span.kind == SpanKind.CLIENT
     assert span.attributes[OtelAttr.MCP_METHOD_NAME] == "initialize"  # type: ignore[index]  # pyrefly: ignore[unsupported-operation]  # ty: ignore[not-subscriptable]
-    assert span.attributes.get(OtelAttr.MCP_PROTOCOL_VERSION) == "2025-06-18"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert span.attributes.get(OtelAttr.MCP_PROTOCOL_VERSION) == "2025-06-18"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
 
 
 # endregion
@@ -284,7 +284,7 @@ async def test_mcp_tools_call_tool_error_sets_error_type(
     call_spans = [s for s in spans if "tools/call" in s.name]
     assert len(call_spans) == 1
     span = call_spans[0]
-    assert span.attributes.get(OtelAttr.ERROR_TYPE) == "tool_error"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert span.attributes.get(OtelAttr.ERROR_TYPE) == "tool_error"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
     _assert_error_detail_policy(span, private_error_detail, enable_sensitive_data)
 
 
@@ -314,7 +314,7 @@ async def test_mcp_tools_call_mcp_error_sets_error_type(
     call_spans = [s for s in spans if "tools/call" in s.name]
     assert len(call_spans) == 1
     span = call_spans[0]
-    assert span.attributes.get(OtelAttr.ERROR_TYPE) == "MCPError"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert span.attributes.get(OtelAttr.ERROR_TYPE) == "MCPError"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
     _assert_error_detail_policy(span, private_error_detail, enable_sensitive_data)
 
 
@@ -367,7 +367,7 @@ async def test_mcp_tools_list_error_respects_sensitive_data(
     list_spans = [span for span in spans if span.name == "tools/list"]
     assert len(list_spans) == 1
     span = list_spans[0]
-    assert span.attributes.get(OtelAttr.ERROR_TYPE) == "RuntimeError"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert span.attributes.get(OtelAttr.ERROR_TYPE) == "RuntimeError"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
     _assert_error_detail_policy(span, private_error_detail, enable_sensitive_data)
 
 
@@ -422,7 +422,7 @@ async def test_mcp_prompts_get_mcp_error_sets_error_type(
     prompt_spans = [s for s in spans if "prompts/get" in s.name]
     assert len(prompt_spans) == 1
     span = prompt_spans[0]
-    assert span.attributes.get(OtelAttr.ERROR_TYPE) == "MCPError"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert span.attributes.get(OtelAttr.ERROR_TYPE) == "MCPError"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
     _assert_error_detail_policy(span, private_error_detail, enable_sensitive_data)
 
 

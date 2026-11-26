@@ -175,7 +175,7 @@ class MockBaseChatClient(
         self.call_count: int = 0
 
     @override
-    def _inner_get_response(  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+    def _inner_get_response(  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
         self,
         *,
         messages: MutableSequence[Message],  # type: ignore[override]
@@ -298,19 +298,19 @@ class MockAgentSession(AgentSession):
 # Mock Agent implementation for testing
 class MockAgent(SupportsAgentRun):
     @property
-    def id(self) -> str:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-property-type-override]
+    def id(self) -> str:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-property-override]
         return str(uuid4())
 
     @property
-    def name(self) -> str | None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-property-type-override]
+    def name(self) -> str | None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-property-override]
         """Returns the name of the agent."""
         return "Name"
 
     @property
-    def description(self) -> str | None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-property-type-override]
+    def description(self) -> str | None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-property-override]
         return "Description"
 
-    def run(  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+    def run(  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
         self,
         messages: str | Message | list[str] | list[Message] | None = None,
         *,
@@ -342,7 +342,7 @@ class MockAgent(SupportsAgentRun):
         logger.debug(f"Running mock agent stream, with: {messages=}, {session=}, {kwargs=}")
         yield AgentResponseUpdate(contents=[Content.from_text("Response")])
 
-    def create_session(self) -> AgentSession:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+    def create_session(self) -> AgentSession:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
         return MockAgentSession()
 
 

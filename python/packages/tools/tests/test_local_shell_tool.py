@@ -341,7 +341,7 @@ async def test_capture_closes_real_inherited_pipes_repeatedly(monkeypatch: pytes
 
             await asyncio.wait_for(wait_for_parent(), timeout=5)
             child = psutil.Process(int(output.stdout.format()[0]))
-            transport = proc._transport  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]  # pyright: ignore[reportAttributeAccessIssue]
+            transport = proc._transport  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]  # pyright: ignore[reportAttributeAccessIssue]
             pipes = [transport.get_pipe_transport(fd) for fd in (1, 2)]
             assert all(pipe is not None for pipe in pipes)
             handles = [pipe.get_extra_info("pipe") for pipe in pipes if pipe is not None]

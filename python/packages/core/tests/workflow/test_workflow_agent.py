@@ -568,7 +568,7 @@ class TestWorkflowAgent:
                 assert response.type == "function_approval_response"
                 assert response.id == approval_id  # type: ignore[attr-defined]
                 approved = bool(response.approved)  # type: ignore[attr-defined]
-                tool_name = original_request.function_call.name  # type: ignore[attr-defined, union-attr]  # ty: ignore[unresolved-attribute]
+                tool_name = original_request.function_call.name  # type: ignore[attr-defined, union-attr]  # ty: ignore[missing-attribute]
                 await ctx.yield_output(
                     AgentResponse(
                         messages=[
@@ -642,7 +642,7 @@ class TestWorkflowAgent:
                 assert response.type == "function_approval_response"
                 assert response.id == approval_id  # type: ignore[attr-defined]
                 approved = bool(response.approved)  # type: ignore[attr-defined]
-                tool_name = original_request.function_call.name  # type: ignore[attr-defined, union-attr]  # ty: ignore[unresolved-attribute]
+                tool_name = original_request.function_call.name  # type: ignore[attr-defined, union-attr]  # ty: ignore[missing-attribute]
                 await ctx.yield_output(
                     AgentResponse(
                         messages=[
@@ -1655,7 +1655,7 @@ class TestWorkflowAgent:
             def create_session(self, **kwargs: Any) -> AgentSession:
                 return AgentSession()
 
-            def get_session(self, *, service_session_id: str | ServiceSessionId, **kwargs: Any) -> AgentSession:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+            def get_session(self, *, service_session_id: str | ServiceSessionId, **kwargs: Any) -> AgentSession:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
                 return AgentSession()
 
             @overload
@@ -1765,7 +1765,7 @@ class TestWorkflowAgent:
             def create_session(self, **kwargs: Any) -> AgentSession:
                 return AgentSession()
 
-            def get_session(self, *, service_session_id: str | ServiceSessionId, **kwargs: Any) -> AgentSession:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+            def get_session(self, *, service_session_id: str | ServiceSessionId, **kwargs: Any) -> AgentSession:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
                 return AgentSession()
 
             @overload
@@ -2400,7 +2400,7 @@ class _ToolApprovalMockAgent(SupportsAgentRun):
     def create_session(self, **kwargs: Any) -> AgentSession:
         return AgentSession()
 
-    def get_session(self, *, service_session_id: str | ServiceSessionId, **kwargs: Any) -> AgentSession:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+    def get_session(self, *, service_session_id: str | ServiceSessionId, **kwargs: Any) -> AgentSession:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
         return AgentSession()
 
     def _next_request_id(self) -> str:

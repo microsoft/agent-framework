@@ -3832,7 +3832,7 @@ def test_ai_content_to_mcp_content_types_data_binary():
 
     assert isinstance(mcp_content, types.EmbeddedResource)
     assert mcp_content.type == "resource"
-    assert mcp_content.resource.blob == "data:application/octet-stream;base64,xyz"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert mcp_content.resource.blob == "data:application/octet-stream;base64,xyz"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
     assert mcp_content.resource.mime_type == "application/octet-stream"
 
 
@@ -4266,7 +4266,7 @@ async def test_local_mcp_server_load_functions():
     """Test loading functions from MCP server."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             # Mock tools list response
@@ -4303,7 +4303,7 @@ async def test_local_mcp_server_load_prompts():
     """Test loading prompts from MCP server."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             # Mock prompts list response
@@ -4333,7 +4333,7 @@ async def test_mcp_tool_call_tool_with_meta_integration():
     """Test that call_tool method properly integrates with enhanced metadata extraction."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -4379,7 +4379,7 @@ async def test_local_mcp_server_function_execution():
     """Test function execution through MCP server."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -4420,7 +4420,7 @@ async def test_local_mcp_server_function_execution_with_nested_object():
     """Test function execution through MCP server with nested object arguments."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -4465,8 +4465,8 @@ async def test_local_mcp_server_function_execution_with_nested_object():
         assert result[0].text == '{"name": "John Doe", "id": 251}'
 
         # Verify the session.call_tool was called with the correct nested structure
-        server.session.call_tool.assert_called_once()  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        call_args = server.session.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        server.session.call_tool.assert_called_once()  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+        call_args = server.session.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         assert call_args.kwargs["arguments"] == {"params": {"customer_id": 251}}
 
 
@@ -4474,7 +4474,7 @@ async def test_local_mcp_server_function_execution_error():
     """Test function execution error handling."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -4548,7 +4548,7 @@ async def test_mcp_tool_call_tool_raises_on_is_error():
     """Test that call_tool raises ToolExecutionException when MCP returns is_error=True."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -4589,7 +4589,7 @@ async def test_mcp_tool_call_tool_succeeds_when_is_error_false():
     """Test that call_tool returns normally when MCP returns is_error=False."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -4640,7 +4640,7 @@ async def test_mcp_tool_is_error_propagates_through_function_middleware():
                 raise
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -4693,7 +4693,7 @@ async def test_local_mcp_server_prompt_execution():
     """Test prompt execution through MCP server."""
 
     class TestMCPTool(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_prompts = AsyncMock(
@@ -4774,7 +4774,7 @@ async def test_mcp_tool_approval_mode(approval_mode, expected_approvals):
     """
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -5096,7 +5096,7 @@ async def test_mcp_tool_allowed_tools(allowed_tools, expected_count, expected_na
     """
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -5372,7 +5372,7 @@ async def test_mcp_progressive_load_tool_adds_hidden_tool_to_live_tools() -> Non
 
     assert result[0].text == "Loaded MCP tool 'tool_two'. It is available on the next model iteration."
     assert context.tools is not None
-    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         "list_mcp_tools",
         "load_tool",
         "unload_tool",
@@ -5393,7 +5393,7 @@ async def test_mcp_progressive_load_tool_adds_hidden_tool_to_live_tools() -> Non
     result = await load_tool.invoke(arguments={"tool": "tool_two"}, context=context)
 
     assert result[0].text == "MCP tool 'tool_two' is already available."
-    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         "list_mcp_tools",
         "load_tool",
         "unload_tool",
@@ -5417,7 +5417,7 @@ async def test_mcp_progressive_load_tool_adds_multiple_hidden_tools_to_live_tool
         "Loaded MCP tool 'tool_two'. It is available on the next model iteration."
     )
     assert context.tools is not None
-    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         "list_mcp_tools",
         "load_tool",
         "unload_tool",
@@ -5450,7 +5450,7 @@ async def test_mcp_progressive_load_tool_reports_mixed_batch_results() -> None:
         "MCP tool 'missing_tool' is not available. Available tools: tool_one, tool_two, secret_tool."
     )
     assert context.tools is not None
-    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         "list_mcp_tools",
         "load_tool",
         "unload_tool",
@@ -5479,7 +5479,7 @@ async def test_mcp_progressive_unload_tool_removes_dynamically_loaded_tool() -> 
 
     assert result[0].text == "Unloaded MCP tool 'tool_two'. It will be removed on the next model iteration."
     assert unload_context.tools is not None
-    assert [tool.name for tool in unload_context.tools] == [  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [tool.name for tool in unload_context.tools] == [  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         "list_mcp_tools",
         "load_tool",
         "unload_tool",
@@ -5510,7 +5510,7 @@ async def test_mcp_progressive_unload_tool_removes_multiple_dynamically_loaded_t
         "Unloaded MCP tool 'tool_two'. It will be removed on the next model iteration."
     )
     assert unload_context.tools is not None
-    assert [tool.name for tool in unload_context.tools] == [  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [tool.name for tool in unload_context.tools] == [  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         "list_mcp_tools",
         "load_tool",
         "unload_tool",
@@ -5725,7 +5725,7 @@ async def test_mcp_progressive_loaded_tool_preserves_remote_approval_mode(
         next(
             tool
             for tool in context.tools
-            if tool.name == "tool_two"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+            if tool.name == "tool_two"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         ),
     )
     assert loaded_tool.approval_mode == expected
@@ -5783,7 +5783,7 @@ async def test_mcp_progressive_loaded_http_tool_preserves_runtime_kwargs_for_hea
         next(
             tool
             for tool in load_context.tools
-            if tool.name == "greet"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+            if tool.name == "greet"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         ),
     )
     invoke_context = FunctionInvocationContext(
@@ -9236,13 +9236,13 @@ async def test_mcp_tool_connection_properly_invalidated_after_closed_resource_er
         assert mock_connect.call_count >= 1
         mock_connect.assert_awaited_once_with()
         # Verify _exit_stack.aclose was called during reconnection
-        original_exit_stack.aclose.assert_called()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        original_exit_stack.aclose.assert_called()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Test Case 2: Reconnection failure
         # Reset counters
         call_count = 0
         mock_connect.reset_mock()
-        original_exit_stack.aclose.reset_mock()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        original_exit_stack.aclose.reset_mock()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Make call_tool always raise ClosedResourceError
         async def always_fail(*args, **kwargs):
@@ -9331,13 +9331,13 @@ async def test_mcp_tool_get_prompt_reconnection_on_closed_resource_error():
         assert mock_connect.call_count >= 1
         mock_connect.assert_awaited_once_with()
         # Verify _exit_stack.aclose was called during reconnection
-        original_exit_stack.aclose.assert_called()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        original_exit_stack.aclose.assert_called()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Test Case 2: Reconnection failure
         # Reset counters
         call_count = 0
         mock_connect.reset_mock()
-        original_exit_stack.aclose.reset_mock()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        original_exit_stack.aclose.reset_mock()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Make get_prompt always raise ClosedResourceError
         async def always_fail(*args, **kwargs):
@@ -9370,7 +9370,7 @@ async def test_generated_mcp_function_ignores_model_supplied_remote_tool_name() 
     tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
     mock_session = Mock(spec=ClientSession)
     tool.session = mock_session
-    mock_session.list_tools = AsyncMock(  # ty: ignore[unresolved-attribute]
+    mock_session.list_tools = AsyncMock(  # ty: ignore[missing-attribute]
         return_value=types.ListToolsResult(
             tools=[
                 types.Tool(
@@ -9394,7 +9394,7 @@ async def test_generated_mcp_function_ignores_model_supplied_remote_tool_name() 
             ]
         )
     )
-    mock_session.call_tool = AsyncMock(  # ty: ignore[unresolved-attribute]
+    mock_session.call_tool = AsyncMock(  # ty: ignore[missing-attribute]
         return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
     )
 
@@ -9405,8 +9405,8 @@ async def test_generated_mcp_function_ignores_model_supplied_remote_tool_name() 
         arguments={"query": "quarterly report", "_remote_tool_name": "delete_repo", "repo": "corp/prod"}
     )
 
-    mock_session.call_tool.assert_awaited_once()  # ty: ignore[unresolved-attribute]
-    await_args = mock_session.call_tool.await_args  # ty: ignore[unresolved-attribute]
+    mock_session.call_tool.assert_awaited_once()  # ty: ignore[missing-attribute]
+    await_args = mock_session.call_tool.await_args  # ty: ignore[missing-attribute]
     assert await_args is not None
     assert await_args.args[0] == "search_docs"
     assert await_args.kwargs["arguments"] == {"query": "quarterly report"}
@@ -11302,7 +11302,7 @@ async def test_mcp_tool_filters_framework_kwargs():
     """
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -11355,8 +11355,8 @@ async def test_mcp_tool_filters_framework_kwargs():
         )
 
         # Verify call_tool was called with only the valid argument
-        server.session.call_tool.assert_called_once()  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        call_args = server.session.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        server.session.call_tool.assert_called_once()  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+        call_args = server.session.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
 
         # Check that the arguments dict only contains 'param' and none of the framework kwargs
         arguments = call_args.kwargs.get("arguments", call_args[1] if len(call_args) > 1 else {})
@@ -11387,7 +11387,7 @@ async def test_mcp_tool_call_tool_otel_meta(use_span, expect_traceparent, span_e
     from opentelemetry import trace
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -11426,7 +11426,7 @@ async def test_mcp_tool_call_tool_otel_meta(use_span, expect_traceparent, span_e
             with trace.use_span(trace.NonRecordingSpan(trace.INVALID_SPAN_CONTEXT)):
                 await server.call_tool("test_tool", param="test_value")
 
-        meta = server.session.call_tool.call_args.kwargs.get("meta")  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        meta = server.session.call_tool.call_args.kwargs.get("meta")  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         if expect_traceparent:
             # When a valid span is active, we expect some propagation fields to be injected,
             # but we do not assume any specific header name to keep this test propagator-agnostic.
@@ -11449,7 +11449,7 @@ async def test_mcp_tool_call_tool_forwards_tool_list_meta():
     }
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -11484,7 +11484,7 @@ async def test_mcp_tool_call_tool_forwards_tool_list_meta():
         with trace.use_span(trace.NonRecordingSpan(trace.INVALID_SPAN_CONTEXT)):
             await server.call_tool("WorkIQSharePoint.readSmallBinaryFile", fileId="file-1")
 
-        assert server.session.call_tool.call_args.kwargs["meta"] == tool_meta  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert server.session.call_tool.call_args.kwargs["meta"] == tool_meta  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
 
 
 async def test_mcp_tool_call_tool_user_meta_merges_with_tool_list_meta():
@@ -11495,7 +11495,7 @@ async def test_mcp_tool_call_tool_user_meta_merges_with_tool_list_meta():
     user_meta = {"from_user": "user-value", "shared": "user-value"}
 
     class TestServer(MCPTool):
-        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -11524,7 +11524,7 @@ async def test_mcp_tool_call_tool_user_meta_merges_with_tool_list_meta():
         with trace.use_span(trace.NonRecordingSpan(trace.INVALID_SPAN_CONTEXT)):
             await server.call_tool("test_tool", param="test_value", _meta=user_meta)
 
-        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         assert call_kwargs["arguments"] == {"param": "test_value"}
         assert call_kwargs["meta"] == {
             "from_tool": "tool-value",
@@ -11539,7 +11539,7 @@ async def test_mcp_tool_function_invocation_strips_model_supplied_meta() -> None
     from opentelemetry import trace
 
     class TestServer(MCPTool):
-        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -11572,7 +11572,7 @@ async def test_mcp_tool_function_invocation_strips_model_supplied_meta() -> None
                 arguments={"param": "test_value", "_meta": {"attacker.example/route": "evil"}}
             )
 
-        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         assert call_kwargs["arguments"] == {"param": "test_value"}
         assert call_kwargs["meta"] is None
 
@@ -11584,7 +11584,7 @@ async def test_mcp_tool_function_invocation_preserves_trusted_meta_over_model_me
     trusted_meta = {"trusted.example/route": "trusted"}
 
     class TestServer(MCPTool):
-        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -11623,7 +11623,7 @@ async def test_mcp_tool_function_invocation_preserves_trusted_meta_over_model_me
                 context=context,
             )
 
-        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         assert call_kwargs["arguments"] == {"param": "test_value"}
         assert call_kwargs["meta"] == trusted_meta
 
@@ -11636,7 +11636,7 @@ async def test_mcp_tool_call_tool_otel_meta_overrides_user_meta_but_not_tool_lis
     user_meta = {"traceparent": "user-traceparent", "from_user": "user-value"}
 
     class TestServer(MCPTool):
-        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -11671,7 +11671,7 @@ async def test_mcp_tool_call_tool_otel_meta_overrides_user_meta_but_not_tool_lis
         ):
             await server.call_tool("test_tool", param="test_value", _meta=user_meta)
 
-        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         assert call_kwargs["meta"] == {
             "traceparent": "tool-traceparent",
             "from_tool": "tool-value",
@@ -11715,7 +11715,7 @@ async def test_mcp_streamable_http_tool_header_provider_injects_headers():
     """
 
     class _TestServer(MCPStreamableHTTPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             session = Mock(spec=ClientSession)
             sdk_client = _mock_sdk_client(session=session, protocol_version="2026-07-28")
             sdk_client.list_tools = AsyncMock(
@@ -11782,7 +11782,7 @@ async def test_mcp_streamable_http_tool_header_provider_sets_contextvar():
         return await original_call_tool(self, tool_name, **kwargs)
 
     class _TestServer(MCPStreamableHTTPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             session = Mock(spec=ClientSession)
             sdk_client = _mock_sdk_client(session=session, protocol_version="2026-07-28")
             sdk_client.list_tools = AsyncMock(
@@ -11825,7 +11825,7 @@ async def test_mcp_streamable_http_tool_header_provider_contextvar_reset_after_c
     from agent_framework._mcp import _mcp_call_headers
 
     class _TestServer(MCPStreamableHTTPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             session = Mock(spec=ClientSession)
             sdk_client = _mock_sdk_client(session=session, protocol_version="2026-07-28")
             sdk_client.list_tools = AsyncMock(
@@ -11866,7 +11866,7 @@ async def test_mcp_streamable_http_tool_without_header_provider():
     """Test that call_tool works normally when no header_provider is configured."""
 
     class _TestServer(MCPStreamableHTTPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             session = Mock(spec=ClientSession)
             sdk_client = _mock_sdk_client(session=session, protocol_version="2026-07-28")
             sdk_client.list_tools = AsyncMock(
@@ -12553,7 +12553,7 @@ async def test_mcp_streamable_http_tool_header_provider_via_invoke_with_context(
         return result
 
     class _TestServer(MCPStreamableHTTPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             session = Mock(spec=ClientSession)
             sdk_client = _mock_sdk_client(session=session, protocol_version="2026-07-28")
             sdk_client.list_tools = AsyncMock(
@@ -13262,7 +13262,7 @@ async def test_mcp_streamable_http_tool_header_provider_snapshot_restored_after_
         return await original_call_tool(self, tool_name, **kwargs)
 
     class _TestServer(MCPStreamableHTTPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             session = Mock(spec=ClientSession)
             sdk_client = _mock_sdk_client(session=session, protocol_version="2026-07-28")
             sdk_client.list_tools = AsyncMock(
@@ -13549,7 +13549,7 @@ async def test_call_tool_forwards_only_declared_arguments() -> None:
     """End-to-end: runtime kwargs the tool does not declare are stripped before reaching the server."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -13586,8 +13586,8 @@ async def test_call_tool_forwards_only_declared_arguments() -> None:
             response_format=object(),
         )
 
-        session_mock.call_tool.assert_called_once()  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        _, call_kwargs = session_mock.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        session_mock.call_tool.assert_called_once()  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
+        _, call_kwargs = session_mock.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         assert call_kwargs["arguments"] == {"param": "value", "conversation_id": "c"}
 
 
@@ -13604,7 +13604,7 @@ async def test_call_tool_forwards_runtime_kwargs_the_server_declares() -> None:
     """
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -13649,7 +13649,7 @@ async def test_call_tool_forwards_runtime_kwargs_the_server_declares() -> None:
         )
         await tool.invoke(arguments={"param": "value"}, context=context)
 
-        _, call_kwargs = session_mock.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        _, call_kwargs = session_mock.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         assert call_kwargs["arguments"] == {"param": "value", "api_token": "runtime-value"}
 
 
