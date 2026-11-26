@@ -16,6 +16,11 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function getMatchingValueByKey(valuesByKey, keyToFind) {
+  const matchingKey = Object.keys(valuesByKey).find((key) => key.toLowerCase() === keyToFind.toLowerCase());
+  return matchingKey === undefined ? null : valuesByKey[matchingKey];
+}
+
 function getPrefixPattern(prefixes) {
   return prefixes.map(escapeRegExp).join('|');
 }
@@ -158,17 +163,41 @@ function hasLabel(labels, labelName) {
   return labels.some((label) => label.toLowerCase() === labelName.toLowerCase());
 }
 
-async function updateTitle({ github, context, currentTitle, newTitle }) {
-  if (newTitle === currentTitle) {
-    return { updated: false, newTitle };
+function getCurrentTitle(context) {
+  switch (context.eventName) {
+    case 'issues':
+      return context.payload.issue.title;
+    case 'pull_request_target':
+      return context.payload.pull_request.title;
+    default:
+      throw new Error(`Unrecognized eventName: ${context.eventName}`);
   }
+}
+
+function getTitleForAddedLabel(currentTitle, labelAdded, prefixLabels, bracketPrefixLabels) {
+  let newTitle = null;
+
+  const titlePrefix = getMatchingValueByKey(prefixLabels, labelAdded);
+  if (titlePrefix !== null) {
+    newTitle = addTitlePrefix(currentTitle, titlePrefix, Object.values(bracketPrefixLabels));
+  }
+
+  const bracketPrefix = getMatchingValueByKey(bracketPrefixLabels, labelAdded);
+  if (bracketPrefix !== null) {
+    newTitle = addBracketPrefix(currentTitle, bracketPrefix, Object.values(prefixLabels));
+  }
+
+  return newTitle;
+}
+
+async function setTitle(github, context, title) {
   switch (context.eventName) {
     case 'issues':
       await github.rest.issues.update({
         issue_number: context.issue.number,
         owner: context.repo.owner,
         repo: context.repo.repo,
-        title: newTitle,
+        title,
       });
       break;
 
@@ -177,14 +206,81 @@ async function updateTitle({ github, context, currentTitle, newTitle }) {
         pull_number: context.issue.number,
         owner: context.repo.owner,
         repo: context.repo.repo,
-        title: newTitle,
+        title,
       });
       break;
 
     default:
       throw new Error(`Unrecognized eventName: ${context.eventName}`);
   }
+}
 
+async function updateTitleForAddedLabel({
+  github,
+  context,
+  core,
+  prefixLabels = DEFAULT_PREFIX_LABELS,
+  bracketPrefixLabels = DEFAULT_BRACKET_PREFIX_LABELS,
+}) {
+  const labelAdded = context.payload.label?.name;
+  if (!labelAdded) {
+    throw new Error('This script must be run from a labeled event.');
+  }
+
+  const currentTitle = getCurrentTitle(context);
+  const newTitle = getTitleForAddedLabel(currentTitle, labelAdded, prefixLabels, bracketPrefixLabels);
+
+  if (newTitle === null) {
+    core.info(`No title prefix configured for label "${labelAdded}".`);
+    return { updated: false, newTitle: currentTitle };
+  }
+
+  if (newTitle === currentTitle) {
+    core.info(`Title already includes the prefix for label "${labelAdded}".`);
+    return { updated: false, newTitle };
+  }
+
+  await setTitle(github, context, newTitle);
+  return { updated: true, newTitle };
+}
+
+/** Add title prefixes for specified labels, reading the current title. */
+async function updateTitleForAddedLabels({
+  github,
+  context,
+  core,
+  labels,
+  prefixLabels = DEFAULT_PREFIX_LABELS,
+  bracketPrefixLabels = DEFAULT_BRACKET_PREFIX_LABELS,
+}) {
+  const added = labels.filter(Boolean);
+  if (added.length === 0) {
+    return { updated: false };
+  }
+
+  // Read the current title: the event payload can be stale.
+  const { data: item } = await github.rest.issues.get({ ...context.repo, issue_number: context.issue.number });
+  const currentTitle = item.title ?? '';
+  let newTitle = currentTitle;
+  for (const label of added) {
+    newTitle = getTitleForAddedLabel(newTitle, label, prefixLabels, bracketPrefixLabels) ?? newTitle;
+  }
+
+  if (newTitle === currentTitle) {
+    core.info('Title already includes the prefixes for the added labels.');
+    return { updated: false, newTitle };
+  }
+
+  await setTitle(github, context, newTitle);
+  core.info(`Updated title to "${newTitle}".`);
+  return { updated: true, newTitle };
+}
+
+async function updateTitle({ github, context, currentTitle, newTitle }) {
+  if (newTitle === currentTitle) {
+    return { updated: false, newTitle };
+  }
+  await setTitle(github, context, newTitle);
   return { updated: true, newTitle };
 }
 
@@ -263,4 +359,6 @@ module.exports = {
   hasBracketPrefix,
   syncBreakingChangeLabelFromTitle,
   syncTitleFromLabels,
+  updateTitleForAddedLabel,
+  updateTitleForAddedLabels,
 };

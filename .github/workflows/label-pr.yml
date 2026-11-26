@@ -3,6 +3,9 @@
 # To use this workflow, you will need to set up a .github/labeler.yml
 # file with configuration.  For more information, see:
 # https://github.com/actions/labeler
+#
+# This workflow never checks out or runs pull request code. It reads the changed
+# file list and title through the API and uses the built-in token.
 
 name: Label pull request
 on:

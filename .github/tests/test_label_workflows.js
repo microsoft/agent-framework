@@ -9,7 +9,14 @@ const issueWorkflow = readFileSync(path.join(__dirname, '../workflows/label-issu
 const prWorkflow = readFileSync(path.join(__dirname, '../workflows/label-pr.yml'), 'utf8');
 const titleWorkflow = readFileSync(path.join(__dirname, '../workflows/label-title-prefix.yml'), 'utf8');
 const apiWorkflow = readFileSync(path.join(__dirname, '../workflows/python-api-compatibility.yml'), 'utf8');
-const mutationJob = issueWorkflow.slice(issueWorkflow.indexOf('\n  label_issues:'));
+const mutationJob = issueWorkflow.slice(issueWorkflow.indexOf('\n  apply_labels:'));
+const issueLabels = require('../scripts/issue_labels.js');
+
+function issueStepScript(name) {
+  const step = issueWorkflow.split('\n      - ').find((text) => text.startsWith(`name: ${name}\n`));
+  assert.ok(step, `Missing step: ${name}`);
+  return step.match(/^          script: \|\n((?:^            .*\n|^\n)+)/m)[1].replace(/^            /gm, '');
+}
 
 it('uses only job-scoped repository tokens for issue and PR writes', () => {
   for (const workflow of [issueWorkflow, prWorkflow, titleWorkflow]) {
@@ -18,7 +25,7 @@ it('uses only job-scoped repository tokens for issue and PR writes', () => {
     assert.doesNotMatch(workflow, /continue-on-error:/);
     assert.doesNotMatch(workflow, /pull_request\.head|head\.sha/);
   }
-  assert.doesNotMatch(issueWorkflow, /check_team_membership|DEVELOPER_TEAM/);
+  assert.doesNotMatch(issueWorkflow, /check_team_membership|check_author_permission|DEVELOPER_TEAM/);
   assert.doesNotMatch(mutationJob, /pull-requests: write/);
   assert.doesNotMatch(prWorkflow, /issues: write/);
   assert.match(prWorkflow, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
@@ -79,14 +86,20 @@ it('gates PR write jobs on a separate read-only file check', () => {
 for (const action of ['opened', 'reopened']) {
   for (const association of ['MEMBER', 'CONTRIBUTOR']) {
     it(`adds triage for ${action} issues from ${association} authors`, async () => {
-      const script = mutationJob.match(/script: \|\n((?:            .*\n|\n)+)/)[1].replace(/^            /gm, '');
       const labelCalls = [];
       const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-      await new AsyncFunction('github', 'context', script)(
+      const context = {
+        repo: { owner: 'microsoft', repo: 'agent-framework' }, issue: { number: 123 },
+        payload: { action, issue: { body: 'Python $(malicious)', title: 'Original',
+          author_association: association } },
+      };
+      let planned;
+      await new AsyncFunction('context', 'core', 'require', issueStepScript('Plan labels'))(
+        context, { setOutput: (_name, value) => { planned = value; } }, () => issueLabels,
+      );
+      await new AsyncFunction('github', 'context', 'process', 'require', issueStepScript('Add labels'))(
         { rest: { issues: { addLabels: async (params) => { labelCalls.push(params.labels); } } } },
-        { repo: { owner: 'microsoft', repo: 'agent-framework' }, issue: { number: 123 },
-          payload: { action, issue: { body: 'Python $(malicious)', title: 'Original',
-            author_association: association } } },
+        context, { env: { LABELS: planned } }, () => issueLabels,
       );
       assert.deepEqual(labelCalls, [['triage'], ['python']]);
     });
@@ -94,16 +107,16 @@ for (const action of ['opened', 'reopened']) {
 }
 
 it('keeps triage when adding an optional label fails', async () => {
-  const script = mutationJob.match(/script: \|\n((?:            .*\n|\n)+)/)[1].replace(/^            /gm, '');
   const applied = [];
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  await assert.rejects(new AsyncFunction('github', 'context', script)(
+  await assert.rejects(new AsyncFunction('github', 'context', 'process', 'require', issueStepScript('Add labels'))(
     { rest: { issues: { addLabels: async ({ labels }) => {
       if (labels.includes('enhancement')) throw new Error('Label unavailable');
       applied.push(...labels);
     } } } },
     { repo: { owner: 'microsoft', repo: 'agent-framework' }, issue: { number: 123 },
       payload: { issue: { body: '### Type of Issue\n\nFeature Request', title: 'Original' } } },
+    { env: { LABELS: '["triage","enhancement"]' } }, () => issueLabels,
   ), /Label unavailable/);
   assert.deepEqual(applied, ['triage']);
 });

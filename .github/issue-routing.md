@@ -41,10 +41,11 @@ information, reuses earlier evidence, and does not repeat earlier comments.
 
 A small preparation job fetches the selected issue and rejects pull requests or
 invalid numbers. Automatic runs accept native Bug/Feature types
-and skip authors in `DEVELOPER_TEAM`. This checks the issue author, not the
-person or App that triggered the event. Manual runs bypass the team/type check.
-The App token helper is used only in preparation, with read access. The
-earlier-run lookup uses the normal workflow token with read access to Actions.
+and skip authors with write, maintain or admin access to the repository. This
+checks the issue author, not the person or workflow that triggered the event.
+Manual runs bypass the author/type check unless `automatic` is selected.
+Preparation uses only the normal workflow token, with read access to issues
+and Actions.
 
 The labels `spam` and `suspected-spam` block routing.
 `needs-maintainer-triage` also stops it unless a maintainer has reviewed the
@@ -125,7 +126,7 @@ To check changes to the workflow, use an authorized test issue/repository to:
    a documentation error, missing information, an unavailable service, failed
    restore, and a suspicious report. Check actual test files/output, not just
    the agent's claim. Features and suspicious reports must not run project tests.
-2. Verify manual deny/hold/allow labels, external authors, team authors, and
+2. Verify manual deny/hold/allow labels, external authors, authors with write access, and
    manual reruns. Check an initially untyped issue that `label-issues.yml` later
    assigns Bug/Feature using `GITHUB_TOKEN`; the type update does not trigger a
    new routing run.
@@ -153,9 +154,9 @@ Do not grant automatic issue reports access to a private testing repository.
 Deploying a test workflow requires an authorized commit/push; local compilation
 does not deploy it or prove model judgment, organization access, or SDK behavior.
 
-Keep `roles: all`: external reporters and App-generated type events must reach
-the preparation job. Restricting event actors to maintainer roles is not a
-check of the author's team.
+Keep `roles: all`: external reporters must reach the preparation job.
+Restricting event actors to maintainer roles is not a check of the author's
+repository access.
 
 The earlier-run check relies on the publishing step named "Find this run's
 checked evidence". If you rename it, update `ROUTED_STEP` in
@@ -272,7 +273,7 @@ Use the reviewed compiler/runtime version, currently `github/gh-aw` v1.0.1:
 ```bash
 gh extension install github/gh-aw --pin v1.0.1
 gh aw compile issue-routing --strict --validate --actionlint --shellcheck --no-check-update
-node --test .github/tests/issue-routing-prepare.test.js .github/tests/issue-routing-history.test.js .github/tests/issue-routing-artifacts.test.js .github/tests/issue-routing-evidence.test.js .github/tests/issue-routing-publish.test.js .github/tests/test_check_team_membership.js .github/tests/issue-routing-workflow.test.js .github/tests/test_issue_plan_workflow.js .github/tests/test_set_missing_issue_type.js
+node --test .github/tests/issue-routing-prepare.test.js .github/tests/issue-routing-history.test.js .github/tests/issue-routing-artifacts.test.js .github/tests/issue-routing-evidence.test.js .github/tests/issue-routing-publish.test.js .github/tests/test_check_author_permission.js .github/tests/issue-routing-workflow.test.js .github/tests/test_issue_plan_workflow.js .github/tests/test_set_missing_issue_type.js
 ```
 
 CI also loads the exact pinned publisher and runs
@@ -289,9 +290,8 @@ If the extension is already installed at another version, check the installed
 version and upgrade deliberately rather than silently recompiling with it.
 Do not hand-edit the lock file or recompile unrelated workflows.
 
-The first compilation may flag the existing team/App secret references for
-review. All belong only to the separate `prepare` job; it checks out trusted
-repository scripts and exports metadata, never credentials. The runtime
+The separate `prepare` job checks out trusted repository scripts and exports
+metadata, never credentials. The runtime
 action is SHA-pinned in the generated file and `.github/aw/actions-lock.json`.
 
 The optional `--zizmor` scan currently flags generated secret references outside

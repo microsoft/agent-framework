@@ -14,7 +14,6 @@ env:
 permissions:
   copilot-requests: write
   contents: read
-  id-token: write
 
 jobs:
   validate-01-get-started:
@@ -34,9 +33,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Create .env for samples
@@ -92,9 +88,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Create .env for samples
@@ -146,9 +139,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Create .env for samples
@@ -190,9 +180,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Create .env for samples
@@ -234,9 +221,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Create .env for samples
@@ -279,9 +263,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Create .env for samples
@@ -322,9 +303,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Create .env for samples
@@ -361,9 +339,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Run sample validation
@@ -397,9 +372,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Run sample validation
@@ -433,9 +405,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Run sample validation
@@ -472,9 +441,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Create .env for samples
@@ -518,9 +484,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Create .env for samples
@@ -558,9 +521,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Run sample validation
@@ -595,9 +555,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Create .env for samples
@@ -645,9 +602,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Run sample validation
@@ -685,9 +639,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Run sample validation
@@ -732,9 +683,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Run sample validation
@@ -776,9 +724,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Create .env for samples
@@ -792,7 +737,7 @@ jobs:
           echo "OPENAI_CHAT_MODEL=$OPENAI_CHAT_MODEL" >> .env
 
       - name: Pre-install AutoGen dependencies for migration samples
-        run: uv pip install "autogen-agentchat" "autogen-ext[openai]"
+        run: uv pip install "autogen-agentchat==0.7.5" "autogen-ext[openai]==0.7.5"
 
       - name: Run sample validation
         run: |
@@ -844,9 +789,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/sample-validation-setup
         with:
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           os: ${{ runner.os }}
 
       - name: Create .env for samples
