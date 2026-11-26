@@ -12,7 +12,7 @@ async function setMissingIssueType({ github, context, core }) {
     return null;
   }
 
-  const match = issue.title?.match(/^\s*(?:(?:Python|\.NET):\s*)?\[(Bug|Feature)\]:/i);
+  const match = issue.title?.match(/^\s*(?:(?:Python|\.NET):\s*)*\[(Bug|Feature)\]:/i);
   if (!match) {
     return null;
   }

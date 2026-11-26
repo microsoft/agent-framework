@@ -6,8 +6,7 @@ const { automaticSkipReason } = require('./issue-routing-history.js');
 
 // `github` reads issues and the author's repository permission. `actionsGithub`
 // reads this repository's earlier workflow runs. Both can use the workflow token.
-// `automatic` marks a dispatched run started by automation (label-issues) that must
-// pass the same checks as an issue event.
+// `automatic` marks a dispatched run that must pass the same checks as an issue event.
 async function prepareIssueRouting({ github, actionsGithub, context, core, issueNumber = '', automatic = false }) {
   // Keep the agent disabled unless every required check below passes.
   core.setOutput('should_route', 'false');

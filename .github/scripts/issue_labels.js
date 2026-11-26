@@ -1,7 +1,5 @@
 // Copyright (c) Microsoft. All rights reserved.
 
-const checkAuthorPermission = require('./check_author_permission.js');
-
 // Labels the planning job may ask the apply job to add.
 const ALLOWED_LABELS = new Set(['triage', 'python', '.NET', 'enhancement', 'question']);
 
@@ -14,21 +12,10 @@ function getFormFieldValue(body, fieldName) {
 }
 
 /** Work out which labels a new or reopened issue needs. Read-only. */
-async function planIssueLabels({ github, context, core }) {
+async function planIssueLabels({ context }) {
   const body = context.payload.issue.body;
   const title = context.payload.issue.title;
-  const labels = [];
-
-  // Only add the triage label if the author does not have write access.
-  const { hasWriteAccess } = await checkAuthorPermission({
-    github,
-    context,
-    core,
-    issueNumber: context.issue.number,
-  });
-  if (!hasWriteAccess) {
-    labels.push('triage');
-  }
+  const labels = ['triage'];
 
   // Check for language from the issue form dropdown first.
   const languageField = getFormFieldValue(body, 'Language');
@@ -68,12 +55,16 @@ async function addIssueLabels({ github, context, labels }) {
   if (!Array.isArray(parsed) || parsed.some(label => !ALLOWED_LABELS.has(label))) {
     throw new Error(`Unexpected labels: ${JSON.stringify(parsed)}`);
   }
-  if (parsed.length > 0) {
-    await github.rest.issues.addLabels({
-      ...context.repo,
-      issue_number: context.issue.number,
-      labels: parsed,
-    });
+  const triage = parsed.filter(label => label === 'triage');
+  const optional = parsed.filter(label => label !== 'triage');
+  for (const group of [triage, optional]) {
+    if (group.length > 0) {
+      await github.rest.issues.addLabels({
+        ...context.repo,
+        issue_number: context.issue.number,
+        labels: group,
+      });
+    }
   }
   // Return only labels that were not already on the issue (for example when it is reopened).
   const existing = new Set((context.payload.issue?.labels ?? []).map(label => label.name));

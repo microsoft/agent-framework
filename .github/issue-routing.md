@@ -8,7 +8,8 @@ The workflow screens issue reports, tries to reproduce Bugs, and routes them
 to a package owner. It does not triage: it does not decide priority, support
 scope, or whether action will be taken, and it never removes the `triage` label.
 Routing or reproducing a report is not maintainer acceptance; maintainers make
-those decisions and remove `triage` themselves.
+those decisions and remove `triage` themselves. When enabled, the label workflow
+adds `triage` to opened and reopened issues regardless of their author.
 
 ## When it runs
 
@@ -18,6 +19,10 @@ those decisions and remove `triage` themselves.
   ignored before any work starts, although each one still shows up as a skipped
   run on the Actions page.
 - **Manually** from the Actions page (see below).
+
+The label workflow uses `GITHUB_TOKEN` to set a missing issue type. This does
+not trigger a `typed` run. If an issue is still untyped when its `opened` run
+checks it, route it manually after the type is set.
 
 Runs wait in one shared queue, one at a time. Before an automatic run starts
 work, the preparation job looks at earlier runs of this workflow for the same
@@ -38,11 +43,9 @@ A small preparation job fetches the selected issue and rejects pull requests or
 invalid numbers. Automatic runs accept native Bug/Feature types
 and skip authors with write, maintain or admin access to the repository. This
 checks the issue author, not the person or workflow that triggered the event.
-Manual runs bypass the author/type check. `label-issues.yml` sets missing types
-with the normal workflow token, which does not trigger the `typed` event, so it
-starts this workflow itself with `automatic` set; those runs get the same checks
-as automatic runs. Preparation uses only the normal workflow token, with read
-access to issues and Actions.
+Manual runs bypass the author/type check unless `automatic` is selected.
+Preparation uses only the normal workflow token, with read access to issues
+and Actions.
 
 The labels `spam` and `suspected-spam` block routing.
 `needs-maintainer-triage` also stops it unless a maintainer has reviewed the
@@ -125,7 +128,8 @@ To check changes to the workflow, use an authorized test issue/repository to:
    the agent's claim. Features and suspicious reports must not run project tests.
 2. Verify manual deny/hold/allow labels, external authors, authors with write access, and
    manual reruns. Check an initially untyped issue that `label-issues.yml` later
-   assigns Bug/Feature and then starts routing for.
+   assigns Bug/Feature using `GITHUB_TOKEN`; the type update does not trigger a
+   new routing run.
 3. On an authorized disposable issue, deselect `preview` and check label changes
    (with `triage` kept), owner assignment without removing existing assignees, native Feature type,
    unchanged priority, comments, and saved evidence.
@@ -150,9 +154,9 @@ Do not grant automatic issue reports access to a private testing repository.
 Deploying a test workflow requires an authorized commit/push; local compilation
 does not deploy it or prove model judgment, organization access, or SDK behavior.
 
-Keep `roles: all`: external reporters and runs started by `label-issues.yml` must
-reach the preparation job. Restricting event actors to maintainer roles is not a
-check of the author's repository access.
+Keep `roles: all`: external reporters must reach the preparation job.
+Restricting event actors to maintainer roles is not a check of the author's
+repository access.
 
 The earlier-run check relies on the publishing step named "Find this run's
 checked evidence". If you rename it, update `ROUTED_STEP` in

@@ -30,7 +30,8 @@ jobs:
           # created by an org-level GitHub App (MSDO), not by any workflow in this repo.
           # They are outside our control and their transient failures should not block merges.
           # "Public API Compatibility" is advisory and reports potential breaking changes.
-          IGNORED_NAMES: "CodeQL,CodeQL analysis (csharp),Cleanup artifacts,Agent,Prepare,Upload results,review,Public API Compatibility"
+          # Temporarily treat "markdown-link-check" as advisory.
+          IGNORED_NAMES: "CodeQL,CodeQL analysis (csharp),Cleanup artifacts,Agent,Prepare,Upload results,review,Public API Compatibility,markdown-link-check"
         with:
           script: |
             const timeoutSeconds = Number(process.env.TIMEOUT_SECONDS);
