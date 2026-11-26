@@ -568,8 +568,9 @@ async def test_recovery_budget_covers_reconnect_and_discovery(
                         await asyncio.sleep(0)
                     assert not call.done()
                     release.set()
-                    await call
-                    assert writes["token-a"] == ["retry"]
+                    with pytest.raises(ToolExecutionException, match="outcome is unknown"):
+                        await call
+                    assert writes["token-a"] == []
                 else:
                     with pytest.raises(ToolExecutionException, match="Timed out recovering") as error:
                         await call
@@ -580,6 +581,69 @@ async def test_recovery_budget_covers_reconnect_and_discovery(
                 call.cancel()
                 await asyncio.gather(call, return_exceptions=True)
         assert tool._header_operations == 0
+
+
+async def test_ambiguous_call_is_not_replayed_after_a_concurrent_identity_change(
+    mcp_http_client_factory: MCPHTTPClientFactory,
+) -> None:
+    from anyio import ClosedResourceError
+
+    from agent_framework._mcp import _ClientMCPConnection
+
+    create_client, _, writes = mcp_http_client_factory
+    client = create_client()
+    tool = _tool(client, "token-a")
+    b_started = asyncio.Event()
+    release_b = asyncio.Event()
+    a_finished = asyncio.Event()
+    original_call = _ClientMCPConnection.call_tool
+    original_recovery = tool._recover_failed_connection
+    b_dispatches = 0
+
+    async def fail_first_b_dispatch(
+        connection: Any,
+        name: str,
+        arguments: dict[str, Any] | None,
+        *,
+        meta: Any,
+    ) -> Any:
+        nonlocal b_dispatches
+        if name == "record" and (arguments or {}).get("marker") == "b":
+            b_dispatches += 1
+            if b_dispatches == 1:
+                b_started.set()
+                await release_b.wait()
+                raise ClosedResourceError
+        return await original_call(connection, name, arguments, meta=meta)
+
+    async def finish_a_before_b_recovery(**kwargs: Any) -> None:
+        await a_finished.wait()
+        await original_recovery(**kwargs)
+
+    async with tool, asyncio.timeout(10):
+        with (
+            patch.object(_ClientMCPConnection, "call_tool", new=fail_first_b_dispatch),
+            patch.object(tool, "_recover_failed_connection", side_effect=finish_a_before_b_recovery),
+        ):
+            b_call = asyncio.create_task(tool.call_tool("record", credential="token-b", marker="b"))
+            b_outcome: Any = None
+            try:
+                await b_started.wait()
+                a_call = asyncio.create_task(tool.call_tool("record", credential="token-a", marker="a"))
+                release_b.set()
+                await a_call
+                a_finished.set()
+                (b_outcome,) = await asyncio.gather(b_call, return_exceptions=True)
+            finally:
+                release_b.set()
+                a_finished.set()
+                await asyncio.gather(b_call, return_exceptions=True)
+
+    assert isinstance(b_outcome, ToolExecutionException)
+    assert "outcome is unknown" in str(b_outcome)
+    assert b_dispatches == 1
+    assert writes["token-a"] == ["a"]
+    assert writes["token-b"] == []
 
 
 async def test_recovery_budget_includes_waiting_for_other_active_attempts(
@@ -854,11 +918,10 @@ async def test_configured_discovery_reloads_tools_when_prompt_recovery_replaces_
             with (
                 patch.object(connection.client, "call_tool", new=failed_call),
                 patch.object(Client, "list_prompts", new=fail_replacement_prompt_page),
+                pytest.raises(ToolExecutionException, match="outcome is unknown"),
             ):
-                result = await tool.call_tool("session_1_tool_head")
-                assert isinstance(result, list)
-                assert len(result) == 1 and result[0].text == "ok"
-                failed_call.assert_awaited_once()
+                await tool.call_tool("session_1_tool_head")
+            failed_call.assert_awaited_once()
             assert server.generation == 3
             assert {function.name for function in tool.functions} == {
                 "session_3_tool_head",
@@ -983,15 +1046,18 @@ async def test_simultaneous_connection_failures_share_one_recovery(
         with patch.object(_connected_client(tool), "call_tool", side_effect=fail_call):
             first = asyncio.create_task(tool.call_tool("record", marker="first"))
             second = asyncio.create_task(tool.call_tool("record", marker="second"))
+            outcomes: list[Any] = []
             try:
                 await asyncio.wait_for(arrivals.get(), timeout=5)
                 await asyncio.wait_for(arrivals.get(), timeout=5)
             finally:
                 fail.set()
-                await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
+                outcomes = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), timeout=5)
+        assert all(isinstance(outcome, ToolExecutionException) for outcome in outcomes)
+        assert all("outcome is unknown" in str(outcome) for outcome in outcomes)
         assert tool._connection is not original_connection
         assert len(_requests_for_method(requests, "initialize")) == 2
-        assert sorted(writes["token-a"]) == ["first", "second"]
+        assert writes["token-a"] == []
 
 
 async def test_liveness_failure_during_recovery_discovery_recovers_the_replacement_connection(
@@ -1016,11 +1082,16 @@ async def test_liveness_failure_during_recovery_discovery_recovers_the_replaceme
         with (
             patch.object(_connected_client(tool), "call_tool", side_effect=ClosedResourceError()),
             patch.object(tool, "_check_connection", side_effect=fail_replacement_once),
+            pytest.raises(ToolExecutionException, match="outcome is unknown"),
         ):
             await tool.call_tool("record", marker="recovered")
         assert replacement_failed
         assert len(_requests_for_method(requests, "initialize")) == 3
-        assert writes["token-a"] == ["recovered"]
+        assert writes["token-a"] == []
+
+        # The recovered replacement connection serves a later, distinct call.
+        assert await tool.call_tool("record", marker="later") is not None
+        assert writes["token-a"] == ["later"]
 
 
 async def test_cancelling_recovery_propagates_and_releases_the_exclusive_barrier(

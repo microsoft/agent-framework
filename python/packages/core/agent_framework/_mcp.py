@@ -3757,7 +3757,9 @@ class MCPTool:
 
         Raises:
             ToolExecutionException: If the MCP server is not connected, tools are not loaded,
-                or the tool call fails.
+                or the tool call fails. A dropped connection raises with the remote execution
+                outcome unknown and the connection error as the cause: the call is not retried,
+                because it may already have executed on the server.
         """
         return await self._call_tool(tool_name, kwargs)
 
@@ -3811,78 +3813,76 @@ class MCPTool:
         parser: Callable[..., str | list[Content]],
         span: otel_trace.Span,
     ) -> str | list[Content]:
-        """Execute the MCP tools/call RPC with retry logic."""
+        """Execute the MCP tools/call RPC, recovering the connection without replaying the call."""
         from anyio import ClosedResourceError
         from mcp import MCPError
 
-        for attempt in range(2):
-            failed_connection = self._connection
-            close_generation = self._close_generation
-            span_error_recorded = False
-            try:
-                result = await self._invoke_tool(tool_name, kwargs, trace_context)
-                _capture_mcp_result(self, result)
-                if result.is_error:
-                    parsed = parser(result)
-                    text = (
-                        "\n".join(c.text for c in parsed if c.type == "text" and c.text)
-                        if isinstance(parsed, list)
-                        else str(parsed)
-                    )
-                    # Per OTel MCP semconv: set error.type="tool_error" for isError results
-                    if span.is_recording():
-                        set_mcp_span_error(span, "tool_error", text or str(parsed))
-                        span_error_recorded = True
-                    raise _mcp_tool_execution_exception(text or str(parsed))
-                return parser(result)
-            except ToolExecutionException as tool_ex:
-                if span.is_recording() and not span_error_recorded:
-                    set_mcp_span_error(span, type(tool_ex).__name__, str(tool_ex))
-                raise
-            except (ClosedResourceError, MCPError) as call_ex:
-                if not self._is_connection_loss(call_ex):
-                    error_message = call_ex.error.message if isinstance(call_ex, MCPError) else str(call_ex)
-                    if span.is_recording():
-                        set_mcp_span_error(span, type(call_ex).__name__, error_message)
-                    raise _mcp_tool_execution_exception(error_message, inner_exception=call_ex) from call_ex
-
-                if attempt == 0:
-                    try:
-                        await self._recover_connection_after_loss(
-                            operation="tool call",
-                            inner_exception=call_ex,
-                            load_configured=True,
-                            failed_connection=failed_connection,
-                            close_generation=close_generation,
-                        )
-                    except ToolExecutionException as recovery_error:
-                        if span.is_recording():
-                            set_mcp_span_error(span, type(recovery_error).__name__, str(recovery_error))
-                        raise
-                    continue
-
-                # Second attempt also failed, give up.
-                _log_mcp_exception(
-                    logging.ERROR,
-                    call_ex,
-                    "MCP connection closed unexpectedly after reconnection: %s",
-                    call_ex,
-                    redacted_message="MCP tool call connection closed after reconnection",
+        failed_connection = self._connection
+        close_generation = self._close_generation
+        span_error_recorded = False
+        try:
+            result = await self._invoke_tool(tool_name, kwargs, trace_context)
+            _capture_mcp_result(self, result)
+            if result.is_error:
+                parsed = parser(result)
+                text = (
+                    "\n".join(c.text for c in parsed if c.type == "text" and c.text)
+                    if isinstance(parsed, list)
+                    else str(parsed)
                 )
+                # Per OTel MCP semconv: set error.type="tool_error" for isError results
                 if span.is_recording():
-                    set_mcp_span_error(span, type(call_ex).__name__, str(call_ex))
-                raise _mcp_tool_execution_exception(
-                    f"Failed to call tool '{tool_name}' - connection lost.",
+                    set_mcp_span_error(span, "tool_error", text or str(parsed))
+                    span_error_recorded = True
+                raise _mcp_tool_execution_exception(text or str(parsed))
+            return parser(result)
+        except ToolExecutionException as tool_ex:
+            if span.is_recording() and not span_error_recorded:
+                set_mcp_span_error(span, type(tool_ex).__name__, str(tool_ex))
+            raise
+        except (ClosedResourceError, MCPError) as call_ex:
+            if not self._is_connection_loss(call_ex):
+                error_message = call_ex.error.message if isinstance(call_ex, MCPError) else str(call_ex)
+                if span.is_recording():
+                    set_mcp_span_error(span, type(call_ex).__name__, error_message)
+                raise _mcp_tool_execution_exception(error_message, inner_exception=call_ex) from call_ex
+
+            # The server may have executed the request before the response was lost, so the
+            # outcome is unknown and re-issuing it could duplicate a non-idempotent effect.
+            # Restore availability for the next call and leave the retry decision to the caller.
+            try:
+                await self._recover_connection_after_loss(
+                    operation="tool call",
                     inner_exception=call_ex,
-                ) from call_ex
-            except Exception as ex:
+                    load_configured=True,
+                    failed_connection=failed_connection,
+                    close_generation=close_generation,
+                )
+            except ToolExecutionException as recovery_error:
                 if span.is_recording():
-                    set_mcp_span_error(span, type(ex).__name__, str(ex))
-                raise _mcp_tool_execution_exception(f"Failed to call tool '{tool_name}'.", inner_exception=ex) from ex
-        retries_exhausted = _mcp_tool_execution_exception(f"Failed to call tool '{tool_name}' after retries.")
-        if span.is_recording():
-            set_mcp_span_error(span, type(retries_exhausted).__name__, str(retries_exhausted))
-        raise retries_exhausted
+                    set_mcp_span_error(span, type(recovery_error).__name__, str(recovery_error))
+                raise
+            if span.is_recording():
+                set_mcp_span_error(span, type(call_ex).__name__, str(call_ex))
+            _log_mcp_exception(
+                logging.WARNING,
+                call_ex,
+                "MCP tool call %r lost its response and was not retried: %s",
+                tool_name,
+                call_ex,
+                redacted_message="MCP tool call outcome is unknown after connection loss; the call was not retried",
+            )
+            raise _mcp_tool_execution_exception(
+                f"Failed to call tool '{tool_name}' - connection lost and the remote execution "
+                "outcome is unknown. The call was not retried because it may already have "
+                "executed on the server. The connection was re-established, so a later call "
+                "can proceed; reconcile the outcome before retrying this one.",
+                inner_exception=call_ex,
+            ) from call_ex
+        except Exception as ex:
+            if span.is_recording():
+                set_mcp_span_error(span, type(ex).__name__, str(ex))
+            raise _mcp_tool_execution_exception(f"Failed to call tool '{tool_name}'.", inner_exception=ex) from ex
 
     def _resolved_extra_args(self, tool_name: str) -> set[str]:
         """Return the user-configured extra argument names allowed for a tool."""

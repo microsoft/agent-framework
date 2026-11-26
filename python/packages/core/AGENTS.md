@@ -324,6 +324,7 @@ The vector store API is experimental under the shared `VECTOR_STORES` feature ID
   and reconnect or effective header-identity changes replace a framework-owned Client's per-Client cache. Agent
   Framework does not expose shared-store or cache-mode configuration.
 - **MCP Tasks extension** - The current Agent Framework MCP client does not implement the `io.modelcontextprotocol/tasks` runtime. Tools that advertise `execution.taskSupport == "required"` are skipped with a warning; optional and task-free tools continue through ordinary `tools/call`. Tasks client support is tracked in microsoft/agent-framework#9215.
+- **Plain `tools/call` never replays after connection loss** - On `ClosedResourceError` / session-terminated `MCPError` the request may already have executed server-side, so `_call_tool_with_retries` dispatches once. It recovers the connection through the existing `_recover_connection_after_loss` helpers, then raises `ToolExecutionException` stating the outcome is unknown and the call was not retried, with the connection error as the inner exception, a redacted WARNING log, and the connection error type on the span. Server `ToolAnnotations` are advisory and never authorize a replay, so there is no trust or idempotency setting. A later, distinct call proceeds on the replacement connection. Caller-owned connections keep failing with their existing 'cannot be recreated' error before any of this. Read-only discovery (`tools/list`) and `get_prompt` keep their reconnect-and-retry behavior.
 
 ### File Access Harness (`_harness/_file_access.py`)
 

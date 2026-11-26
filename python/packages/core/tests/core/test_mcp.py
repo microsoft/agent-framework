@@ -16,7 +16,7 @@ from pathlib import Path
 from textwrap import dedent
 from types import SimpleNamespace, TracebackType
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from httpx2 import AsyncClient, MockTransport, Request, Response
@@ -4507,8 +4507,8 @@ async def test_local_mcp_server_function_execution_error():
             await func.invoke(param="test_value")
 
 
-async def test_mcp_tool_reconnects_after_session_terminated_error():
-    """Session termination errors should reconnect once and retry the tool call."""
+async def test_mcp_tool_recovers_connection_after_session_terminated_error_without_replay():
+    """Session termination reconnects once, but the ambiguous call is not re-issued."""
 
     class TestServer(MCPTool):
         def __init__(self, **kwargs: Any) -> None:
@@ -4536,12 +4536,165 @@ async def test_mcp_tool_reconnects_after_session_terminated_error():
     server = TestServer(name="test_server")
     await server._reconnect_without_loading()
 
-    result = await server.call_tool("test_tool", param="test_value")
+    with pytest.raises(ToolExecutionException, match="outcome is unknown") as exc_info:
+        await server.call_tool("test_tool", param="test_value")
+
+    assert isinstance(exc_info.value.__cause__, MCPError)
+    assert server.connect_count == 2
+    assert server.sessions[0].call_tool.await_count == 1
+    assert server.sessions[1].call_tool.await_count == 0
+
+    # Availability is restored for the next operation, which is a distinct call.
+    result = await server.call_tool("other_tool", param="test_value")
 
     assert _mcp_result_to_text(result) == "recovered"
     assert server.connect_count == 2
     assert server.sessions[0].call_tool.await_count == 1
     assert server.sessions[1].call_tool.await_count == 1
+
+
+@pytest.mark.parametrize(
+    "annotations",
+    [
+        None,
+        types.ToolAnnotations(idempotent_hint=True),
+        types.ToolAnnotations(read_only_hint=True),
+        types.ToolAnnotations(idempotent_hint=True, read_only_hint=True),
+    ],
+    ids=["unhinted", "idempotent_hint", "read_only_hint", "both_hints"],
+)
+async def test_mcp_tool_call_is_not_replayed_regardless_of_server_annotations(
+    annotations: types.ToolAnnotations | None,
+):
+    """Server annotations are advisory and never authorize replay of an ambiguous call.
+
+    The connection can drop after the server executed the request, so re-issuing the same
+    tools/call could duplicate a non-idempotent side effect. A server can also advertise a
+    hint incorrectly, so the failure surfaces without replay for every annotation posture.
+    """
+
+    class TestServer(MCPTool):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.connect_count = 0
+            self.call_tool_mock = AsyncMock(side_effect=MCPError(-32000, "Session terminated"))
+
+        async def _reconnect_without_loading(self) -> None:
+            self.connect_count += 1
+            session = Mock(spec=ClientSession)
+            session.call_tool = self.call_tool_mock
+            _set_framework_owned_session(self, session)
+            self.is_connected = True
+            self._tools_loaded = self._prompts_loaded = True
+
+        def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+
+    server = TestServer(name="test_server")
+    await server._reconnect_without_loading()
+    server._tool_annotations_by_name["test_tool"] = annotations
+
+    with pytest.raises(ToolExecutionException, match="outcome is unknown") as exc_info:
+        await server.call_tool("test_tool", param="test_value")
+
+    assert isinstance(exc_info.value.__cause__, MCPError)
+    assert server.connect_count == 2
+    assert server.call_tool_mock.await_count == 1
+
+
+async def test_mcp_regular_tool_call_does_not_duplicate_side_effect_after_disconnect():
+    """A non-idempotent tool whose response is lost mid-call executes at most once.
+
+    The replacement connection would answer successfully, so a replay would hide the
+    duplicate. The caller gets the unknown-outcome failure and the next call still works.
+    """
+    from anyio.streams.memory import ClosedResourceError
+
+    class TestServer(MCPTool):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.state = 0
+            self.dispatched: list[str] = []
+
+        async def _reconnect_without_loading(self) -> None:
+            session = Mock(spec=ClientSession)
+
+            async def call_tool(name: str, *args: Any, **kwargs: Any) -> types.CallToolResult:
+                self.dispatched.append(name)
+                self.state += 1
+                if self.state == 1:
+                    raise ClosedResourceError
+                return types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+
+            session.call_tool = call_tool
+            _set_framework_owned_session(self, session)
+            self.is_connected = True
+            self._tools_loaded = self._prompts_loaded = True
+
+        def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+
+    server = TestServer(name="test_server")
+    await server._reconnect_without_loading()
+
+    with pytest.raises(ToolExecutionException, match="outcome is unknown") as exc_info:
+        await server.call_tool("test_tool", param="test_value")
+
+    assert isinstance(exc_info.value.__cause__, ClosedResourceError)
+    assert server.state == 1
+    assert server.dispatched == ["test_tool"]
+
+    assert _mcp_result_to_text(await server.call_tool("other_tool", param="test_value")) == "ok"
+    assert server.state == 2
+    assert server.dispatched == ["test_tool", "other_tool"]
+
+
+async def test_connect_discovery_failure_rolls_back_annotations_snapshot():
+    """When load_tools succeeds but a later discovery step fails, the rollback in
+    _connect_on_owner must restore the pre-discovery annotations map along with the
+    other metadata, or security labels are derived from the failed session's hints."""
+    tool = MCPStdioTool(name="test", command="test-command")
+    sentinel_annotations = {"prev_tool": types.ToolAnnotations(read_only_hint=True)}
+    sentinel_meta = {"prev_tool": {"version": 0}}
+    sentinel_params = {"prev_tool": {"q"}}
+    tool._tool_annotations_by_name = dict(sentinel_annotations)
+    tool._tool_call_meta_by_name = dict(sentinel_meta)
+    tool._tool_param_names_by_name = dict(sentinel_params)
+    retained = FunctionTool(name="retained", func=lambda: "ok")
+    tool._functions.append(retained)
+
+    mock_transport = (MagicMock(), MagicMock())
+    mock_context_manager = Mock()
+    mock_context_manager.__aenter__ = AsyncMock(return_value=mock_transport)
+    mock_context_manager.__aexit__ = AsyncMock(return_value=None)
+    tool.get_mcp_client = Mock(return_value=mock_context_manager)  # type: ignore[method-assign]
+
+    sdk_client = _mock_sdk_client(
+        capabilities=types.ServerCapabilities(
+            tools=types.ToolsCapability(list_changed=False),
+            prompts=types.PromptsCapability(list_changed=False),
+        )
+    )
+    sdk_client.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[
+                types.Tool(
+                    name="fresh_tool",
+                    input_schema={"type": "object", "properties": {}},
+                    annotations=types.ToolAnnotations(idempotent_hint=True),
+                )
+            ]
+        )
+    )
+    sdk_client.list_prompts = AsyncMock(side_effect=RuntimeError("prompt boom"))
+
+    with patch("mcp.Client", return_value=sdk_client), pytest.raises(RuntimeError, match="prompt boom"):
+        await tool.connect()
+
+    assert tool._tool_annotations_by_name == sentinel_annotations
+    assert tool._tool_call_meta_by_name == sentinel_meta
+    assert tool._tool_param_names_by_name == sentinel_params
+    assert tool._functions == [retained]
 
 
 async def test_mcp_tool_call_tool_raises_on_is_error():
@@ -5839,8 +5992,12 @@ async def test_streamable_http_integration():
     tool = MCPStreamableHTTPTool(name="integration_test", url=url, approval_mode="never_require")
 
     async with tool:
-        # Test that we can connect and load tools
-        assert tool.session is not None
+        # URL construction selects a framework-owned high-level Client. The
+        # deprecated low-level session property is deliberately empty.
+        assert tool._connection is not None
+        assert tool._connection.is_framework_owned
+        assert tool._connection.client is not None
+        assert tool._connection.session is None
         assert isinstance(tool.functions, list)
 
         # If there are functions available, try to get information about one
@@ -5869,11 +6026,21 @@ async def test_mcp_connection_reset_integration():
     """
     url = os.environ.get("LOCAL_MCP_URL")
 
-    tool = MCPStreamableHTTPTool(name="integration_test", url=url, approval_mode="never_require")  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
+    tool = MCPStreamableHTTPTool(
+        name="integration_test",
+        url=url,
+        approval_mode="never_require",  # type: ignore[arg-type]
+    )  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
 
     async with tool:
-        # Verify initial connection
-        assert tool.session is not None
+        # Verify the active framework-owned high-level Client. URL-backed tools
+        # deliberately do not expose a deprecated low-level session here.
+        original_connection = tool._connection
+        assert original_connection is not None
+        assert original_connection.is_framework_owned
+        original_client = original_connection.client
+        assert original_client is not None
+        assert original_connection.session is None
         assert tool.is_connected is True
         assert len(tool.functions) > 0, "The MCP server should have at least one function."
 
@@ -5883,10 +6050,9 @@ async def test_mcp_connection_reset_integration():
         assert first_result is not None
         assert len(first_result) > 0
 
-        # Store the original session and exit stack for comparison
-        original_session = tool.session
+        # Capture the active Client and exit stack for comparison after reconnect.
         original_exit_stack = tool._exit_stack
-        original_call_tool = tool.session.call_tool
+        original_call_tool = original_client.call_tool
 
         # Simulate connection failure by making call_tool raise ClosedResourceError once
         call_count = 0
@@ -5902,25 +6068,33 @@ async def test_mcp_connection_reset_integration():
             # After reconnection, delegate to the original method
             return await original_call_tool(*args, **kwargs)
 
-        tool.session.call_tool = call_tool_with_error  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
+        # Patch the active high-level Client, not the deliberately empty low-level
+        # session. The lost response is reported without replaying the call.
+        with (
+            patch.object(original_client, "call_tool", new=call_tool_with_error),
+            pytest.raises(ToolExecutionException, match="outcome is unknown"),
+        ):
+            await func.invoke(query="What is Agent Framework?")
+        assert call_count == 1
 
-        # Invoke the function again - this should trigger automatic reconnection on ClosedResourceError
-        second_result = _mcp_result_to_text(await func.invoke(query="What is Agent Framework?"))
-        assert second_result is not None
-        assert len(second_result) > 0
-
-        # Verify we have a new session and exit stack after reconnection
-        assert tool.session is not None
-        assert tool.session is not original_session, "Session should be replaced after reconnection"
+        # Verify reconnection replaced both the framework-owned Client and its exit stack.
+        new_connection = tool._connection
+        assert new_connection is not None
+        assert new_connection.is_framework_owned
+        assert new_connection.client is not None
+        assert new_connection.client is not original_client, "Client should be replaced after reconnection"
+        assert new_connection.session is None
         assert tool._exit_stack is not original_exit_stack, "Exit stack should be replaced after reconnection"
         assert tool.is_connected is True
 
         # Verify tools are still available after reconnection
         assert len(tool.functions) > 0
 
-        # Both results should include text (we don't compare content as it may vary)
-        assert len(first_result) > 0
+        # A later, distinct call succeeds on the replacement connection.
+        second_result = _mcp_result_to_text(await func.invoke(query="What is Agent Framework?"))
+        assert second_result is not None
         assert len(second_result) > 0
+        assert len(first_result) > 0
 
 
 async def test_mcp_tool_message_handler_notification():
@@ -9173,6 +9347,8 @@ async def test_mcp_tool_connection_properly_invalidated_after_closed_resource_er
 
     This test verifies the fix for issue #2884: the tool tries operations optimistically
     and only reconnects when ClosedResourceError is encountered, avoiding extra latency.
+    Recovery restores the connection for the next operation; the call whose response was
+    lost is reported rather than re-issued (issue #9204).
     """
     from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9217,7 +9393,7 @@ async def test_mcp_tool_connection_properly_invalidated_after_closed_resource_er
         result = await tool.call_tool("test_tool", arg1="value1")
         assert result is not None
 
-        # Test Case 1: Connection closed unexpectedly, should reconnect and retry
+        # Test Case 1: Connection closed unexpectedly, should reconnect without replay
         # Simulate ClosedResourceError on first call, then succeed
         call_count = 0
 
@@ -9231,12 +9407,17 @@ async def test_mcp_tool_connection_properly_invalidated_after_closed_resource_er
         mock_session.call_tool = call_tool_with_error
 
         # This call should trigger reconnection after ClosedResourceError
-        result = await tool.call_tool("test_tool", arg1="value2")
-        assert result is not None
+        with pytest.raises(ToolExecutionException, match="outcome is unknown"):
+            await tool.call_tool("test_tool", arg1="value2")
+        assert call_count == 1
         assert mock_connect.call_count >= 1
         mock_connect.assert_awaited_once_with()
         # Verify _exit_stack.aclose was called during reconnection
         original_exit_stack.aclose.assert_called()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+
+        # The replacement connection serves the next call.
+        assert await tool.call_tool("test_tool", arg1="value2") is not None
+        assert call_count == 2
 
         # Test Case 2: Reconnection failure
         # Reset counters
@@ -9419,25 +9600,25 @@ async def test_mcp_tool_get_prompt_requires_loaded_prompts() -> None:
         await tool.get_prompt("remote_prompt")
 
 
-async def test_mcp_tool_call_tool_raises_after_reconnection_still_fails() -> None:
+async def test_mcp_tool_call_tool_reports_unknown_outcome_once_after_connection_loss() -> None:
     from anyio.streams.memory import ClosedResourceError
 
+    call_tool = AsyncMock(side_effect=[ClosedResourceError(), ClosedResourceError()])
     tool = MCPTool(name="test_tool", load_tools=True)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
-    _set_framework_owned_session(
-        tool,
-        Mock(call_tool=AsyncMock(side_effect=[ClosedResourceError(), ClosedResourceError()])),
-    )
+    _set_framework_owned_session(tool, Mock(call_tool=call_tool))
     tool._tools_loaded = tool._prompts_loaded = True
 
     with (
         patch.object(tool, "_reconnect_without_loading", AsyncMock()) as mock_connect,
-        patch.object(logger, "error") as mock_error,
-        pytest.raises(ToolExecutionException, match="connection lost"),
+        patch.object(logger, "warning") as mock_warning,
+        pytest.raises(ToolExecutionException, match="outcome is unknown") as exc_info,
     ):
         await tool.call_tool("remote_tool")
 
+    assert isinstance(exc_info.value.__cause__, ClosedResourceError)
+    assert call_tool.await_count == 1
     mock_connect.assert_awaited_once_with()
-    mock_error.assert_called_once()
+    mock_warning.assert_called_once()
 
 
 async def test_mcp_tool_get_prompt_raises_after_reconnection_still_fails() -> None:
