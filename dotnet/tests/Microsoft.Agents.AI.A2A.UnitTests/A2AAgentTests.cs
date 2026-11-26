@@ -176,6 +176,7 @@ public sealed class A2AAgentTests : IDisposable
         {
             await foreach (var _ in agent.RunStreamingAsync(messages, options: options))
             {
+                // Drain the stream to exercise the streaming path; output is not relevant to this logging assertion.
             }
         }
         else
@@ -1431,6 +1432,7 @@ public sealed class A2AAgentTests : IDisposable
         // Act
         await foreach (var _ in agent.RunStreamingAsync([], null, options))
         {
+            // Drain the stream to exercise fallback logging; output is not relevant to this assertion.
         }
 
         // Assert
