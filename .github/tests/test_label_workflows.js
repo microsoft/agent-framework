@@ -28,7 +28,11 @@ it('uses only job-scoped repository tokens for issue and PR writes', () => {
   assert.doesNotMatch(issueWorkflow, /check_team_membership|check_author_permission|DEVELOPER_TEAM/);
   assert.doesNotMatch(mutationJob, /pull-requests: write/);
   assert.doesNotMatch(prWorkflow, /issues: write/);
-  assert.match(prWorkflow, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
+  assert.equal(
+    (prWorkflow.match(/ref: \$\{\{ github\.event\.repository\.default_branch \}\}/g) ?? []).length,
+    2,
+  );
+  assert.doesNotMatch(prWorkflow, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
 });
 
 it('calls title updates directly without granting workflow-dispatch authority', () => {
@@ -61,7 +65,7 @@ it('gates PR write jobs on a separate read-only file check', () => {
     assert.match(checkJob, /contents: read/);
     assert.match(checkJob, /pull-requests: read/);
     assert.doesNotMatch(checkJob, /: write/);
-    assert.match(checkJob, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
+    assert.match(checkJob, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
     assert.match(checkJob, /persist-credentials: false/);
     assert.match(checkJob, /allowed: \$\{\{ steps\.check\.outputs\.allowed \}\}/);
     assert.match(checkJob, /head_sha: \$\{\{ steps\.check\.outputs\.head_sha \}\}/);
@@ -70,6 +74,7 @@ it('gates PR write jobs on a separate read-only file check', () => {
     const mutationJob = workflow.slice(workflow.indexOf(`\n  ${writeJob}:`));
     assert.match(mutationJob, /needs: check_workflow_changes/);
     assert.match(mutationJob, /if: .*needs\.check_workflow_changes\.outputs\.allowed == 'true'/);
+    assert.match(mutationJob, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
     assert.match(mutationJob, /await assertPRRevisionMatches\(\{/);
     const firstMutation = writeJob === 'add_label'
       ? mutationJob.indexOf('uses: actions/labeler@')

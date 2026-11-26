@@ -21,11 +21,11 @@ jobs:
       head_sha: ${{ steps.check.outputs.head_sha }}
       base_sha: ${{ steps.check.outputs.base_sha }}
     steps:
-      # Read the guard from the PR base, not from the untrusted PR changes.
+      # Use current trusted helpers, not potentially stale copies on the target branch.
       - name: Checkout trusted scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           sparse-checkout: .github/scripts
           fetch-depth: 1
           persist-credentials: false
@@ -77,16 +77,17 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      # Load the title-sync helper from the PR base commit.
+      # Use current trusted helpers, not potentially stale copies on the target branch.
       - name: Checkout scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           sparse-checkout: .github/scripts
           fetch-depth: 1
           persist-credentials: false
 
-      # The PR may have changed while this write job waited in the queue.
+      # A push after this recheck can still race a write. This job only changes the PR title
+      # and never runs PR code.
       - name: Verify PR revision is unchanged
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
