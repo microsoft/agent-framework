@@ -262,18 +262,27 @@ def _project_host_payload_history(messages: list[dict[str, Any]]) -> list[dict[s
                 mime_type = part.get("mimeType")
                 if mime_type is not None and not isinstance(mime_type, str):
                     raise ValueError("AG-UI binary snapshot content requires a string MIME type.")
-                media_type = part.get(_AGUI_MEDIA_TYPE_KEY)
-                if not isinstance(media_type, str) or media_type not in {"image", "audio", "video", "document"}:
-                    media_type = _agui_media_type(mime_type)
                 source: dict[str, Any]
                 if part.get("url"):
                     source = {"type": "url", "value": part["url"]}
+                elif isinstance(part.get("data"), str) and part["data"].startswith("data:"):
+                    data_uri_prefix, separator, encoded_data = part["data"].partition(",")
+                    data_uri_parameters = data_uri_prefix[len("data:") :].split(";")
+                    if separator and any(parameter.lower() == "base64" for parameter in data_uri_parameters[1:]):
+                        source = {"type": "data", "value": encoded_data}
+                        if not mime_type and data_uri_parameters[0]:
+                            mime_type = data_uri_parameters[0]
+                    else:
+                        source = {"type": "url", "value": part["data"]}
                 elif part.get("data"):
                     source = {"type": "data", "value": part["data"]}
                 elif part.get("id"):
                     source = {"type": "file", "value": part["id"]}
                 else:
                     raise ValueError("AG-UI binary snapshot content requires a URL, data, or file ID.")
+                media_type = part.get(_AGUI_MEDIA_TYPE_KEY)
+                if not isinstance(media_type, str) or media_type not in {"image", "audio", "video", "document"}:
+                    media_type = _agui_media_type(mime_type)
                 if mime_type:
                     source["mimeType"] = mime_type
                 media_part: dict[str, Any] = {"type": media_type, "source": source}

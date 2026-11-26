@@ -14,6 +14,7 @@ from ag_ui.core import MessagesSnapshotEvent
 from agent_framework import Content, Message
 
 from agent_framework_ag_ui._message_adapters import (
+    _parse_multimodal_media_part,
     agent_framework_messages_to_agui,
     agent_framework_messages_to_agui_host_history,
     agui_messages_to_agent_framework,
@@ -1472,6 +1473,41 @@ def test_snapshot_projection_preserves_legacy_media(monkeypatch, binary, media_t
 
     monkeypatch.setattr(utils, "_AGUI_PROTOCOL_V1", False)
     assert _project_host_payload_history([message]) == [message]
+
+
+@pytest.mark.parametrize(
+    ("binary", "media_type", "source"),
+    [
+        (
+            {"type": "binary", "data": "data:image/png;base64,YWJj"},
+            "image",
+            {"type": "data", "value": "YWJj", "mimeType": "image/png"},
+        ),
+        (
+            {"type": "binary", "mimeType": "image/png", "data": "data:image/png;base64,YWJj"},
+            "image",
+            {"type": "data", "value": "YWJj", "mimeType": "image/png"},
+        ),
+        (
+            {"type": "binary", "mimeType": "text/plain", "data": "data:text/plain,hello"},
+            "document",
+            {"type": "url", "value": "data:text/plain,hello", "mimeType": "text/plain"},
+        ),
+    ],
+)
+def test_snapshot_projection_converts_legacy_data_uri(monkeypatch, binary, media_type, source):
+    import agent_framework_ag_ui._utils as utils
+
+    message = {"role": "user", "id": "m1", "content": [binary]}
+    monkeypatch.setattr(utils, "_AGUI_PROTOCOL_V1", True)
+    projected = _project_host_payload_history([message])
+    part = projected[0]["content"][0]
+    assert part["type"] == media_type
+    assert part["source"] == source
+    original = _parse_multimodal_media_part(binary)
+    round_tripped = _parse_multimodal_media_part(part)
+    assert original is not None and round_tripped is not None
+    assert round_tripped.uri == original.uri
 
 
 def test_snapshot_media_round_trips_through_installed_protocol():
