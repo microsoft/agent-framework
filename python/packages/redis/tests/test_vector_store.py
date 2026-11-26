@@ -309,7 +309,7 @@ async def test_unsupported_filters_fail_before_redis_io(collection, operation):
 
 
 async def test_owned_and_borrowed_client_lifecycle():
-    borrowed = Redis()
+    borrowed = Redis(protocol=2)
     with patch.object(borrowed, "aclose", new_callable=AsyncMock) as close:
         async with RedisStore(redis_client=borrowed) as store:
             handle = store.get_collection(dict, definition=definition(), collection_name="owned")

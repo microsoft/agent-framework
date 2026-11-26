@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import copy
+import importlib.metadata
 import json
 import uuid
 from collections.abc import Callable, MutableMapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 from agent_framework import AgentResponseUpdate, ChatResponseUpdate, Content, FunctionTool
 from agent_framework._serialization import make_json_safe
@@ -24,7 +25,9 @@ _AGUI_TOOL_RESULT_MODEL_CONTENT_KEY = "_agentFrameworkModelContent"
 _AGUI_MCP_TOOL_RESULT_KEY = "_agentFrameworkMcpResult"
 _AGUI_TOOL_RESULT_HOST_PAYLOAD_KEY = "_agentFrameworkHostPayload"
 _AGUI_HOST_PAYLOAD_OMITTED_KEY = "_agentFrameworkHostPayloadOmitted"
+_AGUI_MEDIA_TYPE_KEY = "_agentFrameworkMediaType"
 _MAX_MCP_HOST_PAYLOAD_HISTORY_SIZE_BYTES = 8 * 1024 * 1024
+_AGUI_PROTOCOL_V1 = int(importlib.metadata.version("ag-ui-protocol").split(".", 1)[0]) >= 1
 _HOST_ONLY_REPLAY_ITEM_KEYS = frozenset(
     {
         "_meta",
@@ -227,17 +230,58 @@ def _persistable_host_payload_history(messages: list[dict[str, Any]]) -> list[di
     return persisted
 
 
+def _agui_media_type(mime_type: str | None) -> str:
+    media_type = (mime_type or "").split("/", 1)[0].lower()
+    return media_type if media_type in {"image", "audio", "video"} else "document"
+
+
 def _project_host_payload_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Project private complete MCP results into AG-UI Host-visible tool content."""
+    """Project persisted messages into the installed AG-UI protocol's wire format."""
     projected: list[dict[str, Any]] = []
     for message in messages:
         host_payload = message.get(_AGUI_TOOL_RESULT_HOST_PAYLOAD_KEY)
-        if message.get(_AGUI_MCP_TOOL_RESULT_KEY) is not True or host_payload is None:
-            projected.append(message)
-            continue
-        projected_message = message.copy()
-        projected_message["content"] = _stringify_tool_result(host_payload)
-        projected_message.pop(_AGUI_TOOL_RESULT_HOST_PAYLOAD_KEY, None)
+        projected_message = message
+        if message.get(_AGUI_MCP_TOOL_RESULT_KEY) is True and host_payload is not None:
+            projected_message = message.copy()
+            projected_message["content"] = _stringify_tool_result(host_payload)
+            projected_message.pop(_AGUI_TOOL_RESULT_HOST_PAYLOAD_KEY, None)
+        content = projected_message.get("content")
+        if projected_message.get("role") == "user" and isinstance(content, list):
+            parts: list[Any] = []
+            for item in cast(list[Any], content):
+                if not isinstance(item, dict):
+                    parts.append(item)
+                    continue
+                part = cast(dict[str, Any], item)
+                if part.get("type") != "binary":
+                    parts.append(part)
+                    continue
+                if not _AGUI_PROTOCOL_V1:
+                    parts.append({key: value for key, value in part.items() if key != _AGUI_MEDIA_TYPE_KEY})
+                    continue
+                mime_type = part.get("mimeType")
+                if mime_type is not None and not isinstance(mime_type, str):
+                    raise ValueError("AG-UI binary snapshot content requires a string MIME type.")
+                media_type = part.get(_AGUI_MEDIA_TYPE_KEY)
+                if not isinstance(media_type, str) or media_type not in {"image", "audio", "video", "document"}:
+                    media_type = _agui_media_type(mime_type)
+                source: dict[str, Any]
+                if part.get("url"):
+                    source = {"type": "url", "value": part["url"]}
+                elif part.get("data"):
+                    source = {"type": "data", "value": part["data"]}
+                elif part.get("id"):
+                    source = {"type": "file", "value": part["id"]}
+                else:
+                    raise ValueError("AG-UI binary snapshot content requires a URL, data, or file ID.")
+                if mime_type:
+                    source["mimeType"] = mime_type
+                media_part: dict[str, Any] = {"type": media_type, "source": source}
+                if part.get("id"):
+                    media_part["id"] = part["id"]
+                parts.append(media_part)
+            projected_message = projected_message.copy()
+            projected_message["content"] = parts
         projected.append(projected_message)
     return projected
 
