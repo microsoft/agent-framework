@@ -5,6 +5,8 @@ on:
   pull_request_target:
     types: [labeled]
 
+permissions: {}
+
 jobs:
   add_title_prefix:
     name: "Issue/PR: add title prefix"

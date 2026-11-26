@@ -1,15 +1,15 @@
 // Copyright (c) Microsoft. All rights reserved.
 
 /**
- * Tests for check_team_membership.js.
+ * Tests for check_author_permission.js.
  *
- * Run with: node --test .github/tests/test_check_team_membership.js
+ * Run with: node --test .github/tests/test_check_author_permission.js
  */
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const checkTeamMembership = require('../scripts/check_team_membership.js');
+const checkAuthorPermission = require('../scripts/check_author_permission.js');
 
 
 // ---------------------------------------------------------------------------
@@ -20,7 +20,7 @@ function createMocks({
   payloadIssue = undefined,
   payloadPullRequest = undefined,
   apiUser = 'api-user',
-  teamState = 'active',
+  permission = 'write',
 } = {}) {
   const core = {
     _infoMessages: [],
@@ -54,10 +54,9 @@ function createMocks({
           data: { user: apiUser ? { login: apiUser } : null },
         }),
       },
-      teams: {
-        getByName: async () => ({}),
-        getMembershipForUserInOrg: async () => ({
-          data: { state: teamState },
+      repos: {
+        getCollaboratorPermissionLevel: async () => ({
+          data: { permission },
         }),
       },
     },
@@ -66,7 +65,7 @@ function createMocks({
   return { core, context, github };
 }
 
-const BASE_OPTS = { teamSlug: 'my-team', issueNumber: '123' };
+const BASE_OPTS = { issueNumber: '123' };
 
 
 // ---------------------------------------------------------------------------
@@ -84,7 +83,7 @@ describe('author resolution', () => {
       return { data: { user: { login: 'api-user' } } };
     };
 
-    const result = await checkTeamMembership({
+    const result = await checkAuthorPermission({
       github,
       context,
       core,
@@ -100,7 +99,7 @@ describe('author resolution', () => {
     const { github, context, core } = createMocks({
       payloadIssue: { user: { login: 'payload-user' } },
     });
-    const result = await checkTeamMembership({ github, context, core, ...BASE_OPTS });
+    const result = await checkAuthorPermission({ github, context, core, ...BASE_OPTS });
     assert.equal(result.author, 'payload-user');
   });
 
@@ -114,7 +113,7 @@ describe('author resolution', () => {
       return { data: { user: { login: 'api-user' } } };
     };
 
-    const result = await checkTeamMembership({ github, context, core, ...BASE_OPTS });
+    const result = await checkAuthorPermission({ github, context, core, ...BASE_OPTS });
     assert.equal(result.author, 'pr-author');
     assert.equal(issuesGetCalled, false);
   });
@@ -130,14 +129,14 @@ describe('author resolution', () => {
       return { data: { user: { login: 'fetched-pr-author' } } };
     };
 
-    const result = await checkTeamMembership({ github, context, core, ...BASE_OPTS });
+    const result = await checkAuthorPermission({ github, context, core, ...BASE_OPTS });
     assert.equal(result.author, 'fetched-pr-author');
     assert.equal(pullsGetCalled, true);
   });
 
   it('resolves author via API when payload issue is absent', async () => {
     const { github, context, core } = createMocks({ apiUser: 'api-user' });
-    const result = await checkTeamMembership({ github, context, core, ...BASE_OPTS });
+    const result = await checkAuthorPermission({ github, context, core, ...BASE_OPTS });
     assert.equal(result.author, 'api-user');
   });
 
@@ -146,104 +145,62 @@ describe('author resolution', () => {
       payloadIssue: { user: null },
       apiUser: 'fetched-user',
     });
-    const result = await checkTeamMembership({ github, context, core, ...BASE_OPTS });
+    const result = await checkAuthorPermission({ github, context, core, ...BASE_OPTS });
     assert.equal(result.author, 'fetched-user');
   });
 
   it('handles deleted account when API also returns null user', async () => {
     const { github, context, core } = createMocks({ apiUser: null });
-    const result = await checkTeamMembership({ github, context, core, ...BASE_OPTS });
+    const result = await checkAuthorPermission({ github, context, core, ...BASE_OPTS });
     assert.equal(result.author, null);
-    assert.equal(result.isTeamMember, false);
+    assert.equal(result.hasWriteAccess, false);
     assert.ok(core._failedMessages.some(m => m.includes('deleted')));
   });
 });
 
 
 // ---------------------------------------------------------------------------
-// Team lookup
+// Repository permission
 // ---------------------------------------------------------------------------
 
-describe('team lookup', () => {
-  it('fails the job when team lookup errors', async () => {
-    const { github, context, core } = createMocks({
-      payloadIssue: { user: { login: 'user1' } },
+describe('repository permission', () => {
+  for (const [permission, expected] of [['admin', true], ['write', true], ['read', false], ['none', false]]) {
+    it(`returns ${expected} for ${permission} permission`, async () => {
+      const { github, context, core } = createMocks({
+        payloadIssue: { user: { login: 'user1' } },
+        permission,
+      });
+      const result = await checkAuthorPermission({ github, context, core, ...BASE_OPTS });
+      assert.equal(result.hasWriteAccess, expected);
     });
-    const error = new Error('Bad credentials');
-    github.rest.teams.getByName = async () => { throw error; };
+  }
 
-    await assert.rejects(
-      () => checkTeamMembership({ github, context, core, ...BASE_OPTS }),
-      (err) => err === error,
-    );
-    assert.ok(core._failedMessages.some(m => m.includes('Team lookup failed')));
-  });
-});
-
-
-// ---------------------------------------------------------------------------
-// Team membership
-// ---------------------------------------------------------------------------
-
-describe('team membership', () => {
-  it('returns true for active team member', async () => {
-    const { github, context, core } = createMocks({
-      payloadIssue: { user: { login: 'member' } },
-      teamState: 'active',
-    });
-    const result = await checkTeamMembership({ github, context, core, ...BASE_OPTS });
-    assert.equal(result.isTeamMember, true);
-  });
-
-  it('returns false for pending team member', async () => {
-    const { github, context, core } = createMocks({
-      payloadIssue: { user: { login: 'pending-user' } },
-      teamState: 'pending',
-    });
-    const result = await checkTeamMembership({ github, context, core, ...BASE_OPTS });
-    assert.equal(result.isTeamMember, false);
-  });
-
-  it('treats 404 membership response as non-member without failing', async () => {
+  it('treats a 404 response as no write access without failing', async () => {
     const { github, context, core } = createMocks({
       payloadIssue: { user: { login: 'outsider' } },
     });
     const notFoundError = new Error('Not Found');
     notFoundError.status = 404;
-    github.rest.teams.getMembershipForUserInOrg = async () => { throw notFoundError; };
+    github.rest.repos.getCollaboratorPermissionLevel = async () => { throw notFoundError; };
 
-    const result = await checkTeamMembership({ github, context, core, ...BASE_OPTS });
-    assert.equal(result.isTeamMember, false);
+    const result = await checkAuthorPermission({ github, context, core, ...BASE_OPTS });
+    assert.equal(result.hasWriteAccess, false);
     assert.equal(core._failedMessages.length, 0);
-    assert.ok(core._infoMessages.some(m => m.includes('not a member')));
+    assert.ok(core._infoMessages.some(m => m.includes('does not have write access')));
   });
 
-  it('fails the job on non-404 membership errors', async () => {
+  it('fails the job on other lookup errors', async () => {
     const { github, context, core } = createMocks({
       payloadIssue: { user: { login: 'user1' } },
     });
     const serverError = new Error('Internal Server Error');
     serverError.status = 500;
-    github.rest.teams.getMembershipForUserInOrg = async () => { throw serverError; };
+    github.rest.repos.getCollaboratorPermissionLevel = async () => { throw serverError; };
 
     await assert.rejects(
-      () => checkTeamMembership({ github, context, core, ...BASE_OPTS }),
+      () => checkAuthorPermission({ github, context, core, ...BASE_OPTS }),
       (err) => err === serverError,
     );
-    assert.ok(core._failedMessages.some(m => m.includes('membership lookup failed')));
-  });
-
-  it('fails the job on membership errors without status code', async () => {
-    const { github, context, core } = createMocks({
-      payloadIssue: { user: { login: 'user1' } },
-    });
-    const networkError = new Error('ECONNREFUSED');
-    github.rest.teams.getMembershipForUserInOrg = async () => { throw networkError; };
-
-    await assert.rejects(
-      () => checkTeamMembership({ github, context, core, ...BASE_OPTS }),
-      (err) => err === networkError,
-    );
-    assert.ok(core._failedMessages.some(m => m.includes('membership lookup failed')));
+    assert.ok(core._failedMessages.some(m => m.includes('permission lookup failed')));
   });
 });
