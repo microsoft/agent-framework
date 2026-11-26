@@ -61,7 +61,7 @@ dev = [
     "uv==0.13.7",
     "ruff==0.17.4",
     "pytest==9.2.0",
-    "pytest-asyncio==1.4.1.post1",
+    "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
     "mypy==2.4.1",
     "pyright==1.1.414",
