@@ -1,5 +1,10 @@
 # Contributing to Agent Framework
 
+> [!IMPORTANT]
+> We've temporarily disabled opening pull requests and issues in this repository
+> for contributors outside Microsoft. We're working to restore both. For more
+> information, see the [Microsoft Agent Framework repository update](https://devblogs.microsoft.com/agent-framework/microsoft-agent-framework-repository-update/).
+
 You can contribute to Agent Framework with issues and pull requests (PRs). Simply
 filing issues for problems you encounter is a great way to contribute. Contributing
 code is greatly appreciated.
