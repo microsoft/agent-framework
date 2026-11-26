@@ -16,11 +16,6 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function getMatchingValueByKey(valuesByKey, keyToFind) {
-  const matchingKey = Object.keys(valuesByKey).find((key) => key.toLowerCase() === keyToFind.toLowerCase());
-  return matchingKey === undefined ? null : valuesByKey[matchingKey];
-}
-
 function getPrefixPattern(prefixes) {
   return prefixes.map(escapeRegExp).join('|');
 }
@@ -67,6 +62,27 @@ function removeBracketPrefixToken(title, bracketPrefix) {
     .trim();
 }
 
+function hasTitlePrefix(title, prefix, bracketPrefixes) {
+  const titlePrefixes = Object.values(DEFAULT_PREFIX_LABELS);
+  while (title) {
+    const bracketPrefix = bracketPrefixes.find((value) =>
+      new RegExp(`^${escapeRegExp(value)}(?=\\s|$)`, 'i').test(title));
+    if (bracketPrefix) {
+      title = title.slice(bracketPrefix.length).trimStart();
+      continue;
+    }
+    const parsed = parseLeadingTitlePrefix(title, titlePrefixes);
+    if (!parsed) {
+      return false;
+    }
+    if (parsed.prefix.toLowerCase() === prefix.toLowerCase()) {
+      return true;
+    }
+    title = parsed.rest;
+  }
+  return false;
+}
+
 function addTitlePrefix(title, prefix, bracketPrefixes = Object.values(DEFAULT_BRACKET_PREFIX_LABELS)) {
   const bracketPattern = getPrefixPattern(bracketPrefixes);
   const prefixPattern = escapeRegExp(prefix);
@@ -81,6 +97,10 @@ function addTitlePrefix(title, prefix, bracketPrefixes = Object.values(DEFAULT_B
     }
 
     title = normalizeLeadingBracketPrefix(title, bracketPrefixes);
+  }
+
+  if (hasTitlePrefix(title, prefix, bracketPrefixes) && !new RegExp(`^${prefixPattern}:`, 'i').test(title)) {
+    return title;
   }
 
   if (!title.startsWith(`${prefix}: `)) {
@@ -137,52 +157,10 @@ function hasLabel(labels, labelName) {
   return labels.some((label) => label.toLowerCase() === labelName.toLowerCase());
 }
 
-function getCurrentTitle(context) {
-  switch (context.eventName) {
-    case 'issues':
-      return context.payload.issue.title;
-    case 'pull_request_target':
-      return context.payload.pull_request.title;
-    default:
-      throw new Error(`Unrecognized eventName: ${context.eventName}`);
-  }
-}
-
-async function updateTitleForAddedLabel({
-  github,
-  context,
-  core,
-  prefixLabels = DEFAULT_PREFIX_LABELS,
-  bracketPrefixLabels = DEFAULT_BRACKET_PREFIX_LABELS,
-}) {
-  const labelAdded = context.payload.label?.name;
-  if (!labelAdded) {
-    throw new Error('This script must be run from a labeled event.');
-  }
-
-  const currentTitle = getCurrentTitle(context);
-  let newTitle = null;
-
-  const titlePrefix = getMatchingValueByKey(prefixLabels, labelAdded);
-  if (titlePrefix !== null) {
-    newTitle = addTitlePrefix(currentTitle, titlePrefix, Object.values(bracketPrefixLabels));
-  }
-
-  const bracketPrefix = getMatchingValueByKey(bracketPrefixLabels, labelAdded);
-  if (bracketPrefix !== null) {
-    newTitle = addBracketPrefix(currentTitle, bracketPrefix, Object.values(prefixLabels));
-  }
-
-  if (newTitle === null) {
-    core.info(`No title prefix configured for label "${labelAdded}".`);
-    return { updated: false, newTitle: currentTitle };
-  }
-
+async function updateTitle({ github, context, currentTitle, newTitle }) {
   if (newTitle === currentTitle) {
-    core.info(`Title already includes the prefix for label "${labelAdded}".`);
     return { updated: false, newTitle };
   }
-
   switch (context.eventName) {
     case 'issues':
       await github.rest.issues.update({
@@ -207,6 +185,40 @@ async function updateTitleForAddedLabel({
   }
 
   return { updated: true, newTitle };
+}
+
+async function syncTitleFromLabels({ github, context, core }) {
+  let item;
+  switch (context.eventName) {
+    case 'issues':
+      ({ data: item } = await github.rest.issues.get({
+        ...context.repo, issue_number: context.issue.number,
+      }));
+      break;
+    case 'pull_request_target':
+      ({ data: item } = await github.rest.pulls.get({
+        ...context.repo, pull_number: context.issue.number,
+      }));
+      break;
+    default:
+      throw new Error(`Unrecognized eventName: ${context.eventName}`);
+  }
+
+  const labels = item.labels.map((label) => typeof label === 'string' ? label : label.name);
+  let newTitle = item.title;
+  for (const [label, prefix] of Object.entries(DEFAULT_PREFIX_LABELS)) {
+    if (hasLabel(labels, label)) {
+      newTitle = addTitlePrefix(newTitle, prefix);
+    }
+  }
+  for (const [label, prefix] of Object.entries(DEFAULT_BRACKET_PREFIX_LABELS)) {
+    if (hasLabel(labels, label)) {
+      newTitle = addBracketPrefix(newTitle, prefix);
+    }
+  }
+  const result = await updateTitle({ github, context, currentTitle: item.title, newTitle });
+  core.info(result.updated ? 'Updated title from current labels.' : 'Title already matches current labels.');
+  return result;
 }
 
 async function syncBreakingChangeLabelFromTitle({
@@ -249,5 +261,5 @@ module.exports = {
   addTitlePrefix,
   hasBracketPrefix,
   syncBreakingChangeLabelFromTitle,
-  updateTitleForAddedLabel,
+  syncTitleFromLabels,
 };

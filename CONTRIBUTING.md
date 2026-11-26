@@ -63,6 +63,12 @@ reviews.
 
 ### Before Opening a Pull Request
 
+Changes to GitHub Actions workflows under `.github/workflows/` are reserved for
+the repository's maintainer team. Pull requests from external contributors that
+add, modify, delete, or move files in this directory will be closed, even when
+they also include other changes. If you want to suggest a workflow improvement,
+open an issue instead.
+
 Except for trivial changes, create or reuse an issue before starting
 implementation. A trivial change is an obvious correction whose desired result
 is not reasonably in dispute, such as fixing a typo or broken documentation

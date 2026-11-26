@@ -1,5 +1,4 @@
-# This workflow will triage pull requests and apply a label based on the
-# paths that are modified in the pull request.
+# This workflow adds labels based on paths modified in the pull request.
 #
 # To use this workflow, you will need to set up a .github/labeler.yml
 # file with configuration.  For more information, see:
@@ -10,50 +9,76 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened, edited]
 
+permissions: {}
+
 jobs:
-  add_label:
+  # Check with read-only permissions before starting any PR-writing job.
+  check_workflow_changes:
+    name: Check PR workflow changes
     runs-on: ubuntu-latest
-    environment: github-app-auth
     permissions:
       contents: read
-      id-token: write
-      issues: write
+      pull-requests: read
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      # Read the guard from the PR base, never from the proposed changes.
+      - name: Checkout trusted scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: .github/scripts
+          fetch-depth: 1
+          persist-credentials: false
+
+      # Block the labeling job if a file under .github/workflows/ changed or inspection failed.
+      - name: Check changed files
+        id: check
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const { checkPRWorkflowChanges } = require('./.github/scripts/check_pr_workflow_changes.js');
+            await checkPRWorkflowChanges({ github, context, core });
+
+  add_label:
+    # This job needs write access, so run it only after the trusted-file guard passes.
+    needs: check_workflow_changes
+    if: needs.check_workflow_changes.outputs.allowed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
       pull-requests: write
 
     steps:
+      # Load trusted helper scripts from the PR base commit.
       - name: Checkout scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
-          sparse-checkout: |
-            .github/actions/github-app-token
-            .github/scripts
+          sparse-checkout: .github/scripts
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Get GitHub automation token
-        id: github-auth
-        uses: ./.github/actions/github-app-token
-        with:
-          mode: ${{ vars.GH_APP_AUTH_MODE }}
-          azure-client-id: ${{ secrets.GH_APP_AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.GH_APP_AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.GH_APP_AZURE_SUBSCRIPTION_ID }}
-          key-vault-name: ${{ secrets.GH_APP_KEY_VAULT_NAME }}
-          key-name: ${{ secrets.GH_APP_KEY_NAME }}
-          github-app-client-id: ${{ secrets.GH_APP_CLIENT_ID }}
-          github-app-installation-id: ${{ secrets.GH_APP_INSTALLATION_ID }}
-          repository: ${{ github.repository }}
-          fallback-token: ${{ secrets.GH_ACTIONS_PR_WRITE }}
-
+      # Add labels based on the paths changed in the PR.
       - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
         with:
-          repo-token: ${{ steps.github-auth.outputs.token }}
+          repo-token: ${{ github.token }}
 
+      # Mark PRs whose title explicitly declares a breaking change.
       - name: "PR: add breaking change label from title"
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          github-token: ${{ steps.github-auth.outputs.token }}
+          github-token: ${{ github.token }}
           script: |
             const { syncBreakingChangeLabelFromTitle } = require('./.github/scripts/title_prefix.js');
             await syncBreakingChangeLabelFromTitle({ github, context, core });
+
+      # GITHUB_TOKEN label events do not start label-title-prefix.yml.
+      - name: "PR: update title from current labels"
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const { syncTitleFromLabels } = require('./.github/scripts/title_prefix.js');
+            await syncTitleFromLabels({ github, context, core });

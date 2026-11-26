@@ -32,6 +32,8 @@ for (const [title, type] of [
   ['Python: [Feature]: new capability', 'Feature'],
   ['.NET: [Feature]: new capability', 'Feature'],
   [' python: [bug]: broken', 'Bug'],
+  ['.NET: Python: [Bug]: broken', 'Bug'],
+  ['Python: .NET: [Feature]: new capability', 'Feature'],
 ]) {
   it(`sets ${type} for ${title}`, async () => {
     const mocks = createMocks({ title, type: null });
@@ -66,22 +68,22 @@ for (const failingMethod of ['get', 'update']) {
   it(`finishes workflow label assignment before a fallback ${failingMethod} failure`, async () => {
     const workflow = readFileSync(path.join(__dirname, '../workflows/label-issues.yml'), 'utf8');
     // Execute the actual github-script steps in workflow order, with API mocks.
-    const scripts = [...workflow.matchAll(/^          script: \|\n((?:^            .*\n|^\n)+)/gm)]
+    const mutationJob = workflow.slice(workflow.indexOf('\n  label_issues:'));
+    const scripts = [...mutationJob.matchAll(/^          script: \|\n((?:^            .*\n|^\n)+)/gm)]
       .map((match) => match[1].replace(/^            /gm, ''));
-    assert.equal(scripts.length, 2);
+    assert.equal(scripts.length, 3);
     const mocks = createMocks({ title: 'Python: [Bug]: broken', type: null });
     const calls = [];
     mocks.github.rest.issues.addLabels = async ({ labels }) => {
       await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual(labels, ['triage', 'python']);
-      calls.push('labels completed');
+      calls.push(...labels);
     };
     mocks.github.rest.issues[failingMethod] = async () => {
       calls.push('fallback failed');
       throw new Error('API unavailable');
     };
-    const requireScript = (name) => name.endsWith('check_team_membership.js')
-      ? async () => ({ isTeamMember: false })
+    const requireScript = (name) => name.endsWith('title_prefix.js')
+      ? { syncTitleFromLabels: async () => {} }
       : setMissingIssueType;
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     const runSteps = async () => {
@@ -92,6 +94,6 @@ for (const failingMethod of ['get', 'update']) {
       }
     };
     await assert.rejects(runSteps(), /API unavailable/);
-    assert.deepEqual(calls, ['labels completed', 'fallback failed']);
+    assert.deepEqual(calls, ['triage', 'python', 'fallback failed']);
   });
 }

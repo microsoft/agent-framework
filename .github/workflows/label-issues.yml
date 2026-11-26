@@ -5,66 +5,40 @@ on:
       - reopened
       - opened
 
+permissions: {}
+
 jobs:
+  # Apply issue labels and add title prefixes and a missing issue type.
   label_issues:
     name: "Issue: add labels"
-    if: ${{ github.event.action == 'opened' || github.event.action == 'reopened' }}
     runs-on: ubuntu-latest
-    environment: github-app-auth
     permissions:
       contents: read
-      id-token: write
       issues: write
     steps:
-      - name: Checkout GitHub automation
+      # Use only trusted repository scripts; do not check out issue content.
+      - name: Checkout scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: |
-            .github/actions/github-app-token
-            .github/scripts/check_team_membership.js
-            .github/scripts/set_missing_issue_type.js
+          sparse-checkout: .github/scripts
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Get GitHub automation token
-        id: github-auth
-        uses: ./.github/actions/github-app-token
-        with:
-          mode: ${{ vars.GH_APP_AUTH_MODE }}
-          azure-client-id: ${{ secrets.GH_APP_AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ secrets.GH_APP_AZURE_TENANT_ID }}
-          azure-subscription-id: ${{ secrets.GH_APP_AZURE_SUBSCRIPTION_ID }}
-          key-vault-name: ${{ secrets.GH_APP_KEY_VAULT_NAME }}
-          key-name: ${{ secrets.GH_APP_KEY_NAME }}
-          github-app-client-id: ${{ secrets.GH_APP_CLIENT_ID }}
-          github-app-installation-id: ${{ secrets.GH_APP_INSTALLATION_ID }}
-          repository: ${{ github.repository }}
-          fallback-token: ${{ secrets.GH_ACTIONS_PR_WRITE }}
-
+      # Always add triage, then infer optional labels from the form or issue text.
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          github-token: ${{ steps.github-auth.outputs.token }}
+          github-token: ${{ github.token }}
           script: |
-            // Get the issue body and title
-            const body = context.payload.issue.body
-            let title = context.payload.issue.title
-
-            // Define the labels array
-            let labels = []
-
-            const checkTeamMembership = require('./.github/scripts/check_team_membership.js')
-            const { isTeamMember } = await checkTeamMembership({
-              github,
-              context,
-              core,
-              teamSlug: process.env.TEAM_NAME,
-              issueNumber: context.issue.number,
-            })
-
-            // Only add triage label if the author is not in the team
-            if (!isTeamMember) {
-              labels.push("triage")
+            const issue = {
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo
             }
+            await github.rest.issues.addLabels({ ...issue, labels: ["triage"] })
+
+            const body = context.payload.issue.body
+            const title = context.payload.issue.title
+            const labels = []
 
             // Helper function to extract field value from issue form body
             // Issue forms format fields as: ### Field Name\n\nValue
@@ -118,24 +92,27 @@ jobs:
               }
             }
 
-            // Add the labels to the issue (only if there are labels to add)
             if (labels.length > 0) {
-              await github.rest.issues.addLabels({
-                issue_number: context.issue.number,
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                labels: labels
-              });
+              await github.rest.issues.addLabels({ ...issue, labels })
             }
-        env:
-          TEAM_NAME: ${{ secrets.DEVELOPER_TEAM }}
+
+      # Sync the title with the issue's current labels. GITHUB_TOKEN label
+      # events do not start label-title-prefix.yml.
+      - name: "Issue: update title from current labels"
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const { syncTitleFromLabels } = require('./.github/scripts/title_prefix.js');
+            await syncTitleFromLabels({ github, context, core });
 
       # Run after labeling so fallback API failures do not prevent labels.
-      # Use the app token so assigning a type can trigger the triage workflow.
+      # Infer a missing GitHub issue type from the title. GITHUB_TOKEN
+      # type updates do not trigger Issue Routing.
       - name: Set missing issue type
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          github-token: ${{ steps.github-auth.outputs.token }}
+          github-token: ${{ github.token }}
           script: |
             const setMissingIssueType = require('./.github/scripts/set_missing_issue_type.js');
             await setMissingIssueType({ github, context, core });
