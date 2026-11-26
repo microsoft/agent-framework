@@ -93,7 +93,6 @@ turns, retention, or workflow checkpoints. Other agent history modes and workflo
 Explicit heartbeat intervals must be positive: zero, negative values, and booleans are invalid, not
 force-disable switches or requests to inherit the environment. The SDK still parses its environment
 configuration during construction; a malformed `SSE_KEEPALIVE_INTERVAL` can fail even with an explicit interval.
-The agent-only `legacy_wire_format=True` disables heartbeats and cannot be combined with an explicit interval.
 
 For regular-agent recovery, select both `history_source="inference_service"` and
 `background_source="inference_service"`. Native workflows recover from their own checkpoints.
@@ -587,11 +586,11 @@ platform/session fields, `store`, `extra_body`, and private continuation fields;
 sandbox or enable downstream service continuation through runtime options. It also rejects agent execution
 controls: `additional_function_arguments`, `function_invocation_kwargs`, `client_kwargs`, `middleware`, `session`,
 `tools`, `instructions`, `compaction_strategy`, and `tokenizer`. Trusted tool arguments belong in
-developer-configured agent defaults or middleware/factories, not in parsed options. These restrictions apply to both
-wire formats. Agents that cannot accept runtime options reject a turn that supplies them; for request-scoped
+developer-configured agent defaults or middleware/factories, not in parsed options. Agents that cannot accept
+runtime options reject a turn that supplies them; for request-scoped
 factories this is reported after streaming starts as an SSE `error` event with `status: 400`.
 
-**New default:** non-streaming success is JSON `{"response": "..."}`. Streaming success is real SSE
+Non-streaming success is JSON `{"response": "..."}`. Streaming success is real SSE
 `event: delta` with `{"text": "..."}`, followed by `event: done` with the platform sandbox `session_id`.
 The `done` event is sent only after the final MAF `ResponseStream` is finalized and the session is persisted.
 Client validation errors return JSON HTTP 400 before streaming where possible. Provider errors are logged and
@@ -600,14 +599,6 @@ with `code: "session_conflict"` and `status: 409`. A stream may emit deltas befo
 same-session requests in one process, but a CAS conflict can still follow external tool effects in separate
 processes; it does not guarantee exactly-once execution. See the
 [Invocations agent/parser example](../../samples/04-hosting/foundry-hosted-agents/invocations/basic/).
-
-**Deprecated opt-in:** set `InvocationsHostServer(agent, legacy_wire_format=True)` only for existing clients
-that must keep the previous plain-text non-streaming response and raw text-chunk streaming format. The host logs
-and emits a deprecation warning once on construction. Errors are never returned as successful text: non-stream
-failures still use JSON error statuses; a post-start legacy stream failure terminates the stream rather than
-injecting unexpected SSE framing. Migrate all opted-in clients to JSON/SSE; remove the compatibility mode only
-after those callers have migrated and a separate, deliberate breaking-change decision, never by silently
-switching an opted-in deployment.
 
 Both hosts accept `agent_session_store_provider` to select a `StoreProvider[SessionStore]`.
 Session state must support `AgentSession` serialization. Use `register_state_type()` codecs for
@@ -752,7 +743,7 @@ including the verified `agent_session_id` query alternative when the platform
 does not configure `FOUNDRY_AGENT_SESSION_ID`. Body/header IDs cannot establish
 sandbox routing or select private checkpoints. The agent path still uses its
 separate `invocation_sessions` store, existing hooks/defaults and JSON/`delta` SSE
-contract. Agent-only `legacy_wire_format=True`, `extra_fields` and
+contract. Agent-only `extra_fields` and
 `agent_session_store_provider` are rejected for native workflows rather than
 silently reinterpreted.
 

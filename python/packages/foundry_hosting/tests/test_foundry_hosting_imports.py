@@ -189,7 +189,6 @@ def test_agent_hosts_reject_ambiguous_factories_before_sdk_construction(protocol
         ("Invocations", "agent_session_store_provider"),
         ("Invocations", "extra_fields"),
         ("Invocations", "prepare_options"),
-        ("Invocations", "legacy_wire_format"),
     ],
 )
 def test_workflow_hosts_reject_agent_settings_before_sdk_construction(protocol: str, setting: str) -> None:

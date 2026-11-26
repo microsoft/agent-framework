@@ -8,7 +8,6 @@ import asyncio
 import json
 import logging
 import sys
-import warnings
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
@@ -67,7 +66,7 @@ def _validate_invocations_agent_defaults(agent: SupportsAgentRun) -> None:
         return
     extra_body = agent.default_options.get("extra_body")
     if agent.default_options.get("background") is True or (
-        isinstance(extra_body, Mapping) and extra_body.get("background") is True
+        isinstance(extra_body, Mapping) and cast(Mapping[str, Any], extra_body).get("background") is True
     ):
         raise ValueError(
             "Invocations agent hosting does not support background execution; "
@@ -109,7 +108,6 @@ class InvocationsHostServer(InvocationAgentServerHost):
         agent_session_store_provider: StoreProvider[SessionStore] | None = None,
         parse_input: Callable[[Request], ParsedHostedAgentRequest | Awaitable[ParsedHostedAgentRequest]] | None = None,
         extra_fields: ExtraFieldsPolicy = "warn",
-        legacy_wire_format: bool = False,
         sse_keep_alive_interval_seconds: int | None = None,
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
         agent_server_kwargs: Mapping[str, Any] | None = None,
@@ -138,46 +136,35 @@ class InvocationsHostServer(InvocationAgentServerHost):
             extra_fields: Policy for request fields the default parser does not consume: `"warn"` logs and
                 ignores them, `"ignore"` drops them silently, and `"error"` rejects the request with 400.
                 It has no effect when `parse_input` is supplied.
-            legacy_wire_format: Deprecated agent-only plain-text and raw-stream compatibility format.
-                Heartbeats are disabled in this format.
             sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
                 `None` inherits a positive `SSE_KEEPALIVE_INTERVAL`, otherwise heartbeats are disabled.
                 Zero and negative explicit values are invalid. This is not a request or inference timeout.
-                An explicit interval cannot be combined with `legacy_wire_format=True`.
             log_level: Logging level forwarded unchanged to AgentServer. `None` preserves the SDK default.
             agent_server_kwargs: Caller-owned settings expanded into the AgentServer SDK constructor.
                 Hosting does not validate their contents or mutate the mapping. SDK errors propagate.
 
         Raises:
-            TypeError: If the agent source, parser, heartbeat type, or legacy-format flag is invalid.
-            ValueError: If the heartbeat interval is nonpositive, raw legacy output requests heartbeats,
-                or the extra-fields policy is invalid.
+            TypeError: If the agent source, parser, or heartbeat type is invalid.
+            ValueError: If the heartbeat interval is nonpositive or the extra-fields policy is invalid.
         """
         validate_agent_source(agent)
         if is_agent(agent):
             _validate_invocations_agent_defaults(agent)
         if parse_input is not None and not callable(parse_input):
             raise TypeError("parse_input must be a callable.")
-        if not isinstance(legacy_wire_format, bool):
-            raise TypeError("legacy_wire_format must be a boolean.")
         validate_sse_keep_alive_interval(sse_keep_alive_interval_seconds)
-        if legacy_wire_format and sse_keep_alive_interval_seconds is not None:
-            raise ValueError("SSE heartbeats require framed SSE; disable legacy_wire_format.")
         extra_fields = validate_extra_fields_policy(extra_fields)
         super().__init__(
             openapi_spec=openapi_spec,
             log_level=log_level,
             **({} if agent_server_kwargs is None else agent_server_kwargs),
         )
-        if legacy_wire_format:
-            self.config.sse_keepalive_interval = 0
-        elif sse_keep_alive_interval_seconds is not None:
+        if sse_keep_alive_interval_seconds is not None:
             self.config.sse_keepalive_interval = sse_keep_alive_interval_seconds
         self._agent = agent
         self._owns_request_agent = not is_agent(agent)
         self._parse_input = parse_input
         self._extra_fields: ExtraFieldsPolicy = extra_fields
-        self._legacy_wire_format = legacy_wire_format
         self._session_store_provider = (
             AgentSessionStoreProvider(store_name="invocation_sessions")
             if agent_session_store_provider is None
@@ -186,13 +173,6 @@ class InvocationsHostServer(InvocationAgentServerHost):
         self._session_locks: weakref.WeakValueDictionary[str | tuple[str, str], asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
-        if legacy_wire_format:
-            message = (
-                "legacy_wire_format=True is deprecated; migrate Invocations clients to JSON responses "
-                "and framed SSE events before removing this compatibility mode."
-            )
-            warnings.warn(message, DeprecationWarning, stacklevel=2)
-            logger.warning("DEPRECATION: %s", message)
         self.invoke_handler(self._handle_invoke)
         mark_feature_used(FeatureIndex.FOUNDRY_HOSTING)
 
@@ -331,11 +311,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
                             try:
                                 async for update in stream:
                                     if update.text:
-                                        frame = (
-                                            update.text
-                                            if self._legacy_wire_format
-                                            else _sse("delta", {"text": update.text})
-                                        )
+                                        frame = _sse("delta", {"text": update.text})
                                         # The SDK may close a suspended generator from another task.
                                         reset_request_context(token)
                                         token = None
@@ -352,23 +328,18 @@ class InvocationsHostServer(InvocationAgentServerHost):
                                         await self._close_interrupted_stream(stream)
                                     except Exception:
                                         logger.exception("Failed to close interrupted Invocations agent stream")
-                    if not self._legacy_wire_format:
-                        session_id = partition_key[0] if isinstance(partition_key, tuple) else partition_key
-                        if token is not None:
-                            reset_request_context(token)
-                            token = None
-                        yield _sse("done", {"session_id": session_id})
+                    session_id = partition_key[0] if isinstance(partition_key, tuple) else partition_key
+                    if token is not None:
+                        reset_request_context(token)
+                        token = None
+                    yield _sse("done", {"session_id": session_id})
                 except _UnsupportedAgentOptions as exc:
-                    if self._legacy_wire_format:
-                        raise
                     if token is not None:
                         reset_request_context(token)
                         token = None
                     yield _sse("error", {"message": str(exc), "code": "unsupported_options", "status": 400})
                 except Exception as exc:
                     logger.exception("Invocations agent stream failed")
-                    if self._legacy_wire_format:
-                        raise
                     message, status, code = _invocation_failure(exc)
                     if token is not None:
                         reset_request_context(token)
@@ -386,8 +357,6 @@ class InvocationsHostServer(InvocationAgentServerHost):
                 run_kwargs = self._agent_kwargs(agent, options)
                 async with self._request_session(partition_key, context, hosted_scope=hosted_scope) as session:
                     response = await agent.run(parsed.messages, session=session, **run_kwargs)
-            if self._legacy_wire_format:
-                return Response(content=response.text)
             return JSONResponse({"response": response.text})
         except _UnsupportedAgentOptions as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
