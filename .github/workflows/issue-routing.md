@@ -108,7 +108,7 @@ steps:
   # Match the repository's package manager; project installs wait for the spam check.
   - name: Set up uv
     if: needs.prepare.outputs.issue_type != 'Feature'
-    uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+    uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
     with:
       version-file: python/pyproject.toml
       enable-cache: false

@@ -1018,8 +1018,8 @@ class TestStateTypeRegistry:
 class TestSessionStore:
     def test_is_marked_experimental(self) -> None:
         for store_type in (SessionStore, FileSessionStore):
-            assert store_type.__feature_stage__ == "experimental"  # type: ignore[attr-defined, union-attr]  # ty: ignore[unresolved-attribute]
-            assert store_type.__feature_id__ == ExperimentalFeature.SESSION_STORE.value  # type: ignore[attr-defined, union-attr]  # ty: ignore[unresolved-attribute]
+            assert store_type.__feature_stage__ == "experimental"  # type: ignore[attr-defined, union-attr]  # ty: ignore[missing-attribute]
+            assert store_type.__feature_id__ == ExperimentalFeature.SESSION_STORE.value  # type: ignore[attr-defined, union-attr]  # ty: ignore[missing-attribute]
             assert store_type.__doc__ is not None
             assert ".. warning:: Experimental" in store_type.__doc__
 
@@ -1834,8 +1834,8 @@ def _damage_last_history_record(
 
 class TestFileHistoryProvider:
     def test_is_marked_experimental(self) -> None:
-        assert FileHistoryProvider.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert FileHistoryProvider.__feature_id__ == ExperimentalFeature.FILE_HISTORY.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert FileHistoryProvider.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert FileHistoryProvider.__feature_id__ == ExperimentalFeature.FILE_HISTORY.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert FileHistoryProvider.__doc__ is not None
         assert ".. warning:: Experimental" in FileHistoryProvider.__doc__
 

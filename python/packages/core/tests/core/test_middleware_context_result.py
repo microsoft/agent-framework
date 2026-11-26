@@ -260,7 +260,7 @@ class TestResultOverrideMiddleware:
         # Verify the overridden response is returned
         assert result is not None
         assert result == override_response
-        assert result.messages[0].text == "overridden response"  # ty: ignore[unresolved-attribute]  # type: ignore[union-attr]
+        assert result.messages[0].text == "overridden response"  # ty: ignore[missing-union-attribute]  # type: ignore[union-attr]
         # Verify original handler was called since middleware called next()
         assert handler_called
 
@@ -444,7 +444,7 @@ class TestResultOverrideMiddleware:
         execute_result = await pipeline.execute(execute_context, final_handler)
 
         assert execute_result is not None
-        assert execute_result.messages[0].text == "executed response"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert execute_result.messages[0].text == "executed response"  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
         assert handler_called
 
     async def test_function_middleware_conditional_no_next(self, mock_function: FunctionTool) -> None:
@@ -595,7 +595,7 @@ class TestResultObservability:
 
         # Verify response was modified after execution
         assert result is not None
-        assert result.messages[0].text == "modified after execution"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert result.messages[0].text == "modified after execution"  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     async def test_function_middleware_post_execution_override(self, mock_function: FunctionTool) -> None:
         """Test that middleware can override function result after observing execution."""

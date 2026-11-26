@@ -191,10 +191,10 @@ async def test_agent_mode_context_provider_serializes_tool_outputs_as_json(
     get_mode_tool = _tool_by_name(tools, "mode_get")
     set_mode_tool = _tool_by_name(tools, "mode_set")
 
-    initial_mode = await get_mode_tool.invoke()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    initial_mode = await get_mode_tool.invoke()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert json.loads(initial_mode[0].text) == {"mode": mode_name}
 
-    set_result = await set_mode_tool.invoke(arguments={"mode": mode_name})  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    set_result = await set_mode_tool.invoke(arguments={"mode": mode_name})  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert json.loads(set_result[0].text) == {"mode": mode_name, "message": f"Mode changed to '{mode_name}'."}
 
 
@@ -223,10 +223,10 @@ async def test_agent_mode_context_provider_updates_agent_mode(
     get_mode_tool = _tool_by_name(tools, "mode_get")
     set_mode_tool = _tool_by_name(tools, "mode_set")
 
-    initial_mode = await get_mode_tool.invoke()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    initial_mode = await get_mode_tool.invoke()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert json.loads(initial_mode[0].text) == {"mode": "plan"}
 
-    set_result = await set_mode_tool.invoke(arguments={"mode": "execute"})  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    set_result = await set_mode_tool.invoke(arguments={"mode": "execute"})  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert json.loads(set_result[0].text) == {"mode": "execute", "message": "Mode changed to 'execute'."}
     assert get_agent_mode(session, source_id=provider.source_id) == "execute"
     assert set_agent_mode(session, "plan", source_id=provider.source_id) == "plan"
@@ -437,7 +437,7 @@ async def test_agent_mode_provider_injects_user_message_after_external_change(
         input_messages=[Message(role="user", contents=["Plan first."])],
     )
     set_mode_tool = _tool_by_name(first_options["tools"], "mode_set")
-    await set_mode_tool.invoke(arguments={"mode": "execute"})  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    await set_mode_tool.invoke(arguments={"mode": "execute"})  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert "previous_mode_for_notification" not in session.state[provider.source_id]
 
     # Now an external caller (e.g., a /mode slash command) switches the mode back to plan.

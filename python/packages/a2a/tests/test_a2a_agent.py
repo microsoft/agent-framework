@@ -465,7 +465,7 @@ def test_parse_snapshot_contents_replaces_once_across_text_and_data_parts(
     a2a_agent: A2AAgent, *, data_first: bool
 ) -> None:
     from google.protobuf.json_format import ParseDict
-    from google.protobuf.struct_pb2 import Value  # ty: ignore[unresolved-import]
+    from google.protobuf.struct_pb2 import Value  # ty: ignore[missing-module-member]
 
     data_part = Part(data=ParseDict({"choice": "blue"}, Value()))
     parts = [data_part, Part(text=" selected")] if data_first else [Part(text="Selected "), data_part]
@@ -714,7 +714,7 @@ def test_prepare_message_for_a2a_a2a_session_context_id_takes_precedence() -> No
 def test_parse_contents_from_a2a_with_data_part() -> None:
     """Test conversion of A2A data Part."""
     from google.protobuf.json_format import ParseDict
-    from google.protobuf.struct_pb2 import Struct, Value  # ty: ignore[unresolved-import]
+    from google.protobuf.struct_pb2 import Struct, Value  # ty: ignore[missing-module-member]
 
     agent = A2AAgent(client=MagicMock(), http_client=None)
 

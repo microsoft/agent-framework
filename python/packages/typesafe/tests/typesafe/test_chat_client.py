@@ -47,7 +47,7 @@ class _ConnectedMCPTool(MCPTool):
         self.is_connected = True
         self._functions = [function]
 
-    def get_mcp_client(self) -> contextlib.AbstractAsyncContextManager[Any]:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+    def get_mcp_client(self) -> contextlib.AbstractAsyncContextManager[Any]:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
         raise NotImplementedError
 
 
@@ -55,7 +55,7 @@ class StubSystemOneResponse(SystemOneResponse):
     """SystemOneResponse with deterministic request metadata."""
 
     @property
-    def request_id(self) -> str:  # ty: ignore[invalid-property-type-override]
+    def request_id(self) -> str:  # ty: ignore[incompatible-property-override]
         """Return a deterministic request identifier."""
         return "request-123"
 
