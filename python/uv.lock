@@ -941,9 +941,9 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "agent-framework-core", editable = "packages/core" },
-    { name = "hyperlight-sandbox", specifier = ">=0.8.0,<0.10" },
-    { name = "hyperlight-sandbox-backend-wasm", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')", specifier = ">=0.8.0,<0.10" },
-    { name = "hyperlight-sandbox-python-guest", specifier = ">=0.8.0,<0.10" },
+    { name = "hyperlight-sandbox", specifier = ">=0.10.0,<0.11" },
+    { name = "hyperlight-sandbox-backend-wasm", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')", specifier = ">=0.10.0,<0.11" },
+    { name = "hyperlight-sandbox-python-guest", specifier = ">=0.10.0,<0.11" },
 ]
 
 [[package]]
@@ -2865,35 +2865,36 @@ wheels = [
 
 [[package]]
 name = "hyperlight-sandbox"
-version = "0.9.0"
+version = "0.10.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/88/06/3b3e54583ea790bd154dcec18a7eb73394dce50337bff99fb4513991d443/hyperlight_sandbox-0.9.0.tar.gz", hash = "sha256:248320cbdf116c4198d08228a0ada6b7697c3033894878a5c6cd577bce5d53d1", size = 13274, upload-time = "2026-11-06T23:32:21.933Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b1/d9/236a6f2cfd1be9989e1ced7db07b41043dabffd9f213accbf13906dbdd6a/hyperlight_sandbox-0.10.0.tar.gz", hash = "sha256:8d92370f951678c9398d5dd6c5c2b1e7daaeceed73e0e4bee374c8599b4cb273", size = 13443, upload-time = "2026-11-14T01:21:04.073Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a5/b0/f50c1afc6e544f57548bc3ab0ad6868021d2676707b33941c6a20a813bc9/hyperlight_sandbox-0.9.0-py3-none-any.whl", hash = "sha256:b953effd1f0d80385ceda74cd914ae841e03aefa5a30c051f7a85f4fb1c425ec", size = 6772, upload-time = "2026-11-06T23:32:21.05Z" },
+    { url = "https://files.pythonhosted.org/packages/41/d1/4a069882987900309f727a5bf238fb826bd3609c337204effef2e33500ac/hyperlight_sandbox-0.10.0-py3-none-any.whl", hash = "sha256:7c81f7faa0eef863b79e30a34fe1a67ea5a3444d36cfa6508292a2fc0f46ff81", size = 6919, upload-time = "2026-11-14T01:21:03.235Z" },
 ]
 
 [[package]]
 name = "hyperlight-sandbox-backend-wasm"
-version = "0.9.0"
+version = "0.10.0"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a6/94/38e0f2414f4076de55387c1d7ed0e097b38c846e91afdcb315a4cca5e537/hyperlight_sandbox_backend_wasm-0.9.0-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:80507cb8a11f80b1934c75cda940fd1f58afcd9a6f427a235082fd1c7caa4f28", size = 3953959, upload-time = "2026-11-06T23:31:26.811Z" },
-    { url = "https://files.pythonhosted.org/packages/77/98/87cbcda610e239d61672c52aa6d1d02f86eaaf86b7ce7e45a3c8a1248e10/hyperlight_sandbox_backend_wasm-0.9.0-cp311-cp311-win_amd64.whl", hash = "sha256:40493cfab0049726002262287889c0b6ef11ead29d18fb0a888866aff2d59e89", size = 3373392, upload-time = "2026-11-06T23:31:28.448Z" },
-    { url = "https://files.pythonhosted.org/packages/cc/35/aea18ed7534c0de618ceb4c9cd0e013ecd192ccbf08d23bc9e1deea9978e/hyperlight_sandbox_backend_wasm-0.9.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:18f924eda5dc849f2bd7d707c325513d5ea8382fd812c4adc9b3cf81d39d56b9", size = 3946475, upload-time = "2026-11-06T23:31:29.872Z" },
-    { url = "https://files.pythonhosted.org/packages/07/19/4116fd25f398b7f9c5e45fbfba20da2b74ce247bfa2308ceb80c8391cd3b/hyperlight_sandbox_backend_wasm-0.9.0-cp312-cp312-win_amd64.whl", hash = "sha256:d29f49bc1613850cd54cf859fbef875fcd5050926e28b4167e526cc4084714a1", size = 3371812, upload-time = "2026-11-06T23:31:31.511Z" },
-    { url = "https://files.pythonhosted.org/packages/e5/ca/547e777b3bfad3c0023a0069ad4000db6dddf5bd5a3f7d63dfdc09a05e40/hyperlight_sandbox_backend_wasm-0.9.0-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:a565f420761b691e5868a76c4b05a6d90c9c3d709a7cac730c9317db0eead457", size = 3945855, upload-time = "2026-11-06T23:31:33.313Z" },
-    { url = "https://files.pythonhosted.org/packages/46/d0/ecd8b9b1e01ddbcdd57623bf400b83da0e6f6b38abd6caebd253c728a764/hyperlight_sandbox_backend_wasm-0.9.0-cp313-cp313-win_amd64.whl", hash = "sha256:2ef212d9df701890ff02489227bb085eadf42b502cfe279e8fcd2da81b27c79c", size = 3370762, upload-time = "2026-11-06T23:31:35.249Z" },
-    { url = "https://files.pythonhosted.org/packages/f1/61/7418318bb5ceee70ff6df5315b4b562eaf9ad307b18b4d2b5d3cd7b21270/hyperlight_sandbox_backend_wasm-0.9.0-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:8515aa4caff2d656ca3ab46ef22512db5afeb8f5569797e03473710726be9fb5", size = 3945427, upload-time = "2026-11-06T23:31:36.825Z" },
-    { url = "https://files.pythonhosted.org/packages/80/50/a6011d16e37eae24e164d1b48098086a9d99c39f99bcfe72222b7f8f7162/hyperlight_sandbox_backend_wasm-0.9.0-cp314-cp314-win_amd64.whl", hash = "sha256:57de522ba9593eefbf462b20f21b0a7f6d6ef61b4b66e196e3ffc6792c38752a", size = 3371484, upload-time = "2026-11-06T23:31:38.464Z" },
+    { url = "https://files.pythonhosted.org/packages/56/81/6ee87b65dcfcc1434f4f66e7c8b659f994aae17d8d4d9ad55d417af057f3/hyperlight_sandbox_backend_wasm-0.10.0-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:7e2355d568c82b29557f9dd447ded7cd80019ecf027142a646b024256963dd55", size = 4131767, upload-time = "2026-11-14T01:19:55.121Z" },
+    { url = "https://files.pythonhosted.org/packages/49/44/38afb73962b95107297df68f278a17980e60293bcb7910894cca7b315e69/hyperlight_sandbox_backend_wasm-0.10.0-cp311-cp311-win_amd64.whl", hash = "sha256:986f540724989246f4eac07840af35eecfe2480d7703e81fe18b5e5f513a7615", size = 3505527, upload-time = "2026-11-14T01:19:56.803Z" },
+    { url = "https://files.pythonhosted.org/packages/e8/6c/c02eaf409324b27fae61852c8ce9c2436fa665bac14e3ce327b356d7742f/hyperlight_sandbox_backend_wasm-0.10.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:c2e0c8567273ae1a36d8d5081c687d5dfd01eb9e47b18512ce956408114a19ec", size = 4126884, upload-time = "2026-11-14T01:19:59.953Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/d7/2332497c384359e76a1dbbea861f78138143906ab60e27ed1f2aaff5ede3/hyperlight_sandbox_backend_wasm-0.10.0-cp312-cp312-win_amd64.whl", hash = "sha256:63bfb63a67c389651dd5e9f51c8ad76a657348c369df709c8bc1131fd4b2639e", size = 3502019, upload-time = "2026-11-14T01:20:01.439Z" },
+    { url = "https://files.pythonhosted.org/packages/3a/66/11e4b646bb0a9ef897b739825b1e8ef7cc8595bfa5cfdff60eba937de3b6/hyperlight_sandbox_backend_wasm-0.10.0-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:634053a2ccfb893c09fbc9474aec3f67f1da27d4febff30e83b72a498fc74c54", size = 4126346, upload-time = "2026-11-14T01:20:04.401Z" },
+    { url = "https://files.pythonhosted.org/packages/cc/59/1270266a215e07859873f09763968ebde64925a462882c67fbfdc7a87157/hyperlight_sandbox_backend_wasm-0.10.0-cp313-cp313-win_amd64.whl", hash = "sha256:56db008c19638bc2280f952be326722e2d1686de99e493f4eaebf520c2216cea", size = 3500161, upload-time = "2026-11-14T01:20:05.75Z" },
+    { url = "https://files.pythonhosted.org/packages/64/96/1cb6c8630cc529c72fae60b73cebf947bea256d1126d1723fc60fa1761cd/hyperlight_sandbox_backend_wasm-0.10.0-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:2311fc5da253a84e7d731fc728bf03cf6f05aba7922d0340039aea169abcf5a8", size = 4126400, upload-time = "2026-11-14T01:20:08.638Z" },
+    { url = "https://files.pythonhosted.org/packages/09/09/221989c68af0ff2185cb09751f7f2590775673166848b703d991d2d3f43a/hyperlight_sandbox_backend_wasm-0.10.0-cp314-cp314-win_amd64.whl", hash = "sha256:2cc2f90f28790baf66e09ebccc6206fd7ae3c9c8a06f1f7c41bc912f656cc275", size = 3502879, upload-time = "2026-11-14T01:20:09.958Z" },
 ]
 
 [[package]]
 name = "hyperlight-sandbox-python-guest"
-version = "0.9.0"
+version = "0.10.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/8f/e2/eb7725da01cf89083f33107ad9f28e87ce94940c6663a1369539ef222b38/hyperlight_sandbox_python_guest-0.9.0.tar.gz", hash = "sha256:9636369028aa5a062ad7bcc8d2d32c7b2854b72b3bdabbe61e21676c4b2e4c02", size = 21767147, upload-time = "2026-11-06T23:32:09.934Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5d/17/040c775b6c1c2d23a469b835a1d6ee0a269f16f7180a1a7ca2a7d3552acc/hyperlight_sandbox_python_guest-0.9.0-py3-none-any.whl", hash = "sha256:b04070e72c997e9b18e61639bb177d2b0945b3b963277a82bae0d4cb401d9eba", size = 21769679, upload-time = "2026-11-06T23:32:05.935Z" },
+    { url = "https://files.pythonhosted.org/packages/cc/b5/a63a76c75559ead9cb24f6dbcc17fd103d72f5c289e0f97597faded4bc31/hyperlight_sandbox_python_guest-0.10.0-py3-none-macosx_13_0_arm64.whl", hash = "sha256:94e0462dad0f2ba1397eac42f524998f2b1fe75aa5cca43b24cc7d61d692dd22", size = 21701376, upload-time = "2026-11-14T01:20:43.335Z" },
+    { url = "https://files.pythonhosted.org/packages/14/05/50d0da94146fec4858be753837a985ae66ed8407b5bf79a4a77816d5eedc/hyperlight_sandbox_python_guest-0.10.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:677c58dc85dfca1429e9cb0482c639139fe5af63d573d330e29572cf6cc2a529", size = 21810250, upload-time = "2026-11-14T01:20:45.965Z" },
+    { url = "https://files.pythonhosted.org/packages/3c/e4/89c2624444fc7b51d22b87427dddcb0ed61371af332131cbff787d631e90/hyperlight_sandbox_python_guest-0.10.0-py3-none-win_amd64.whl", hash = "sha256:19945bd46e2481b4836d3f89a1aff87434c78b7897d337d61f7c758097ffe326", size = 21810241, upload-time = "2026-11-14T01:20:50.013Z" },
 ]
 
 [[package]]

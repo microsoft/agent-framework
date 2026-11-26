@@ -8,15 +8,49 @@ on:
 permissions: {}
 
 jobs:
-  add_title_prefix:
-    name: "Issue/PR: add title prefix"
-    continue-on-error: true
+  # PR title updates have write access, so guard them with a read-only workflow-file check.
+  check_workflow_changes:
+    name: Check PR workflow changes
+    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+      head_sha: ${{ steps.check.outputs.head_sha }}
+      base_sha: ${{ steps.check.outputs.base_sha }}
+    steps:
+      # Use current trusted helpers, not potentially stale copies on the target branch.
+      - name: Checkout trusted scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          fetch-depth: 1
+          persist-credentials: false
+
+      # Block the PR title job if a file under .github/workflows/ changed or inspection failed.
+      - name: Check changed files
+        id: check
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const { checkPRWorkflowChanges } = require('./.github/scripts/check_pr_workflow_changes.js');
+            await checkPRWorkflowChanges({ github, context, core });
+
+  issue_title_prefix:
+    # Issue title updates do not need the PR workflow-file guard.
+    name: "Issue: add title prefix"
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
       issues: write
-      pull-requests: write
 
     steps:
+      # Load the trusted title-sync helper.
       - name: Checkout scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,8 +60,55 @@ jobs:
 
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         name: "Issue/PR: update title"
+        # Add missing title prefixes for the issue's current labels.
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-token: ${{ github.token }}
           script: |
-            const { updateTitleForAddedLabel } = require('./.github/scripts/title_prefix.js');
-            await updateTitleForAddedLabel({ github, context, core });
+            const { syncTitleFromLabels } = require('./.github/scripts/title_prefix.js');
+            await syncTitleFromLabels({ github, context, core });
+
+  pr_title_prefix:
+    # Only update a PR title after the read-only workflow-file check passes.
+    name: "PR: add title prefix"
+    needs: check_workflow_changes
+    if: github.event_name == 'pull_request_target' && needs.check_workflow_changes.outputs.allowed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # Use current trusted helpers, not potentially stale copies on the target branch.
+      - name: Checkout scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          fetch-depth: 1
+          persist-credentials: false
+
+      # A push after this recheck can still race a write. This job only changes the PR title
+      # and never runs PR code.
+      - name: Verify PR revision is unchanged
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          EXPECTED_HEAD_SHA: ${{ needs.check_workflow_changes.outputs.head_sha }}
+          EXPECTED_BASE_SHA: ${{ needs.check_workflow_changes.outputs.base_sha }}
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const { assertPRRevisionMatches } = require('./.github/scripts/check_pr_workflow_changes.js');
+            await assertPRRevisionMatches({
+              github,
+              context,
+              expectedHeadSha: process.env.EXPECTED_HEAD_SHA,
+              expectedBaseSha: process.env.EXPECTED_BASE_SHA,
+            });
+
+      - name: "PR: update title"
+        # Add missing title prefixes for the PR's current labels.
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const { syncTitleFromLabels } = require('./.github/scripts/title_prefix.js');
+            await syncTitleFromLabels({ github, context, core });

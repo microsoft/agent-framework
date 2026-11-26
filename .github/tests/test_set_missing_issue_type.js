@@ -32,6 +32,8 @@ for (const [title, type] of [
   ['Python: [Feature]: new capability', 'Feature'],
   ['.NET: [Feature]: new capability', 'Feature'],
   [' python: [bug]: broken', 'Bug'],
+  ['.NET: Python: [Bug]: broken', 'Bug'],
+  ['Python: .NET: [Feature]: new capability', 'Feature'],
 ]) {
   it(`sets ${type} for ${title}`, async () => {
     const mocks = createMocks({ title, type: null });
@@ -88,8 +90,7 @@ for (const failingMethod of ['get', 'update']) {
     const calls = [];
     mocks.github.rest.issues.addLabels = async ({ labels }) => {
       await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual(labels, ['triage', 'python']);
-      calls.push('labels completed');
+      calls.push(...labels);
     };
     mocks.github.rest.issues[failingMethod] = async () => {
       calls.push('fallback failed');
@@ -108,40 +109,21 @@ for (const failingMethod of ['get', 'update']) {
       }
     };
     await assert.rejects(runSteps(), /API unavailable/);
-    assert.deepEqual(calls, ['labels completed', 'fallback failed']);
+    assert.deepEqual(calls, ['triage', 'python', 'fallback failed']);
   });
 }
-
-it('starts issue routing only after setting a type', async () => {
-  const step = workflowStep('Start issue routing');
-  assert.match(step, /if: \$\{\{ steps\.issue_type\.outputs\.type != '' \}\}/);
-  const dispatches = [];
-  const github = { rest: { actions: { createWorkflowDispatch: async (params) => { dispatches.push(params); } } } };
-  const context = {
-    repo: { owner: 'microsoft', repo: 'agent-framework' },
-    issue: { number: 123 },
-    payload: { repository: { default_branch: 'main' } },
-  };
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  await new AsyncFunction('github', 'context', stepScript('Start issue routing'))(github, context);
-  assert.deepEqual(dispatches, [{
-    owner: 'microsoft',
-    repo: 'agent-framework',
-    workflow_id: 'issue-routing.lock.yml',
-    ref: 'main',
-    inputs: { issue_number: '123', preview: 'false', automatic: 'true' },
-  }]);
-});
 
 it('sets the type before title prefixes for issues labeled with both languages', async () => {
   // Execute the actual github-script steps of the apply job in workflow order, with API mocks.
   const workflow = readFileSync(path.join(__dirname, '../workflows/label-issues.yml'), 'utf8');
   const names = ['Add labels', 'Set missing issue type', 'Add title prefixes']
     .sort((a, b) => workflow.indexOf(`- name: ${a}\n`) - workflow.indexOf(`- name: ${b}\n`));
-  const issue = { title: '[Bug]: broken', type: null };
+  const issue = { title: '[Bug]: broken', type: null, labels: [] };
   const mocks = createMocks(issue);
   mocks.context.eventName = 'issues';
-  mocks.github.rest.issues.addLabels = async () => {};
+  mocks.github.rest.issues.addLabels = async ({ labels }) => {
+    issue.labels.push(...labels.map((name) => ({ name })));
+  };
   mocks.github.rest.issues.update = async (params) => {
     mocks.updates.push(params);
     if (params.title) issue.title = params.title;
@@ -155,7 +137,7 @@ it('sets the type before title prefixes for issues labeled with both languages',
   for (const name of names) {
     await new AsyncFunction('github', 'context', 'core', 'require', 'process', stepScript(name))(
       mocks.github, mocks.context, { ...mocks.core, setOutput() {} }, requireScript,
-      { env: { LABELS: '["python",".NET"]', ADDED_LABELS: '["python",".NET"]' } },
+      { env: { LABELS: '["triage","python",".NET"]' } },
     );
   }
   assert.ok(mocks.updates.some((update) => update.type === 'Bug'), 'issue type was not set');

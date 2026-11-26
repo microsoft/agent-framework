@@ -8,54 +8,54 @@ on:
 permissions: {}
 
 jobs:
+  # Plan labels without write access or an author-permission lookup.
   plan_labels:
     name: "Issue: plan labels"
-    if: ${{ github.event.action == 'opened' || github.event.action == 'reopened' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      issues: read
     outputs:
       labels: ${{ steps.plan.outputs.labels }}
     steps:
-      - name: Checkout GitHub automation
+      # Use the repository's label-planning helper.
+      - name: Checkout scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: |
-            .github/scripts/check_author_permission.js
-            .github/scripts/issue_labels.js
+          sparse-checkout: .github/scripts/issue_labels.js
           fetch-depth: 1
           persist-credentials: false
 
+      # Plan triage and optional labels from the issue form or text.
       - name: Plan labels
         id: plan
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const { planIssueLabels } = require('./.github/scripts/issue_labels.js');
-            const labels = await planIssueLabels({ github, context, core });
+            const labels = await planIssueLabels({ context });
             core.setOutput('labels', JSON.stringify(labels));
 
+  # Apply the planned labels, infer a missing type, and update the title.
   apply_labels:
     name: "Issue: apply labels and type"
     needs: plan_labels
     runs-on: ubuntu-latest
     permissions:
-      actions: write
       contents: read
       issues: write
     steps:
-      - name: Checkout GitHub automation
+      # Load trusted repository scripts, not issue content.
+      - name: Checkout scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: |
-            .github/scripts/check_author_permission.js
             .github/scripts/issue_labels.js
             .github/scripts/set_missing_issue_type.js
             .github/scripts/title_prefix.js
           fetch-depth: 1
           persist-credentials: false
 
+      # Add triage before optional labels so an optional-label failure does not undo it.
       - name: Add labels
         id: labels
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -64,45 +64,22 @@ jobs:
         with:
           script: |
             const { addIssueLabels } = require('./.github/scripts/issue_labels.js');
-            const added = await addIssueLabels({ github, context, labels: process.env.LABELS });
-            core.setOutput('added', JSON.stringify(added));
+            await addIssueLabels({ github, context, labels: process.env.LABELS });
 
-      # Run after labeling so fallback API failures do not prevent labels, and before title prefixes
-      # because the type is read from a title with at most one language prefix.
+      # Set a missing issue type from the title after labels are applied.
+      # GITHUB_TOKEN type updates do not trigger Issue Routing.
       - name: Set missing issue type
-        id: issue_type
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const setMissingIssueType = require('./.github/scripts/set_missing_issue_type.js');
-            const type = await setMissingIssueType({ github, context, core });
-            core.setOutput('type', type ?? '');
+            await setMissingIssueType({ github, context, core });
 
-      # Labels added with the built-in token do not trigger label-title-prefix.yml, so add prefixes here.
+      # GITHUB_TOKEN label events do not start label-title-prefix.yml.
       - name: Add title prefixes
         if: ${{ !cancelled() && steps.labels.outcome == 'success' }}
-        continue-on-error: true
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          ADDED_LABELS: ${{ steps.labels.outputs.added }}
-        with:
-          script: |
-            const { updateTitleForAddedLabels } = require('./.github/scripts/title_prefix.js');
-            await updateTitleForAddedLabels({ github, context, core, labels: JSON.parse(process.env.ADDED_LABELS) });
-
-      # A type set with the built-in token does not trigger other workflows, so start routing here.
-      - name: Start issue routing
-        if: ${{ steps.issue_type.outputs.type != '' }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            await github.rest.actions.createWorkflowDispatch({
-              ...context.repo,
-              workflow_id: 'issue-routing.lock.yml',
-              ref: context.payload.repository.default_branch,
-              inputs: {
-                issue_number: String(context.issue.number),
-                preview: 'false',
-                automatic: 'true',
-              },
-            });
+            const { syncTitleFromLabels } = require('./.github/scripts/title_prefix.js');
+            await syncTitleFromLabels({ github, context, core });

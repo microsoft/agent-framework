@@ -1,5 +1,10 @@
 # Contributing to Agent Framework
 
+> [!IMPORTANT]
+> We've temporarily disabled opening pull requests and issues in this repository
+> for contributors outside Microsoft. We're working to restore both. For more
+> information, see the [Microsoft Agent Framework repository update](https://devblogs.microsoft.com/agent-framework/microsoft-agent-framework-repository-update/).
+
 You can contribute to Agent Framework with issues and pull requests (PRs). Simply
 filing issues for problems you encounter is a great way to contribute. Contributing
 code is greatly appreciated.
@@ -62,6 +67,12 @@ materially AI-assisted work. Contributors should expect longer wait times for
 reviews.
 
 ### Before Opening a Pull Request
+
+Changes to GitHub Actions workflows under `.github/workflows/` are reserved for
+the repository's maintainer team. Pull requests from external contributors that
+add, modify, delete, or move files in this directory will be closed, even when
+they also include other changes. If you want to suggest a workflow improvement,
+open an issue instead.
 
 Except for trivial changes, create or reuse an issue before starting
 implementation. A trivial change is an obvious correction whose desired result

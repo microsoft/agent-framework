@@ -6,8 +6,8 @@ name: Issue Routing
 run-name: "Issue Routing #${{ inputs.issue_number || github.event.issue.number }}"
 description: Screen issue reports, route Features, and attempt local Bug reproduction without service credentials.
 on:
-  # Route new issues and issues whose type is set later by a person. label-issues.yml sets
-  # types with the built-in token, which does not trigger `typed`, so it starts this workflow itself.
+  # Route new issues and issues whose type is set later by a person. Types set by
+  # label-issues.yml with the built-in token do not trigger `typed`.
   issues:
     types: [opened, typed]
   # Re-run when the reporter replies to a request for details; prepare rechecks this.
@@ -25,7 +25,7 @@ on:
         type: boolean
         default: true
       automatic:
-        description: Apply the same checks as automatic runs (used by label-issues)
+        description: Apply the same checks as automatic runs
         required: false
         type: boolean
         default: false
