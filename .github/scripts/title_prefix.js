@@ -167,7 +167,7 @@ function getCurrentTitle(context) {
   switch (context.eventName) {
     case 'issues':
       return context.payload.issue.title;
-    case 'pull_request_target':
+    case 'pull_request':
       return context.payload.pull_request.title;
     default:
       throw new Error(`Unrecognized eventName: ${context.eventName}`);
@@ -201,7 +201,7 @@ async function setTitle(github, context, title) {
       });
       break;
 
-    case 'pull_request_target':
+    case 'pull_request':
       await github.rest.pulls.update({
         pull_number: context.issue.number,
         owner: context.repo.owner,
@@ -292,7 +292,7 @@ async function syncTitleFromLabels({ github, context, core }) {
         ...context.repo, issue_number: context.issue.number,
       }));
       break;
-    case 'pull_request_target':
+    case 'pull_request':
       ({ data: item } = await github.rest.pulls.get({
         ...context.repo, pull_number: context.issue.number,
       }));
@@ -328,7 +328,7 @@ async function syncBreakingChangeLabelFromTitle({
 }) {
   const pullRequest = context.payload.pull_request;
   if (!pullRequest) {
-    throw new Error('This script must be run from a pull_request_target event.');
+    throw new Error('This script must be run from a pull_request event.');
   }
 
   const title = pullRequest.title || '';

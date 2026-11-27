@@ -4,30 +4,35 @@
 # file with configuration.  For more information, see:
 # https://github.com/actions/labeler
 #
-# This workflow never checks out or runs pull request code. It reads the changed
-# file list and title through the API and uses the built-in token.
+# label-pr-trigger.yml runs on pull_request with a read-only token. When it completes,
+# workflow_run starts this workflow from the default branch, so a pull request cannot change
+# the code that runs with write access. This workflow uses no data or artifacts from the
+# triggering run: it resolves the PR through the API and never checks out or runs PR code.
 
 name: Label pull request
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, edited]
+  workflow_run:
+    workflows: ["Label pull request trigger"]
+    types: [completed]
 
 permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
 
 jobs:
   # Check with read-only permissions before starting any PR-writing job.
   check_workflow_changes:
     name: Check PR workflow changes
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
     outputs:
-      allowed: ${{ steps.check.outputs.allowed }}
-      head_sha: ${{ steps.check.outputs.head_sha }}
-      base_sha: ${{ steps.check.outputs.base_sha }}
+      pull_requests: ${{ steps.check.outputs.pull_requests }}
     steps:
-      # Use current trusted helpers, not potentially stale copies on the target branch.
       - name: Checkout trusted scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,31 +42,37 @@ jobs:
           persist-credentials: false
 
       # Block the labeling job if a file under .github/workflows/ changed or inspection failed.
-      - name: Check changed files
+      - name: Resolve pull requests and check changed files
         id: check
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           github-token: ${{ github.token }}
           script: |
-            const { checkPRWorkflowChanges } = require('./.github/scripts/check_pr_workflow_changes.js');
-            await checkPRWorkflowChanges({ github, context, core });
+            const { inspectWorkflowRunPullRequests } = require('./.github/scripts/pr_label_writer.js');
+            const pullRequests = await inspectWorkflowRunPullRequests({ github, context, core });
+            core.setOutput('pull_requests', JSON.stringify(pullRequests));
 
   add_label:
-    # This job needs write access, so run it only after the trusted-file guard passes.
+    # This job needs write access, so run it only after the read-only guard passes.
+    name: Label pull request
     needs: check_workflow_changes
-    if: needs.check_workflow_changes.outputs.allowed == 'true'
+    if: needs.check_workflow_changes.outputs.pull_requests != '' && needs.check_workflow_changes.outputs.pull_requests != '[]'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.check_workflow_changes.outputs.pull_requests) }}
     permissions:
       contents: read
       pull-requests: write
 
     steps:
-      # Use current trusted helpers, not potentially stale copies on the target branch.
-      - name: Checkout scripts
+      # Load scripts and labeler configuration from the default branch only.
+      - name: Checkout trusted scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
-          sparse-checkout: .github/scripts
+          sparse-checkout: .github
           fetch-depth: 1
           persist-credentials: false
 
@@ -70,15 +81,17 @@ jobs:
       - name: Verify PR revision is unchanged
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          EXPECTED_HEAD_SHA: ${{ needs.check_workflow_changes.outputs.head_sha }}
-          EXPECTED_BASE_SHA: ${{ needs.check_workflow_changes.outputs.base_sha }}
+          PR_NUMBER: ${{ matrix.pr_number }}
+          EXPECTED_HEAD_SHA: ${{ matrix.head_sha }}
+          EXPECTED_BASE_SHA: ${{ matrix.base_sha }}
         with:
           github-token: ${{ github.token }}
           script: |
             const { assertPRRevisionMatches } = require('./.github/scripts/check_pr_workflow_changes.js');
+            const { createPullRequestContext } = require('./.github/scripts/pr_label_writer.js');
             await assertPRRevisionMatches({
               github,
-              context,
+              context: createPullRequestContext(context, { number: Number(process.env.PR_NUMBER) }),
               expectedHeadSha: process.env.EXPECTED_HEAD_SHA,
               expectedBaseSha: process.env.EXPECTED_BASE_SHA,
             });
@@ -87,21 +100,16 @@ jobs:
       - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
         with:
           repo-token: ${{ github.token }}
+          pr-number: ${{ matrix.pr_number }}
 
-      # Mark PRs whose title explicitly declares a breaking change.
-      - name: "PR: add breaking change label from title"
+      # Add the breaking change label from the title, then sync title prefixes from labels.
+      # GITHUB_TOKEN label events do not start label-pr-trigger.yml again.
+      - name: "PR: sync breaking change label and title prefixes"
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ matrix.pr_number }}
         with:
           github-token: ${{ github.token }}
           script: |
-            const { syncBreakingChangeLabelFromTitle } = require('./.github/scripts/title_prefix.js');
-            await syncBreakingChangeLabelFromTitle({ github, context, core });
-
-      # GITHUB_TOKEN label events do not start label-title-prefix.yml.
-      - name: "PR: update title from current labels"
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          github-token: ${{ github.token }}
-          script: |
-            const { syncTitleFromLabels } = require('./.github/scripts/title_prefix.js');
-            await syncTitleFromLabels({ github, context, core });
+            const { syncPullRequestTitle } = require('./.github/scripts/pr_label_writer.js');
+            await syncPullRequestTitle({ github, context, core, pullNumber: Number(process.env.PR_NUMBER) });

@@ -7,6 +7,7 @@ const { it } = require('node:test');
 
 const issueWorkflow = readFileSync(path.join(__dirname, '../workflows/label-issues.yml'), 'utf8');
 const prWorkflow = readFileSync(path.join(__dirname, '../workflows/label-pr.yml'), 'utf8');
+const prTriggerWorkflow = readFileSync(path.join(__dirname, '../workflows/label-pr-trigger.yml'), 'utf8');
 const titleWorkflow = readFileSync(path.join(__dirname, '../workflows/label-title-prefix.yml'), 'utf8');
 const apiWorkflow = readFileSync(path.join(__dirname, '../workflows/python-api-compatibility.yml'), 'utf8');
 const mutationJob = issueWorkflow.slice(issueWorkflow.indexOf('\n  apply_labels:'));
@@ -19,73 +20,66 @@ function issueStepScript(name) {
 }
 
 it('uses only job-scoped repository tokens for issue and PR writes', () => {
-  for (const workflow of [issueWorkflow, prWorkflow, titleWorkflow]) {
+  for (const workflow of [issueWorkflow, prWorkflow, prTriggerWorkflow, titleWorkflow]) {
     assert.match(workflow, /^permissions: \{\}$/m);
     assert.doesNotMatch(workflow, /github-app-token|GH_ACTIONS_PR_WRITE|GH_APP_|id-token:|actions: write/);
     assert.doesNotMatch(workflow, /continue-on-error:/);
-    assert.doesNotMatch(workflow, /pull_request\.head|head\.sha/);
+    assert.doesNotMatch(workflow, /pull_request_target|pull_request\.head|head\.sha/);
   }
   assert.doesNotMatch(issueWorkflow, /check_team_membership|check_author_permission|DEVELOPER_TEAM/);
   assert.doesNotMatch(mutationJob, /pull-requests: write/);
   assert.doesNotMatch(prWorkflow, /issues: write/);
+  assert.doesNotMatch(titleWorkflow, /pull_request|pull-requests: write/);
+});
+
+it('keeps the pull_request trigger read-only and free of outputs', () => {
+  assert.match(prTriggerWorkflow, /^name: Label pull request trigger$/m);
+  assert.match(prTriggerWorkflow, /^  pull_request:\n    types: \[opened, synchronize, reopened, edited, labeled\]$/m);
+  assert.doesNotMatch(prTriggerWorkflow, /permissions:\n\s+\w|: write|uses:|upload-artifact|outputs:|cache/);
+});
+
+it('writes PR labels only from a default-branch workflow_run', () => {
+  assert.match(prWorkflow, /^  workflow_run:\n    workflows: \["Label pull request trigger"\]\n    types: \[completed\]$/m);
+  assert.doesNotMatch(prWorkflow, /^  pull_request:|download-artifact|actions: read|github\.event\.workflow_run\.pull_requests/m);
+  assert.match(prWorkflow,
+    /if: github\.event\.workflow_run\.event == 'pull_request' && github\.event\.workflow_run\.conclusion == 'success'/);
   assert.equal(
     (prWorkflow.match(/ref: \$\{\{ github\.event\.repository\.default_branch \}\}/g) ?? []).length,
     2,
   );
-  assert.doesNotMatch(prWorkflow, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
-});
-
-it('calls title updates directly without granting workflow-dispatch authority', () => {
-  for (const workflow of [mutationJob, prWorkflow]) {
-    assert.match(workflow, /await syncTitleFromLabels\(\{ github, context, core \}\)/);
+  assert.match(prWorkflow, /await inspectWorkflowRunPullRequests\(\{ github, context, core \}\)/);
+  assert.match(prWorkflow, /pr-number: \$\{\{ matrix\.pr_number \}\}/);
+  assert.match(prWorkflow, /await syncPullRequestTitle\(\{ github, context, core, pullNumber: /);
+  assert.match(titleWorkflow, /await syncTitleFromLabels\(\{ github, context, core \}\)/);
+  assert.match(mutationJob, /await syncTitleFromLabels\(\{ github, context, core \}\)/);
+  for (const workflow of [mutationJob, prWorkflow, titleWorkflow]) {
     assert.doesNotMatch(workflow, /createWorkflowDispatch|actions: write/);
   }
-  const issueTitleJob = titleWorkflow.slice(
-    titleWorkflow.indexOf('\n  issue_title_prefix:'),
-    titleWorkflow.indexOf('\n  pr_title_prefix:'),
-  );
-  const prTitleJob = titleWorkflow.slice(titleWorkflow.indexOf('\n  pr_title_prefix:'));
-  for (const job of [issueTitleJob, prTitleJob]) {
-    assert.match(job, /await syncTitleFromLabels\(\{ github, context, core \}\)/);
-  }
-  assert.match(issueTitleJob, /if: github\.event_name == 'issues'/);
-  assert.doesNotMatch(issueTitleJob, /pull-requests: write/);
-  assert.match(prTitleJob, /if: github\.event_name == 'pull_request_target'/);
-  assert.doesNotMatch(prTitleJob, /issues: write/);
 });
 
 it('gates PR write jobs on a separate read-only file check', () => {
-  for (const [workflow, writeJob] of [
-    [prWorkflow, 'add_label'],
-    [titleWorkflow, 'pr_title_prefix'],
-  ]) {
-    const checkJob = workflow
-      .slice(workflow.indexOf('\n  check_workflow_changes:') + 1)
-      .split(/\n  [a-z_]+:/)[0];
-    assert.match(checkJob, /contents: read/);
-    assert.match(checkJob, /pull-requests: read/);
-    assert.doesNotMatch(checkJob, /: write/);
-    assert.match(checkJob, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
-    assert.match(checkJob, /persist-credentials: false/);
-    assert.match(checkJob, /allowed: \$\{\{ steps\.check\.outputs\.allowed \}\}/);
-    assert.match(checkJob, /head_sha: \$\{\{ steps\.check\.outputs\.head_sha \}\}/);
-    assert.match(checkJob, /base_sha: \$\{\{ steps\.check\.outputs\.base_sha \}\}/);
-    assert.match(checkJob, /await checkPRWorkflowChanges\(\{ github, context, core \}\)/);
-    const mutationJob = workflow.slice(workflow.indexOf(`\n  ${writeJob}:`));
-    assert.match(mutationJob, /needs: check_workflow_changes/);
-    assert.match(mutationJob, /if: .*needs\.check_workflow_changes\.outputs\.allowed == 'true'/);
-    assert.match(mutationJob, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
-    assert.match(mutationJob, /await assertPRRevisionMatches\(\{/);
-    const firstMutation = writeJob === 'add_label'
-      ? mutationJob.indexOf('uses: actions/labeler@')
-      : mutationJob.indexOf('name: "PR: update title"');
-    assert.ok(mutationJob.indexOf('Verify PR revision is unchanged') < firstMutation);
-  }
-  const issueJob = titleWorkflow.slice(
-    titleWorkflow.indexOf('\n  issue_title_prefix:'),
-    titleWorkflow.indexOf('\n  pr_title_prefix:'),
-  );
-  assert.doesNotMatch(issueJob, /needs:/);
+  const checkJob = prWorkflow
+    .slice(prWorkflow.indexOf('\n  check_workflow_changes:') + 1)
+    .split(/\n  [a-z_]+:/)[0];
+  assert.match(checkJob, /contents: read/);
+  assert.match(checkJob, /pull-requests: read/);
+  assert.doesNotMatch(checkJob, /: write/);
+  assert.match(checkJob, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
+  assert.match(checkJob, /persist-credentials: false/);
+  assert.match(checkJob, /pull_requests: \$\{\{ steps\.check\.outputs\.pull_requests \}\}/);
+  assert.match(checkJob, /await inspectWorkflowRunPullRequests\(\{ github, context, core \}\)/);
+  assert.match(checkJob, /core\.setOutput\('pull_requests', JSON\.stringify\(pullRequests\)\)/);
+  const writeJob = prWorkflow.slice(prWorkflow.indexOf('\n  add_label:'));
+  assert.match(writeJob, /needs: check_workflow_changes/);
+  assert.match(writeJob,
+    /if: needs\.check_workflow_changes\.outputs\.pull_requests != '' && needs\.check_workflow_changes\.outputs\.pull_requests != '\[\]'/);
+  assert.match(writeJob, /fail-fast: false/);
+  assert.match(writeJob, /include: \$\{\{ fromJSON\(needs\.check_workflow_changes\.outputs\.pull_requests\) \}\}/);
+  assert.match(writeJob, /EXPECTED_HEAD_SHA: \$\{\{ matrix\.head_sha \}\}/);
+  assert.match(writeJob, /EXPECTED_BASE_SHA: \$\{\{ matrix\.base_sha \}\}/);
+  assert.match(writeJob, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
+  assert.match(writeJob, /await assertPRRevisionMatches\(\{/);
+  assert.ok(writeJob.indexOf('Verify PR revision is unchanged') < writeJob.indexOf('uses: actions/labeler@'));
 });
 
 for (const action of ['opened', 'reopened']) {
