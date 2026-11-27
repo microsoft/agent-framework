@@ -250,11 +250,11 @@ def _prepare_key(value: Any, expected_type: str | None) -> str | int:
 
 
 def _normalize_returned_ints(value: Any) -> Any:
-    """Turn PyMongo's ``Int64`` (used for integers that need 64 bits) back into a plain ``int``."""
+    """Convert returned mappings to dicts and BSON ``Int64`` values to plain ints."""
     if isinstance(value, Int64):
         return int(value)
-    if isinstance(value, dict):
-        return {key: _normalize_returned_ints(item) for key, item in cast(dict[Any, Any], value).items()}
+    if isinstance(value, Mapping):
+        return {key: _normalize_returned_ints(item) for key, item in cast(Mapping[Any, Any], value).items()}
     if isinstance(value, list):
         return [_normalize_returned_ints(item) for item in cast(list[Any], value)]
     return value

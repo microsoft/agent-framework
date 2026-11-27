@@ -96,6 +96,9 @@ values. Generated ObjectIds, ordered retrieval, hybrid/full-text search,
 sparse/binary vectors, nested field paths, compressed vectors, and automatic
 schema/index migration are not supported.
 
+BSON 64-bit integers in returned records are converted to plain Python `int` values,
+including inside nested dictionaries and lists.
+
 The core `default` index kind maps to IVF so it does not silently require an
 M30+ tier. Select `hnsw` or `disk_ann` explicitly when those service contracts
 and cluster requirements are appropriate.
