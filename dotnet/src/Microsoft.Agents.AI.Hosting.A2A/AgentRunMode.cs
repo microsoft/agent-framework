@@ -14,7 +14,7 @@ namespace Microsoft.Agents.AI.Hosting.A2A;
 /// an <c>AgentMessage</c> or an <c>AgentTask</c>.
 /// </summary>
 [Experimental(DiagnosticIds.Experiments.AIResponseContinuations)]
-public sealed class AgentRunMode : IEquatable<AgentRunMode>
+internal sealed class AgentRunMode : IEquatable<AgentRunMode>
 {
     private const string MessageValue = "message";
     private const string TaskValue = "task";
