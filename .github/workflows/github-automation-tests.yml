@@ -9,9 +9,16 @@ on:
       - ".github/workflows/python-api-compatibility.yml"
       - ".github/workflows/python-test-coverage.yml"
       - ".github/workflows/github-automation-tests.yml"
-      - ".github/workflows/devflow-fix-ci.yml"
+      - ".github/workflows/label-pr.yml"
+      - ".github/workflows/label-issues.yml"
+      - ".github/workflows/label-title-prefix.yml"
       - ".github/workflows/issue-plan.md"
       - ".github/workflows/issue-plan.lock.yml"
+      - ".github/workflows/issue-routing.md"
+      - ".github/workflows/issue-routing.lock.yml"
+      - ".github/issue-routing-owners.yaml"
+      - "dotnet/agent-framework-dotnet.slnx"
+      - "python/packages/*/pyproject.toml"
       - "python/pyproject.toml"
       - "python/tooling/requirements-api-compatibility.txt"
       - "python/uv.lock"
@@ -25,9 +32,16 @@ on:
       - ".github/workflows/python-api-compatibility.yml"
       - ".github/workflows/python-test-coverage.yml"
       - ".github/workflows/github-automation-tests.yml"
-      - ".github/workflows/devflow-fix-ci.yml"
+      - ".github/workflows/label-pr.yml"
+      - ".github/workflows/label-issues.yml"
+      - ".github/workflows/label-title-prefix.yml"
       - ".github/workflows/issue-plan.md"
       - ".github/workflows/issue-plan.lock.yml"
+      - ".github/workflows/issue-routing.md"
+      - ".github/workflows/issue-routing.lock.yml"
+      - ".github/issue-routing-owners.yaml"
+      - "dotnet/agent-framework-dotnet.slnx"
+      - "python/packages/*/pyproject.toml"
       - "python/pyproject.toml"
       - "python/tooling/requirements-api-compatibility.txt"
       - "python/uv.lock"
@@ -49,12 +63,23 @@ jobs:
         with:
           python-version: "3.13"
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version-file: "python/pyproject.toml"
 
+      - name: Set up pinned routing publisher for integration tests
+        uses: github/gh-aw-actions/setup@221ba4f4319de6b8e809d1a15528b3ae6a818aa5 # v1.0.1
+        with:
+          destination: ${{ runner.temp }}/routing-publisher
+        env:
+          GH_AW_OTLP_ENDPOINTS: "[]"
+          OTEL_EXPORTER_OTLP_ENDPOINT: ""
+          OTEL_EXPORTER_OTLP_HEADERS: ""
+
       - name: Run JavaScript tests
         run: node --test .github/tests/*.js
+        env:
+          GH_AW_TEST_RUNTIME: ${{ runner.temp }}/routing-publisher
 
       - name: Run Python tests
         run: python .github/tests/test_python_check_coverage.py

@@ -1,0 +1,90 @@
+name: Stale pull request lifecycle
+
+on:
+  schedule:
+    - cron: '0 0 * * *'  # Midnight UTC daily
+  workflow_dispatch:
+    inputs:
+      days_threshold:
+        description: 'Days of inactivity for both warning and closing periods'
+        required: false
+        default: '4'
+      dry_run:
+        description: 'Plan and log pull request changes without applying them'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions: {}
+
+concurrency:
+  group: stale-issue-pr-ping
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: "Plan stale pull request changes"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      actions: ${{ steps.plan.outputs.actions }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        run: pip install PyGithub==2.6.0
+
+      - name: Plan stale pull request changes
+        id: plan
+        run: python .github/scripts/stale_pr_ping.py
+        env:
+          STALE_PR_MODE: plan
+          GITHUB_TOKEN: ${{ github.token }}
+          DAYS_THRESHOLD: ${{ github.event.inputs.days_threshold || '4' }}
+
+  apply:
+    name: "Apply stale pull request changes"
+    needs: plan
+    # Apply planned changes even if some pull requests could not be read during planning.
+    # Dry runs stop after the plan job, which logs the planned changes.
+    if: >-
+      ${{ !cancelled() && github.event.inputs.dry_run != 'true'
+      && needs.plan.outputs.actions != '' && needs.plan.outputs.actions != '[]' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        run: pip install PyGithub==2.6.0
+
+      - name: Apply stale pull request changes
+        run: python .github/scripts/stale_pr_ping.py
+        env:
+          STALE_PR_MODE: apply
+          STALE_PR_ACTIONS: ${{ needs.plan.outputs.actions }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DAYS_THRESHOLD: ${{ github.event.inputs.days_threshold || '4' }}

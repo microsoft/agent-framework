@@ -10,9 +10,11 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from ag_ui.core import MessagesSnapshotEvent
 from agent_framework import Content, Message
 
 from agent_framework_ag_ui._message_adapters import (
+    _parse_multimodal_media_part,
     agent_framework_messages_to_agui,
     agent_framework_messages_to_agui_host_history,
     agui_messages_to_agent_framework,
@@ -20,6 +22,7 @@ from agent_framework_ag_ui._message_adapters import (
     extract_text_from_contents,
     normalize_agui_input_messages,
 )
+from agent_framework_ag_ui._snapshot_session import _event_messages_to_snapshot_dicts
 from agent_framework_ag_ui._utils import (
     _AGUI_HOST_PAYLOAD_OMITTED_KEY,
     _AGUI_MCP_TOOL_RESULT_KEY,
@@ -29,6 +32,7 @@ from agent_framework_ag_ui._utils import (
     _host_payload_history_size,
     _mcp_host_history_fields,
     _model_items_for_agui_replay,
+    _project_host_payload_history,
 )
 
 
@@ -1434,6 +1438,122 @@ def test_agui_snapshot_format_reads_base64_value_field():
     assert binary_part["type"] == "binary"
     assert binary_part["mimeType"] == "image/png"
     assert binary_part["data"] == payload
+
+
+@pytest.mark.parametrize(
+    ("binary", "media_type", "source"),
+    [
+        (
+            {"type": "binary", "mimeType": "image/png", "url": "https://example.com/image.png"},
+            "image",
+            {"type": "url", "value": "https://example.com/image.png", "mimeType": "image/png"},
+        ),
+        (
+            {"type": "binary", "mimeType": "audio/wav", "data": "YWJj"},
+            "audio",
+            {"type": "data", "value": "YWJj", "mimeType": "audio/wav"},
+        ),
+        (
+            {"type": "binary", "mimeType": "application/pdf", "id": "file-1"},
+            "document",
+            {"type": "file", "value": "file-1", "mimeType": "application/pdf"},
+        ),
+    ],
+)
+def test_snapshot_projection_preserves_legacy_media(monkeypatch, binary, media_type, source):
+    import agent_framework_ag_ui._utils as utils
+
+    message = {"role": "user", "id": "m1", "content": [{"type": "text", "text": "hello"}, binary]}
+    monkeypatch.setattr(utils, "_AGUI_PROTOCOL_V1", True)
+    projected = _project_host_payload_history([message])
+    assert projected[0]["content"][1]["type"] == media_type
+    assert projected[0]["content"][1]["source"] == source
+    assert agui_messages_to_snapshot_format(projected) == [message]
+    assert message["content"][1] == binary
+
+    monkeypatch.setattr(utils, "_AGUI_PROTOCOL_V1", False)
+    assert _project_host_payload_history([message]) == [message]
+
+
+@pytest.mark.parametrize(
+    ("binary", "media_type", "source"),
+    [
+        (
+            {"type": "binary", "data": "data:image/png;base64,YWJj"},
+            "image",
+            {"type": "data", "value": "YWJj", "mimeType": "image/png"},
+        ),
+        (
+            {"type": "binary", "mimeType": "image/png", "data": "data:image/png;base64,YWJj"},
+            "image",
+            {"type": "data", "value": "YWJj", "mimeType": "image/png"},
+        ),
+        (
+            {"type": "binary", "mimeType": "text/plain", "data": "data:text/plain,hello"},
+            "document",
+            {"type": "url", "value": "data:text/plain,hello", "mimeType": "text/plain"},
+        ),
+    ],
+)
+def test_snapshot_projection_converts_legacy_data_uri(monkeypatch, binary, media_type, source):
+    import agent_framework_ag_ui._utils as utils
+
+    message = {"role": "user", "id": "m1", "content": [binary]}
+    monkeypatch.setattr(utils, "_AGUI_PROTOCOL_V1", True)
+    projected = _project_host_payload_history([message])
+    part = projected[0]["content"][0]
+    assert part["type"] == media_type
+    assert part["source"] == source
+    original = _parse_multimodal_media_part(binary)
+    round_tripped = _parse_multimodal_media_part(part)
+    assert original is not None and round_tripped is not None
+    assert round_tripped.uri == original.uri
+
+
+def test_snapshot_media_round_trips_through_installed_protocol():
+    message = {
+        "role": "user",
+        "id": "m1",
+        "content": [{"type": "binary", "mimeType": "image/png", "url": "https://example.com/image.png"}],
+    }
+    event = MessagesSnapshotEvent.model_validate({"messages": _project_host_payload_history([message])})
+    assert _event_messages_to_snapshot_dicts(list(event.messages)) == [message]
+
+
+@pytest.mark.parametrize(
+    ("media_type", "mime_type", "expected_mime"),
+    [
+        ("image", None, "image/*"),
+        ("image", "application/octet-stream", "application/octet-stream"),
+        ("document", "image/png", "image/png"),
+    ],
+)
+@pytest.mark.parametrize(("source_type", "value"), [("url", "https://example.com/content"), ("data", "AQID")])
+def test_snapshot_projection_preserves_media_kind(
+    monkeypatch, media_type, mime_type, expected_mime, source_type, value
+):
+    import agent_framework_ag_ui._utils as utils
+
+    installed_protocol_v1 = utils._AGUI_PROTOCOL_V1
+    source = {"type": source_type, "value": value}
+    if mime_type:
+        source["mimeType"] = mime_type
+    message = {"role": "user", "id": "m1", "content": [{"type": media_type, "source": source}]}
+    stored = agui_messages_to_snapshot_format([message])
+    monkeypatch.setattr(utils, "_AGUI_PROTOCOL_V1", True)
+    projected = _project_host_payload_history(stored)
+    part = projected[0]["content"][0]
+    assert part["type"] == media_type
+    assert part["source"]["mimeType"] == expected_mime
+    assert agui_messages_to_snapshot_format(projected) == stored
+    if installed_protocol_v1:
+        event = MessagesSnapshotEvent.model_validate({"type": "MESSAGES_SNAPSHOT", "messages": projected})
+        assert _event_messages_to_snapshot_dicts(list(event.messages)) == stored
+
+    monkeypatch.setattr(utils, "_AGUI_PROTOCOL_V1", False)
+    legacy_part = _project_host_payload_history(stored)[0]["content"][0]
+    assert legacy_part["type"] == "binary"
+    assert "_agentFrameworkMediaType" not in legacy_part
 
 
 def test_agui_snapshot_format_base64_value_preferred_over_data():

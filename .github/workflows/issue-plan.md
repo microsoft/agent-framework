@@ -40,12 +40,16 @@ tools:
 safe-outputs:
   report-failure-as-issue: false
   report-failed-jobs: false
-  missing-tool:
+  report-missing-tool:
     create-issue: false
-  missing-data:
+  report-missing-data:
     create-issue: false
   report-incomplete:
     create-issue: false
+  # Do not post the planning comment if the threat check fails.
+  threat-detection:
+    continue-on-error: false
+    report-as-issue: false
   add-comment:
     target: triggering
     max: 1

@@ -7,7 +7,6 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
-using Microsoft.Extensions.Options;
 using Moq;
 using CreateResponseOptions = OpenAI.Responses.CreateResponseOptions;
 
@@ -84,7 +83,7 @@ public class HostedStoredOutputHealthCheckTests
                 },
             });
 
-        var check = BuildCheckFor(agent, new FoundryResponsesOptions { AllowStoredOutputEnabled = true });
+        var check = BuildCheckFor(agent, new FoundryResponsesServerOptions { InferenceStoredOutputAllowed = true });
 
         // Act
         var result = await check.CheckHealthAsync(NewContext(), CancellationToken.None);
@@ -196,14 +195,48 @@ public class HostedStoredOutputHealthCheckTests
         Assert.Contains("foundry-agent", (List<string>)result.Data["storingAgents"]);
     }
 
-    private static HostedStoredOutputHealthCheck BuildCheckFor(AIAgent agent, FoundryResponsesOptions? hostingOptions = null)
+    [Fact]
+    public async Task CheckHealthAsync_ScopedAgentFactory_IsCreatedFromAScopeAsync()
     {
+        // Arrange: the factory resolves a scoped dependency, which fails from the root container when scopes
+        // are validated.
         var services = new ServiceCollection();
-        services.AddSingleton(agent);
-        return new HostedStoredOutputHealthCheck(
-            services.BuildServiceProvider(),
-            Options.Create(hostingOptions ?? new FoundryResponsesOptions()));
+        services.AddScoped(_ => new ScopedDependency());
+        var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        var agentSource = new FoundryHostedAgentSource(
+            sp =>
+            {
+                _ = sp.GetRequiredService<ScopedDependency>();
+                return new ChatClientAgent(
+                    NewSilentChatClient(),
+                    new ChatClientAgentOptions
+                    {
+                        Name = "scoped-agent",
+                        ChatOptions = new ChatOptions
+                        {
+                            RawRepresentationFactory = _ => new CreateResponseOptions { StoredOutputEnabled = true },
+                        },
+                    });
+            },
+            ServiceLifetime.Scoped,
+            provider);
+        var check = new HostedStoredOutputHealthCheck(provider, agentSource, new FoundryResponsesServerOptions());
+
+        // Act
+        var result = await check.CheckHealthAsync(NewContext(), CancellationToken.None);
+
+        // Assert: the agent was resolved and probed rather than failing the readiness probe.
+        Assert.Equal(HealthStatus.Unhealthy, result.Status);
+        Assert.Contains("scoped-agent", (List<string>)result.Data["storingAgents"]);
     }
+
+    private static HostedStoredOutputHealthCheck BuildCheckFor(AIAgent agent, FoundryResponsesServerOptions? hostingOptions = null)
+        => new(
+            new ServiceCollection().BuildServiceProvider(),
+            new FoundryHostedAgentSource(agent),
+            hostingOptions ?? new FoundryResponsesServerOptions());
+
+    private sealed class ScopedDependency;
 
     private static HealthCheckContext NewContext() => new()
     {
