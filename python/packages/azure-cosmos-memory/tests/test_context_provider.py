@@ -389,19 +389,18 @@ class TestInit:
 
     def test_supplied_client_does_not_parse_cadence(self, mock_memory_client: AsyncMock) -> None:
         """Construction-only cadence values are not evaluated for injected clients."""
-
-        class UnconvertibleCadence(int):
-            def __int__(self) -> int:
-                raise AssertionError("cadence should not be inspected")
-
-        with pytest.warns(UserWarning, match="auto_extract=False, processor_config are ignored"):
+        with (
+            patch("agent_framework_azure_cosmos_memory._context_provider.int", create=True) as convert_to_int,
+            pytest.warns(UserWarning, match="auto_extract=False, processor_config are ignored"),
+        ):
             provider = CosmosMemoryContextProvider(
                 memory_client=mock_memory_client,
                 auto_extract=False,
-                processor_config={"FACT_EXTRACTION_EVERY_N": UnconvertibleCadence(2)},
+                processor_config={"FACT_EXTRACTION_EVERY_N": 2},
             )
 
         assert provider.memory_client is mock_memory_client
+        convert_to_int.assert_not_called()
 
 
 # -- before_run tests ----------------------------------------------------------

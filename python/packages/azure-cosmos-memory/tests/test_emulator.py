@@ -25,6 +25,7 @@ import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from agent_framework import Message  # noqa: E402
@@ -338,15 +339,13 @@ class TestEmulatorCustomExtractionPrompt:
         custom_dir = _make_custom_prompts_dir(tmp_path / "prompts", marker)
 
         chat = _FakeChat()
-
-        def _create_emulator_client(**kwargs: Any) -> AsyncCosmosMemoryClient:
-            return _build_emulator_client(monkeypatch, chat)
+        client = _build_emulator_client(monkeypatch, chat)
 
         # Keep the real emulator-backed toolkit client, but let the provider create and own it
         # so its prompts_dir option applies. Foundry calls still use the deterministic fakes.
         monkeypatch.setattr(
             "agent_framework_azure_cosmos_memory._context_provider.AsyncCosmosMemoryClient",
-            _create_emulator_client,
+            MagicMock(return_value=client),
         )
         provider = CosmosMemoryContextProvider(
             cosmos_endpoint=_EMULATOR_ENDPOINT,
