@@ -31,7 +31,7 @@ for (const title of [
   });
 }
 
-for (const eventName of ['issues', 'pull_request_target']) {
+for (const eventName of ['issues', 'pull_request']) {
   it(`updates ${eventName} titles from live labels without duplicate prefixes`, async () => {
     const item = {
       title: '$(touch /tmp/untrusted); ${process.env.GITHUB_TOKEN}',
@@ -113,7 +113,7 @@ function createMocks(title, eventName) {
 }
 
 it('adds prefixes for several new labels in one pull request title update', async () => {
-  const mocks = createMocks('[BREAKING] fix', 'pull_request_target');
+  const mocks = createMocks('[BREAKING] fix', 'pull_request');
   await updateTitleForAddedLabels({ ...mocks, labels: ['python', 'documentation', 'breaking change'] });
   assert.deepEqual(mocks.updates, [{ owner: 'microsoft', repo: 'agent-framework', pull_number: 5, title: 'Python: [BREAKING] fix' }]);
 });
