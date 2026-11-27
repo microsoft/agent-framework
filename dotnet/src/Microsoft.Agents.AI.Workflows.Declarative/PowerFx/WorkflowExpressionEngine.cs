@@ -330,10 +330,7 @@ internal sealed class WorkflowExpressionEngine
 
     private EvaluationResult<FormulaValue> EvaluateScope(ExpressionBase expression)
     {
-        string? expressionText =
-            expression.IsVariableReference ?
-            expression.VariableReference?.ToString() :
-            expression.ExpressionText;
+        string? expressionText = GetExpressionText(expression);
 
         this.ValidateExpression(expressionText);
         ImmutableArray<string> sensitiveReferences = this.GetSensitiveReferences(expression);
@@ -358,14 +355,17 @@ internal sealed class WorkflowExpressionEngine
 
     public void Validate(BotElement element)
     {
-        foreach (ExpressionBase expression in element.DescendantsAndSelf().OfType<ExpressionBase>())
+        foreach (ExpressionBase expression in element.DescendantsAndSelf().OfType<ExpressionBase>().Where(expression => expression.IsExpressionOrVariableReference))
         {
-            if (expression.IsExpression)
-            {
-                this.ValidateExpression(expression.ExpressionText);
-            }
+            this.ValidateExpression(GetExpressionText(expression));
         }
     }
+
+    private static string? GetExpressionText(ExpressionBase expression) =>
+        expression.IsVariableReference ?
+        expression.VariableReference?.ToString() :
+        expression.ExpressionText;
+
 
     private void ValidateExpression(string? expressionText)
     {

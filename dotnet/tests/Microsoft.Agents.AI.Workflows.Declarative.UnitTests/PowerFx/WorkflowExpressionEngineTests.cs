@@ -149,6 +149,27 @@ public class WorkflowExpressionEngineTests : RecalcEngineTest
     }
 
     [Fact]
+    public void ValidateForVariableReferenceOverMaximumLengthThrows()
+    {
+        // Arrange
+        ValueExpression expression = ValueExpression.Variable(PropertyPath.TopicVariable(Variables.StringValue));
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: Variables.StringValue.Length));
+
+        // Act & Assert
+        Assert.Throws<DeclarativeActionException>(() => state.Evaluator.Validate(expression));
+    }
+
+    [Fact]
+    public void ValueExpressionGetValueForNestedGroupsOverParserLimitThrows()
+    {
+        // Arrange
+        string expression = $"{new string('(', 60)}1{new string(')', 60)}";
+
+        // Act & Assert
+        Assert.Throws<InvalidOperationException>(() => this.State.Evaluator.GetValue(ValueExpression.Expression(expression)));
+    }
+
+    [Fact]
     public void ValueExpressionGetValueForWideExpressionEvaluates()
     {
         // Arrange
