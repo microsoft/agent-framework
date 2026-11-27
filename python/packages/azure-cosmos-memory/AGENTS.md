@@ -38,6 +38,8 @@ from agent_framework_azure_cosmos_memory import CosmosMemoryContextProvider
 - Set a stable `user_id` in the provider-scoped state for long-term, cross-session memory:
   `session.state.setdefault(provider.source_id, {})["user_id"] = "user-123"`.
   Without it, memory scopes to the ephemeral session id.
+- A caller-supplied `memory_client` is used as-is: initialize it with `create_memory_store()` or `connect_cosmos()`
+  before entering the provider, which only checks it with `validate_topology()` and never closes it.
 - Background fact extraction runs out-of-band after each turn. Call `provider.flush()` before
   shutdown so in-flight extraction completes before the client closes.
 - See `README.md` for full configuration, authentication, and processor-tuning options.

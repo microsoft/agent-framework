@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import logging
 import os
+import warnings
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypedDict, cast
@@ -121,7 +122,10 @@ class CosmosMemoryContextProvider(ContextProvider):
                 ``DefaultAzureCredential``.
             memory_client: Pre-created AsyncCosmosMemoryClient, used as configured by the caller.
                 Connection settings, credential, auto_extract, processor_config and prompts_dir
-                are ignored when supplied. The caller remains responsible for closing the client.
+                are ignored when supplied (with a warning when set). The caller owns the
+                client's lifecycle: connect it (``connect_cosmos()``) or provision it
+                (``create_memory_store()``) before entering the provider, and close it afterwards.
+                On entry the provider only verifies the client with ``validate_topology()``.
             top_k: Number of memories to retrieve in search.
             min_confidence: Minimum confidence score (0.0-1.0) for retrieved memories.
             memory_types: Types of memories to retrieve. Default: ["fact", "procedural"].
@@ -138,7 +142,7 @@ class CosmosMemoryContextProvider(ContextProvider):
                 ``extract_memories.prompty``) from this directory instead of the toolkit's
                 bundled defaults, letting you customize what the extraction LLM produces. The
                 directory must contain the full template set. Only applied when the provider builds
-                the client; ignored with ``memory_client``.
+                the client; ignored with a warning when ``memory_client`` is supplied.
 
         Raises:
             SettingNotFoundError: If ``cosmos_endpoint``, ``foundry_endpoint``, ``embedding_model``,
@@ -164,6 +168,25 @@ class CosmosMemoryContextProvider(ContextProvider):
         self.context_prompt = context_prompt
         self.auto_extract = auto_extract
         self._prompts_dir = prompts_dir if memory_client is None else None
+        if memory_client is not None:
+            ignored = [
+                name
+                for name, is_set in (
+                    ("auto_extract=False", not auto_extract),
+                    ("processor_config", processor_config is not None),
+                    ("prompts_dir", prompts_dir is not None),
+                )
+                if is_set
+            ]
+            if ignored:
+                verb = "is" if len(ignored) == 1 else "are"
+                warnings.warn(
+                    f"{', '.join(ignored)} {verb} ignored when memory_client is supplied; the provider uses a "
+                    "caller-owned client as configured. Configure the client itself, or omit memory_client "
+                    "to let the provider build it with these options.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
         # Caller-supplied clients retain their own connection, cadence and prompt configuration.
         if memory_client is None:
@@ -306,13 +329,32 @@ class CosmosMemoryContextProvider(ContextProvider):
         pipeline._prompty = PromptyLoader(prompts_dir)  # pyright: ignore[reportPrivateUsage]
 
     async def __aenter__(self) -> Self:
-        """Async context manager entry."""
+        """Async context manager entry.
+
+        A provider-created client is provisioned and connected here. A caller-supplied client is
+        used as-is: the provider only checks with the read-only ``validate_topology()`` that the
+        caller already connected it to existing containers.
+
+        Raises:
+            RuntimeError: If a caller-supplied client is not connected to existing memory containers.
+        """
         if self.memory_client and isinstance(self.memory_client, AbstractAsyncContextManager):
             await self.memory_client.__aenter__()
+        if not self._should_close_client:
+            # create_memory_store() closes and replaces the client's Cosmos connection, so it is
+            # never called on a caller-owned client.
+            try:
+                await self.memory_client.validate_topology()
+            except Exception as exc:
+                raise RuntimeError(
+                    "The supplied memory_client is not connected to existing memory containers. Call "
+                    "`await memory_client.create_memory_store()` (or `connect_cosmos()` for containers you "
+                    f"provisioned) before entering CosmosMemoryContextProvider. Validation failed: {exc}"
+                ) from exc
+            return self
         # The async client cannot create or connect Cosmos containers in __init__ (no running
         # event loop), so ensure the database and memory containers exist and the client is
-        # connected here. create_memory_store() is idempotent (create-if-not-exists), so it is
-        # safe to call for both provider-created and caller-provided clients.
+        # connected here. create_memory_store() is idempotent (create-if-not-exists).
         await self.memory_client.create_memory_store()
         # If a custom prompts directory was supplied, redirect the pipeline's template loader now
         # that the store (and thus the pipeline) can be built.

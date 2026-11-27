@@ -153,6 +153,8 @@ async def emulator_provider(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Co
         memory_types=["fact"],
     )
     try:
+        # The caller owns an injected client, so it provisions the store before entering the provider.
+        await client.create_memory_store()
         await provider.__aenter__()
     except Exception as exc:  # noqa: BLE001 - surface a clear skip for any connectivity/setup failure
         await client.close()
@@ -256,6 +258,7 @@ class TestEmulatorTransparentExtraction:
             memory_types=["fact"],
         )
         try:
+            await client.create_memory_store()
             await provider.__aenter__()
         except Exception as exc:  # noqa: BLE001 - clear skip on any connectivity/setup failure
             await client.close()
