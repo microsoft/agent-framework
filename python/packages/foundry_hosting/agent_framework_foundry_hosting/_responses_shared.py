@@ -656,7 +656,11 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
     ) -> None:
         self._stream = stream
         self._allowed_oauth_consent_origins = allowed_oauth_consent_origins
-        self._usage_details: UsageDetails | None = None
+        # Usage that later replace snapshots must not overwrite: usage restored from a checkpoint
+        # plus usage from closed sources. Open sources hold the usage of one producer each, so
+        # a replace snapshot from one agent replaces only that agent's cumulative usage.
+        self._closed_usage: UsageDetails | None = None
+        self._source_usage: dict[str | None, UsageDetails] = {}
         persisted_usage = _hosted_internal_metadata(stream).get(_HOSTED_PROVIDER_USAGE_KEY)
         if persisted_usage is not None:
             if not isinstance(persisted_usage, Mapping) or any(
@@ -664,7 +668,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 for key, value in cast(Mapping[object, object], persisted_usage).items()
             ):
                 raise RuntimeError("The persisted provider usage is invalid.")
-            self._usage_details = cast(UsageDetails, dict(cast(Mapping[str, int | None], persisted_usage)))
+            self._closed_usage = cast(UsageDetails, dict(cast(Mapping[str, int | None], persisted_usage)))
         self._active_type: str | None = None
         self._active_id: str | None = None
         # message_id of the update that opened the active text item, used to detect a new
@@ -746,29 +750,39 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
     @property
     def usage_details(self) -> UsageDetails | None:
         """Return usage retained with the provider output checkpoint."""
-        return self._usage_details
+        usage = self._closed_usage
+        for source_usage in self._source_usage.values():
+            usage = add_usage_details(usage, source_usage)
+        return usage
 
     @property
     def usage(self) -> ResponseUsage | None:
         """Return accumulated usage in the Responses API schema."""
-        if self._usage_details is None:
+        usage_details = self.usage_details
+        if usage_details is None:
             return None
 
-        input_tokens = int(self._usage_details.get("input_token_count") or 0)
-        output_tokens = int(self._usage_details.get("output_token_count") or 0)
-        total_tokens = self._usage_details.get("total_token_count")
+        input_tokens = int(usage_details.get("input_token_count") or 0)
+        output_tokens = int(usage_details.get("output_token_count") or 0)
+        total_tokens = usage_details.get("total_token_count")
         return ResponseUsage(
             input_tokens=input_tokens,
             input_tokens_details=ResponseUsageInputTokensDetails(
-                cached_tokens=int(self._usage_details.get("cache_read_input_token_count") or 0),
-                cache_write_tokens=int(self._usage_details.get("cache_creation_input_token_count") or 0),
+                cached_tokens=int(usage_details.get("cache_read_input_token_count") or 0),
+                cache_write_tokens=int(usage_details.get("cache_creation_input_token_count") or 0),
             ),
             output_tokens=output_tokens,
             output_tokens_details=ResponseUsageOutputTokensDetails(
-                reasoning_tokens=int(self._usage_details.get("reasoning_output_token_count") or 0)
+                reasoning_tokens=int(usage_details.get("reasoning_output_token_count") or 0)
             ),
             total_tokens=int(total_tokens) if total_tokens is not None else input_tokens + output_tokens,
         )
+
+    def close_usage_source(self, usage_source: str | None) -> None:
+        """Retain a finished producer's usage so its next run's snapshots add to it."""
+        usage = self._source_usage.pop(usage_source, None)
+        if usage is not None:
+            self._closed_usage = add_usage_details(self._closed_usage, usage)
 
     @property
     def oauth_consent_requested(self) -> bool:
@@ -820,6 +834,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         *,
         complete_message: bool = False,
         approval_session_id: str | None = None,
+        usage_source: str | None = None,
     ) -> AsyncGenerator[ResponseStreamEvent]:
         """Process one agent update: note its finish reason, then handle each of its contents.
 
@@ -827,6 +842,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         finish reason cannot be forgotten on one of them. Set ``complete_message`` when the
         update contains a completed message's independent content parts rather than streaming
         deltas; text and refusal parts then retain their original boundaries and citation offsets.
+        ``usage_source`` identifies the producer whose usage a ``replace`` snapshot replaces.
         """
         self.record_finish_reason(update.finish_reason)
         for content in update.contents:
@@ -835,6 +851,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 message_id=update.message_id,
                 start_new_content_part=complete_message,
                 approval_session_id=approval_session_id,
+                usage_source=usage_source,
             ):
                 yield event
 
@@ -845,6 +862,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         *,
         start_new_content_part: bool = False,
         approval_session_id: str | None = None,
+        usage_source: str | None = None,
     ) -> AsyncGenerator[ResponseStreamEvent]:
         """Process a content item, yielding its events.
 
@@ -857,6 +875,8 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             start_new_content_part: Whether text and refusal content start a new independent
                 content part instead of continuing the current streaming occurrence.
             approval_session_id: Native session identity used only to scope stored wire correlation.
+            usage_source: The producer of ``content``. A ``replace`` usage snapshot replaces only
+                the open usage of the same producer, never restored or other producers' usage.
         """
         if _is_refusal_text_content(content) and content.text is not None:
             for event in self._ensure_message_content("refusal", message_id, start_new_part=start_new_content_part):
@@ -1152,8 +1172,9 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             yield builder.emit_done(oauth_item)
 
         elif content.type == "usage":
-            self._usage_details = add_usage_details(
-                None if content.merge_mode == "replace" else self._usage_details, content.usage_details
+            self._source_usage[usage_source] = add_usage_details(
+                None if content.merge_mode == "replace" else self._source_usage.get(usage_source),
+                content.usage_details,
             )
 
         else:

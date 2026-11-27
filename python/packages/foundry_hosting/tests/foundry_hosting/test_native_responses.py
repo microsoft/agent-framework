@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, MutableMapping, Sequence
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import patch
 
 import httpx
@@ -378,6 +378,63 @@ async def test_graph_change_cannot_choose_a_new_unrelated_checkpoint() -> None:
     second = await _post(incompatible, '{"text":"two"}', previous_response_id=first["id"])
     assert second["status"] == "failed"
     assert "graph" in second["error"]["message"]
+
+
+class _UsageFanout(Executor):
+    def __init__(self) -> None:
+        super().__init__("fanout")
+
+    @handler
+    async def start(self, message: str, ctx: WorkflowContext[str]) -> None:
+        await ctx.send_message(message, target_id="a")
+        await ctx.send_message(message, target_id="a")
+        await ctx.send_message(message, target_id="b")
+
+
+class _UsageAgent(Executor):
+    """Streams usage like the function-invocation loop: an increment, then a cumulative run snapshot."""
+
+    def __init__(self, executor_id: str, usage: Sequence[tuple[int, Literal["append", "replace"]]]) -> None:
+        super().__init__(executor_id)
+        self.usage = usage
+
+    @handler
+    async def run(self, message: str, ctx: WorkflowContext[str, AgentResponseUpdate]) -> None:
+        for input_tokens, merge_mode in self.usage:
+            await ctx.yield_output(
+                AgentResponseUpdate(
+                    contents=[
+                        Content.from_usage(
+                            {"input_token_count": input_tokens, "output_token_count": input_tokens // 10},
+                            merge_mode=merge_mode,
+                        )
+                    ],
+                    role="assistant",
+                )
+            )
+            await asyncio.sleep(0)
+        if self.id == "b":
+            await ctx.send_message(message, target_id="a")
+
+
+async def test_workflow_usage_keeps_each_agent_run_when_snapshots_replace() -> None:
+    def build(request: ResponsesRequest) -> Workflow:
+        fanout = _UsageFanout()
+        agent_a = _UsageAgent("a", [(100, "append"), (250, "replace")])
+        agent_b = _UsageAgent("b", [(30, "replace"), (70, "replace")])
+        return (
+            WorkflowBuilder(name="usage", start_executor=fanout)
+            .add_edge(fanout, agent_a)
+            .add_edge(fanout, agent_b)
+            .add_edge(agent_b, agent_a)
+            .build()
+        )
+
+    response = await _post(_server(build, parser=_parse_text), "go")
+
+    assert response["status"] == "completed", response
+    # Agent a runs twice in the fan-out superstep and once more in the next superstep.
+    assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (3 * 250 + 70, 3 * 25 + 7)
 
 
 async def test_generic_pending_replies_are_complete_and_consumed_once() -> None:
