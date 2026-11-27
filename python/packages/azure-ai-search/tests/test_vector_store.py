@@ -873,6 +873,7 @@ def test_preview_gate_checks_actual_sdk_request(version: str) -> None:
         _require_preview_request(request, capabilities=("vector_threshold",))
 
 
+@pytest.mark.filterwarnings("ignore:managed_client=True:DeprecationWarning")
 async def test_owned_and_borrowed_clients(client: Mock) -> None:
     index_client = Mock(spec=SearchIndexClient)
     index_client.get_search_client.return_value = client
@@ -892,6 +893,7 @@ async def test_owned_and_borrowed_clients(client: Mock) -> None:
     client.close.assert_awaited_once()
 
 
+@pytest.mark.filterwarnings("ignore:managed_client=True:DeprecationWarning")
 @pytest.mark.parametrize("managed", [False, True])
 async def test_store_releases_closed_collections_but_retains_open_clients(managed: bool) -> None:
     index_client = Mock(spec=SearchIndexClient)
@@ -933,6 +935,7 @@ async def test_store_releases_closed_collections_but_retains_open_clients(manage
     assert active_ref() is None
 
 
+@pytest.mark.filterwarnings("ignore:managed_client=True:DeprecationWarning")
 @pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
 async def test_store_releases_collection_after_close_error(client: Mock, error: type[BaseException]) -> None:
     index_client = Mock(spec=SearchIndexClient)
@@ -949,6 +952,7 @@ async def test_store_releases_collection_after_close_error(client: Mock, error: 
     index_client.close.assert_not_awaited()
 
 
+@pytest.mark.filterwarnings("ignore:managed_client=True:DeprecationWarning")
 async def test_close_remaining_clients_if_one_close_fails(client: Mock) -> None:
     index_client = Mock(spec=SearchIndexClient)
     other_client = Mock(spec=SearchClient)
@@ -1193,6 +1197,7 @@ def test_constructor_rejects_credential_and_key_before_settings(kind: str) -> No
     settings_loader.assert_not_called()
 
 
+@pytest.mark.filterwarnings("ignore:managed_client=True:DeprecationWarning")
 @pytest.mark.parametrize("kind", ["store", "collection-index", "collection-search", "collection-both"])
 @pytest.mark.parametrize("managed", [False, True])
 async def test_injected_clients_bypass_settings_and_preserve_ownership(
@@ -1275,6 +1280,7 @@ def test_managed_created_clients_do_not_warn(kind: str, client: Mock) -> None:
     assert not any("managed_client=True" in str(warning.message) for warning in caught)
 
 
+@pytest.mark.filterwarnings("ignore:managed_client=True:DeprecationWarning")
 @pytest.mark.parametrize("kind", ["store", "collection-index", "collection-search", "collection-both"])
 @pytest.mark.parametrize("override", ["endpoint", "credential", "api_key", "env_file_path", "env_file_encoding"])
 async def test_injected_clients_ignore_explicit_settings_before_resolution(
