@@ -128,12 +128,12 @@ async def test_keys_are_strict_before_io(collection, pymongo_objects, record_fac
     pymongo_objects[2].find.assert_not_called()
 
 
-async def test_get_returns_plain_ints_for_bson_int64_values(definition_factory, pymongo_objects):
+@pytest.mark.parametrize("big", [2**40, -(2**63), 2**63 - 1])
+async def test_get_returns_plain_ints_for_bson_int64_values(definition_factory, pymongo_objects, big):
     """PyMongo returns integers that need 64 bits as bson Int64; they come back as int and can be written again."""
     collection = AzureDocumentDBCollection(
         dict, definition=definition_factory(key_type="int"), collection=pymongo_objects[2]
     )
-    big = 2**40
     pymongo_objects[2].find.return_value = AsyncCursor([
         {
             "_id": Int64(big),
