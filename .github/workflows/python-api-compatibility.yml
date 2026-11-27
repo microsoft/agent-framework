@@ -53,6 +53,8 @@ jobs:
         env:
           BREAKING_CHANGE_ACKNOWLEDGED: ${{ steps.breaking_change.outputs.acknowledged }}
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # The repository can be private, so git needs the read-only token to read PR refs.
+          GIT_READ_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           UV_NO_CONFIG: "1"
         shell: bash
@@ -68,8 +70,15 @@ jobs:
             exit 0
           }
 
+          git_auth=(
+            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(
+              printf 'x-access-token:%s' "$GIT_READ_TOKEN" | base64 -w0
+            )"
+          )
+          unset GIT_READ_TOKEN
+
           set +e
-          git ls-remote \
+          git "${git_auth[@]}" ls-remote \
             --exit-code \
             --refs \
             "https://github.com/$GITHUB_REPOSITORY.git" \
@@ -84,12 +93,14 @@ jobs:
             exit "$ref_status"
           fi
 
-          git -C "$GITHUB_WORKSPACE" fetch \
+          git "${git_auth[@]}" -C "$GITHUB_WORKSPACE" fetch \
             --no-tags \
             --no-recurse-submodules \
             --depth=2 \
             "https://github.com/$GITHUB_REPOSITORY.git" \
             "refs/pull/$PR_NUMBER/merge"
+
+          unset git_auth
 
           MERGE_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse --verify 'FETCH_HEAD^{commit}')"
           BASE_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse "$MERGE_SHA^1")"
