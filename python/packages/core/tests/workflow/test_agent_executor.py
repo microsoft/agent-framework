@@ -15,6 +15,8 @@ from agent_framework import (
     Content,
     Message,
     ResponseStream,
+    SupportsAgentRun,
+    UsageDetails,
     WorkflowBuilder,
     WorkflowEvent,
     WorkflowRunState,
@@ -150,6 +152,71 @@ async def test_agent_executor_streaming_finalizes_stream_and_runs_result_hooks()
 
     assert output_events
     assert agent.result_hook_called
+
+
+class _ReplaceUsageAgent(BaseAgent):
+    """Agent that streams each run's usage as one ``replace`` snapshot, which restarts per run."""
+
+    def __init__(self, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.call_count = 0
+
+    def run(  # type: ignore[override]
+        self,
+        messages: AgentRunInputs | None = None,
+        *,
+        stream: bool = False,
+        session: AgentSession | None = None,
+        **kwargs: Any,
+    ) -> ResponseStream[AgentResponseUpdate, AgentResponse[Any]]:
+        self.call_count += 1
+        usage: UsageDetails = {"input_token_count": 10 * self.call_count, "output_token_count": self.call_count}
+
+        async def _stream() -> AsyncIterable[AgentResponseUpdate]:
+            yield AgentResponseUpdate(contents=[Content.from_text(text=f"run {self.call_count}")], role="assistant")
+            yield AgentResponseUpdate(contents=[Content.from_usage(usage, merge_mode="replace")])
+
+        return ResponseStream(_stream(), finalizer=AgentResponse.from_updates)
+
+
+class _RunsAgentTwiceExecutor(AgentExecutor):
+    """Runs its agent twice per invocation, like handoff autonomous mode."""
+
+    def __init__(self, agent: SupportsAgentRun, **kwargs: Any) -> None:
+        super().__init__(agent, **kwargs)
+        self.response_usage: list[Any] = []
+
+    async def _run_agent_streaming(self, ctx: Any, *, messages: list[Message] | None = None) -> AgentResponse | None:
+        responses = [await super()._run_agent_streaming(ctx, messages=messages) for _ in range(2)]
+        self.response_usage.extend(response.usage_details for response in responses if response is not None)
+        return responses[-1]
+
+
+async def test_agent_executor_streaming_keeps_earlier_run_usage_within_one_invocation() -> None:
+    executor = _RunsAgentTwiceExecutor(_ReplaceUsageAgent(id="usage_agent", name="UsageAgent"), id="usage_exec")
+    workflow = WorkflowBuilder(start_executor=executor).build()
+
+    usage: list[Any] = []
+    for _ in range(2):
+        async for event in workflow.run("go", stream=True):
+            if event.type == "output" and isinstance(event.data, AgentResponseUpdate):
+                usage.extend(c.usage_details for c in event.data.contents if c.type == "usage")
+
+    assert usage == [
+        {"input_token_count": 10, "output_token_count": 1},
+        # The second run's snapshot includes the first run of the same invocation.
+        {"input_token_count": 30, "output_token_count": 3},
+        # A new invocation starts again from its own first run.
+        {"input_token_count": 30, "output_token_count": 3},
+        {"input_token_count": 70, "output_token_count": 7},
+    ]
+    # Responses sent downstream keep each run's own usage.
+    assert executor.response_usage == [
+        {"input_token_count": 10, "output_token_count": 1},
+        {"input_token_count": 20, "output_token_count": 2},
+        {"input_token_count": 30, "output_token_count": 3},
+        {"input_token_count": 40, "output_token_count": 4},
+    ]
 
 
 async def test_agent_executor_checkpoint_stores_and_restores_state() -> None:

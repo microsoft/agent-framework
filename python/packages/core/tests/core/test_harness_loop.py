@@ -30,6 +30,7 @@ from agent_framework import (
     ResponseStream,
     TodoItem,
     TodoProvider,
+    UsageDetails,
     background_tasks_running,
     background_tasks_running_message,
     set_agent_mode,
@@ -1317,6 +1318,39 @@ async def test_streaming_reyields_updates_and_final_is_last_iteration() -> None:
     assert "second" in final.text
     assert "first" not in final.text
     assert client.call_count == 2
+
+
+class _ReplaceUsageChatClient(RecordingChatClient):
+    """Streams each call's usage as one native ``replace`` snapshot, as Bedrock, Gemini or Ollama do."""
+
+    def _stream(
+        self, messages: Sequence[Message], conversation_id: str | None = None
+    ) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+        async def _gen() -> AsyncIterable[ChatResponseUpdate]:
+            self.call_count += 1
+            yield ChatResponseUpdate(contents=[Content.from_text(self._next_text(messages))], role="assistant")
+            usage: UsageDetails = {"input_token_count": 10 * self.call_count, "output_token_count": self.call_count}
+            yield ChatResponseUpdate(contents=[Content.from_usage(usage, merge_mode="replace")], finish_reason="stop")
+
+        return ResponseStream(_gen(), finalizer=ChatResponse.from_updates)
+
+
+async def test_streaming_keeps_earlier_iteration_usage_when_snapshots_replace() -> None:
+    client = _ReplaceUsageChatClient(texts=["first", "second"])
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(always_continue, max_iterations=2)])
+
+    stream = agent.run("go", stream=True)
+    updates = [update async for update in stream]
+    final = await stream.get_final_response()
+
+    usage = [(c.merge_mode, c.usage_details) for u in updates for c in u.contents if c.type == "usage"]
+    assert usage == [
+        ("replace", {"input_token_count": 10, "output_token_count": 1}),
+        ("replace", {"input_token_count": 30, "output_token_count": 3}),
+    ]
+    assert AgentResponse.from_updates(updates).usage_details == {"input_token_count": 30, "output_token_count": 3}
+    # The finalized response is still the last iteration's own response.
+    assert final.usage_details == {"input_token_count": 20, "output_token_count": 2}
 
 
 async def test_streaming_injects_nudge_messages_as_user_updates() -> None:
