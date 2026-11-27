@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
@@ -160,16 +160,33 @@ async def test_get_returns_plain_ints_for_bson_int64_values(definition_factory, 
 
 
 @pytest.mark.parametrize("operation", ["get", "search"])
-async def test_raw_bson_documents_return_plain_nested_ints_for_read_and_upsert(definition_factory, operation):
+@pytest.mark.parametrize("source", ["client", "database", "collection"])
+async def test_raw_bson_documents_return_plain_nested_ints_for_read_and_upsert(
+    definition_factory: Callable[..., VectorStoreCollectionDefinition], operation: str, source: str
+) -> None:
     codec_options = CodecOptions(document_class=RawBSONDocument)
-    async with AsyncMongoClient("mongodb://localhost:27017", connect=False) as client:
-        mongo_collection = client.get_database("test_database", codec_options=codec_options).get_collection("documents")
+    client: AsyncMongoClient[RawBSONDocument] = AsyncMongoClient(
+        "mongodb://localhost:27017", connect=False, document_class=RawBSONDocument
+    )
+    async with client:
+        database = client.get_database("test_database", codec_options=codec_options)
         definition = definition_factory(key_type="int")
         definition = VectorStoreCollectionDefinition(
             [*definition.fields, VectorStoreField("data", name="attributes", type_="dict")],
             collection_name="documents",
         )
-        collection = AzureDocumentDBCollection(dict, definition=definition, collection=mongo_collection)
+        if source == "client":
+            collection = AzureDocumentDBCollection(
+                dict, definition=definition, client=client, database_name="test_database"
+            )
+        elif source == "database":
+            collection = AzureDocumentDBCollection(dict, definition=definition, database=database)
+        else:
+            collection = AzureDocumentDBCollection(
+                dict, definition=definition, collection=database.get_collection("documents")
+            )
+        mongo_collection = collection.collection
+        assert mongo_collection.codec_options.document_class is RawBSONDocument
         big, minimum, maximum = 2**40, -(2**63), 2**63 - 1
         document = {
             "_id": big,

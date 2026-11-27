@@ -33,6 +33,7 @@ from agent_framework.exceptions import IntegrationException, IntegrationInvalidR
 from bson import BSON
 from bson.errors import InvalidDocument
 from bson.int64 import Int64
+from bson.raw_bson import RawBSONDocument
 from pymongo import AsyncMongoClient, ReplaceOne
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.asynchronous.database import AsyncDatabase
@@ -43,9 +44,9 @@ KeyT = TypeVar("KeyT", default=Any)
 ModelT = TypeVar("ModelT", default=Any)
 
 _Document = dict[str, Any]
-_ClientType = AsyncMongoClient[_Document]
-_DatabaseType = AsyncDatabase[_Document]
-_CollectionType = AsyncCollection[_Document]
+_ClientType = AsyncMongoClient[_Document] | AsyncMongoClient[RawBSONDocument]
+_DatabaseType = AsyncDatabase[_Document] | AsyncDatabase[RawBSONDocument]
+_CollectionType = AsyncCollection[_Document] | AsyncCollection[RawBSONDocument]
 
 _MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
 _MAX_ID_BYTES = 2 * 1024
@@ -937,7 +938,8 @@ class AzureDocumentDBCollection(
         try:
             for start in range(0, len(documents), _MAX_WRITES_PER_BATCH):
                 batch = documents[start : start + _MAX_WRITES_PER_BATCH]
-                await self.collection.bulk_write(
+                # PyMongo accepts dict replacements even when the collection decodes raw documents.
+                await cast(AsyncCollection[_Document], self.collection).bulk_write(
                     [ReplaceOne({"_id": document["_id"]}, document, upsert=True) for document in batch],
                     ordered=True,
                 )
@@ -959,7 +961,7 @@ class AzureDocumentDBCollection(
         order_by: Mapping[str, bool] | None = None,
         include_vectors: bool = False,
         operation_options: Mapping[str, Any] | None = None,
-    ) -> Sequence[_Document]:
+    ) -> Sequence[Mapping[str, Any]]:
         _validate_operation_options(operation_options)
         self._client.ensure_open()
         if order_by:
@@ -974,7 +976,7 @@ class AzureDocumentDBCollection(
         prepared_keys = [_prepare_key(key, self.definition.key_field.type_) for key in keys]
         if not prepared_keys:
             return []
-        documents: list[_Document] = []
+        documents: list[Mapping[str, Any]] = []
         for start in range(0, len(prepared_keys), _KEY_BATCH_SIZE):
             cursor = self.collection.find(
                 {"_id": {"$in": prepared_keys[start : start + _KEY_BATCH_SIZE]}},
