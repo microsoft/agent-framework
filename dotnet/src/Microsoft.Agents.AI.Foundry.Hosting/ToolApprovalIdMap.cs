@@ -19,8 +19,8 @@ namespace Microsoft.Agents.AI.Foundry.Hosting;
 /// Because this mapping lives in the session state bag, it is serialized as part of the
 /// <see cref="AgentSession"/> by the active <c>AgentSessionStore</c> — there is no separate
 /// approval store. Consequently, partitioning the persisted session per agent and per user
-/// (see <c>FileSystemAgentSessionStore</c>) automatically isolates pending tool approvals
-/// per tenant as well: one user can never resolve another user's saved approval request.
+/// automatically isolates pending tool approvals per tenant as well: one user can never resolve
+/// another user's saved approval request.
 /// </remarks>
 internal static class ToolApprovalIdMap
 {
@@ -55,12 +55,8 @@ internal static class ToolApprovalIdMap
     {
         ArgumentNullException.ThrowIfNull(afRequestId);
 
-#if NET10_0_OR_GREATER
         Span<byte> hash = stackalloc byte[32];
         SHA256.HashData(Encoding.UTF8.GetBytes(afRequestId), hash);
-#else
-        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(afRequestId));
-#endif
         // 25 bytes = 50 hex chars (matches SDK body length 50).
         return "mcpr_" + Convert.ToHexString(hash).AsSpan(0, 50).ToString();
     }
