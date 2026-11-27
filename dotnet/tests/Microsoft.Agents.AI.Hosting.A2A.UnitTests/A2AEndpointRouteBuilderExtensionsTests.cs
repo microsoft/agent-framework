@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -25,6 +26,96 @@ namespace Microsoft.Agents.AI.Hosting.A2A.UnitTests;
 /// </summary>
 public sealed class A2AEndpointRouteBuilderExtensionsTests
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task MapA2A_DefaultHandler_SendsMessagesWithoutResolvingTaskStoreAsync(bool jsonRpc, bool streaming)
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var chatClient = new Mock<IChatClient>();
+        chatClient.Setup(c => c.GetStreamingResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions?>(), It.IsAny<CancellationToken>()))
+            .Returns(new[] { new ChatResponseUpdate(ChatRole.Assistant, "Reply") }.ToAsyncEnumerable());
+        await using var app = await CreateMessageOnlyTestHostAsync(chatClient.Object, cts.Token);
+        using var client = app.GetTestClient();
+        const string ContextId = "conversation-id";
+        var request = new SendMessageRequest
+        {
+            Message = new Message { MessageId = "request", ContextId = ContextId, Role = Role.User, Parts = [Part.FromText("Hello")] }
+        };
+
+        // Act
+        using var response = await SendMessageTestRequestAsync(client, jsonRpc, streaming, request, cts.Token);
+        string body = await response.Content.ReadAsStringAsync(cts.Token);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(streaming ? "text/event-stream" : jsonRpc ? "application/json" : "application/a2a+json",
+            response.Content.Headers.ContentType?.MediaType);
+        string result = streaming
+            ? Assert.Single(body.Split('\n'), line => line.StartsWith("data:", StringComparison.Ordinal))[5..].Trim()
+            : body;
+        using var document = JsonDocument.Parse(result);
+        JsonElement payload = jsonRpc ? document.RootElement.GetProperty("result") : document.RootElement;
+        JsonElement message = payload.GetProperty("message");
+        Assert.Equal(ContextId, message.GetProperty("contextId").GetString());
+        Assert.Equal("Reply", Assert.Single(message.GetProperty("parts").EnumerateArray()).GetProperty("text").GetString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MapA2A_DefaultHandler_RejectsTaskOperationsBeforeInvokingAgentAsync(bool jsonRpc)
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var chatClient = new Mock<IChatClient>();
+        await using var app = await CreateMessageOnlyTestHostAsync(chatClient.Object, cts.Token);
+        using var client = app.GetTestClient();
+        const string TaskId = "task-id";
+        var task = new { id = TaskId };
+        (string Method, HttpMethod Verb, string Path, object Parameters)[] taskOperations =
+        [
+            ("GetTask", HttpMethod.Get, $"/a2a/tasks/{TaskId}", task),
+            ("ListTasks", HttpMethod.Get, "/a2a/tasks", new { pageSize = 10 }),
+            ("CancelTask", HttpMethod.Post, $"/a2a/tasks/{TaskId}:cancel", task),
+            ("SubscribeToTask", HttpMethod.Post, $"/a2a/tasks/{TaskId}:subscribe", task),
+        ];
+        var send = new SendMessageRequest
+        {
+            Message = new Message { MessageId = "request", TaskId = TaskId, Role = Role.User, Parts = [Part.FromText("Hello")] }
+        };
+
+        // Act and assert: both bindings reject task endpoints and task references as protocol errors.
+        foreach (var (method, verb, path, parameters) in taskOperations)
+        {
+            using var request = new HttpRequestMessage(jsonRpc ? HttpMethod.Post : verb, new Uri(jsonRpc ? "/a2a" : path, UriKind.Relative));
+            if (jsonRpc)
+            {
+                request.Content = CreateJsonRpcContent(method, parameters);
+            }
+
+            using var response = await client.SendAsync(request, cts.Token);
+            await AssertUnsupportedTaskOperationAsync(response, jsonRpc, cts.Token);
+        }
+
+        using var sendResponse = await SendMessageTestRequestAsync(client, jsonRpc, streaming: false, send, cts.Token);
+        await AssertUnsupportedTaskOperationAsync(sendResponse, jsonRpc, cts.Token);
+        using var streamResponse = await SendMessageTestRequestAsync(client, jsonRpc, streaming: true, send, cts.Token);
+        await AssertUnsupportedTaskOperationAsync(streamResponse, jsonRpc, cts.Token);
+
+        send.Message.TaskId = null;
+        send.Message.ReferenceTaskIds = [TaskId];
+        using var referenceResponse = await SendMessageTestRequestAsync(client, jsonRpc, streaming: false, send, cts.Token);
+        await AssertUnsupportedTaskOperationAsync(referenceResponse, jsonRpc, cts.Token);
+        chatClient.Verify(c => c.GetStreamingResponseAsync(
+            It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions?>(), It.IsAny<CancellationToken>()), Times.Never);
+        chatClient.Verify(c => c.GetResponseAsync(
+            It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions?>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Theory]
     [InlineData(false, false, false)]
     [InlineData(true, false, false)]
@@ -727,23 +818,66 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         return (app, handler);
     }
 
-    private static async Task<HttpResponseMessage> SendServerOptionsTestRequestAsync(
+    private static async Task<WebApplication> CreateMessageOnlyTestHostAsync(IChatClient chatClient, CancellationToken cancellationToken)
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        var agent = chatClient.AsAIAgent(name: "message-only");
+        builder.Services.AddKeyedSingleton<ITaskStore>(agent.Name, (_, _) =>
+            throw new InvalidOperationException("The message-only server must not resolve a task store."));
+        builder.AddA2AServer(agent);
+        var app = builder.Build();
+        app.MapA2AHttpJson(agent, "/a2a");
+        app.MapA2AJsonRpc(agent, "/a2a");
+        await app.StartAsync(cancellationToken);
+        return app;
+    }
+
+    private static async Task AssertUnsupportedTaskOperationAsync(HttpResponseMessage response, bool jsonRpc, CancellationToken cancellationToken)
+    {
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        JsonElement error = document.RootElement.GetProperty("error");
+        if (jsonRpc)
+        {
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal((int)A2AErrorCode.UnsupportedOperation, error.GetProperty("code").GetInt32());
+        }
+        else
+        {
+            Assert.False(response.IsSuccessStatusCode);
+            Assert.Contains(error.GetProperty("details").EnumerateArray(), detail =>
+                string.Equals(detail.GetProperty("reason").GetString(), "UNSUPPORTED_OPERATION", StringComparison.Ordinal));
+        }
+    }
+
+    private static Task<HttpResponseMessage> SendServerOptionsTestRequestAsync(
         HttpClient client, bool jsonRpc, bool streaming, Part part, CancellationToken cancellationToken)
     {
         var request = new SendMessageRequest
         {
             Message = new Message { MessageId = "request", Role = Role.User, Parts = [part] }
         };
-        string json = jsonRpc
-            ? JsonSerializer.Serialize(new JsonRpcRequest
-            {
-                Id = "request",
-                Method = streaming ? "SendStreamingMessage" : "SendMessage",
-                Params = JsonSerializer.SerializeToElement(request, A2AJsonUtilities.DefaultOptions)
-            }, A2AJsonUtilities.DefaultOptions)
-            : JsonSerializer.Serialize(request, A2AJsonUtilities.DefaultOptions);
-        using var content = new StringContent(json, Encoding.UTF8, "application/json");
+        return SendMessageTestRequestAsync(client, jsonRpc, streaming, request, cancellationToken);
+    }
+
+    private static async Task<HttpResponseMessage> SendMessageTestRequestAsync(
+        HttpClient client, bool jsonRpc, bool streaming, SendMessageRequest request, CancellationToken cancellationToken)
+    {
+        using var content = jsonRpc
+            ? CreateJsonRpcContent(streaming ? "SendStreamingMessage" : "SendMessage", request)
+            : new StringContent(JsonSerializer.Serialize(request, A2AJsonUtilities.DefaultOptions), Encoding.UTF8, "application/json");
         var uri = new Uri(jsonRpc ? "/a2a" : streaming ? "/a2a/message:stream" : "/a2a/message:send", UriKind.Relative);
         return await client.PostAsync(uri, content, cancellationToken);
+    }
+
+    private static StringContent CreateJsonRpcContent(string method, object parameters)
+    {
+        string json = JsonSerializer.Serialize(new JsonRpcRequest
+        {
+            Id = "request",
+            Method = method,
+            Params = JsonSerializer.SerializeToElement(parameters, A2AJsonUtilities.DefaultOptions)
+        }, A2AJsonUtilities.DefaultOptions);
+        return new StringContent(json, Encoding.UTF8, "application/json");
     }
 }

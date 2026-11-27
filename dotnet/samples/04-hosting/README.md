@@ -7,7 +7,7 @@ The .NET hosting packages expose agents through several protocols. Authenticatio
 | Hosting surface | Endpoint access | Caller-scoped resources |
 | --- | --- | --- |
 | AG-UI | Protect the endpoints returned by `MapAGUIServer`. | Persisted agent sessions, including continuation and approval state. Without a session store, sessions are ephemeral. |
-| A2A | Protect both HTTP+JSON and JSON-RPC endpoints when both are exposed. | Sessions and tasks. The built-in task store retains tasks even when session persistence is disabled. |
+| A2A | Protect both HTTP+JSON and JSON-RPC endpoints when both are exposed. | Agent sessions by default. Tasks are only supported with a custom A2A handler. |
 | OpenAI Responses / Conversations | Protect every mapped Responses and Conversations route group. | Responses, conversations, conversation listings, and configured agent sessions. Response/conversation storage does not depend on explicitly registering an `AgentSessionStore`. The mapping does not wrap a configured agent session store; register it with an isolation-enabled helper or wrap it explicitly. |
 | OpenAI Chat Completions | Protect the endpoints returned by `MapOpenAIChatCompletions`. | This adapter does not itself persist conversations across requests. Any additional application-owned state needs its own isolation. |
 | Core Hosting / AzureStorage | These libraries do not expose HTTP endpoints. The host owns access control. | Session-store helpers can wrap stores with caller isolation; storage credentials alone do not identify the caller. |
@@ -74,7 +74,7 @@ Custom providers can resolve trusted identity without ASP.NET Core claims or `IH
 
 ### Understand store defaults
 
-The built-in AG-UI and A2A wiring adds isolation decorators where absent. With a provider registered, the added decorators require an isolation key. Without a provider, they allow unscoped access; that shared mode is not appropriate for retained data belonging to different callers. A2A also wraps its task store, independently of session persistence.
+The built-in AG-UI and A2A handlers add session store isolation decorators where absent. With a provider registered, the added decorators require an isolation key. Without a provider, they allow unscoped access; that shared mode is not appropriate for retained data belonging to different callers. For a custom A2A handler, the server applies the same isolation to the task store; the handler is responsible for any other state it manages.
 
 OpenAI Responses/Conversations use the registered provider to scope their own storage and lookup operations. This protection is needed even if no agent session store is configured. Unlike the AG-UI and A2A wiring, the Responses mapping does not add an isolation decorator to a configured agent session store. Register that store with one of the isolation-enabled helpers below, or wrap it in `IsolationKeyScopedAgentSessionStore`, so session and approval state is also scoped to the caller; a store registered directly as a keyed `AgentSessionStore` is used as-is.
 
