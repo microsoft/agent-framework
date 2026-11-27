@@ -111,7 +111,8 @@ jobs:
 
           PR_SOURCE="$RUNNER_TEMP/pr-source"
           mkdir "$PR_SOURCE"
-          git -C "$GITHUB_WORKSPACE" archive "$MERGE_SHA" python |
+          # The API check needs no LFS assets; keep pointer files instead of downloading them.
+          GIT_LFS_SKIP_SMUDGE=1 git -C "$GITHUB_WORKSPACE" archive "$MERGE_SHA" python |
             tar -x -C "$PR_SOURCE"
           if [[ -n "$(find "$PR_SOURCE/python" -type l -print -quit)" ]]; then
             echo "Refusing to analyze pull request source containing symbolic links." >&2
