@@ -132,6 +132,35 @@ class _Review(Executor):
         await ctx.yield_output(f"{request}:{response}")
 
 
+class _ContentReplies(Executor):
+    def __init__(self, observed: list[tuple[str, Any]]) -> None:
+        super().__init__("content_replies")
+        self.observed = observed
+
+    @handler
+    async def start(self, message: str, ctx: WorkflowContext[str, Any]) -> None:
+        await ctx.request_info("attachments", list[Content], request_id="attachments")
+        await ctx.request_info("text", str, request_id="text")
+        await ctx.request_info("single", Content, request_id="single")
+
+    @response_handler
+    async def resume_attachments(
+        self, request: str, response: list[Content], ctx: WorkflowContext[str, str]
+    ) -> None:
+        self.observed.append((request, response))
+        await ctx.send_message(Message("user", contents=response))
+
+    @response_handler
+    async def resume_text(self, request: str, response: str, ctx: WorkflowContext[str, str]) -> None:
+        self.observed.append((request, response))
+        await ctx.yield_output(f"received {request}")
+
+    @response_handler
+    async def resume_single(self, request: str, response: Content, ctx: WorkflowContext[str, str]) -> None:
+        self.observed.append((request, response))
+        await ctx.yield_output(f"received {request}")
+
+
 class _Approvals(Executor):
     def __init__(self) -> None:
         super().__init__("approvals")
@@ -406,6 +435,113 @@ async def test_generic_pending_replies_are_complete_and_consumed_once() -> None:
     replay = await _post(server, full, previous_response_id=first["id"])
     assert replay["status"] == "failed"
     assert not replay["output"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_content_request_info_replies_convert_responses_parts(stream: bool) -> None:
+    observed: list[tuple[str, Any]] = []
+    calls: list[dict[str, Any]] = []
+    lifecycle: list[str] = []
+
+    def build(request: ResponsesRequest) -> Workflow:
+        content_replies = _ContentReplies(observed)
+        recipient = AgentExecutor(
+            Agent(client=_RecordingClient(calls, lifecycle), name="recipient"),
+            id="recipient",
+        )
+        return WorkflowBuilder(name="content-replies", start_executor=content_replies).add_edge(
+            content_replies, recipient
+        ).build()
+
+    server = _server(build, parser=_parse_text)
+    first = await _post(server, "review")
+    assert first["status"] == "completed", first
+    call_ids = {json.loads(item["arguments"])["request"]: item["call_id"] for item in first["output"]}
+    assert set(call_ids) == {"attachments", "text", "single"}
+
+    attachment_reply = {
+        "type": "function_call_output",
+        "call_id": call_ids["attachments"],
+        "output": [
+            {"type": "input_text", "text": "Read the attached files."},
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,JVBERi0xLjQK",
+                "filename": "guide.pdf",
+            },
+            {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="},
+        ],
+    }
+    text_reply = {"type": "function_call_output", "call_id": call_ids["text"], "output": "plain text"}
+    single_reply = {
+        "type": "function_call_output",
+        "call_id": call_ids["single"],
+        "output": [{"type": "input_file", "file_url": "https://example.com/guide.pdf", "filename": "guide.pdf"}],
+    }
+    replies = [attachment_reply, text_reply, single_reply]
+
+    partial = await _post(
+        server,
+        [attachment_reply],
+        previous_response_id=first["id"],
+    )
+    assert partial["status"] == "failed"
+    assert not partial["output"]
+
+    mixed = await _post(
+        server,
+        [
+            *replies,
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "new input"}]},
+        ],
+        previous_response_id=first["id"],
+    )
+    assert mixed["status"] == "failed"
+    assert not mixed["output"]
+
+    if stream:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/responses",
+                params={"agent_session_id": "sandbox"},
+                headers={"x-agent-user-id": "user", "x-agent-foundry-call-id": "call"},
+                json={
+                    "input": replies,
+                    "agent_session_id": "sandbox",
+                    "previous_response_id": first["id"],
+                    "stream": True,
+                },
+            )
+        assert response.status_code == 200, response.text
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        completed = next(event["response"] for event in events if event["type"] == "response.completed")
+    else:
+        completed = await _post(server, replies, previous_response_id=first["id"])
+
+    assert completed["status"] == "completed", completed
+    assert {"received text", "received single", "safe"} <= set(_texts(completed))
+    content_replies = dict(observed)
+    attachments = content_replies["attachments"]
+    assert isinstance(attachments, list)
+    assert [content.type for content in attachments] == ["text", "data", "data"]
+    assert attachments[0].text == "Read the attached files."
+    assert attachments[1].uri == "data:application/pdf;base64,JVBERi0xLjQK"
+    assert attachments[1].name == "guide.pdf"
+    assert attachments[2].uri == "data:image/png;base64,aGVsbG8="
+    assert content_replies["text"] == "plain text"
+    single = content_replies["single"]
+    assert isinstance(single, Content)
+    assert single.type == "uri"
+    assert single.uri == "https://example.com/guide.pdf"
+    assert single.name == "guide.pdf"
+    assert len(calls) == 1
+    agent_message = next(message for message in calls[0]["messages"] if message.role == "user")
+    assert [content.uri for content in agent_message.contents if content.type in ("uri", "data")] == [
+        "data:application/pdf;base64,JVBERi0xLjQK",
+        "data:image/png;base64,aGVsbG8=",
+    ]
 
 
 async def test_named_conversation_rejects_old_wire_replies_when_core_request_ids_repeat() -> None:

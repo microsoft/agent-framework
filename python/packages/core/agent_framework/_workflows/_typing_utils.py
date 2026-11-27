@@ -406,15 +406,25 @@ def _coerce_dict_to_dataclass(data: dict[str, Any], target_cls: type[Any]) -> An
 # or ``type(None)``. The name that ``serialize_type`` produces therefore has to come from this
 # table instead of from the module namespace.
 _SERIALIZED_TYPE_ALIASES: Mapping[str, type[Any]] = {"builtins.NoneType": type(None)}
+_SERIALIZABLE_GENERIC_ORIGINS: frozenset[type[Any]] = frozenset({list, dict, tuple, set, frozenset})
 
 
-def serialize_type(t: type) -> str:
+def serialize_type(t: Any) -> str:
     """Serialize a type to a string.
 
     For example,
 
     serialize_type(int) => "builtins.int"
     """
+    origin = get_origin(t)
+    if origin is not None:
+        if origin not in _SERIALIZABLE_GENERIC_ORIGINS:
+            raise TypeError(f"Cannot serialize unsupported generic type origin {origin!r}.")
+        args = get_args(t)
+        serialized_args = ",".join("..." if arg is Ellipsis else serialize_type(arg) for arg in args)
+        return f"{serialize_type(origin)}[{serialized_args}]"
+    if not _is_runtime_type(t):
+        raise TypeError(f"Cannot serialize non-type value {t!r}.")
     return f"{t.__module__}.{t.__qualname__}"
 
 
@@ -422,7 +432,7 @@ def deserialize_type(
     serialized_type_string: str,
     *,
     allowed_types: Mapping[str, type[Any]] | None = None,
-) -> type:
+) -> Any:
     """Deserialize a serialized type string.
 
     Resolution is limited to exact caller-supplied types, a fixed alias table for builtin
@@ -439,6 +449,19 @@ def deserialize_type(
     deserialize_type("builtins.int") => int
     deserialize_type("builtins.NoneType") => type(None)
     """
+    if "[" in serialized_type_string:
+        if not serialized_type_string.endswith("]"):
+            raise ValueError(f"Malformed serialized generic type {serialized_type_string!r}.")
+        origin_name, serialized_args = serialized_type_string.split("[", maxsplit=1)
+        origin = deserialize_type(origin_name, allowed_types=allowed_types)
+        if origin not in _SERIALIZABLE_GENERIC_ORIGINS:
+            raise TypeError(f"Cannot deserialize unsupported generic type origin {origin!r}.")
+        args = _split_serialized_type_arguments(serialized_args[:-1])
+        parsed_args = tuple(
+            Ellipsis if arg == "..." else deserialize_type(arg, allowed_types=allowed_types) for arg in args
+        )
+        return origin[parsed_args[0] if len(parsed_args) == 1 else parsed_args]
+
     if allowed_types is not None and serialized_type_string in allowed_types:
         resolved = allowed_types[serialized_type_string]
         if not _is_runtime_type(resolved):
@@ -465,6 +488,29 @@ def deserialize_type(
     if not _is_runtime_type(resolved):
         raise TypeError(f"{serialized_type_string!r} does not resolve to a type.")
     return resolved
+
+
+def _split_serialized_type_arguments(serialized_args: str) -> list[str]:
+    """Split generic type arguments without evaluating serialized data."""
+    arguments: list[str] = []
+    depth = 0
+    start = 0
+    for index, character in enumerate(serialized_args):
+        if character == "[":
+            depth += 1
+        elif character == "]":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Malformed serialized generic type arguments.")
+        elif character == "," and depth == 0:
+            arguments.append(serialized_args[start:index].strip())
+            start = index + 1
+    if depth != 0:
+        raise ValueError("Malformed serialized generic type arguments.")
+    arguments.append(serialized_args[start:].strip())
+    if any(not argument for argument in arguments):
+        raise ValueError("Malformed serialized generic type arguments.")
+    return arguments
 
 
 def is_type_compatible(source_type: type | UnionType | Any, target_type: type | UnionType | Any) -> bool:

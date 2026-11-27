@@ -14,7 +14,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import date, datetime
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args, get_origin
 
 from agent_framework import (
     AgentResponse,
@@ -48,6 +48,7 @@ from ._feature_usage import FeatureIndex
 from ._responses_shared import (
     _HOSTED_PROVIDER_USAGE_KEY,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
+    _convert_message_content,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
     _item_to_message,  # pyright: ignore[reportPrivateUsage]
     _native_approval_id,  # pyright: ignore[reportPrivateUsage]
@@ -208,7 +209,23 @@ async def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> di
                 response = Content.from_function_result(pending.data.call_id, result=item.get("output"))
             else:
                 response = item.get("output")
-                if isinstance(response, str) and pending.response_type not in (str, Content):
+                content_list_response = (
+                    get_origin(pending.response_type) is list and get_args(pending.response_type) == (Content,)
+                )
+                if isinstance(response, list) and (pending.response_type is Content or content_list_response):
+                    try:
+                        contents = [_convert_message_content(part) for part in response]
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise _WorkflowRequestError(
+                            "A typed content workflow reply must contain supported Responses content parts."
+                        ) from exc
+                    if pending.response_type is Content:
+                        if len(contents) != 1:
+                            raise _WorkflowRequestError("A Content workflow reply requires exactly one content part.")
+                        response = contents[0]
+                    else:
+                        response = contents
+                elif isinstance(response, str) and pending.response_type not in (str, Content):
                     try:
                         response = json.loads(response)
                     except json.JSONDecodeError as exc:

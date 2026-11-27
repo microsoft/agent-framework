@@ -129,6 +129,8 @@ _BUILTIN_ALLOWED_TYPE_KEYS: frozenset[str] = frozenset({
     "builtins:list",
     "builtins:dict",
     "builtins:tuple",
+    # Generic aliases only store type expressions; nested globals remain subject to this allowlist.
+    "types:GenericAlias",
     # Deliberately absent: "builtins:type". It is resolved separately (see
     # _RESTRICTED_TYPE_GLOBAL_KEYS below) to a call restricted to its introspective one-argument
     # form, because the three-argument form, type(name, bases, namespace), constructs a new class

@@ -358,6 +358,18 @@ def test_serialize_deserialize_roundtrip() -> None:
     assert instance.type == "request_info"
 
 
+def test_serialize_deserialize_generic_type_roundtrip() -> None:
+    """Generic built-in containers preserve their parameterized types."""
+    from agent_framework import Content
+
+    response_type = list[dict[str, tuple[int, ...]]]
+    serialized = serialize_type(response_type)
+
+    assert serialized == "builtins.list[builtins.dict[builtins.str,builtins.tuple[builtins.int,...]]]"
+    assert deserialize_type(serialized) == response_type
+    assert deserialize_type(serialize_type(list[Content])) == list[Content]
+
+
 def test_deserialize_type_error_handling() -> None:
     """Test error handling in deserialize_type function."""
     import pytest
