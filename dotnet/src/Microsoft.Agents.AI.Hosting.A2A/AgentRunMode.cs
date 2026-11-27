@@ -1,11 +1,9 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
-using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.Shared.DiagnosticIds;
 
 namespace Microsoft.Agents.AI.Hosting.A2A;
 
@@ -13,7 +11,6 @@ namespace Microsoft.Agents.AI.Hosting.A2A;
 /// Specifies which A2A protocol artifact the hosting layer returns for a run of an <see cref="AIAgent"/>:
 /// an <c>AgentMessage</c> or an <c>AgentTask</c>.
 /// </summary>
-[Experimental(DiagnosticIds.Experiments.AIResponseContinuations)]
 internal sealed class AgentRunMode : IEquatable<AgentRunMode>
 {
     private const string MessageValue = "message";
