@@ -604,6 +604,102 @@ async def test_streaming_framework_output_keeps_occurrence_relative_citation_off
     assert message["content"][0]["annotations"] == [_expected_url_citation(start_index=4, end_index=10)]
 
 
+@pytest.mark.parametrize("store", [False, True])
+async def test_parallel_executor_usage_snapshots_are_summed(store: bool) -> None:
+    class _Start(Executor):
+        def __init__(self) -> None:
+            super().__init__("start")
+
+        @handler
+        async def start(self, message: str, ctx: WorkflowContext[str, Any]) -> None:
+            await ctx.send_message(message)
+
+    class _Usage(Executor):
+        def __init__(self, executor_id: str, snapshots: tuple[int, int]) -> None:
+            super().__init__(executor_id)
+            self.snapshots = snapshots
+
+        @handler
+        async def run(self, message: str, ctx: WorkflowContext[str, AgentResponseUpdate]) -> None:
+            for tokens, response_id in zip(self.snapshots, ("first", None), strict=True):
+                await ctx.yield_output(
+                    AgentResponseUpdate(
+                        role="assistant",
+                        response_id=response_id,
+                        contents=[
+                            Content.from_usage(
+                                {
+                                    "input_token_count": tokens,
+                                    "output_token_count": tokens // 10,
+                                    "total_token_count": tokens + tokens // 10,
+                                },
+                                merge_mode="replace",
+                            )
+                        ],
+                    )
+                )
+                await asyncio.sleep(0)
+
+    def create(request: HostedResponseRequest) -> Workflow:
+        start = _Start()
+        first = _Usage("first", (100, 250))
+        second = _Usage("second", (30, 50))
+        return WorkflowBuilder(start_executor=start).add_fan_out_edges(start, [first, second]).build()
+
+    response = await _post(_server(create, parser=_parse_text), "go", store=store)
+
+    assert response["status"] == "completed", response
+    assert response["usage"]["input_tokens"] == 300
+    assert response["usage"]["output_tokens"] == 30
+    assert response["usage"]["total_tokens"] == 330
+
+
+async def test_multiple_invocations_in_one_superstep_keep_separate_usage() -> None:
+    class _Forward(Executor):
+        def __init__(self, executor_id: str) -> None:
+            super().__init__(executor_id)
+
+        @handler
+        async def forward(self, message: str, ctx: WorkflowContext[str, Any]) -> None:
+            await ctx.send_message(message)
+
+    class _Usage(Executor):
+        def __init__(self) -> None:
+            super().__init__("usage")
+
+        @handler
+        async def run(self, message: str, ctx: WorkflowContext[str, AgentResponseUpdate]) -> None:
+            for tokens in (100, 250):
+                await ctx.yield_output(
+                    AgentResponseUpdate(
+                        contents=[
+                            Content.from_usage(
+                                {"input_token_count": tokens, "output_token_count": tokens // 10},
+                                merge_mode="replace",
+                            )
+                        ]
+                    )
+                )
+
+    def create(request: HostedResponseRequest) -> Workflow:
+        start, first, second = (_Forward(name) for name in ("start", "first", "second"))
+        usage = _Usage()
+        return (
+            WorkflowBuilder(start_executor=start)
+            .add_fan_out_edges(start, [first, second])
+            .add_edge(first, usage)
+            .add_edge(second, usage)
+            .build()
+        )
+
+    response = await _post(_server(create, parser=_parse_text), "go", store=True)
+
+    assert response["status"] == "completed", response
+    assert response["usage"]["input_tokens"] == 500
+    assert response["usage"]["output_tokens"] == 50
+    assert response["usage"]["total_tokens"] == 550
+
+
 async def test_native_agent_executor_applies_options_without_mutating_defaults_or_double_keywords() -> None:
     calls: list[dict[str, Any]] = []
     lifecycle: list[str] = []

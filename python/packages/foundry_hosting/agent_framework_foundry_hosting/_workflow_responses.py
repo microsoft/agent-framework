@@ -58,6 +58,7 @@ from ._responses import (
     _OutputItemTracker,  # pyright: ignore[reportPrivateUsage]
     _request_without_reserved_metadata,  # pyright: ignore[reportPrivateUsage]
     _SignalledIterator,  # pyright: ignore[reportPrivateUsage]
+    _WorkflowUsageScopes,  # pyright: ignore[reportPrivateUsage]
 )
 from ._scope import FoundryRequestScope
 from ._state_store import CheckpointStoreProvider, ContextScopedStoreProvider
@@ -246,6 +247,7 @@ async def _project(
     stream: ResponseEventStream,
     tracker: _OutputItemTracker,
     approvals: _CheckpointApprovals,
+    usage_scope: tuple[str, ...] | None,
 ) -> list[ResponseStreamEvent]:
     updates: list[AgentResponseUpdate] = []
     complete_message = False
@@ -314,6 +316,7 @@ async def _project(
                 update,
                 approval_storage=approvals,
                 complete_message=complete_message,
+                usage_scope=usage_scope,
             )
         ])
     return events
@@ -501,8 +504,9 @@ class NativeResponsesWorkflow:
             await run.claim()
             aliases = dict(run.approvals) if context.is_recovery else {}
             represented_pending: set[str] = set(run.pending_requests) if context.is_recovery else set()
-            buffered: list[WorkflowEvent[Any]] = []
+            buffered: list[tuple[WorkflowEvent[Any], tuple[str, ...] | None]] = []
             tracker = _OutputItemTracker(stream, self.allowed_origins)
+            usage_scopes = _WorkflowUsageScopes()
 
             async def flush(checkpoint_id: str | None) -> list[ResponseStreamEvent]:
                 nonlocal stream, tracker, aliases
@@ -517,8 +521,8 @@ class NativeResponsesWorkflow:
                 next_tracker = _OutputItemTracker(draft, self.allowed_origins)
                 approval_projection = _CheckpointApprovals(checkpoint, next_aliases)
                 events: list[ResponseStreamEvent] = []
-                for event in buffered:
-                    events.extend(await _project(event, draft, next_tracker, approval_projection))
+                for event, usage_scope in buffered:
+                    events.extend(await _project(event, draft, next_tracker, approval_projection, usage_scope))
                 events.extend(next_tracker.close())
                 _hosted_internal_metadata(draft)[_HOSTED_PROVIDER_USAGE_KEY] = next_tracker.usage_details
                 await run.stage(_snapshot(draft), approvals=next_aliases, checkpoint_id=checkpoint_id)
@@ -539,14 +543,15 @@ class NativeResponsesWorkflow:
                 )
                 async with aclosing(iterator):
                     async for event in iterator:
+                        usage_scope = usage_scopes.observe(event)
                         if event.type == "request_info" and event.request_id not in represented_pending:
                             if not self.resolver.is_factory:
                                 raise _WorkflowRequestError(
                                     "A pausing native workflow requires a fresh request-aware factory."
                                 )
-                            buffered.append(event)
+                            buffered.append((event, usage_scope))
                         elif event.type in ("output", "intermediate", "data"):
-                            buffered.append(event)
+                            buffered.append((event, usage_scope))
                         elif event.type == "superstep_started" and run.stored and run.snapshot is None:
                             await run.stage(_snapshot(stream), checkpoint_id=iterator.stamp)
                             if resilient:

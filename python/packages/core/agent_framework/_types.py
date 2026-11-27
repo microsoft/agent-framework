@@ -4130,6 +4130,7 @@ class AgentResponseUpdate(SerializationMixin):
         self.finish_reason = finish_reason
         self.continuation_token = continuation_token
         self._operation_state: _OperationState | None = None
+        self._workflow_usage_scope: tuple[str, ...] | None = None
         self.additional_properties = _restore_compaction_annotation_in_additional_properties(
             additional_properties,
             allow_none=True,

@@ -47,6 +47,7 @@ from agent_framework import (
     UsageDetails,
     Workflow,
     WorkflowAgent,
+    WorkflowEvent,
     add_usage_details,
     get_namespaced_value,
 )
@@ -541,6 +542,30 @@ async def _await_before_signal(
 # Sentinel put on the internal queue by _SignalledIterator's driver task to signal that the
 # wrapped iterator is exhausted (distinct from `None`, which is a valid item value).
 _STOP_SENTINEL: Any = object()
+
+
+class _WorkflowUsageScopes:
+    """Track executor invocations independently of the installed Core version."""
+
+    def __init__(self) -> None:
+        self._active: dict[str, str] = {}
+
+    def observe(self, event: WorkflowEvent[Any]) -> tuple[str, ...] | None:
+        executor_id = event.executor_id
+        if executor_id is None:
+            return None
+        if event.type == "executor_invoked":
+            self._active[executor_id] = uuid.uuid4().hex
+        elif event.type in ("executor_completed", "executor_failed"):
+            self._active.pop(executor_id, None)
+        elif event.type in ("output", "intermediate", "data"):
+            nested: tuple[str, ...] | None = (
+                getattr(event.data, "_workflow_usage_scope", None)
+                if isinstance(event.data, AgentResponseUpdate)
+                else None
+            )
+            return (self._active.get(executor_id, f"executor:{executor_id}"), *(nested or ()))
+        return None
 
 
 class _SignalledIterator(Generic[_T]):
@@ -2409,6 +2434,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 latest = await checkpoint_storage.get_latest(workflow_name=workflow_name)
                 return latest.checkpoint_id if latest is not None else None
 
+            async def current_checkpoint_id() -> str | None:  # ruff: ignore[unused-async]
+                return agent.workflow.get_last_checkpoint_id()
+
             def snapshot_response(
                 checkpoint_id: str | None,
             ) -> Generator[ResponseStreamEvent | ResponseCheckpointEvent]:
@@ -2419,7 +2447,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 ):
                     return
                 yield from tracker.close()
-                _hosted_internal_metadata(response_event_stream)[_LATEST_CHECKPOINT_ID_KEY] = checkpoint_id
+                metadata = _hosted_internal_metadata(response_event_stream)
+                metadata[_LATEST_CHECKPOINT_ID_KEY] = checkpoint_id
+                metadata[_HOSTED_PROVIDER_USAGE_KEY] = tracker.usage_details
                 yield response_event_stream.checkpoint()
 
             main_iter = _SignalledIterator(
@@ -2431,8 +2461,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 # update with the latest checkpoint as it was produced tells which checkpoint the
                 # update follows; the driver runs one update ahead, so by the time an update is
                 # consumed the workflow may already have checkpointed past it.
-                stamp=latest_checkpoint_id if self._resilient_background else None,
+                stamp=latest_checkpoint_id if self._resilient_background else current_checkpoint_id,
             )
+            warned_missing_usage_scopes = False
             async with aclosing(main_iter):
                 async for update in main_iter:
                     if self._resilient_background:
@@ -2443,7 +2474,19 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                         for event in snapshot_response(main_iter.stamp):
                             yield event
 
-                    async for event in tracker.handle_update(update, approval_storage=approval_storage):
+                    usage_scope: tuple[str, ...] | None = getattr(update, "_workflow_usage_scope", None)
+                    if usage_scope is None and any(content.type == "usage" for content in update.contents):
+                        if not warned_missing_usage_scopes:
+                            logger.warning(
+                                "Workflow usage may be inaccurate for parallel or repeated agent executions "
+                                "because this agent does not expose invocation scopes. Upgrade agent-framework-core "
+                                "when a version with scoped workflow updates is available."
+                            )
+                            warned_missing_usage_scopes = True
+                        usage_scope = (f"checkpoint:{main_iter.stamp}", f"author:{update.author_name or ''}")
+                    async for event in tracker.handle_update(
+                        update, approval_storage=approval_storage, usage_scope=usage_scope
+                    ):
                         yield event
             # Cancellation needs no extra action here (the loop above already stopped); shutdown
             # does, but only if it's what actually stopped the loop, not a natural completion.
@@ -2479,14 +2522,17 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         TODO(@taochen): #7677
         """
         role_gate = _StreamingRoleGate()
+        usage_scopes = _WorkflowUsageScopes()
         async for event in agent.workflow.run(
             stream=True,
             checkpoint_id=checkpoint_id,
             checkpoint_storage=checkpoint_storage,
         ):
+            usage_scope = usage_scopes.observe(event)
             for update in agent._convert_workflow_event_to_agent_response_updates(  # pyright: ignore[reportPrivateUsage]
                 response_id, event, role_gate
             ):
+                update._workflow_usage_scope = usage_scope  # pyright: ignore[reportPrivateUsage]
                 yield update
 
     @staticmethod
@@ -2546,10 +2592,9 @@ class _OutputItemTracker:
     ) -> None:
         self._stream = stream
         self._allowed_oauth_consent_origins = allowed_oauth_consent_origins
-        # Usage per (author_name, response_id) stream. A workflow sends several agents' updates
-        # through one tracker, so a "replace" snapshot may only supersede usage from its own stream.
-        # Usage restored from a checkpoint is kept under the ``None`` key.
-        self._usage_by_stream: dict[tuple[str | None, str | None] | None, UsageDetails] = {}
+        # A workflow can interleave independent executor invocations. Restored checkpoint
+        # usage is kept separately because resumed invocations start after that checkpoint.
+        self._usage_by_stream: dict[tuple[str, ...] | None, UsageDetails] = {}
         persisted_usage = _hosted_internal_metadata(stream).get(_HOSTED_PROVIDER_USAGE_KEY)
         if persisted_usage is not None:
             if not isinstance(persisted_usage, Mapping) or any(
@@ -2718,6 +2763,7 @@ class _OutputItemTracker:
         *,
         approval_storage: FunctionApprovalStore | None = None,
         complete_message: bool = False,
+        usage_scope: tuple[str, ...] | None = None,
     ) -> AsyncGenerator[ResponseStreamEvent]:
         """Process one agent update: note its finish reason, then handle each of its contents.
 
@@ -2727,13 +2773,14 @@ class _OutputItemTracker:
         deltas; text and refusal parts then retain their original boundaries and citation offsets.
         """
         self.record_finish_reason(update.finish_reason)
+        resolved_usage_scope: tuple[str, ...] = usage_scope or getattr(update, "_workflow_usage_scope", None) or ()
         for content in update.contents:
             async for event in self.handle(
                 content,
                 message_id=update.message_id,
                 approval_storage=approval_storage,
                 start_new_content_part=complete_message,
-                usage_stream=(update.author_name, update.response_id),
+                usage_stream=resolved_usage_scope,
             ):
                 yield event
 
@@ -2744,7 +2791,7 @@ class _OutputItemTracker:
         *,
         approval_storage: FunctionApprovalStore | None = None,
         start_new_content_part: bool = False,
-        usage_stream: tuple[str | None, str | None] = (None, None),
+        usage_stream: tuple[str, ...] = (),
     ) -> AsyncGenerator[ResponseStreamEvent]:
         """Process a content item, yielding its events.
 
@@ -2758,8 +2805,8 @@ class _OutputItemTracker:
                 (anything not recognized as a streaming delta type) to save/load approval requests.
             start_new_content_part: Whether text and refusal content start a new independent
                 content part instead of continuing the current streaming occurrence.
-            usage_stream: The ``(author_name, response_id)`` of the update ``content`` came from.
-                A ``replace`` usage snapshot only supersedes earlier usage from the same stream.
+            usage_stream: The workflow invocation containing this usage, or the default agent run.
+                A ``replace`` snapshot supersedes only earlier usage from the same invocation.
         """
         if _is_refusal_text_content(content) and content.text is not None:
             for event in self._ensure_message_content("refusal", message_id, start_new_part=start_new_content_part):

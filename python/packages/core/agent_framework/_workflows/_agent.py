@@ -89,6 +89,30 @@ def _caller_facing_messages(messages: Iterable[Message]) -> list[Message]:
     ]
 
 
+class _WorkflowUsageScopes:
+    """Track executor invocations so cumulative usage snapshots stay local to each invocation."""
+
+    def __init__(self) -> None:
+        self._active: dict[str, str] = {}
+
+    def observe(self, event: WorkflowEvent[Any]) -> tuple[str, ...] | None:
+        executor_id = event.executor_id
+        if executor_id is None:
+            return None
+        if event.type == "executor_invoked":
+            self._active[executor_id] = uuid.uuid4().hex
+        elif event.type in ("executor_completed", "executor_failed"):
+            self._active.pop(executor_id, None)
+        elif event.type in ("output", "intermediate", "data"):
+            nested = (
+                event.data._workflow_usage_scope  # pyright: ignore[reportPrivateUsage]
+                if isinstance(event.data, AgentResponseUpdate)
+                else None
+            )
+            return (self._active.get(executor_id, f"executor:{executor_id}"), *(nested or ()))
+        return None
+
+
 class _StreamingRoleGate:
     """Track the declared role per streamed message across response updates.
 
@@ -482,6 +506,7 @@ class WorkflowAgent(BaseAgent):
         session_messages: list[Message] = session_context.get_messages(include_input=True)
         all_updates: list[AgentResponseUpdate] = []
         role_gate = _StreamingRoleGate()
+        usage_scopes = _WorkflowUsageScopes()
         async for event in self._run_core(
             session_messages,
             checkpoint_id,
@@ -491,8 +516,10 @@ class WorkflowAgent(BaseAgent):
             function_invocation_kwargs=function_invocation_kwargs,
             client_kwargs=client_kwargs,
         ):
+            usage_scope = usage_scopes.observe(event)
             updates = self._convert_workflow_event_to_agent_response_updates(response_id, event, role_gate)
             for update in updates:
+                update._workflow_usage_scope = usage_scope  # pyright: ignore[reportPrivateUsage]
                 all_updates.append(update)
                 yield update
 

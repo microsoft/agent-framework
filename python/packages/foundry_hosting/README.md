@@ -67,6 +67,10 @@ def create_agent():
 server = ResponsesHostServer(agent=create_agent)
 ```
 
+With older Core versions that do not provide workflow invocation scopes, reported usage may be inaccurate for parallel,
+repeated, or nested agent runs, and the host logs a warning. Native `workflow=` hosting distinguishes executor runs,
+but cannot distinguish every case where multiple agent runs occur inside one executor invocation.
+
 `InvocationsHostServer` does not restore workflow checkpoints for agents, so a per-request factory only suits stateless,
 single-turn workflows there. Use `workflow=` for any workflow that pauses or spans turns.
 

@@ -19,7 +19,7 @@ import uuid
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
@@ -31,6 +31,7 @@ import pytest
 from agent_framework import (
     Agent,
     AgentExecutorRequest,
+    AgentExecutorResponse,
     AgentResponse,
     AgentResponseUpdate,
     AgentSession,
@@ -93,6 +94,7 @@ from pydantic import TypeAdapter
 
 from agent_framework_foundry_hosting import ResponsesHostServer
 from agent_framework_foundry_hosting._responses import (
+    _HOSTED_PROVIDER_USAGE_KEY,  # pyright: ignore[reportPrivateUsage]
     _INCOMPLETE_REASON_KEY,  # pyright: ignore[reportPrivateUsage]
     _LATEST_CHECKPOINT_ID_KEY,  # pyright: ignore[reportPrivateUsage]
     CONSENT_ERROR_CODE,
@@ -998,6 +1000,25 @@ async def test_output_item_tracker_replace_usage_is_copied() -> None:
     assert tracker.usage_details == {"input_token_count": 250, "output_token_count": 25, "total_token_count": 275}
 
 
+async def test_output_item_tracker_keeps_restored_usage_when_new_snapshot_replaces() -> None:
+    stream = ResponseEventStream(response_id="resp_usage")
+    stream.emit_created()
+    stream.emit_in_progress()
+    _hosted_internal_metadata(stream)[_HOSTED_PROVIDER_USAGE_KEY] = {
+        "input_token_count": 100,
+        "output_token_count": 10,
+    }
+    tracker = _OutputItemTracker(stream)
+
+    for tokens in (50, 75):
+        async for _ in tracker.handle(
+            Content.from_usage({"input_token_count": tokens, "output_token_count": tokens // 5}, merge_mode="replace")
+        ):
+            pass
+
+    assert tracker.usage_details == {"input_token_count": 175, "output_token_count": 25}
+
+
 async def test_output_item_tracker_scopes_replace_usage_to_its_stream() -> None:
     stream = ResponseEventStream(response_id="resp_usage")
     stream.emit_created()
@@ -1017,14 +1038,13 @@ async def test_output_item_tracker_scopes_replace_usage_to_its_stream() -> None:
             response_id=response_id,
         )
 
-    for update in (
-        usage_update("agent-a", "resp_a", 400),
-        usage_update("agent-a", "resp_a", 1000),
-        usage_update("agent-b", "resp_b", 50),
-        # The same agent run again is a new response stream, so its usage adds up.
-        usage_update("agent-a", "resp_a2", 20),
+    for update, scope in (
+        (usage_update("agent-a", "resp_a", 400), ("first-invocation",)),
+        (usage_update("agent-a", "resp_a2", 1000), ("first-invocation",)),
+        (usage_update("agent-b", "resp_b", 50), ("second-invocation",)),
+        (usage_update("agent-a", "resp_a", 20), ("third-invocation",)),
     ):
-        async for _ in tracker.handle_update(update):
+        async for _ in tracker.handle_update(update, usage_scope=scope):
             pass
 
     assert tracker.usage_details == {"input_token_count": 1070, "output_token_count": 107}
@@ -5586,6 +5606,108 @@ class TestStreaming:
         completed = _parse_sse_events(resp.text)[-1]["data"]["response"]
         assert {key: completed["usage"][key] for key in expected} == expected
 
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_usage_snapshots_span_provider_response_ids(self, stream: bool) -> None:
+        agent = _make_agent(
+            stream_updates=[
+                AgentResponseUpdate(
+                    contents=[
+                        Content.from_usage(
+                            {
+                                "input_token_count": tokens,
+                                "output_token_count": tokens // 10,
+                                "total_token_count": tokens + tokens // 10,
+                            },
+                            merge_mode="replace",
+                        )
+                    ],
+                    role="assistant",
+                    author_name=author_name,
+                    response_id=response_id,
+                )
+                for tokens, response_id, author_name in (
+                    (100, "first", "agent"),
+                    (250, "second", None),
+                    (260, None, "agent"),
+                )
+            ]
+        )
+
+        resp = await _post(_make_server(agent), stream=stream)
+
+        assert resp.status_code == 200
+        completed = _parse_sse_events(resp.text)[-1]["data"]["response"] if stream else resp.json()
+        assert completed["usage"]["input_tokens"] == 260
+        assert completed["usage"]["output_tokens"] == 26
+        assert completed["usage"]["total_tokens"] == 286
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("correct_final_usage", [False, True])
+    async def test_function_loop_usage_across_provider_turns(self, stream: bool, correct_final_usage: bool) -> None:
+        class _UsageClient(FunctionInvocationLayer[Any], ChatMiddlewareLayer[Any], BaseChatClient[Any]):
+            def __init__(self) -> None:
+                super().__init__(middleware=[])
+                self.calls = 0
+
+            def _inner_get_response(
+                self,
+                *,
+                messages: Sequence[Message],
+                stream: bool,
+                options: Mapping[str, Any],
+                **kwargs: Any,
+            ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+                assert stream
+                self.calls += 1
+                call_number = self.calls
+
+                async def updates() -> AsyncIterator[ChatResponseUpdate]:
+                    if call_number == 1:
+                        yield ChatResponseUpdate(
+                            contents=[
+                                Content.from_function_call(
+                                    "call_1", "lookup_weather", arguments='{"location": "Seattle"}'
+                                )
+                            ],
+                            role="assistant",
+                            response_id="provider-first",
+                        )
+                    else:
+                        yield ChatResponseUpdate(
+                            contents=[Content.from_text("done")], role="assistant", response_id="provider-second"
+                        )
+                    yield ChatResponseUpdate(
+                        contents=[
+                            Content.from_usage(
+                                {
+                                    "input_token_count": 3 if call_number == 1 else 5,
+                                    "output_token_count": 2 if call_number == 1 else 4,
+                                },
+                                merge_mode="replace",
+                            )
+                        ],
+                        response_id="provider-first" if call_number == 1 else "provider-second",
+                    )
+
+                def finalize(updates: Sequence[ChatResponseUpdate]) -> ChatResponse:
+                    response = ChatResponse.from_updates(updates)
+                    if correct_final_usage and call_number == 2:
+                        response.usage_details = UsageDetails(input_token_count=7, output_token_count=5)
+                    return response
+
+                return ResponseStream(updates(), finalizer=finalize)
+
+        client = _UsageClient()
+        agent = Agent(client=client, tools=[_lookup_weather])
+        resp = await _post(_make_server(agent), stream=stream)
+
+        assert resp.status_code == 200
+        completed = _parse_sse_events(resp.text)[-1]["data"]["response"] if stream else resp.json()
+        assert client.calls == 2
+        assert completed["usage"]["input_tokens"] == (10 if correct_final_usage else 8)
+        assert completed["usage"]["output_tokens"] == (7 if correct_final_usage else 6)
+        assert completed["usage"]["total_tokens"] == (17 if correct_final_usage else 14)
+
     async def test_function_call_streaming(self) -> None:
         agent = _make_agent(
             stream_updates=[
@@ -10090,6 +10212,65 @@ class TestWorkflowAgentHosting:
     relative to the regular agent path.
     """
 
+    @pytest.mark.parametrize("legacy_scopes", [False, True], ids=["scoped", "unscoped"])
+    async def test_repeated_executor_usage_is_added_without_response_ids(
+        self, legacy_scopes: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        agent = _MultiUpdateWorkflowAgentMock(
+            "repeated-agent",
+            ["done"],
+            usage_snapshots=[
+                UsageDetails(input_token_count=100, output_token_count=10, total_token_count=110),
+                UsageDetails(input_token_count=250, output_token_count=25, total_token_count=275),
+            ],
+        )
+
+        @executor
+        async def repeat(response: AgentExecutorResponse, ctx: WorkflowContext[AgentExecutorRequest]) -> None:
+            if agent.run_count == 1:
+                await ctx.send_message(AgentExecutorRequest(messages=[Message("user", "again")], should_respond=True))
+
+        workflow = WorkflowBuilder(start_executor=agent).add_edge(agent, repeat).add_edge(repeat, agent).build()
+        without_scopes = patch("agent_framework._workflows._agent._WorkflowUsageScopes.observe", return_value=None)
+        with without_scopes if legacy_scopes else nullcontext():
+            resp = await _post(_make_server(WorkflowAgent(workflow, id="repeated")), stream=True)
+
+        assert resp.status_code == 200
+        if legacy_scopes:
+            assert "Workflow usage may be inaccurate" in caplog.text
+        completed = _parse_sse_events(resp.text)[-1]["data"]["response"]
+        assert agent.run_count == 2
+        assert completed["usage"]["input_tokens"] == 500
+        assert completed["usage"]["output_tokens"] == 50
+        assert completed["usage"]["total_tokens"] == 550
+
+    async def test_nested_workflow_preserves_distinct_usage_scopes(self) -> None:
+        first = _MultiUpdateWorkflowAgentMock(
+            "first",
+            ["first result"],
+            usage_snapshots=[
+                UsageDetails(input_token_count=100, output_token_count=10),
+                UsageDetails(input_token_count=250, output_token_count=25),
+            ],
+        )
+        second = _MultiUpdateWorkflowAgentMock(
+            "second",
+            ["second result"],
+            usage_snapshots=[UsageDetails(input_token_count=50, output_token_count=5)],
+        )
+        inner_workflow = WorkflowBuilder(start_executor=first).add_edge(first, second).build()
+        inner_agent = WorkflowAgent(inner_workflow, name="inner")
+        outer_workflow = WorkflowBuilder(start_executor=inner_agent).build()
+
+        resp = await _post(_make_server(WorkflowAgent(outer_workflow, name="outer")), stream=True)
+
+        assert resp.status_code == 200
+        completed = _parse_sse_events(resp.text)[-1]["data"]["response"]
+        assert completed["usage"]["input_tokens"] == 300
+        assert completed["usage"]["output_tokens"] == 30
+        assert completed["usage"]["total_tokens"] == 330
+        assert "_workflow_usage_scope" not in resp.text
+
     async def test_replace_usage_from_each_executor_is_summed(self) -> None:
         agent_a = _MultiUpdateWorkflowAgentMock(
             "agent-a",
@@ -10720,6 +10901,61 @@ class TestResilientBackgroundCheckpointing:
         assert final_text == "filtered by workflow"
         assert final_response["internal_metadata"][_INCOMPLETE_REASON_KEY] == "content_filter"
         assert final_response["status"] == "in_progress"
+
+    async def test_workflow_recovery_keeps_usage_from_completed_supersteps(self, tmp_path: Path) -> None:
+        first = _MultiUpdateWorkflowAgentMock(
+            "first",
+            ["first result"],
+            usage_snapshots=[
+                UsageDetails(input_token_count=100, output_token_count=10),
+                UsageDetails(input_token_count=250, output_token_count=25),
+            ],
+        )
+        second = _MultiUpdateWorkflowAgentMock(
+            "second",
+            ["second result"],
+            usage_snapshots=[UsageDetails(input_token_count=50, output_token_count=5)],
+        )
+        workflow = WorkflowBuilder(name="usage-recovery", start_executor=first).add_edge(first, second).build()
+        server = _make_server(
+            WorkflowAgent(workflow, name="Usage recovery"),
+            response_store=FileResponseStore(storage_dir=tmp_path),
+            options=ResponsesServerOptions(resilient_background=True),
+        )
+        request = CreateResponse(model="m", input="hi", background=True, stream=True, store=True)
+        context = ResponseContext(response_id="usage-recovery-response", mode_flags=MagicMock())
+        handler = cast(
+            AsyncGenerator[Any, None],
+            server._handle_response(request, context, asyncio.Event()),  # pyright: ignore[reportPrivateUsage]
+        )
+        snapshot: dict[str, Any] | None = None
+        async with aclosing(handler):
+            async for event in handler:
+                if isinstance(event, ResponseCheckpointEvent):
+                    candidate = cast(dict[str, Any], copy.deepcopy(dict(event.response)))
+                    texts = [
+                        part["text"]
+                        for item in candidate["output"]
+                        if item["type"] == "message"
+                        for part in item["content"]
+                        if part["type"] == "output_text"
+                    ]
+                    if "first result" in texts and "second result" not in texts:
+                        snapshot = candidate
+                        break
+        assert snapshot is not None
+
+        recovered = ResponseContext(response_id=context.response_id, mode_flags=MagicMock())
+        recovered.is_recovery = True
+        recovered.persisted_response = cast(ResponseObject, snapshot)
+        events = [event async for event in server._handle_response(request, recovered, asyncio.Event())]
+
+        completed = events[-1]
+        assert isinstance(completed, Mapping)
+        assert completed["type"] == "response.completed", _failure_message(events)
+        assert completed["response"]["usage"]["input_tokens"] == 300
+        assert completed["response"]["usage"]["output_tokens"] == 30
+        assert completed["response"]["usage"]["total_tokens"] == 330
 
 
 # endregion
