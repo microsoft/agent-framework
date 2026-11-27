@@ -195,14 +195,48 @@ public class HostedStoredOutputHealthCheckTests
         Assert.Contains("foundry-agent", (List<string>)result.Data["storingAgents"]);
     }
 
-    private static HostedStoredOutputHealthCheck BuildCheckFor(AIAgent agent, FoundryResponsesServerOptions? hostingOptions = null)
+    [Fact]
+    public async Task CheckHealthAsync_ScopedAgentFactory_IsCreatedFromAScopeAsync()
     {
+        // Arrange: the factory resolves a scoped dependency, which fails from the root container when scopes
+        // are validated.
         var services = new ServiceCollection();
-        services.AddSingleton(agent);
-        return new HostedStoredOutputHealthCheck(
-            services.BuildServiceProvider(),
-            hostingOptions ?? new FoundryResponsesServerOptions());
+        services.AddScoped(_ => new ScopedDependency());
+        var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        var agentSource = new FoundryHostedAgentSource(
+            sp =>
+            {
+                _ = sp.GetRequiredService<ScopedDependency>();
+                return new ChatClientAgent(
+                    NewSilentChatClient(),
+                    new ChatClientAgentOptions
+                    {
+                        Name = "scoped-agent",
+                        ChatOptions = new ChatOptions
+                        {
+                            RawRepresentationFactory = _ => new CreateResponseOptions { StoredOutputEnabled = true },
+                        },
+                    });
+            },
+            ServiceLifetime.Scoped,
+            provider);
+        var check = new HostedStoredOutputHealthCheck(provider, agentSource, new FoundryResponsesServerOptions());
+
+        // Act
+        var result = await check.CheckHealthAsync(NewContext(), CancellationToken.None);
+
+        // Assert: the agent was resolved and probed rather than failing the readiness probe.
+        Assert.Equal(HealthStatus.Unhealthy, result.Status);
+        Assert.Contains("scoped-agent", (List<string>)result.Data["storingAgents"]);
     }
+
+    private static HostedStoredOutputHealthCheck BuildCheckFor(AIAgent agent, FoundryResponsesServerOptions? hostingOptions = null)
+        => new(
+            new ServiceCollection().BuildServiceProvider(),
+            new FoundryHostedAgentSource(agent),
+            hostingOptions ?? new FoundryResponsesServerOptions());
+
+    private sealed class ScopedDependency;
 
     private static HealthCheckContext NewContext() => new()
     {

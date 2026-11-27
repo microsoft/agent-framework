@@ -184,15 +184,15 @@ public class OAuthConsentPolicyHandlerTests
         => CreateStartedServiceAsync(
             allowedOrigins,
             toolboxNames: ["tb"],
-            opener: (name, _) => Task.FromResult(
+            opener: (name, _, _) => Task.FromResult(
                 new FoundryToolboxService.ToolboxOpenResult(
-                    Cached: null,
+                    Connection: null,
                     Consents: [new McpConsentInfo(name, $"{name}.tool", consentLink)])));
 
     private static async Task<FoundryToolboxService> CreateStartedServiceAsync(
         ISet<Uri>? allowedOrigins,
         IList<string> toolboxNames,
-        Func<string, CancellationToken, Task<FoundryToolboxService.ToolboxOpenResult>>? opener)
+        Func<string, string?, CancellationToken, Task<FoundryToolboxService.ToolboxOpenResult>>? opener)
     {
         var options = new FoundryToolboxServiceOptions
         {
@@ -232,9 +232,9 @@ public class OAuthConsentPolicyHandlerTests
     {
         var services = new ServiceCollection();
         services.AddSingleton(sessionStore ?? new TestAgentSessionStore());
-        services.AddSingleton(agent);
         var handler = new AgentFrameworkResponseHandler(
             services.BuildServiceProvider(),
+            new FoundryHostedAgentSource(agent),
             NullLogger<AgentFrameworkResponseHandler>.Instance,
             new FoundryResponsesServerOptions(),
             toolboxService);

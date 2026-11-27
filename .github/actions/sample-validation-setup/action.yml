@@ -1,16 +1,7 @@
 name: Sample Validation Setup
-description: Sets up the environment for sample validation (checkout, Node.js, Copilot CLI, Azure login, Python)
+description: Sets up the environment for sample validation (checkout, Node.js, Copilot CLI, Python)
 
 inputs:
-  azure-client-id:
-    description: Azure Client ID for OIDC login
-    required: true
-  azure-tenant-id:
-    description: Azure Tenant ID for OIDC login
-    required: true
-  azure-subscription-id:
-    description: Azure Subscription ID for OIDC login
-    required: true
   python-version:
     description: The Python version to set up
     required: false
@@ -30,7 +21,7 @@ runs:
 
     - name: Install Copilot CLI
       shell: bash
-      run: npm install -g @github/copilot
+      run: npm install -g @github/copilot@1.0.116
 
     - name: Test Copilot CLI
       shell: bash
@@ -57,10 +48,3 @@ runs:
         key: sample-playbooks-${{ github.job }}-${{ github.run_id }}
         restore-keys: |
           sample-playbooks-${{ github.job }}-
-
-    - name: Azure CLI Login
-      uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-      with:
-        client-id: ${{ inputs.azure-client-id }}
-        tenant-id: ${{ inputs.azure-tenant-id }}
-        subscription-id: ${{ inputs.azure-subscription-id }}
