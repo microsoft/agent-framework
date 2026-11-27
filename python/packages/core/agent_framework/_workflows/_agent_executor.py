@@ -4,6 +4,7 @@ import copy
 import inspect
 import logging
 import sys
+import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Never, cast
@@ -20,7 +21,13 @@ from .._sessions import (
     InMemoryHistoryProvider,
     _paired_local_function_results,  # pyright: ignore[reportPrivateUsage]
 )
-from .._types import AgentResponse, AgentResponseUpdate, Message, ResponseStream
+from .._types import (
+    AgentResponse,
+    AgentResponseUpdate,
+    Message,
+    ResponseStream,
+    _CumulativeUsageProjector,  # pyright: ignore[reportPrivateUsage]
+)
 from ..exceptions import AgentInvalidResponseException, WorkflowCheckpointException
 from ._agent_utils import prepare_agent_run_args, resolve_agent_id, resolve_executor_kwargs
 from ._const import INTERNAL_SOURCE_ID, RESOLVED_WORKFLOW_RUN_KWARGS_KEY, WORKFLOW_RUN_KWARGS_KEY
@@ -305,6 +312,10 @@ class AgentExecutor(Executor):
 
     The executor automatically detects the mode via WorkflowContext.is_streaming().
 
+    In streaming mode, ``replace`` usage in the yielded updates is cumulative from the start of the current
+    handler invocation. When one invocation runs the agent more than once, later runs' ``replace`` usage
+    snapshots include the usage of the earlier runs. Responses sent downstream keep their per-run usage.
+
     Each executor keeps one ``AgentSession`` between runs, together with its cached messages and
     pending user-input requests. Conversation history, pending approvals, and standing approval rules live in
     that session, and the session is not tied to a caller. Do not let one executor, or a workflow that holds
@@ -362,6 +373,8 @@ class AgentExecutor(Executor):
         self._cache: list[Message] = []
         # This tracks the full conversation after each run
         self._full_conversation: list[Message] = []
+        # Usage projection of the current handler invocation, keyed by its per-invocation context.
+        self._invocation_usage: tuple[weakref.ref[WorkflowContext[Any, Any]], _CumulativeUsageProjector] | None = None
 
         # Context mode validation
         self._context_mode = context_mode or "full"
@@ -917,6 +930,7 @@ class AgentExecutor(Executor):
         if tools is not None and self._accepts_runtime_tools:
             run_kwargs["tools"] = tools
         stream = run_agent_stream(cache, **run_kwargs)
+        usage_projector = self._invocation_usage_projector(ctx)
         async for update in stream:
             updates.append(update)
             if any(content.type == "computer_tool_call" and content.user_input_request for content in update.contents):
@@ -940,7 +954,7 @@ class AgentExecutor(Executor):
                 # Only yield output events for updates that do not contain user input requests.
                 # This is to avoid emitting two events of different types ('output' and 'request_info')
                 # that carry the same payload.
-                await ctx.yield_output(update)
+                await ctx.yield_output(usage_projector.project(update))
 
         # Prefer stream finalization when available so result hooks run
         # (e.g., thread conversation updates). Fall back to reconstructing from updates
@@ -975,11 +989,12 @@ class AgentExecutor(Executor):
             output_contents = [content for content in update.contents if not content.user_input_request]
             if output_contents:
                 if len(output_contents) == len(update.contents):
-                    await ctx.yield_output(update)
+                    await ctx.yield_output(usage_projector.project(update))
                 else:
                     output_update = copy.copy(update)
                     output_update.contents = output_contents
-                    await ctx.yield_output(output_update)
+                    await ctx.yield_output(usage_projector.project(output_update))
+        usage_projector.complete_inner_stream()
 
         # The finalized response is authoritative: streamed calls can have been
         # satisfied by later output items in the same turn.
@@ -988,6 +1003,15 @@ class AgentExecutor(Executor):
             return None
 
         return response
+
+    def _invocation_usage_projector(self, ctx: WorkflowContext[Any, Any]) -> _CumulativeUsageProjector:
+        """Return the usage projector shared by the agent runs of the handler invocation that owns ``ctx``."""
+        current = self._invocation_usage
+        if current is not None and current[0]() is ctx:
+            return current[1]
+        projector = _CumulativeUsageProjector()
+        self._invocation_usage = (weakref.ref(ctx), projector)
+        return projector
 
     async def _register_user_input_requests(
         self,

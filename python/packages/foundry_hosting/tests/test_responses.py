@@ -30,6 +30,7 @@ import httpx
 import pytest
 from agent_framework import (
     Agent,
+    AgentExecutor,
     AgentExecutorRequest,
     AgentExecutorResponse,
     AgentResponse,
@@ -10270,6 +10271,32 @@ class TestWorkflowAgentHosting:
         assert completed["usage"]["output_tokens"] == 30
         assert completed["usage"]["total_tokens"] == 330
         assert "_workflow_usage_scope" not in resp.text
+
+    async def test_nested_workflow_usage_is_added_for_each_run_in_one_invocation(self) -> None:
+        inner = _MultiUpdateWorkflowAgentMock(
+            "inner",
+            ["done"],
+            usage_snapshots=[
+                UsageDetails(input_token_count=100, output_token_count=10),
+                UsageDetails(input_token_count=250, output_token_count=25),
+            ],
+        )
+        nested = WorkflowAgent(WorkflowBuilder(start_executor=inner).build(), name="nested")
+
+        class _RunsTwice(AgentExecutor):
+            async def _run_agent_streaming(
+                self, ctx: WorkflowContext[Any, AgentResponseUpdate], *, messages: list[Message] | None = None
+            ) -> AgentResponse | None:
+                await super()._run_agent_streaming(ctx, messages=messages)
+                return await super()._run_agent_streaming(ctx, messages=messages)
+
+        outer = WorkflowBuilder(start_executor=_RunsTwice(nested, id="outer-agent")).build()
+        resp = await _post(_make_server(WorkflowAgent(outer, name="outer")), stream=True)
+
+        assert resp.status_code == 200
+        assert inner.run_count == 2
+        completed = _parse_sse_events(resp.text)[-1]["data"]["response"]
+        assert (completed["usage"]["input_tokens"], completed["usage"]["output_tokens"]) == (500, 50)
 
     async def test_replace_usage_from_each_executor_is_summed(self) -> None:
         agent_a = _MultiUpdateWorkflowAgentMock(

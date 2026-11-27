@@ -68,8 +68,9 @@ server = ResponsesHostServer(agent=create_agent)
 ```
 
 With older Core versions that do not provide workflow invocation scopes, reported usage may be inaccurate for parallel,
-repeated, or nested agent runs, and the host logs a warning. Native `workflow=` hosting distinguishes executor runs,
-but cannot distinguish every case where multiple agent runs occur inside one executor invocation.
+repeated, or nested agent runs, and the host logs a warning. Native `workflow=` hosting distinguishes executor runs, and
+`AgentExecutor` keeps the usage of each agent run within one invocation. A custom executor that streams several agent
+runs itself must report usage that is cumulative across those runs.
 
 `InvocationsHostServer` does not restore workflow checkpoints for agents, so a per-request factory only suits stateless,
 single-turn workflows there. Use `workflow=` for any workflow that pauses or spans turns.

@@ -700,6 +700,46 @@ async def test_multiple_invocations_in_one_superstep_keep_separate_usage() -> No
     assert response["usage"]["total_tokens"] == 550
 
 
+class _ReplaceUsageClient(BaseChatClient):
+    """Streams each call's usage as one native ``replace`` snapshot, as Bedrock, Gemini or Ollama do."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.call_count = 0
+
+    def _inner_get_response(
+        self, *, messages: Sequence[Message], stream: bool, options: Mapping[str, Any], **kwargs: Any
+    ) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+        self.call_count += 1
+        usage = {"input_token_count": 10 * self.call_count, "output_token_count": self.call_count}
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            yield ChatResponseUpdate(role="assistant", contents=[Content.from_text(f"run {self.call_count}")])
+            yield ChatResponseUpdate(contents=[Content.from_usage(usage, merge_mode="replace")], finish_reason="stop")
+
+        return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
+
+
+class _RunsAgentTwiceExecutor(AgentExecutor):
+    """Runs its agent twice in one invocation, like handoff autonomous mode."""
+
+    async def _run_agent_streaming(
+        self, ctx: WorkflowContext[Any, AgentResponseUpdate], *, messages: list[Message] | None = None
+    ) -> AgentResponse | None:
+        await super()._run_agent_streaming(ctx, messages=messages)
+        return await super()._run_agent_streaming(ctx, messages=messages)
+
+
+async def test_usage_keeps_each_agent_run_within_one_executor_invocation() -> None:
+    def create(request: HostedResponseRequest) -> Workflow:
+        return _build(_RunsAgentTwiceExecutor(Agent(client=_ReplaceUsageClient(), name="usage"), id="agent"))
+
+    response = await _post(_server(create, parser=_parse_text), "go")
+
+    assert response["status"] == "completed", response
+    assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (10 + 20, 1 + 2)
+
+
 async def test_native_agent_executor_applies_options_without_mutating_defaults_or_double_keywords() -> None:
     calls: list[dict[str, Any]] = []
     lifecycle: list[str] = []
