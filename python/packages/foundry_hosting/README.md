@@ -67,7 +67,7 @@ Use first-class host parameters rather than importing an SDK options bag:
 | --- | --- | --- |
 | `log_level=None` | All four hosts | A literal `"DEBUG"`, `"INFO"`, `"WARNING"`, `"ERROR"`, or `"CRITICAL"`, forwarded unchanged to the AgentServer SDK constructor. `None` preserves the SDK default. |
 | `max_history_items: int \| None = None` | Responses agent host, with `history_source="host_managed"` | A positive cap on prior outer history items, passed to the SDK history loader as `default_fetch_history_count`. `None` supplies no override and inherits the installed supported SDK's default. |
-| `sse_keep_alive_interval_seconds: int \| None = None` | All four hosts with framed SSE | A positive streaming heartbeat interval in seconds. Responses forwards it to SDK streaming routes; Invocations sets the host's SDK heartbeat configuration. `None` inherits a positive `SSE_KEEPALIVE_INTERVAL`, otherwise heartbeats are disabled. |
+| `sse_keep_alive_interval_seconds: int \| None = None` | All four hosts with framed SSE | A positive streaming heartbeat interval in seconds. Responses forwards it to SDK streaming routes; Invocations sets the host's SDK heartbeat configuration. `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default. |
 | `shutdown_grace_period_seconds: int = 10` | Both Responses hosts | A positive shutdown wait in seconds. The SDK also uses it when DELETE waits for response persistence. It is not a request or inference timeout. |
 | `resilient_background: bool = False` | Both Responses hosts | Uses the SDK's recovery setting without renaming it. It permits eligible recovery, not background execution or exactly-once side effects. |
 
@@ -76,7 +76,9 @@ Supported SDK versions can have different defaults. Explicit caps count prior hi
 turns, retention, or workflow checkpoints. Other agent history modes and workflow hosts do not accept a cap.
 
 Explicit heartbeat intervals must be positive: zero, negative values, and booleans are invalid, not
-force-disable switches or requests to inherit the environment. The SDK still parses its environment
+force-disable switches or requests to inherit the environment. Set `SSE_KEEPALIVE_INTERVAL=0` to disable
+heartbeats when no explicit interval is supplied. The SDK default can vary by version; it is 15 seconds
+with `azure-ai-agentserver-core` 2.3.1b1. The SDK still parses its environment
 configuration during construction; a malformed `SSE_KEEPALIVE_INTERVAL` can fail even with an explicit interval.
 The agent-only `legacy_wire_format=True` disables heartbeats and cannot be combined with an explicit interval.
 

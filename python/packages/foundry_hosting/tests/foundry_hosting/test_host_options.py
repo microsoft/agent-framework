@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from azure.ai.agentserver.core import AgentConfig
 from azure.ai.agentserver.responses import ResponsesServerOptions
 
 
@@ -139,22 +140,24 @@ def test_response_operational_settings_reach_the_sdk(host_type: type[Any], host_
 
 
 @pytest.mark.parametrize("host_type", ["InvocationsHostServer", "InvocationsWorkflowHostServer"], indirect=True)
-@pytest.mark.parametrize("environment, explicit, expected", [(None, None, 0), ("3", None, 3), ("3", 5, 5)])
+@pytest.mark.parametrize("environment, explicit", [(None, None), ("0", None), ("3", None), ("3", 5)])
 def test_invocations_heartbeat_configuration_is_per_host(
     host_constructor: partial[Any],
     monkeypatch: pytest.MonkeyPatch,
     environment: str | None,
     explicit: int | None,
-    expected: int,
 ) -> None:
     if environment is None:
         monkeypatch.delenv("SSE_KEEPALIVE_INTERVAL", raising=False)
     else:
         monkeypatch.setenv("SSE_KEEPALIVE_INTERVAL", environment)
+    inherited_interval = AgentConfig.from_env().sse_keepalive_interval
+    if environment is not None:
+        assert inherited_interval == int(environment)
     configured = host_constructor(sse_keep_alive_interval_seconds=explicit)
     inherited = host_constructor()
-    assert configured.config.sse_keepalive_interval == expected
-    assert inherited.config.sse_keepalive_interval == int(environment or "0")
+    assert configured.config.sse_keepalive_interval == (explicit if explicit is not None else inherited_interval)
+    assert inherited.config.sse_keepalive_interval == inherited_interval
     assert configured.config is not inherited.config
 
 

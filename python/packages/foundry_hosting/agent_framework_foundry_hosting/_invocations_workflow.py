@@ -91,7 +91,8 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             checkpoint_store_provider: Scoped checkpoint storage. Defaults to `CheckpointStoreProvider`.
                 Native workflow history and pending replies are checkpoint-owned, not agent-session-owned.
             sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
-                `None` inherits a positive `SSE_KEEPALIVE_INTERVAL`, otherwise heartbeats are disabled.
+                `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
+                Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
                 Zero and negative explicit values are invalid. This is not a request or inference timeout.
             log_level: Logging level forwarded unchanged to AgentServer. `None` preserves the SDK default.
             agent_server_kwargs: Caller-owned settings expanded into the AgentServer SDK constructor.

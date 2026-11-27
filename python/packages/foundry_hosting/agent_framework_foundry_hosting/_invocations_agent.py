@@ -112,7 +112,8 @@ class InvocationsHostServer(InvocationAgentServerHost):
             legacy_wire_format: Deprecated agent-only plain-text and raw-stream compatibility format.
                 Heartbeats are disabled in this format.
             sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
-                `None` inherits a positive `SSE_KEEPALIVE_INTERVAL`, otherwise heartbeats are disabled.
+                `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
+                Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
                 Zero and negative explicit values are invalid. This is not a request or inference timeout.
                 An explicit interval cannot be combined with `legacy_wire_format=True`.
             log_level: Logging level forwarded unchanged to AgentServer. `None` preserves the SDK default.
