@@ -102,6 +102,21 @@ it('checks each PR separately and returns only allowed revisions for the writer 
   ]);
 });
 
+it('skips a PR whose head changed between resolution and inspection', async () => {
+  const github = githubWithPulls([pr(1, 'abc')]);
+  github.rest.pulls.get = async () => ({
+    data: { ...pr(1, 'newer'), base: { sha: 'base-1' }, changed_files: 1 },
+  });
+  github.rest.pulls.listFiles = 'listFiles';
+  const listPulls = github.paginate;
+  github.paginate = async (method, params) =>
+    (method === 'listFiles' ? [{ filename: 'README.md' }] : listPulls(method, params));
+  const result = await inspectWorkflowRunPullRequests({
+    github, context: new Context({ workflow_run: workflowRun() }), core,
+  });
+  assert.deepEqual(result, []);
+});
+
 it('fails closed when inspection of a matching PR fails', async () => {
   const github = githubWithPulls([pr(1, 'abc'), pr(2, 'abc')]);
   github.rest.pulls.get = async () => { throw new Error('Inspection unavailable'); };

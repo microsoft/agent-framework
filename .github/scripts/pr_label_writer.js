@@ -50,7 +50,10 @@ async function inspectWorkflowRunPullRequests({ github, context, core }) {
       context: createPullRequestContext(context, pullRequest),
       core: { ...core, setOutput: (name, value) => { outputs[name] = value; } },
     });
-    if (allowed) {
+    if (allowed && outputs.head_sha !== pullRequest.head.sha) {
+      // A push after resolution starts its own trigger run, so leave that revision to it.
+      core.notice(`PR #${pullRequest.number} head changed during inspection; skipping.`);
+    } else if (allowed) {
       revisions.push({
         pr_number: pullRequest.number,
         head_sha: outputs.head_sha,
