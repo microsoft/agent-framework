@@ -385,7 +385,7 @@ public sealed class HostedWorkflowState
     }
 }
 
-[System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage]
+[ExcludeFromCodeCoverage]
 internal static partial class HostedWorkflowStateLogMessages
 {
     [LoggerMessage(
