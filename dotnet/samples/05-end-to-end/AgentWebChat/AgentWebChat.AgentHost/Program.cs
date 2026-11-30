@@ -49,10 +49,6 @@ builder.Services.AddSingleton(sp => new IsolationKeyScopedAgentSessionStoreOptio
     Strict = sp.GetService<AgentIsolationKeyProvider>() is not null,
 });
 
-// By default, NoopAgentSessionStore is used — sessions are not persisted across requests.
-// To enable multi-turn conversations, register a session store explicitly, e.g.:
-// agentBuilder.WithInMemorySessionStore();
-
 var pirateAgentBuilder = builder.AddAIAgent(
     "pirate",
     instructions: "You are a pirate. Speak like a pirate",
@@ -113,7 +109,7 @@ var knightsKnavesAgentBuilder = builder.AddAIAgent("knights-and-knaves", (sp, ke
         """, "Narrator");
 
     return AgentWorkflowBuilder.BuildConcurrent([knight, knave, narrator]).AsAIAgent(name: key);
-});
+}).WithInMemorySessionStore();
 
 // Workflow consisting of multiple specialized agents
 var chemistryAgent = builder.AddAIAgent("chemist",

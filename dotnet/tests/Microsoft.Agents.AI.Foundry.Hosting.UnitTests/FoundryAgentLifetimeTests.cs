@@ -17,6 +17,7 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -470,6 +471,23 @@ public sealed class FoundryAgentLifetimeTests
         // Assert: the caller owns the store, so neither the response runs nor shutdown dispose it.
         Assert.NotEmpty(store.Identities);
         Assert.Equal(0, store.DisposeCount);
+    }
+
+    [Fact]
+    public async Task AddFoundryResponses_WithoutSessionStore_ReportsAgentNameAsync()
+    {
+        // Arrange
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddFoundryResponses(_ => new TrackingAgent(new AgentLifetimeLog()), ServiceLifetime.Scoped, LifetimeOnlyOptions());
+        services.RemoveAll<AgentSessionStore>();
+        await using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        var handler = Assert.IsType<AgentFrameworkResponseHandler>(provider.GetRequiredService<ResponseHandler>());
+
+        // Act & Assert
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => DrainAsync(handler));
+        Assert.Contains(AgentName, exception.Message, StringComparison.Ordinal);
+        Assert.Contains("AddFoundryAgentSessionStore", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -141,7 +141,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
         ServedAgentLease servedAgentLease = this.GetServedAgent(agentLease.Agent);
         using var configuredServedAgentLease = servedAgentLease;
         AIAgent agent = servedAgentLease.Agent;
-        AgentSessionStore sessionStore = ResolveSessionStore(services);
+        AgentSessionStore sessionStore = ResolveSessionStore(services, agent);
 
         // When resolvedUserId is null here the container is NOT hosted by Foundry (local
         // development: docker run / dotnet run outside the platform, so no x-agent-user-id header).
@@ -967,10 +967,11 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
     /// the default store unless the caller registered one, so this fails only for a handler built without it.
     /// </summary>
     /// <param name="services">The service provider of the DI scope owned by the current response run.</param>
-    private static AgentSessionStore ResolveSessionStore(IServiceProvider services) =>
+    /// <param name="agent">The agent served by the current response run.</param>
+    private static AgentSessionStore ResolveSessionStore(IServiceProvider services, AIAgent agent) =>
         services.GetService<AgentSessionStore>()
             ?? throw new InvalidOperationException(
-                "No AgentSessionStore is registered. Register one with AddFoundryAgentSessionStore, or pass one to AddFoundryResponses.");
+                $"No AgentSessionStore is registered for Foundry agent '{agent.Name ?? agent.Id}'. Register one with AddFoundryAgentSessionStore, or pass one to AddFoundryResponses.");
 
     /// <summary>
     /// Holds the agent served for one run and disposes a telemetry wrapper created for that run only.

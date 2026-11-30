@@ -1,18 +1,14 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
-using System.Diagnostics.CodeAnalysis;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.Shared.DiagnosticIds;
 
-namespace Microsoft.Agents.AI.Hosting;
+namespace Microsoft.Agents.AI.Hosting.AGUI.AspNetCore;
 
 /// <summary>
-/// This store implementation does not have any store under the hood and therefore does not store sessions.
-/// <see cref="GetSessionAsync(AIAgent, AgentSessionStoreKey, CancellationToken)"/> always returns <see langword="null"/>.
+/// Leaves AG-UI sessions unpersisted when no session store is configured.
 /// </summary>
-[Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
-public sealed class NoopAgentSessionStore : AgentSessionStore
+internal sealed class NoopAgentSessionStore : AgentSessionStore
 {
     /// <inheritdoc/>
     public override ValueTask SaveSessionAsync(

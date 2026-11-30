@@ -74,6 +74,18 @@ Custom providers can resolve trusted identity without ASP.NET Core claims or `IH
 
 ### Understand store defaults
 
+The built-in A2A handler requires an `AgentSessionStore` and throws an `InvalidOperationException` if none resolves when the server is created, normally during endpoint mapping. A custom A2A handler does not require an agent session store. The public `NoopAgentSessionStore` is no longer available; a no-op implementation remains internal to AG-UI only.
+
+AG-UI leaves sessions unpersisted when no store is registered. Register a store for approval or tool continuations that need server-owned state across requests. When clients send the full transcript, avoid also retaining that transcript through the agent's chat history provider.
+
+For a hosted agent, use `WithSessionStore(...)` or `WithInMemorySessionStore()`. For a named agent instance, register a store keyed by `agent.Name` before building the app:
+
+```csharp
+builder.Services.AddKeyedSingleton<AgentSessionStore>(agent.Name, new InMemoryAgentSessionStore());
+```
+
+In-memory storage is for local development and loses sessions on restart.
+
 The built-in AG-UI and A2A handlers add session store isolation decorators where absent. With a provider registered, the added decorators require an isolation key. Without a provider, they allow unscoped access; that shared mode is not appropriate for retained data belonging to different callers. For a custom A2A handler, the server applies the same isolation to the task store; the handler is responsible for any other state it manages.
 
 OpenAI Responses/Conversations use the registered provider to scope their own storage and lookup operations. This protection is needed even if no agent session store is configured. Unlike the AG-UI and A2A wiring, the Responses mapping does not add an isolation decorator to a configured agent session store. Register that store with one of the isolation-enabled helpers below, or wrap it in `IsolationKeyScopedAgentSessionStore`, so session and approval state is also scoped to the caller; a store registered directly as a keyed `AgentSessionStore` is used as-is.

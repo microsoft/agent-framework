@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Runtime.CompilerServices;
@@ -19,6 +20,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Moq;
 
 namespace Microsoft.Agents.AI.Hosting.AGUI.AspNetCore.UnitTests;
 
@@ -234,6 +236,103 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         Assert.Contains("missing", exception.Message);
     }
 
+    [Theory]
+    [InlineData("assistant", true)]
+    [InlineData("assistant", false)]
+    [InlineData(null, false)]
+    public async Task MapAGUIServer_WithoutSessionStore_DoesNotPersistSessionsAsync(string? agentName, bool registerByName)
+    {
+        // Arrange
+        const string RegistrationName = "assistant-registration";
+        TurnCountingAgent agent = new(agentName);
+        await this.StartAsync(
+            services =>
+            {
+                if (registerByName)
+                {
+                    services.AddKeyedSingleton<AIAgent>(RegistrationName, agent);
+                }
+            },
+            app =>
+            {
+                if (registerByName)
+                {
+                    app.MapAGUIServer(RegistrationName, "/ag-ui");
+                }
+                else
+                {
+                    app.MapAGUIServer("/ag-ui", agent);
+                }
+            });
+
+        // Act
+        string firstResponse = await this.PostRunAsync("/ag-ui", "thread-1");
+        string secondResponse = await this.PostRunAsync("/ag-ui", "thread-1");
+
+        // Assert
+        Assert.Contains("turn 1", firstResponse);
+        Assert.Contains("turn 1", secondResponse);
+        Assert.DoesNotContain("turn 2", secondResponse);
+    }
+
+    [Fact]
+    public async Task MapAGUIServer_WithClientOwnedHistory_DoesNotDuplicateOrPersistReplayedMessagesAsync()
+    {
+        // Arrange
+        List<string[]> modelRequests = [];
+        Mock<IChatClient> chatClient = new();
+        chatClient
+            .Setup(client => client.GetStreamingResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions?>(), It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<ChatMessage>, ChatOptions?, CancellationToken>((messages, _, _) =>
+                modelRequests.Add(messages.Select(message => message.Text).ToArray()))
+            .Returns(RespondAsync);
+
+        InMemoryChatHistoryProvider historyProvider = new(new()
+        {
+            ProvideOutputMessageFilter = _ => [],
+            StorageInputRequestMessageFilter = _ => [],
+            StorageInputResponseMessageFilter = _ => [],
+        });
+        ChatClientAgent agent = new(chatClient.Object, new ChatClientAgentOptions
+        {
+            Name = "assistant",
+            ChatHistoryProvider = historyProvider,
+        });
+        InMemoryAgentSessionStore store = new();
+        await this.StartAsync(
+            services => services.AddKeyedSingleton<AgentSessionStore>(agent.Name, store),
+            app => app.MapAGUIServer("/ag-ui", agent));
+
+        // Act
+        using HttpResponseMessage firstResponse = await this.SendRunAsync("/ag-ui", "thread-1",
+            """[{"id":"user-1","role":"user","content":"First question"}]""");
+        firstResponse.EnsureSuccessStatusCode();
+        await firstResponse.Content.ReadAsStringAsync();
+
+        using HttpResponseMessage secondResponse = await this.SendRunAsync("/ag-ui", "thread-1",
+            """[{"id":"user-1","role":"user","content":"First question"},{"id":"assistant-1","role":"assistant","content":"First answer"},{"id":"user-2","role":"user","content":"Second question"}]""");
+        secondResponse.EnsureSuccessStatusCode();
+        await secondResponse.Content.ReadAsStringAsync();
+
+        // Assert
+        Assert.Equal(2, modelRequests.Count);
+        Assert.Equal(["First question"], modelRequests[0]);
+        Assert.Equal(["First question", "First answer", "Second question"], modelRequests[1]);
+        AIHostAgent hostAgent = new(agent, store, sessionStorageIdentity: agent.Name);
+        AgentSession? savedSession = await store.GetSessionAsync(hostAgent, new AgentSessionStoreKey("thread-1"));
+        Assert.NotNull(savedSession);
+        Assert.Empty(historyProvider.GetMessages(savedSession));
+
+        static async IAsyncEnumerable<ChatResponseUpdate> RespondAsync()
+        {
+            await Task.Yield();
+            yield return new ChatResponseUpdate(ChatRole.Assistant, "First answer")
+            {
+                MessageId = "assistant-1",
+            };
+        }
+    }
+
     [Fact]
     public async Task MapAGUIServer_WithAgentSelector_SelectsAgentFromRouteValueAsync()
     {
@@ -354,10 +453,11 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         return await response.Content.ReadAsStringAsync();
     }
 
-    private async Task<HttpResponseMessage> SendRunAsync(string path, string threadId)
+    private async Task<HttpResponseMessage> SendRunAsync(string path, string threadId, string? messagesJson = null)
     {
+        messagesJson ??= """[{"id":"m1","role":"user","content":"hi"}]""";
         string json = $$$"""
-            {"threadId":"{{{threadId}}}","runId":"{{{Guid.NewGuid():N}}}","messages":[{"id":"m1","role":"user","content":"hi"}],"tools":[],"context":[],"state":{}}
+            {"threadId":"{{{threadId}}}","runId":"{{{Guid.NewGuid():N}}}","messages":{{{messagesJson}}},"tools":[],"context":[],"state":{}}
             """;
         using StringContent content = new(json, Encoding.UTF8, "application/json");
         return await this._client!.PostAsync(new Uri(path, UriKind.Relative), content);

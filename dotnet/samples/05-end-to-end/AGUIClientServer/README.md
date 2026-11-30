@@ -170,6 +170,8 @@ The client result carries the original call ID and returns on a continuation req
 
 Both bypassing and session persistence are required for this flow. `AGUIDojoServer` configures the same behavior for `PredictiveStateUpdatesAgent`, which combines server-side `write_document` with client-side `confirm_changes`. Session stores must be keyed by the agent's name.
 
+Only that Dojo agent has a session store. Its `InMemoryChatHistoryProvider` neither loads nor saves chat messages because the client sends the full transcript on each request. The session still retains pending server tool calls; the other Dojo agents use AG-UI's non-persisted default.
+
 In-memory storage is for demonstration: it loses sessions on restart and has no size limit or eviction. Production hosts should use a persistent store and an `AgentIsolationKeyProvider` to isolate sessions by authenticated user. The `WithInMemorySessionStore()` helper uses strict isolation by default, so the main server requires a valid isolation key to use that store. Registering an in-memory store alone does not supply caller identity; see the [configuration example](../../02-agents/AGUI/README.md#configure-a-multi-user-host).
 
 ### Client Side

@@ -23,7 +23,7 @@ public class AgentHostingServiceCollectionExtensionsTests
     public async Task AIHostAgent_RunAsync_MarksFeatureUsedAsync()
     {
         // Arrange
-        var hostAgent = new AIHostAgent(new TestEchoAgent(name: "hosted-agent"), new NoopAgentSessionStore());
+        var hostAgent = new AIHostAgent(new TestEchoAgent(name: "hosted-agent"), new InMemoryAgentSessionStore());
         ResetFeatureUsage();
 
         // Act
@@ -37,7 +37,7 @@ public class AgentHostingServiceCollectionExtensionsTests
     public async Task AIHostAgent_RunStreamingAsync_MarksOnlyOnEnumerationAsync()
     {
         // Arrange
-        var hostAgent = new AIHostAgent(new TestEchoAgent(name: "hosted-agent"), new NoopAgentSessionStore());
+        var hostAgent = new AIHostAgent(new TestEchoAgent(name: "hosted-agent"), new InMemoryAgentSessionStore());
         ResetFeatureUsage();
 
         // Act

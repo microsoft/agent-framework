@@ -29,6 +29,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         const string AgentName = "test-agent";
         var services = new ServiceCollection();
         services.AddKeyedSingleton(AgentName, (_, _) => CreateAgentMock(AgentName).Object);
+        services.AddKeyedSingleton<AgentSessionStore>(AgentName, new InMemoryAgentSessionStore());
 
         // Act
         services.AddA2AServer(AgentName);
@@ -50,6 +51,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         const string AgentName = "instance-agent";
         var agentMock = CreateAgentMock(AgentName);
         var services = new ServiceCollection();
+        services.AddKeyedSingleton<AgentSessionStore>(AgentName, new InMemoryAgentSessionStore());
 
         // Act
         services.AddA2AServer(agentMock.Object);
@@ -60,25 +62,31 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         Assert.NotNull(server);
     }
 
-    /// <summary>
-    /// Verifies that when no ITaskStore or AgentSessionStore are registered,
-    /// AddA2AServer falls back to noop session store default and resolves successfully.
-    /// </summary>
-    [Fact]
-    public async Task AddA2AServer_WithNoCustomStores_FallsBackToNoopSessionStoreDefaultAsync()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AddA2AServer_WithoutSessionStore_ThrowsWhenResolvingDefaultHandlerAsync(bool registerByName)
     {
         // Arrange
-        const string AgentName = "default-stores-agent";
+        const string AgentName = "missing-store-agent";
         var services = new ServiceCollection();
-        services.AddKeyedSingleton(AgentName, (_, _) => CreateAgentMock(AgentName).Object);
+        AIAgent agent = CreateAgentMock(AgentName).Object;
+        if (registerByName)
+        {
+            services.AddKeyedSingleton(AgentName, agent);
+            services.AddA2AServer(AgentName);
+        }
+        else
+        {
+            services.AddA2AServer(agent);
+        }
 
-        // Act
-        services.AddA2AServer(AgentName);
-
-        // Assert - resolution succeeds without any stores registered
         await using var provider = services.BuildServiceProvider();
-        var server = provider.GetKeyedService<A2AServer>(AgentName);
-        Assert.NotNull(server);
+
+        // Act & Assert
+        var exception = Assert.Throws<InvalidOperationException>(() => provider.GetRequiredKeyedService<A2AServer>(AgentName));
+        Assert.Contains(AgentName, exception.Message, StringComparison.Ordinal);
+        Assert.Contains("WithInMemorySessionStore()", exception.Message, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -91,6 +99,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         const string AgentName = "default-handler-agent";
         var services = new ServiceCollection();
         services.AddKeyedSingleton(AgentName, (_, _) => CreateAgentMock(AgentName).Object);
+        services.AddKeyedSingleton<AgentSessionStore>(AgentName, new InMemoryAgentSessionStore());
 
         services.AddKeyedSingleton<ITaskStore>(AgentName, (_, _) =>
             throw new InvalidOperationException("The default handler must not resolve the task store."));
@@ -186,8 +195,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that when a custom AgentSessionStore is registered, AddA2AServer uses it
-    /// instead of the default InMemoryAgentSessionStore.
+    /// Verifies that AddA2AServer resolves and checks a custom AgentSessionStore for isolation.
     /// </summary>
     [Fact]
     public async Task AddA2AServer_WithCustomAgentSessionStore_ResolvesSuccessfullyAsync()
@@ -211,11 +219,10 @@ public sealed class A2AServerServiceCollectionExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that when a custom IAgentHandler is registered, AddA2AServer uses it
-    /// instead of creating a default A2AAgentHandler.
+    /// Verifies that a custom IAgentHandler does not require an AgentSessionStore.
     /// </summary>
     [Fact]
-    public async Task AddA2AServer_WithCustomAgentHandler_ResolvesSuccessfullyAsync()
+    public async Task AddA2AServer_WithCustomAgentHandlerAndNoSessionStore_ResolvesSuccessfullyAsync()
     {
         // Arrange
         const string AgentName = "custom-handler-agent";
@@ -244,6 +251,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         const string AgentName = "options-agent";
         var services = new ServiceCollection();
         services.AddKeyedSingleton(AgentName, (_, _) => CreateAgentMock(AgentName).Object);
+        services.AddKeyedSingleton<AgentSessionStore>(AgentName, new InMemoryAgentSessionStore());
 
         bool callbackInvoked = false;
 
@@ -271,6 +279,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         const string AgentName = "null-options-agent";
         var services = new ServiceCollection();
         services.AddKeyedSingleton(AgentName, (_, _) => CreateAgentMock(AgentName).Object);
+        services.AddKeyedSingleton<AgentSessionStore>(AgentName, new InMemoryAgentSessionStore());
 
         // Act
         services.AddA2AServer(AgentName, configureOptions: null);
@@ -289,6 +298,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         // Arrange
         const string AgentName = "text-only-agent";
         var services = new ServiceCollection();
+        services.AddKeyedSingleton<AgentSessionStore>(AgentName, new InMemoryAgentSessionStore());
         var agentMock = CreateAgentMock(AgentName);
         void configureOptions(A2AServerRegistrationOptions options) => options.ServerOptions = new A2AServerOptions
         {
@@ -337,12 +347,13 @@ public sealed class A2AServerServiceCollectionExtensionsTests
     {
         // Arrange
         var services = new ServiceCollection();
-        services.AddA2AServer(CreateAgentMock("text-only-agent").Object, options => options.ServerOptions = new A2AServerOptions
+        services.AddKeyedSingleton<AgentSessionStore>(KeyedService.AnyKey, new InMemoryAgentSessionStore());
+        services.AddA2AServer(CreateAgentMockForRequests("text-only-agent").Object, options => options.ServerOptions = new A2AServerOptions
         {
             SupportsStreaming = false,
             SupportedInputModes = ["text/plain"]
         });
-        services.AddA2AServer(CreateAgentMock("default-agent").Object);
+        services.AddA2AServer(CreateAgentMockForRequests("default-agent").Object);
         await using var provider = services.BuildServiceProvider();
         var textOnlyServer = provider.GetRequiredKeyedService<A2AServer>("text-only-agent");
         var defaultServer = provider.GetRequiredKeyedService<A2AServer>("default-agent");
@@ -532,39 +543,13 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var response = await server.SendMessageAsync(CreateTestSendMessageRequest(), requestContext: null, cts.Token);
 
-        // Assert - the custom session store was used, not InMemoryAgentSessionStore
+        // Assert
         mockSessionStore.Verify(
             x => x.GetSessionAsync(
                 It.IsAny<AIAgent>(),
                 It.IsAny<AgentSessionStoreKey>(),
                 It.IsAny<CancellationToken>()),
             Times.Once);
-        Assert.Equal(SendMessageResponseCase.Message, response.PayloadCase);
-        Assert.NotNull(response.Message);
-    }
-
-    /// <summary>
-    /// Verifies that when no custom stores or handlers are registered, the server uses
-    /// the default noop session store and processes requests successfully end-to-end.
-    /// </summary>
-    [Fact]
-    public async Task AddA2AServer_WithNoCustomStores_DefaultStoresProcessRequestSuccessfullyAsync()
-    {
-        // Arrange
-        const string AgentName = "default-stores-request";
-        var services = new ServiceCollection();
-        services.AddKeyedSingleton(AgentName, (_, _) => CreateAgentMockForRequests(AgentName).Object);
-
-        services.AddA2AServer(AgentName);
-        await using var provider = services.BuildServiceProvider();
-        var server = provider.GetRequiredKeyedService<A2AServer>(AgentName);
-
-        // Act
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var response = await server.SendMessageAsync(CreateTestSendMessageRequest(), requestContext: null, cts.Token);
-
-        // Assert - request was processed successfully with default noop session store
-        Assert.NotNull(response);
         Assert.Equal(SendMessageResponseCase.Message, response.PayloadCase);
         Assert.NotNull(response.Message);
     }
@@ -587,6 +572,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         // Arrange
         const string AgentName = "message-only-request";
         var services = new ServiceCollection();
+        services.AddKeyedSingleton<AgentSessionStore>(AgentName, new InMemoryAgentSessionStore());
         Mock<AIAgent> agentMock = CreateAgentMockForRequests(AgentName);
         agentMock
             .Protected()
@@ -647,6 +633,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         // Arrange
         const string AgentName = "empty-response-request";
         var services = new ServiceCollection();
+        services.AddKeyedSingleton<AgentSessionStore>(AgentName, new InMemoryAgentSessionStore());
         Mock<AIAgent> agentMock = CreateAgentMockForRequests(AgentName);
         agentMock
             .Protected()

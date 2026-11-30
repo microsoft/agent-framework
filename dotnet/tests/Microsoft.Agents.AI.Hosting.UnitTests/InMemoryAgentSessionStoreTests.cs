@@ -140,16 +140,6 @@ public class InMemoryAgentSessionStoreTests
         await store.DeleteSessionAsync(new Mock<AIAgent>().Object, new AgentSessionStoreKey("missing"));
     }
 
-    [Fact]
-    public async Task DeleteSessionAsync_NoopStore_CompletesAsync()
-    {
-        // Arrange
-        var store = new NoopAgentSessionStore();
-
-        // Act and assert
-        await store.DeleteSessionAsync(new Mock<AIAgent>().Object, new AgentSessionStoreKey("any"));
-    }
-
     // A chat client that is never invoked: these tests only create, serialize, and deserialize sessions.
     private sealed class NotInvokedChatClient : IChatClient
     {

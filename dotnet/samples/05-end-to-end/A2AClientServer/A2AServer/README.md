@@ -35,6 +35,8 @@ configure the separately registered A2A server. This sample derives the server
 settings from the same card that it publishes:
 
 ```csharp
+builder.Services.AddKeyedSingleton<AgentSessionStore>(policyAgent.Name, new InMemoryAgentSessionStore());
+
 builder.AddA2AServer(policyAgent, options =>
 {
     options.ServerOptions = new A2AServerOptions

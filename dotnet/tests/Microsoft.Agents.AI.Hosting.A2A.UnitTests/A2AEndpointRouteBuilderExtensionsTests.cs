@@ -202,7 +202,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         IChatClient chatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", chatClient);
         IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
-        agentBuilder.AddA2AServer();
+        agentBuilder.WithInMemorySessionStore().AddA2AServer();
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
 
@@ -283,7 +283,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
         IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
-        agentBuilder.AddA2AServer();
+        agentBuilder.WithInMemorySessionStore().AddA2AServer();
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
 
@@ -312,7 +312,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client").WithInMemorySessionStore();
         builder.Services.AddA2AServer("agent");
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
@@ -333,7 +333,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
         IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
-        agentBuilder.AddA2AServer();
+        agentBuilder.WithInMemorySessionStore().AddA2AServer();
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
 
@@ -352,7 +352,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client").WithInMemorySessionStore();
         builder.Services.AddA2AServer("agent");
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
@@ -373,7 +373,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
         IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
-        agentBuilder.AddA2AServer();
+        agentBuilder.WithInMemorySessionStore().AddA2AServer();
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
 
@@ -396,8 +396,8 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
         IHostedAgentBuilder agent1Builder = builder.AddAIAgent("agent1", "Instructions1", chatClientServiceKey: "chat-client");
         IHostedAgentBuilder agent2Builder = builder.AddAIAgent("agent2", "Instructions2", chatClientServiceKey: "chat-client");
-        agent1Builder.AddA2AServer();
-        agent2Builder.AddA2AServer();
+        agent1Builder.WithInMemorySessionStore().AddA2AServer();
+        agent2Builder.WithInMemorySessionStore().AddA2AServer();
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
 
@@ -418,7 +418,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
         IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
-        agentBuilder.AddA2AServer();
+        agentBuilder.WithInMemorySessionStore().AddA2AServer();
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
 
@@ -438,7 +438,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
         IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
-        agentBuilder.AddA2AServer(options => options.ServerOptions = new A2AServerOptions { SupportsStreaming = false });
+        agentBuilder.WithInMemorySessionStore().AddA2AServer(options => options.ServerOptions = new A2AServerOptions { SupportsStreaming = false });
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
 
@@ -823,6 +823,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         var agent = chatClient.AsAIAgent(name: "message-only");
+        builder.Services.AddKeyedSingleton<AgentSessionStore>(agent.Name, new InMemoryAgentSessionStore());
         builder.Services.AddKeyedSingleton<ITaskStore>(agent.Name, (_, _) =>
             throw new InvalidOperationException("The message-only server must not resolve a task store."));
         builder.AddA2AServer(agent);

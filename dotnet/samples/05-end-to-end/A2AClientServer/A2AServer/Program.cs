@@ -8,6 +8,7 @@ using A2AServer;
 using Azure.AI.Projects;
 using Azure.Identity;
 using Microsoft.Agents.AI;
+using Microsoft.Agents.AI.Hosting;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -58,9 +59,7 @@ AgentCard policyAgentCard = PolicyAgentCard.Create(agentUrl);
 // on both enabled protocol bindings, for example with RequireAuthorization() on each mapping.
 // For claims-based isolation, also call AddHttpContextAccessor() and use a unique caller claim.
 
-// By default, NoopAgentSessionStore is used — sessions are not persisted across requests.
-// To enable multi-turn conversations, register a session store explicitly, e.g.:
-// builder.Services.AddKeyedSingleton<AgentSessionStore>(policyAgent.Name, new InMemoryAgentSessionStore());
+builder.Services.AddKeyedSingleton<AgentSessionStore>(policyAgent.Name, new InMemoryAgentSessionStore());
 
 // Configure the server to enforce the capabilities advertised in the agent card.
 builder.AddA2AServer(policyAgent, options =>

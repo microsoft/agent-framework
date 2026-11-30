@@ -137,6 +137,14 @@ internal static class ChatClientAgentFactory
         {
             Name = "PredictiveStateUpdatesAgent",
             Description = "An agent that demonstrates predictive state updates using Azure OpenAI",
+            // The client sends full history. Keep pending tool calls in session state without
+            // storing or reloading a second copy of the chat messages.
+            ChatHistoryProvider = new InMemoryChatHistoryProvider(new()
+            {
+                ProvideOutputMessageFilter = _ => [],
+                StorageInputRequestMessageFilter = _ => [],
+                StorageInputResponseMessageFilter = _ => [],
+            }),
             // write_document runs on the server without approval, while confirm_changes runs on the client.
             // If the model requests both in one response, the function-invocation loop returns both calls
             // unexecuted because confirm_changes is only a declaration on the server. Bypassing saves

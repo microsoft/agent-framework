@@ -30,8 +30,10 @@ public static class A2AServerServiceCollectionExtensions
     /// <returns>The <paramref name="agentBuilder"/> for chaining.</returns>
     /// <remarks>
     /// <para>
-    /// The default handler returns messages, rejects task operations, and does not resolve a
-    /// registered <see cref="ITaskStore"/>.
+    /// The default handler returns messages, rejects task operations, and requires an
+    /// <see cref="AgentSessionStore"/> keyed by the agent's name. Configure one with
+    /// <c>WithInMemorySessionStore()</c>, <c>WithSessionStore(...)</c>, or a keyed DI registration.
+    /// The default handler does not resolve a registered <see cref="ITaskStore"/>.
     /// </para>
     /// <para>
     /// When a custom <see cref="IAgentHandler"/> is registered under the agent name, the server uses
@@ -180,12 +182,14 @@ public static class A2AServerServiceCollectionExtensions
         var agentHandler = serviceProvider.GetKeyedService<IAgentHandler>(agent.Name);
         if (agentHandler is null)
         {
-            var agentSessionStore = serviceProvider.GetKeyedService<AgentSessionStore>(agent.Name);
+            var agentSessionStore = serviceProvider.GetKeyedService<AgentSessionStore>(agent.Name)
+                ?? throw new InvalidOperationException(agent.Name is null
+                    ? $"No AgentSessionStore is registered for unnamed A2A agent '{agent.Id}'. Register an unkeyed AgentSessionStore."
+                    : $"No AgentSessionStore is registered for A2A agent '{agent.Name}'. Register one keyed by the agent name, or use WithInMemorySessionStore() or WithSessionStore(...) on the hosted agent builder.");
 
             // Ensure that we have an IsolationKeyScopedAgentSessionStore registered.
-            if (agentSessionStore?.GetService<IsolationKeyScopedAgentSessionStore>() is null)
+            if (agentSessionStore.GetService<IsolationKeyScopedAgentSessionStore>() is null)
             {
-                agentSessionStore ??= new NoopAgentSessionStore();
                 agentSessionStore = new IsolationKeyScopedAgentSessionStore(agentSessionStore, isolationKeyProvider, new() { Strict = isolationKeyProvider != null });
             }
 
