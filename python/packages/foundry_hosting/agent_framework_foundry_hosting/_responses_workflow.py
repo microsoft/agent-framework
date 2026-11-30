@@ -9,7 +9,7 @@ import inspect
 import json
 import logging
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, is_dataclass
@@ -31,6 +31,7 @@ from agent_framework import (
 )
 from agent_framework._telemetry import mark_feature_used
 from anyio import CancelScope
+from anyio.lowlevel import checkpoint_if_cancelled
 from azure.ai.agentserver.core import get_request_context
 from azure.ai.agentserver.responses import ResponseContext, ResponseProviderProtocol
 from azure.ai.agentserver.responses._id_generator import IdGenerator
@@ -49,6 +50,7 @@ from ._responses_shared import (
     _HOSTED_PROVIDER_USAGE_KEY,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
+    _is_refusal_text_content,  # pyright: ignore[reportPrivateUsage]
     _item_to_message,  # pyright: ignore[reportPrivateUsage]
     _native_approval_id,  # pyright: ignore[reportPrivateUsage]
     _OutputItemTracker,  # pyright: ignore[reportPrivateUsage]
@@ -230,6 +232,8 @@ async def _project(
     tracker: _OutputItemTracker,
     checkpoint: WorkflowCheckpoint | None,
     aliases: dict[str, str],
+    *,
+    final_answer: bool = False,
 ) -> list[ResponseStreamEvent]:
     updates: list[AgentResponseUpdate] = []
     complete_message = False
@@ -290,13 +294,28 @@ async def _project(
             events = list(tracker.close())
             events.extend([item async for item in stream.output_item_structured_outputs(value)])
             return events
+    final_text = (
+        next(
+            (
+                (update_index, content_index)
+                for update_index, update in reversed(list(enumerate(updates)))
+                for content_index, content in reversed(list(enumerate(update.contents)))
+                if content.type == "text" and content.text and not _is_refusal_text_content(content)
+            ),
+            None,
+        )
+        if final_answer
+        else None
+    )
     events: list[ResponseStreamEvent] = []
-    for update in updates:
+    for update_index, update in enumerate(updates):
+        final_content_index = final_text[1] if final_text is not None and final_text[0] == update_index else None
         projected = [
             item
             async for item in tracker.handle_update(
                 update,
                 complete_message=complete_message,
+                final_answer_content_index=final_content_index,
             )
         ]
         for item_event in projected:
@@ -328,6 +347,28 @@ async def _project(
             aliases[wire_id] = matches[0]
         events.extend(projected)
     return events
+
+
+def _projected_contents(event: WorkflowEvent[Any]) -> Iterator[Content]:
+    if event.type not in ("output", "intermediate", "data"):
+        return
+    data = event.data
+    if isinstance(data, (AgentResponse, ChatResponse)):
+        messages = data.messages
+    elif isinstance(data, Message):
+        messages = [data]
+    elif isinstance(data, list) and data and all(isinstance(item, Message) for item in cast(list[Any], data)):
+        messages = cast(list[Message], data)
+    elif isinstance(data, (AgentResponseUpdate, ChatResponseUpdate)):
+        yield from data.contents
+        return
+    elif isinstance(data, Content):
+        yield data
+        return
+    else:
+        return
+    for message in messages:
+        yield from message.contents
 
 
 class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
@@ -570,9 +611,12 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             buffered: list[WorkflowEvent[Any]] = []
             tracker = _OutputItemTracker(stream, self._allowed_origins)
 
-            async def flush(checkpoint_id: str | None, *, final_answer: bool = False) -> list[ResponseStreamEvent]:
+            async def flush(
+                checkpoint_id: str | None, *, final_answer: bool = False, final_if_idle: bool = False
+            ) -> list[ResponseStreamEvent]:
                 nonlocal stream, tracker, aliases
                 checkpoint = await run.get_checkpoint(checkpoint_id) if run.stored else None
+                final_answer |= final_if_idle and checkpoint is not None and not checkpoint.messages
                 pending = checkpoint.pending_request_info_events if checkpoint is not None else {}
                 next_aliases = {key: value for key, value in aliases.items() if value in pending}
                 draft = ResponseEventStream(
@@ -582,10 +626,29 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 draft.emit_in_progress()
                 next_tracker = _OutputItemTracker(draft, self._allowed_origins)
                 events: list[ResponseStreamEvent] = []
-                for event in buffered:
-                    events.extend(await _project(event, draft, next_tracker, checkpoint, next_aliases))
-                is_final_output = final_answer and bool(buffered) and buffered[-1].type == "output"
-                events.extend(next_tracker.close(final_answer=is_final_output))
+                final_index = next(
+                    (index for index in range(len(buffered) - 1, -1, -1) if buffered[index].type == "output"),
+                    None,
+                )
+                if final_answer and final_index is not None:
+                    for event in buffered:
+                        for content in _projected_contents(event):
+                            if content.type == "function_result":
+                                next_tracker.record_function_result_sources(content)
+                for index, event in enumerate(buffered):
+                    events.extend(
+                        await _project(
+                            event,
+                            draft,
+                            next_tracker,
+                            checkpoint,
+                            next_aliases,
+                            final_answer=final_answer and index == final_index,
+                        )
+                    )
+                    if final_answer and index == final_index:
+                        events.extend(next_tracker.close(final_answer=True))
+                events.extend(next_tracker.close())
                 if final_answer:
                     next_tracker.discard_pending_citations()
                 _hosted_internal_metadata(draft)[_HOSTED_PROVIDER_USAGE_KEY] = next_tracker.usage_details
@@ -601,37 +664,91 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             if not run.has_completed_output:
                 pending_flush = False
                 pending_checkpoint: str | None = None
+
+                async def flush_pending(
+                    *, final_answer: bool = False, final_if_idle: bool = False
+                ) -> list[ResponseStreamEvent]:
+                    nonlocal pending_flush
+                    pending_flush = False
+                    cancelled: asyncio.CancelledError | None = None
+                    task: asyncio.Task[list[ResponseStreamEvent]] | None = None
+                    with CancelScope(shield=True):
+                        task = asyncio.create_task(
+                            flush(pending_checkpoint, final_answer=final_answer, final_if_idle=final_if_idle)
+                        )
+                        while True:
+                            try:
+                                await asyncio.shield(task)
+                                break
+                            except asyncio.CancelledError as exc:
+                                if task.cancelled():
+                                    raise
+                                cancelled = exc
+                            except Exception as exc:
+                                if cancelled is not None:
+                                    logger.error(
+                                        "Native workflow completed superstep persistence failed (%s).",
+                                        type(exc).__name__,
+                                    )
+                                    raise cancelled from exc
+                                raise
+                    if cancelled is not None:
+                        raise cancelled
+                    if task is None:
+                        raise RuntimeError("Completed superstep persistence did not start.")
+                    await checkpoint_if_cancelled()
+                    return task.result()
+
                 iterator = _SignalledIterator(
                     run.events(turn, client_kwargs=client_kwargs, function_invocation_kwargs=function_kwargs),
                     context.shutdown,
                     cancellation_signal,
                     stamp=checkpoint_stamp,
                 )
-                async with aclosing(iterator):
-                    async for event in iterator:
-                        if pending_flush and event.type in (
-                            "superstep_started",
-                            "request_info",
-                            "output",
-                            "intermediate",
-                            "data",
-                        ):
-                            for output_event in await flush(pending_checkpoint):
-                                yield wire(output_event)
-                            if resilient:
-                                yield stream.checkpoint()
-                            pending_flush = False
-                        if (
-                            event.type == "request_info" and event.request_id not in represented_pending
-                        ) or event.type in ("output", "intermediate", "data"):
-                            buffered.append(event)
-                        elif event.type == "superstep_started" and run.stored and run.snapshot is None:
-                            await run.stage(_snapshot(stream), checkpoint_id=iterator.stamp)
-                            if resilient:
-                                yield stream.checkpoint()
-                        elif event.type == "superstep_completed":
-                            pending_checkpoint = iterator.stamp
-                            pending_flush = True
+                try:
+                    async with aclosing(iterator):
+                        async for event in iterator:
+                            if pending_flush and event.type in (
+                                "superstep_started",
+                                "request_info",
+                                "output",
+                                "intermediate",
+                                "data",
+                            ):
+                                for output_event in await flush_pending():
+                                    yield wire(output_event)
+                                if resilient:
+                                    yield stream.checkpoint()
+                            if (
+                                event.type == "request_info" and event.request_id not in represented_pending
+                            ) or event.type in ("output", "intermediate", "data"):
+                                buffered.append(event)
+                            elif event.type == "superstep_started" and run.stored and run.snapshot is None:
+                                await run.stage(_snapshot(stream), checkpoint_id=iterator.stamp)
+                                if resilient:
+                                    yield stream.checkpoint()
+                            elif event.type == "superstep_completed":
+                                pending_checkpoint = iterator.stamp
+                                pending_flush = True
+                except BaseException:
+                    if pending_flush:
+                        try:
+                            await flush_pending(final_if_idle=True)
+                        except Exception as exc:
+                            logger.error(
+                                "Native workflow completed superstep persistence failed (%s).", type(exc).__name__
+                            )
+                    raise
+                if pending_flush:
+                    output_events = await flush_pending(
+                        final_answer=not iterator.signalled,
+                        final_if_idle=iterator.signalled and context.shutdown.is_set() and resilient,
+                    )
+                    if not iterator.signalled or (context.shutdown.is_set() and resilient):
+                        for output_event in output_events:
+                            yield wire(output_event)
+                        if resilient:
+                            yield stream.checkpoint()
                 if iterator.signalled:
                     if context.shutdown.is_set() and resilient and run.snapshot is not None:
                         preserve_for_recovery = True
@@ -640,11 +757,6 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                         await abort()
                         return
                     raise _WorkflowRequestError("The workflow stopped without a recoverable background pair.")
-                if pending_flush:
-                    for output_event in await flush(pending_checkpoint, final_answer=True):
-                        yield wire(output_event)
-                    if resilient:
-                        yield stream.checkpoint()
             if cancellation_signal.is_set():
                 await abort()
                 return

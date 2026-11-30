@@ -6,18 +6,26 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, Literal
 
 import httpx2 as httpx
 from agent_framework import (
+    AgentResponse,
     AgentResponseUpdate,
     Annotation,
     Content,
     Executor,
     Message,
+    Workflow,
+    WorkflowBuilder,
     WorkflowContext,
+    WorkflowEvent,
     handler,
 )
+
+from agent_framework_foundry_hosting._responses_shared import _SignalledIterator
+from agent_framework_foundry_hosting._shared import HostedWorkflowRun
 
 from .toolbox_approval_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     ToolboxApprovalServer,
@@ -77,6 +85,161 @@ class _CitationWorkflowExecutor(Executor):
                 self.stopped.set()
         if self.final_text is not None:
             await ctx.yield_output(Message("assistant", self.final_text))
+
+
+class _OrderedCitationExecutor(Executor):
+    def __init__(
+        self,
+        role: Literal["start", "final", "intermediate"],
+        gate: asyncio.Event,
+        *,
+        output_first: bool,
+        output_shape: Literal["message", "chunked", "compound", "empty_part"],
+    ) -> None:
+        super().__init__(role)
+        self.role = role
+        self.gate = gate
+        self.output_first = output_first
+        self.output_shape = output_shape
+
+    @handler
+    async def run(self, step: int, ctx: WorkflowContext[int, Message | AgentResponse | AgentResponseUpdate]) -> None:
+        if self.role == "start":
+            await ctx.send_message(step)
+            return
+        first = (self.role == "final") == self.output_first
+        if not first:
+            await self.gate.wait()
+        if self.role == "final":
+            if self.output_shape == "chunked":
+                await ctx.yield_output(AgentResponseUpdate(contents=[Content.from_text("Final ")], message_id="final"))
+                await ctx.yield_output(AgentResponseUpdate(contents=[Content.from_text("answer")], message_id="final"))
+            elif self.output_shape == "compound":
+                await ctx.yield_output(
+                    AgentResponse(
+                        messages=[
+                            Message("assistant", "Final answer"),
+                            Message("tool", [_web_search_result("output_call")]),
+                        ]
+                    )
+                )
+            elif self.output_shape == "empty_part":
+                await ctx.yield_output(Message("assistant", [Content.from_text("Final answer"), Content.from_text("")]))
+            else:
+                await ctx.yield_output(Message("assistant", "Final answer"))
+        else:
+            await ctx.yield_output(Message("tool", [_web_search_result("call_1")]))
+            await ctx.yield_output(Message("assistant", "Checking."))
+        if first:
+            self.gate.set()
+
+
+def _ordered_citation_workflow(
+    *, output_first: bool, output_shape: Literal["message", "chunked", "compound", "empty_part"]
+) -> Workflow:
+    gate = asyncio.Event()
+    start = _OrderedCitationExecutor("start", gate, output_first=output_first, output_shape=output_shape)
+    final = _OrderedCitationExecutor("final", gate, output_first=output_first, output_shape=output_shape)
+    intermediate = _OrderedCitationExecutor("intermediate", gate, output_first=output_first, output_shape=output_shape)
+    return (
+        WorkflowBuilder(
+            name="ordered-citations",
+            start_executor=start,
+            output_from=[final],
+            intermediate_output_from=[intermediate],
+        )
+        .add_edge(start, final)
+        .add_edge(start, intermediate)
+        .build()
+    )
+
+
+class _RecoverableCitationExecutor(Executor):
+    def __init__(self, effects: list[int], final_gate: asyncio.Event) -> None:
+        super().__init__("recoverable-citation")
+        self.effects = effects
+        self.final_gate = final_gate
+
+    @handler
+    async def run(self, step: int, ctx: WorkflowContext[int, Message]) -> None:
+        if step == 0:
+            await self.final_gate.wait()
+        self.effects.append(step)
+        await ctx.yield_output(Message("tool", [_web_search_result(f"call_{step}")]))
+        await ctx.yield_output(Message("assistant", f"Step {step}"))
+        if step:
+            await ctx.send_message(step - 1)
+
+
+def _recoverable_citation_workflow(effects: list[int], final_gate: asyncio.Event) -> Workflow:
+    executor = _RecoverableCitationExecutor(effects, final_gate)
+    return WorkflowBuilder(name="recoverable-citations", start_executor=executor).add_edge(executor, executor).build()
+
+
+def _interrupt_after_workflow_event(
+    *,
+    event_type: str = "superstep_completed",
+    signal: asyncio.Event | None = None,
+    failure: BaseException | None = None,
+) -> Callable[[Any], Awaitable[Any]]:
+    original = _SignalledIterator.__anext__
+    armed = False
+
+    async def next_event(iterator: Any) -> Any:
+        nonlocal armed
+        if armed and failure is not None:
+            raise failure
+        event = await original(iterator)
+        if isinstance(event, WorkflowEvent) and event.type == event_type:
+            armed = True
+            if signal is not None:
+                signal.set()
+        return event
+
+    return next_event
+
+
+def _record_workflow_stages(records: list[Mapping[str, Any]]) -> Callable[..., Awaitable[None]]:
+    original = HostedWorkflowRun.stage
+
+    async def stage(run: HostedWorkflowRun, snapshot: Mapping[str, Any], **kwargs: Any) -> None:
+        await original(run, snapshot, **kwargs)
+        records.append(snapshot)
+
+    return stage
+
+
+def _gate_workflow_stage(started: asyncio.Event, release: asyncio.Event) -> Callable[..., Awaitable[None]]:
+    original = HostedWorkflowRun.stage
+
+    async def stage(run: HostedWorkflowRun, snapshot: Mapping[str, Any], **kwargs: Any) -> None:
+        if snapshot.get("output") and not started.is_set():
+            started.set()
+            await release.wait()
+        await original(run, snapshot, **kwargs)
+
+    return stage
+
+
+def _fail_after_workflow_stage(attempts: list[Mapping[str, Any]]) -> Callable[..., Awaitable[None]]:
+    original = HostedWorkflowRun.stage
+
+    async def stage(run: HostedWorkflowRun, snapshot: Mapping[str, Any], **kwargs: Any) -> None:
+        await original(run, snapshot, **kwargs)
+        if snapshot.get("output"):
+            attempts.append(snapshot)
+            raise RuntimeError("The pair was saved before the stage failed.")
+
+    return stage
+
+
+async def _collect_workflow_events(
+    server: Any,
+    request: Any,
+    context: Any,
+    cancellation: asyncio.Event,
+) -> list[Any]:
+    return [event async for event in server._run_workflow(request, context, cancellation)]
 
 
 def _web_search_result(call_id: str) -> Content:

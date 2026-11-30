@@ -723,6 +723,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._pending_url_citation_bytes = 0
         self._text_annotations: list[ResponsesAnnotation] = []
         self._message_text_annotations: dict[int, list[ResponsesAnnotation]] = {}
+        self._attach_sources_on_text_close = False
         # Set when an agent update reports the model stopped early (content filter, token
         # limit); the response then ends as ``incomplete`` instead of ``completed`` so callers
         # can tell a cut-short turn from a successful one. Mirrored onto the response so it
@@ -875,6 +876,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         *,
         complete_message: bool = False,
         approval_session_id: str | None = None,
+        final_answer_content_index: int | None = None,
     ) -> AsyncGenerator[ResponseStreamEvent]:
         """Process one agent update: note its finish reason, then handle each of its contents.
 
@@ -882,9 +884,10 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         finish reason cannot be forgotten on one of them. Set ``complete_message`` when the
         update contains a completed message's independent content parts rather than streaming
         deltas; text and refusal parts then retain their original boundaries and citation offsets.
+        Set ``final_answer_content_index`` to attach sources when that final text part closes.
         """
         self.record_finish_reason(update.finish_reason)
-        for content in update.contents:
+        for index, content in enumerate(update.contents):
             async for event in self.handle(
                 content,
                 message_id=update.message_id,
@@ -892,6 +895,8 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 approval_session_id=approval_session_id,
             ):
                 yield event
+            if index == final_answer_content_index:
+                self._attach_sources_on_text_close = True
 
     async def handle(
         self,
@@ -973,15 +978,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 for citation in citations:
                     self._pending_container_file_citations[citation.filename] = citation
                 self._persist_pending_container_file_citations()
-            skipped_url_citation = False
-            had_url_citations = False
-            for url, title in _url_citations_from_function_result(content):
-                had_url_citations = True
-                skipped_url_citation |= not self._retain_pending_url_citation(url, title)
-            if skipped_url_citation:
-                logger.warning("Pending URL citations exceeded the hosted source limits; excess sources were skipped.")
-            if had_url_citations:
-                self._persist_pending_url_citations()
+            self.record_function_result_sources(content)
             async for event in self._stream.output_item_function_call_output(
                 content.call_id,  # type: ignore[arg-type]
                 _json_safe_to_str(content.result),
@@ -1244,6 +1241,18 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._pending_url_citation_bytes = 0
         self._persist_pending_url_citations()
 
+    def record_function_result_sources(self, content: Content) -> None:
+        """Retain the bounded web sources from a function result."""
+        skipped = False
+        had_sources = False
+        for url, title in _url_citations_from_function_result(content):
+            had_sources = True
+            skipped |= not self._retain_pending_url_citation(url, title)
+        if skipped:
+            logger.warning("Pending URL citations exceeded the hosted source limits; excess sources were skipped.")
+        if had_sources:
+            self._persist_pending_url_citations()
+
     # -- Private open/close helpers --
 
     def _ensure_message_content(
@@ -1398,7 +1407,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             for annotation in self._container_file_annotations_for_text(accumulated):
                 if annotation not in annotations:
                     annotations.append(annotation)
-            if attach_sources:
+            if attach_sources or self._attach_sources_on_text_close:
                 earlier_annotations = chain.from_iterable(self._message_text_annotations.values())
                 annotations.extend(
                     self._source_url_annotations_for_text(accumulated, [*earlier_annotations, *annotations])
@@ -1422,6 +1431,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._active_type = None
         self._active_id = None
         self._accumulated.clear()
+        self._attach_sources_on_text_close = False
 
     def _container_file_annotations_for_text(self, text: str) -> list[ContainerFileCitationBody]:
         candidates: list[tuple[int, int, str, _ContainerFileCitation]] = []
