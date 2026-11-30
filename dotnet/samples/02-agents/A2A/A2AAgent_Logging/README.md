@@ -9,7 +9,7 @@ The sample creates a console logger factory with a minimum level of `Debug` and 
 
 | Configuration | Purpose |
 | --- | --- |
-| `GetAIAgentAsync([new Uri(a2aAgentHost).Host], loggerFactory: loggerFactory)` | Enables A2A protocol diagnostics, such as the warning when streaming continuation falls back to fetching the task. |
+| `GetAIAgentAsync([new Uri(a2aAgentHost).Host], agentOptions, loggerFactory: loggerFactory)` | Enables A2A protocol diagnostics, such as the warning when streaming continuation falls back to fetching the task. `agentOptions` allows plain `http` only when `A2A_AGENT_HOST` uses it, for example with the local echo agent. |
 | `AsBuilder().UseLogging(loggerFactory).Build()` | Wraps the agent in `LoggingAgent`, which logs agent runs. This also applies to streaming runs. |
 
 Normal runs produce `RunAsync invoked.` and `RunAsync completed.` at `Debug`.

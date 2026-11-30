@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net.Http;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Agents.AI;
@@ -161,14 +162,9 @@ public static class AgentCardExtensions
             return card;
         }
 
-        List<AgentInterface> allowed = [];
-        foreach (var agentInterface in interfaces)
-        {
-            if (IsAllowedAddress(agentInterface?.Url, agentOptions, allowedHosts))
-            {
-                allowed.Add(agentInterface!);
-            }
-        }
+        List<AgentInterface> allowed = interfaces
+            .Where(agentInterface => IsAllowedAddress(agentInterface?.Url, agentOptions, allowedHosts))
+            .ToList();
 
         if (allowed.Count == interfaces.Count)
         {
