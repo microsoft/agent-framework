@@ -6,32 +6,18 @@ from __future__ import annotations
 
 from typing import Final
 
-# Host-owned identity, storage, transport, and continuation fields consumed by the default Responses parser.
-_HOST_CONTROLLED_FIELDS: Final[frozenset[str]] = frozenset({
-    "agent",
+RESPONSES_ALLOWED_REQUEST_FIELDS: Final[frozenset[str]] = frozenset({
     "agent_reference",
     "agent_session_id",
     "background",
-    "call_id",
-    "continuation_token",
     "conversation",
-    "conversation_id",
     "input",
-    "previous_response_id",
-    "response_id",
-    "service_session_id",
-    "session_id",
-    "store",
-    "stream",
-    "user",
-    "user_id",
-})
-
-RESPONSES_ALLOWED_REQUEST_FIELDS: Final[frozenset[str]] = _HOST_CONTROLLED_FIELDS | {
     "metadata",
     "model",
-    "stream_options",
-}
+    "previous_response_id",
+    "store",
+    "stream",
+})
 """Responses request fields that the default ``ResponsesHostServer`` parser accepts without applying ``extra_fields``.
 
 Top-level fields outside this set, including a literal ``extra_body``, are reported by the ``extra_fields`` policy.

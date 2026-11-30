@@ -31,13 +31,15 @@ The old parser keywords and request-type name have no compatibility aliases.
 
 Agent input handling is unified across `ResponsesHostServer` and `InvocationsHostServer` (breaking, no aliases):
 
-- Agent parsers on both hosts return `ParsedHostedAgentRequest(messages, options={}, stream=None, background=None)`.
+- Agent parsers on both hosts return `ParsedHostedAgentRequest(messages, options, stream=None, background=None)`.
   Replace `InvocationRun` with `ParsedHostedAgentRequest`.
   Options use `ChatOptions` by default. Annotate provider-specific parsers with
   `ParsedHostedAgentRequest[OpenAIChatOptions]`, `ParsedHostedAgentRequest[FoundryChatOptions]`, or another
   `ChatOptions` extension for typed option keys and autocomplete. Pass typed options directly rather than
-  converting them to an untyped dictionary. Omitting options always creates an empty common `ChatOptions`
-  dictionary; the generic annotation does not add provider defaults or runtime schema validation.
+  converting them to an untyped dictionary. Pass `options={}` when no options are needed. The generic annotation
+  does not add provider defaults or runtime schema validation.
+- `legacy_wire_format` and `unsupported_options` are removed. Invocations uses JSON and framed SSE.
+  Use `extra_fields` for default-parser policy and `parse_input` to accept additional fields.
 - The `prepare_options` hook is removed from agent hosts and `ResponsesWorkflowHostServer`. Build run options in
   `parse_input` (agents) or `WorkflowTurn.client_kwargs` (workflows) instead.
 - Request fields are no longer forwarded as agent run options by default. Responses fields such as `temperature`,
@@ -49,7 +51,7 @@ Agent input handling is unified across `ResponsesHostServer` and `InvocationsHos
   key is reported like any other unconsumed field; its contents are not inspected. Protocol schema and value
   validation still apply to accepted fields.
 - The default Invocations body is `{"messages": ..., "stream": false}`; `message` is renamed to `messages` and the
-  `options` key is no longer consumed.
+  `options` key is no longer consumed. Default messages support strings and serialized user-role text only.
 - With a custom `parse_input` and `history_source="host_managed"`, later turns replay the parsed messages instead of
   the original request items. A conversation created before parsed-history tracking was added fails closed when a
   custom parser is used; start a new conversation to continue. If `max_history_items` truncates part of a multi-item
@@ -293,7 +295,7 @@ fresh factory when its model overrides are already materialized in unchanged
 defaults and a storing client explicitly defaults to `store=False`. Private
 provider continuation is rejected before output is paired or committed.
 
-For legacy message-input workflows, `response_input_messages(request)` converts
+For legacy message-input workflows, `request.get_input_messages()` converts
 only the current Responses turn to `list[Message]`. It does not load outer
 history or decode pending replies. `agent=workflow.as_agent()` is no longer supported.
 Wrapper context providers, history, event projection, and request-info translation are
@@ -421,12 +423,15 @@ unchanged `default_options` apply. The `extra_fields` policy reports unconsumed 
 ignores them, `"ignore"` drops them silently and `"error"` fails the response.
 
 To accept caller settings, supply a sync or async `parse_input(request: ResponsesRequest)` that returns
-`ParsedHostedAgentRequest(messages, options={}, stream=None, background=None)`. `messages` replace the current-turn
+`ParsedHostedAgentRequest(messages, options, stream=None, background=None)`. `messages` replace the current-turn
 input (stored history is still prepended), and a copy of `options` is passed as this turn's run options without
 changing the agent's `default_options`. `stream` and `background`, when set, must match the request flags. The parser
 owns the options it returns: the host checks only that they are a string-keyed mapping and does not inspect their keys
 or `extra_body` contents. The host still applies its own `store` decision for the selected history mode. Agents whose
-`run` does not accept an `options` keyword fail when the parser returns any options. See the
+`run` does not accept an `options` keyword fail when the parser returns any options. The host does not inspect
+developer-provided `extra_body`; a nested transport override can supersede the host's storage setting. The developer
+is responsible for maintaining the selected history and storage contract. Raise `InvalidHostedRequest` for a
+client-visible parser error; other parser exceptions are treated as internal failures. See the
 [agent history and options samples](../../samples/04-hosting/foundry-hosted-agents/responses/basic/).
 
 ### OAuth consent origin allowlist
@@ -592,9 +597,9 @@ Applications can supply a sync or async `parse_input(request)` that returns
 `ParsedHostedAgentRequest(messages, options, stream)`, the same type used by the Responses host, to accept their own
 JSON shape and explicit run options. A **copy** of the options is used for this turn without changing the agent's
 `default_options`. The parser owns the options it returns: the host checks only that they are a string-keyed
-mapping and forwards them without inspecting keys or `extra_body` contents. Agents that cannot accept
-runtime options reject a turn that supplies them; for request-scoped
-factories this is reported after streaming starts as an SSE `error` event with `status: 400`.
+mapping and forwards them without inspecting keys or `extra_body` contents. Agents that cannot accept runtime
+options fail when run; streaming failures are reported in an SSE `error` event. Raise `InvalidHostedRequest` to
+report a client input error; other parser exceptions are internal failures.
 
 Non-streaming success is JSON `{"response": "..."}`. Streaming success is real SSE
 `event: delta` with `{"text": "..."}`, followed by `event: done` with the platform sandbox `session_id`.

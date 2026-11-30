@@ -664,7 +664,7 @@ async def test_checkpoint_mutation_and_foreign_pairing_fail() -> None:
         {"session": "forged"},
         {"additional_function_arguments": {"call_id": "forged"}},
         {"options": {"previous_response_id": "forged"}},
-        WorkflowInvocationKwargs(executor_kwargs={"counter": {"options": {"instructions": "forged"}}}),
+        WorkflowInvocationKwargs(executor_kwargs={"counter": {"options": {"conversation_id": "forged"}}}),
     ],
 )
 def test_client_kwargs_reject_controls_in_all_namespaces(kwargs: Any) -> None:
@@ -683,6 +683,16 @@ def test_tool_context_stays_separate_from_model_options() -> None:
         _scope(),
     )
     assert functions.global_kwargs == {"ticket": "application"}
+
+
+def test_workflow_parser_can_supply_agent_options() -> None:
+    clients, _ = prepare_workflow_kwargs(
+        _workflow(),
+        WorkflowTurn(input=1, client_kwargs={"instructions": "developer", "tools": []}),
+        _scope(),
+    )
+    assert clients.global_kwargs["instructions"] == "developer"
+    assert clients.global_kwargs["tools"] == []
     assert clients.global_kwargs["additional_function_arguments"] == {
         "session_id": "sandbox",
         "user_id": "user",

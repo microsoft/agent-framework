@@ -20,7 +20,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing, suppress
-from copy import copy, deepcopy
+from copy import copy
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
@@ -29,6 +29,7 @@ from agent_framework import (
     AgentResponseUpdate,
     AgentSession,
     ChatOptions,
+    Content,
     ContextProvider,
     FinishReason,
     HistoryProvider,
@@ -43,6 +44,7 @@ from agent_framework import (
 from agent_framework._telemetry import mark_feature_used
 from agent_framework._tools import _load_pending_approval_requests  # pyright: ignore[reportPrivateUsage]
 from agent_framework.exceptions import AgentFrameworkException
+from agent_framework.security import LabeledMessage
 from azure.ai.agentserver.core import create_error_response, get_request_context
 from azure.ai.agentserver.responses import (
     ResponseContext,
@@ -92,12 +94,12 @@ from ._shared import (
     AgentSessionStoreProvider,
     AgentSource,
     ExtraFieldsPolicy,
+    InvalidHostedRequest,
     ParsedHostedAgentRequest,
     ResponsesRequest,
     StoreProvider,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
-    accepts_run_options,
     apply_extra_fields_policy,
     is_agent,
     parse_agent_turn,
@@ -251,7 +253,29 @@ def _record_parsed_input_history(
         raise _PublicResponseFailure(ValueError("Stored parsed Responses history state is invalid."))
     parsed_history = dict(raw_history)
     group_id = secrets.token_urlsafe(18)
-    serialized_messages = [message.to_dict() for message in messages]
+    serialized_messages: list[dict[str, Any]] = []
+    for message in messages:
+        if isinstance(message, LabeledMessage):
+            payload = message.to_dict()
+            content_indices: list[int] = []
+            if isinstance(payload["content"], list):
+                content = list(cast(list[Any], payload["content"]))
+                for index, item in enumerate(content):
+                    if isinstance(item, Content):
+                        content[index] = item.to_dict()
+                        content_indices.append(index)
+                payload["content"] = content
+            base = Message.to_dict(message)
+            serialized_messages.append({
+                "_hosted_labeled_message": payload,
+                "_hosted_labeled_content_indices": content_indices,
+                "_hosted_message_contents": base["contents"],
+                "_hosted_message_properties": {
+                    key: base[key] for key in ("author_name", "message_id", "additional_properties") if key in base
+                },
+            })
+        else:
+            serialized_messages.append(message.to_dict())
     for index, input_item in enumerate(input_items):
         item_id = input_item.get("id")
         if not isinstance(item_id, str) or not item_id:
@@ -354,11 +378,32 @@ async def _history_items_to_messages(
         ):
             raise _PublicResponseFailure(ValueError("Stored parsed Responses history is incomplete."))
         try:
-            parsed_groups[group_id] = [
-                message if isinstance(message, Message) else Message.from_dict(dict(message))
-                for message in raw_messages
-            ]
-        except (TypeError, ValueError) as exc:
+            parsed_groups[group_id] = []
+            for message in raw_messages:
+                if isinstance(message, Message):
+                    restored = message
+                elif "_hosted_labeled_message" in message:
+                    payload = dict(message["_hosted_labeled_message"])
+                    indices = message.get("_hosted_labeled_content_indices", [])
+                    if indices:
+                        content = list(payload["content"])
+                        for index in indices:
+                            content[index] = Content.from_dict(content[index])
+                        payload["content"] = content
+                    restored = LabeledMessage.from_dict(payload)
+                    if "_hosted_message_contents" in message:
+                        restored.contents = Message.from_dict({
+                            "role": restored.role,
+                            "contents": message["_hosted_message_contents"],
+                        }).contents
+                    properties = cast(Mapping[str, Any], message.get("_hosted_message_properties", {}))
+                    restored.author_name = properties.get("author_name")
+                    restored.message_id = properties.get("message_id")
+                    restored.additional_properties = dict(properties.get("additional_properties", {}))
+                else:
+                    restored = Message.from_dict(dict(message))
+                parsed_groups[group_id].append(restored)
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
             raise _PublicResponseFailure(ValueError("Stored parsed Responses history is invalid.")) from exc
 
     messages: list[Message] = []
@@ -381,8 +426,14 @@ def _without_native_approval_controls(messages: Sequence[Message]) -> list[Messa
     application_messages: list[Message] = []
     for message in messages:
         contents = [content for content in message.contents if content.type not in _NATIVE_APPROVAL_CONTENT_TYPES]
-        if contents:
-            application_messages.append(Message(role=message.role, contents=contents))
+        if len(contents) == len(message.contents):
+            application_messages.append(message)
+        elif contents:
+            filtered = copy(message)
+            filtered.contents = contents
+            if isinstance(filtered, LabeledMessage):
+                filtered.content = contents
+            application_messages.append(filtered)
     return application_messages
 
 
@@ -488,13 +539,13 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 Without a parser, the host converts this turn's Responses `input` (including approval replies)
                 and passes no run options; request settings such as `temperature` or `tools` are not forwarded.
                 A parser's `ParsedHostedAgentRequest.messages` replace this turn's converted input;
-                host-managed history is still prepended. Use `response_input_messages(request)` to reuse
+                host-managed history is still prepended. Use `request.get_input_messages()` to reuse
                 the standard conversion.
-                Approval continuations require the default parser. `ParsedHostedAgentRequest.options` are passed to a
-                `RawAgent` as run options; other agents reject non-empty options. `ParsedHostedAgentRequest.stream` and
+                Native approval continuations are validated and bound by the host. `ParsedHostedAgentRequest.options`
+                are passed to the agent as run options. `ParsedHostedAgentRequest.stream` and
                 `ParsedHostedAgentRequest.background` must be `None` or match the request's flags, which the SDK owns.
             extra_fields: Policy for request fields the default parser does not consume, such as `temperature`,
-                `tools`, or `extra_body` entries: `"warn"` (default) logs and ignores them, `"ignore"` drops
+                `tools`, or `extra_body`: `"warn"` (default) logs and ignores them, `"ignore"` drops
                 them silently, and `"error"` returns HTTP 400 before starting a streaming or non-streaming response.
                 It has no effect when `parse_input` is supplied.
             log_level: Logging level forwarded unchanged to AgentServer. `None` preserves the SDK default.
@@ -684,6 +735,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
 
         try:
             turn = await parse_agent_turn(self._parse_input, hosted_request)
+        except InvalidHostedRequest as exc:
+            raise _PublicResponseFailure(exc) from None
         except _InputParserFailure:
             raise
         except (TypeError, ValueError) as exc:
@@ -1011,7 +1064,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                         raise _PublicResponseFailure(ValueError(f"No native pending approval matches {wire_id!r}."))
                     approval_ids[wire_id] = _native_approval_id(cast(Mapping[str, Any], item), session=resolved_session)
             original_messages = await _items_to_messages(
-                input_items,
+                input_items
+                if input_messages is None
+                else [
+                    item for item in input_items if item["type"] in ("mcp_approval_request", "mcp_approval_response")
+                ],
                 session=resolved_session,
                 approval_ids=approval_ids,
                 include_hosted_approval_requests=uses_agent_server_history,
@@ -1268,7 +1325,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 "messages": messages,
                 "session": session,
             }
-            chat_options = cast(ChatOptions[Any], {} if turn is None else deepcopy(dict(turn.options)))
+            chat_options = cast(ChatOptions[Any], {} if turn is None else dict(turn.options))
             are_options_set = bool(chat_options)
             if configuration.agent_server_history:
                 if configuration.client_stores_by_default:
@@ -1292,10 +1349,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             ):
                 chat_options["store"] = False
 
-            if isinstance(agent, RawAgent) or (are_options_set and accepts_run_options(agent)):
+            if isinstance(agent, RawAgent) or are_options_set:
                 run_kwargs["options"] = chat_options
-            elif are_options_set:
-                raise _PublicResponseFailure(TypeError("Only a RawAgent accepts run options returned by parse_input."))
 
             if previous_response_id is not None and context.conversation_id is None and not context.is_recovery:
                 if (

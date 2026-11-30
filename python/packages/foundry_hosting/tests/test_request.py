@@ -14,7 +14,7 @@ from azure.ai.agentserver.responses import ResponseContext
 from azure.ai.agentserver.responses.models import CreateResponse
 from typing_extensions import assert_type
 
-from agent_framework_foundry_hosting import ParsedHostedAgentRequest, ResponsesRequest, response_input_messages
+from agent_framework_foundry_hosting import ParsedHostedAgentRequest, ResponsesRequest
 from agent_framework_foundry_hosting._scope import FoundryRequestScope
 from agent_framework_foundry_hosting._shared import (
     apply_extra_fields_policy,
@@ -41,10 +41,12 @@ def test_response_extra_fields_names_unconsumed_settings_without_inspecting_extr
             "temperature": None,
             "reasoning": {"effort": "high"},
             "extra_body": {"max_tokens": 150, "session_id": "forged"},
+            "user": "caller",
+            "stream_options": {"include_obfuscation": True},
         },
     )
 
-    assert response_extra_fields(request) == ["extra_body", "max_output_tokens", "reasoning"]
+    assert response_extra_fields(request) == ["extra_body", "max_output_tokens", "reasoning", "stream_options", "user"]
     assert response_extra_fields(cast(CreateResponse, {"input": "hi", "model": "m"})) == []
 
 
@@ -68,7 +70,8 @@ async def test_explicit_message_migration_helper_converts_only_current_turn() ->
     context.response_id = "outer-id"
     context.conversation_id = None
     items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "current"}]}]
-    context.get_input_items = AsyncMock(return_value=items)
+    approval = {"type": "mcp_approval_response", "approval_request_id": "pending", "approve": True}
+    context.get_input_items = AsyncMock(return_value=[*items, approval])
     request = ResponsesRequest(
         cast(CreateResponse, {"input": "current"}),
         context,
@@ -79,7 +82,7 @@ async def test_explicit_message_migration_helper_converts_only_current_turn() ->
         "agent_framework_foundry_hosting._responses_shared._items_to_messages",
         new=AsyncMock(return_value=converted),
     ) as converter:
-        result = await response_input_messages(request)
+        result = await request.get_input_messages()
 
     assert result is converted
     converter.assert_awaited_once_with(items)
@@ -121,6 +124,7 @@ async def test_parse_agent_turn_accepts_sync_and_async_parsers() -> None:
     async_turn = await parse_agent_turn(parse_async, "async")
     assert_type(sync_turn, ParsedHostedAgentRequest[OpenAIChatOptions])
     assert_type(async_turn, ParsedHostedAgentRequest[OpenAIChatOptions])
+    assert_type(async_turn.options, OpenAIChatOptions)
     assert sync_turn.messages == "sync"
     assert async_turn.messages == "async"
     assert sync_turn.options == async_turn.options == {"temperature": 0.5, "reasoning": {"effort": "high"}}
@@ -128,9 +132,9 @@ async def test_parse_agent_turn_accepts_sync_and_async_parsers() -> None:
         await parse_agent_turn(lambda _request: cast(Any, "hello"), "invalid")
 
 
-def test_parsed_hosted_agent_request_accepts_typed_messages_with_independent_defaults() -> None:
-    first = ParsedHostedAgentRequest(messages="hello")
-    second = ParsedHostedAgentRequest(messages="world", stream=True, background=False)
+def test_parsed_hosted_agent_request_accepts_typed_messages() -> None:
+    first = ParsedHostedAgentRequest(messages="hello", options={})
+    second = ParsedHostedAgentRequest(messages="world", options={}, stream=True, background=False)
     assert_type(first, ParsedHostedAgentRequest[ChatOptions[None]])
     assert first.messages == "hello"
     assert first.options == second.options == {}
@@ -141,15 +145,20 @@ def test_parsed_hosted_agent_request_accepts_typed_messages_with_independent_def
     assert second.background is False
 
 
+def test_parsed_hosted_agent_request_requires_options() -> None:
+    with pytest.raises(TypeError, match="options"):
+        cast(Any, ParsedHostedAgentRequest)(messages="hello")
+
+
 @pytest.mark.parametrize(
     ("kwargs", "error"),
     [
-        ({"messages": None}, "messages"),
-        ({"messages": [object()]}, "messages"),
+        ({"messages": None, "options": {}}, "messages"),
+        ({"messages": [object()], "options": {}}, "messages"),
         ({"messages": "hello", "options": "not an object"}, "options"),
         ({"messages": "hello", "options": {1: "wrong key"}}, "options"),
-        ({"messages": "hello", "stream": "true"}, "stream"),
-        ({"messages": "hello", "background": 1}, "background"),
+        ({"messages": "hello", "options": {}, "stream": "true"}, "stream"),
+        ({"messages": "hello", "options": {}, "background": 1}, "background"),
     ],
 )
 def test_parsed_hosted_agent_request_rejects_invalid_parser_values(kwargs: dict[str, Any], error: str) -> None:

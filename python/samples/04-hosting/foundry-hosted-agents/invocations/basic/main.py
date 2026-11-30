@@ -9,7 +9,7 @@ from typing import Any
 
 from agent_framework import Agent, InMemoryHistoryProvider
 from agent_framework.foundry import FoundryChatClient, FoundryChatOptions
-from agent_framework_foundry_hosting import InvocationsHostServer, ParsedHostedAgentRequest
+from agent_framework_foundry_hosting import InvalidHostedRequest, InvocationsHostServer, ParsedHostedAgentRequest
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
 from starlette.requests import Request
@@ -24,14 +24,14 @@ async def parse_input(request: Request) -> ParsedHostedAgentRequest[FoundryChatO
     """Map application-specific JSON to a validated agent turn."""
     payload: Any = await request.json()
     if not isinstance(payload, dict) or not isinstance(payload.get("prompt"), str):
-        raise ValueError("prompt must be a string.")
+        raise InvalidHostedRequest("prompt must be a string.")
     raw_options = payload.get("options", {})
     if not isinstance(raw_options, dict):
-        raise ValueError("options must be an object.")
+        raise InvalidHostedRequest("options must be an object.")
     # 2. Allow only caller-controlled generation settings; keep storage developer-owned.
     unknown = set(raw_options) - ALLOWED_OPTIONS
     if unknown:
-        raise ValueError(f"Unsupported options: {', '.join(sorted(unknown))}.")
+        raise InvalidHostedRequest(f"Unsupported options: {', '.join(sorted(unknown))}.")
     options: FoundryChatOptions = {}
     if "temperature" in raw_options:
         options["temperature"] = raw_options["temperature"]
@@ -39,7 +39,7 @@ async def parse_input(request: Request) -> ParsedHostedAgentRequest[FoundryChatO
         options["max_tokens"] = raw_options["max_tokens"]
     stream = payload.get("stream", False)
     if not isinstance(stream, bool):
-        raise ValueError("stream must be a boolean.")
+        raise InvalidHostedRequest("stream must be a boolean.")
     return ParsedHostedAgentRequest[FoundryChatOptions](messages=payload["prompt"], options=options, stream=stream)
 
 

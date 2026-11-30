@@ -15,6 +15,7 @@ import copy
 import json
 import logging
 import os
+import threading
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -58,6 +59,7 @@ from agent_framework._mcp import _MCP_TOOL_RESULT_HOST_PAYLOAD_KEY  # pyright: i
 from agent_framework.ag_ui import AgentFrameworkAgent, InMemoryAGUIThreadSnapshotStore
 from agent_framework.observability import OBSERVABILITY_SETTINGS
 from agent_framework.openai import OpenAIChatClient, OpenAIChatOptions, OpenAIContinuationToken
+from agent_framework.security import ContentLabel, IntegrityLabel, LabeledMessage
 from azure.ai.agentserver.core import FoundryAgentRequestContext, get_request_context
 from azure.ai.agentserver.responses import (
     FileResponseStore,
@@ -84,7 +86,12 @@ from openai.types.responses.response_input_item_param import ResponseInputItemPa
 from openai.types.responses.response_usage import ResponseUsage as OpenAIResponseUsage
 from pydantic import TypeAdapter
 
-from agent_framework_foundry_hosting import ParsedHostedAgentRequest, ResponsesHostServer, ResponsesRequest
+from agent_framework_foundry_hosting import (
+    InvalidHostedRequest,
+    ParsedHostedAgentRequest,
+    ResponsesHostServer,
+    ResponsesRequest,
+)
 from agent_framework_foundry_hosting._responses_shared import (
     _INCOMPLETE_REASON_KEY,  # pyright: ignore[reportPrivateUsage]
     _LATEST_CHECKPOINT_ID_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -2280,7 +2287,7 @@ class TestAgentSessionPersistence:
         assert client.options[0]["max_tokens"] == 256
         assert "session_id" not in client.options[0]
         assert agent.default_options == defaults
-        assert "max_output_tokens, max_tokens, temperature" in caplog.text
+        assert "max_output_tokens, max_tokens, session_id, temperature" in caplog.text
         assert "Supply parse_input to consume them." in caplog.text
 
     @pytest.mark.parametrize("is_async", [False, True])
@@ -2315,7 +2322,9 @@ class TestAgentSessionPersistence:
         client = _RecordingHistoryClient()
         server = _make_server(
             Agent(client=client),
-            parse_input=lambda request: ParsedHostedAgentRequest(messages=f"parsed: {request.request['input']}"),
+            parse_input=lambda request: ParsedHostedAgentRequest(
+                messages=f"parsed: {request.request['input']}", options={}
+            ),
         )
         first = await _post_json(server, {"input": "first", "model": "test-model"})
         second = await _post_json(
@@ -2326,12 +2335,98 @@ class TestAgentSessionPersistence:
         texts = [message.text for message in client.calls[1]]
         assert texts == ["parsed: first", "recorded", "parsed: second"]
 
+    @pytest.mark.parametrize("content_list", [False, True])
+    async def test_parsed_message_metadata_and_labels_survive_history(self, content_list: bool) -> None:
+        client = _RecordingHistoryClient()
+        content = [Content.from_text("labeled")] if content_list else "labeled"
+        labeled = LabeledMessage(
+            role="user", content=content, security_label=ContentLabel(integrity=IntegrityLabel.UNTRUSTED)
+        )
+        labeled.author_name = "external"
+        labeled.message_id = "labeled-id"
+        labeled.additional_properties["source"] = "external"
+        message = Message(
+            "user",
+            ["parsed"],
+            author_name="mailbot",
+            message_id="m1",
+            additional_properties={"security_label": {"source": "mail"}},
+        )
+        session_store = SessionStore()
+        server = _make_server(
+            Agent(client=client),
+            session_store=session_store,
+            parse_input=lambda _: ParsedHostedAgentRequest(messages=[message, labeled], options={}),
+        )
+        first = await _post_json(server, {"input": "first"})
+        saved = await session_store.get(first.json()["id"])
+        assert saved is not None
+        json.dumps(saved.to_dict())
+        second = await _post_json(server, {"input": "second", "previous_response_id": first.json()["id"]})
+        assert second.json()["status"] == "completed", second.json()
+        for messages in client.calls:
+            assert messages[0].author_name == "mailbot"
+            assert messages[0].message_id == "m1"
+            assert messages[0].additional_properties["security_label"] == {"source": "mail"}
+            assert isinstance(messages[1], LabeledMessage)
+            if content_list:
+                assert isinstance(messages[1].content[0], Content)
+                assert messages[1].content[0].text == "labeled"
+            else:
+                assert messages[1].content == "labeled"
+            assert messages[1].security_label.integrity == IntegrityLabel.UNTRUSTED
+            assert messages[1].author_name == "external"
+            assert messages[1].message_id == "labeled-id"
+            assert messages[1].additional_properties["source"] == "external"
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_parser_can_report_client_errors(self, stream: bool) -> None:
+        def parse(_request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            raise InvalidHostedRequest("prompt must be a string")
+
+        server = _make_server(_make_agent(), parse_input=parse)
+        response = await _post_json(server, {"input": "bad", "store": False, "stream": stream})
+        if stream:
+            event = next(event for event in _parse_sse_events(response.text) if event["event"] == "response.failed")
+            failure = event["data"]["response"]
+        else:
+            failure = response.json()
+        assert failure["status"] == "failed"
+        assert failure["error"]["message"] == "prompt must be a string"
+
+    async def test_parser_approval_controls_are_removed_without_losing_metadata(self) -> None:
+        message = Message(
+            "user",
+            ["safe", _make_function_approval_request_content()],
+            author_name="source",
+            additional_properties={"label": "untrusted"},
+        )
+        client = _RecordingHistoryClient()
+        server = _make_server(Agent(client=client), parse_input=lambda _: ParsedHostedAgentRequest(message, {}))
+        response = await _post_json(server, {"input": "hello", "store": False})
+        assert response.json()["status"] == "completed", response.json()
+        result = client.calls[0][0]
+        assert result.text == "safe"
+        assert result.author_name == "source"
+        assert result.additional_properties["label"] == "untrusted"
+        assert all(content.type != "function_approval_request" for content in result.contents)
+
+    async def test_parser_option_objects_keep_their_identity(self) -> None:
+        lock = threading.Lock()
+        agent = _make_agent(stream_updates=[AgentResponseUpdate(contents=[Content.from_text("ok")], role="assistant")])
+        server = _make_server(
+            agent, parse_input=lambda _: ParsedHostedAgentRequest(messages="hi", options=cast(Any, {"tools": [lock]}))
+        )
+        response = await _post_json(server, {"input": "hi", "store": False})
+        assert response.json()["status"] == "completed", response.json()
+        assert agent.run.call_args.kwargs["options"]["tools"][0] is lock
+
     async def test_parse_input_history_rejects_a_capped_partial_input_group(self) -> None:
         client = _RecordingHistoryClient()
 
         def parse_turn(_request: ResponsesRequest) -> ParsedHostedAgentRequest:
             return ParsedHostedAgentRequest(
-                messages=[Message("user", ["parsed first"]), Message("user", ["parsed second"])]
+                messages=[Message("user", ["parsed first"]), Message("user", ["parsed second"])], options={}
             )
 
         server = _make_server(
@@ -2361,11 +2456,15 @@ class TestAgentSessionPersistence:
         ("turn", "payload", "error"),
         [
             (
-                ParsedHostedAgentRequest(messages="x", stream=True),
+                ParsedHostedAgentRequest(messages="x", options={}, stream=True),
                 {"stream": False},
                 "ParsedHostedAgentRequest.stream=True",
             ),
-            (ParsedHostedAgentRequest(messages="x", background=True), {}, "ParsedHostedAgentRequest.background=True"),
+            (
+                ParsedHostedAgentRequest(messages="x", options={}, background=True),
+                {},
+                "ParsedHostedAgentRequest.background=True",
+            ),
             ("not a turn", {}, "parse_input must return ParsedHostedAgentRequest"),
         ],
     )
@@ -2464,7 +2563,7 @@ class TestAgentSessionPersistence:
         response = await _post_json(server, {"input": "hello"})
 
         assert response.json()["status"] == "failed"
-        assert "Only a RawAgent accepts run options" in response.json()["error"]["message"]
+        assert response.json()["error"]["message"] == "An internal server error occurred."
         assert agent.calls == []
 
     async def test_parse_input_options_forwarded_to_custom_agent_that_accepts_options(self) -> None:
@@ -8686,8 +8785,9 @@ class TestFunctionApprovalRoundTrip:
         assert loaded is not None
         assert loaded.to_dict()["state"] == approval_session(request_content).to_dict()["state"]
 
+    @pytest.mark.parametrize("stream", [False, True])
     async def test_round_trip_approval_response_reaches_agent(
-        self, approval_session: Callable[[Content], AgentSession]
+        self, approval_session: Callable[[Content], AgentSession], stream: bool
     ) -> None:
         """Two-turn: turn 1 emits an approval request; turn 2 sends an
         approval response and the agent receives a `function_approval_response`."""
@@ -8700,10 +8800,14 @@ class TestFunctionApprovalRoundTrip:
             ]
         )
         agent.create_session.side_effect = lambda: approval_session(request_content)
+
+        async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options={})
+
         server = _make_server(
             agent,
             session_store=SessionStore(),
-            parse_input=lambda _request: ParsedHostedAgentRequest(messages="parsed by custom parser"),
+            parse_input=parse_input,
         )
 
         first = await _post(server, stream=False)
@@ -8724,10 +8828,14 @@ class TestFunctionApprovalRoundTrip:
                     "approve": True,
                 }
             ],
-            "stream": False,
+            "stream": stream,
         }
         second = await _post_json(server, second_payload)
-        assert second.status_code == 200, second.json()
+        assert second.status_code == 200
+        if stream:
+            assert any(event["event"] == "response.completed" for event in _parse_sse_events(second.text))
+        else:
+            assert second.json()["status"] == "completed"
 
         # The agent's second invocation must have received a
         # function_approval_response content carrying the original function_call.
@@ -8785,14 +8893,19 @@ class TestFunctionApprovalRoundTrip:
         assert len(approval_responses) == 1
         assert approval_responses[0].approved is False
 
-    async def test_approval_response_referencing_unknown_id_fails(self) -> None:
+    @pytest.mark.parametrize("custom_parser", [False, True])
+    async def test_approval_response_referencing_unknown_id_fails(self, custom_parser: bool) -> None:
         """Sending an `mcp_approval_response` for a request id that was
         never persisted must surface as a ``response.failed`` event whose
         ``error.message`` contains the missing approval request id."""
         agent = _make_agent(
             response=AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("ok")])])
         )
-        server = _make_server(agent)
+
+        async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options={})
+
+        server = _make_server(agent, parse_input=parse_input if custom_parser else None)
 
         resp = await _post_json(
             server,
@@ -8820,6 +8933,7 @@ class TestFunctionApprovalRoundTrip:
 
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("approved", [False, True])
+    @pytest.mark.parametrize("custom_parser", [False, True])
     @pytest.mark.parametrize(
         "history_source, downstream_store",
         [("host_managed", False), ("inference_service", True), ("agent_managed", True), ("agent_managed", False)],
@@ -8828,6 +8942,7 @@ class TestFunctionApprovalRoundTrip:
         self,
         stream: bool,
         approved: bool,
+        custom_parser: bool,
         history_source: str,
         downstream_store: bool,
         hosted_approval_client: tuple[OpenAIChatClient, list[dict[str, Any]]],
@@ -8838,10 +8953,15 @@ class TestFunctionApprovalRoundTrip:
             default_options=OpenAIChatOptions(store=downstream_store),
             context_providers=[InMemoryHistoryProvider()] if history_source == "agent_managed" else [],
         )
+
+        async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options={})
+
         server = _make_server(
             agent,
             session_store=SessionStore(),
             history_source=history_source,
+            parse_input=parse_input if custom_parser else None,
             **({"max_history_items": 1} if history_source == "host_managed" else {}),
         )
         first = await _post(server, stream=stream)
@@ -8885,6 +9005,7 @@ class TestFunctionApprovalRoundTrip:
 
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("history_source", ["host_managed", "agent_managed"])
+    @pytest.mark.parametrize("custom_parser", [False, True])
     @pytest.mark.parametrize(
         "arguments, changes",
         [
@@ -8905,6 +9026,7 @@ class TestFunctionApprovalRoundTrip:
         self,
         stream: bool,
         history_source: str,
+        custom_parser: bool,
         arguments: str,
         changes: dict[str, str],
         approval_session: Callable[[Content], AgentSession],
@@ -8919,7 +9041,16 @@ class TestFunctionApprovalRoundTrip:
         agent = _make_agent(response=AgentResponse(messages=[Message(role="assistant", contents=[request])]))
         agent.create_session.side_effect = lambda: approval_session(request)
         store = SessionStore()
-        server = _make_server(agent, session_store=store, history_source=history_source)
+
+        async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options={})
+
+        server = _make_server(
+            agent,
+            session_store=store,
+            history_source=history_source,
+            parse_input=parse_input if custom_parser else None,
+        )
         first_response = await _post(server, stream=stream)
         first = _parse_sse_events(first_response.text)[-1]["data"]["response"] if stream else first_response.json()
         assert first["status"] == "completed", first

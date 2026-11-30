@@ -20,12 +20,12 @@ if TYPE_CHECKING:
         ContextScopedStoreProvider,
         FoundryAgentSessionStore,
         FoundryCheckpointStore,
+        InvalidHostedRequest,
         ParsedHostedAgentRequest,
         ResponsesRequest,
         StoreProvider,
         WorkflowSource,
         WorkflowTurn,
-        response_input_messages,
     )
     from ._toolbox import FoundryToolbox
 
@@ -46,6 +46,7 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
     "FoundryToolbox": "._toolbox",
     "InvocationsHostServer": "._invocations_agent",
     "InvocationsWorkflowHostServer": "._invocations_workflow",
+    "InvalidHostedRequest": "._shared",
     "ParsedHostedAgentRequest": "._shared",
     "ResponsesHostServer": "._responses_agent",
     "ResponsesRequest": "._shared",
@@ -53,7 +54,6 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
     "StoreProvider": "._shared",
     "WorkflowSource": "._shared",
     "WorkflowTurn": "._shared",
-    "response_input_messages": "._shared",
 }
 
 __all__ = [
@@ -66,6 +66,7 @@ __all__ = [
     "FoundryCheckpointStore",
     "FoundryRequestScope",
     "FoundryToolbox",
+    "InvalidHostedRequest",
     "InvocationsHostServer",
     "InvocationsWorkflowHostServer",
     "ParsedHostedAgentRequest",
@@ -75,7 +76,6 @@ __all__ = [
     "StoreProvider",
     "WorkflowSource",
     "WorkflowTurn",
-    "response_input_messages",
 ]
 
 

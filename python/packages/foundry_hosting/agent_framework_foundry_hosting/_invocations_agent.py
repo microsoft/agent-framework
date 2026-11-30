@@ -12,7 +12,6 @@ import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from contextvars import Token
-from copy import deepcopy
 from typing import Any, Literal, cast
 
 from agent_framework import AgentSession, Content, Message, RawAgent, ResponseStream, SessionStore, SupportsAgentRun
@@ -41,10 +40,10 @@ from ._shared import (
     AgentSessionStoreProvider,
     AgentSource,
     ExtraFieldsPolicy,
+    InvalidHostedRequest,
     ParsedHostedAgentRequest,
     StoreProvider,
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
-    accepts_run_options,
     apply_extra_fields_policy,
     is_agent,
     parse_agent_turn,
@@ -55,10 +54,6 @@ from ._shared import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-class _UnsupportedAgentOptions(TypeError):
-    """The agent cannot accept the run options returned by ``parse_input``."""
 
 
 def _validate_invocations_agent_defaults(agent: SupportsAgentRun) -> None:
@@ -77,9 +72,21 @@ def _default_message(value: object) -> str | Message | Content:
     if isinstance(value, Mapping):
         item = cast(Mapping[str, Any], value)
         if "role" in item:
-            return Message.from_dict(dict(item))
+            if item.get("role") != "user":
+                raise ValueError("Default messages must have the user role; use parse_input for other roles.")
+            if "content" in item:
+                raise ValueError("Use 'contents' for serialized messages, or supply parse_input for other shapes.")
+            message = Message.from_dict(dict(item))
+            if any(content.type != "text" or not isinstance(content.text, str) for content in message.contents):
+                raise ValueError("Default messages support text only; use parse_input for other content.")
+            return Message("user", [cast(str, content.text) for content in message.contents])
         if "type" in item:
-            return Content.from_dict(dict(item))
+            if item.get("type") != "text":
+                raise ValueError("Default messages support text only; use parse_input for other content.")
+            content = Content.from_dict(dict(item))
+            if not isinstance(content.text, str):
+                raise ValueError("Default text content must contain a string.")
+            return Content.from_text(content.text)
     raise ValueError("messages must be a string, a message or content object, or a list of them.")
 
 
@@ -128,7 +135,8 @@ class InvocationsHostServer(InvocationAgentServerHost):
             parse_input: Sync or async parser receiving the Starlette `Request` and returning a
                 `ParsedHostedAgentRequest`. Without a parser, accept a JSON object with required `messages`
                 (a string, a serialized Microsoft Agent Framework
-                message or content object, or a list of them) and optional boolean `stream`. Run options
+                user message or text content object, or a list of them) and optional boolean `stream` and
+                `background` (which must be false). Run options
                 are never read from the request by default; return them in `ParsedHostedAgentRequest.options` from a
                 custom parser. Background execution is not supported by the Invocations protocol.
             extra_fields: Policy for request fields the default parser does not consume: `"warn"` logs and
@@ -244,18 +252,16 @@ class InvocationsHostServer(InvocationAgentServerHost):
                 protocol="Invocations",
             )
             parsed = ParsedHostedAgentRequest(
-                messages=_default_messages(body["messages"]), stream=stream, background=background
+                messages=_default_messages(body["messages"]), options={}, stream=stream, background=background
             )
         if parsed.background:
             raise ValueError("Invocations agent hosting does not support background execution.")
         return parsed
 
     @staticmethod
-    def _agent_kwargs(agent: SupportsAgentRun, options: dict[str, Any]) -> dict[str, Any]:
+    def _agent_kwargs(options: dict[str, Any]) -> dict[str, Any]:
         if not options:
             return {}
-        if not accepts_run_options(agent):
-            raise _UnsupportedAgentOptions("The hosted agent does not accept run options returned by parse_input.")
         return {"options": options}
 
     @staticmethod
@@ -282,13 +288,15 @@ class InvocationsHostServer(InvocationAgentServerHost):
 
         try:
             parsed = await self._parse(request)
-            options = deepcopy(dict(parsed.options))
+            options = dict(parsed.options)
         except _InputParserFailure as exc:
             logger.error(
                 "Invocations input parser failed (error_type=%s).",
                 type(exc.__cause__).__name__ if exc.__cause__ is not None else "unknown",
             )
             return JSONResponse({"error": "Failed to prepare invocation request."}, status_code=500)
+        except InvalidHostedRequest as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         except (TypeError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except Exception:
@@ -296,18 +304,13 @@ class InvocationsHostServer(InvocationAgentServerHost):
             return JSONResponse({"error": "Failed to prepare invocation request."}, status_code=500)
 
         if parsed.stream:
-            if options and is_agent(self._agent):
-                try:
-                    self._agent_kwargs(self._agent, options)
-                except _UnsupportedAgentOptions as exc:
-                    return JSONResponse({"error": str(exc)}, status_code=400)
 
             async def stream_response() -> AsyncGenerator[str]:
                 token: Token[FoundryAgentRequestContext] | None = set_request_context(context)
                 try:
                     lock = self._session_locks.setdefault(partition_key, asyncio.Lock())
                     async with lock, self._request_agent(request) as agent:
-                        run_kwargs = self._agent_kwargs(agent, options)
+                        run_kwargs = self._agent_kwargs(options)
                         async with self._request_session(partition_key, context, hosted_scope=hosted_scope) as session:
                             stream = agent.run(parsed.messages, session=session, stream=True, **run_kwargs)
                             completed = False
@@ -336,11 +339,6 @@ class InvocationsHostServer(InvocationAgentServerHost):
                         reset_request_context(token)
                         token = None
                     yield _sse("done", {"session_id": session_id})
-                except _UnsupportedAgentOptions as exc:
-                    if token is not None:
-                        reset_request_context(token)
-                        token = None
-                    yield _sse("error", {"message": str(exc), "code": "unsupported_options", "status": 400})
                 except Exception as exc:
                     logger.exception("Invocations agent stream failed")
                     message, status, code = _invocation_failure(exc)
@@ -357,12 +355,10 @@ class InvocationsHostServer(InvocationAgentServerHost):
         try:
             lock = self._session_locks.setdefault(partition_key, asyncio.Lock())
             async with lock, self._request_agent(request) as agent:
-                run_kwargs = self._agent_kwargs(agent, options)
+                run_kwargs = self._agent_kwargs(options)
                 async with self._request_session(partition_key, context, hosted_scope=hosted_scope) as session:
                     response = await agent.run(parsed.messages, session=session, **run_kwargs)
             return JSONResponse({"response": response.text})
-        except _UnsupportedAgentOptions as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
         except Exception as exc:
             logger.exception("Invocations agent request failed")
             message, status, _ = _invocation_failure(exc)

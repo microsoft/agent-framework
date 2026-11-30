@@ -27,7 +27,6 @@ from agent_framework_foundry_hosting import (
     ResponsesRequest,
     ResponsesWorkflowHostServer,
     WorkflowTurn,
-    response_input_messages,
 )
 from agent_framework_openai import OpenAIChatOptions
 from azure.identity import DefaultAzureCredential
@@ -107,7 +106,7 @@ def build_workflow(request: ResponsesRequest) -> Workflow:
 
 async def parse_input(request: ResponsesRequest) -> WorkflowTurn[list[Message]]:
     """Use the explicit current-turn message migration helper; checkpoints retain prior workflow state."""
-    return WorkflowTurn(input=await response_input_messages(request))
+    return WorkflowTurn(input=await request.get_input_messages())
 
 
 def main() -> None:

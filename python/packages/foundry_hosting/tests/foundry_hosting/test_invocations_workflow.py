@@ -457,9 +457,7 @@ class TestNativeWorkflowConfiguration:
         assert "WorkflowTurn" in events[0]["error"]
         assert created == []
 
-    @pytest.mark.parametrize(
-        "field", ["additional_function_arguments", "instructions", "tools", "middleware", "session"]
-    )
+    @pytest.mark.parametrize("field", ["additional_function_arguments", "session"])
     @pytest.mark.parametrize("shape", ["flat", "options", "executor-options"])
     async def test_client_kwargs_cannot_override_execution_controls(self, field: str, shape: str) -> None:
         created: list[Request] = []

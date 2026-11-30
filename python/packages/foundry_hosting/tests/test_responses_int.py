@@ -54,7 +54,6 @@ from agent_framework_foundry_hosting import (
     ResponsesRequest,
     ResponsesWorkflowHostServer,
     WorkflowTurn,
-    response_input_messages,
 )
 
 _OPENAI_HTTPX = cast(Any, import_module(DefaultAsyncHttpxClient.__mro__[1].__module__.partition(".")[0]))
@@ -1064,7 +1063,7 @@ def _run_resilient_server(
     set_resilient_tasks_enabled(True)
 
     async def parse_input(request: ResponsesRequest) -> WorkflowTurn[list[Message]]:
-        return WorkflowTurn(input=await response_input_messages(request))
+        return WorkflowTurn(input=await request.get_input_messages())
 
     server = ResponsesWorkflowHostServer(
         workflow=lambda request: build_workflow(sleep_seconds),

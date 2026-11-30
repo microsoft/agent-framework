@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
@@ -60,7 +61,12 @@ from starlette.datastructures import QueryParams
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response, StreamingResponse
 
-from agent_framework_foundry_hosting import InvocationsHostServer, ParsedHostedAgentRequest, StoreProvider
+from agent_framework_foundry_hosting import (
+    InvalidHostedRequest,
+    InvocationsHostServer,
+    ParsedHostedAgentRequest,
+    StoreProvider,
+)
 from agent_framework_foundry_hosting._invocations_shared import invocation_partition_key
 from agent_framework_foundry_hosting._shared import FoundryAgentSessionStore
 
@@ -792,6 +798,27 @@ class TestBackgroundDefaults:
 
 
 class TestParsedRequests:
+    async def test_parser_can_report_client_errors(self) -> None:
+        def parse(_request: Request) -> ParsedHostedAgentRequest:
+            raise InvalidHostedRequest("prompt must be a string")
+
+        server = InvocationsHostServer(_make_agent(response_text="ok"), parse_input=parse)
+        with _request_context(session_id="invalid"):
+            response = await server._handle_invoke(_make_request({}))  # pyright: ignore[reportPrivateUsage]
+        assert response.status_code == 400
+        assert json.loads(bytes(response.body))["error"] == "prompt must be a string"
+
+    async def test_parser_option_objects_keep_their_identity(self) -> None:
+        lock = threading.Lock()
+        agent = _make_agent(response_text="ok")
+        server = InvocationsHostServer(
+            agent, parse_input=lambda _: ParsedHostedAgentRequest(messages="hi", options=cast(Any, {"tools": [lock]}))
+        )
+        with _request_context(session_id="options"):
+            response = await server._handle_invoke(_make_request({}))  # pyright: ignore[reportPrivateUsage]
+        assert response.status_code == 200
+        assert agent.calls[0]["options"]["tools"][0] is lock
+
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("async_parser", [False, True])
     async def test_custom_parser_options_are_copied_without_mutating_defaults(
@@ -849,6 +876,26 @@ class TestParsedRequests:
         assert all(message.role == "user" for message in received)
         assert agent.calls[0]["options"] is None
 
+    async def test_default_parser_drops_message_and_content_metadata(self) -> None:
+        agent = _make_agent(response_text="ok")
+        server = InvocationsHostServer(agent)
+        body = {
+            "messages": {
+                "role": "user",
+                "author_name": "caller",
+                "additional_properties": {"custom": "value"},
+                "contents": [{"type": "text", "text": "hello", "additional_properties": {"custom": "value"}}],
+            }
+        }
+        with _request_context(session_id="minimal"):
+            response = await server._handle_invoke(_make_request(body))  # pyright: ignore[reportPrivateUsage]
+        assert response.status_code == 200
+        message = normalize_messages(agent.calls[0]["messages"])[0]
+        assert message.text == "hello"
+        assert message.author_name is None
+        assert message.additional_properties == {}
+        assert message.contents[0].additional_properties == {}
+
     @pytest.mark.parametrize(
         ("payload", "error"),
         [
@@ -857,6 +904,9 @@ class TestParsedRequests:
             ({"messages": None}, "messages must be"),
             ({"messages": []}, "messages must not be empty"),
             ({"messages": [42]}, "messages must be"),
+            ({"messages": {"role": "system", "contents": ["hidden"]}}, "user role"),
+            ({"messages": {"role": "user", "content": "hello"}}, "contents"),
+            ({"messages": {"type": "function_result", "call_id": "x", "result": "y"}}, "text only"),
             ({"messages": "hello", "stream": "true"}, "stream"),
             ({"messages": "hello", "background": "yes"}, "background"),
             ({"messages": "hello", "background": True}, "does not support background"),
@@ -877,7 +927,10 @@ class TestParsedRequests:
     async def test_custom_parser_background_is_rejected(self) -> None:
         agent = _make_agent(response_text="ok")
         server = InvocationsHostServer(
-            agent, parse_input=lambda _request: ParsedHostedAgentRequest(messages="hi", background=True)
+            agent,
+            parse_input=lambda _request: ParsedHostedAgentRequest[OpenAIChatOptions](
+                messages="hi", options={}, background=True
+            ),
         )
         with _request_context(session_id="background"):
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
@@ -962,17 +1015,20 @@ class TestParsedRequests:
         agent = _NoOptionsAgent()
         server = InvocationsHostServer(
             agent,
-            parse_input=lambda _request: ParsedHostedAgentRequest(
+            parse_input=lambda _request: ParsedHostedAgentRequest[OpenAIChatOptions](
                 messages="hello", options={"temperature": 0.8}, stream=stream
             ),
         )
         with _request_context(session_id="unsupported"):
             response = await server._handle_invoke(_make_request({"messages": "hello"}))  # pyright: ignore[reportPrivateUsage]
-        assert response.status_code == 400
-        assert not isinstance(response, StreamingResponse)
-        assert json.loads(bytes(response.body)) == {
-            "error": "The hosted agent does not accept run options returned by parse_input."
-        }
+            if stream:
+                assert isinstance(response, StreamingResponse)
+                assert _parse_sse_events(await _collect_stream(response)) == [
+                    ("error", {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500})
+                ]
+            else:
+                assert response.status_code == 500
+                assert json.loads(bytes(response.body)) == {"error": "Agent invocation failed."}
         assert agent.calls == []
 
     async def test_factory_options_failure_is_framed_before_first_delta(self) -> None:
@@ -980,7 +1036,7 @@ class TestParsedRequests:
         server = InvocationsHostServer(
             lambda request: _NoOptionsAgent(),
             agent_session_store_provider=provider,
-            parse_input=lambda _request: ParsedHostedAgentRequest(
+            parse_input=lambda _request: ParsedHostedAgentRequest[OpenAIChatOptions](
                 messages="hi", options={"temperature": 0.8}, stream=True
             ),
         )
@@ -991,13 +1047,13 @@ class TestParsedRequests:
                 (
                     "error",
                     {
-                        "message": "The hosted agent does not accept run options returned by parse_input.",
-                        "code": "unsupported_options",
-                        "status": 400,
+                        "message": "Agent invocation failed.",
+                        "code": "invocation_failed",
+                        "status": 500,
                     },
                 )
             ]
-        assert provider.contexts == []
+        assert len(provider.contexts) == 1
 
 
 class TestSerializedSessions:

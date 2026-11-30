@@ -14,7 +14,7 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Generic, Literal, Protocol, TypeAlias, TypeGuard, cast
@@ -175,7 +175,7 @@ class ParsedHostedAgentRequest(Generic[OptionsT]):
     ``messages`` and ``options`` map to ``agent.run(messages, options=...)``; ``stream`` and
     ``background`` are host transport controls and are never passed as run options.
     Specify a provider-specific ``ChatOptions`` type to enable option autocomplete.
-    Omitting options supplies an empty common ``ChatOptions`` dictionary.
+    Pass an empty dictionary when this turn has no options.
 
     Args:
         messages: Microsoft Agent Framework message input for this turn, as accepted by ``agent.run``.
@@ -192,7 +192,7 @@ class ParsedHostedAgentRequest(Generic[OptionsT]):
     """
 
     messages: AgentRunInputs
-    options: OptionsT | ChatOptions[None] = field(default_factory=ChatOptions)
+    options: OptionsT
     stream: bool | None = None
     background: bool | None = None
 
@@ -215,6 +215,13 @@ class ParsedHostedAgentRequest(Generic[OptionsT]):
             raise TypeError("ParsedHostedAgentRequest.background must be a boolean or None.")
 
 
+class InvalidHostedRequest(ValueError):
+    """A client input error deliberately reported by a hosted agent parser.
+
+    The message is returned to the caller. Do not include secrets or internal details.
+    """
+
+
 class _InputParserFailure(Exception):
     """A developer parser failed before returning a hosted request."""
 
@@ -232,6 +239,8 @@ async def parse_agent_turn(
     try:
         result = parser(request)
         parsed = await result if inspect.isawaitable(result) else result
+    except InvalidHostedRequest:
+        raise
     except Exception as exc:
         raise _InputParserFailure("parse_input raised an exception.") from exc
     if not isinstance(parsed, ParsedHostedAgentRequest):
@@ -283,6 +292,19 @@ class ResponsesRequest:
         """Read this turn's text input, if present."""
         return await self._context.get_input_text()
 
+    async def get_input_messages(self) -> list[Message]:
+        """Convert current input to messages, excluding native approval controls.
+
+        Agent hosts validate and restore approval controls independently. Native
+        workflow parsers should use ``get_workflow_responses`` for pending replies.
+        """
+        from ._responses_shared import _items_to_messages  # pyright: ignore[reportPrivateUsage]
+
+        items = await self.get_input_items()
+        return await _items_to_messages([
+            item for item in items if item["type"] not in ("mcp_approval_request", "mcp_approval_response")
+        ])
+
     async def get_workflow_responses(self) -> dict[str, Any]:
         """Decode replies against this turn's exact scoped workflow checkpoint.
 
@@ -298,34 +320,12 @@ class ResponsesRequest:
         self._workflow_responses = loader
 
 
-async def response_input_messages(request: ResponsesRequest) -> list[Message]:
-    """Convert only this Responses turn's input items to Microsoft Agent Framework messages.
-
-    Use this in a custom ``parse_input`` for agents or legacy message-input workflows.
-    It does not load outer history, restore checkpoints, resolve native approval replies,
-    or decode pending native workflow replies. Native workflows should prefer typed
-    application inputs and use ``request.get_workflow_responses()`` for resumable pauses.
-    """
-    from ._responses_shared import _items_to_messages  # pyright: ignore[reportPrivateUsage]
-
-    return await _items_to_messages(await request.get_input_items())
-
-
 def validate_extra_fields_policy(policy: str) -> ExtraFieldsPolicy:
     """Reject misspelled extra-field policies at host construction."""
     policies: dict[str, ExtraFieldsPolicy] = {"ignore": "ignore", "warn": "warn", "error": "error"}
     if policy not in policies:
         raise ValueError("extra_fields must be 'ignore', 'warn', or 'error'.")
     return policies[policy]
-
-
-def accepts_run_options(agent: SupportsAgentRun) -> bool:
-    """Return whether an agent's ``run`` signature accepts an ``options`` keyword."""
-    try:
-        inspect.signature(agent.run).bind_partial(options={})
-    except (TypeError, ValueError):
-        return False
-    return True
 
 
 class AgentFactory(Protocol[AgentRequestT]):
@@ -405,21 +405,15 @@ _MAX_STRONG_RESOURCE_IDENTITIES = 1024
 
 _CLIENT_CONTROLS = frozenset({
     "additional_function_arguments",
-    "agent",
     "background",
     "call_id",
     "checkpoint_id",
     "checkpoint_storage",
-    "client_kwargs",
     "continuation_token",
     "conversation",
     "conversation_id",
-    "function_invocation_kwargs",
-    "fresh_factory",
     "input",
-    "instructions",
     "messages",
-    "middleware",
     "previous_response_id",
     "response_id",
     "responses",
@@ -429,9 +423,6 @@ _CLIENT_CONTROLS = frozenset({
     "agent_session_id",
     "store",
     "stream",
-    "tokenizer",
-    "tools",
-    "user",
     "user_id",
 })
 

@@ -98,7 +98,7 @@ def test_native_workflow_and_storage_exports_match_runtime_and_typing_namespace(
         "WorkflowTurn",
         "WorkflowSource",
         "ResponsesRequest",
-        "response_input_messages",
+        "InvalidHostedRequest",
         "ResponsesWorkflowHostServer",
         "InvocationsWorkflowHostServer",
         "INVOCATIONS_ALLOWED_REQUEST_FIELDS",
