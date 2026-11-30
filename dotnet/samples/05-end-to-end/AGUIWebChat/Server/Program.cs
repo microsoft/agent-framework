@@ -6,6 +6,7 @@ using System.ClientModel.Primitives;
 using Azure.Identity;
 using Microsoft.Agents.AI;
 using Microsoft.Agents.AI.Hosting.AGUI.AspNetCore;
+using Microsoft.Extensions.AI;
 using OpenAI;
 using OpenAI.Chat;
 
@@ -13,9 +14,8 @@ WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 builder.Services.AddHttpClient().AddLogging();
 builder.Services.AddAGUIServer();
 
-// WARNING: When adding session persistence (e.g., WithInMemorySessionStore), or running in production,
-// make sure to also register an AgentIsolationKeyProvider to scope sessions by principal in multi-user
-// deployments, e.g.:
+// WARNING: AG-UI stores sessions in memory by default. In multi-user deployments, register an
+// AgentIsolationKeyProvider to keep each user's sessions separate, e.g.:
 // builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = ClaimTypes.NameIdentifier });
 //
 // This sample does not authenticate AG-UI callers. Multi-user hosts must configure authentication
@@ -41,9 +41,18 @@ OpenAIClient azureOpenAIClient = new(
 
 ChatClient chatClient = azureOpenAIClient.GetChatClient(deploymentName);
 
-ChatClientAgent agent = chatClient.AsAIAgent(
-    name: "ChatAssistant",
-    instructions: "You are a helpful assistant.");
+ChatClientAgent agent = chatClient.AsAIAgent(new ChatClientAgentOptions
+{
+    Name = "ChatAssistant",
+    ChatOptions = new ChatOptions { Instructions = "You are a helpful assistant." },
+    // The client sends the conversation on every request. Do not keep a second copy on the server.
+    ChatHistoryProvider = new InMemoryChatHistoryProvider(new()
+    {
+        ProvideOutputMessageFilter = _ => [],
+        StorageInputRequestMessageFilter = _ => [],
+        StorageInputResponseMessageFilter = _ => [],
+    }),
+});
 
 // Map the AG-UI agent endpoint
 app.MapAGUIServer("/ag-ui", agent);

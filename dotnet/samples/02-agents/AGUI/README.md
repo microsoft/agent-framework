@@ -216,6 +216,12 @@ dotnet run
 4. Updates are displayed based on content type
 5. The client sends the full message history each turn (the stateless AG-UI client does not rely on a server-assigned `ConversationId`)
 
+### Chat history and session state
+
+The client sends earlier messages together with each new message. The server agents therefore configure `InMemoryChatHistoryProvider` to neither load nor save chat messages. Otherwise, the server would add its saved copy to the client's copy, and the model would receive earlier messages twice.
+
+This does not disable session storage. AG-UI uses in-memory sessions by default to remember pending approvals and tool calls between requests. These sessions are lost when the server restarts. Clients that send only new messages need a history provider that retains the conversation instead.
+
 ### Protocol Features
 
 - **HTTP POST** for requests
@@ -237,11 +243,11 @@ Multi-user hosts need both controls:
 - **Authentication and authorization:** Validate the caller's credentials and require authorization on the AG-UI endpoint. `AddAGUIServer()` and `MapAGUIServer()` do not configure these controls. Protect endpoints even without session persistence, because callers can consume model resources and invoke the agent's exposed tools.
 - **Session isolation:** Register an `AgentIsolationKeyProvider` so persisted sessions are partitioned by a trusted caller identity. Authentication alone does not prevent one authenticated caller from supplying another caller's `threadId`.
 
-`MapAGUIServer` automatically wraps a keyed `AgentSessionStore` in `IsolationKeyScopedAgentSessionStore` unless the decorator is already present. Both session lookups and saves use the isolation partition. Two users presenting the same `threadId` therefore access different sessions when their isolation keys differ. This applies to directly registered stores, including the Step04 sample; using `WithSessionStore(...)` or `WithInMemorySessionStore(...)` is not required for the endpoint to add the wrapper.
+`MapAGUIServer` automatically wraps its session store in `IsolationKeyScopedAgentSessionStore` unless the decorator is already present. Both session lookups and saves use the isolation partition. Two users presenting the same `threadId` therefore access different sessions when their isolation keys differ. This applies to the default in-memory store and directly registered stores, including the Step04 sample; using `WithSessionStore(...)` or `WithInMemorySessionStore(...)` is not required for the endpoint to add the wrapper.
 
 Without a provider, the endpoint-added wrapper leaves storage keys unchanged. Any caller who knows a persisted thread's ID can then resume that session. With a provider, that wrapper rejects missing or blank isolation keys instead of falling back to shared storage. A preconfigured isolation decorator retains its own options; the `WithSessionStore(...)` and `WithInMemorySessionStore(...)` helpers use strict isolation by default, requiring a key even if no provider was registered.
 
-If no session store is registered, sessions are not persisted across requests. Step04 explicitly enables persistence because approval continuations require server-recorded state. Approval matching does not replace caller isolation or endpoint authorization.
+Sessions are stored in memory unless a keyed store is registered for the agent. Step04 uses session storage to keep the server-recorded approval request until the client sends its decision. Approval matching does not replace caller isolation or endpoint authorization.
 
 ### Configure a multi-user host
 

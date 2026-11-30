@@ -6,7 +6,7 @@ The .NET hosting packages expose agents through several protocols. Authenticatio
 
 | Hosting surface | Endpoint access | Caller-scoped resources |
 | --- | --- | --- |
-| AG-UI | Protect the endpoints returned by `MapAGUIServer`. | Persisted agent sessions, including continuation and approval state. Without a session store, sessions are ephemeral. |
+| AG-UI | Protect the endpoints returned by `MapAGUIServer`. | Agent sessions, including continuation and approval state, are stored in memory by default. |
 | A2A | Protect both HTTP+JSON and JSON-RPC endpoints when both are exposed. | Agent sessions by default. Tasks are only supported with a custom A2A handler. |
 | OpenAI Responses / Conversations | Protect every mapped Responses and Conversations route group. | Responses, conversations, conversation listings, and configured agent sessions. Response/conversation storage does not depend on explicitly registering an `AgentSessionStore`. The mapping does not wrap a configured agent session store; register it with an isolation-enabled helper or wrap it explicitly. |
 | OpenAI Chat Completions | Protect the endpoints returned by `MapOpenAIChatCompletions`. | This adapter does not itself persist conversations across requests. Any additional application-owned state needs its own isolation. |
@@ -74,9 +74,9 @@ Custom providers can resolve trusted identity without ASP.NET Core claims or `IH
 
 ### Understand store defaults
 
-The built-in A2A handler requires an `AgentSessionStore` and throws an `InvalidOperationException` if none resolves when the server is created, normally during endpoint mapping. A custom A2A handler does not require an agent session store. The public `NoopAgentSessionStore` is no longer available; a no-op implementation remains internal to AG-UI only.
+The built-in A2A handler requires an `AgentSessionStore` and throws an `InvalidOperationException` if none resolves when the server is created, normally during endpoint mapping. A custom A2A handler does not require an agent session store.
 
-AG-UI leaves sessions unpersisted when no store is registered. Register a store for approval or tool continuations that need server-owned state across requests. When clients send the full transcript, avoid also retaining that transcript through the agent's chat history provider.
+AG-UI uses a shared in-memory session store unless a keyed store is registered for the agent. Sessions keep pending approvals and tool calls between requests, but are lost when the application restarts. The AG-UI samples disable the server agent's chat history because the client sends the conversation with every request; keeping both copies would send earlier messages to the model twice. See [chat history and session state](../02-agents/AGUI/README.md#chat-history-and-session-state).
 
 For a hosted agent, use `WithSessionStore(...)` or `WithInMemorySessionStore()`. For a named agent instance, register a store keyed by `agent.Name` before building the app:
 

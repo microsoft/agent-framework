@@ -24,7 +24,7 @@ builder.Services.AddAGUIServer();
 // read the same pending approval before either writes back.
 builder.Services.AddKeyedSingleton<AgentSessionStore>("AGUIAssistant", new InMemoryAgentSessionStore());
 
-// WARNING: When session persistence is enabled, in a multi-user deployment you must also register an
+// WARNING: AG-UI stores sessions in memory by default. In a multi-user deployment, also register an
 // AgentIsolationKeyProvider to scope sessions by principal, e.g.:
 // builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = ClaimTypes.NameIdentifier });
 //
@@ -65,10 +65,22 @@ ChatClient openAIChatClient = new OpenAIClient(
     new OpenAIClientOptions { Endpoint = endpoint })
     .GetChatClient(deploymentName);
 
-ChatClientAgent baseAgent = openAIChatClient.AsAIAgent(
-    name: "AGUIAssistant",
-    instructions: "You are a helpful assistant in charge of approving expenses",
-    tools: tools);
+ChatClientAgent baseAgent = openAIChatClient.AsAIAgent(new ChatClientAgentOptions
+{
+    Name = "AGUIAssistant",
+    ChatOptions = new ChatOptions
+    {
+        Instructions = "You are a helpful assistant in charge of approving expenses",
+        Tools = tools,
+    },
+    // The client sends the conversation. Keep pending approvals in the session, not a second chat history.
+    ChatHistoryProvider = new InMemoryChatHistoryProvider(new()
+    {
+        ProvideOutputMessageFilter = _ => [],
+        StorageInputRequestMessageFilter = _ => [],
+        StorageInputResponseMessageFilter = _ => [],
+    }),
+});
 
 // No custom approval protocol is required: MapAGUIServer emits the approval interrupt natively when the
 // model calls the approval-required tool, and resumes the run when the client sends the decision back.

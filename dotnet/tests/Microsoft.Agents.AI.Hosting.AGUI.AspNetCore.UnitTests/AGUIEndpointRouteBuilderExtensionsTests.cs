@@ -204,24 +204,24 @@ public sealed class AGUIEndpointRouteBuilderExtensionsTests
     }
 
     [Fact]
-    public void MapAGUIServer_WithoutSessionStore_FallsBackToNoopStore()
+    public void MapAGUIServer_WithoutKeyedSessionStore_DoesNotResolveDefaultStoreAtMapTime()
     {
         // Arrange
         Mock<IEndpointRouteBuilder> endpointsMock = new();
         Mock<IServiceProvider> serviceProviderMock = new();
         AIAgent agent = new TestAgent();
 
-        // No session store registered - IKeyedServiceProvider returns null by default
         serviceProviderMock.As<IKeyedServiceProvider>();
 
         endpointsMock.Setup(e => e.ServiceProvider).Returns(serviceProviderMock.Object);
         endpointsMock.Setup(e => e.DataSources).Returns([]);
 
-        // Act - should not throw (falls back to NoopAgentSessionStore)
+        // Act
         IEndpointConventionBuilder? result = endpointsMock.Object.MapAGUIServer("/api/agent", agent);
 
         // Assert
         Assert.NotNull(result);
+        serviceProviderMock.Verify(sp => sp.GetService(typeof(InMemoryAgentSessionStore)), Times.Never);
     }
 
     [Fact]

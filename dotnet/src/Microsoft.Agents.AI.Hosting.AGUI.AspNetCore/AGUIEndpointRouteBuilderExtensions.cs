@@ -165,7 +165,8 @@ public static class AGUIEndpointRouteBuilderExtensions
     /// <para>
     /// If an <see cref="AgentSessionStore"/> is registered in dependency injection keyed by the agent's name,
     /// it will be used to persist conversation sessions across requests using the AG-UI thread ID as the
-    /// conversation identifier. If no session store is registered, sessions are ephemeral (not persisted).
+    /// conversation identifier. Otherwise, the shared in-memory store registered by
+    /// <c>AddAGUIServer()</c> is used. In-memory sessions are lost when the application restarts.
     /// The supplied agent instance is used for every request, while the session store is resolved from
     /// <see cref="HttpContext.RequestServices"/> for each request.
     /// </para>
@@ -283,13 +284,13 @@ public static class AGUIEndpointRouteBuilderExtensions
         string? sessionStoreKey,
         string? sessionStorageIdentity)
     {
-        var agentSessionStore = services.GetKeyedService<AgentSessionStore>(sessionStoreKey);
+        var agentSessionStore = services.GetKeyedService<AgentSessionStore>(sessionStoreKey)
+            ?? services.GetRequiredService<InMemoryAgentSessionStore>();
 
         // Ensure that we have an IsolationKeyScopedAgentSessionStore registered.
         var isolationKeyProvider = services.GetService<AgentIsolationKeyProvider>();
-        if (agentSessionStore?.GetService<IsolationKeyScopedAgentSessionStore>() is null)
+        if (agentSessionStore.GetService<IsolationKeyScopedAgentSessionStore>() is null)
         {
-            agentSessionStore ??= new NoopAgentSessionStore();
             agentSessionStore = new IsolationKeyScopedAgentSessionStore(agentSessionStore, isolationKeyProvider, new() { Strict = isolationKeyProvider != null });
         }
 

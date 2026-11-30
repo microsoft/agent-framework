@@ -137,6 +137,12 @@ builder
     .AddAIAgent("AGUIAssistant", (services, name) => chatClient.AsAIAgent(new ChatClientAgentOptions
     {
         Name = name,
+        ChatHistoryProvider = new InMemoryChatHistoryProvider(new()
+        {
+            ProvideOutputMessageFilter = _ => [],
+            StorageInputRequestMessageFilter = _ => [],
+            StorageInputResponseMessageFilter = _ => [],
+        }),
         // Mixed client/server calls otherwise leave both calls unexecuted on the server.
         // Retain server calls in the session and expose only client calls. The client executes them
         // and sends results with matching call IDs on the same thread's continuation request.
@@ -151,7 +157,7 @@ builder
         },
     }, services: services))
     .WithAITool(new HostedWebSearchTool())
-    .WithInMemorySessionStore();
+    .WithInMemorySessionStore(withIsolation: false);
 
 app.MapAGUIServer("AGUIAssistant", "/");
 ```
@@ -170,9 +176,9 @@ The client result carries the original call ID and returns on a continuation req
 
 Both bypassing and session persistence are required for this flow. `AGUIDojoServer` configures the same behavior for `PredictiveStateUpdatesAgent`, which combines server-side `write_document` with client-side `confirm_changes`. Session stores must be keyed by the agent's name.
 
-Only that Dojo agent has a session store. Its `InMemoryChatHistoryProvider` neither loads nor saves chat messages because the client sends the full transcript on each request. The session still retains pending server tool calls; the other Dojo agents use AG-UI's non-persisted default.
+All server agents in this sample disable chat-history loading and saving: the client already sends earlier messages with each request. Loading a saved server copy as well would send those messages to the model twice. Session storage is separate and still remembers pending approvals and tool calls. AG-UI supplies an in-memory session store when an agent has no keyed store registration. Clients that send only new messages need a history provider that retains earlier messages instead.
 
-In-memory storage is for demonstration: it loses sessions on restart and has no size limit or eviction. Production hosts should use a persistent store and an `AgentIsolationKeyProvider` to isolate sessions by authenticated user. The `WithInMemorySessionStore()` helper uses strict isolation by default, so the main server requires a valid isolation key to use that store. Registering an in-memory store alone does not supply caller identity; see the [configuration example](../../02-agents/AGUI/README.md#configure-a-multi-user-host).
+In-memory storage is for demonstration: it loses sessions on restart and has no size limit or eviction. Production hosts should use a persistent store and an `AgentIsolationKeyProvider` to isolate sessions by authenticated user. The main server uses `withIsolation: false` for local single-user use; the endpoint still applies caller isolation when a provider is registered. Registering an in-memory store alone does not supply caller identity; see the [configuration example](../../02-agents/AGUI/README.md#configure-a-multi-user-host).
 
 ### Client Side
 

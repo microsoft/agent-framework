@@ -178,12 +178,20 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         Assert.Contains("assistant turn 3", namedAgainResponse);
     }
 
-    [Fact]
-    public async Task MapAGUIServer_WithAgentInstances_PartitionsSessionsByNameAsync()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MapAGUIServer_WithAgentInstances_PartitionsSessionsByNameAsync(bool useDefaultStore)
     {
         // Arrange
         await this.StartAsync(
-            services => services.AddKeyedSingleton<AgentSessionStore>(KeyedService.AnyKey, new InMemoryAgentSessionStore()),
+            services =>
+            {
+                if (!useDefaultStore)
+                {
+                    services.AddKeyedSingleton<AgentSessionStore>(KeyedService.AnyKey, new InMemoryAgentSessionStore());
+                }
+            },
             app =>
             {
                 app.MapAGUIServer("/first", new TurnCountingAgent("assistant"));
@@ -202,13 +210,21 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         Assert.Contains("other turn 1", otherNameResponse);
     }
 
-    [Fact]
-    public async Task MapAGUIServer_WithUnnamedAgentInstances_PartitionsSessionsByInstanceAsync()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MapAGUIServer_WithUnnamedAgentInstances_PartitionsSessionsByInstanceAsync(bool useDefaultStore)
     {
         // Arrange
         TurnCountingAgent agent = new(name: null);
         await this.StartAsync(
-            services => services.AddSingleton<AgentSessionStore>(new InMemoryAgentSessionStore()),
+            services =>
+            {
+                if (!useDefaultStore)
+                {
+                    services.AddSingleton<AgentSessionStore>(new InMemoryAgentSessionStore());
+                }
+            },
             app =>
             {
                 app.MapAGUIServer("/first", agent);
@@ -240,7 +256,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
     [InlineData("assistant", true)]
     [InlineData("assistant", false)]
     [InlineData(null, false)]
-    public async Task MapAGUIServer_WithoutSessionStore_DoesNotPersistSessionsAsync(string? agentName, bool registerByName)
+    public async Task MapAGUIServer_WithoutKeyedSessionStore_PersistsSessionsInMemoryAsync(string? agentName, bool registerByName)
     {
         // Arrange
         const string RegistrationName = "assistant-registration";
@@ -268,15 +284,18 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         // Act
         string firstResponse = await this.PostRunAsync("/ag-ui", "thread-1");
         string secondResponse = await this.PostRunAsync("/ag-ui", "thread-1");
+        string otherThreadResponse = await this.PostRunAsync("/ag-ui", "thread-2");
 
         // Assert
         Assert.Contains("turn 1", firstResponse);
-        Assert.Contains("turn 1", secondResponse);
-        Assert.DoesNotContain("turn 2", secondResponse);
+        Assert.Contains("turn 2", secondResponse);
+        Assert.Contains("turn 1", otherThreadResponse);
     }
 
-    [Fact]
-    public async Task MapAGUIServer_WithClientOwnedHistory_DoesNotDuplicateOrPersistReplayedMessagesAsync()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MapAGUIServer_WithClientOwnedHistory_DoesNotDuplicateOrPersistReplayedMessagesAsync(bool useDefaultStore)
     {
         // Arrange
         List<string[]> modelRequests = [];
@@ -300,8 +319,18 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         });
         InMemoryAgentSessionStore store = new();
         await this.StartAsync(
-            services => services.AddKeyedSingleton<AgentSessionStore>(agent.Name, store),
+            services =>
+            {
+                if (!useDefaultStore)
+                {
+                    services.AddKeyedSingleton<AgentSessionStore>(agent.Name, store);
+                }
+            },
             app => app.MapAGUIServer("/ag-ui", agent));
+        if (useDefaultStore)
+        {
+            store = this._app!.Services.GetRequiredService<InMemoryAgentSessionStore>();
+        }
 
         // Act
         using HttpResponseMessage firstResponse = await this.SendRunAsync("/ag-ui", "thread-1",
@@ -331,6 +360,34 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
                 MessageId = "assistant-1",
             };
         }
+    }
+
+    [Fact]
+    public async Task MapAGUIServer_WithDefaultSessionStore_IsolatesCallersAndRejectsMissingKeyAsync()
+    {
+        // Arrange
+        string? isolationKey = "alice";
+        Mock<AgentIsolationKeyProvider> isolationKeyProvider = new();
+        isolationKeyProvider.Setup(provider => provider.GetIsolationKeyAsync(It.IsAny<CancellationToken>()))
+            .Returns(() => new ValueTask<string?>(isolationKey));
+        await this.StartAsync(
+            services => services.AddSingleton(isolationKeyProvider.Object),
+            app => app.MapAGUIServer("/ag-ui", new TurnCountingAgent("assistant")));
+
+        // Act
+        string aliceResponse = await this.PostRunAsync("/ag-ui", "thread-1");
+        isolationKey = "bob";
+        string bobResponse = await this.PostRunAsync("/ag-ui", "thread-1");
+        isolationKey = "alice";
+        string aliceAgainResponse = await this.PostRunAsync("/ag-ui", "thread-1");
+        isolationKey = null;
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => this.SendRunAsync("/ag-ui", "thread-1"));
+
+        // Assert
+        Assert.Contains("turn 1", aliceResponse);
+        Assert.Contains("turn 1", bobResponse);
+        Assert.Contains("turn 2", aliceAgainResponse);
+        Assert.Contains("isolation key is required", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -375,12 +432,20 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         Assert.Equal(0, sessionStoreResolutions);
     }
 
-    [Fact]
-    public async Task MapAGUIServer_WithAgentSelector_PersistsSessionsAcrossNewAgentInstancesAsync()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MapAGUIServer_WithAgentSelector_PersistsSessionsAcrossNewAgentInstancesAsync(bool useDefaultStore)
     {
         // Arrange
         await this.StartAsync(
-            services => services.AddKeyedSingleton<AgentSessionStore>("dynamic", new InMemoryAgentSessionStore()),
+            services =>
+            {
+                if (!useDefaultStore)
+                {
+                    services.AddKeyedSingleton<AgentSessionStore>("dynamic", new InMemoryAgentSessionStore());
+                }
+            },
             app => app.MapAGUIServer("/ag-ui", _ => new TurnCountingAgent("dynamic")));
 
         // Act

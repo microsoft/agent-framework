@@ -336,7 +336,9 @@ internal sealed class FakeChatClientAgent : AIAgent
         new(serializedState.Deserialize<FakeAgentSession>(jsonSerializerOptions)!);
 
     protected override ValueTask<JsonElement> SerializeSessionCoreAsync(AgentSession session, JsonSerializerOptions? jsonSerializerOptions = null, CancellationToken cancellationToken = default)
-        => throw new NotImplementedException();
+    {
+        return new(JsonSerializer.SerializeToElement((FakeAgentSession)session, jsonSerializerOptions));
+    }
 
     protected override async Task<AgentResponse> RunCoreAsync(
         IEnumerable<ChatMessage> messages,

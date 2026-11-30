@@ -39,41 +39,56 @@ internal static class ChatClientAgentFactory
     {
         ChatClient chatClient = s_azureOpenAIClient!.GetChatClient(s_deploymentName!);
 
-        return chatClient.AsAIAgent(
-            name: "AgenticChat",
-            description: "A simple chat agent using Azure OpenAI");
+        return chatClient.AsAIAgent(new ChatClientAgentOptions
+        {
+            Name = "AgenticChat",
+            Description = "A simple chat agent using Azure OpenAI",
+            ChatHistoryProvider = CreateChatHistoryProvider(),
+        });
     }
 
     public static ChatClientAgent CreateBackendToolRendering()
     {
         ChatClient chatClient = s_azureOpenAIClient!.GetChatClient(s_deploymentName!);
 
-        return chatClient.AsAIAgent(
-            name: "BackendToolRenderer",
-            description: "An agent that can render backend tools using Azure OpenAI",
-            tools: [AIFunctionFactory.Create(
-                GetWeather,
-                name: "get_weather",
-                description: "Get the weather for a given location.",
-                AGUIDojoServerSerializerContext.Default.Options)]);
+        return chatClient.AsAIAgent(new ChatClientAgentOptions
+        {
+            Name = "BackendToolRenderer",
+            Description = "An agent that can render backend tools using Azure OpenAI",
+            ChatHistoryProvider = CreateChatHistoryProvider(),
+            ChatOptions = new ChatOptions
+            {
+                Tools = [AIFunctionFactory.Create(
+                    GetWeather,
+                    name: "get_weather",
+                    description: "Get the weather for a given location.",
+                    AGUIDojoServerSerializerContext.Default.Options)],
+            },
+        });
     }
 
     public static ChatClientAgent CreateHumanInTheLoop()
     {
         ChatClient chatClient = s_azureOpenAIClient!.GetChatClient(s_deploymentName!);
 
-        return chatClient.AsAIAgent(
-            name: "HumanInTheLoopAgent",
-            description: "An agent that involves human feedback in its decision-making process using Azure OpenAI");
+        return chatClient.AsAIAgent(new ChatClientAgentOptions
+        {
+            Name = "HumanInTheLoopAgent",
+            Description = "An agent that involves human feedback in its decision-making process using Azure OpenAI",
+            ChatHistoryProvider = CreateChatHistoryProvider(),
+        });
     }
 
     public static ChatClientAgent CreateToolBasedGenerativeUI()
     {
         ChatClient chatClient = s_azureOpenAIClient!.GetChatClient(s_deploymentName!);
 
-        return chatClient.AsAIAgent(
-            name: "ToolBasedGenerativeUIAgent",
-            description: "An agent that uses tools to generate user interfaces using Azure OpenAI");
+        return chatClient.AsAIAgent(new ChatClientAgentOptions
+        {
+            Name = "ToolBasedGenerativeUIAgent",
+            Description = "An agent that uses tools to generate user interfaces using Azure OpenAI",
+            ChatHistoryProvider = CreateChatHistoryProvider(),
+        });
     }
 
     public static AIAgent CreateAgenticUI(JsonSerializerOptions options)
@@ -83,6 +98,7 @@ internal static class ChatClientAgentFactory
         {
             Name = "AgenticUIAgent",
             Description = "An agent that generates agentic user interfaces using Azure OpenAI",
+            ChatHistoryProvider = CreateChatHistoryProvider(),
             ChatOptions = new ChatOptions
             {
                 Instructions = """
@@ -122,9 +138,12 @@ internal static class ChatClientAgentFactory
     {
         ChatClient chatClient = s_azureOpenAIClient!.GetChatClient(s_deploymentName!);
 
-        var baseAgent = chatClient.AsAIAgent(
-            name: "SharedStateAgent",
-            description: "An agent that demonstrates shared state patterns using Azure OpenAI");
+        var baseAgent = chatClient.AsAIAgent(new ChatClientAgentOptions
+        {
+            Name = "SharedStateAgent",
+            Description = "An agent that demonstrates shared state patterns using Azure OpenAI",
+            ChatHistoryProvider = CreateChatHistoryProvider(),
+        });
 
         return new SharedStateAgent(baseAgent, options);
     }
@@ -137,14 +156,7 @@ internal static class ChatClientAgentFactory
         {
             Name = "PredictiveStateUpdatesAgent",
             Description = "An agent that demonstrates predictive state updates using Azure OpenAI",
-            // The client sends full history. Keep pending tool calls in session state without
-            // storing or reloading a second copy of the chat messages.
-            ChatHistoryProvider = new InMemoryChatHistoryProvider(new()
-            {
-                ProvideOutputMessageFilter = _ => [],
-                StorageInputRequestMessageFilter = _ => [],
-                StorageInputResponseMessageFilter = _ => [],
-            }),
+            ChatHistoryProvider = CreateChatHistoryProvider(),
             // write_document runs on the server without approval, while confirm_changes runs on the client.
             // If the model requests both in one response, the function-invocation loop returns both calls
             // unexecuted because confirm_changes is only a declaration on the server. Bypassing saves
@@ -185,6 +197,17 @@ internal static class ChatClientAgentFactory
         });
 
         return new PredictiveStateUpdatesAgent(baseAgent, options);
+    }
+
+    private static InMemoryChatHistoryProvider CreateChatHistoryProvider()
+    {
+        // The client sends the conversation on every request. Keep session state, but not a second chat history.
+        return new(new()
+        {
+            ProvideOutputMessageFilter = _ => [],
+            StorageInputRequestMessageFilter = _ => [],
+            StorageInputResponseMessageFilter = _ => [],
+        });
     }
 
     [Description("Get the weather for a given location.")]

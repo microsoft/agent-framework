@@ -3,7 +3,7 @@
 This sample demonstrates a Blazor-based web chat application using the AG-UI protocol to communicate with an AI agent server.
 
 > [!WARNING]
-> This sample does not authenticate AG-UI callers. Before exposing it to other users, configure authentication and endpoint authorization, and enable caller isolation if you add session persistence. Follow the shared [AG-UI security configuration](../../02-agents/AGUI/README.md#security-considerations). Azure OpenAI credentials authenticate the server to the model service, not users to this application.
+> This sample does not authenticate AG-UI callers. Before exposing it to other users, configure authentication, endpoint authorization, and caller isolation. Follow the shared [AG-UI security configuration](../../02-agents/AGUI/README.md#security-considerations). Azure OpenAI credentials authenticate the server to the model service, not users to this application.
 
 The sample consists of two projects:
 
@@ -80,15 +80,25 @@ OpenAIClient openAIClient = new OpenAIClient(
 ChatClient chatClient = openAIClient.GetChatClient(deploymentName);
 
 // Create AI agent
-ChatClientAgent agent = chatClient.AsAIAgent(
-    name: "ChatAssistant",
-    instructions: "You are a helpful assistant.");
+ChatClientAgent agent = chatClient.AsAIAgent(new ChatClientAgentOptions
+{
+    Name = "ChatAssistant",
+    ChatOptions = new ChatOptions { Instructions = "You are a helpful assistant." },
+    ChatHistoryProvider = new InMemoryChatHistoryProvider(new()
+    {
+        ProvideOutputMessageFilter = _ => [],
+        StorageInputRequestMessageFilter = _ => [],
+        StorageInputResponseMessageFilter = _ => [],
+    }),
+});
 
 // Map AG-UI endpoint
 app.MapAGUIServer("/ag-ui", agent);
 ```
 
 The server exposes the agent via the AG-UI protocol at `http://localhost:5100/ag-ui`.
+
+The client sends the conversation with each request. The server's history provider therefore neither loads nor saves chat messages; otherwise, the model would receive earlier messages twice. AG-UI still keeps session state in memory for approvals and tool continuations. That state is lost when the server restarts.
 
 ### Client (Blazor Web App)
 

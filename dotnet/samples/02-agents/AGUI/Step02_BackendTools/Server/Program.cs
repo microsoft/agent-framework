@@ -16,9 +16,8 @@ builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.TypeInfoResolverChain.Add(SampleJsonSerializerContext.Default));
 builder.Services.AddAGUIServer();
 
-// WARNING: When adding session persistence (e.g., WithInMemorySessionStore), or running in production,
-// make sure to also register an AgentIsolationKeyProvider to scope sessions by principal in multi-user
-// deployments, e.g.:
+// WARNING: AG-UI stores sessions in memory by default. In multi-user deployments, register an
+// AgentIsolationKeyProvider to keep each user's sessions separate, e.g.:
 // builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = ClaimTypes.NameIdentifier });
 //
 // This sample does not authenticate AG-UI callers. Multi-user hosts must configure authentication
@@ -95,10 +94,22 @@ ChatClient chatClient = new OpenAIClient(
     new OpenAIClientOptions { Endpoint = endpoint })
     .GetChatClient(deploymentName);
 
-ChatClientAgent agent = chatClient.AsAIAgent(
-    name: "AGUIAssistant",
-    instructions: "You are a helpful assistant with access to restaurant information.",
-    tools: tools);
+ChatClientAgent agent = chatClient.AsAIAgent(new ChatClientAgentOptions
+{
+    Name = "AGUIAssistant",
+    ChatOptions = new ChatOptions
+    {
+        Instructions = "You are a helpful assistant with access to restaurant information.",
+        Tools = tools,
+    },
+    // The client sends the conversation on every request. Do not keep a second copy on the server.
+    ChatHistoryProvider = new InMemoryChatHistoryProvider(new()
+    {
+        ProvideOutputMessageFilter = _ => [],
+        StorageInputRequestMessageFilter = _ => [],
+        StorageInputResponseMessageFilter = _ => [],
+    }),
+});
 
 // Map the AG-UI agent endpoint
 app.MapAGUIServer("/", agent);

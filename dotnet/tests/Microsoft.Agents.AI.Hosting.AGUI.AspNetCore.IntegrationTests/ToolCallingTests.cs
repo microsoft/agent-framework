@@ -519,11 +519,6 @@ public sealed class ToolCallingTests : IAsyncDisposable
         builder.Services.AddAGUIServer();
         builder.WebHost.UseTestServer();
 
-        if (enableInvocableFunctionBypassing)
-        {
-            builder.Services.AddKeyedSingleton<AgentSessionStore>("base-agent", new InMemoryAgentSessionStore());
-        }
-
         // Configure HTTP JSON options if custom serializer options provided
         if (jsonSerializerOptions?.TypeInfoResolver != null)
         {
@@ -539,12 +534,12 @@ public sealed class ToolCallingTests : IAsyncDisposable
             Name = "base-agent",
             Description = "A base agent for tool testing",
             EnableInvocableFunctionBypassing = enableInvocableFunctionBypassing,
-            ChatHistoryProvider = enableInvocableFunctionBypassing ? new InMemoryChatHistoryProvider(new()
+            ChatHistoryProvider = new InMemoryChatHistoryProvider(new()
             {
                 ProvideOutputMessageFilter = _ => [],
                 StorageInputRequestMessageFilter = _ => [],
                 StorageInputResponseMessageFilter = _ => [],
-            }) : null,
+            }),
             ChatOptions = new ChatOptions { Tools = serverTools ?? [] },
         });
         this._app.MapAGUIServer("/agent", baseAgent);

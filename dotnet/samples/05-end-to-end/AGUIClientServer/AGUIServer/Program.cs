@@ -33,9 +33,8 @@ IChatClient chatClient = new OpenAIClient(
     .GetResponsesClient()
     .AsIChatClientWithStoredOutputDisabled(model: deploymentName);
 
-// WARNING: When adding session persistence (e.g., WithInMemorySessionStore), or running in production,
-// make sure to also register an AgentIsolationKeyProvider to scope sessions by principal in multi-user
-// deployments, e.g.:
+// WARNING: AG-UI stores sessions in memory by default. In multi-user deployments, register an
+// AgentIsolationKeyProvider to keep each user's sessions separate, e.g.:
 // builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = ClaimTypes.NameIdentifier });
 //
 // This sample does not authenticate AG-UI callers. Multi-user hosts must configure authentication
@@ -50,6 +49,13 @@ builder
     .AddAIAgent(AgentName, (services, name) => chatClient.AsAIAgent(new ChatClientAgentOptions
     {
         Name = name,
+        // The client sends the conversation. Keep pending tool calls in the session, not a second chat history.
+        ChatHistoryProvider = new InMemoryChatHistoryProvider(new()
+        {
+            ProvideOutputMessageFilter = (a) => [],
+            StorageInputRequestMessageFilter = (b) => [],
+            StorageInputResponseMessageFilter = (c) => [],
+        }),
         // Client tools are declarations on the server. If the model requests client and server tools
         // in the same response, the function-invocation loop returns both calls without executing them.
         // Bypassing keeps the non-approval-required server calls in the server session and initially
@@ -58,8 +64,7 @@ builder
         // the server executes the stored calls rather than trusting calls replayed in client-supplied history.
         // The executed server calls and their matching results then appear in the continuation stream
         // as completed history, not as requests for the client to execute those server tools.
-        // WithInMemorySessionStore below is required to retain those calls between HTTP requests;
-        // without a session store, the deferred calls are lost when the client continues the run.
+        // The session store retains those calls between HTTP requests.
         EnableInvocableFunctionBypassing = true,
         ChatOptions = new ChatOptions
         {

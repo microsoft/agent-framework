@@ -19,9 +19,8 @@ builder.Services.AddAGUIServer();
 // Configure to listen on port 8888
 builder.WebHost.UseUrls("http://localhost:8888");
 
-// WARNING: When adding session persistence (e.g., WithInMemorySessionStore), or running in production,
-// make sure to also register an AgentIsolationKeyProvider to scope sessions by principal in multi-user
-// deployments, e.g.:
+// WARNING: AG-UI stores sessions in memory by default. In multi-user deployments, register an
+// AgentIsolationKeyProvider to keep each user's sessions separate, e.g.:
 // builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = ClaimTypes.NameIdentifier });
 //
 // This sample does not authenticate AG-UI callers. Multi-user hosts must configure authentication
@@ -76,6 +75,13 @@ AIAgent baseAgent = chatClient.AsAIAgent(new ChatClientAgentOptions
 {
     Name = "RecipeAgent",
     Description = "An agent that maintains a shared recipe state with the user.",
+    // The client sends the conversation on every request. Do not keep a second copy on the server.
+    ChatHistoryProvider = new InMemoryChatHistoryProvider(new()
+    {
+        ProvideOutputMessageFilter = _ => [],
+        StorageInputRequestMessageFilter = _ => [],
+        StorageInputResponseMessageFilter = _ => [],
+    }),
     ChatOptions = new ChatOptions
     {
         Instructions = SharedStateSystemPrompt,
