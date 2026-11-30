@@ -28,7 +28,7 @@ from pytest import raises
 
 from agent_framework_hosting_mcp import AgentMCPTool
 
-from .agent_tool_helpers import RecordingClient
+from .agent_tool_helpers import RecordingClient  # pyrefly: ignore[missing-import] - pytest's test package
 
 _VALID_TOOL_ARGUMENTS: dict[str, Any] = {
     "task": "hello",
