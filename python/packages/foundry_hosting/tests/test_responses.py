@@ -95,6 +95,8 @@ from agent_framework_foundry_hosting import (
 from agent_framework_foundry_hosting._responses_shared import (
     _INCOMPLETE_REASON_KEY,  # pyright: ignore[reportPrivateUsage]
     _LATEST_CHECKPOINT_ID_KEY,  # pyright: ignore[reportPrivateUsage]
+    _NATIVE_APPROVAL_ID_KEY,  # pyright: ignore[reportPrivateUsage]
+    _NATIVE_APPROVAL_OCCURRENCE_KEY,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _annotations_to_output_text,  # pyright: ignore[reportPrivateUsage]
     _await_before_signal,  # pyright: ignore[reportPrivateUsage]
@@ -2964,8 +2966,9 @@ class TestAgentSessionPersistence:
         assert "before its continuation token was stored" in _failure_message(events)
         run.assert_not_called()
 
+    @pytest.mark.parametrize("recovered_approval_input", [False, True])
     async def test_provider_recovery_polls_saved_token_without_reclaiming_parent(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovered_approval_input: bool
     ) -> None:
         store = SessionStore()
         await store.set("previous-outer-response", AgentSession(service_session_id="previous-service-session"))
@@ -3031,8 +3034,13 @@ class TestAgentSessionPersistence:
         )
         recovered_context = ResponseContext(response_id="outer-recover", mode_flags=MagicMock())
         recovered_context.is_recovery = True
+        recovered_items = (
+            [{"type": "mcp_approval_response", "approval_request_id": "already-consumed", "approve": True}]
+            if recovered_approval_input
+            else []
+        )
         with (
-            patch.object(ResponseContext, "get_input_items", new=AsyncMock(return_value=[])),
+            patch.object(ResponseContext, "get_input_items", new=AsyncMock(return_value=recovered_items)),
             patch("agent_framework_foundry_hosting._responses_agent.asyncio.sleep", new=AsyncMock()),
         ):
             events = [
@@ -3045,6 +3053,78 @@ class TestAgentSessionPersistence:
         assert saved is not None and saved.service_session_id == "next-service-session"
         assert saved.state["_foundry_provider_background"]["completed"] is True
         assert "private-provider-token" not in str(events)
+
+    async def test_provider_recovery_republishes_approval_without_losing_conversation_claim(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from agent_framework._tools import _load_pending_approval_requests, _store_pending_approval_requests
+
+        approval = _make_function_approval_request_content()
+        assert approval.id is not None
+        store = SessionStore()
+        agent = Agent(client=_ServiceStorageRecordingClient())
+
+        async def run(
+            messages: Any = None, *, session: AgentSession, options: Mapping[str, Any], **kwargs: Any
+        ) -> AgentResponse:
+            del messages, kwargs
+            if "continuation_token" not in options:
+                return AgentResponse(messages=[], continuation_token=OpenAIContinuationToken(response_id="token"))
+            session.service_session_id = "service-session"
+            _store_pending_approval_requests(session, [approval])
+            return AgentResponse(messages=[Message(role="assistant", contents=[approval])])
+
+        run_mock = MagicMock(side_effect=run)
+        monkeypatch.setattr(agent, "run", run_mock)
+        server = _make_server(
+            agent,
+            session_store=store,
+            history_source="inference_service",
+            background_source="inference_service",
+            resilient_background=True,
+            response_store=FileResponseStore(storage_dir=tmp_path),
+        )
+        request = CreateResponse(input="request", store=True, background=True)
+        context = ResponseContext(response_id="outer-approval", conversation_id="conversation", mode_flags=MagicMock())
+        with (
+            patch.object(ResponseContext, "get_input_items", new=AsyncMock(return_value=[])),
+            patch("agent_framework_foundry_hosting._responses_agent.asyncio.sleep", new=AsyncMock()),
+        ):
+            handler = cast(AsyncGenerator[Any, None], server._handle_response(request, context, asyncio.Event()))
+            try:
+                async for event in handler:
+                    if (
+                        isinstance(event, Mapping)
+                        and event.get("type") == "response.output_item.added"
+                        and event.get("item", {}).get("type") == "mcp_approval_request"
+                    ):
+                        break
+                else:
+                    pytest.fail("The approval request was not published.")
+            finally:
+                await handler.aclose()
+
+            head = await store.get("conversation")
+            assert head is not None and head.state["_foundry_conversation_claim"] == "outer-approval"
+            before = _load_pending_approval_requests(head)[approval.id].additional_properties[
+                _NATIVE_APPROVAL_OCCURRENCE_KEY
+            ]
+            recovered = ResponseContext(
+                response_id="outer-approval", conversation_id="conversation", mode_flags=MagicMock()
+            )
+            recovered.is_recovery = True
+            events = [event async for event in server._handle_response(request, recovered, asyncio.Event())]
+
+        terminal = events[-1]
+        assert isinstance(terminal, Mapping)
+        assert terminal["type"] == "response.completed", _failure_message(events)
+        assert run_mock.call_count == 2
+        head = await store.get("conversation")
+        assert head is not None and "_foundry_conversation_claim" not in head.state
+        assert (
+            _load_pending_approval_requests(head)[approval.id].additional_properties[_NATIVE_APPROVAL_OCCURRENCE_KEY]
+            == before
+        )
 
     @pytest.mark.parametrize("claim_stolen", [False, True])
     async def test_provider_recovery_retains_named_conversation_claim(
@@ -8692,6 +8772,8 @@ class TestFunctionApprovalRoundTrip:
     async def test_non_streaming_emits_mcp_approval_request_and_persists_native_session(
         self, raw_agent: bool, approval_session: Callable[[Content], AgentSession]
     ) -> None:
+        from agent_framework._tools import _load_pending_approval_requests
+
         request_content = _make_function_approval_request_content()
         agent = _make_agent(
             response=AgentResponse(messages=[Message(role="assistant", contents=[request_content])]),
@@ -8718,13 +8800,18 @@ class TestFunctionApprovalRoundTrip:
         assert "internal_metadata" not in approval_items[0]
         loaded = await store.get(body["id"])
         assert loaded is not None
-        assert loaded.to_dict()["state"] == approval_session(request_content).to_dict()["state"]
+        assert request_content.id is not None
+        pending = _load_pending_approval_requests(loaded)[request_content.id]
+        assert pending.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY)
+        assert pending.to_dict() == request_content.to_dict()
 
     @pytest.mark.parametrize("with_preamble", [False, True])
     @pytest.mark.parametrize("raw_agent", [False, True])
     async def test_streaming_emits_mcp_approval_request_and_persists_native_session(
         self, with_preamble: bool, raw_agent: bool, approval_session: Callable[[Content], AgentSession]
     ) -> None:
+        from agent_framework._tools import _load_pending_approval_requests
+
         request_content = _make_function_approval_request_content(request_id="apr_streaming")
         updates: list[AgentResponseUpdate] = []
         preambles = ("Checking the refund policy.", "The refund requires approval.")
@@ -8783,7 +8870,10 @@ class TestFunctionApprovalRoundTrip:
         response_id = events[0]["data"]["response"]["id"]
         loaded = await store.get(response_id)
         assert loaded is not None
-        assert loaded.to_dict()["state"] == approval_session(request_content).to_dict()["state"]
+        assert request_content.id is not None
+        pending = _load_pending_approval_requests(loaded)[request_content.id]
+        assert pending.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY)
+        assert pending.to_dict() == request_content.to_dict()
 
     @pytest.mark.parametrize("stream", [False, True])
     async def test_round_trip_approval_response_reaches_agent(
@@ -9057,13 +9147,17 @@ class TestFunctionApprovalRoundTrip:
         wire_id = next(item["id"] for item in first["output"] if item["type"] == "mcp_approval_request")
         session = await store.get(first["id"])
         assert session is not None
+        assert request.id is not None
+        original_request = _load_pending_approval_requests(session)[request.id]
         consumed = _bind_approval_response_to_pending_request(
             Content("function_approval_response", id=request.id, approved=True), session, consume=True
         )
         assert consumed is not None and not _load_pending_approval_requests(session)
         replacement = Content.from_dict(request.to_dict())
         assert replacement.function_call is not None
-        replacement.function_call.id = "new-hosted-occurrence"
+        replacement.additional_properties[_NATIVE_APPROVAL_OCCURRENCE_KEY] = original_request.additional_properties[
+            _NATIVE_APPROVAL_OCCURRENCE_KEY
+        ]
         replacement.function_call.additional_properties.pop("server_label", None)
         for field, value in changes.items():
             setattr(replacement.function_call, field, value)
@@ -9082,9 +9176,135 @@ class TestFunctionApprovalRoundTrip:
         assert body["status"] == "failed", body
         assert "does not match the current native pending request" in body["error"]["message"]
         assert agent.run.call_count == 1
-        saved = await store.get(body["id"])
-        assert saved is not None and request.id is not None
+        saved = await store.get(first["id"])
+        assert saved is not None
         assert _load_pending_approval_requests(saved)[request.id].to_dict() == replacement.to_dict()
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("custom_parser", [False, True])
+    @pytest.mark.parametrize("call_has_id", [False, True])
+    async def test_stale_wire_approval_cannot_match_identical_new_occurrence(
+        self, stream: bool, custom_parser: bool, call_has_id: bool, approval_session: Callable[[Content], AgentSession]
+    ) -> None:
+        from agent_framework._tools import _store_pending_approval_requests
+
+        request = _make_function_approval_request_content()
+        if call_has_id:
+            assert request.function_call is not None
+            request.function_call.id = "reused-provider-item-id"
+        agent = _make_multi_response_agent([
+            AgentResponse(messages=[Message(role="assistant", contents=[request])]),
+            AgentResponse(messages=[Message(role="assistant", contents=[request])]),
+            AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("done")])]),
+        ])
+        agent.create_session.side_effect = lambda: approval_session(request)
+        store = SessionStore()
+
+        async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest[ChatOptions](messages=await request.get_input_messages(), options={})
+
+        server = _make_server(agent, session_store=store, parse_input=parse_input if custom_parser else None)
+        first = (await _post(server)).json()
+        old_wire = next(item["id"] for item in first["output"] if item["type"] == "mcp_approval_request")
+        session = await store.get(first["id"])
+        assert session is not None
+        _store_pending_approval_requests(session, [Content.from_dict(request.to_dict())])
+        await store.set(first["id"], session)
+
+        second = (await _post(server, input_text="new occurrence", previous_response_id=first["id"])).json()
+        assert second["status"] == "completed", second
+        new_wire = next(item["id"] for item in second["output"] if item["type"] == "mcp_approval_request")
+        assert new_wire != old_wire
+        current = await store.get(second["id"])
+        assert current is not None
+        original_state = copy.deepcopy(current.to_dict())
+
+        stale = await _post_json(
+            server,
+            {
+                "input": [{"type": "mcp_approval_response", "approval_request_id": old_wire, "approve": True}],
+                "previous_response_id": second["id"],
+                "stream": stream,
+            },
+        )
+        stale_body = _parse_sse_events(stale.text)[-1]["data"]["response"] if stream else stale.json()
+        assert stale_body["status"] == "failed"
+        assert "does not match the current native pending request" in stale_body["error"]["message"]
+        unchanged = await store.get(second["id"])
+        assert unchanged is not None and unchanged.to_dict() == original_state
+        assert agent.run.call_count == 2
+
+        retry = await _post_json(
+            server,
+            {
+                "input": [{"type": "mcp_approval_response", "approval_request_id": new_wire, "approve": True}],
+                "previous_response_id": second["id"],
+                "stream": stream,
+            },
+        )
+        retry_body = _parse_sse_events(retry.text)[-1]["data"]["response"] if stream else retry.json()
+        assert retry_body["status"] == "completed", retry_body
+        assert agent.run.call_count == 3
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_legacy_wire_approval_requires_new_conversation(
+        self, stream: bool, approval_session: Callable[[Content], AgentSession]
+    ) -> None:
+        request = _make_function_approval_request_content()
+        assert request.id is not None
+        agent = _make_agent(response=AgentResponse(messages=[Message(role="assistant", contents=[request])]))
+        agent.create_session.side_effect = lambda: approval_session(request)
+        store = SessionStore()
+        provider = InMemoryResponseProvider()
+        server = _make_server(agent, session_store=store, response_store=provider)
+        first = (await _post(server)).json()
+        wire_id = next(item["id"] for item in first["output"] if item["type"] == "mcp_approval_request")
+        session = await store.get(first["id"])
+        assert session is not None
+        original_state = copy.deepcopy(session.to_dict())
+        get_items = provider.get_items
+
+        async def get_legacy_items(*args: Any, **kwargs: Any) -> Any:
+            items = copy.deepcopy(await get_items(*args, **kwargs))
+            for item in items:
+                if item is not None and item["type"] == "mcp_approval_request":
+                    metadata = cast(Mapping[str, Any], item).get("internal_metadata")
+                    assert isinstance(metadata, dict)
+                    metadata[_NATIVE_APPROVAL_ID_KEY] = request.id
+            return items
+
+        with patch.object(provider, "get_items", side_effect=get_legacy_items):
+            rejected = await _post_json(
+                server,
+                {
+                    "input": [{"type": "mcp_approval_response", "approval_request_id": wire_id, "approve": True}],
+                    "previous_response_id": first["id"],
+                    "stream": stream,
+                },
+            )
+        body = _parse_sse_events(rejected.text)[-1]["data"]["response"] if stream else rejected.json()
+        assert body["status"] == "failed"
+        assert "unsupported stored format; start a new conversation" in body["error"]["message"]
+        unchanged = await store.get(first["id"])
+        assert unchanged is not None and unchanged.to_dict() == original_state
+        assert agent.run.call_count == 1
+
+    async def test_custom_agent_must_emit_the_complete_pending_approval_batch(
+        self, approval_session: Callable[[Content], AgentSession]
+    ) -> None:
+        from agent_framework._tools import _store_pending_approval_requests
+
+        first = _make_function_approval_request_content()
+        second = _make_function_approval_request_content(request_id="other", call_id="other-call")
+        session = approval_session(first)
+        _store_pending_approval_requests(session, [first, second])
+        agent = _make_agent(response=AgentResponse(messages=[Message(role="assistant", contents=[first])]))
+        agent.create_session.side_effect = lambda: session
+        server = _make_server(agent, session_store=SessionStore())
+
+        response = await _post(server)
+        assert response.json()["status"] == "failed"
+        assert "must emit every pending approval request" in response.json()["error"]["message"]
 
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize(
@@ -9445,53 +9665,61 @@ class TestFunctionApprovalRoundTrip:
     @pytest.mark.parametrize("native_approval_agent", [("/safe", "/other")], indirect=True)
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("first_approved", [False, True])
-    async def test_native_approval_batch_waits_for_all_decisions(
+    @pytest.mark.parametrize("custom_parser", [False, True])
+    @pytest.mark.parametrize("selector", ["previous_response_id", "conversation"])
+    async def test_native_approval_batch_rejects_partial_then_accepts_complete(
         self,
         stream: bool,
         first_approved: bool,
+        custom_parser: bool,
+        selector: str,
         native_approval_agent: tuple[Agent, list[str], list[list[Message]]],
     ) -> None:
         agent, executions, calls = native_approval_agent
-        server = _make_server(agent, session_store=SessionStore(), max_history_items=1)
-        first = await _post(server, stream=stream)
+        store = SessionStore()
+
+        async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest[ChatOptions](messages=await request.get_input_messages(), options={})
+
+        server = _make_server(
+            agent, session_store=store, max_history_items=1, parse_input=parse_input if custom_parser else None
+        )
+        conversation_id = f"conv_{uuid.uuid4().hex}" if selector == "conversation" else None
+        first = await _post(server, stream=stream, conversation_id=conversation_id)
         first_body = _parse_sse_events(first.text)[-1]["data"]["response"] if stream else first.json()
         wire_ids = {
             json.loads(item["arguments"])["path"]: item["id"]
             for item in first_body["output"]
             if item["type"] == "mcp_approval_request"
         }
-        partial = await _post_json(
-            server,
-            {
-                "input": [
-                    {
-                        "type": "mcp_approval_response",
-                        "approval_request_id": wire_ids["/safe"],
-                        "approve": first_approved,
-                    }
-                ],
-                "previous_response_id": first_body["id"],
-                "stream": stream,
-            },
-        )
+        assert set(wire_ids) == {"/safe", "/other"}
+        continuation_id = conversation_id or first_body["id"]
+        session = await store.get(continuation_id)
+        assert session is not None
+        original_state = copy.deepcopy(session.to_dict())
+        decisions = [
+            {"type": "mcp_approval_response", "approval_request_id": wire_ids["/safe"], "approve": first_approved},
+            {"type": "mcp_approval_response", "approval_request_id": wire_ids["/other"], "approve": not first_approved},
+        ]
+        with patch.object(server, "_ensure_agent_ready", side_effect=_make_consent_error()) as initialize:
+            partial = await _post_json(
+                server,
+                {"input": decisions[:1], selector: continuation_id, "stream": stream},
+            )
+        initialize.assert_not_awaited()
         partial_body = _parse_sse_events(partial.text)[-1]["data"]["response"] if stream else partial.json()
-        assert partial_body["status"] == "completed", partial_body
+        assert partial.status_code == 200
+        assert partial_body["status"] == "failed", partial_body
+        assert "complete pending approval request batch" in partial_body["error"]["message"]
         assert executions == []
         assert len(calls) == 1
+        unchanged = await store.get(continuation_id)
+        assert unchanged is not None and unchanged.to_dict() == original_state
+        assert await store.get(partial_body["id"]) is None
 
         final = await _post_json(
             server,
-            {
-                "input": [
-                    {
-                        "type": "mcp_approval_response",
-                        "approval_request_id": wire_ids["/other"],
-                        "approve": not first_approved,
-                    }
-                ],
-                "previous_response_id": partial_body["id"],
-                "stream": stream,
-            },
+            {"input": decisions, selector: continuation_id, "stream": stream},
         )
         final_body = _parse_sse_events(final.text)[-1]["data"]["response"] if stream else final.json()
         assert final_body["status"] == "completed", final_body
@@ -9507,6 +9735,226 @@ class TestFunctionApprovalRoundTrip:
             if content.type == "function_result"
         ]
         assert model_calls == model_results == ["provider-call", "provider-call-1"]
+
+    @pytest.mark.parametrize("native_approval_agent", [("/safe", "/other")], indirect=True)
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_invalid_approval_batch_does_not_resolve_agent_factory(
+        self, stream: bool, native_approval_agent: tuple[Agent, list[str], list[list[Message]]]
+    ) -> None:
+        agent, executions, calls = native_approval_agent
+        factory_calls: list[ResponsesRequest] = []
+
+        async def create_agent(*, request: ResponsesRequest) -> SupportsAgentRun:
+            factory_calls.append(request)
+            return agent
+
+        store = SessionStore()
+        server = _make_server(create_agent, session_store=store)
+        first = (await _post(server)).json()
+        wire_ids = [item["id"] for item in first["output"] if item["type"] == "mcp_approval_request"]
+        session = await store.get(first["id"])
+        assert session is not None
+        original_state = copy.deepcopy(session.to_dict())
+        decisions = [
+            {"type": "mcp_approval_response", "approval_request_id": wire_id, "approve": index == 0}
+            for index, wire_id in enumerate(wire_ids)
+        ]
+        assert len(decisions) == 2 and len(factory_calls) == 1
+
+        partial = await _post_json(
+            server, {"input": decisions[:1], "previous_response_id": first["id"], "stream": stream}
+        )
+        partial_body = _parse_sse_events(partial.text)[-1]["data"]["response"] if stream else partial.json()
+        assert partial_body["status"] == "failed"
+        assert len(factory_calls) == 1 and len(calls) == 1 and not executions
+        unchanged = await store.get(first["id"])
+        assert unchanged is not None and unchanged.to_dict() == original_state
+
+        complete = await _post_json(server, {"input": decisions, "previous_response_id": first["id"], "stream": stream})
+        complete_body = _parse_sse_events(complete.text)[-1]["data"]["response"] if stream else complete.json()
+        assert complete_body["status"] == "completed", complete_body
+        assert len(factory_calls) == 2 and len(calls) == 2 and executions == ["/safe"]
+
+    @pytest.mark.parametrize("native_approval_agent", [("/safe", "/other")], indirect=True)
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("invalid", ["duplicate", "unknown"])
+    async def test_invalid_approval_ids_leave_batch_unchanged(
+        self,
+        stream: bool,
+        invalid: str,
+        native_approval_agent: tuple[Agent, list[str], list[list[Message]]],
+    ) -> None:
+        agent, executions, calls = native_approval_agent
+        store = SessionStore()
+        server = _make_server(agent, session_store=store)
+        first = (await _post(server)).json()
+        wire_ids = [item["id"] for item in first["output"] if item["type"] == "mcp_approval_request"]
+        session = await store.get(first["id"])
+        assert session is not None
+        original_state = copy.deepcopy(session.to_dict())
+        first_decision = {"type": "mcp_approval_response", "approval_request_id": wire_ids[0], "approve": True}
+        other_decision = {
+            "type": "mcp_approval_response",
+            "approval_request_id": wire_ids[0] if invalid == "duplicate" else "mcpr_unknown",
+            "approve": False,
+        }
+
+        response = await _post_json(
+            server,
+            {"input": [first_decision, other_decision], "previous_response_id": first["id"], "stream": stream},
+        )
+        body = _parse_sse_events(response.text)[-1]["data"]["response"] if stream else response.json()
+        assert response.status_code == 200 and body["status"] == "failed"
+        assert ("Duplicate approval replies" if invalid == "duplicate" else "mcpr_unknown") in body["error"]["message"]
+        assert executions == [] and len(calls) == 1
+        unchanged = await store.get(first["id"])
+        assert unchanged is not None and unchanged.to_dict() == original_state
+
+        valid_second = {"type": "mcp_approval_response", "approval_request_id": wire_ids[1], "approve": False}
+        retry = await _post_json(
+            server,
+            {"input": [first_decision, valid_second], "previous_response_id": first["id"], "stream": stream},
+        )
+        retry_body = _parse_sse_events(retry.text)[-1]["data"]["response"] if stream else retry.json()
+        assert retry_body["status"] == "completed", retry_body
+        assert executions == ["/safe"] and len(calls) == 2
+
+    @pytest.mark.parametrize("native_approval_agent", [("/safe", "/other")], indirect=True)
+    async def test_approval_batch_accepts_only_decisions_not_already_staged(
+        self, native_approval_agent: tuple[Agent, list[str], list[list[Message]]]
+    ) -> None:
+        from agent_framework._tools import (
+            _load_pending_approval_requests,
+            _stage_approval_batch_responses,
+        )
+
+        agent, executions, calls = native_approval_agent
+        store = SessionStore()
+        server = _make_server(agent, session_store=store)
+        first = (await _post(server)).json()
+        wire_ids = {
+            json.loads(item["arguments"])["path"]: item["id"]
+            for item in first["output"]
+            if item["type"] == "mcp_approval_request"
+        }
+        session = await store.get(first["id"])
+        assert session is not None
+        pending = _load_pending_approval_requests(session)
+        _, _, waiting = _stage_approval_batch_responses(
+            session, [pending["native-call"].to_function_approval_response(approved=True)]
+        )
+        assert waiting is not None and [request.id for request in waiting] == ["native-call-1"]
+        await store.set(first["id"], session)
+
+        response = await _post_json(
+            server,
+            {
+                "input": [
+                    {"type": "mcp_approval_response", "approval_request_id": wire_ids["/other"], "approve": False}
+                ],
+                "previous_response_id": first["id"],
+            },
+        )
+        assert response.json()["status"] == "completed", response.json()
+        assert executions == ["/safe"] and len(calls) == 2
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("custom_parser", [False, True])
+    @pytest.mark.parametrize("selector", ["previous_response_id", "conversation"])
+    async def test_partial_host_results_and_complete_approval_resume_mixed_pause(
+        self,
+        stream: bool,
+        custom_parser: bool,
+        selector: str,
+        native_mixed_approval_agent: tuple[Agent, list[str], list[list[Message]]],
+    ) -> None:
+        agent, executions, calls = native_mixed_approval_agent
+        store = SessionStore()
+
+        async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest[ChatOptions](messages=await request.get_input_messages(), options={})
+
+        server = _make_server(agent, session_store=store, parse_input=parse_input if custom_parser else None)
+        conversation_id = f"conv_{uuid.uuid4().hex}" if selector == "conversation" else None
+        first = (await _post(server, conversation_id=conversation_id)).json()
+        assert first["status"] == "completed", first
+        assert {
+            item["call_id"]
+            for item in first["output"]
+            if item["type"] == "function_call" and item["name"] == "host_tool"
+        } == {"host-a", "host-b"}
+        approval_id = next(item["id"] for item in first["output"] if item["type"] == "mcp_approval_request")
+        first_continuation = {selector: conversation_id or first["id"]}
+
+        partial = await _post_json(
+            server,
+            {
+                "input": [{"type": "function_call_output", "call_id": "host-a", "output": "result-a"}],
+                **first_continuation,
+                "stream": stream,
+            },
+        )
+        partial_body = _parse_sse_events(partial.text)[-1]["data"]["response"] if stream else partial.json()
+        assert partial_body["status"] == "completed", partial_body
+        assert executions == [] and len(calls) == 1
+        next_continuation = {selector: conversation_id or partial_body["id"]}
+
+        completed = await _post_json(
+            server,
+            {
+                "input": [
+                    {"type": "mcp_approval_response", "approval_request_id": approval_id, "approve": True},
+                    {"type": "function_call_output", "call_id": "host-b", "output": "result-b"},
+                ],
+                **next_continuation,
+                "stream": stream,
+            },
+        )
+        completed_body = _parse_sse_events(completed.text)[-1]["data"]["response"] if stream else completed.json()
+        assert completed_body["status"] == "completed", completed_body
+        assert executions == ["/safe"] and len(calls) == 2
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("source", ["wire", "wire-untyped", "parser"])
+    @pytest.mark.parametrize("selector", ["previous_response_id", "conversation"])
+    async def test_approval_reply_cannot_include_new_user_input(
+        self,
+        stream: bool,
+        source: str,
+        selector: str,
+        native_approval_agent: tuple[Agent, list[str], list[list[Message]]],
+    ) -> None:
+        agent, executions, calls = native_approval_agent
+        store = SessionStore()
+
+        async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            messages = await request.get_input_messages()
+            if any(item["type"] == "mcp_approval_response" for item in await request.get_input_items()):
+                messages.append(Message(role="user", contents=["extra parsed input"]))
+            return ParsedHostedAgentRequest[ChatOptions](messages=messages, options={})
+
+        server = _make_server(agent, session_store=store, parse_input=parse_input if source == "parser" else None)
+        conversation_id = f"conv_{uuid.uuid4().hex}" if selector == "conversation" else None
+        first = (await _post(server, conversation_id=conversation_id)).json()
+        wire_id = next(item["id"] for item in first["output"] if item["type"] == "mcp_approval_request")
+        continuation_id = conversation_id or first["id"]
+        session = await store.get(continuation_id)
+        assert session is not None
+        original_state = copy.deepcopy(session.to_dict())
+        decision = {"type": "mcp_approval_response", "approval_request_id": wire_id, "approve": True}
+        items = [decision]
+        if source == "wire":
+            items.append({"type": "message", "role": "user", "content": "extra user input"})
+        elif source == "wire-untyped":
+            items.append({"role": "user", "content": "extra user input"})
+
+        response = await _post_json(server, {"input": items, selector: continuation_id, "stream": stream})
+        body = _parse_sse_events(response.text)[-1]["data"]["response"] if stream else response.json()
+        assert response.status_code == 200 and body["status"] == "failed"
+        assert "cannot be mixed with new input" in body["error"]["message"]
+        assert executions == [] and len(calls) == 1
+        unchanged = await store.get(continuation_id)
+        assert unchanged is not None and unchanged.to_dict() == original_state
 
     @pytest.mark.parametrize("stream", [False, True])
     async def test_session_save_failure_does_not_publish_resumable_approval(

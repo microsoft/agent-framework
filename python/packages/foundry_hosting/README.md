@@ -642,27 +642,44 @@ An approval reply must continue the issuing session through `previous_response_i
 or a named conversation. The wire approval ID alone does not establish authority.
 
 Custom agents must establish matching native pending state by the end of a run
-that emits an approval request. Hosting rejects unmatched or unrecorded requests
-before publishing an approval item; it does not register approvals on an agent's behalf.
+that emits an approval request and emit every newly pending approval in the batch.
+Hosting rejects unmatched or unrecorded requests before publishing an approval item;
+it does not register approvals on an agent's behalf.
 
-AgentServer requires its own wire-ID format. The adapter stores only native-ID
-and session-ID correlation in the response item's internal metadata, which the SDK
-removes from client-facing responses. It resolves that metadata through the scoped
-response provider, independently of model-history limits, then delegates binding
-and consumption to Core. Native workflow authority remains in its exact checkpoint.
+AgentServer requires its own wire-ID format. The adapter stores native-ID, session-ID,
+and occurrence correlation in the response item's internal metadata, which the SDK
+removes from client-facing responses. The occurrence is recorded in the existing
+native pending request snapshot. Hosting resolves the wire metadata through the
+scoped response provider, independently of model-history limits, then delegates
+binding and consumption to Core. Native workflow authority remains in its exact checkpoint.
+
+**Continuation batches (#9530):** `ResponsesHostServer` requires one decision for
+every unanswered MCP approval in the current native session. A complete batch may
+mix approvals and rejections. Missing, duplicate, unknown, stale, or mismatched
+decisions fail before the agent runs, without changing the pending session. Do not
+combine an approval reply with a new user message. A batch may include
+`function_call_output` items; partial function-output continuations without approval
+replies retain their existing agent-host behavior. `ResponsesWorkflowHostServer`
+requires the complete pending workflow batch, including MCP approvals and function
+outputs. Native Invocations workflows also require their complete pending reply batch.
+
+Clients that sent partial MCP approval batches must collect all decisions and send
+them together. On rejection, retry using the original `previous_response_id` or
+named conversation, not the failed response ID. Until the SDK provides the pre-header
+validation hook tracked by #9537, invalid batches return HTTP 200 with a terminal
+failed response after `response.created`. Pre-execution approval gating is unchanged;
+eager execution is separate vNext work tracked by #10334.
 
 Remove `function_approval_store_provider` and imports of `FunctionApprovalStore`,
 `FoundryFunctionApprovalStore`, and `FunctionApprovalStoreProvider` when upgrading.
-Old approval-store records are not migrated. Start a fresh conversation rather
-than resuming approvals emitted before this migration.
+Old approval-store records and wire approvals emitted before occurrence correlation
+are not migrated. Start a fresh conversation rather than resuming those approvals.
 
 Approval output waits for native finalization, and the session is saved before
 an approval request is published. This preserves Core's existing session-level
 guarantees, not durable single-consumption across
 concurrent workers or independently restored old snapshots. Stronger session-store
-coordination is separate work. Incomplete hosted MCP batches still need the SDK
-preflight support tracked by #9537 to return HTTP 400 before streaming starts;
-this migration does not claim that behavior.
+coordination is separate work.
 
 ## Native Invocations workflows
 

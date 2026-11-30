@@ -609,6 +609,62 @@ def test_loading_pending_approval_requests_does_not_create_state() -> None:
     assert "tool_approval" not in session.state
 
 
+def test_loading_pending_approval_ids_excludes_staged_decisions() -> None:
+    from agent_framework._tools import _load_pending_approval_ids
+
+    requests = [
+        Content.from_function_approval_request(
+            id=request_id,
+            function_call=Content.from_function_call(request_id, "tool", arguments={}, hosted=True),
+        )
+        for request_id in ("pending", "group-staged", "mixed-pending", "mixed-staged")
+    ]
+    session = AgentSession(session_id="approval-pending-ids")
+    session.state["tool_approval"] = {
+        "pending_approval_requests": [request.to_dict() for request in requests[:2]],
+        "already_approved_approval_request_groups": [
+            {
+                "approval_request_ids": ["group-staged"],
+                "approval_responses": [
+                    Content(
+                        "function_approval_response",
+                        id="group-staged",
+                        approved=True,
+                        additional_properties={"_approval_request_id": "group-staged"},
+                    ).to_dict()
+                ],
+            }
+        ],
+        "pending_mixed_pause_batch": {
+            "items": [
+                {"kind": "approval", "request": requests[2].to_dict()},
+                {
+                    "kind": "approval",
+                    "request": requests[3].to_dict(),
+                    "response": Content("function_approval_response", id="mixed-staged", approved=False).to_dict(),
+                },
+                {"kind": "host", "request": Content.from_function_call("host-call", "tool").to_dict()},
+            ]
+        },
+    }
+    original_state = copy.deepcopy(session.state)
+
+    assert _load_pending_approval_ids(session) == {"pending", "mixed-pending"}
+    assert session.state == original_state
+
+
+def test_loading_pending_approval_ids_does_not_convert_typed_state() -> None:
+    from agent_framework._harness._tool_approval import ToolApprovalState
+    from agent_framework._tools import _load_pending_approval_ids
+
+    session = AgentSession(session_id="typed-approval-read-only")
+    state = ToolApprovalState()
+    session.state["tool_approval"] = state
+
+    assert _load_pending_approval_ids(session) == set()
+    assert session.state["tool_approval"] is state
+
+
 def test_occurrence_aware_approval_rejects_stale_reused_call_id_response(caplog: pytest.LogCaptureFixture) -> None:
     from agent_framework._tools import (
         _bind_approval_responses_to_pending_requests,

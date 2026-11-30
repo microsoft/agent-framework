@@ -3294,9 +3294,28 @@ def _content_from_state(value: Any) -> Content | None:
     return None
 
 
+def _read_tool_approval_state(invocation_session: AgentSession | None) -> Mapping[str, Any] | None:
+    """Read approval state without converting or creating session state."""
+    if not _has_authoritative_approval_session(invocation_session):
+        return None
+    raw_state = cast("AgentSession", invocation_session).state.get(_TOOL_APPROVAL_STATE_KEY)
+    if isinstance(raw_state, dict):
+        return cast(dict[str, Any], raw_state)
+    from ._harness._tool_approval import ToolApprovalState
+
+    if isinstance(raw_state, ToolApprovalState):
+        return raw_state.to_dict(exclude={"type"})
+    if raw_state is not None:
+        raise TypeError(
+            f"Session state for {_TOOL_APPROVAL_STATE_KEY!r} must be a dict or ToolApprovalState, "
+            f"got {type(raw_state).__name__}."
+        )
+    return None
+
+
 def _load_pending_approval_requests(invocation_session: AgentSession | None) -> dict[str, Content]:
     """Load immutable approval-request snapshots keyed by request ID."""
-    state = _get_tool_approval_state(invocation_session, create=False)
+    state = _read_tool_approval_state(invocation_session)
     if state is None:
         return {}
     raw_requests = state.get(_PENDING_APPROVAL_REQUESTS_KEY, [])
@@ -3310,6 +3329,49 @@ def _load_pending_approval_requests(invocation_session: AgentSession | None) -> 
                 raise ValueError(f"Duplicate pending approval request id {request.id!r}.")
             pending[request.id] = request
     return pending
+
+
+def _load_pending_approval_ids(invocation_session: AgentSession | None) -> set[str]:  # pyright: ignore[reportUnusedFunction]
+    """Return unanswered approval IDs, including those in a mixed pause batch."""
+    pending = set(_load_pending_approval_requests(invocation_session))
+    answered: set[str] = set()
+    state = _read_tool_approval_state(invocation_session)
+    if state is None:
+        return pending
+
+    raw_groups = state.get(_ALREADY_APPROVED_APPROVAL_REQUEST_GROUPS_KEY)
+    if isinstance(raw_groups, list):
+        for raw_group in cast(list[Any], raw_groups):
+            if not isinstance(raw_group, Mapping):
+                continue
+            raw_responses = cast(Mapping[str, Any], raw_group).get(_APPROVAL_RESPONSES_KEY)
+            if not isinstance(raw_responses, list):
+                continue
+            for raw_response in cast(list[Any], raw_responses):
+                response = _content_from_state(raw_response)
+                if response is not None:
+                    request_id = response.additional_properties.get(_APPROVAL_REQUEST_ID_KEY)
+                    if isinstance(request_id, str):
+                        answered.add(request_id)
+
+    raw_batch = state.get(_PENDING_MIXED_PAUSE_BATCH_KEY)
+    if isinstance(raw_batch, Mapping):
+        raw_items = cast(Mapping[str, Any], raw_batch).get("items")
+        if isinstance(raw_items, list):
+            for raw_item in cast(list[Any], raw_items):
+                if not isinstance(raw_item, Mapping):
+                    continue
+                item = cast(Mapping[str, Any], raw_item)
+                if item.get("kind") != "approval":
+                    continue
+                request = _content_from_state(item.get("request"))
+                if request is None or request.id is None:
+                    continue
+                if item.get("response") is None:
+                    pending.add(request.id)
+                else:
+                    answered.add(request.id)
+    return pending - answered
 
 
 def _save_pending_approval_requests(

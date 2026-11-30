@@ -42,7 +42,11 @@ from agent_framework import (
     normalize_messages,
 )
 from agent_framework._telemetry import mark_feature_used
-from agent_framework._tools import _load_pending_approval_requests  # pyright: ignore[reportPrivateUsage]
+from agent_framework._tools import (
+    _load_pending_approval_ids,  # pyright: ignore[reportPrivateUsage]
+    _load_pending_approval_requests,  # pyright: ignore[reportPrivateUsage]
+    _store_pending_approval_requests,  # pyright: ignore[reportPrivateUsage]
+)
 from agent_framework.exceptions import AgentFrameworkException
 from agent_framework.security import LabeledMessage
 from azure.ai.agentserver.core import create_error_response, get_request_context
@@ -56,6 +60,7 @@ from azure.ai.agentserver.responses.aio import ResponseEventStream
 from azure.ai.agentserver.responses.hosting import ResponsesAgentServerHost
 from azure.ai.agentserver.responses.models import (
     CreateResponse,
+    Item,
     OAuthConsentRequestOutputItem,
     OutputItem,
     ResponseStreamEvent,
@@ -74,10 +79,12 @@ from ._responses_shared import (
     _HOSTED_PROVIDER_USAGE_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_SERVICE_CHILD_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_SOURCE_CONVERSATION_KEY,  # pyright: ignore[reportPrivateUsage]
+    _NATIVE_APPROVAL_OCCURRENCE_KEY,  # pyright: ignore[reportPrivateUsage]
     _PUBLIC_STREAM_FAILURE_MESSAGE,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _await_before_signal,  # pyright: ignore[reportPrivateUsage]
     _create_response_event_stream,  # pyright: ignore[reportPrivateUsage]
+    _encode_native_approval_id,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
     _items_to_messages,  # pyright: ignore[reportPrivateUsage]
     _log_response_failure,  # pyright: ignore[reportPrivateUsage]
@@ -143,6 +150,13 @@ class _AgentConfiguration:
     agent_server_history: bool
     client_stores_by_default: bool
     hosted_history: bool
+
+
+@dataclass(frozen=True)
+class _PreparedApprovalTurn:
+    session: AgentSession
+    session_storage: SessionStore
+    input: tuple[list[Message], int, list[Message] | None]
 
 
 def _validate_agent_configuration(
@@ -778,6 +792,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 raise _PublicResponseFailure(exc) from None
             hosted_request = ResponsesRequest(request, context, scope)
             turn = await self._parse_turn(request, hosted_request)
+            approval_turn = await self._preflight_approval_batch(request, context, self._configuration, turn)
             agent = await resolve_agent(self._agent_source, hosted_request)
             try:
                 configuration = self._configuration or _validate_agent_configuration(
@@ -808,6 +823,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 configuration,
                 resources,
                 turn,
+                approval_turn,
             )
             try:
                 async for event in inner:
@@ -834,6 +850,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         configuration: _AgentConfiguration,
         resources: AsyncExitStack,
         turn: ParsedHostedAgentRequest[Any] | None,
+        approval_turn: _PreparedApprovalTurn | None,
     ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
         # Lazy-enter the agent (and any MCP tools it owns). The MCP client wraps gateway
         # consent failures (and other connection-time errors) in AgentFrameworkException; if
@@ -963,6 +980,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 agent,
                 configuration,
                 turn,
+                approval_turn,
             )
 
             try:
@@ -1015,6 +1033,130 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             ):
                 yield event
 
+    async def _preflight_approval_batch(
+        self,
+        request: CreateResponse,
+        context: ResponseContext,
+        configuration: _AgentConfiguration | None,
+        turn: ParsedHostedAgentRequest[Any] | None,
+    ) -> _PreparedApprovalTurn | None:
+        """Validate an approval turn before agent initialization or session mutation."""
+        if context.is_recovery:
+            return None
+        raw_input = request.get("input")
+        if isinstance(raw_input, str) or (
+            isinstance(raw_input, list)
+            and all(
+                isinstance(item, Mapping) and item.get("type") not in {"mcp_approval_response", "item_reference"}
+                for item in raw_input
+            )
+        ):
+            return None
+        input_items = await context.get_input_items()
+        decisions = [item for item in input_items if item["type"] == "mcp_approval_response"]
+        if not decisions:
+            return None
+
+        wire_ids = [item["approval_request_id"] for item in decisions]
+        if any(not isinstance(wire_id, str) or not wire_id for wire_id in wire_ids) or any(
+            type(item["approve"]) is not bool for item in decisions
+        ):
+            raise _PublicResponseFailure(ValueError("An approval reply requires its exact ID and a boolean decision."))
+        if len(set(wire_ids)) != len(wire_ids):
+            raise _PublicResponseFailure(ValueError("Duplicate approval replies are not allowed."))
+        if any(item["type"] == "message" and item.get("role") == "user" for item in input_items):
+            raise _PublicResponseFailure(ValueError("Pending approval replies cannot be mixed with new input."))
+
+        parsed_messages = None if turn is None else normalize_messages(turn.messages)
+        if parsed_messages is not None and any(
+            message.role == "user"
+            and any(
+                content.type not in _NATIVE_APPROVAL_CONTENT_TYPES and content.type != "function_result"
+                for content in message.contents
+            )
+            for message in parsed_messages
+        ):
+            raise _PublicResponseFailure(ValueError("Pending approval replies cannot be mixed with new input."))
+        if request.get("store") is False:
+            raise _PublicResponseFailure(ValueError("Approval continuation requires store=true."))
+
+        session_storage = self._session_storage_provider.get_store(
+            config=self.config, platform_context=get_request_context()
+        )
+        session_id = context.conversation_id or request.get("previous_response_id")
+        session = await session_storage.get(session_id) if session_id is not None else None
+        if session is None:
+            raise _PublicResponseFailure(ValueError(f"No native pending approval matches {wire_ids[0]!r}."))
+        if context.conversation_id is not None:
+            _reject_busy_conversation(session)
+
+        loaded_input = await self._load_request_input(
+            context,
+            session=session,
+            configuration=configuration,
+            input_messages=parsed_messages,
+            input_items=input_items,
+        )
+        reply_ids = [
+            content.id
+            for message in loaded_input[0]
+            for content in message.contents
+            if content.type == "function_approval_response"
+        ]
+        if len(set(reply_ids)) != len(reply_ids):
+            raise _PublicResponseFailure(ValueError("Duplicate approval replies are not allowed."))
+        if set(reply_ids) != _load_pending_approval_ids(session):
+            raise _PublicResponseFailure(ValueError("Answer exactly the complete pending approval request batch."))
+        return _PreparedApprovalTurn(session=session, session_storage=session_storage, input=loaded_input)
+
+    async def _load_request_input(
+        self,
+        context: ResponseContext,
+        *,
+        session: AgentSession | Awaitable[AgentSession] | None,
+        configuration: _AgentConfiguration | None,
+        input_messages: list[Message] | None,
+        input_items: Sequence[Item] | None = None,
+    ) -> tuple[list[Message], int, list[Message] | None]:
+        """Bind current wire approvals once and combine them with parsed input."""
+        if input_items is None:
+            input_items = await context.get_input_items()
+        resolved_session = await session if inspect.isawaitable(session) else session
+        uses_agent_server_history = (
+            configuration.agent_server_history if configuration is not None else self._uses_agent_server_history
+        )
+        wire_ids: list[str] = []
+        for input_item in input_items:
+            if input_item["type"] == "mcp_approval_response":
+                wire_ids.append(input_item["approval_request_id"])
+            elif input_item["type"] == "mcp_approval_request":
+                wire_ids.append(input_item["id"])
+        approval_ids: dict[str, str] = {}
+        if wire_ids:
+            # Use the SDK's scoped exact-item lookup rather than capped model history.
+            provider = context._provider  # pyright: ignore[reportPrivateUsage]
+            if provider is None or resolved_session is None:
+                raise _PublicResponseFailure(ValueError("Approval continuation requires a stored native session."))
+            stored_items = await provider.get_items(wire_ids, context=context.platform_context)
+            for wire_id, item in zip(wire_ids, stored_items, strict=True):
+                if item is None or item["type"] != "mcp_approval_request" or item["id"] != wire_id:
+                    raise _PublicResponseFailure(ValueError(f"No native pending approval matches {wire_id!r}."))
+                approval_ids[wire_id] = _native_approval_id(cast(Mapping[str, Any], item), session=resolved_session)
+        original_messages = await _items_to_messages(
+            input_items
+            if input_messages is None
+            else [item for item in input_items if item["type"] in ("mcp_approval_request", "mcp_approval_response")],
+            session=resolved_session,
+            approval_ids=approval_ids,
+            include_hosted_approval_requests=uses_agent_server_history,
+        )
+        if input_messages is None:
+            return original_messages, len(input_items), None
+
+        native_controls = _native_approval_controls(original_messages)
+        parsed_application_messages = _without_native_approval_controls(input_messages)
+        return [*native_controls, *parsed_application_messages], len(input_items), parsed_application_messages
+
     async def _load_request_messages(
         self,
         context: ResponseContext,
@@ -1022,6 +1164,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         session: AgentSession | Awaitable[AgentSession] | None = None,
         configuration: _AgentConfiguration | None = None,
         input_messages: list[Message] | None = None,
+        prepared_input: tuple[list[Message], int, list[Message] | None] | None = None,
         stored: bool = True,
     ) -> list[Message]:
         """Load the request's input and prior history concurrently, assembled for the run.
@@ -1044,42 +1187,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         )
 
         async def _load_input() -> tuple[list[Message], int, list[Message] | None]:
-            input_items = await context.get_input_items()
-            resolved_session = await session if inspect.isawaitable(session) else session
-            wire_ids: list[str] = []
-            for input_item in input_items:
-                if input_item["type"] == "mcp_approval_response":
-                    wire_ids.append(input_item["approval_request_id"])
-                elif input_item["type"] == "mcp_approval_request":
-                    wire_ids.append(input_item["id"])
-            approval_ids: dict[str, str] = {}
-            if wire_ids:
-                # The SDK context has no public exact-item lookup. Use its already selected provider,
-                # not capped model history or a second approval store, preserving the platform scope.
-                provider = context._provider  # pyright: ignore[reportPrivateUsage]
-                if provider is None or resolved_session is None:
-                    raise _PublicResponseFailure(ValueError("Approval continuation requires a stored native session."))
-                stored_items = await provider.get_items(wire_ids, context=context.platform_context)
-                for wire_id, item in zip(wire_ids, stored_items, strict=True):
-                    if item is None or item["type"] != "mcp_approval_request" or item["id"] != wire_id:
-                        raise _PublicResponseFailure(ValueError(f"No native pending approval matches {wire_id!r}."))
-                    approval_ids[wire_id] = _native_approval_id(cast(Mapping[str, Any], item), session=resolved_session)
-            original_messages = await _items_to_messages(
-                input_items
-                if input_messages is None
-                else [
-                    item for item in input_items if item["type"] in ("mcp_approval_request", "mcp_approval_response")
-                ],
-                session=resolved_session,
-                approval_ids=approval_ids,
-                include_hosted_approval_requests=uses_agent_server_history,
+            if prepared_input is not None:
+                return prepared_input
+            return await self._load_request_input(
+                context, session=session, configuration=configuration, input_messages=input_messages
             )
-            if input_messages is None:
-                return original_messages, len(input_items), None
-
-            native_controls = _native_approval_controls(original_messages)
-            parsed_application_messages = _without_native_approval_controls(input_messages)
-            return [*native_controls, *parsed_application_messages], len(input_items), parsed_application_messages
 
         async def _load_history() -> Sequence[OutputItem]:
             if not uses_agent_server_history:
@@ -1130,6 +1242,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         agent: SupportsAgentRun,
         configuration: _AgentConfiguration,
         turn: ParsedHostedAgentRequest[Any] | None,
+        approval_turn: _PreparedApprovalTurn | None,
     ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
         """Handle a regular (non-workflow) agent.
 
@@ -1210,25 +1323,35 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     "or use history_source='host_managed' or 'agent_managed'."
                 )
             session_storage = (
-                self._session_storage_provider.get_store(config=self.config, platform_context=request_context)
-                if stored or (session_load_id is not None and self._history_source == "agent_managed")
-                else None
+                approval_turn.session_storage
+                if approval_turn is not None
+                else (
+                    self._session_storage_provider.get_store(config=self.config, platform_context=request_context)
+                    if stored or (session_load_id is not None and self._history_source == "agent_managed")
+                    else None
+                )
             )
 
             session_ready: asyncio.Future[AgentSession] = asyncio.get_running_loop().create_future()
-            request_messages_task = asyncio.ensure_future(
-                self._load_request_messages(
-                    context,
-                    session=session_ready,
-                    configuration=configuration,
-                    input_messages=None if turn is None else normalize_messages(turn.messages),
-                    stored=stored,
+            if not (context.is_recovery and provider_background):
+                request_messages_task = asyncio.ensure_future(
+                    self._load_request_messages(
+                        context,
+                        session=session_ready,
+                        configuration=configuration,
+                        input_messages=None if turn is None else normalize_messages(turn.messages),
+                        prepared_input=None if approval_turn is None else approval_turn.input,
+                        stored=stored,
+                    )
                 )
-            )
             session = (
-                await session_storage.get(session_load_id)
-                if session_storage is not None and session_load_id is not None
-                else None
+                approval_turn.session
+                if approval_turn is not None
+                else (
+                    await session_storage.get(session_load_id)
+                    if session_storage is not None and session_load_id is not None
+                    else None
+                )
             )
             if session is None:
                 if context.is_recovery and provider_background:
@@ -1321,7 +1444,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 # prior turn, so AgentServer-history mode always starts the model call statelessly.
                 session.service_session_id = None
 
-            messages = await request_messages_task
+            messages = await request_messages_task if request_messages_task is not None else []
             run_kwargs: dict[str, Any] = {
                 "messages": messages,
                 "session": session,
@@ -1392,6 +1515,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             updates: _SignalledIterator[AgentResponseUpdate] | None = None
             deferred_updates: list[AgentResponseUpdate] = []
             deferred_bytes = 0
+            published_approvals: set[str] = set()
 
             async def publish_update(
                 update: AgentResponseUpdate, *, complete_message: bool = False
@@ -1399,24 +1523,54 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 approval_requests = [
                     content for content in update.contents if content.type == "function_approval_request"
                 ]
+                projected_update = update
                 if approval_requests:
                     if not stored or session_storage is None:
                         raise ValueError("Approval and user-input continuation requires store=true.")
                     pending = _load_pending_approval_requests(session)
+                    projected_requests: dict[int, Content] = {}
+                    assigned_occurrence = False
                     for request in approval_requests:
                         recorded = pending.get(request.id) if request.id is not None else None
-                        if recorded is None or recorded.to_dict() != request.to_dict():
+                        comparable = Content.from_dict(recorded.to_dict()) if recorded is not None else None
+                        emitted = Content.from_dict(request.to_dict())
+                        if comparable is not None:
+                            comparable.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY, None)
+                        emitted.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY, None)
+                        if comparable is None or comparable.to_dict() != emitted.to_dict():
                             raise _PublicResponseFailure(
                                 ValueError(
                                     "The agent emitted an approval request without matching native pending state. "
                                     "Use native agent/session approval handling before the run completes."
                                 )
                             )
+                        if recorded is None or recorded.function_call is None or request.id is None:
+                            raise _PublicResponseFailure(ValueError("An approval request requires a native call."))
+                        occurrence_id = recorded.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
+                        if not isinstance(occurrence_id, str) or not occurrence_id:
+                            occurrence_id = secrets.token_hex(16)
+                            recorded.additional_properties[_NATIVE_APPROVAL_OCCURRENCE_KEY] = occurrence_id
+                            assigned_occurrence = True
+                        projection = copy(request)
+                        projection.id = _encode_native_approval_id(request.id, occurrence_id)
+                        projected_requests[id(request)] = projection
+                        published_approvals.add(request.id)
+                    if assigned_occurrence:
+                        _store_pending_approval_requests(session, list(pending.values()))
+                    projected_update = copy(update)
+                    projected_update.contents = [
+                        projected_requests.get(id(content), content) for content in update.contents
+                    ]
                     await _set_agent_session(session_storage, context.response_id, session)
-                    if context.conversation_id is not None:
-                        await _set_agent_session(session_storage, context.conversation_id, session)
+                    if context.conversation_id is not None and not conversation_already_committed:
+                        if not configuration.agent_server_history:
+                            session.state[_HOSTED_CONVERSATION_CLAIM_KEY] = context.response_id
+                        try:
+                            await _set_agent_session(session_storage, context.conversation_id, session)
+                        finally:
+                            session.state.pop(_HOSTED_CONVERSATION_CLAIM_KEY, None)
                 async for event in tracker.handle_update(
-                    update, complete_message=complete_message, approval_session_id=session.session_id
+                    projected_update, complete_message=complete_message, approval_session_id=session.session_id
                 ):
                     yield event
 
@@ -1503,6 +1657,16 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 for update in deferred_updates:
                     async for event in publish_update(update):
                         yield event
+            if published_approvals:
+                pending = _load_pending_approval_requests(session)
+                if any(
+                    request_id not in pending
+                    or not pending[request_id].additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
+                    for request_id in _load_pending_approval_ids(session)
+                ):
+                    raise _PublicResponseFailure(
+                        ValueError("The agent must emit every pending approval request in the batch.")
+                    )
         except (asyncio.CancelledError, GeneratorExit):
             request_interrupted = True
             raise
