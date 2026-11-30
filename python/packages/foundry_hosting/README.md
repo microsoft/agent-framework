@@ -2,12 +2,7 @@
 
 This package provides the integration of Agent Framework agents and workflows with the Foundry Agent Server, which can be hosted on Foundry infrastructure.
 
-Implementation is grouped by protocol: `_responses_agent.py` and `_responses_workflow.py` define the Responses hosts,
-and `_responses_shared.py` contains their wire and streaming helpers. Invocations uses the same `_invocations_agent.py`,
-`_invocations_workflow.py`, and `_invocations_shared.py` layout. Cross-protocol request contracts, option validation,
-and agent/workflow factories live in `_shared.py`. Applications use the public package imports below.
-Both Invocations hosts inherit directly from the SDK host; shared functions handle identity, wire conversion,
-and streaming cleanup without a combined agent/workflow host.
+Applications use the public package imports below.
 
 ## Choose the host
 
