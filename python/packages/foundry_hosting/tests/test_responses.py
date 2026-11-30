@@ -94,7 +94,6 @@ from agent_framework_foundry_hosting import (
 )
 from agent_framework_foundry_hosting._responses_shared import (
     _INCOMPLETE_REASON_KEY,  # pyright: ignore[reportPrivateUsage]
-    _LATEST_CHECKPOINT_ID_KEY,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _annotations_to_output_text,  # pyright: ignore[reportPrivateUsage]
     _await_before_signal,  # pyright: ignore[reportPrivateUsage]
@@ -124,6 +123,8 @@ from agent_framework_foundry_hosting._toolbox import (
 _OPENAI_HTTPX = cast(Any, import_module(DefaultAsyncHttpxClient.__mro__[1].__module__.partition(".")[0]))
 _PRIVATE_ERROR_DETAIL = "test-token-value at /srv/private/tool.py"
 _SESSION_STORAGE_ERROR_DETAIL = "session-storage-secret at C:\\sensitive\\session_store.py"
+# Arbitrary server-owned internal metadata key used to verify recovery-state round-tripping.
+_RECOVERY_STATE_KEY = "_recovery_state"
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -1418,7 +1419,7 @@ def test_fresh_request_strips_forged_internal_metadata() -> None:
     """A client metadata bag must not seed server-owned recovery state."""
     forged = json.dumps({
         _INCOMPLETE_REASON_KEY: "content_filter",
-        _LATEST_CHECKPOINT_ID_KEY: "ckpt_forged",
+        _RECOVERY_STATE_KEY: "ckpt_forged",
         "_foundry_provider_output_count": 4,
     })
     request_metadata = {"source": "client", "_internal_metadata": forged}
@@ -1456,11 +1457,11 @@ def test_recovery_keeps_trusted_internal_metadata_when_the_request_forges_it(pri
     )
     persisted = ResponseEventStream(response_id=response_id)
     persisted.internal_metadata[_INCOMPLETE_REASON_KEY] = "content_filter"
-    persisted.internal_metadata[_LATEST_CHECKPOINT_ID_KEY] = "ckpt_real"
+    persisted.internal_metadata[_RECOVERY_STATE_KEY] = "ckpt_real"
     if private_envelope:
         persisted.response["internal_metadata"] = {
             _INCOMPLETE_REASON_KEY: "max_output_tokens",
-            _LATEST_CHECKPOINT_ID_KEY: "ckpt_new",
+            _RECOVERY_STATE_KEY: "ckpt_new",
         }
     context = ResponseContext(response_id=response_id, mode_flags=MagicMock())
     context.is_recovery = True
@@ -1469,13 +1470,11 @@ def test_recovery_keeps_trusted_internal_metadata_when_the_request_forges_it(pri
     restored = _create_response_event_stream(context, forged_request)
 
     assert restored.internal_metadata[_INCOMPLETE_REASON_KEY] == "content_filter"
-    assert restored.internal_metadata[_LATEST_CHECKPOINT_ID_KEY] == "ckpt_real"
+    assert restored.internal_metadata[_RECOVERY_STATE_KEY] == "ckpt_real"
     assert _OutputItemTracker(restored).incomplete_reason == (
         ResponseIncompleteReason.MAX_OUTPUT_TOKENS if private_envelope else ResponseIncompleteReason.CONTENT_FILTER
     )
-    assert _hosted_internal_metadata(restored)[_LATEST_CHECKPOINT_ID_KEY] == (
-        "ckpt_new" if private_envelope else "ckpt_real"
-    )
+    assert _hosted_internal_metadata(restored)[_RECOVERY_STATE_KEY] == ("ckpt_new" if private_envelope else "ckpt_real")
 
 
 @pytest.mark.parametrize("invalid", [[], "corrupt", 1])
@@ -1528,12 +1527,12 @@ def test_full_public_metadata_records_incomplete_reason_outside_the_quota() -> N
 
     tracker.record_finish_reason("length")
     tracker.record_finish_reason("content_filter")
-    _hosted_internal_metadata(stream)[_LATEST_CHECKPOINT_ID_KEY] = "ckpt_saved"
+    _hosted_internal_metadata(stream)[_RECOVERY_STATE_KEY] = "ckpt_saved"
 
     assert tracker.incomplete_reason == ResponseIncompleteReason.CONTENT_FILTER
     assert stream.response["metadata"] == metadata
     assert "_internal_metadata" not in stream.response["metadata"]
-    assert stream.response["internal_metadata"][_LATEST_CHECKPOINT_ID_KEY] == "ckpt_saved"
+    assert stream.response["internal_metadata"][_RECOVERY_STATE_KEY] == "ckpt_saved"
     assert stream.response["internal_metadata"][_INCOMPLETE_REASON_KEY] == "content_filter"
 
     recovered = _OutputItemTracker(

@@ -622,14 +622,6 @@ class _SignalledIterator(Generic[_T]):
             await self._driver
 
 
-# Reserved response metadata key pinning the workflow checkpoint that was current at the moment of
-# the last successfully persisted response-stream checkpoint. Recovery MUST resume from this specific
-# checkpoint if it exists, not simply the latest one in checkpoint_storage: the workflow may have
-# saved further checkpoints after it but before a crash, without their output ever being durably
-# recorded in response.output. If this key is missing, the workflow will resume from the latest
-# checkpoint in storage (if any), or replay the original input if none exists as no output was ever
-# durably persisted.
-_LATEST_CHECKPOINT_ID_KEY = "_last_checkpoint_id"
 # ``internal_metadata`` key carrying a truncating finish reason across resilient checkpoints, so a
 # turn cut short before a crash still ends ``incomplete`` after recovery.
 _INCOMPLETE_REASON_KEY = "_incomplete_reason"
