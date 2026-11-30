@@ -1310,6 +1310,202 @@ async def test_subworkflow_cancellation_kwargs_reach_downstream_agent(kwargs_sha
     assert agent.captured_kwargs[0].get("client_kwargs") == ({"model": "old"} if kwargs_shape == "omitted" else None)
 
 
+class _ApprovalKwargsAgent(_KwargsCapturingAgent):
+    """Agent that requests one approval on its first run and captures kwargs on every run."""
+
+    def __init__(self, name: str = "approval_agent") -> None:
+        super().__init__(name=name)
+        self._asked = False
+
+    def run(  # type: ignore[override]
+        self,
+        messages: AgentRunInputs | None = None,
+        *,
+        stream: bool = False,
+        session: AgentSession | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        self.captured_kwargs.append(dict(kwargs))
+        asked, self._asked = self._asked, True
+        content = (
+            Content.from_text(text="done")
+            if asked
+            else Content.from_function_approval_request(
+                id="approval-1",
+                function_call=Content.from_function_call(call_id="call-1", name="write", arguments="{}"),
+            )
+        )
+        if stream:
+
+            async def _stream() -> AsyncIterable[AgentResponseUpdate]:
+                yield AgentResponseUpdate(contents=[content], role="assistant")
+
+            return ResponseStream(_stream(), finalizer=AgentResponse.from_updates)
+
+        async def _run() -> AgentResponse:
+            return AgentResponse(messages=[Message("assistant", [content])])
+
+        return _run()
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize("nested", [False, True], ids=["one-level", "two-level"])
+@pytest.mark.parametrize(
+    ("function_replacement", "client_replacement", "expected_function", "expected_client"),
+    [
+        ({"token": "new"}, {"token": "new"}, {"token": "new"}, {"token": "new"}),
+        ({"token": "new"}, None, {"token": "new"}, None),
+        (None, {"token": "new"}, None, {"token": "new"}),
+        ({}, {}, {}, {}),
+        (None, None, {"token": "old"}, {"token": "old"}),
+    ],
+    ids=["both", "function-only", "client-only", "empty", "omitted"],
+)
+async def test_subworkflow_response_replaces_child_invocation_kwargs(
+    stream: bool,
+    nested: bool,
+    function_replacement: dict[str, Any] | None,
+    client_replacement: dict[str, Any] | None,
+    expected_function: dict[str, Any] | None,
+    expected_client: dict[str, Any] | None,
+) -> None:
+    """An approval response resumes a nested agent with the parent's current kwargs."""
+    from agent_framework import WorkflowBuilder
+    from agent_framework._workflows._workflow_executor import WorkflowExecutor
+
+    agent = _ApprovalKwargsAgent()
+    wrapped = WorkflowExecutor(WorkflowBuilder(start_executor=agent).build(), id="child", propagate_request=True)
+    if nested:
+        wrapped = WorkflowExecutor(WorkflowBuilder(start_executor=wrapped).build(), id="middle", propagate_request=True)
+    parent = WorkflowBuilder(start_executor=wrapped).build()
+    paused = await parent.run(
+        [Message("user", ["go"])],
+        function_invocation_kwargs={"token": "old"},
+        client_kwargs={"token": "old"},
+    )
+    [request] = paused.get_request_info_events()
+    responses = {request.request_id: request.data.to_function_approval_response(True)}
+    replacements: dict[str, Any] = {}
+    if function_replacement is not None:
+        replacements["function_invocation_kwargs"] = function_replacement
+    if client_replacement is not None:
+        replacements["client_kwargs"] = client_replacement
+
+    if stream:
+        async for _ in parent.run(responses=responses, stream=True, **replacements):
+            pass
+    else:
+        await parent.run(responses=responses, **replacements)
+
+    assert agent.captured_kwargs[1].get("function_invocation_kwargs") == expected_function
+    assert agent.captured_kwargs[1].get("client_kwargs") == expected_client
+
+
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "plain"])
+async def test_subworkflow_response_scopes_parent_routed_kwargs_away_from_child(typed: bool) -> None:
+    """Parent-sibling kwargs do not reach a same-ID child executor when a response resumes it."""
+    from agent_framework import AgentExecutor, Executor, WorkflowBuilder, WorkflowContext, handler
+    from agent_framework._workflows._workflow_executor import WorkflowExecutor
+
+    class _FanOut(Executor):
+        @handler
+        async def fan_out(self, message: str, ctx: WorkflowContext[str]) -> None:
+            await ctx.send_message(message)
+
+    parent_agent = _KwargsCapturingAgent(name="parent_agent")
+    child_agent = _ApprovalKwargsAgent(name="child_agent")
+    child = WorkflowBuilder(start_executor=AgentExecutor(child_agent, id="shared")).build()
+    dispatcher = _FanOut(id="dispatcher")
+    parent = (
+        WorkflowBuilder(start_executor=dispatcher)
+        .add_fan_out_edges(
+            dispatcher,
+            [AgentExecutor(parent_agent, id="shared"), WorkflowExecutor(child, id="nested", propagate_request=True)],
+        )
+        .build()
+    )
+    executor_kwargs = {"shared": {"token": "parent-only"}}
+    old: Mapping[str, Any] | WorkflowInvocationKwargs = (
+        WorkflowInvocationKwargs(executor_kwargs=executor_kwargs) if typed else executor_kwargs
+    )
+    paused = await parent.run("go", function_invocation_kwargs=old)
+    [request] = paused.get_request_info_events()
+    new_executor_kwargs = {"shared": {"token": "new-parent-only"}}
+    new: Mapping[str, Any] | WorkflowInvocationKwargs = (
+        WorkflowInvocationKwargs(executor_kwargs=new_executor_kwargs) if typed else new_executor_kwargs
+    )
+
+    await parent.run(
+        responses={request.request_id: request.data.to_function_approval_response(True)},
+        function_invocation_kwargs=new,
+    )
+
+    assert child_agent.captured_kwargs[1].get("function_invocation_kwargs") == {}
+
+
+async def test_subworkflow_response_updates_tool_credentials_for_real_agent() -> None:
+    """A real Agent executes an approved tool with the credentials supplied on the response."""
+    from collections.abc import Sequence
+
+    from agent_framework import (
+        Agent,
+        ChatResponse,
+        ChatResponseUpdate,
+        FunctionInvocationContext,
+        WorkflowBuilder,
+        tool,
+    )
+    from agent_framework._clients import BaseChatClient
+    from agent_framework._tools import FunctionInvocationLayer
+    from agent_framework._workflows._workflow_executor import WorkflowExecutor
+
+    tokens: list[str] = []
+
+    @tool(name="write", approval_mode="always_require")
+    def write(ctx: FunctionInvocationContext) -> str:
+        tokens.append(ctx.kwargs["token"])
+        return "written"
+
+    class _ScriptedClient(FunctionInvocationLayer[Any], BaseChatClient[Any]):
+        def __init__(self) -> None:
+            FunctionInvocationLayer.__init__(self)
+            BaseChatClient.__init__(self)
+            self._calls = 0
+
+        def _inner_get_response(
+            self,
+            *,
+            messages: Sequence[Message],
+            stream: bool,
+            options: Mapping[str, Any],
+            **kwargs: Any,
+        ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+            contents = (
+                [Content.from_function_call(call_id="call-1", name="write", arguments="{}")]
+                if self._calls == 0
+                else [Content.from_text(text="done")]
+            )
+            self._calls += 1
+
+            async def _respond() -> ChatResponse:
+                return ChatResponse(messages=Message("assistant", contents))
+
+            return _respond()
+
+    agent = Agent(client=_ScriptedClient(), name="writer", tools=[write])
+    child = WorkflowBuilder(start_executor=agent).build()
+    parent = WorkflowBuilder(start_executor=WorkflowExecutor(child, id="child", propagate_request=True)).build()
+    paused = await parent.run([Message("user", ["go"])], function_invocation_kwargs={"token": "admin"})
+    [request] = paused.get_request_info_events()
+
+    await parent.run(
+        responses={request.request_id: request.data.to_function_approval_response(True)},
+        function_invocation_kwargs={"token": "viewer"},
+    )
+
+    assert tokens == ["viewer"]
+
+
 async def test_subworkflow_kwargs_accessible_via_state() -> None:
     """Test that kwargs are accessible via State within subworkflow.
 
