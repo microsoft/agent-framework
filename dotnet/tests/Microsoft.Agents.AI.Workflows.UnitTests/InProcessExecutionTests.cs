@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -199,6 +200,7 @@ public class InProcessExecutionTests
 
         // Act
         await run.ResumeAsync(cancellation.Token, 2);
+        Assert.Equal(checkpoint, Assert.Single(run.Checkpoints));
         executor.CancelInHook = false;
         await run.ResumeAsync(default, 3);
 
@@ -210,32 +212,95 @@ public class InProcessExecutionTests
         Assert.Equal(43, executor.ObservedState);
     }
 
-    [Fact]
-    public async Task FailedSuperStep_ConflictingLifecycleStateIsReportedAndDiscardedAsync()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task FailedSuperStep_ConflictingLifecycleStateIsReportedAndDiscardedAsync(bool handlerFails, bool restore)
     {
-        // Arrange
-        Func<int, int> forward = message => message;
-        var start = forward.BindAsExecutor("start");
-        ConflictingInitExecutor failing = new("failing", 1, fail: true);
-        ConflictingInitExecutor sibling = new("sibling", 2, fail: false);
-        Workflow workflow = new WorkflowBuilder(start).AddFanOutEdge(start, [failing, sibling]).Build();
+        // Arrange: the first input commits state; the trigger initializes two executors whose lifecycle
+        // writes conflict on a shared key.
+        ConflictRoutingExecutor start = new(handlerFails);
+        ConflictingInitExecutor first = new("first", 1);
+        ConflictingInitExecutor second = new("second", 2);
+        Workflow workflow = new WorkflowBuilder(start).AddFanOutEdge(start, [first, second]).Build();
+        InProcessExecutionEnvironment environment = InProcessExecution.Lockstep.WithCheckpointing(CheckpointManager.CreateInMemory());
+        await using Run run = await environment.RunAsync(workflow, 1);
+        CheckpointInfo committed = Assert.Single(run.Checkpoints);
+        Assert.DoesNotContain(run.NewEvents, e => e is WorkflowErrorEvent);
 
         // Act
-        await using Run run = await InProcessExecution.Lockstep.RunAsync(workflow, 1);
-        await run.ResumeAsync(default, 2);
+        await run.ResumeAsync(default, ConflictRoutingExecutor.Trigger);
+        List<Exception?> errors = run.NewEvents.OfType<WorkflowErrorEvent>().Select(e => e.Exception).ToList();
 
-        // Assert: the step failure and the failed lifecycle publication are both reported,
-        // and the discarded updates do not block the following superstep.
-        List<Exception?> errors = run.OutgoingEvents.OfType<WorkflowErrorEvent>().Select(e => e.Exception).ToList();
-        Assert.Equal(3, errors.Count);
-        Assert.IsType<InvalidOperationException>(errors[0]);
-        Assert.IsType<InvalidOperationException>(errors[1]);
-        Assert.Contains(run.OutgoingEvents.OfType<ExecutorFailedEvent>(), e => e.Data?.Message == ConflictingInitExecutor.FailureMessage);
+        // Assert: a failing handler skips step publication, so only cleanup publishes the conflicting writes.
+        // Otherwise step publication fails first and cleanup reports the conflict again for the retained writes.
+        Assert.Equal(2, errors.Count);
+        if (handlerFails)
+        {
+            TargetInvocationException handlerError = Assert.IsType<TargetInvocationException>(errors[0]);
+            Assert.Equal(ConflictRoutingExecutor.FailureMessage, handlerError.InnerException?.Message);
+        }
+        else
+        {
+            AssertConflict(errors[0]);
+        }
+        AssertConflict(errors[1]);
+        Assert.Equal(committed, Assert.Single(run.Checkpoints));
+        Assert.Equal(0, first.Deliveries + second.Deliveries);
+
+        // Act: restore immediately, or continue on the live run.
+        if (restore)
+        {
+            await run.RestoreCheckpointAsync(committed);
+        }
+        await run.ResumeAsync(default, 2);
+        await run.ResumeAsync(default, 3);
+
+        // Assert: committed state survived the failure and a later write is published.
+        Assert.DoesNotContain(run.NewEvents, e => e is WorkflowErrorEvent);
+        Assert.Equal([null, 1, 1, 2], start.ObservedCommitted);
+
+        static void AssertConflict(Exception? error)
+        {
+            InvalidOperationException conflict = Assert.IsType<InvalidOperationException>(error);
+            Assert.Equal("Expected exactly one update for key 'value'.", conflict.Message);
+        }
     }
 
-    private sealed class ConflictingInitExecutor(string id, int value, bool fail) : Executor<int>(id), IResettableExecutor
+    private sealed class ConflictRoutingExecutor(bool failAfterRouting) : Executor<int>("start"), IResettableExecutor
     {
-        public const string FailureMessage = "Failure after conflicting initialization.";
+        public const int Trigger = 10;
+        public const string FailureMessage = "Failure after routing to conflicting initializers.";
+
+        protected override ProtocolBuilder ConfigureProtocol(ProtocolBuilder protocolBuilder)
+            => base.ConfigureProtocol(protocolBuilder).SendsMessage<int>();
+
+        public List<int?> ObservedCommitted { get; } = [];
+
+        public ValueTask ResetAsync() => default;
+
+        public override async ValueTask HandleAsync(int message, IWorkflowContext context, CancellationToken cancellationToken = default)
+        {
+            this.ObservedCommitted.Add(await context.ReadStateAsync<int?>("committed", cancellationToken: cancellationToken));
+            if (message != Trigger)
+            {
+                await context.QueueStateUpdateAsync("committed", message, cancellationToken: cancellationToken);
+                return;
+            }
+
+            await context.SendMessageAsync(message, cancellationToken: cancellationToken);
+            if (failAfterRouting)
+            {
+                throw new InvalidOperationException(FailureMessage);
+            }
+        }
+    }
+
+    private sealed class ConflictingInitExecutor(string id, int value) : Executor<int>(id), IResettableExecutor
+    {
+        public int Deliveries { get; private set; }
 
         public ValueTask ResetAsync() => default;
 
@@ -243,7 +308,10 @@ public class InProcessExecutionTests
             => context.QueueStateUpdateAsync("value", value, "shared", cancellationToken);
 
         public override ValueTask HandleAsync(int message, IWorkflowContext context, CancellationToken cancellationToken = default)
-            => fail ? throw new InvalidOperationException(FailureMessage) : default;
+        {
+            this.Deliveries++;
+            return default;
+        }
     }
 
     private sealed class SuperstepStateExecutor(string id, CancellationTokenSource? cancellation) : Executor<int>(id), IResettableExecutor
