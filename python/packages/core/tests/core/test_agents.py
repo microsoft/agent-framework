@@ -114,7 +114,7 @@ class _ConnectedMCPTool(MCPTool):
                 )
             )
 
-    def get_mcp_client(self) -> contextlib.AbstractAsyncContextManager[Any]:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+    def get_mcp_client(self) -> contextlib.AbstractAsyncContextManager[Any]:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
         raise NotImplementedError
 
 
@@ -473,7 +473,7 @@ async def test_chat_client_agent_streaming_response_format_from_default_options(
         greeting: str
 
     json_text = '{"greeting": "Hello"}'
-    client.streaming_responses.append(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    client.streaming_responses.append(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_text(json_text)],
@@ -505,7 +505,7 @@ async def test_chat_client_agent_streaming_response_format_from_run_options(
         greeting: str
 
     json_text = '{"greeting": "Hi"}'
-    client.streaming_responses.append(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    client.streaming_responses.append(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_text(json_text)],
@@ -532,7 +532,7 @@ async def test_chat_client_agent_response_format_dict_from_default_options(
 ) -> None:
     """AgentResponse.value should parse JSON dicts from default_options response_format."""
     json_text = json.dumps({"greeting": "Hello"})
-    client.responses.append(ChatResponse(messages=Message(role="assistant", contents=[json_text])))  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    client.responses.append(ChatResponse(messages=Message(role="assistant", contents=[json_text])))  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     agent = Agent(
         client=client,  # ty: ignore[invalid-argument-type]
@@ -551,7 +551,7 @@ async def test_chat_client_agent_streaming_response_format_dict_from_run_options
 ) -> None:
     """Agent streaming should preserve mapping response_format and parse the final value as a dict."""
     json_text = json.dumps({"greeting": "Hi"})
-    client.streaming_responses.append(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    client.streaming_responses.append(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_text(json_text)],
@@ -674,7 +674,7 @@ async def test_chat_agent_persists_history_per_service_call(
             Message(role="assistant", contents=["Earlier answer"]),
         ]
     }
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -707,7 +707,7 @@ async def test_chat_agent_persists_history_per_service_call(
 
     assert result.text == "It is sunny in Seattle."
     assert result.response_id is None
-    assert chat_client_base.call_count == 2  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 2  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert provider_state["get_call_count"] == 2
     assert provider_state["save_call_count"] == 2
     assert stored_messages[-1].text == "It is sunny in Seattle."
@@ -855,7 +855,7 @@ async def test_per_service_call_history_provider_receives_full_agent_response_me
         finish_reason="stop",
         usage_details={"input_token_count": 6, "output_token_count": 4, "total_token_count": 10},
     )
-    chat_client_base.run_responses = [first_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [first_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     agent = Agent(
         client=chat_client_base,
@@ -894,7 +894,7 @@ async def test_chat_agent_persists_history_per_service_call_streaming(
             Message(role="assistant", contents=["Earlier answer"]),
         ]
     }
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -936,7 +936,7 @@ async def test_chat_agent_persists_history_per_service_call_streaming(
 
     assert result.text == "It is sunny in Seattle."
     assert result.response_id is None
-    assert chat_client_base.call_count == 2  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 2  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert provider_state["get_call_count"] == 2
     assert provider_state["save_call_count"] == 2
     assert stored_messages[-1].text == "It is sunny in Seattle."
@@ -954,7 +954,7 @@ async def test_streaming_per_service_call_persistence_hides_response_id_from_aft
 
     session = AgentSession()
     session.state[provider.source_id] = {"messages": []}
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -1007,11 +1007,11 @@ async def test_per_service_call_persistence_uses_real_service_storage_when_clien
     def lookup_weather(location: str) -> str:
         return f"Weather in {location}: sunny"
 
-    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     session = AgentSession()
     session.state[provider.source_id] = {"messages": []}
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -1047,7 +1047,7 @@ async def test_per_service_call_persistence_uses_real_service_storage_when_clien
 
     assert result.text == "It is sunny in Seattle."
     assert result.response_id == "resp_call_2"
-    assert chat_client_base.call_count == 2  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 2  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     # The service owns the conversation, so the provider never loads (issue #5798).
     assert "get_call_count" not in provider_state
     # Persistence is owned by the per-service-call middleware: it persists once per service call
@@ -1068,7 +1068,7 @@ async def test_service_storage_updates_session_handle_per_service_call_before_no
     def lookup_weather(location: str) -> str:
         return f"Weather in {location}: sunny"
 
-    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     session = AgentSession()
     session.state[provider.source_id] = {"messages": []}
@@ -1116,7 +1116,7 @@ async def test_service_storage_updates_session_handle_per_service_call_before_st
     def lookup_weather(location: str) -> str:
         return f"Weather in {location}: sunny"
 
-    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     session = AgentSession()
     session.state[provider.source_id] = {"messages": []}
@@ -1175,7 +1175,7 @@ async def test_service_storage_updates_session_handle_per_service_call_before_st
 async def test_chat_agent_without_per_service_call_persistence_preserves_response_id(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(role="assistant", contents=["Hello"]),
             response_id="resp_call_1",
@@ -1196,10 +1196,10 @@ async def test_per_service_call_persistence_rejects_real_service_conversation_id
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
     provider = _RecordingHistoryProvider()
-    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     session = AgentSession()
     session.state[provider.source_id] = {"messages": []}
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(role="assistant", contents=["Hello"]),
             conversation_id="resp_service_managed",
@@ -1244,7 +1244,7 @@ async def test_chat_client_agent_run_with_session(chat_client_base: SupportsChat
         messages=[Message(role="assistant", contents=[Content.from_text("test response")])],
         conversation_id="123",
     )
-    chat_client_base.run_responses = [mock_response]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [mock_response]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     agent = Agent(
         client=chat_client_base,
         tools={"type": "code_interpreter"},
@@ -1260,7 +1260,7 @@ async def test_chat_client_agent_run_with_session(chat_client_base: SupportsChat
 async def test_chat_client_agent_updates_existing_session_id_non_streaming(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=[Message(role="assistant", contents=[Content.from_text("test response")])],
             conversation_id="resp_new_123",
@@ -1277,7 +1277,7 @@ async def test_chat_client_agent_updates_existing_session_id_non_streaming(
 async def test_chat_client_agent_update_session_id_streaming_uses_conversation_id(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_text("stream part 1")],
@@ -1309,7 +1309,7 @@ async def test_chat_client_agent_update_session_id_streaming_uses_conversation_i
 async def test_chat_client_agent_updates_existing_session_id_streaming(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_text("stream part 1")],
@@ -1340,7 +1340,7 @@ async def test_chat_client_agent_updates_existing_session_id_streaming(
 async def test_chat_client_agent_update_session_id_streaming_does_not_use_response_id(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_text("stream response without conversation id")],
@@ -1372,7 +1372,7 @@ async def test_chat_client_agent_streaming_session_id_set_without_get_final_resp
     user iterates the stream and then makes a follow-up call without calling
     get_final_response().
     """
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_text("part 1")],
@@ -1411,7 +1411,7 @@ async def test_chat_client_agent_streaming_session_history_saved_without_get_fin
     """
     from agent_framework._sessions import InMemoryHistoryProvider
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_text("Hello Alice!")],
@@ -1491,7 +1491,7 @@ async def test_chat_client_agent_author_name_as_agent_name(
 async def test_chat_client_agent_author_name_is_used_from_response(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=[
                 Message(
@@ -1551,7 +1551,7 @@ async def test_chat_agent_context_providers_after_run(
 ) -> None:
     """Test that context providers' after_run is called during agent run."""
     mock_provider = MockContextProvider()
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=[Message(role="assistant", contents=[Content.from_text("test response")])],
             conversation_id="test-thread-id",
@@ -1597,7 +1597,7 @@ async def test_context_provider_receives_full_agent_response_non_streaming(
         continuation_token=cast(Any, {"token": "next"}),
         additional_properties={"provider": "test"},
     )
-    chat_client_base.run_responses = [raw_response]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [raw_response]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     agent = Agent(client=chat_client_base, context_providers=[CapturingContextProvider()])
 
     response = await agent.run(
@@ -1641,7 +1641,7 @@ async def test_context_provider_after_run_preserves_lazy_structured_value_parsin
             captured_response = context.response
 
     raw_response = ChatResponse(messages=[Message(role="assistant", contents=[Content.from_text("not-json")])])
-    chat_client_base.run_responses = [raw_response]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [raw_response]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     agent = Agent(client=chat_client_base, context_providers=[CapturingContextProvider()])
 
     response = await agent.run("Hello", options={"response_format": {"type": "object"}})
@@ -1685,7 +1685,7 @@ async def test_context_provider_receives_full_agent_response_streaming(
             nonlocal captured_response
             captured_response = context.response
 
-    chat_client_base.streaming_responses = [[raw_update]]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [[raw_update]]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     agent = Agent(client=chat_client_base, context_providers=[CapturingContextProvider()])
 
     stream = agent.run(
@@ -1798,7 +1798,7 @@ async def test_chat_agent_context_providers_with_service_session_id(
 ) -> None:
     """Test context providers with service-managed session."""
     mock_provider = MockContextProvider()
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=[Message(role="assistant", contents=[Content.from_text("test response")])],
             conversation_id="service-thread-123",
@@ -4242,14 +4242,14 @@ async def test_agent_run_returns_and_persists_compaction_summaries(
     # the summarized tool results with nothing replacing them.
     from agent_framework._sessions import InMemoryHistoryProvider
 
-    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     @tool(name="lookup_weather", approval_mode="never_require")
     def lookup_weather(location: str) -> str:
         return f"Weather in {location}: sunny"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -4856,7 +4856,7 @@ async def test_stores_by_default_skips_inmemory_injection(
     from agent_framework._sessions import InMemoryHistoryProvider
 
     # Simulate a client that stores by default
-    client.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    client.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     agent = Agent(client=client)
     session = agent.create_session()
@@ -4902,7 +4902,7 @@ async def test_stores_by_default_with_store_false_injects_inmemory(
     """Client with STORES_BY_DEFAULT=True but store=False should still inject InMemoryHistoryProvider."""
     from agent_framework._sessions import InMemoryHistoryProvider
 
-    client.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    client.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     agent = Agent(client=client)
     session = agent.create_session()
@@ -4938,7 +4938,7 @@ async def test_stores_by_default_with_store_false_in_default_options_injects_inm
     """
     from agent_framework._sessions import InMemoryHistoryProvider
 
-    client.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    client.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     # Set store=False at agent initialization via default_options, not at run-time
     agent = Agent(client=client, default_options={"store": False})  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
@@ -5147,7 +5147,7 @@ async def test_as_tool_raises_on_user_input_request(client: SupportsChatGetRespo
     consent_content = Content.from_oauth_consent_request(
         consent_link="https://login.microsoftonline.com/consent",
     )
-    client.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    client.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [ChatResponseUpdate(contents=[consent_content], role="assistant")],
     ]
 

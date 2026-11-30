@@ -174,7 +174,15 @@ internal sealed class WorkflowExpressionEngine
             throw new InvalidExpressionOutputTypeException(expressionResult.Value.GetDataType(), DataType.Number);
         }
 
-        return new EvaluationResult<long>(Convert.ToInt64(formulaValue.Value), expressionResult.Sensitivity);
+        try
+        {
+            return new EvaluationResult<long>(Convert.ToInt64(formulaValue.Value), expressionResult.Sensitivity);
+        }
+        catch (OverflowException) when (expressionResult.Sensitivity == SensitivityLevel.Sensitive)
+        {
+            Trace.TraceWarning("Integer expression evaluation returned a default result for a labeled value.");
+            return new EvaluationResult<long>(default, expressionResult.Sensitivity);
+        }
     }
 
     private EvaluationResult<double> Evaluate(NumberExpression expression)
