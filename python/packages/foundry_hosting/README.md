@@ -266,7 +266,7 @@ ResponsesWorkflowHostServer(
 For a `request_info` step that accepts attachments, declare `response_type=list[Content]`.
 The Responses client can return an array of `input_text`, `input_file`, and `input_image` parts
 in the `function_call_output.output` field. Hosting converts those parts to `Content` before
-validating and resuming the workflow. File URLs and hosted-file IDs remain URI-backed; hosting
+validating and resuming the workflow. File URLs and hosted-file IDs remain references; hosting
 does not download them.
 
 ```python
@@ -275,7 +275,7 @@ from agent_framework import Content, Executor, WorkflowContext, handler, respons
 
 class AttachmentReview(Executor):
     @handler
-    async def ask(self, prompt: str, ctx: WorkflowContext[str, list[Content]]) -> None:
+    async def ask(self, prompt: str, ctx: WorkflowContext[str, str]) -> None:
         await ctx.request_info(prompt, response_type=list[Content], request_id="attachments")
 
     @response_handler

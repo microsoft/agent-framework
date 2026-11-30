@@ -30,13 +30,14 @@ from agent_framework import (
     WorkflowEvent,
 )
 from agent_framework._telemetry import mark_feature_used
+from agent_framework.exceptions import ContentError
 from anyio import CancelScope
 from azure.ai.agentserver.core import get_request_context
 from azure.ai.agentserver.responses import ResponseContext, ResponseProviderProtocol
 from azure.ai.agentserver.responses._id_generator import IdGenerator
 from azure.ai.agentserver.responses.aio import ResponseEventStream
 from azure.ai.agentserver.responses.hosting import ResponsesAgentServerHost
-from azure.ai.agentserver.responses.models import CreateResponse, ResponseObject, ResponseStreamEvent
+from azure.ai.agentserver.responses.models import CreateResponse, MessageContent, ResponseObject, ResponseStreamEvent
 from azure.ai.agentserver.responses.streaming._checkpoint import ResponseCheckpointEvent
 from pydantic import BaseModel
 from starlette.requests import Request
@@ -209,13 +210,13 @@ async def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> di
                 response = Content.from_function_result(pending.data.call_id, result=item.get("output"))
             else:
                 response = item.get("output")
-                content_list_response = (
-                    get_origin(pending.response_type) is list and get_args(pending.response_type) == (Content,)
-                )
+                content_list_response = get_origin(pending.response_type) is list and get_args(
+                    pending.response_type
+                ) == (Content,)
                 if isinstance(response, list) and (pending.response_type is Content or content_list_response):
                     try:
-                        contents = [_convert_message_content(part) for part in response]
-                    except (KeyError, TypeError, ValueError) as exc:
+                        contents = [_convert_message_content(part) for part in cast(list[MessageContent], response)]
+                    except (ContentError, KeyError, TypeError, ValueError) as exc:
                         raise _WorkflowRequestError(
                             "A typed content workflow reply must contain supported Responses content parts."
                         ) from exc

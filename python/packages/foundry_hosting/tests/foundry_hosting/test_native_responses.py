@@ -145,7 +145,7 @@ class _ContentReplies(Executor):
 
     @response_handler
     async def resume_attachments(
-        self, request: str, response: list[Content], ctx: WorkflowContext[str, str]
+        self, request: str, response: list[Content], ctx: WorkflowContext[Message, str]
     ) -> None:
         self.observed.append((request, response))
         await ctx.send_message(Message("user", contents=response))
@@ -449,9 +449,11 @@ async def test_content_request_info_replies_convert_responses_parts(stream: bool
             Agent(client=_RecordingClient(calls, lifecycle), name="recipient"),
             id="recipient",
         )
-        return WorkflowBuilder(name="content-replies", start_executor=content_replies).add_edge(
-            content_replies, recipient
-        ).build()
+        return (
+            WorkflowBuilder(name="content-replies", start_executor=content_replies)
+            .add_edge(content_replies, recipient)
+            .build()
+        )
 
     server = _server(build, parser=_parse_text)
     first = await _post(server, "review")
@@ -470,6 +472,8 @@ async def test_content_request_info_replies_convert_responses_parts(stream: bool
                 "filename": "guide.pdf",
             },
             {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="},
+            {"type": "input_file", "file_id": "file-pdf", "filename": "hosted.pdf"},
+            {"type": "input_image", "file_id": "file-image"},
         ],
     }
     text_reply = {"type": "function_call_output", "call_id": call_ids["text"], "output": "plain text"}
@@ -479,6 +483,35 @@ async def test_content_request_info_replies_convert_responses_parts(stream: bool
         "output": [{"type": "input_file", "file_url": "https://example.com/guide.pdf", "filename": "guide.pdf"}],
     }
     replies = [attachment_reply, text_reply, single_reply]
+
+    invalid_single = {
+        **single_reply,
+        "output": [
+            {"type": "input_text", "text": "first"},
+            {"type": "input_text", "text": "second"},
+        ],
+    }
+    invalid = await _post(
+        server,
+        [attachment_reply, text_reply, invalid_single],
+        previous_response_id=first["id"],
+    )
+    assert invalid["status"] == "failed"
+    assert not invalid["output"]
+    assert not observed
+
+    invalid_attachment = {
+        **attachment_reply,
+        "output": [{"type": "input_image", "image_url": "data:image/png;base64"}],
+    }
+    invalid = await _post(
+        server,
+        [invalid_attachment, text_reply, single_reply],
+        previous_response_id=first["id"],
+    )
+    assert invalid["status"] == "failed"
+    assert "typed content workflow reply" in invalid["error"]["message"]
+    assert not observed
 
     partial = await _post(
         server,
@@ -500,9 +533,7 @@ async def test_content_request_info_replies_convert_responses_parts(stream: bool
     assert not mixed["output"]
 
     if stream:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=server), base_url="http://test"
-        ) as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
             response = await client.post(
                 "/responses",
                 params={"agent_session_id": "sandbox"},
@@ -525,11 +556,14 @@ async def test_content_request_info_replies_convert_responses_parts(stream: bool
     content_replies = dict(observed)
     attachments = content_replies["attachments"]
     assert isinstance(attachments, list)
-    assert [content.type for content in attachments] == ["text", "data", "data"]
+    assert [content.type for content in attachments] == ["text", "data", "data", "hosted_file", "hosted_file"]
     assert attachments[0].text == "Read the attached files."
     assert attachments[1].uri == "data:application/pdf;base64,JVBERi0xLjQK"
     assert attachments[1].name == "guide.pdf"
     assert attachments[2].uri == "data:image/png;base64,aGVsbG8="
+    assert attachments[3].file_id == "file-pdf"
+    assert attachments[3].name == "hosted.pdf"
+    assert attachments[4].file_id == "file-image"
     assert content_replies["text"] == "plain text"
     single = content_replies["single"]
     assert isinstance(single, Content)
@@ -541,6 +575,10 @@ async def test_content_request_info_replies_convert_responses_parts(stream: bool
     assert [content.uri for content in agent_message.contents if content.type in ("uri", "data")] == [
         "data:application/pdf;base64,JVBERi0xLjQK",
         "data:image/png;base64,aGVsbG8=",
+    ]
+    assert [content.file_id for content in agent_message.contents if content.type == "hosted_file"] == [
+        "file-pdf",
+        "file-image",
     ]
 
 
