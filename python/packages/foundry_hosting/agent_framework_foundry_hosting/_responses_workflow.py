@@ -48,6 +48,8 @@ from starlette.types import Send
 from ._feature_usage import FeatureIndex
 from ._responses_shared import (
     _HOSTED_PROVIDER_USAGE_KEY,  # pyright: ignore[reportPrivateUsage]
+    _PENDING_CONTAINER_FILE_CITATIONS_KEY,  # pyright: ignore[reportPrivateUsage]
+    _PENDING_URL_CITATIONS_KEY,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
     _is_refusal_text_content,  # pyright: ignore[reportPrivateUsage]
@@ -365,6 +367,9 @@ def _projected_contents(event: WorkflowEvent[Any]) -> Iterator[Content]:
     elif isinstance(data, Content):
         yield data
         return
+    elif isinstance(data, str):
+        yield Content.from_text(data)
+        return
     else:
         return
     for message in messages:
@@ -606,6 +611,14 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             if cancellation_signal.is_set():
                 return
             await run.claim()
+            if not context.is_recovery and turn.responses is not None and run.previous_snapshot is not None:
+                previous_metadata = run.previous_snapshot.get("internal_metadata", {})
+                if not isinstance(previous_metadata, Mapping):
+                    raise RuntimeError("The previous workflow output metadata is invalid.")
+                previous_metadata = cast(Mapping[str, Any], previous_metadata)
+                for key in (_PENDING_URL_CITATIONS_KEY, _PENDING_CONTAINER_FILE_CITATIONS_KEY):
+                    if key in previous_metadata:
+                        _hosted_internal_metadata(stream)[key] = previous_metadata[key]
             aliases = dict(run.approvals) if context.is_recovery else {}
             represented_pending: set[str] = set(run.pending_requests) if context.is_recovery else set()
             buffered: list[WorkflowEvent[Any]] = []
@@ -616,8 +629,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             ) -> list[ResponseStreamEvent]:
                 nonlocal stream, tracker, aliases
                 checkpoint = await run.get_checkpoint(checkpoint_id) if run.stored else None
-                final_answer |= final_if_idle and checkpoint is not None and not checkpoint.messages
                 pending = checkpoint.pending_request_info_events if checkpoint is not None else {}
+                final_answer = (
+                    final_answer or (final_if_idle and checkpoint is not None and not checkpoint.messages)
+                ) and not pending
                 next_aliases = {key: value for key, value in aliases.items() if value in pending}
                 draft = ResponseEventStream(
                     response_id=context.response_id, response=cast(ResponseObject, _snapshot(stream))
@@ -627,7 +642,15 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 next_tracker = _OutputItemTracker(draft, self._allowed_origins)
                 events: list[ResponseStreamEvent] = []
                 final_index = next(
-                    (index for index in range(len(buffered) - 1, -1, -1) if buffered[index].type == "output"),
+                    (
+                        index
+                        for index in range(len(buffered) - 1, -1, -1)
+                        if buffered[index].type == "output"
+                        and any(
+                            content.type == "text" and content.text and not _is_refusal_text_content(content)
+                            for content in _projected_contents(buffered[index])
+                        )
+                    ),
                     None,
                 )
                 if final_answer and final_index is not None:
@@ -764,7 +787,8 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             if buffered:
                 for event in await flush(run.checkpoint_id, final_answer=True):
                     yield wire(event)
-            tracker.discard_pending_citations()
+            if not run.pending_requests:
+                tracker.discard_pending_citations()
             terminal = (
                 stream.emit_incomplete(reason=tracker.incomplete_reason, usage=tracker.usage)
                 if tracker.oauth_consent_requested or tracker.incomplete_reason is not None

@@ -489,6 +489,9 @@ source supports, so the host emits each one as a zero-length `url_citation` at t
 deduplicated by URL, limited to `http` and `https`, skipped when the answer already cites the same URL, and not
 attached to interim text. A response retains at most 100 sources and 64 KiB of UTF-8 URL and title data;
 additional or oversized sources are skipped with a warning. Plain `agent.run()` responses do not include these sources.
+For native workflows, a pause for user input or approval is not a final answer. Stored continuations retain pending
+sources in the exact scoped checkpoint/output pair until the workflow produces its final answer text, even when
+non-text output follows that text.
 
 ## State store
 

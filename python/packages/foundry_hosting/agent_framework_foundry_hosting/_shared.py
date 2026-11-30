@@ -1486,6 +1486,7 @@ class HostedWorkflowRun:
         self._head_etag: str | None = None
         self._record: WorkflowRecord | None = None
         self._record_etag: str | None = None
+        self._previous_snapshot: dict[str, Any] | None = None
         self._storage: _CheckpointWrites | None = None
         self._checkpoint: WorkflowCheckpoint | None = None
         self._reply_approvals: dict[str, str] = {}
@@ -1644,6 +1645,7 @@ class HostedWorkflowRun:
                 if record is None or record.status != "completed" or record.binding != previous:
                     raise ValueError("The workflow head has no exact completed response binding.")
                 run._reply_approvals = record.approvals or {}
+                run._previous_snapshot = record.snapshot
             run.binding = replace(
                 run.binding,
                 lineage_id=head.lineage_id,
@@ -1686,6 +1688,11 @@ class HostedWorkflowRun:
     def snapshot(self) -> dict[str, Any] | None:
         """The exact same-response recovery snapshot, independent of the current lineage head."""
         return self._record.snapshot if self._record is not None else None
+
+    @property
+    def previous_snapshot(self) -> Mapping[str, Any] | None:
+        """The exact completed predecessor snapshot selected by scoped continuation validation."""
+        return self._previous_snapshot
 
     @property
     def approvals(self) -> Mapping[str, str]:

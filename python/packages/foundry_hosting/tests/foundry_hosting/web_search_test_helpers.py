@@ -22,7 +22,10 @@ from agent_framework import (
     WorkflowContext,
     WorkflowEvent,
     handler,
+    response_handler,
 )
+from azure.ai.agentserver.responses.models import Item
+from httpx import Response
 
 from agent_framework_foundry_hosting._responses_shared import _SignalledIterator
 from agent_framework_foundry_hosting._shared import HostedWorkflowRun
@@ -85,6 +88,81 @@ class _CitationWorkflowExecutor(Executor):
                 self.stopped.set()
         if self.final_text is not None:
             await ctx.yield_output(Message("assistant", self.final_text))
+
+
+class _TextThenStructuredExecutor(Executor):
+    def __init__(self) -> None:
+        super().__init__("text-then-structured")
+
+    @handler
+    async def run(self, message: str, ctx: WorkflowContext[str, Message | dict[str, str]]) -> None:
+        await ctx.yield_output(Message("tool", [_web_search_result("call_1")]))
+        await ctx.yield_output(Message("assistant", "Final answer"))
+        await ctx.yield_output({"result": "complete"})
+
+
+class _PausedCitationExecutor(Executor):
+    def __init__(self, *, approval: bool = False, sources: Literal["normal", "many", "large"] = "normal") -> None:
+        super().__init__("paused-citation")
+        self.approval = approval
+        self.sources = sources
+
+    @handler
+    async def run(self, message: str, ctx: WorkflowContext[str, Message]) -> None:
+        if message == "cited":
+            result = _web_search_result("call_1")
+            if self.sources != "normal":
+                count, title = (110, "Source") if self.sources == "many" else (5, "T" * 20_000)
+                result = Content.from_function_result(
+                    "call_1",
+                    result=[
+                        Content.from_text(
+                            "Search result",
+                            annotations=[
+                                Annotation(type="citation", url=f"https://example.test/{index}", title=title)
+                                for index in range(count)
+                            ],
+                        )
+                    ],
+                )
+            await ctx.yield_output(Message("tool", [result]))
+        await ctx.yield_output(Message("assistant", "Checking."))
+        if self.approval:
+            call = Content.from_function_call("continue-call", "continue", arguments={})
+            await ctx.request_info(
+                Content.from_function_approval_request("continue", call), Content, request_id="continue"
+            )
+        else:
+            await ctx.request_info("Continue?", bool, request_id="continue")
+
+    @response_handler
+    async def continue_request(self, request: str, response: bool, ctx: WorkflowContext[str, Message]) -> None:
+        await ctx.yield_output(Message("assistant", "Final answer" if response else "Stopped"))
+
+    @response_handler
+    async def continue_approval(self, request: Content, response: Content, ctx: WorkflowContext[str, Message]) -> None:
+        await ctx.yield_output(Message("assistant", "Final answer" if response.approved else "Stopped"))
+
+
+def _read_citation_response(response: Response, *, stream: bool) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    assert response.status_code == 200, response.text
+    if not stream:
+        return response.json(), []
+    events = [
+        json.loads(line[5:].strip())
+        for line in response.text.splitlines()
+        if line.startswith("data:") and line[5:].strip() != "[DONE]"
+    ]
+    result = next(event["response"] for event in events if event["type"] in ("response.completed", "response.failed"))
+    return result, events
+
+
+def _citation_reply(response: Mapping[str, Any], *, approval: bool) -> list[Item]:
+    if approval:
+        item = next(item for item in response["output"] if item["type"] == "mcp_approval_request")
+        return [{"type": "mcp_approval_response", "approval_request_id": item["id"], "approve": True}]
+    item = next(item for item in response["output"] if item["type"] == "function_call")
+    return [{"type": "function_call_output", "call_id": item["call_id"], "output": "true"}]
 
 
 class _OrderedCitationExecutor(Executor):
