@@ -663,7 +663,7 @@ async def test_checkpoint_mutation_and_foreign_pairing_fail() -> None:
     [
         {"session": "forged"},
         {"additional_function_arguments": {"call_id": "forged"}},
-        {"options": {"extra_body": {"store": True}}},
+        {"options": {"previous_response_id": "forged"}},
         WorkflowInvocationKwargs(executor_kwargs={"counter": {"options": {"instructions": "forged"}}}),
     ],
 )

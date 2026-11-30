@@ -72,10 +72,7 @@ from azure.ai.agentserver.responses import ResponseContext, ResponsesServerOptio
 from azure.ai.agentserver.responses.models import CreateResponse, Item
 from typing_extensions import TypeVar
 
-from ._request_fields import (
-    _HOST_CONTROLLED_FIELDS,  # pyright: ignore[reportPrivateUsage]
-    RESPONSES_ALLOWED_REQUEST_FIELDS,
-)
+from ._request_fields import RESPONSES_ALLOWED_REQUEST_FIELDS
 from ._scope import FoundryRequestScope
 
 logger = logging.getLogger(__name__)
@@ -255,32 +252,11 @@ def apply_extra_fields_policy(policy: ExtraFieldsPolicy, fields: Iterable[str], 
     logger.warning("%s They will be ignored. Supply parse_input to consume them.", message)
 
 
-_AGENT_CONTROLLED_FIELDS = frozenset({
-    "additional_function_arguments",
-    "client_kwargs",
-    "compaction_strategy",
-    "function_invocation_kwargs",
-    "instructions",
-    "middleware",
-    "session",
-    "tokenizer",
-    "tools",
-})
-
-
 def response_extra_fields(request: CreateResponse) -> list[str]:
     """Name caller-supplied Responses fields that the default agent parser does not consume."""
-    names: set[str] = set()
-    for name, value in request.items():
-        if value is None or name in RESPONSES_ALLOWED_REQUEST_FIELDS:
-            continue
-        names.add(name)
-    extra_body = request.get("extra_body")
-    if isinstance(extra_body, Mapping):
-        names.update(
-            str(key) for key in cast(Mapping[object, object], extra_body) if key not in RESPONSES_ALLOWED_REQUEST_FIELDS
-        )
-    return sorted(names)
+    return sorted(
+        name for name, value in request.items() if value is not None and name not in RESPONSES_ALLOWED_REQUEST_FIELDS
+    )
 
 
 class ResponsesRequest:
@@ -333,35 +309,6 @@ async def response_input_messages(request: ResponsesRequest) -> list[Message]:
     from ._responses_shared import _items_to_messages  # pyright: ignore[reportPrivateUsage]
 
     return await _items_to_messages(await request.get_input_items())
-
-
-def validate_run_options(options: Mapping[str, Any]) -> None:
-    """Keep hosting identity, storage, continuation, and agent-controlled fields out of parser run options."""
-    reserved = (_HOST_CONTROLLED_FIELDS | _AGENT_CONTROLLED_FIELDS).intersection(options)
-    if reserved:
-        raise ValueError(
-            "ParsedHostedAgentRequest.options cannot set host- or agent-controlled fields: "
-            f"{', '.join(sorted(reserved))}."
-        )
-
-
-def validate_default_transport_options(defaults: Mapping[str, Any], *, allow_agent_store: bool) -> None:
-    """Reject transport overrides that would bypass the host's inner storage and identity decisions."""
-    extra_body = defaults.get("extra_body")
-    if extra_body is None:
-        return
-    if not isinstance(extra_body, Mapping) or any(
-        not isinstance(key, str) for key in cast(Mapping[object, object], extra_body)
-    ):
-        raise TypeError("Agent default extra_body must be a mapping of model options.")
-    reserved = _HOST_CONTROLLED_FIELDS.intersection(cast(Mapping[str, Any], extra_body))
-    if allow_agent_store:
-        reserved -= {"store"}
-    if reserved:
-        raise ValueError(
-            "Agent default extra_body cannot set host-controlled fields: "
-            f"{', '.join(sorted(reserved))}. Use explicit agent defaults or history_source='inference_service'."
-        )
 
 
 def validate_extra_fields_policy(policy: str) -> ExtraFieldsPolicy:
@@ -467,7 +414,6 @@ _CLIENT_CONTROLS = frozenset({
     "continuation_token",
     "conversation",
     "conversation_id",
-    "extra_body",
     "function_invocation_kwargs",
     "fresh_factory",
     "input",
@@ -585,7 +531,6 @@ def prepare_workflow_kwargs(
                 "Use Agent or a validated fresh RawAgent factory."
             )
         agent = cast(RawAgent[Any], agent_value)
-        validate_default_transport_options(agent.default_options, allow_agent_store=False)
         if any(
             agent.default_options.get(name) is not None
             for name in _CLIENT_CONTROLS - {"store", "instructions", "tools"}

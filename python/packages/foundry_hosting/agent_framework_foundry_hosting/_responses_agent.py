@@ -104,9 +104,7 @@ from ._shared import (
     resolve_agent,
     response_extra_fields,
     validate_agent_source,
-    validate_default_transport_options,
     validate_extra_fields_policy,
-    validate_run_options,
 )
 from ._toolbox import (
     _is_allowed_oauth_consent_link,  # pyright: ignore[reportPrivateUsage]
@@ -699,8 +697,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                         f"ParsedHostedAgentRequest.{name}={parsed} does not match "
                         f"the Responses request {name}={requested}."
                     )
-            validate_run_options(turn.options)
-        except (TypeError, ValueError) as exc:
+        except ValueError as exc:
             raise _PublicResponseFailure(exc) from None
         return turn
 
@@ -1092,14 +1089,6 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         request_messages_task: asyncio.Task[list[Message]] | None = None
         conversation_already_committed = False
         try:
-            if isinstance(agent, RawAgent):
-                try:
-                    validate_default_transport_options(
-                        agent.default_options,
-                        allow_agent_store=self._history_source == "agent_managed" and stored,
-                    )
-                except (TypeError, ValueError) as exc:
-                    raise _PublicResponseFailure(exc) from None
             if not stored:
                 if not isinstance(agent, RawAgent):
                     raise _PublicResponseFailure(

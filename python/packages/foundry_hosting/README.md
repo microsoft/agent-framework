@@ -45,8 +45,9 @@ Agent input handling is unified across `ResponsesHostServer` and `InvocationsHos
   `extra_fields` policy: `"warn"` (default) logs and ignores them, `"ignore"` drops them silently, and `"error"`
   rejects the request with HTTP 400 before starting a streaming or non-streaming response. The policy has no effect when `parse_input` is supplied.
   The fields accepted by the default parsers are published as `RESPONSES_ALLOWED_REQUEST_FIELDS` and
-  `INVOCATIONS_ALLOWED_REQUEST_FIELDS` (also available from `agent_framework.foundry`). The Responses set also
-  applies to keys nested in `extra_body`. Protocol schema and value validation still apply to accepted fields.
+  `INVOCATIONS_ALLOWED_REQUEST_FIELDS` (also available from `agent_framework.foundry`). A literal `extra_body`
+  key is reported like any other unconsumed field; its contents are not inspected. Protocol schema and value
+  validation still apply to accepted fields.
 - The default Invocations body is `{"messages": ..., "stream": false}`; `message` is renamed to `messages` and the
   `options` key is no longer consumed.
 - With a custom `parse_input` and `history_source="host_managed"`, later turns replay the parsed messages instead of
@@ -422,10 +423,10 @@ ignores them, `"ignore"` drops them silently and `"error"` fails the response.
 To accept caller settings, supply a sync or async `parse_input(request: ResponsesRequest)` that returns
 `ParsedHostedAgentRequest(messages, options={}, stream=None, background=None)`. `messages` replace the current-turn
 input (stored history is still prepended), and a copy of `options` is passed as this turn's run options without
-changing the agent's `default_options`. `stream` and `background`, when set, must match the request flags. Options cannot contain
-platform IDs, storage flags, private continuation fields, `extra_body` or agent execution controls; only a `RawAgent`
-accepts run options, so other agents fail when the parser returns any. Developer defaults also cannot use the
-`extra_body` transport channel for host-controlled fields on explicit history modes or unstored requests. See the
+changing the agent's `default_options`. `stream` and `background`, when set, must match the request flags. The parser
+owns the options it returns: the host checks only that they are a string-keyed mapping and does not inspect their keys
+or `extra_body` contents. The host still applies its own `store` decision for the selected history mode. Agents whose
+`run` does not accept an `options` keyword fail when the parser returns any options. See the
 [agent history and options samples](../../samples/04-hosting/foundry-hosted-agents/responses/basic/).
 
 ### OAuth consent origin allowlist
@@ -584,18 +585,14 @@ Locally, the platform session ID is used unchanged.
 By default, `POST /invocations` accepts `{"messages": "Hi", "stream": false}`. `messages` is a string, a serialized
 MAF `Message` or `Content` object, or a non-empty list of them. Other keys are not used as run options; the
 `extra_fields` policy reports them (`"warn"` default, `"ignore"` or `"error"`). Invocations does not support
-background execution, so `background: true` is rejected. A `RawAgent` must not enable background execution in
-`default_options` or `extra_body`; `background=False` remains valid.
+background execution, so `background: true` is rejected. A `RawAgent` must not set `background=True` in
+`default_options`; `background=False` remains valid.
 
 Applications can supply a sync or async `parse_input(request)` that returns
 `ParsedHostedAgentRequest(messages, options, stream)`, the same type used by the Responses host, to accept their own
 JSON shape and explicit run options. A **copy** of the options is used for this turn without changing the agent's
-`default_options`. The host rejects reserved
-platform/session fields, `store`, `extra_body`, and private continuation fields; callers cannot select another
-sandbox or enable downstream service continuation through runtime options. It also rejects agent execution
-controls: `additional_function_arguments`, `function_invocation_kwargs`, `client_kwargs`, `middleware`, `session`,
-`tools`, `instructions`, `compaction_strategy`, and `tokenizer`. Trusted tool arguments belong in
-developer-configured agent defaults or middleware/factories, not in parsed options. Agents that cannot accept
+`default_options`. The parser owns the options it returns: the host checks only that they are a string-keyed
+mapping and forwards them without inspecting keys or `extra_body` contents. Agents that cannot accept
 runtime options reject a turn that supplies them; for request-scoped
 factories this is reported after streaming starts as an SSE `error` event with `status: 400`.
 

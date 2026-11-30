@@ -2366,12 +2366,6 @@ class TestAgentSessionPersistence:
                 "ParsedHostedAgentRequest.stream=True",
             ),
             (ParsedHostedAgentRequest(messages="x", background=True), {}, "ParsedHostedAgentRequest.background=True"),
-            (ParsedHostedAgentRequest(messages="x", options={"store": True}), {}, "host- or agent-controlled"),
-            (
-                ParsedHostedAgentRequest(messages="x", options=cast(Any, {"session_id": "forged"})),
-                {},
-                "host- or agent-controlled",
-            ),
             ("not a turn", {}, "parse_input must return ParsedHostedAgentRequest"),
         ],
     )
@@ -2411,7 +2405,7 @@ class TestAgentSessionPersistence:
         assert "error_type=RuntimeError" in caplog.text
         agent.run.assert_not_called()
 
-    async def test_nested_extra_body_cannot_override_unstored_openai_request(self) -> None:
+    async def test_extra_body_is_ignored_on_requests_and_forwarded_from_parser_options(self) -> None:
         outbound: list[dict[str, Any]] = []
 
         def handle_request(request: Any) -> Any:
@@ -2439,26 +2433,26 @@ class TestAgentSessionPersistence:
         ) as openai:
             agent = Agent(client=OpenAIChatClient(model="test-model", async_client=openai))
             server = _make_server(agent, extra_fields="ignore")
-            legacy_default = Agent(
-                client=OpenAIChatClient(model="test-model", async_client=openai),
-                default_options=cast(Any, {"extra_body": {"store": True}}),
-            )
-            legacy_server = _make_server(legacy_default, history_source="agent_managed")
-            rejected_default = await _post_json(legacy_server, {"input": "unsafe", "store": False})
-            assert rejected_default.json()["status"] == "failed"
-            assert "default extra_body" in rejected_default.json()["error"]["message"]
-            assert outbound == []
-
-            unstored = await _post_json(
+            ignored = await _post_json(
                 server,
                 {"input": "safe", "store": False, "extra_body": {"temperature": 0.1}},
             )
+            parsed_server = _make_server(
+                agent,
+                parse_input=lambda _request: ParsedHostedAgentRequest(
+                    messages="parsed", options=cast(Any, {"extra_body": {"custom_setting": "value"}})
+                ),
+            )
+            parsed = await _post_json(parsed_server, {"input": "parsed", "store": False})
 
-        assert unstored.json()["status"] == "completed", unstored.json()
-        assert len(outbound) == 1
+        assert ignored.json()["status"] == "completed", ignored.json()
+        assert parsed.json()["status"] == "completed", parsed.json()
+        assert len(outbound) == 2
         assert outbound[0]["store"] is False
         assert "temperature" not in outbound[0]
         assert "extra_body" not in outbound[0]
+        assert outbound[1]["store"] is False
+        assert outbound[1]["custom_setting"] == "value"
 
     async def test_parse_input_options_reject_custom_agent(self) -> None:
         agent = _StrictCustomAgent()
@@ -2527,7 +2521,7 @@ class TestAgentSessionPersistence:
         assert response.json()["error"]["code"] == "unsupported_parameter"
         assert response.json()["error"]["type"] == "invalid_request_error"
         assert "Supply parse_input" in response.json()["error"]["message"]
-        assert ("temperature" if "temperature" in extra else "new") in response.json()["error"]["message"]
+        assert next(iter(extra)) in response.json()["error"]["message"]
         assert agent.calls == []
 
     async def test_extra_fields_error_policy_handles_root_path(self) -> None:

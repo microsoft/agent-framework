@@ -51,7 +51,6 @@ from ._shared import (
     resolve_agent,
     validate_agent_source,
     validate_extra_fields_policy,
-    validate_run_options,
     validate_sse_keep_alive_interval,
 )
 
@@ -65,13 +64,10 @@ class _UnsupportedAgentOptions(TypeError):
 def _validate_invocations_agent_defaults(agent: SupportsAgentRun) -> None:
     if not isinstance(agent, RawAgent):
         return
-    extra_body = agent.default_options.get("extra_body")
-    if agent.default_options.get("background") is True or (
-        isinstance(extra_body, Mapping) and cast(Mapping[str, Any], extra_body).get("background") is True
-    ):
+    if agent.default_options.get("background") is True:
         raise ValueError(
             "Invocations agent hosting does not support background execution; "
-            "remove `background=True` from the agent's default_options or extra_body."
+            "remove `background=True` from the agent's default_options."
         )
 
 
@@ -252,7 +248,6 @@ class InvocationsHostServer(InvocationAgentServerHost):
             )
         if parsed.background:
             raise ValueError("Invocations agent hosting does not support background execution.")
-        validate_run_options(parsed.options)
         return parsed
 
     @staticmethod

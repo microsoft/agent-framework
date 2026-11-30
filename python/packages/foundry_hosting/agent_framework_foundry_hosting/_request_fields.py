@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Final
 
-# Host-owned identity, storage, and continuation fields. Parser run options and agent defaults cannot set them.
+# Host-owned identity, storage, transport, and continuation fields consumed by the default Responses parser.
 _HOST_CONTROLLED_FIELDS: Final[frozenset[str]] = frozenset({
     "agent",
     "agent_reference",
@@ -16,7 +16,6 @@ _HOST_CONTROLLED_FIELDS: Final[frozenset[str]] = frozenset({
     "continuation_token",
     "conversation",
     "conversation_id",
-    "extra_body",
     "input",
     "previous_response_id",
     "response_id",
@@ -35,7 +34,7 @@ RESPONSES_ALLOWED_REQUEST_FIELDS: Final[frozenset[str]] = _HOST_CONTROLLED_FIELD
 }
 """Responses request fields that the default ``ResponsesHostServer`` parser accepts without applying ``extra_fields``.
 
-Top-level fields and keys nested in ``extra_body`` outside this set are reported by the ``extra_fields`` policy.
+Top-level fields outside this set, including a literal ``extra_body``, are reported by the ``extra_fields`` policy.
 Fields with a ``None`` value are not reported. The Responses SDK still validates the request schema and field values.
 This set does not apply when ``parse_input`` is supplied or to workflow hosts.
 """

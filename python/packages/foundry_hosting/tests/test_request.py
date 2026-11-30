@@ -20,13 +20,11 @@ from agent_framework_foundry_hosting._shared import (
     apply_extra_fields_policy,
     parse_agent_turn,
     response_extra_fields,
-    validate_default_transport_options,
     validate_extra_fields_policy,
-    validate_run_options,
 )
 
 
-def test_response_extra_fields_names_unconsumed_settings_and_extra_body_keys() -> None:
+def test_response_extra_fields_names_unconsumed_settings_without_inspecting_extra_body() -> None:
     request = cast(
         CreateResponse,
         {
@@ -46,7 +44,7 @@ def test_response_extra_fields_names_unconsumed_settings_and_extra_body_keys() -
         },
     )
 
-    assert response_extra_fields(request) == ["max_output_tokens", "max_tokens", "reasoning"]
+    assert response_extra_fields(request) == ["extra_body", "max_output_tokens", "reasoning"]
     assert response_extra_fields(cast(CreateResponse, {"input": "hi", "model": "m"})) == []
 
 
@@ -85,25 +83,6 @@ async def test_explicit_message_migration_helper_converts_only_current_turn() ->
 
     assert result is converted
     converter.assert_awaited_once_with(items)
-
-
-@pytest.mark.parametrize(
-    "options",
-    [{"store": True, "session_id": "forged"}, {"extra_body": {"store": True}}, {"tools": []}, {"instructions": "x"}],
-)
-def test_run_options_reject_host_and_agent_controlled_fields(options: dict[str, Any]) -> None:
-    with pytest.raises(ValueError, match="host- or agent-controlled fields"):
-        validate_run_options(options)
-    validate_run_options({"temperature": 0.5, "max_tokens": 10})
-
-
-def test_default_transport_cannot_override_host_storage_or_identity() -> None:
-    with pytest.raises(ValueError, match="store"):
-        validate_default_transport_options({"extra_body": {"store": True}}, allow_agent_store=False)
-    with pytest.raises(ValueError, match="extra_body"):
-        validate_default_transport_options({"extra_body": {"extra_body": {"store": True}}}, allow_agent_store=True)
-    validate_default_transport_options({"extra_body": {"store": True}}, allow_agent_store=True)
-    validate_default_transport_options({"extra_body": {"temperature": 0.5}}, allow_agent_store=False)
 
 
 @pytest.mark.parametrize("mode", ["ignore", "warn", "error"])

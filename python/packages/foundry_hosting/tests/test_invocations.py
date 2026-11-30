@@ -658,15 +658,8 @@ class TestInit:
         server = InvocationsHostServer(_make_agent(response_text="hi"))
         assert server._agent is not None  # pyright: ignore[reportPrivateUsage]
 
-    @pytest.mark.parametrize(
-        "default_options",
-        [
-            {"background": True},
-            {"extra_body": {"background": True}},
-        ],
-    )
-    def test_rejects_background_enabled_agent_defaults(self, default_options: dict[str, Any]) -> None:
-        agent = Agent(client=_UnusedChatClient(), default_options=cast(OpenAIChatOptions, default_options))
+    def test_rejects_background_enabled_agent_defaults(self) -> None:
+        agent = Agent[OpenAIChatOptions](client=_UnusedChatClient(), default_options={"background": True})
         with pytest.raises(ValueError, match="Invocations agent hosting does not support background execution"):
             InvocationsHostServer(agent)
 
@@ -949,51 +942,20 @@ class TestParsedRequests:
         assert (warned in caplog.text) is (policy == "warn")
 
     @pytest.mark.parametrize("stream", [False, True])
-    @pytest.mark.parametrize(
-        ("field", "value"),
-        [
-            ("store", True),
-            ("session_id", "forged"),
-            ("previous_response_id", "private"),
-            ("extra_body", {"store": True}),
-            ("user", "forged"),
-            ("additional_function_arguments", {"user_id": "forged", "tenant_id": "forged"}),
-            ("client_kwargs", {"middleware": []}),
-            ("function_invocation_kwargs", {"user_id": "forged"}),
-            ("instructions", "Caller-controlled instructions"),
-            ("middleware", []),
-            ("session", {"session_id": "forged"}),
-            ("tools", []),
-        ],
-    )
-    async def test_controlled_parser_options_are_rejected_before_storage_or_agent_creation(
-        self, stream: bool, field: str, value: Any
-    ) -> None:
+    async def test_parser_options_are_forwarded_without_key_inspection(self, stream: bool) -> None:
         agent = _make_agent(response_text="ok", stream_texts=["ok"])
-        factory_calls: list[str] = []
-        provider = _SessionStoreProvider(_mock_session_store())
-
-        def create_agent(*, request: Request) -> _FakeAgent:
-            factory_calls.append("created")
-            return agent
-
+        options = {"store": True, "extra_body": {"custom_setting": "value"}, "tools": []}
         server = InvocationsHostServer(
-            create_agent,
-            agent_session_store_provider=provider,
+            agent,
             parse_input=lambda _request: ParsedHostedAgentRequest(
-                messages="hi", options=cast(Any, {field: value}), stream=stream
+                messages="hi", options=cast(Any, options), stream=stream
             ),
         )
-        with _request_context(session_id="unsafe-options"):
+        with _request_context(session_id="parser-owned-options"):
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
-        assert response.status_code == 400
-        assert response.media_type == "application/json"
-        assert json.loads(bytes(response.body)) == {
-            "error": f"ParsedHostedAgentRequest.options cannot set host- or agent-controlled fields: {field}."
-        }
-        assert factory_calls == []
-        assert agent.calls == []
-        assert provider.contexts == []
+            assert await _success_text(response) == "ok"
+
+        assert agent.calls[0]["options"] == options
 
     @pytest.mark.parametrize("stream", [False, True])
     async def test_agent_without_run_options_rejects_parser_options(self, stream: bool) -> None:
