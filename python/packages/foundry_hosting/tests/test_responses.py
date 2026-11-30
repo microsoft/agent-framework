@@ -2290,12 +2290,14 @@ class TestAgentSessionPersistence:
         defaults = dict(agent.default_options)
         seen: list[ResponsesRequest] = []
 
-        def build_turn(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+        def build_turn(request: ResponsesRequest) -> ParsedHostedAgentRequest[OpenAIChatOptions]:
             seen.append(request)
-            options = {"temperature": request.request["temperature"]}
-            return ParsedHostedAgentRequest(messages=f"parsed: {request.request['input']}", options=options)
+            return ParsedHostedAgentRequest[OpenAIChatOptions](
+                messages=f"parsed: {request.request['input']}",
+                options={"temperature": request.request["temperature"], "reasoning": {"effort": "high"}},
+            )
 
-        async def parse_async(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+        async def parse_async(request: ResponsesRequest) -> ParsedHostedAgentRequest[OpenAIChatOptions]:
             return build_turn(request)
 
         server = _make_server(agent, parse_input=parse_async if is_async else build_turn, extra_fields="error")
@@ -2303,6 +2305,7 @@ class TestAgentSessionPersistence:
 
         assert response.json()["status"] == "completed"
         assert client.options[0]["temperature"] == 0.8
+        assert client.options[0]["reasoning"] == {"effort": "high"}
         assert client.options[0]["max_tokens"] == 256
         assert client.calls[0][-1].text == "parsed: hello"
         assert agent.default_options == defaults
@@ -2364,7 +2367,11 @@ class TestAgentSessionPersistence:
             ),
             (ParsedHostedAgentRequest(messages="x", background=True), {}, "ParsedHostedAgentRequest.background=True"),
             (ParsedHostedAgentRequest(messages="x", options={"store": True}), {}, "host- or agent-controlled"),
-            (ParsedHostedAgentRequest(messages="x", options={"session_id": "forged"}), {}, "host- or agent-controlled"),
+            (
+                ParsedHostedAgentRequest(messages="x", options=cast(Any, {"session_id": "forged"})),
+                {},
+                "host- or agent-controlled",
+            ),
             ("not a turn", {}, "parse_input must return ParsedHostedAgentRequest"),
         ],
     )

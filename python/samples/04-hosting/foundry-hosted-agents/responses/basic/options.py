@@ -2,6 +2,8 @@
 
 """Map selected Responses request fields to agent run options with a custom input parser."""
 
+from __future__ import annotations
+
 import os
 
 from agent_framework import Agent
@@ -19,13 +21,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
-async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[OpenAIChatOptions]:
     """Forward the caller's temperature; keep the agent's own output-token default."""
     options: OpenAIChatOptions = {}
     temperature = request.request.get("temperature")
     if temperature is not None:
         options["temperature"] = temperature
-    return ParsedHostedAgentRequest(messages=await response_input_messages(request), options=dict(options))
+    return ParsedHostedAgentRequest[OpenAIChatOptions](messages=await response_input_messages(request), options=options)
 
 
 def main() -> None:

@@ -1,5 +1,7 @@
 # Copyright (c) Microsoft. All rights reserved.
 
+"""Host an Invocations agent with an application JSON parser and persisted MAF history."""
+
 from __future__ import annotations
 
 import os
@@ -12,30 +14,33 @@ from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
 from starlette.requests import Request
 
-"""Host an Invocations agent with an application JSON parser and persisted MAF history."""
-
 load_dotenv()
 
 ALLOWED_OPTIONS = {"temperature", "max_tokens"}
 
 
 # 1. Map the application's JSON payload to typed MAF inputs and explicit run options.
-async def parse_input(request: Request) -> ParsedHostedAgentRequest:
+async def parse_input(request: Request) -> ParsedHostedAgentRequest[FoundryChatOptions]:
     """Map application-specific JSON to a validated agent turn."""
     payload: Any = await request.json()
     if not isinstance(payload, dict) or not isinstance(payload.get("prompt"), str):
         raise ValueError("prompt must be a string.")
-    options = payload.get("options", {})
-    if not isinstance(options, dict):
+    raw_options = payload.get("options", {})
+    if not isinstance(raw_options, dict):
         raise ValueError("options must be an object.")
     # 2. Allow only caller-controlled generation settings; keep storage developer-owned.
-    unknown = set(options) - ALLOWED_OPTIONS
+    unknown = set(raw_options) - ALLOWED_OPTIONS
     if unknown:
         raise ValueError(f"Unsupported options: {', '.join(sorted(unknown))}.")
+    options: FoundryChatOptions = {}
+    if "temperature" in raw_options:
+        options["temperature"] = raw_options["temperature"]
+    if "max_tokens" in raw_options:
+        options["max_tokens"] = raw_options["max_tokens"]
     stream = payload.get("stream", False)
     if not isinstance(stream, bool):
         raise ValueError("stream must be a boolean.")
-    return ParsedHostedAgentRequest(messages=payload["prompt"], options=options, stream=stream)
+    return ParsedHostedAgentRequest[FoundryChatOptions](messages=payload["prompt"], options=options, stream=stream)
 
 
 # 3. Persist the agent's own conversation history without provider-managed storage.

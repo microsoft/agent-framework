@@ -8,8 +8,11 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from agent_framework import ChatOptions
+from agent_framework.openai import OpenAIChatOptions
 from azure.ai.agentserver.responses import ResponseContext
 from azure.ai.agentserver.responses.models import CreateResponse
+from typing_extensions import assert_type
 
 from agent_framework_foundry_hosting import ParsedHostedAgentRequest, ResponsesRequest, response_input_messages
 from agent_framework_foundry_hosting._scope import FoundryRequestScope
@@ -125,13 +128,23 @@ def test_extra_fields_policy_warns_ignores_or_rejects(caplog: pytest.LogCaptureF
 
 
 async def test_parse_agent_turn_accepts_sync_and_async_parsers() -> None:
-    async def parse_async(request: str) -> ParsedHostedAgentRequest:
-        return ParsedHostedAgentRequest(messages=request)
+    async def parse_async(request: str) -> ParsedHostedAgentRequest[OpenAIChatOptions]:
+        return ParsedHostedAgentRequest[OpenAIChatOptions](
+            messages=request, options={"temperature": 0.5, "reasoning": {"effort": "high"}}
+        )
 
-    assert (
-        await parse_agent_turn(lambda request: ParsedHostedAgentRequest(messages=request), "sync")
-    ).messages == "sync"
-    assert (await parse_agent_turn(parse_async, "async")).messages == "async"
+    sync_turn = await parse_agent_turn(
+        lambda request: ParsedHostedAgentRequest[OpenAIChatOptions](
+            messages=request, options={"temperature": 0.5, "reasoning": {"effort": "high"}}
+        ),
+        "sync",
+    )
+    async_turn = await parse_agent_turn(parse_async, "async")
+    assert_type(sync_turn, ParsedHostedAgentRequest[OpenAIChatOptions])
+    assert_type(async_turn, ParsedHostedAgentRequest[OpenAIChatOptions])
+    assert sync_turn.messages == "sync"
+    assert async_turn.messages == "async"
+    assert sync_turn.options == async_turn.options == {"temperature": 0.5, "reasoning": {"effort": "high"}}
     with pytest.raises(TypeError, match="parse_input must return ParsedHostedAgentRequest"):
         await parse_agent_turn(lambda _request: cast(Any, "hello"), "invalid")
 
@@ -139,6 +152,7 @@ async def test_parse_agent_turn_accepts_sync_and_async_parsers() -> None:
 def test_parsed_hosted_agent_request_accepts_typed_messages_with_independent_defaults() -> None:
     first = ParsedHostedAgentRequest(messages="hello")
     second = ParsedHostedAgentRequest(messages="world", stream=True, background=False)
+    assert_type(first, ParsedHostedAgentRequest[ChatOptions[None]])
     assert first.messages == "hello"
     assert first.options == second.options == {}
     assert first.options is not second.options

@@ -96,7 +96,7 @@ from ._shared import (
     ResponsesRequest,
     StoreProvider,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
-    _InputParserFailure,
+    _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
     accepts_run_options,
     apply_extra_fields_policy,
     is_agent,
@@ -248,7 +248,7 @@ def _record_parsed_input_history(
             )
         return
 
-    raw_history = state.get(_HOSTED_PARSED_INPUTS_KEY, {})
+    raw_history = cast(Mapping[str, Any], state.get(_HOSTED_PARSED_INPUTS_KEY, {}))
     if not isinstance(raw_history, Mapping) or any(not isinstance(key, str) for key in raw_history):
         raise _PublicResponseFailure(ValueError("Stored parsed Responses history state is invalid."))
     parsed_history = dict(raw_history)
@@ -318,6 +318,7 @@ async def _history_items_to_messages(
             continue
         if not isinstance(marker, Mapping):
             raise _PublicResponseFailure(ValueError("Stored parsed Responses history is invalid."))
+        marker = cast(Mapping[str, Any], marker)
 
         group_id = marker.get("group_id")
         response_id = marker.get("response_id")
@@ -335,7 +336,7 @@ async def _history_items_to_messages(
             or index >= count
         ):
             raise _PublicResponseFailure(ValueError("Stored parsed Responses history is invalid."))
-        grouped_markers.setdefault(group_id, []).append((item_id, index, count, marker))
+        grouped_markers.setdefault(group_id, []).append((cast(str, item_id), index, count, marker))
 
     parsed_groups: dict[str, list[Message]] = {}
     for group_id, entries in grouped_markers.items():
@@ -349,7 +350,7 @@ async def _history_items_to_messages(
                 )
             )
         first_marker = next(marker for _, index, _, marker in entries if index == 0)
-        raw_messages = first_marker.get("messages")
+        raw_messages = cast(list[Message | Mapping[str, Any]], first_marker.get("messages"))
         if not isinstance(raw_messages, list) or any(
             not isinstance(message, (Mapping, Message)) for message in raw_messages
         ):
@@ -414,7 +415,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         sse_keep_alive_interval_seconds: int | None = None,
         shutdown_grace_period_seconds: int = 10,
         resilient_background: bool = False,
-        parse_input: Callable[[ResponsesRequest], ParsedHostedAgentRequest | Awaitable[ParsedHostedAgentRequest]]
+        parse_input: Callable[
+            [ResponsesRequest], ParsedHostedAgentRequest[Any] | Awaitable[ParsedHostedAgentRequest[Any]]
+        ]
         | None = None,
         extra_fields: ExtraFieldsPolicy = "warn",
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
@@ -672,7 +675,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
 
     async def _parse_turn(
         self, request: CreateResponse, hosted_request: ResponsesRequest
-    ) -> ParsedHostedAgentRequest | None:
+    ) -> ParsedHostedAgentRequest[Any] | None:
         """Apply the custom parser contract, or the default parser's extra-field policy."""
         if self._parse_input is None:
             try:
@@ -779,7 +782,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         agent: SupportsAgentRun,
         configuration: _AgentConfiguration,
         resources: AsyncExitStack,
-        turn: ParsedHostedAgentRequest | None,
+        turn: ParsedHostedAgentRequest[Any] | None,
     ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
         # Lazy-enter the agent (and any MCP tools it owns). The MCP client wraps gateway
         # consent failures (and other connection-time errors) in AgentFrameworkException; if
@@ -1044,14 +1047,14 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             raise
         resolved_session = await session if inspect.isawaitable(session) else session
         state = resolved_session.state if resolved_session is not None else {}
-        raw_parsed_history = state.get(_HOSTED_PARSED_INPUTS_KEY, {})
+        raw_parsed_history = cast(Mapping[str, Any], state.get(_HOSTED_PARSED_INPUTS_KEY, {}))
         if not isinstance(raw_parsed_history, Mapping) or any(not isinstance(key, str) for key in raw_parsed_history):
             raise _PublicResponseFailure(ValueError("Stored parsed Responses history state is invalid."))
         parsed_history = dict(raw_parsed_history)
         history_messages = await _history_items_to_messages(
             history_items, parsed_history, custom_parser_enabled=self._parse_input is not None
         )
-        history_item_ids = {item["id"] for item in history_items if isinstance(item.get("id"), str)}
+        history_item_ids = {item_id for item in history_items if isinstance(item_id := item.get("id"), str)}
         parsed_history = {item_id: marker for item_id, marker in parsed_history.items() if item_id in history_item_ids}
         if parsed_history or _HOSTED_PARSED_INPUTS_KEY in state:
             state[_HOSTED_PARSED_INPUTS_KEY] = parsed_history
@@ -1071,7 +1074,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         cancellation_signal: asyncio.Event,
         agent: SupportsAgentRun,
         configuration: _AgentConfiguration,
-        turn: ParsedHostedAgentRequest | None,
+        turn: ParsedHostedAgentRequest[Any] | None,
     ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
         """Handle a regular (non-workflow) agent.
 

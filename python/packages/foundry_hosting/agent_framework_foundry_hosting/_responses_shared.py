@@ -95,7 +95,7 @@ from azure.ai.agentserver.responses.streaming._builders import (
     TextContentBuilder,
 )
 
-from ._shared import _InputParserFailure
+from ._shared import _InputParserFailure  # pyright: ignore[reportPrivateUsage]
 from ._toolbox import _is_allowed_oauth_consent_link  # pyright: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)

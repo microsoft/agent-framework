@@ -43,7 +43,7 @@ from ._shared import (
     ExtraFieldsPolicy,
     ParsedHostedAgentRequest,
     StoreProvider,
-    _InputParserFailure,
+    _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
     accepts_run_options,
     apply_extra_fields_policy,
     is_agent,
@@ -107,7 +107,8 @@ class InvocationsHostServer(InvocationAgentServerHost):
         *,
         openapi_spec: dict[str, Any] | None = None,
         agent_session_store_provider: StoreProvider[SessionStore] | None = None,
-        parse_input: Callable[[Request], ParsedHostedAgentRequest | Awaitable[ParsedHostedAgentRequest]] | None = None,
+        parse_input: Callable[[Request], ParsedHostedAgentRequest[Any] | Awaitable[ParsedHostedAgentRequest[Any]]]
+        | None = None,
         extra_fields: ExtraFieldsPolicy = "warn",
         sse_keep_alive_interval_seconds: int | None = None,
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
@@ -225,7 +226,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
                         f"session persistence also failed: {str(exc) or type(exc).__name__}"
                     ) from exc
 
-    async def _parse(self, request: Request) -> ParsedHostedAgentRequest:
+    async def _parse(self, request: Request) -> ParsedHostedAgentRequest[Any]:
         if self._parse_input is not None:
             parsed = await parse_agent_turn(self._parse_input, request)
         else:

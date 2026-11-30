@@ -33,6 +33,11 @@ Agent input handling is unified across `ResponsesHostServer` and `InvocationsHos
 
 - Agent parsers on both hosts return `ParsedHostedAgentRequest(messages, options={}, stream=None, background=None)`.
   Replace `InvocationRun` with `ParsedHostedAgentRequest`.
+  Options use `ChatOptions` by default. Annotate provider-specific parsers with
+  `ParsedHostedAgentRequest[OpenAIChatOptions]`, `ParsedHostedAgentRequest[FoundryChatOptions]`, or another
+  `ChatOptions` extension for typed option keys and autocomplete. Pass typed options directly rather than
+  converting them to an untyped dictionary. Omitting options always creates an empty common `ChatOptions`
+  dictionary; the generic annotation does not add provider defaults or runtime schema validation.
 - The `prepare_options` hook is removed from agent hosts and `ResponsesWorkflowHostServer`. Build run options in
   `parse_input` (agents) or `WorkflowTurn.client_kwargs` (workflows) instead.
 - Request fields are no longer forwarded as agent run options by default. Responses fields such as `temperature`,

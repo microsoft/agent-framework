@@ -28,6 +28,7 @@ from agent_framework import (
     AgentResponseUpdate,
     AgentRunInputs,
     AgentSession,
+    ChatOptions,
     ChatResponse,
     ChatResponseUpdate,
     CheckpointID,
@@ -126,6 +127,7 @@ def _build_response_server_options(  # pyright: ignore[reportUnusedFunction]
 
 
 InputT = TypeVar("InputT", default=Any)
+OptionsT = TypeVar("OptionsT", bound="ChatOptions[Any]", default="ChatOptions[None]", covariant=True)
 
 
 @dataclass(frozen=True)
@@ -169,16 +171,19 @@ class WorkflowTurn(Generic[InputT]):
 
 
 @dataclass(frozen=True)
-class ParsedHostedAgentRequest:
+class ParsedHostedAgentRequest(Generic[OptionsT]):
     """One hosted agent turn parsed from a Responses or Invocations request.
 
     Both agent hosts accept a sync or async ``parse_input(request)`` returning this type.
     ``messages`` and ``options`` map to ``agent.run(messages, options=...)``; ``stream`` and
     ``background`` are host transport controls and are never passed as run options.
+    Specify a provider-specific ``ChatOptions`` type to enable option autocomplete.
+    Omitting options supplies an empty common ``ChatOptions`` dictionary.
 
     Args:
         messages: Microsoft Agent Framework message input for this turn, as accepted by ``agent.run``.
-        options: Run options for this turn, separate from the agent's defaults. The default parsers
+        options: Common or provider-specific chat options for this turn, separate from the agent's defaults.
+            These are ``TypedDict`` values, not runtime-validated configuration objects. The default parsers
             never populate them; a custom parser owns which request values become run options.
         stream: Whether the caller receives a streamed response. ``None`` uses the protocol default:
             the native request's flag for Responses and ``False`` for Invocations.
@@ -190,7 +195,7 @@ class ParsedHostedAgentRequest:
     """
 
     messages: AgentRunInputs
-    options: Mapping[str, Any] = field(default_factory=lambda: dict[str, Any]())
+    options: OptionsT | ChatOptions[None] = field(default_factory=ChatOptions)
     stream: bool | None = None
     background: bool | None = None
 
@@ -218,8 +223,9 @@ class _InputParserFailure(Exception):
 
 
 async def parse_agent_turn(
-    parser: Callable[[RequestT], ParsedHostedAgentRequest | Awaitable[ParsedHostedAgentRequest]], request: RequestT
-) -> ParsedHostedAgentRequest:
+    parser: Callable[[RequestT], ParsedHostedAgentRequest[OptionsT] | Awaitable[ParsedHostedAgentRequest[OptionsT]]],
+    request: RequestT,
+) -> ParsedHostedAgentRequest[OptionsT]:
     """Run a sync or async developer parser and validate its result type.
 
     Raises:

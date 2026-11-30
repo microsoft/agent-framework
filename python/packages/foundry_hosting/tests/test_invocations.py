@@ -47,6 +47,7 @@ from agent_framework import (
     normalize_messages,
     tool,
 )
+from agent_framework.openai import OpenAIChatOptions
 from azure.ai.agentserver.core import (
     AgentConfig,
     FoundryAgentRequestContext,
@@ -665,12 +666,14 @@ class TestInit:
         ],
     )
     def test_rejects_background_enabled_agent_defaults(self, default_options: dict[str, Any]) -> None:
-        agent = Agent(client=_UnusedChatClient(), default_options=default_options)
+        agent = Agent(client=_UnusedChatClient(), default_options=cast(OpenAIChatOptions, default_options))
         with pytest.raises(ValueError, match="Invocations agent hosting does not support background execution"):
             InvocationsHostServer(agent)
 
     def test_allows_disabled_background_agent_default(self) -> None:
-        agent = Agent(client=_UnusedChatClient(), default_options={"background": False, "store": False})
+        agent = Agent[OpenAIChatOptions](
+            client=_UnusedChatClient(), default_options={"background": False, "store": False}
+        )
         server = InvocationsHostServer(agent)
         assert server._agent is agent  # pyright: ignore[reportPrivateUsage]
 
@@ -754,7 +757,7 @@ class TestBackgroundDefaults:
     async def test_rejects_factory_agent_background_default_before_dispatch(
         self, stream: bool, async_factory: bool
     ) -> None:
-        agent = Agent(client=_UnusedChatClient(), default_options={"background": True})
+        agent = Agent[OpenAIChatOptions](client=_UnusedChatClient(), default_options={"background": True})
         factory_calls: list[str] = []
         provider = _SessionStoreProvider(_mock_session_store())
 
@@ -801,23 +804,23 @@ class TestParsedRequests:
     async def test_custom_parser_options_are_copied_without_mutating_defaults(
         self, stream: bool, async_parser: bool
     ) -> None:
-        source_options: dict[str, Any] = {"temperature": 0.8, "nested": {"tag": "original"}}
+        source_options: OpenAIChatOptions = {"temperature": 0.8, "reasoning": {"effort": "high"}}
         agent = _make_agent(response_text="ok", stream_texts=["ok"])
         agent.default_options = {"store": False, "temperature": 0.2}
         request = _make_request({"prompt": "hello"})
 
-        def turn(prompt: str) -> ParsedHostedAgentRequest:
-            return ParsedHostedAgentRequest(
+        def turn(prompt: str) -> ParsedHostedAgentRequest[OpenAIChatOptions]:
+            return ParsedHostedAgentRequest[OpenAIChatOptions](
                 messages=[Message(role="user", contents=[Content.from_text(prompt)])],
                 options=source_options,
                 stream=stream,
             )
 
-        def parse(incoming: Request) -> ParsedHostedAgentRequest:
+        def parse(incoming: Request) -> ParsedHostedAgentRequest[OpenAIChatOptions]:
             assert incoming is request
             return turn("hello")
 
-        async def parse_async(incoming: Request) -> ParsedHostedAgentRequest:
+        async def parse_async(incoming: Request) -> ParsedHostedAgentRequest[OpenAIChatOptions]:
             assert incoming is request
             return turn((await incoming.json())["prompt"])
 
@@ -977,7 +980,9 @@ class TestParsedRequests:
         server = InvocationsHostServer(
             create_agent,
             agent_session_store_provider=provider,
-            parse_input=lambda _request: ParsedHostedAgentRequest(messages="hi", options={field: value}, stream=stream),
+            parse_input=lambda _request: ParsedHostedAgentRequest(
+                messages="hi", options=cast(Any, {field: value}), stream=stream
+            ),
         )
         with _request_context(session_id="unsafe-options"):
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
