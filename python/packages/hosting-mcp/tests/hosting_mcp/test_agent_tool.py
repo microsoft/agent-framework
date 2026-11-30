@@ -27,7 +27,8 @@ from mcp.server import Server, ServerRequestContext
 from pytest import raises
 
 from agent_framework_hosting_mcp import AgentMCPTool
-from agent_tool_helpers import RecordingClient  # pyrefly: ignore[missing-import] - pytest's test path
+
+from .agent_tool_helpers import RecordingClient
 
 _VALID_TOOL_ARGUMENTS: dict[str, Any] = {
     "task": "hello",
