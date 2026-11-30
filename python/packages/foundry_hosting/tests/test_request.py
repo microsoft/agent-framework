@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, assert_type, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -12,7 +12,6 @@ from agent_framework import ChatOptions
 from agent_framework.openai import OpenAIChatOptions
 from azure.ai.agentserver.responses import ResponseContext
 from azure.ai.agentserver.responses.models import CreateResponse
-from typing_extensions import assert_type
 
 from agent_framework_foundry_hosting import ParsedHostedAgentRequest, ResponsesRequest
 from agent_framework_foundry_hosting._scope import FoundryRequestScope
@@ -133,8 +132,8 @@ async def test_parse_agent_turn_accepts_sync_and_async_parsers() -> None:
 
 
 def test_parsed_hosted_agent_request_accepts_typed_messages() -> None:
-    first = ParsedHostedAgentRequest(messages="hello", options={})
-    second = ParsedHostedAgentRequest(messages="world", options={}, stream=True, background=False)
+    first = ParsedHostedAgentRequest[ChatOptions[None]](messages="hello", options={})
+    second = ParsedHostedAgentRequest[ChatOptions[None]](messages="world", options={}, stream=True, background=False)
     assert_type(first, ParsedHostedAgentRequest[ChatOptions[None]])
     assert first.messages == "hello"
     assert first.options == second.options == {}

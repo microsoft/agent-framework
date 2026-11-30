@@ -820,7 +820,7 @@ _SESSION_STORE_UNSET = object()
 def _temperature_turn(request: ResponsesRequest) -> ParsedHostedAgentRequest:
     """Parse the request input and forward its temperature as an explicit run option."""
     return ParsedHostedAgentRequest(
-        messages=request.request["input"], options={"temperature": request.request["temperature"]}
+        messages=request.request["input"], options=ChatOptions(temperature=request.request["temperature"])
     )
 
 
@@ -2323,7 +2323,7 @@ class TestAgentSessionPersistence:
         server = _make_server(
             Agent(client=client),
             parse_input=lambda request: ParsedHostedAgentRequest(
-                messages=f"parsed: {request.request['input']}", options={}
+                messages=f"parsed: {request.request['input']}", options=ChatOptions()
             ),
         )
         first = await _post_json(server, {"input": "first", "model": "test-model"})
@@ -2356,7 +2356,7 @@ class TestAgentSessionPersistence:
         server = _make_server(
             Agent(client=client),
             session_store=session_store,
-            parse_input=lambda _: ParsedHostedAgentRequest(messages=[message, labeled], options={}),
+            parse_input=lambda _: ParsedHostedAgentRequest(messages=[message, labeled], options=ChatOptions()),
         )
         first = await _post_json(server, {"input": "first"})
         saved = await session_store.get(first.json()["id"])
@@ -2402,7 +2402,9 @@ class TestAgentSessionPersistence:
             additional_properties={"label": "untrusted"},
         )
         client = _RecordingHistoryClient()
-        server = _make_server(Agent(client=client), parse_input=lambda _: ParsedHostedAgentRequest(message, {}))
+        server = _make_server(
+            Agent(client=client), parse_input=lambda _: ParsedHostedAgentRequest(message, ChatOptions())
+        )
         response = await _post_json(server, {"input": "hello", "store": False})
         assert response.json()["status"] == "completed", response.json()
         result = client.calls[0][0]
@@ -2426,7 +2428,7 @@ class TestAgentSessionPersistence:
 
         def parse_turn(_request: ResponsesRequest) -> ParsedHostedAgentRequest:
             return ParsedHostedAgentRequest(
-                messages=[Message("user", ["parsed first"]), Message("user", ["parsed second"])], options={}
+                messages=[Message("user", ["parsed first"]), Message("user", ["parsed second"])], options=ChatOptions()
             )
 
         server = _make_server(
@@ -2456,12 +2458,12 @@ class TestAgentSessionPersistence:
         ("turn", "payload", "error"),
         [
             (
-                ParsedHostedAgentRequest(messages="x", options={}, stream=True),
+                ParsedHostedAgentRequest(messages="x", options=ChatOptions(), stream=True),
                 {"stream": False},
                 "ParsedHostedAgentRequest.stream=True",
             ),
             (
-                ParsedHostedAgentRequest(messages="x", options={}, background=True),
+                ParsedHostedAgentRequest(messages="x", options=ChatOptions(), background=True),
                 {},
                 "ParsedHostedAgentRequest.background=True",
             ),
@@ -2558,7 +2560,9 @@ class TestAgentSessionPersistence:
         server = _make_server(
             agent,
             history_source="agent_managed",
-            parse_input=lambda _request: ParsedHostedAgentRequest(messages="hello", options={"temperature": 0.8}),
+            parse_input=lambda _request: ParsedHostedAgentRequest(
+                messages="hello", options=ChatOptions(temperature=0.8)
+            ),
         )
         response = await _post_json(server, {"input": "hello"})
 
@@ -2595,7 +2599,9 @@ class TestAgentSessionPersistence:
         server = _make_server(
             agent,
             history_source="agent_managed",
-            parse_input=lambda _request: ParsedHostedAgentRequest(messages="hello", options={"temperature": 0.8}),
+            parse_input=lambda _request: ParsedHostedAgentRequest(
+                messages="hello", options=ChatOptions(temperature=0.8)
+            ),
         )
         response = await _post_json(server, {"input": "hello"})
 
@@ -5426,12 +5432,12 @@ class TestNonStreaming:
             agent,
             parse_input=lambda request: ParsedHostedAgentRequest(
                 messages=request.request["input"],
-                options={
-                    "temperature": request.request["temperature"],
-                    "top_p": request.request["top_p"],
-                    "max_tokens": request.request["max_output_tokens"],
-                    "allow_multiple_tool_calls": request.request["parallel_tool_calls"],
-                },
+                options=ChatOptions(
+                    temperature=request.request["temperature"],
+                    top_p=request.request["top_p"],
+                    max_tokens=request.request["max_output_tokens"],
+                    allow_multiple_tool_calls=request.request["parallel_tool_calls"],
+                ),
             ),
         )
         resp = await _post(
@@ -5479,12 +5485,12 @@ class TestStreaming:
             agent,
             parse_input=lambda request: ParsedHostedAgentRequest(
                 messages=request.request["input"],
-                options={
-                    "temperature": request.request["temperature"],
-                    "top_p": request.request["top_p"],
-                    "max_tokens": request.request["max_output_tokens"],
-                    "allow_multiple_tool_calls": request.request["parallel_tool_calls"],
-                },
+                options=ChatOptions(
+                    temperature=request.request["temperature"],
+                    top_p=request.request["top_p"],
+                    max_tokens=request.request["max_output_tokens"],
+                    allow_multiple_tool_calls=request.request["parallel_tool_calls"],
+                ),
             ),
         )
         resp = await _post(
@@ -8802,7 +8808,7 @@ class TestFunctionApprovalRoundTrip:
         agent.create_session.side_effect = lambda: approval_session(request_content)
 
         async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
-            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options={})
+            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options=ChatOptions())
 
         server = _make_server(
             agent,
@@ -8903,7 +8909,7 @@ class TestFunctionApprovalRoundTrip:
         )
 
         async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
-            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options={})
+            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options=ChatOptions())
 
         server = _make_server(agent, parse_input=parse_input if custom_parser else None)
 
@@ -8955,7 +8961,7 @@ class TestFunctionApprovalRoundTrip:
         )
 
         async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
-            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options={})
+            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options=ChatOptions())
 
         server = _make_server(
             agent,
@@ -9043,7 +9049,7 @@ class TestFunctionApprovalRoundTrip:
         store = SessionStore()
 
         async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
-            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options={})
+            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options=ChatOptions())
 
         server = _make_server(
             agent,
@@ -9751,7 +9757,7 @@ class TestAgentLifecycle:
         server = _make_server(
             factory,
             parse_input=lambda request: ParsedHostedAgentRequest(
-                messages=request.request["input"], options={"temperature": 0.2}
+                messages=request.request["input"], options=ChatOptions(temperature=0.2)
             ),
         )
         for text in ("first", "second"):
