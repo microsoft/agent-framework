@@ -6,3 +6,11 @@ __pycache__
 .Python
 .env
 provision_memory_store.py
+.azure
+.agent_configs
+.git
+venv
+.pytest_cache
+.ruff_cache
+.env.*
+!.env.example

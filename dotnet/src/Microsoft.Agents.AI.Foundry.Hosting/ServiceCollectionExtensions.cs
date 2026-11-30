@@ -10,7 +10,6 @@ using Azure.AI.AgentServer.Core.Tasks;
 using Azure.AI.AgentServer.Responses;
 using Azure.Core;
 using Azure.Identity;
-using Microsoft.Agents.AI.Workflows;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.AI;
@@ -34,14 +33,20 @@ public static class ServiceCollectionExtensions
     internal const string ResponsesServerSettingsSectionName = "ResponsesServer";
 
     /// <summary>
-    /// Registers the Azure AI Responses Server SDK and the Agent Framework response handler
-    /// as the <see cref="ResponseHandler"/>. Agents are resolved from keyed DI services
-    /// using the <c>agent.name</c> or <c>metadata["entity_id"]</c> from incoming requests.
+    /// Registers the Azure AI Responses Server SDK and the Agent Framework response handler that answers
+    /// every request with <paramref name="agent"/>.
     /// </summary>
     /// <remarks>
     /// <para>
+    /// Foundry publishes a dedicated endpoint for each hosted agent, so a container serves exactly one agent.
+    /// Every request is answered by <paramref name="agent"/>: the request's <c>agent.name</c>, <c>model</c>, and
+    /// <c>metadata["entity_id"]</c> do not select it, and no <see cref="AIAgent"/> registered in dependency
+    /// injection is used. Call one <c>AddFoundryResponses</c> overload once per service collection; a second
+    /// call throws.
+    /// </para>
+    /// <para>
     /// This overload is for local or non-hosted scenarios. Foundry hosted applications must call
-    /// <see cref="HostApplicationBuilderExtensions.AddFoundryResponses(IHostApplicationBuilder, FoundryResponsesServerOptions)"/>
+    /// <see cref="HostApplicationBuilderExtensions.AddFoundryResponses(IHostApplicationBuilder, AIAgent, AgentSessionStore?, FoundryResponsesServerOptions?)"/>
     /// so AgentServer can bind response and task storage from the host configuration.
     /// </para>
     /// <para>
@@ -52,61 +57,17 @@ public static class ServiceCollectionExtensions
     /// a caller-provided identity for session isolation is unsupported.
     /// </para>
     /// <para>
-    /// Example:
-    /// <code>
-    /// builder.Services.AddKeyedSingleton&lt;AIAgent&gt;("my-agent", myAgent);
-    /// builder.Services.AddFoundryResponses();
-    ///
-    /// var app = builder.Build();
-    /// app.MapFoundryResponses();
-    /// </code>
-    /// </para>
-    /// </remarks>
-    /// <param name="services">The service collection.</param>
-    /// <param name="options">
-    /// Optional <see cref="FoundryResponsesServerOptions"/>, for example to allow the
-    /// agent's own service to store the responses it produces, or to opt in to durable long-running
-    /// (resilient) background responses via <see cref="ResponsesServerOptions.ResilientBackground"/>.
-    /// </param>
-    /// <returns>The service collection for chaining.</returns>
-    public static IServiceCollection AddFoundryResponses(this IServiceCollection services, FoundryResponsesServerOptions? options = null)
-    {
-        _ = Throw.IfNull(services);
-        FoundryResponsesServerOptions configuredOptions = CopyFoundryResponsesServerOptions(options);
-        bool serverAdded = AddResponsesServerOnce(
-            services,
-            host: null,
-            configuredOptions,
-            options is not null);
-        services.AddHealthChecks();
-        ConfigureFoundryListenPort(services);
-        ConfigureFoundryResponsesServerOptions(
-            services,
-            configuredOptions,
-            includeServerOptions: serverAdded,
-            applyOptions: serverAdded || options is not null);
-        services.TryAddSingleton<AgentSessionStore>(_ => CreateDefaultAgentSessionStore());
-        RegisterResponseHandler(services);
-        MarkFeatureUsed();
-        return services;
-    }
-
-    /// <summary>
-    /// Registers the Azure AI Responses Server SDK and a specific <see cref="AIAgent"/>
-    /// as the handler for all incoming requests, regardless of the <c>agent.name</c> in the request.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// This overload is for local or non-hosted scenarios. Foundry hosted applications must use
-    /// the <see cref="IHostApplicationBuilder"/> overload. When used locally, the provided agent is
-    /// registered as both a keyed service and the default <see cref="AIAgent"/>.
+    /// The agent is reused for every request and is never disposed by hosting, because the caller created it.
+    /// To have hosting create the agent, per response run if needed, and dispose it, use
+    /// <see cref="AddFoundryResponses(IServiceCollection, Func{IServiceProvider, AIAgent}, ServiceLifetime, FoundryResponsesServerOptions?)"/>.
     /// </para>
     /// <para>
-    /// A non-hosted production platform owns caller authentication. It must remove any
-    /// client-supplied <c>x-agent-user-id</c> header before injecting a verified identity.
-    /// This package treats <c>ResponseContext.PlatformContext.UserIdKey</c> as trusted platform
-    /// context; it does not authenticate that value. Directly exposing the endpoint while accepting
-    /// a caller-provided identity for session isolation is unsupported.
+    /// A store passed in <paramref name="agentSessionStore"/> is registered the same way
+    /// <see cref="AddFoundryAgentSessionStore(IServiceCollection, AgentSessionStore)"/> registers it, and the
+    /// store registered last is used. Without one, the agent uses a store registered earlier, or otherwise the
+    /// default store, which uses the AgentServer SDK's local state-store fallback outside Foundry. Each store
+    /// keeps its own sessions, so changing the store means sessions saved in the previous store are no longer
+    /// found.
     /// </para>
     /// <para>
     /// Example:
@@ -119,14 +80,18 @@ public static class ServiceCollectionExtensions
     /// </para>
     /// </remarks>
     /// <param name="services">The service collection.</param>
-    /// <param name="agent">The agent instance to register.</param>
-    /// <param name="agentSessionStore">The agent session store to use for managing agent sessions server-side. If null, the default store uses the AgentServer SDK's local state-store fallback.</param>
+    /// <param name="agent">The agent that answers every request.</param>
+    /// <param name="agentSessionStore">
+    /// The session store for the agent. If null, the agent uses a store registered earlier, or otherwise the
+    /// default store.
+    /// </param>
     /// <param name="options">
     /// Optional <see cref="FoundryResponsesServerOptions"/>, for example to allow the
     /// agent's own service to store the responses it produces, or to opt in to durable long-running
     /// (resilient) background responses via <see cref="ResponsesServerOptions.ResilientBackground"/>.
     /// </param>
     /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException"><c>AddFoundryResponses</c> was already called for <paramref name="services"/>.</exception>
     public static IServiceCollection AddFoundryResponses(
         this IServiceCollection services,
         AIAgent agent,
@@ -136,50 +101,303 @@ public static class ServiceCollectionExtensions
         _ = Throw.IfNull(services);
         _ = Throw.IfNull(agent);
 
-        FoundryResponsesServerOptions configuredOptions = CopyFoundryResponsesServerOptions(options);
-        bool serverAdded = AddResponsesServerOnce(
+        AddFoundryResponsesCore(
             services,
             host: null,
-            configuredOptions,
-            options is not null);
-        services.AddHealthChecks();
-        ConfigureFoundryListenPort(services);
-        ConfigureFoundryResponsesServerOptions(
-            services,
-            configuredOptions,
-            includeServerOptions: serverAdded,
-            applyOptions: serverAdded || options is not null);
-        agentSessionStore ??= CreateDefaultAgentSessionStore();
-
-        if (!string.IsNullOrWhiteSpace(agent.Name))
-        {
-            services.TryAddKeyedSingleton(agent.Name, agent);
-            services.TryAddKeyedSingleton(agent.Name, agentSessionStore);
-        }
-
-        // Also register as the default (non-keyed) agent so requests
-        // without an agent name can resolve it (e.g., local dev tooling).
-        services.TryAddSingleton(agent);
-        services.TryAddSingleton(agentSessionStore);
-
-        RegisterResponseHandler(services);
-        MarkFeatureUsed();
+            DescribeAgentSource(agent),
+            agentSessionStore,
+            CopyFoundryResponsesServerOptions(options),
+            optionsSupplied: options is not null);
         return services;
     }
 
     /// <summary>
-    /// Applies the caller's <see cref="FoundryResponsesServerOptions"/> and registers the readiness checks
-    /// that report a misconfigured agent: one having its own service store the responses it produces,
-    /// and a workflow agent writing its checkpoints somewhere hosting does not manage.
+    /// Registers the Azure AI Responses Server SDK and the Agent Framework response handler that answers
+    /// every request with an <see cref="AIAgent"/> created by <paramref name="agentFactory"/>, with the
+    /// specified lifetime.
     /// </summary>
     /// <remarks>
-    /// The checks are registered on the same <c>/readiness</c> pipeline that
-    /// <see cref="EndpointRouteBuilderExtensions.MapFoundryResponses"/>
-    /// maps, so such a container never takes traffic.
-    /// <c>AddCheck</c> does not dedupe by name, so a repeated registration is guarded here.
-    /// Resilience flags on <see cref="FoundryResponsesServerOptions"/> are forwarded to
-    /// <see cref="ResponsesServerOptions"/> so the AgentServer SDK enables recovery for the same host.
+    /// <para>
+    /// Use this overload when the agent depends on services that are not singletons, for example a
+    /// database context, or when it should not live for the whole process. The container serves exactly one
+    /// agent, as described for
+    /// <see cref="AddFoundryResponses(IServiceCollection, AIAgent, AgentSessionStore?, FoundryResponsesServerOptions?)"/>.
+    /// The agent is never registered in dependency injection, but <paramref name="agentFactory"/> receives a
+    /// service provider to resolve the agent's own dependencies from.
+    /// </para>
+    /// <para>
+    /// Every response run (streaming, non-streaming, background, or a run resumed after a restart) gets
+    /// its own DI scope, created when the run starts and disposed when its event stream ends. That is
+    /// later than the end of the HTTP request for a background run. The lifetime applies to the agent:
+    /// <list type="bullet">
+    /// <item><description><see cref="ServiceLifetime.Singleton"/>: created on first use from the root service provider, reused for the process, and disposed at shutdown.</description></item>
+    /// <item><description><see cref="ServiceLifetime.Scoped"/>: created from the run's scope once per response run, and disposed when the run ends.</description></item>
+    /// <item><description><see cref="ServiceLifetime.Transient"/>: the same as <see cref="ServiceLifetime.Scoped"/>, because hosting is the only caller that gets the agent, once per run.</description></item>
+    /// </list>
+    /// Hosting disposes what the factory returns according to that lifetime, even when the factory returns an
+    /// object it did not create. To serve an object you dispose yourself, use
+    /// <see cref="AddFoundryResponses(IServiceCollection, AIAgent, AgentSessionStore?, FoundryResponsesServerOptions?)"/>.
+    /// A readiness probe gets the agent the same way, so a scoped or transient agent is also created and
+    /// disposed for each probe.
+    /// </para>
+    /// <para>
+    /// Hosting adds an <see cref="OpenTelemetryAgent"/> to a singleton agent, unless it already has one, and
+    /// disposes that wrapper at shutdown. For a scoped or transient agent, hosting adds and disposes a separate
+    /// wrapper for every response after applying Foundry workflow checkpointing. A factory that supplies its own
+    /// <see cref="OpenTelemetryAgent"/> must arrange the inner agent's lifetime independently. See
+    /// <see cref="FoundryResponsesServerOptions.RequireOpenTelemetryAgent"/>.
+    /// </para>
+    /// <para>
+    /// The run's scope is not the ASP.NET Core request scope, so scoped services that middleware fills in for
+    /// an HTTP request are new, empty instances here. Do not derive the caller's identity from such services
+    /// in the factory; the per-request user identity is supplied by the platform and applied by the response
+    /// handler when it loads and saves sessions.
+    /// </para>
+    /// <para>
+    /// The session store is registered separately with
+    /// <see cref="AddFoundryAgentSessionStore(IServiceCollection, Func{IServiceProvider, AgentSessionStore}, ServiceLifetime)"/>,
+    /// with its own lifetime, because the response handler uses the store directly rather than through the
+    /// agent. Without such a registration the agent uses the default store. Conversation state is not kept on
+    /// the agent object: each turn loads the saved session from the store. Sessions are saved under the
+    /// created agent's <see cref="AIAgent.Name"/>, the same location
+    /// <see cref="AddFoundryResponses(IServiceCollection, AIAgent, AgentSessionStore?, FoundryResponsesServerOptions?)"/>
+    /// uses, so the factory must give every agent it creates the same name, and switching between the two
+    /// overloads or between lifetimes keeps existing sessions readable.
+    /// </para>
+    /// <para>
+    /// This overload is for local or non-hosted scenarios. Foundry hosted applications must use
+    /// the <see cref="IHostApplicationBuilder"/> overload.
+    /// </para>
+    /// <para>
+    /// Example:
+    /// <code>
+    /// builder.Services.AddFoundryResponses(
+    ///     sp => new MyAgent(sp.GetRequiredService&lt;MyDbContext&gt;()),
+    ///     ServiceLifetime.Scoped);
+    /// </code>
+    /// </para>
     /// </remarks>
+    /// <param name="services">The service collection.</param>
+    /// <param name="agentFactory">Creates the agent from the service provider of the root or of the current response run.</param>
+    /// <param name="lifetime">How long a created agent is reused. Defaults to <see cref="ServiceLifetime.Singleton"/>.</param>
+    /// <param name="options">
+    /// Optional <see cref="FoundryResponsesServerOptions"/>, for example to allow the
+    /// agent's own service to store the responses it produces, or to opt in to durable long-running
+    /// (resilient) background responses via <see cref="ResponsesServerOptions.ResilientBackground"/>.
+    /// </param>
+    /// <returns>The service collection for chaining.</returns>
+    /// <exception cref="InvalidOperationException"><c>AddFoundryResponses</c> was already called for <paramref name="services"/>.</exception>
+    public static IServiceCollection AddFoundryResponses(
+        this IServiceCollection services,
+        Func<IServiceProvider, AIAgent> agentFactory,
+        ServiceLifetime lifetime = ServiceLifetime.Singleton,
+        FoundryResponsesServerOptions? options = null)
+    {
+        _ = Throw.IfNull(services);
+
+        AddFoundryResponsesCore(
+            services,
+            host: null,
+            DescribeAgentSource(agentFactory, lifetime),
+            agentSessionStore: null,
+            CopyFoundryResponsesServerOptions(options),
+            optionsSupplied: options is not null);
+        return services;
+    }
+
+    /// <summary>
+    /// Registers the <see cref="AgentSessionStore"/> that Foundry Responses hosting uses to load and save the
+    /// hosted agent's sessions.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The store registered last is used. This call replaces a store registered earlier, including one passed
+    /// to <c>AddFoundryResponses(agent, agentSessionStore)</c> or registered directly as an
+    /// <see cref="AgentSessionStore"/>; a later such registration replaces this one. <c>AddFoundryResponses</c>
+    /// without a store does not replace a store registered earlier. Without any store, the default store is
+    /// used, which uses the AgentServer SDK's local state-store fallback outside Foundry. Each store keeps its
+    /// own sessions, so changing the store means sessions saved in the previous store are no longer found.
+    /// </para>
+    /// <para>
+    /// The DI container never disposes <paramref name="agentSessionStore"/>, because the caller created it.
+    /// </para>
+    /// <para>
+    /// Example:
+    /// <code>
+    /// builder.Services.AddFoundryAgentSessionStore(mySessionStore);
+    /// </code>
+    /// </para>
+    /// </remarks>
+    /// <param name="services">The service collection.</param>
+    /// <param name="agentSessionStore">The session store to use.</param>
+    /// <returns>The service collection for chaining.</returns>
+    public static IServiceCollection AddFoundryAgentSessionStore(
+        this IServiceCollection services,
+        AgentSessionStore agentSessionStore)
+    {
+        _ = Throw.IfNull(services);
+        _ = Throw.IfNull(agentSessionStore);
+
+        RemoveAgentSessionStoreRegistrations(services);
+        services.AddSingleton(agentSessionStore);
+        return services;
+    }
+
+    /// <summary>
+    /// Registers a factory for the <see cref="AgentSessionStore"/> that Foundry Responses hosting uses to load
+    /// and save the hosted agent's sessions, with the specified DI lifetime.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// For each response run the response handler looks the store up once, from the DI scope of that run. The
+    /// store's lifetime is independent of the agent's lifetime:
+    /// <list type="bullet">
+    /// <item><description><see cref="ServiceLifetime.Singleton"/>: one instance for the process, disposed at shutdown.</description></item>
+    /// <item><description><see cref="ServiceLifetime.Scoped"/>: one instance per response run, disposed when the run ends.</description></item>
+    /// <item><description><see cref="ServiceLifetime.Transient"/>: a new instance on every lookup, disposed when the run ends.</description></item>
+    /// </list>
+    /// The DI container disposes what the factory returns according to that lifetime, even when the factory
+    /// returns an object it did not create. To share an object you dispose yourself, use
+    /// <see cref="AddFoundryAgentSessionStore(IServiceCollection, AgentSessionStore)"/>.
+    /// </para>
+    /// <para>
+    /// The store registered last is used, as described for
+    /// <see cref="AddFoundryAgentSessionStore(IServiceCollection, AgentSessionStore)"/>. Each store keeps its own
+    /// sessions, so changing the store means sessions saved in the previous store are no longer found.
+    /// </para>
+    /// <para>
+    /// Example:
+    /// <code>
+    /// builder.Services.AddFoundryAgentSessionStore(
+    ///     sp => new MySessionStore(sp.GetRequiredService&lt;MyDbContext&gt;()),
+    ///     ServiceLifetime.Scoped);
+    /// </code>
+    /// </para>
+    /// </remarks>
+    /// <param name="services">The service collection.</param>
+    /// <param name="agentSessionStoreFactory">Creates the session store from the service provider of the current DI scope.</param>
+    /// <param name="lifetime">The DI lifetime of the session store. Defaults to <see cref="ServiceLifetime.Singleton"/>.</param>
+    /// <returns>The service collection for chaining.</returns>
+    public static IServiceCollection AddFoundryAgentSessionStore(
+        this IServiceCollection services,
+        Func<IServiceProvider, AgentSessionStore> agentSessionStoreFactory,
+        ServiceLifetime lifetime = ServiceLifetime.Singleton)
+    {
+        _ = Throw.IfNull(services);
+        _ = Throw.IfNull(agentSessionStoreFactory);
+        FoundryHostedAgentSource.ValidateLifetime(lifetime);
+
+        AgentSessionStore CreateStore(IServiceProvider serviceProvider) =>
+            agentSessionStoreFactory(serviceProvider)
+                ?? throw new InvalidOperationException("The agent session store factory returned null.");
+
+        RemoveAgentSessionStoreRegistrations(services);
+        services.Add(new ServiceDescriptor(typeof(AgentSessionStore), CreateStore, lifetime));
+        return services;
+    }
+
+    /// <summary>
+    /// Registers everything Foundry Responses hosting needs to serve the one agent described by
+    /// <paramref name="agentSource"/>.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="host">The host application builder, or <see langword="null"/> for a service collection alone.</param>
+    /// <param name="agentSource">The registrations that supply and own the hosted agent.</param>
+    /// <param name="agentSessionStore">The session store passed with the agent, if any.</param>
+    /// <param name="configuredOptions">The hosting options to apply.</param>
+    /// <param name="optionsSupplied">Whether the caller passed options, rather than leaving them to configuration.</param>
+    /// <exception cref="InvalidOperationException"><c>AddFoundryResponses</c> was already called for <paramref name="services"/>.</exception>
+    internal static void AddFoundryResponsesCore(
+        IServiceCollection services,
+        IHostApplicationBuilder? host,
+        IReadOnlyList<ServiceDescriptor> agentSource,
+        AgentSessionStore? agentSessionStore,
+        FoundryResponsesServerOptions configuredOptions,
+        bool optionsSupplied)
+    {
+        if (services.Any(static descriptor => descriptor.ServiceType == typeof(FoundryHostedAgentSource)))
+        {
+            throw new InvalidOperationException(
+                "AddFoundryResponses has already been called for this service collection. A Foundry hosted agent container serves exactly one agent, so call AddFoundryResponses once, with that agent or a factory for it.");
+        }
+
+        foreach (ServiceDescriptor descriptor in agentSource)
+        {
+            services.Add(descriptor);
+        }
+
+        AddResponsesServer(services, host, configuredOptions, optionsSupplied);
+        services.AddHealthChecks();
+        ConfigureFoundryListenPort(services);
+        ConfigureFoundryResponsesServerOptions(services, configuredOptions);
+        if (agentSessionStore is not null)
+        {
+            services.AddFoundryAgentSessionStore(agentSessionStore);
+        }
+        else
+        {
+            services.TryAddSingleton<AgentSessionStore>(_ => CreateDefaultAgentSessionStore());
+        }
+
+        RegisterResponseHandler(services);
+        MarkFeatureUsed();
+    }
+
+    /// <summary>
+    /// Describes the source of an agent instance the caller owns. The instance registration is never
+    /// disposed by the container, matching that the agent is not either.
+    /// </summary>
+    internal static IReadOnlyList<ServiceDescriptor> DescribeAgentSource(AIAgent agent) =>
+        [ServiceDescriptor.Singleton(new FoundryHostedAgentSource(agent))];
+
+    /// <summary>
+    /// Describes the source of an agent created by <paramref name="agentFactory"/>. The source is created by
+    /// the container, which disposes it, and with it a singleton agent, at shutdown.
+    /// </summary>
+    internal static IReadOnlyList<ServiceDescriptor> DescribeAgentSource(
+        Func<IServiceProvider, AIAgent> agentFactory,
+        ServiceLifetime lifetime)
+    {
+        _ = Throw.IfNull(agentFactory);
+        FoundryHostedAgentSource.ValidateLifetime(lifetime);
+
+        ServiceDescriptor source = ServiceDescriptor.Singleton(serviceProvider => new FoundryHostedAgentSource(
+            agentFactory,
+            lifetime,
+            serviceProvider));
+
+        if (lifetime != ServiceLifetime.Singleton)
+        {
+            return [source];
+        }
+
+        ServiceDescriptor owner = ServiceDescriptor.Singleton(serviceProvider =>
+            new FoundryHostedAgentSource.FoundryHostedSingletonAgentOwner(
+                agentFactory(serviceProvider)
+                    ?? throw new InvalidOperationException("The agent factory passed to AddFoundryResponses returned null.")));
+
+        return [owner, source];
+    }
+
+    /// <summary>
+    /// Removes the <see cref="AgentSessionStore"/> registrations, so the store registered next replaces them.
+    /// </summary>
+    private static void RemoveAgentSessionStoreRegistrations(IServiceCollection services)
+    {
+        for (int i = services.Count - 1; i >= 0; i--)
+        {
+            ServiceDescriptor descriptor = services[i];
+            if (descriptor.ServiceType == typeof(AgentSessionStore) && !descriptor.IsKeyedService)
+            {
+                services.RemoveAt(i);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Copies the caller's <see cref="FoundryResponsesServerOptions"/>, so a later change to the caller's
+    /// object does not change what hosting applies.
+    /// </summary>
     internal static FoundryResponsesServerOptions CopyFoundryResponsesServerOptions(FoundryResponsesServerOptions? source)
     {
         if (source is null)
@@ -197,6 +415,7 @@ public static class ServiceCollectionExtensions
             ResilientBackground = source.ResilientBackground,
             SteerableConversations = source.SteerableConversations,
             ResponseAcceptor = source.ResponseAcceptor,
+            RequireOpenTelemetryAgent = source.RequireOpenTelemetryAgent,
         };
     }
 
@@ -205,70 +424,60 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<ResponseHandler>(serviceProvider =>
             new AgentFrameworkResponseHandler(
                 serviceProvider,
+                serviceProvider.GetRequiredService<FoundryHostedAgentSource>(),
                 serviceProvider.GetRequiredService<ILogger<AgentFrameworkResponseHandler>>(),
                 serviceProvider.GetRequiredService<IOptions<FoundryResponsesServerOptions>>().Value,
                 serviceProvider.GetService<FoundryToolboxService>()));
     }
 
+    /// <summary>
+    /// Applies the hosting options and registers the readiness checks that report a misconfigured agent: one
+    /// having its own service store the responses it produces, and a workflow agent writing its checkpoints
+    /// somewhere hosting does not manage.
+    /// </summary>
+    /// <remarks>
+    /// The checks are registered on the same <c>/readiness</c> pipeline that
+    /// <see cref="EndpointRouteBuilderExtensions.MapFoundryResponses"/> maps, so such a container never takes
+    /// traffic. Resilience flags on <see cref="FoundryResponsesServerOptions"/> are forwarded to
+    /// <see cref="ResponsesServerOptions"/> so the AgentServer SDK enables recovery for the same host.
+    /// </remarks>
     internal static void ConfigureFoundryResponsesServerOptions(
         IServiceCollection services,
-        FoundryResponsesServerOptions configuredOptions,
-        bool includeServerOptions,
-        bool applyOptions)
+        FoundryResponsesServerOptions configuredOptions)
     {
-        if (applyOptions)
+        services.Configure<FoundryResponsesServerOptions>(options =>
         {
-            services.Configure<FoundryResponsesServerOptions>(options =>
-            {
-                options.InferenceStoredOutputAllowed = configuredOptions.InferenceStoredOutputAllowed;
-                options.OAuthConsentInterruptedToolResult = configuredOptions.OAuthConsentInterruptedToolResult;
-                options.ExcludeReasoningEncryptedContent = configuredOptions.ExcludeReasoningEncryptedContent;
-                if (includeServerOptions)
-                {
-                    options.DefaultModel = configuredOptions.DefaultModel;
-                    options.DefaultFetchHistoryCount = configuredOptions.DefaultFetchHistoryCount;
-                    options.ResilientBackground = configuredOptions.ResilientBackground;
-                    options.SteerableConversations = configuredOptions.SteerableConversations;
-                    options.ResponseAcceptor = configuredOptions.ResponseAcceptor;
-                }
-            });
-        }
+            options.InferenceStoredOutputAllowed = configuredOptions.InferenceStoredOutputAllowed;
+            options.OAuthConsentInterruptedToolResult = configuredOptions.OAuthConsentInterruptedToolResult;
+            options.ExcludeReasoningEncryptedContent = configuredOptions.ExcludeReasoningEncryptedContent;
+            options.DefaultModel = configuredOptions.DefaultModel;
+            options.DefaultFetchHistoryCount = configuredOptions.DefaultFetchHistoryCount;
+            options.ResilientBackground = configuredOptions.ResilientBackground;
+            options.SteerableConversations = configuredOptions.SteerableConversations;
+            options.ResponseAcceptor = configuredOptions.ResponseAcceptor;
+            options.RequireOpenTelemetryAgent = configuredOptions.RequireOpenTelemetryAgent;
+        });
 
-        AddReadinessCheckOnce(
+        AddReadinessCheck(
             services,
             "foundry-stored-output",
             sp => ActivatorUtilities.CreateInstance<HostedStoredOutputHealthCheck>(
                 sp,
                 sp.GetRequiredService<IOptions<FoundryResponsesServerOptions>>().Value));
-        AddReadinessCheckOnce(services, "foundry-workflow-checkpointing", sp => ActivatorUtilities.CreateInstance<HostedWorkflowCheckpointingHealthCheck>(sp));
+        AddReadinessCheck(services, "foundry-workflow-checkpointing", sp => ActivatorUtilities.CreateInstance<HostedWorkflowCheckpointingHealthCheck>(sp));
     }
 
-    /// <summary>
-    /// Registers a readiness check under a name, skipping the registration when that name is already
-    /// taken, because <c>AddCheck</c> does not dedupe and both <c>AddFoundryResponses</c> overloads
-    /// are documented as safe to call more than once.
-    /// </summary>
-    private static void AddReadinessCheckOnce(IServiceCollection services, string name, Func<IServiceProvider, IHealthCheck> factory) =>
+    private static void AddReadinessCheck(IServiceCollection services, string name, Func<IServiceProvider, IHealthCheck> factory) =>
         services.Configure<HealthCheckServiceOptions>(opts =>
-        {
-            foreach (var existing in opts.Registrations)
-            {
-                if (string.Equals(existing.Name, name, StringComparison.Ordinal))
-                {
-                    return;
-                }
-            }
-
             opts.Registrations.Add(new HealthCheckRegistration(
                 name: name,
                 factory: factory,
                 failureStatus: HealthStatus.Unhealthy,
-                tags: ["foundry", "responses", "readiness"]));
-        });
+                tags: ["foundry", "responses", "readiness"])));
 
     /// <summary>
-    /// Registers the Foundry Toolbox service, which eagerly connects to the Foundry Toolboxes
-    /// MCP proxy at startup and provides MCP tools to the registered response handler.
+    /// Registers the Foundry Toolbox service, which opens the configured Foundry toolboxes through the
+    /// Toolboxes MCP proxy for each response and provides their MCP tools to the registered response handler.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -279,15 +488,18 @@ public static class ServiceCollectionExtensions
     /// <para>
     /// The endpoint can also come from a configured override or the
     /// <c>AZURE_AI_PROJECT_ENDPOINT</c> local-development fallback. If no endpoint is resolved,
-    /// startup completes with toolbox support disabled and the toolbox health check reports <c>Healthy</c>.
+    /// startup completes with toolbox support disabled.
+    /// A toolbox name that would not resolve to a single path segment of the proxy URL fails startup.
     /// </para>
     /// <para>
-    /// The <c>foundry-toolbox</c> health check reports its registration's failure status
-    /// (<c>Unhealthy</c> by default) while startup is pending, and <c>Healthy</c> after normal startup,
-    /// including when toolboxes need user OAuth consent
-    /// or discovery failures are deferred to per-request resolution. This does not guarantee that
-    /// every toolbox is available or that other readiness checks pass. Startup cancellation
-    /// propagates to the host instead of being deferred.
+    /// Startup opens no connection. Each response opens its own MCP session per toolbox under its platform
+    /// call id, discovers the tools available to its caller, and ends every session when it completes. A
+    /// toolbox that needs the caller's OAuth consent stops the turn with an <c>oauth_consent_request</c>; a
+    /// toolbox that cannot be opened is skipped for that response.
+    /// </para>
+    /// <para>
+    /// This method does not register a toolbox health check. Toolbox connectivity is evaluated
+    /// when each response opens its connections, not by readiness probes.
     /// </para>
     /// <para>
     /// Example:
@@ -310,7 +522,7 @@ public static class ServiceCollectionExtensions
     /// Registers the Foundry Toolbox service with optional behavior configuration.
     /// </summary>
     /// <remarks>
-    /// Toolbox readiness follows the same startup and per-request resolution behavior as
+    /// Toolbox startup and per-response connection behavior follow
     /// <see cref="AddFoundryToolboxService(IServiceCollection, TokenCredential, string[])"/>.
     /// </remarks>
     /// <param name="services">The service collection.</param>
@@ -320,7 +532,7 @@ public static class ServiceCollectionExtensions
     /// <see cref="FoundryToolboxServiceOptions.TokenScope"/>, or
     /// <see cref="FoundryToolboxServiceOptions.AllowedOAuthConsentOrigins"/>.
     /// </param>
-    /// <param name="toolboxNames">Names of the Foundry toolboxes to pre-register at startup.</param>
+    /// <param name="toolboxNames">Names of the Foundry toolboxes to open for each response.</param>
     /// <returns>The service collection for chaining.</returns>
     public static IServiceCollection AddFoundryToolboxService(
         this IServiceCollection services,
@@ -346,31 +558,6 @@ public static class ServiceCollectionExtensions
             credential: credential,
             sp.GetService<ILogger<FoundryToolboxService>>()));
         services.AddHostedService(sp => sp.GetRequiredService<FoundryToolboxService>());
-
-        // Register the toolbox health check on the same /readiness pipeline that
-        // MapFoundryResponses maps. This gates the Foundry hosted runtime's readiness
-        // probe (per container-image-spec.md §3.1) on the outcome of the pre-registered
-        // toolbox connections opened in FoundryToolboxService.StartAsync.
-        // AddCheck<T>(name, ...) does NOT dedupe by name, so guard against a host that
-        // already registered a health check with this name.
-        const string HealthCheckName = "foundry-toolbox";
-        services.AddHealthChecks();
-        services.Configure<HealthCheckServiceOptions>(opts =>
-        {
-            foreach (var existing in opts.Registrations)
-            {
-                if (string.Equals(existing.Name, HealthCheckName, StringComparison.Ordinal))
-                {
-                    return;
-                }
-            }
-
-            opts.Registrations.Add(new HealthCheckRegistration(
-                name: HealthCheckName,
-                factory: sp => ActivatorUtilities.CreateInstance<FoundryToolboxHealthCheck>(sp),
-                failureStatus: HealthStatus.Unhealthy,
-                tags: ["foundry", "toolbox", "readiness"]));
-        });
 
         MarkFeatureUsed(FeatureIndex.FoundryToolbox);
         return services;
@@ -425,43 +612,22 @@ public static class ServiceCollectionExtensions
     internal const int DefaultListenPort = 8088;
 
     /// <summary>
-    /// Registers the Responses Server SDK exactly once per service collection.
+    /// Registers the Responses Server SDK. <c>AddFoundryResponsesCore</c> runs once per service collection,
+    /// which this relies on: <c>AddResponsesServer</c> registers a resilient task under a fixed name and
+    /// throws when that name is already taken.
     /// </summary>
-    /// <remarks>
-    /// <c>AddResponsesServer</c> registers a resilient task under a fixed name and throws when that
-    /// name is already taken, so calling it a second time on the same service collection fails.
-    /// Both <c>AddFoundryResponses</c> overloads are documented as safe to call more than once, and
-    /// a host that registers several agents naturally does, so the second and later calls are
-    /// skipped here.
-    /// </remarks>
-    internal static bool AddResponsesServerOnce(
+    /// <param name="services">The service collection.</param>
+    /// <param name="host">The host application builder, or <see langword="null"/> for a service collection alone.</param>
+    /// <param name="configuredOptions">The hosting options to apply.</param>
+    /// <param name="optionsSupplied">
+    /// Whether the caller passed options. When not, AgentServer binds its settings from the host configuration.
+    /// </param>
+    internal static void AddResponsesServer(
         IServiceCollection services,
         IHostApplicationBuilder? host,
         FoundryResponsesServerOptions configuredOptions,
-        bool hasConfigureCallback)
+        bool optionsSupplied)
     {
-        FoundryResponsesServerMarker? marker = services
-            .LastOrDefault(static descriptor =>
-                descriptor.ServiceType == typeof(FoundryResponsesServerMarker))
-            ?.ImplementationInstance as FoundryResponsesServerMarker;
-        if (marker is not null)
-        {
-            if (hasConfigureCallback
-                && ((!marker.ResilientBackground && configuredOptions.ResilientBackground)
-                    || (!marker.SteerableConversations && configuredOptions.SteerableConversations)))
-            {
-                throw new InvalidOperationException(
-                    "ResilientBackground and SteerableConversations must be configured on the first AddFoundryResponses call because AgentServer registers its durable tasks during that call.");
-            }
-
-            return false;
-        }
-
-        bool resilientBackground = configuredOptions.ResilientBackground;
-        bool steerableConversations = configuredOptions.SteerableConversations;
-        services.AddSingleton(new FoundryResponsesServerMarker(
-            resilientBackground,
-            steerableConversations));
         if (host is not null)
         {
 #pragma warning disable SCME0002
@@ -469,7 +635,7 @@ public static class ServiceCollectionExtensions
                 ResponsesServerSettingsSectionName,
                 settings =>
                 {
-                    if (hasConfigureCallback)
+                    if (optionsSupplied)
                     {
                         settings.DefaultModel = configuredOptions.DefaultModel;
                         settings.DefaultFetchHistoryCount = configuredOptions.DefaultFetchHistoryCount;
@@ -484,7 +650,7 @@ public static class ServiceCollectionExtensions
         {
             services.AddResponsesServer(options =>
             {
-                if (hasConfigureCallback)
+                if (optionsSupplied)
                 {
                     options.DefaultModel = configuredOptions.DefaultModel;
                     options.DefaultFetchHistoryCount = configuredOptions.DefaultFetchHistoryCount;
@@ -495,12 +661,10 @@ public static class ServiceCollectionExtensions
             });
         }
 
-        if (steerableConversations)
+        if (configuredOptions.SteerableConversations)
         {
             services.SetResilientTasksEnabled();
         }
-
-        return true;
     }
 
     /// <summary>
@@ -513,42 +677,6 @@ public static class ServiceCollectionExtensions
     /// </remarks>
     internal static FoundryAgentSessionStore CreateDefaultAgentSessionStore() =>
         new(credential: CreateStateStoreCredential());
-
-    /// <summary>
-    /// Every agent a container can serve: the ones registered under a name, plus the default.
-    /// </summary>
-    /// <param name="serviceProvider">The provider the agents were registered with.</param>
-    /// <returns>The registered agents, without duplicates.</returns>
-    internal static List<AIAgent> ResolveRegisteredAgents(IServiceProvider serviceProvider)
-    {
-        var agents = new List<AIAgent>(serviceProvider.GetKeyedServices<AIAgent>(KeyedService.AnyKey));
-
-        if (serviceProvider.GetService<AIAgent>() is { } defaultAgent && !agents.Contains(defaultAgent))
-        {
-            agents.Add(defaultAgent);
-        }
-
-        return agents;
-    }
-
-    /// <summary>
-    /// Marker registered once per <see cref="IServiceCollection"/> so the Foundry listen-port
-    /// configuration is applied at most once, even across multiple <c>AddFoundryResponses</c> calls.
-    /// </summary>
-    private sealed class FoundryListenPortMarker;
-
-    /// <summary>
-    /// Marker registered once per <see cref="IServiceCollection"/> so the Responses Server SDK is
-    /// registered at most once, even across multiple <c>AddFoundryResponses</c> calls.
-    /// </summary>
-    private sealed class FoundryResponsesServerMarker(
-        bool resilientBackground,
-        bool steerableConversations)
-    {
-        public bool ResilientBackground { get; } = resilientBackground;
-
-        public bool SteerableConversations { get; } = steerableConversations;
-    }
 
     /// <summary>
     /// Configures the URL used by a plain <c>WebApplication.CreateBuilder</c> host (Tier 3) so
@@ -575,19 +703,11 @@ public static class ServiceCollectionExtensions
     /// </para>
     /// <para>
     /// The startup filter is resolved before ASP.NET reads the configured URLs and starts its
-    /// server. Registration is idempotent across repeated <c>AddFoundryResponses</c> calls.
+    /// server. <c>AddFoundryResponses</c> runs once per service collection, so it is registered once.
     /// </para>
     /// </remarks>
-    internal static void ConfigureFoundryListenPort(IServiceCollection services)
-    {
-        if (services.Any(static d => d.ServiceType == typeof(FoundryListenPortMarker)))
-        {
-            return;
-        }
-
-        services.AddSingleton<FoundryListenPortMarker>();
+    internal static void ConfigureFoundryListenPort(IServiceCollection services) =>
         services.AddSingleton<IStartupFilter, FoundryListenPortStartupFilter>();
-    }
 
     private sealed class FoundryListenPortStartupFilter : IStartupFilter
     {
@@ -629,9 +749,10 @@ public static class ServiceCollectionExtensions
     }
 
     /// <summary>
-    /// The ActivitySource name for the Responses hosting pipeline.
+    /// The ActivitySource and Meter name for the Responses hosting pipeline, which the Foundry telemetry
+    /// pipeline registered by <c>Azure.AI.AgentServer.Core</c> exports.
     /// </summary>
-    private const string ResponsesSourceName = "Azure.AI.AgentServer.Responses";
+    internal const string ResponsesSourceName = "Azure.AI.AgentServer.Responses";
 
     /// <summary>
     /// Wraps <paramref name="agent"/> with <see cref="OpenTelemetryAgent"/> instrumentation
@@ -652,70 +773,11 @@ public static class ServiceCollectionExtensions
     }
 
     /// <summary>
-    /// Points a workflow-hosting agent at the Foundry durable state store for its checkpoints,
-    /// when running inside a Foundry container.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// This runs when the agent is resolved for a request rather than when it is registered,
-    /// because a host can register agents as factories that are only built later, and because a
-    /// registered agent is a finished object whose checkpoint storage is fixed at construction.
-    /// </para>
-    /// <para>
-    /// Without this, a hosted workflow keeps every checkpoint of a session inside the saved session
-    /// record, and the platform limits a single record to 1 MB, so a long workflow eventually stops
-    /// being able to save. With it, each checkpoint becomes its own record and the session keeps
-    /// only the pointer to the last one.
-    /// </para>
-    /// <para>
-    /// The method is a no-op when the agent does not host a workflow or when the workflow was built
-    /// with an explicit checkpoint manager. The AgentServer SDK selects the hosted or local
-    /// state-store backend. The redirected agent is cached against the agent it came from, so the
-    /// substitution happens once rather than on every request.
-    /// </para>
-    /// </remarks>
-    /// <param name="agent">The resolved agent.</param>
-    /// <param name="loggerFactory">Creates the logger the checkpoint store reports through.</param>
-    /// <returns>The agent to serve the request with.</returns>
-    internal static AIAgent ApplyWorkflowCheckpointing(AIAgent agent, ILoggerFactory? loggerFactory = null)
-    {
-        return s_workflowCheckpointingAgents.GetValue(
-            agent,
-            source => source.WithCheckpointing(GetFoundryWorkflowCheckpointManager(loggerFactory)));
-    }
-
-    /// <summary>
-    /// The single checkpoint manager shared by every hosted workflow in this process. It is created
-    /// on first use so that no credential is built and no platform call is made when the process is
-    /// not running on the platform, which also means the first caller supplies its logger.
-    /// </summary>
-    private static CheckpointManager GetFoundryWorkflowCheckpointManager(ILoggerFactory? loggerFactory)
-    {
-        lock (s_checkpointManagerGate)
-        {
-            return s_foundryWorkflowCheckpointManager ??= CheckpointManager.CreateJson(
-                new FoundryJsonCheckpointStore(
-                    credential: CreateStateStoreCredential(),
-                    loggerFactory: loggerFactory));
-        }
-    }
-
-    /// <summary>
     /// Creates the credential required by the hosted state-store backend. The beta.29 SDK requires
     /// no credential for its local fallback, so local development does not construct one.
     /// </summary>
-    private static DefaultAzureCredential? CreateStateStoreCredential() =>
+    internal static DefaultAzureCredential? CreateStateStoreCredential() =>
         FoundryEnvironment.IsHosted ? new DefaultAzureCredential() : null;
-
-    private static readonly object s_checkpointManagerGate = new();
-    private static CheckpointManager? s_foundryWorkflowCheckpointManager;
-
-    /// <summary>
-    /// Caches the redirected copy of each agent. Rebuilding it per request would restart the
-    /// agent's protocol validation and throw away the session identifiers it tracks, so the copy
-    /// has to live as long as the agent it was made from.
-    /// </summary>
-    private static readonly ConditionalWeakTable<AIAgent, AIAgent> s_workflowCheckpointingAgents = new();
 
     /// <summary>
     /// Registers the hosted-agent <c>User-Agent</c> supplement policy

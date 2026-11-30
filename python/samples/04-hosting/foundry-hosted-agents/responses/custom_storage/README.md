@@ -93,7 +93,7 @@ factory. It reconstructs history from the outer transcript rather than retaining
 it on Python instances or enabling inner model storage. Outer `store=false`
 does not access/write this custom session store.
 
-For hosted use, configure the endpoint/database/container in the manifest and
+For hosted use, configure the endpoint/database/container in `azure.yaml` and
 follow the [parent deployment instructions](../../README.md#deploying-the-agent-to-foundry).
 The provider closes the Cosmos client and its own credential at shutdown;
 request clients are closed after their request, including failed tool entry and

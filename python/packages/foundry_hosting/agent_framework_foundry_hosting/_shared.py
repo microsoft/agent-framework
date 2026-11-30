@@ -12,10 +12,10 @@ import secrets
 import weakref
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Generic, Literal, Protocol, TypeAlias, TypeGuard, cast
 
@@ -28,6 +28,7 @@ from agent_framework import (
     AgentResponseUpdate,
     AgentRunInputs,
     AgentSession,
+    ChatOptions,
     ChatResponse,
     ChatResponseUpdate,
     CheckpointID,
@@ -71,9 +72,15 @@ from azure.ai.agentserver.responses import ResponseContext, ResponsesServerOptio
 from azure.ai.agentserver.responses.models import CreateResponse, Item
 from typing_extensions import TypeVar
 
+from ._request_fields import RESPONSES_ALLOWED_REQUEST_FIELDS
 from ._scope import FoundryRequestScope
 
-UnsupportedOptions: TypeAlias = Literal["ignore", "warn", "error"]
+logger = logging.getLogger(__name__)
+
+RequestT = TypeVar("RequestT")
+AgentRequestT = TypeVar("AgentRequestT", contravariant=True)
+
+ExtraFieldsPolicy: TypeAlias = Literal["ignore", "warn", "error"]
 
 
 def validate_sse_keep_alive_interval(value: int | None) -> None:
@@ -117,6 +124,7 @@ def _build_response_server_options(  # pyright: ignore[reportUnusedFunction]
 
 
 InputT = TypeVar("InputT", default=Any)
+OptionsT = TypeVar("OptionsT", bound="ChatOptions[Any]", default="ChatOptions[None]", covariant=True)
 
 
 @dataclass(frozen=True)
@@ -160,21 +168,33 @@ class WorkflowTurn(Generic[InputT]):
 
 
 @dataclass(frozen=True)
-class InvocationRun:
-    """Messages, per-turn options, and streaming intent parsed from an Invocations request.
+class ParsedHostedAgentRequest(Generic[OptionsT]):
+    """One hosted agent turn parsed from a Responses or Invocations request.
+
+    Both agent hosts accept a sync or async ``parse_input(request)`` returning this type.
+    ``messages`` and ``options`` map to ``agent.run(messages, options=...)``; ``stream`` and
+    ``background`` are host transport controls and are never passed as run options.
+    Specify a provider-specific ``ChatOptions`` type to enable option autocomplete.
+    Pass an empty dictionary when this turn has no options.
 
     Args:
-        messages: MAF message input for this turn, including typed `Message` or `Content` values.
-        options: Caller generation options for this turn, separate from agent defaults.
-        stream: Whether to stream framed SSE events rather than return a JSON response.
+        messages: Microsoft Agent Framework message input for this turn, as accepted by ``agent.run``.
+        options: Common or provider-specific chat options for this turn, separate from the agent's defaults.
+            These are ``TypedDict`` values, not runtime-validated configuration objects. The default parsers
+            never populate them; a custom parser owns which request values become run options.
+        stream: Whether the caller receives a streamed response. ``None`` uses the protocol default:
+            the native request's flag for Responses and ``False`` for Invocations.
+        background: Whether the caller requested background execution. ``None`` uses the protocol default:
+            the native request's flag for Responses and ``False`` for Invocations.
 
     Raises:
-        TypeError: If the messages, options, or streaming intent have invalid types.
+        TypeError: If the messages, options, or transport controls have invalid types.
     """
 
     messages: AgentRunInputs
-    options: Mapping[str, Any] = field(default_factory=lambda: dict[str, Any]())
-    stream: bool = False
+    options: OptionsT
+    stream: bool | None = None
+    background: bool | None = None
 
     def __post_init__(self) -> None:
         if not (
@@ -184,96 +204,85 @@ class InvocationRun:
                 and all(isinstance(message, (str, Content, Message)) for message in self.messages)
             )
         ):
-            raise TypeError("InvocationRun.messages must be a string, Content, Message, or a sequence of them.")
+            raise TypeError(
+                "ParsedHostedAgentRequest.messages must be a string, Content, Message, or a sequence of them."
+            )
         if not isinstance(self.options, Mapping) or any(not isinstance(key, str) for key in self.options):
-            raise TypeError("InvocationRun.options must be a mapping with string keys.")
-        if not isinstance(self.stream, bool):
-            raise TypeError("InvocationRun.stream must be a boolean.")
+            raise TypeError("ParsedHostedAgentRequest.options must be a mapping with string keys.")
+        if self.stream is not None and not isinstance(self.stream, bool):
+            raise TypeError("ParsedHostedAgentRequest.stream must be a boolean or None.")
+        if self.background is not None and not isinstance(self.background, bool):
+            raise TypeError("ParsedHostedAgentRequest.background must be a boolean or None.")
 
 
-_HOST_CONTROLLED_FIELDS = frozenset({
-    "agent",
-    "agent_reference",
-    "agent_session_id",
-    "background",
-    "call_id",
-    "continuation_token",
-    "conversation",
-    "conversation_id",
-    "extra_body",
-    "input",
-    "previous_response_id",
-    "response_id",
-    "service_session_id",
-    "session_id",
-    "store",
-    "stream",
-    "user",
-    "user_id",
-})
+class InvalidHostedRequest(ValueError):
+    """A client input error deliberately reported by a hosted agent parser.
+
+    The message is returned to the caller. Do not include secrets or internal details.
+    """
 
 
-_OPTION_NAMES = {"max_output_tokens": "max_tokens", "parallel_tool_calls": "allow_multiple_tool_calls"}
+class _InputParserFailure(Exception):
+    """A developer parser failed before returning a hosted request."""
 
 
-_NATIVE_FIELDS = frozenset(CreateResponse.__annotations__)
+async def parse_agent_turn(
+    parser: Callable[[RequestT], ParsedHostedAgentRequest[OptionsT] | Awaitable[ParsedHostedAgentRequest[OptionsT]]],
+    request: RequestT,
+) -> ParsedHostedAgentRequest[OptionsT]:
+    """Run a sync or async developer parser and validate its result type.
+
+    Raises:
+        TypeError: If the parser returns a value other than ParsedHostedAgentRequest.
+        _InputParserFailure: If the developer parser raises an exception.
+    """
+    try:
+        result = parser(request)
+        parsed = await result if inspect.isawaitable(result) else result
+    except InvalidHostedRequest:
+        raise
+    except Exception as exc:
+        raise _InputParserFailure("parse_input raised an exception.") from exc
+    if not isinstance(parsed, ParsedHostedAgentRequest):
+        raise TypeError("parse_input must return ParsedHostedAgentRequest.")
+    return parsed
 
 
-def response_run_options(request: CreateResponse) -> dict[str, Any]:
-    """Translate native generation fields, with flattened extra-body values winning collisions."""
-    native: dict[str, Any] = {}
-    extra: dict[str, Any] = {}
-    nested_extra: dict[str, Any] = {}
-    for name, value in request.items():
-        if value is None or (name == "model" and value == ""):
-            continue
-        if name == "extra_body":
-            if not isinstance(value, Mapping) or any(
-                not isinstance(key, str) for key in cast(Mapping[object, object], value)
-            ):
-                raise TypeError("extra_body must be a mapping of model options.")
-            if "extra_body" in value:
-                raise ValueError("Nested extra_body is not supported; flatten provider options instead.")
-            nested_extra.update(cast(Mapping[str, Any], value))
-        elif name in _HOST_CONTROLLED_FIELDS:
-            continue
-        elif name in _NATIVE_FIELDS:
-            native[_OPTION_NAMES.get(name, name)] = value
-        else:
-            extra[name] = value
-    return {
-        **native,
-        **{name: value for name, value in extra.items() if name not in _HOST_CONTROLLED_FIELDS},
-        **{name: value for name, value in nested_extra.items() if name not in _HOST_CONTROLLED_FIELDS},
-    }
+def apply_extra_fields_policy(policy: ExtraFieldsPolicy, fields: Iterable[str], *, protocol: str) -> None:
+    """Warn about, silently ignore, or reject request fields that the default parser does not consume."""
+    if policy == "ignore":
+        return
+    names = sorted(set(fields))
+    if not names:
+        return
+    message = f"These {protocol} request fields are not allowed by the default input parser: {', '.join(names)}."
+    if policy == "error":
+        raise ValueError(f"{message} Supply parse_input to consume them.")
+    logger.warning("%s They will be ignored. Supply parse_input to consume them.", message)
+
+
+def response_extra_fields(request: CreateResponse) -> list[str]:
+    """Name caller-supplied Responses fields that the default agent parser does not consume."""
+    return sorted(
+        name for name, value in request.items() if value is not None and name not in RESPONSES_ALLOWED_REQUEST_FIELDS
+    )
 
 
 class ResponsesRequest:
-    """Expose a copied request, trusted scope, and this turn's input to factories, parsers, and option hooks."""
+    """Expose a copied request, trusted scope, and this turn's input to factories and parsers."""
 
     def __init__(
         self,
         request: CreateResponse,
         context: ResponseContext,
         scope: FoundryRequestScope,
-        options: Mapping[str, Any],
     ) -> None:
         self.request: Mapping[str, Any] = MappingProxyType(deepcopy(dict(request)))
         self.scope = scope
         self.response_id = context.response_id
         self.conversation_id = context.conversation_id
         self._context = context
-        self._options: Mapping[str, Any] = MappingProxyType(dict(options))
         self._workflow_responses: Callable[[], Awaitable[dict[str, Any]]] | None = None
-
-    @property
-    def options(self) -> Mapping[str, Any]:
-        """Return this turn's effective caller options after the hook."""
-        return self._options
-
-    def set_options(self, options: Mapping[str, Any]) -> None:
-        """Replace the caller options without changing the agent's defaults."""
-        self._options = MappingProxyType(dict(options))
 
     async def get_input_items(self) -> list[Item]:
         """Read only this turn's input items, not earlier conversation history."""
@@ -282,6 +291,19 @@ class ResponsesRequest:
     async def get_input_text(self) -> str | None:
         """Read this turn's text input, if present."""
         return await self._context.get_input_text()
+
+    async def get_input_messages(self) -> list[Message]:
+        """Convert current input to messages, excluding native approval controls.
+
+        Agent hosts validate and restore approval controls independently. Native
+        workflow parsers should use ``get_workflow_responses`` for pending replies.
+        """
+        from ._responses_shared import _items_to_messages  # pyright: ignore[reportPrivateUsage]
+
+        items = await self.get_input_items()
+        return await _items_to_messages([
+            item for item in items if item["type"] not in ("mcp_approval_request", "mcp_approval_response")
+        ])
 
     async def get_workflow_responses(self) -> dict[str, Any]:
         """Decode replies against this turn's exact scoped workflow checkpoint.
@@ -298,71 +320,12 @@ class ResponsesRequest:
         self._workflow_responses = loader
 
 
-OptionsHook: TypeAlias = Callable[
-    [ResponsesRequest, dict[str, Any]],
-    Mapping[str, Any] | Awaitable[Mapping[str, Any]],
-]
-
-
-async def prepare_response_options(request: ResponsesRequest, hook: OptionsHook | None) -> None:
-    """Apply a synchronous or asynchronous developer hook to a copy of caller options."""
-    if hook is None:
-        return
-    result = hook(request, dict(request.options))
-    if inspect.isawaitable(result):
-        result = await result
-    if not isinstance(result, Mapping):
-        raise TypeError("prepare_options must return a mapping of MAF run options.")
-    request.set_options(result)
-
-
-async def response_input_messages(request: ResponsesRequest) -> list[Message]:
-    """Convert only this Responses turn's input items to the legacy workflow message contract.
-
-    This explicit migration helper does not load outer history, restore checkpoints,
-    or decode pending native workflow replies. Native workflows should prefer typed
-    application inputs and use ``request.get_workflow_responses()`` for resumable pauses.
-    """
-    from ._responses_shared import _items_to_messages  # pyright: ignore[reportPrivateUsage]
-
-    return await _items_to_messages(await request.get_input_items())
-
-
-def validate_request_options(options: Mapping[str, Any]) -> None:
-    """Keep hosting identity, storage decisions, and private continuation out of model options."""
-    reserved = _HOST_CONTROLLED_FIELDS.intersection(options)
-    if reserved:
-        raise ValueError(f"prepare_options cannot set host-controlled fields: {', '.join(sorted(reserved))}.")
-
-
-def validate_default_transport_options(defaults: Mapping[str, Any], *, allow_agent_store: bool) -> None:
-    """Reject transport overrides that would bypass the host's inner storage and identity decisions."""
-    extra_body = defaults.get("extra_body")
-    if extra_body is None:
-        return
-    if not isinstance(extra_body, Mapping) or any(
-        not isinstance(key, str) for key in cast(Mapping[object, object], extra_body)
-    ):
-        raise TypeError("Agent default extra_body must be a mapping of model options.")
-    reserved = _HOST_CONTROLLED_FIELDS.intersection(cast(Mapping[str, Any], extra_body))
-    if allow_agent_store:
-        reserved -= {"store"}
-    if reserved:
-        raise ValueError(
-            "Agent default extra_body cannot set host-controlled fields: "
-            f"{', '.join(sorted(reserved))}. Use explicit agent defaults or history_source='inference_service'."
-        )
-
-
-def validate_unsupported_options(mode: str) -> UnsupportedOptions:
-    """Reject misspelled unsupported-options policies at host construction."""
-    if mode not in ("ignore", "warn", "error"):
-        raise ValueError("unsupported_options must be 'ignore', 'warn', or 'error'.")
-    return mode
-
-
-RequestT = TypeVar("RequestT")
-AgentRequestT = TypeVar("AgentRequestT", contravariant=True)
+def validate_extra_fields_policy(policy: str) -> ExtraFieldsPolicy:
+    """Reject misspelled extra-field policies at host construction."""
+    policies: dict[str, ExtraFieldsPolicy] = {"ignore": "ignore", "warn": "warn", "error": "error"}
+    if policy not in policies:
+        raise ValueError("extra_fields must be 'ignore', 'warn', or 'error'.")
+    return policies[policy]
 
 
 class AgentFactory(Protocol[AgentRequestT]):
@@ -442,22 +405,15 @@ _MAX_STRONG_RESOURCE_IDENTITIES = 1024
 
 _CLIENT_CONTROLS = frozenset({
     "additional_function_arguments",
-    "agent",
     "background",
     "call_id",
     "checkpoint_id",
     "checkpoint_storage",
-    "client_kwargs",
     "continuation_token",
     "conversation",
     "conversation_id",
-    "extra_body",
-    "function_invocation_kwargs",
-    "fresh_factory",
     "input",
-    "instructions",
     "messages",
-    "middleware",
     "previous_response_id",
     "response_id",
     "responses",
@@ -467,9 +423,6 @@ _CLIENT_CONTROLS = frozenset({
     "agent_session_id",
     "store",
     "stream",
-    "tokenizer",
-    "tools",
-    "user",
     "user_id",
 })
 
@@ -521,13 +474,12 @@ def prepare_workflow_kwargs(
     turn: WorkflowTurn[Any],
     scope: FoundryRequestScope,
     *,
-    options: Mapping[str, Any] | None = None,
     stored: bool = True,
     fresh_factory: bool = False,
 ) -> tuple[WorkflowInvocationKwargs, WorkflowInvocationKwargs]:
     """Separate model options, explicit tool kwargs, and trusted current-call context.
 
-    Agent executors use MAF checkpoint history, not downstream service storage.
+    Agent executors use Microsoft Agent Framework checkpoint history, not downstream service storage.
     Applications keep tool context in ``function_invocation_kwargs``; generation
     options cannot become workflow, agent lifecycle, or storage controls.
     ``Agent`` uses its existing middleware boundary without changing defaults.
@@ -558,9 +510,6 @@ def prepare_workflow_kwargs(
             values["options"] = validate_values(values["options"])
             if _CLIENT_CONTROLS.intersection(values["options"]):
                 raise ValueError("Workflow model options cannot override hosting, agent, or transport controls.")
-    model_options = validate_values(options or {})
-    if _CLIENT_CONTROLS.intersection(model_options):
-        raise ValueError("Workflow model options cannot override hosting, agent, or transport controls.")
 
     identity = {"session_id": scope.session_id, "user_id": scope.user_id, "call_id": scope.call_id}
     global_client["additional_function_arguments"] = identity
@@ -573,7 +522,6 @@ def prepare_workflow_kwargs(
                 "Use Agent or a validated fresh RawAgent factory."
             )
         agent = cast(RawAgent[Any], agent_value)
-        validate_default_transport_options(agent.default_options, allow_agent_store=False)
         if any(
             agent.default_options.get(name) is not None
             for name in _CLIENT_CONTROLS - {"store", "instructions", "tools"}
@@ -592,7 +540,7 @@ def prepare_workflow_kwargs(
         ):
             raise ValueError("store=false cannot disable an external workflow HistoryProvider.")
         values = specific_client.setdefault(executor_id, {})
-        effective = {**global_model_options, **values.get("options", {}), **model_options}
+        effective = {**global_model_options, **values.get("options", {})}
         values["additional_function_arguments"] = identity
         if isinstance(agent_value, Agent):
             if stores:
@@ -801,6 +749,12 @@ def _encoded_checkpoint_hash(value: Any) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _parse_checkpoint_timestamp(timestamp: str) -> datetime:
+    """Treat naive checkpoint timestamps as UTC when comparing checkpoints."""
+    parsed = datetime.fromisoformat(timestamp)
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
 def _select_latest_checkpoint(checkpoints: list[WorkflowCheckpoint]) -> WorkflowCheckpoint:
     """Return the latest checkpoint, resolving timestamp ties through the lineage chain.
 
@@ -811,8 +765,8 @@ def _select_latest_checkpoint(checkpoints: list[WorkflowCheckpoint]) -> Workflow
     If several unsuperseded candidates remain, the one with the greatest ``checkpoint_id``
     is returned, so the choice among them is stable too.
     """
-    newest_timestamp = max(datetime.fromisoformat(cp.timestamp) for cp in checkpoints)
-    candidates = [cp for cp in checkpoints if datetime.fromisoformat(cp.timestamp) == newest_timestamp]
+    newest_timestamp = max(_parse_checkpoint_timestamp(cp.timestamp) for cp in checkpoints)
+    candidates = [cp for cp in checkpoints if _parse_checkpoint_timestamp(cp.timestamp) == newest_timestamp]
     superseded_ids = {cp.previous_checkpoint_id for cp in candidates}
     leaves = [cp for cp in candidates if cp.checkpoint_id not in superseded_ids]
     return max(leaves or candidates, key=lambda cp: cp.checkpoint_id)
@@ -1008,6 +962,7 @@ class FoundryCheckpointStore:
         return deleted_item.id is not None
 
     async def get_latest(self, *, workflow_name: str) -> WorkflowCheckpoint | None:
+        """Get the latest checkpoint, treating naive timestamps as UTC for comparison."""
         checkpoints = await self.list_checkpoints(workflow_name=workflow_name)
         if not checkpoints:
             return None
@@ -1212,7 +1167,6 @@ class AgentSessionStoreProvider(StoreProvider[SessionStore]):
 
 _CONFLICT = "Another request advanced this workflow. Reload its current response or start a fresh lineage."
 _BLOCKED = "This workflow turn was interrupted or failed; start a fresh workflow lineage to avoid replaying effects."
-logger = logging.getLogger(__name__)
 
 
 class WorkflowConflictError(RuntimeError):

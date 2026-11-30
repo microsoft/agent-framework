@@ -155,13 +155,13 @@ curl -X POST http://localhost:8088/responses -H "Content-Type: application/json"
 
 To host the agent on Foundry, follow the instructions in the [Deploying the Agent to Foundry](../../README.md#deploying-the-agent-to-foundry) section of the README in the parent directory.
 
-When deploying, make sure `MEMORY_STORE_NAME` is set in your `azd` environment so it gets injected into the hosted container per [`agent.manifest.yaml`](agent.manifest.yaml):
+When deploying, make sure `MEMORY_STORE_NAME` is set in your `azd` environment so it gets passed to the hosted container by [`azure.yaml`](azure.yaml):
 
 ```bash
 azd env set MEMORY_STORE_NAME "agent_framework_memory"
 ```
 
-If these are not set, running `azd ai agent init -m <agent.manifest.yaml>` will prompt you to enter them interactively.
+Initialization from this sample's `azure.yaml` prompts for unresolved values.
 
 Provision the Memory Store in the **same project** and grant the deployed managed
 identity the project-scoped role above. Provisioning, live Memory calls and

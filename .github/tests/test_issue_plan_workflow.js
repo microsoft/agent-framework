@@ -214,4 +214,8 @@ describe('Issue planning workflow', () => {
     assert.match(source, /Avoid jargon and unexplained abbreviations/);
     assert.match(source, /no changes have been made/);
   });
+
+  it('does not post the planning comment when the threat check fails', () => {
+    assert.match(job('detection'), /GH_AW_DETECTION_CONTINUE_ON_ERROR: "false"/);
+  });
 });

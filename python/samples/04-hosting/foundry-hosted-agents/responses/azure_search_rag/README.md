@@ -191,13 +191,13 @@ Replace the seed documents (or point the sample at an existing index with your o
 
 To host the agent on Foundry, follow the instructions in the [Deploying the Agent to Foundry](../../README.md#deploying-the-agent-to-foundry) section of the README in the parent directory.
 
-When deploying, make sure `AZURE_SEARCH_ENDPOINT` and `AZURE_SEARCH_INDEX_NAME` are set in your `azd` environment so they get injected into the hosted container per [`agent.manifest.yaml`](agent.manifest.yaml):
+When deploying, make sure `AZURE_SEARCH_ENDPOINT` and `AZURE_SEARCH_INDEX_NAME` are set in your `azd` environment so they get passed to the hosted container by [`azure.yaml`](azure.yaml):
 
 ```bash
 azd env set AZURE_SEARCH_ENDPOINT "https://<your-search>.search.windows.net"
 azd env set AZURE_SEARCH_INDEX_NAME "contoso-outdoors"
 ```
 
-If these are not set, running `azd ai agent init -m <agent-manifest.yaml>` will prompt you to enter them interactively.
+Initialization from this sample's `azure.yaml` prompts for unresolved values.
 
 The deployed agent's Managed Identity needs **Search Index Data Reader** on the Azure AI Search service.

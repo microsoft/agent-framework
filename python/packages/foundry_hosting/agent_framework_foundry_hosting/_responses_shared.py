@@ -98,6 +98,7 @@ from azure.ai.agentserver.responses.streaming._builders import (
     TextContentBuilder,
 )
 
+from ._shared import _InputParserFailure  # pyright: ignore[reportPrivateUsage]
 from ._toolbox import _is_allowed_oauth_consent_link  # pyright: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)
@@ -147,6 +148,8 @@ def _log_response_failure(  # pyright: ignore[reportUnusedFunction]
 ) -> None:
     """Log a correlated hosted response failure under the sensitive-data policy."""
     diagnostic_exception = exc.error if isinstance(exc, _PublicResponseFailure) else exc
+    if isinstance(diagnostic_exception, _InputParserFailure) and diagnostic_exception.__cause__ is not None:
+        diagnostic_exception = diagnostic_exception.__cause__
     if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
         logger.error(
             "Hosted Responses failure (phase=%s, response_id=%s, error_type=%s).",
@@ -784,9 +787,10 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 call_id = persisted_item.get("call_id")
                 if isinstance(call_id, str):
                     self._outstanding_computer_calls.add(call_id)
-            elif persisted_item.get("type") == "computer_call_output":
-                if isinstance(call_id := persisted_item.get("call_id"), str):
-                    self._outstanding_computer_calls.discard(call_id)
+            elif persisted_item.get("type") == "computer_call_output" and isinstance(
+                call_id := persisted_item.get("call_id"), str
+            ):
+                self._outstanding_computer_calls.discard(call_id)
             if persisted_item.get("type") != "oauth_consent_request":
                 continue
             consent_link = persisted_item.get("consent_link")

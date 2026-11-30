@@ -6,13 +6,17 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
+import secrets
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
     Awaitable,
+    Callable,
     Generator,
     Mapping,
+    MutableMapping,
     Sequence,
 )
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing, suppress
@@ -25,6 +29,7 @@ from agent_framework import (
     AgentResponseUpdate,
     AgentSession,
     ChatOptions,
+    Content,
     ContextProvider,
     FinishReason,
     HistoryProvider,
@@ -34,11 +39,13 @@ from agent_framework import (
     ResponseStream,
     SessionStore,
     SupportsAgentRun,
+    normalize_messages,
 )
 from agent_framework._telemetry import mark_feature_used
 from agent_framework._tools import _load_pending_approval_requests  # pyright: ignore[reportPrivateUsage]
 from agent_framework.exceptions import AgentFrameworkException
-from azure.ai.agentserver.core import get_request_context
+from agent_framework.security import LabeledMessage
+from azure.ai.agentserver.core import create_error_response, get_request_context
 from azure.ai.agentserver.responses import (
     ResponseContext,
     ResponseProviderProtocol,
@@ -50,9 +57,13 @@ from azure.ai.agentserver.responses.hosting import ResponsesAgentServerHost
 from azure.ai.agentserver.responses.models import (
     CreateResponse,
     OAuthConsentRequestOutputItem,
+    OutputItem,
     ResponseStreamEvent,
 )
 from azure.ai.agentserver.responses.streaming._checkpoint import ResponseCheckpointEvent
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.requests import Request
+from starlette.responses import Response
 
 from ._feature_usage import FeatureIndex
 from ._responses_shared import (
@@ -82,19 +93,20 @@ from ._scope import FoundryRequestScope
 from ._shared import (
     AgentSessionStoreProvider,
     AgentSource,
-    OptionsHook,
+    ExtraFieldsPolicy,
+    InvalidHostedRequest,
+    ParsedHostedAgentRequest,
     ResponsesRequest,
     StoreProvider,
-    UnsupportedOptions,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
+    _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
+    apply_extra_fields_policy,
     is_agent,
-    prepare_response_options,
+    parse_agent_turn,
     resolve_agent,
-    response_run_options,
+    response_extra_fields,
     validate_agent_source,
-    validate_default_transport_options,
-    validate_request_options,
-    validate_unsupported_options,
+    validate_extra_fields_policy,
 )
 from ._toolbox import (
     _is_allowed_oauth_consent_link,  # pyright: ignore[reportPrivateUsage]
@@ -106,6 +118,8 @@ logger = logging.getLogger(__name__)
 
 
 _HOSTED_RESPONSES_HISTORY_SOURCE_ID = "_foundry_responses_history"
+_HOSTED_PARSED_INPUTS_KEY = "_foundry_parsed_responses_inputs"
+_NATIVE_APPROVAL_CONTENT_TYPES = frozenset({"function_approval_request", "function_approval_response"})
 _MAX_DEFERRED_APPROVAL_UPDATES = 4096
 _MAX_DEFERRED_APPROVAL_BYTES = 4 * 1024 * 1024
 
@@ -220,6 +234,219 @@ def _initialize_agent_history(agent: SupportsAgentRun, configuration: _AgentConf
         agent.context_providers.append(InMemoryHistoryProvider(source_id=_HOSTED_RESPONSES_HISTORY_SOURCE_ID))
 
 
+def _record_parsed_input_history(
+    input_items: Sequence[OutputItem], response_id: str, messages: Sequence[Message], state: MutableMapping[str, Any]
+) -> None:
+    """Associate parsed messages with the IDs of this turn's persisted input items."""
+    if not input_items:
+        if messages:
+            raise _PublicResponseFailure(
+                ValueError(
+                    "Host-managed history cannot retain parsed messages without a stored Responses input item. "
+                    "Supply an input item or use history_source='agent_managed'."
+                )
+            )
+        return
+
+    raw_history = cast(Mapping[str, Any], state.get(_HOSTED_PARSED_INPUTS_KEY, {}))
+    if not isinstance(raw_history, Mapping) or any(not isinstance(key, str) for key in raw_history):
+        raise _PublicResponseFailure(ValueError("Stored parsed Responses history state is invalid."))
+    parsed_history = dict(raw_history)
+    group_id = secrets.token_urlsafe(18)
+    serialized_messages: list[dict[str, Any]] = []
+    for message in messages:
+        if isinstance(message, LabeledMessage):
+            payload = message.to_dict()
+            content_indices: list[int] = []
+            if isinstance(payload["content"], list):
+                content = list(cast(list[Any], payload["content"]))
+                for index, item in enumerate(content):
+                    if isinstance(item, Content):
+                        content[index] = item.to_dict()
+                        content_indices.append(index)
+                payload["content"] = content
+            base = Message.to_dict(message)
+            serialized_messages.append({
+                "_hosted_labeled_message": payload,
+                "_hosted_labeled_content_indices": content_indices,
+                "_hosted_message_contents": base["contents"],
+                "_hosted_message_properties": {
+                    key: base[key] for key in ("author_name", "message_id", "additional_properties") if key in base
+                },
+            })
+        else:
+            serialized_messages.append(message.to_dict())
+    for index, input_item in enumerate(input_items):
+        item_id = input_item.get("id")
+        if not isinstance(item_id, str) or not item_id:
+            raise _PublicResponseFailure(ValueError("A persisted Responses input item has no item ID."))
+        marker: dict[str, Any] = {
+            "group_id": group_id,
+            "response_id": response_id,
+            "index": index,
+            "count": len(input_items),
+        }
+        if index == 0:
+            marker["messages"] = serialized_messages
+        parsed_history[item_id] = marker
+    state[_HOSTED_PARSED_INPUTS_KEY] = parsed_history
+
+
+async def _load_persisted_response_input_items(
+    context: ResponseContext, current_input_item_count: int
+) -> list[OutputItem]:
+    """Read the exact item IDs already assigned to this response by AgentServer."""
+    provider = context._provider  # pyright: ignore[reportPrivateUsage]
+    if provider is None:
+        raise _PublicResponseFailure(ValueError("Parsed host-managed history requires a response storage provider."))
+
+    items: list[OutputItem] = []
+    after: str | None = None
+    while True:
+        page = await provider.get_input_items(
+            context.response_id,
+            limit=100,
+            ascending=True,
+            after=after,
+            context=context.platform_context,
+        )
+        items.extend(page)
+        if len(page) < 100:
+            if len(items) < current_input_item_count:
+                raise _PublicResponseFailure(ValueError("Stored Responses input items are incomplete."))
+            return items[-current_input_item_count:] if current_input_item_count else []
+        next_after = page[-1].get("id")
+        if not isinstance(next_after, str) or not next_after or next_after == after:
+            raise _PublicResponseFailure(ValueError("Stored Responses input-item pagination is invalid."))
+        after = next_after
+
+
+async def _history_items_to_messages(
+    history: Sequence[OutputItem], parsed_input_history: Mapping[str, Any], *, custom_parser_enabled: bool
+) -> list[Message]:
+    """Restore parsed inputs while keeping unparsed historical inputs from leaking into model history."""
+    grouped_markers: dict[str, list[tuple[str, int, int, Mapping[str, Any]]]] = {}
+    for item in history:
+        item_id = item.get("id")
+        marker = parsed_input_history.get(item_id) if isinstance(item_id, str) else None
+        if marker is None:
+            if custom_parser_enabled and item.get("type") == "message" and item.get("role") == "user":
+                raise _PublicResponseFailure(
+                    ValueError(
+                        "Host-managed history contains an input from before parsed-history tracking. "
+                        "Start a new conversation to avoid replaying the original input."
+                    )
+                )
+            continue
+        if not isinstance(marker, Mapping):
+            raise _PublicResponseFailure(ValueError("Stored parsed Responses history is invalid."))
+        marker = cast(Mapping[str, Any], marker)
+
+        group_id = marker.get("group_id")
+        response_id = marker.get("response_id")
+        index = marker.get("index")
+        count = marker.get("count")
+        if (
+            not isinstance(group_id, str)
+            or not group_id
+            or not isinstance(response_id, str)
+            or not response_id
+            or type(index) is not int
+            or type(count) is not int
+            or count <= 0
+            or index < 0
+            or index >= count
+        ):
+            raise _PublicResponseFailure(ValueError("Stored parsed Responses history is invalid."))
+        grouped_markers.setdefault(group_id, []).append((cast(str, item_id), index, count, marker))
+
+    parsed_groups: dict[str, list[Message]] = {}
+    for group_id, entries in grouped_markers.items():
+        count = entries[0][2]
+        indices = [index for _, index, entry_count, _ in entries if entry_count == count]
+        if len(indices) != count or sorted(indices) != list(range(count)) or len(indices) != len(entries):
+            raise _PublicResponseFailure(
+                ValueError(
+                    "A parsed input turn is only partially present in host-managed history. "
+                    "Increase max_history_items or start a new conversation."
+                )
+            )
+        first_marker = next(marker for _, index, _, marker in entries if index == 0)
+        raw_messages = cast(list[Message | Mapping[str, Any]], first_marker.get("messages"))
+        if not isinstance(raw_messages, list) or any(
+            not isinstance(message, (Mapping, Message)) for message in raw_messages
+        ):
+            raise _PublicResponseFailure(ValueError("Stored parsed Responses history is incomplete."))
+        try:
+            parsed_groups[group_id] = []
+            for message in raw_messages:
+                if isinstance(message, Message):
+                    restored = message
+                elif "_hosted_labeled_message" in message:
+                    payload = dict(message["_hosted_labeled_message"])
+                    indices = message.get("_hosted_labeled_content_indices", [])
+                    if indices:
+                        content = list(payload["content"])
+                        for index in indices:
+                            content[index] = Content.from_dict(content[index])
+                        payload["content"] = content
+                    restored = LabeledMessage.from_dict(payload)
+                    if "_hosted_message_contents" in message:
+                        restored.contents = Message.from_dict({
+                            "role": restored.role,
+                            "contents": message["_hosted_message_contents"],
+                        }).contents
+                    properties = cast(Mapping[str, Any], message.get("_hosted_message_properties", {}))
+                    restored.author_name = properties.get("author_name")
+                    restored.message_id = properties.get("message_id")
+                    restored.additional_properties = dict(properties.get("additional_properties", {}))
+                else:
+                    restored = Message.from_dict(dict(message))
+                parsed_groups[group_id].append(restored)
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            raise _PublicResponseFailure(ValueError("Stored parsed Responses history is invalid.")) from exc
+
+    messages: list[Message] = []
+    restored_groups: set[str] = set()
+    for item in history:
+        item_id = item.get("id")
+        marker = parsed_input_history.get(item_id) if isinstance(item_id, str) else None
+        if isinstance(marker, Mapping):
+            group_id = cast(str, marker["group_id"])
+            if group_id not in restored_groups:
+                messages.extend(parsed_groups[group_id])
+                restored_groups.add(group_id)
+            continue
+        messages.extend(await _output_items_to_messages((item,)))
+    return messages
+
+
+def _without_native_approval_controls(messages: Sequence[Message]) -> list[Message]:
+    """Remove parser-supplied approval controls; the host restores them from the original request."""
+    application_messages: list[Message] = []
+    for message in messages:
+        contents = [content for content in message.contents if content.type not in _NATIVE_APPROVAL_CONTENT_TYPES]
+        if len(contents) == len(message.contents):
+            application_messages.append(message)
+        elif contents:
+            filtered = copy(message)
+            filtered.contents = contents
+            if isinstance(filtered, LabeledMessage):
+                filtered.content = contents
+            application_messages.append(filtered)
+    return application_messages
+
+
+def _native_approval_controls(messages: Sequence[Message]) -> list[Message]:
+    """Keep only approval controls converted and bound by the host."""
+    controls: list[Message] = []
+    for message in messages:
+        contents = [content for content in message.contents if content.type in _NATIVE_APPROVAL_CONTENT_TYPES]
+        if contents:
+            controls.append(Message(role=message.role, contents=contents))
+    return controls
+
+
 class ResponsesHostServer(ResponsesAgentServerHost):
     """Host an agent through the Responses protocol."""
 
@@ -237,8 +464,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         sse_keep_alive_interval_seconds: int | None = None,
         shutdown_grace_period_seconds: int = 10,
         resilient_background: bool = False,
-        prepare_options: OptionsHook | None = None,
-        unsupported_options: UnsupportedOptions = "warn",
+        parse_input: Callable[
+            [ResponsesRequest], ParsedHostedAgentRequest[Any] | Awaitable[ParsedHostedAgentRequest[Any]]
+        ]
+        | None = None,
+        extra_fields: ExtraFieldsPolicy = "warn",
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
         agent_server_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
@@ -248,9 +478,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             agent: The agent to handle responses for, or a sync/async callable that creates one for each request.
                 Factories must declare a required parameter named `request`, accepting a `ResponsesRequest`
                 passed by keyword. Extra parameters must have defaults. The factory may ignore the request.
-                Factories run before `prepare_options`; the request exposes trusted scope,
-                this turn's input, and translated caller options before that hook. Use a callable for agents
-                that keep mutable state outside `AgentSession`.
+                Factories run after request parsing; the request exposes trusted scope and this turn's input.
+                Use a callable for agents that keep mutable state outside `AgentSession`.
                 `WorkflowAgent` instances and factory results are rejected. Use `ResponsesWorkflowHostServer`
                 with a native workflow factory instead.
                 Approval-emitting runs must finalize matching native pending session state;
@@ -259,7 +488,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         Keyword Args:
             prefix: The URL prefix for the server.
             response_store: Optional response store for caller-facing persistence and history.
-            agent_session_store_provider: Optional provider for MAF agent session storage.
+            agent_session_store_provider: Optional provider for Microsoft Agent Framework agent session storage.
                 Stores the complete native session, including pending approvals, before an
                 approval request is published. If omitted, uses `AgentSessionStoreProvider`.
             allowed_oauth_consent_origins: Optional exact HTTPS origins allowed for OAuth consent links.
@@ -276,12 +505,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                   `HistoryProvider` or fixed downstream continuation default conflicts with this mode.
                 - `"inference_service"`: Send only this request's input. On caller `store=True`, run the inner
                   client with `store=True` and save its issued `service_session_id` in the host's
-                  private MAF session store. The next stored request resumes that provider thread;
+                  private Microsoft Agent Framework session store. The next stored request resumes that provider thread;
                   it must not branch an already-used provider conversation.
                 - `"agent_managed"`: Send only this request's input and preserve the agent's developer-owned
                   storage choice on stored requests. With an `InMemoryHistoryProvider` and
                   `default_options={"store": False}`, the provider loads prior messages from
-                  the host-persisted MAF `AgentSession`. With `default_options={"store": True}`,
+                  the host-persisted Microsoft Agent Framework `AgentSession`. With `default_options={"store": True}`,
                   the downstream service retains history instead.
 
                 For example, after a stored response to "My name is Ada", a stored follow-up
@@ -297,7 +526,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 `None` leaves the installed SDK default unchanged; it does not mean unlimited.
                 The cap does not limit tokens, turns, retention, or workflow checkpoints.
             sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
-                `None` inherits a positive `SSE_KEEPALIVE_INTERVAL`, otherwise heartbeats are disabled.
+                `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
+                Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
                 Zero and negative explicit values are invalid. This is not a request or inference timeout.
             shutdown_grace_period_seconds: Positive shutdown wait in seconds, defaulting to 10.
                 The SDK also uses it when DELETE waits for response persistence. Not a request timeout.
@@ -306,9 +536,19 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 This regular-agent adapter currently recovers only saved inference-service continuations,
                 so it requires inference-service history and background. This does not start background
                 execution or guarantee exactly-once effects.
-            prepare_options: Developer hook to remove or replace caller model options for an agent.
-            unsupported_options: `"warn"` (default), `"error"`, or `"ignore"` when a custom agent
-                cannot accept runtime model options.
+            parse_input: Sync or async parser receiving the `ResponsesRequest` and returning `ParsedHostedAgentRequest`.
+                Without a parser, the host converts this turn's Responses `input` (including approval replies)
+                and passes no run options; request settings such as `temperature` or `tools` are not forwarded.
+                A parser's `ParsedHostedAgentRequest.messages` replace this turn's converted input;
+                host-managed history is still prepended. Use `request.get_input_messages()` to reuse
+                the standard conversion.
+                Native approval continuations are validated and bound by the host. `ParsedHostedAgentRequest.options`
+                are passed to the agent as run options. `ParsedHostedAgentRequest.stream` and
+                `ParsedHostedAgentRequest.background` must be `None` or match the request's flags, which the SDK owns.
+            extra_fields: Policy for request fields the default parser does not consume, such as `temperature`,
+                `tools`, or `extra_body`: `"warn"` (default) logs and ignores them, `"ignore"` drops
+                them silently, and `"error"` returns HTTP 400 before starting a streaming or non-streaming response.
+                It has no effect when `parse_input` is supplied.
             log_level: Logging level forwarded unchanged to AgentServer. `None` preserves the SDK default.
             agent_server_kwargs: Caller-owned settings expanded into the AgentServer SDK constructor.
                 Hosting does not validate their contents or mutate the mapping. SDK errors propagate.
@@ -361,9 +601,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 "background_source='inference_service' for regular agents."
             )
         validate_agent_source(agent)
-        if prepare_options is not None and not callable(prepare_options):
-            raise TypeError("prepare_options must be a callable.")
-        unsupported_options = validate_unsupported_options(unsupported_options)
+        if parse_input is not None and not callable(parse_input):
+            raise TypeError("parse_input must be a callable.")
+        extra_fields = validate_extra_fields_policy(extra_fields)
         options = _build_response_server_options(
             max_history_items=max_history_items,
             sse_keep_alive_interval_seconds=sse_keep_alive_interval_seconds,
@@ -393,8 +633,14 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         self._configuration = configuration
         self._history_source: _HistorySource = history_source
         self._background_source: Literal["host_managed", "inference_service"] = background_source
-        self._prepare_options = prepare_options
-        self._unsupported_options = unsupported_options
+        self._parse_input = parse_input
+        self._extra_fields: ExtraFieldsPolicy = extra_fields
+        if parse_input is None and extra_fields == "error":
+            normalized_prefix = prefix.strip()
+            if normalized_prefix and not normalized_prefix.startswith("/"):
+                normalized_prefix = f"/{normalized_prefix}"
+            self._create_response_path = f"{normalized_prefix.rstrip('/')}/responses"
+            self.add_middleware(BaseHTTPMiddleware, dispatch=self._validate_extra_fields_request)
         self._host_options = options
         self._uses_agent_server_history = (
             configuration.agent_server_history if configuration is not None else history_source == "host_managed"
@@ -419,6 +665,32 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         self.response_handler(self._handle_response)
 
         mark_feature_used(FeatureIndex.FOUNDRY_HOSTING)
+
+    async def _validate_extra_fields_request(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        """Reject unused fields before the SDK creates a response or starts streaming."""
+        path = request.scope["path"]
+        root_path = request.scope.get("root_path", "").rstrip("/")
+        if root_path and not root_path.startswith("/"):
+            root_path = f"/{root_path}"
+        if root_path and (path == root_path or path.startswith(f"{root_path}/")):
+            path = path[len(root_path) :] or "/"
+        if request.method == "POST" and path == self._create_response_path:
+            try:
+                payload = await request.json()
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                # Let the SDK report malformed JSON using its normal validation contract.
+                return await call_next(request)
+            if isinstance(payload, dict):
+                try:
+                    apply_extra_fields_policy(
+                        "error", response_extra_fields(cast(CreateResponse, payload)), protocol="Responses"
+                    )
+                except ValueError as exc:
+                    logger.warning("%s", exc)
+                    return create_error_response(
+                        "unsupported_parameter", str(exc), status_code=400, error_type="invalid_request_error"
+                    )
+        return await call_next(request)
 
     async def _ensure_agent_ready(self) -> None:
         """Lazily enter the agent's async context exactly once.
@@ -451,6 +723,38 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             self._agent_stack = None
             await stack.aclose()
 
+    async def _parse_turn(
+        self, request: CreateResponse, hosted_request: ResponsesRequest
+    ) -> ParsedHostedAgentRequest[Any] | None:
+        """Apply the custom parser contract, or the default parser's extra-field policy."""
+        if self._parse_input is None:
+            try:
+                apply_extra_fields_policy(self._extra_fields, response_extra_fields(request), protocol="Responses")
+            except (TypeError, ValueError) as exc:
+                raise _PublicResponseFailure(exc) from None
+            return None
+
+        try:
+            turn = await parse_agent_turn(self._parse_input, hosted_request)
+        except InvalidHostedRequest as exc:
+            raise _PublicResponseFailure(exc) from None
+        except _InputParserFailure:
+            raise
+        except (TypeError, ValueError) as exc:
+            raise _PublicResponseFailure(exc) from None
+        try:
+            for name in ("stream", "background"):
+                requested = request.get(name) is True
+                parsed = getattr(turn, name)
+                if parsed is not None and parsed != requested:
+                    raise ValueError(
+                        f"ParsedHostedAgentRequest.{name}={parsed} does not match "
+                        f"the Responses request {name}={requested}."
+                    )
+        except ValueError as exc:
+            raise _PublicResponseFailure(exc) from None
+        return turn
+
     async def _handle_response(
         self,
         request: CreateResponse,
@@ -472,10 +776,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 )
             except (TypeError, ValueError, RuntimeError) as exc:
                 raise _PublicResponseFailure(exc) from None
-            try:
-                hosted_request = ResponsesRequest(request, context, scope, response_run_options(request))
-            except (TypeError, ValueError) as exc:
-                raise _PublicResponseFailure(exc) from None
+            hosted_request = ResponsesRequest(request, context, scope)
+            turn = await self._parse_turn(request, hosted_request)
             agent = await resolve_agent(self._agent_source, hosted_request)
             try:
                 configuration = self._configuration or _validate_agent_configuration(
@@ -485,11 +787,6 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 raise _PublicResponseFailure(exc) from None
             if self._configuration is None:
                 _initialize_agent_history(agent, configuration)
-            await prepare_response_options(hosted_request, self._prepare_options)
-            try:
-                validate_request_options(hosted_request.options)
-            except (TypeError, ValueError) as exc:
-                raise _PublicResponseFailure(exc) from None
         except Exception as exc:
             for event in self._emit_failure(
                 context.response_id,
@@ -510,7 +807,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 agent,
                 configuration,
                 resources,
-                hosted_request,
+                turn,
             )
             try:
                 async for event in inner:
@@ -536,7 +833,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         agent: SupportsAgentRun,
         configuration: _AgentConfiguration,
         resources: AsyncExitStack,
-        hosted_request: ResponsesRequest,
+        turn: ParsedHostedAgentRequest[Any] | None,
     ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
         # Lazy-enter the agent (and any MCP tools it owns). The MCP client wraps gateway
         # consent failures (and other connection-time errors) in AgentFrameworkException; if
@@ -665,7 +962,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 cancellation_signal,
                 agent,
                 configuration,
-                hosted_request,
+                turn,
             )
 
             try:
@@ -724,8 +1021,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         *,
         session: AgentSession | Awaitable[AgentSession] | None = None,
         configuration: _AgentConfiguration | None = None,
+        input_messages: list[Message] | None = None,
+        stored: bool = True,
     ) -> list[Message]:
         """Load the request's input and prior history concurrently, assembled for the run.
+
+        ``input_messages`` replaces this turn's converted input items, for example from ``parse_input``.
 
         The caller's input items and the conversation history are independent
         storage round-trips with no data dependency, so they are fetched in
@@ -742,7 +1043,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             configuration.agent_server_history if configuration is not None else self._uses_agent_server_history
         )
 
-        async def _load_input() -> list[Message]:
+        async def _load_input() -> tuple[list[Message], int, list[Message] | None]:
             input_items = await context.get_input_items()
             resolved_session = await session if inspect.isawaitable(session) else session
             wire_ids: list[str] = []
@@ -763,23 +1064,34 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     if item is None or item["type"] != "mcp_approval_request" or item["id"] != wire_id:
                         raise _PublicResponseFailure(ValueError(f"No native pending approval matches {wire_id!r}."))
                     approval_ids[wire_id] = _native_approval_id(cast(Mapping[str, Any], item), session=resolved_session)
-            return await _items_to_messages(
-                input_items,
+            original_messages = await _items_to_messages(
+                input_items
+                if input_messages is None
+                else [
+                    item for item in input_items if item["type"] in ("mcp_approval_request", "mcp_approval_response")
+                ],
                 session=resolved_session,
                 approval_ids=approval_ids,
                 include_hosted_approval_requests=uses_agent_server_history,
             )
+            if input_messages is None:
+                return original_messages, len(input_items), None
 
-        async def _load_history() -> list[Message]:
+            native_controls = _native_approval_controls(original_messages)
+            parsed_application_messages = _without_native_approval_controls(input_messages)
+            return [*native_controls, *parsed_application_messages], len(input_items), parsed_application_messages
+
+        async def _load_history() -> Sequence[OutputItem]:
             if not uses_agent_server_history:
-                return []
-            history = await context.get_history()
-            return await _output_items_to_messages(history)
+                return ()
+            return await context.get_history()
 
         input_task = asyncio.ensure_future(_load_input())
         history_task = asyncio.ensure_future(_load_history())
         try:
-            input_messages, history_messages = await asyncio.gather(input_task, history_task)
+            (loaded_input, current_input_item_count, parsed_application_messages), history_items = await asyncio.gather(
+                input_task, history_task
+            )
         except BaseException:
             # gather surfaces the first failure without cancelling the sibling, and a
             # cancellation of this coroutine must not leave either read running. Cancel
@@ -788,7 +1100,25 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             history_task.cancel()
             await asyncio.gather(input_task, history_task, return_exceptions=True)
             raise
-        return [*history_messages, *input_messages]
+        resolved_session = await session if inspect.isawaitable(session) else session
+        state = resolved_session.state if resolved_session is not None else {}
+        raw_parsed_history = cast(Mapping[str, Any], state.get(_HOSTED_PARSED_INPUTS_KEY, {}))
+        if not isinstance(raw_parsed_history, Mapping) or any(not isinstance(key, str) for key in raw_parsed_history):
+            raise _PublicResponseFailure(ValueError("Stored parsed Responses history state is invalid."))
+        parsed_history = dict(raw_parsed_history)
+        history_messages = await _history_items_to_messages(
+            history_items, parsed_history, custom_parser_enabled=self._parse_input is not None
+        )
+        history_item_ids = {item_id for item in history_items if isinstance(item_id := item.get("id"), str)}
+        parsed_history = {item_id: marker for item_id, marker in parsed_history.items() if item_id in history_item_ids}
+        if parsed_history or _HOSTED_PARSED_INPUTS_KEY in state:
+            state[_HOSTED_PARSED_INPUTS_KEY] = parsed_history
+        if parsed_application_messages is not None and uses_agent_server_history and stored:
+            if resolved_session is None:
+                raise _PublicResponseFailure(ValueError("Parsed host-managed history requires a stored session."))
+            persisted_input_items = await _load_persisted_response_input_items(context, current_input_item_count)
+            _record_parsed_input_history(persisted_input_items, context.response_id, parsed_application_messages, state)
+        return [*history_messages, *loaded_input]
 
     async def _handle_inner_agent(
         self,
@@ -799,7 +1129,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         cancellation_signal: asyncio.Event,
         agent: SupportsAgentRun,
         configuration: _AgentConfiguration,
-        hosted_request: ResponsesRequest,
+        turn: ParsedHostedAgentRequest[Any] | None,
     ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
         """Handle a regular (non-workflow) agent.
 
@@ -817,14 +1147,6 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         request_messages_task: asyncio.Task[list[Message]] | None = None
         conversation_already_committed = False
         try:
-            if isinstance(agent, RawAgent):
-                try:
-                    validate_default_transport_options(
-                        agent.default_options,
-                        allow_agent_store=self._history_source == "agent_managed" and stored,
-                    )
-                except (TypeError, ValueError) as exc:
-                    raise _PublicResponseFailure(exc) from None
             if not stored:
                 if not isinstance(agent, RawAgent):
                     raise _PublicResponseFailure(
@@ -895,7 +1217,13 @@ class ResponsesHostServer(ResponsesAgentServerHost):
 
             session_ready: asyncio.Future[AgentSession] = asyncio.get_running_loop().create_future()
             request_messages_task = asyncio.ensure_future(
-                self._load_request_messages(context, session=session_ready, configuration=configuration)
+                self._load_request_messages(
+                    context,
+                    session=session_ready,
+                    configuration=configuration,
+                    input_messages=None if turn is None else normalize_messages(turn.messages),
+                    stored=stored,
+                )
             )
             session = (
                 await session_storage.get(session_load_id)
@@ -998,7 +1326,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 "messages": messages,
                 "session": session,
             }
-            chat_options = cast(ChatOptions[Any], dict(hosted_request.options))
+            chat_options = cast(ChatOptions[Any], {} if turn is None else dict(turn.options))
             are_options_set = bool(chat_options)
             if configuration.agent_server_history:
                 if configuration.client_stores_by_default:
@@ -1022,13 +1350,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             ):
                 chat_options["store"] = False
 
-            if isinstance(agent, RawAgent):
+            if isinstance(agent, RawAgent) or are_options_set:
                 run_kwargs["options"] = chat_options
-            elif are_options_set:
-                if self._unsupported_options == "error":
-                    raise _PublicResponseFailure(TypeError("The hosted agent does not accept caller runtime options."))
-                if self._unsupported_options == "warn":
-                    logger.warning("Agent doesn't support runtime options. They will be ignored.")
 
             if previous_response_id is not None and context.conversation_id is None and not context.is_recovery:
                 if (
@@ -1099,7 +1422,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
 
             if provider_background:
                 if session_storage is None or not isinstance(agent, RawAgent):
-                    raise RuntimeError("Provider background requires a stored MAF agent session.")
+                    raise RuntimeError("Provider background requires a stored Microsoft Agent Framework agent session.")
                 output_count = _hosted_internal_metadata(response_event_stream).get(
                     _HOSTED_PROVIDER_OUTPUT_COUNT_KEY, 0
                 )

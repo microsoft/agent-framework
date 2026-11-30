@@ -1,11 +1,14 @@
 .azure/
 .agent_configs/
 .env
+.env.*
+!.env.example
 .git/
 .github/
 .pytest_cache/
 .ruff_cache/
 .venv/
+venv/
 README.md
 azure.yaml
 deploy.sh

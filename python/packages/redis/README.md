@@ -79,7 +79,8 @@ Retry behavior also remains caller-controlled; transcript appends are not
 idempotent if a client replays a write after an ambiguous connection loss.
 
 For vector storage, you may supply a standalone `redis.asyncio.Redis` client using
-`decode_responses=False` and RESP2. Both URL-created and supplied clients must use
+`decode_responses=False` and `protocol=2`. Redis 8 defaults to RESP3, so set
+`protocol=2` explicitly on supplied clients. Both URL-created and supplied clients must use
 strict UTF-8 encoding (`encoding="utf-8"`, `encoding_errors="strict"`, the defaults)
 so Unicode keys and string fields round-trip without lossy conversions.
 Incompatible encoding or database settings are rejected before connecting.
