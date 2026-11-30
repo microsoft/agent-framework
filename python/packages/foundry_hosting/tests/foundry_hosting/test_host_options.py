@@ -161,18 +161,6 @@ def test_invocations_heartbeat_configuration_is_per_host(
     assert configured.config is not inherited.config
 
 
-@pytest.mark.parametrize("host_type", ["InvocationsHostServer"], indirect=True)
-def test_legacy_agent_stream_cannot_enable_heartbeats(
-    host_constructor: partial[Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("SSE_KEEPALIVE_INTERVAL", "3")
-    with pytest.warns(DeprecationWarning):
-        server = host_constructor(legacy_wire_format=True)
-    assert server.config.sse_keepalive_interval == 0
-    with pytest.raises(ValueError, match="framed SSE"):
-        host_constructor(legacy_wire_format=True, sse_keep_alive_interval_seconds=1)
-
-
 @pytest.mark.parametrize("host_type", ["ResponsesHostServer"], indirect=True)
 @pytest.mark.parametrize(
     "settings",

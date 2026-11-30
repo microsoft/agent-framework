@@ -1,6 +1,6 @@
 # Copyright (c) Microsoft. All rights reserved.
 
-"""Use MAF history in AgentSession instead of replaying Responses history."""
+"""Use Microsoft Agent Framework history in AgentSession instead of replaying Responses history."""
 
 import os
 

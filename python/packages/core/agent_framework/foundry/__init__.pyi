@@ -32,6 +32,8 @@ from agent_framework_foundry import (
     to_prompt_agent,
 )
 from agent_framework_foundry_hosting import (
+    INVOCATIONS_ALLOWED_REQUEST_FIELDS,
+    RESPONSES_ALLOWED_REQUEST_FIELDS,
     AgentSessionStoreProvider,
     CheckpointStoreProvider,
     ContextScopedStoreProvider,
@@ -39,12 +41,13 @@ from agent_framework_foundry_hosting import (
     FoundryCheckpointStore,
     FoundryRequestScope,
     FoundryToolbox,
+    InvalidHostedRequest,
     InvocationsHostServer,
+    ParsedHostedAgentRequest,
     ResponsesHostServer,
     StoreProvider,
     WorkflowSource,
     WorkflowTurn,
-    response_input_messages,
 )
 from agent_framework_foundry_hosting import (
     InvocationsWorkflowHostServer as InvocationsWorkflowHostServer,
@@ -63,6 +66,8 @@ from agent_framework_foundry_local import (
 
 __all__ = [
     "FOUNDRY_HOSTED_AGENT_SESSION_ID_KEY",
+    "INVOCATIONS_ALLOWED_REQUEST_FIELDS",
+    "RESPONSES_ALLOWED_REQUEST_FIELDS",
     "AgentSessionStoreProvider",
     "AnalysisSection",
     "AnthropicFoundryClient",
@@ -89,8 +94,10 @@ __all__ = [
     "FoundryRequestScope",
     "FoundryToolbox",
     "GeneratedEvaluatorRef",
+    "InvalidHostedRequest",
     "InvocationsHostServer",
     "InvocationsWorkflowHostServer",
+    "ParsedHostedAgentRequest",
     "RawAnthropicFoundryClient",
     "RawFoundryAgent",
     "RawFoundryAgentChatClient",
@@ -104,6 +111,5 @@ __all__ = [
     "WorkflowTurn",
     "evaluate_foundry_target",
     "evaluate_traces",
-    "response_input_messages",
     "to_prompt_agent",
 ]

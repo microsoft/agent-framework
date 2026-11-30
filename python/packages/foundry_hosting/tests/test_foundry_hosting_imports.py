@@ -35,6 +35,28 @@ def test_package_import_is_lazy() -> None:
     subprocess.run([sys.executable, "-I", "-c", code], check=True)
 
 
+def test_allowed_request_field_exports_do_not_load_protocol_modules() -> None:
+    code = textwrap.dedent(
+        """
+        import sys
+
+        from agent_framework_foundry_hosting import (
+            INVOCATIONS_ALLOWED_REQUEST_FIELDS,
+            RESPONSES_ALLOWED_REQUEST_FIELDS,
+        )
+
+        assert isinstance(INVOCATIONS_ALLOWED_REQUEST_FIELDS, frozenset)
+        assert isinstance(RESPONSES_ALLOWED_REQUEST_FIELDS, frozenset)
+        assert {"messages", "stream"} <= INVOCATIONS_ALLOWED_REQUEST_FIELDS
+        assert {"input", "stream"} <= RESPONSES_ALLOWED_REQUEST_FIELDS
+        assert "agent_framework_foundry_hosting._shared" not in sys.modules
+        assert "agent_framework_foundry_hosting._invocations_agent" not in sys.modules
+        assert "agent_framework_foundry_hosting._responses_agent" not in sys.modules
+        """
+    )
+    subprocess.run([sys.executable, "-I", "-c", code], check=True)
+
+
 @pytest.mark.parametrize("protocol", ["Responses", "Invocations"])
 @pytest.mark.parametrize("workflow_first", [False, True])
 def test_protocol_hosts_import_independently_in_either_order(protocol: str, workflow_first: bool) -> None:
@@ -71,13 +93,16 @@ def test_native_workflow_and_storage_exports_match_runtime_and_typing_namespace(
         "ContextScopedStoreProvider",
         "FoundryAgentSessionStore",
         "FoundryCheckpointStore",
+        "ParsedHostedAgentRequest",
         "StoreProvider",
         "WorkflowTurn",
         "WorkflowSource",
         "ResponsesRequest",
-        "response_input_messages",
+        "InvalidHostedRequest",
         "ResponsesWorkflowHostServer",
         "InvocationsWorkflowHostServer",
+        "INVOCATIONS_ALLOWED_REQUEST_FIELDS",
+        "RESPONSES_ALLOWED_REQUEST_FIELDS",
     ):
         assert name in hosting.__all__
         assert name in dir(hosting)
@@ -103,9 +128,13 @@ def test_host_signatures_expose_only_the_selected_execution_model(protocol: str)
         assert legacy not in workflow_parameters
     assert "checkpoint_store_provider" in workflow_parameters
     assert "checkpoint_store_provider" not in agent_parameters
-    for name in ("agent", "agent_session_store_provider", "history_source", "background_source", "unsupported_options"):
+    for name in ("agent", "agent_session_store_provider", "history_source", "background_source", "extra_fields"):
         assert name not in workflow_parameters
-    assert ("prepare_options" in workflow_parameters) is (protocol == "Responses")
+    assert agent_parameters[parser].default is None
+    assert agent_parameters["extra_fields"].default == "warn"
+    for removed in ("prepare_options", "unsupported_options"):
+        assert removed not in agent_parameters
+        assert removed not in workflow_parameters
     for parameters in (agent_parameters, workflow_parameters):
         for name in ("log_level", "agent_server_kwargs"):
             assert parameters[name].default is None
@@ -153,13 +182,13 @@ def test_agent_hosts_reject_ambiguous_factories_before_sdk_construction(protocol
         ("Responses", "function_approval_store_provider"),
         ("Responses", "history_source"),
         ("Responses", "background_source"),
-        ("Responses", "unsupported_options"),
+        ("Responses", "extra_fields"),
+        ("Responses", "prepare_options"),
         ("Responses", "store"),
         ("Invocations", "agent"),
         ("Invocations", "agent_session_store_provider"),
+        ("Invocations", "extra_fields"),
         ("Invocations", "prepare_options"),
-        ("Invocations", "unsupported_options"),
-        ("Invocations", "legacy_wire_format"),
     ],
 )
 def test_workflow_hosts_reject_agent_settings_before_sdk_construction(protocol: str, setting: str) -> None:
@@ -215,6 +244,14 @@ def test_legacy_parser_names_are_not_silently_forwarded_to_sdk(name: str, legacy
         with pytest.raises(TypeError, match=legacy):
             host(**values)
         initialize.assert_not_called()
+
+
+@pytest.mark.parametrize("protocol", ["Responses", "Invocations"])
+@pytest.mark.parametrize("removed", ["prepare_options", "unsupported_options"])
+def test_agent_hosts_reject_removed_option_settings(protocol: str, removed: str) -> None:
+    host = getattr(hosting, f"{protocol}HostServer")
+    with pytest.raises(TypeError, match=removed):
+        host(agent=lambda request: None, **{removed: None})
 
 
 def test_responses_workflow_host_rejects_removed_options() -> None:
