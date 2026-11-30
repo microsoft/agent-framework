@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, nullcontext
 from copy import deepcopy
 from types import MappingProxyType
@@ -12,16 +12,12 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from agent_framework import (
     Agent,
-    BaseChatClient,
     ChatOptions,
     ChatResponse,
-    ChatResponseUpdate,
     Content,
-    FunctionInvocationLayer,
     FunctionTool,
     InMemoryHistoryProvider,
     Message,
-    ResponseStream,
 )
 from agent_framework.exceptions import UserInputRequiredException
 from agent_framework_hosting import AgentState
@@ -31,6 +27,7 @@ from mcp.server import Server, ServerRequestContext
 from pytest import raises
 
 from agent_framework_hosting_mcp import AgentMCPTool
+from agent_tool_helpers import RecordingClient  # pyrefly: ignore[missing-import] - pytest's test path
 
 _VALID_TOOL_ARGUMENTS: dict[str, Any] = {
     "task": "hello",
@@ -58,28 +55,6 @@ _CHAT_OPTION_PARAMETERS: dict[str, dict[str, Any]] = {
     "max_tokens": {"type": "integer", "minimum": 1, "maximum": 8},
     "store": {"type": "boolean", "const": False},
 }
-
-
-class RecordingClient(FunctionInvocationLayer, BaseChatClient[ChatOptions[None]]):
-    """Record messages and return their latest text."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.calls: list[list[str]] = []
-
-    def _inner_get_response(
-        self,
-        *,
-        messages: Sequence[Message],
-        stream: bool = False,
-        options: Mapping[str, Any],
-        **kwargs: Any,
-    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
-        async def get_response() -> ChatResponse:
-            self.calls.append([message.text for message in messages])
-            return ChatResponse(messages=Message("assistant", [f"response: {messages[-1].text}"]))
-
-        return get_response()
 
 
 async def test_agent_tool_generates_schema_from_agent_with_overrides() -> None:
