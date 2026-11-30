@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import threading
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterable, Awaitable, Callable, Iterator
 from typing import Any, cast
 
 import pytest
@@ -12,6 +12,7 @@ from agent_framework import (
     Agent,
     AgentContext,
     AgentMiddleware,
+    AgentResponse,
     AgentResponseUpdate,
     ChatContext,
     ChatMiddleware,
@@ -51,6 +52,44 @@ class _IterableAgentMiddleware(AgentMiddleware):
 
 class TestChatAgentClassBasedMiddleware:
     """Test cases for class-based middleware integration with Agent."""
+
+    async def test_agent_run_returns_termination_result(self) -> None:
+        client = MockBaseChatClient()
+        expected = AgentResponse(messages=[Message(role="assistant", contents=["terminated response"])])
+
+        class TerminatingMiddleware(AgentMiddleware):
+            async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                raise MiddlewareTermination(result=expected)
+
+        agent = Agent(client=client, middleware=[TerminatingMiddleware()])
+        response = await agent.run("hi")
+
+        assert isinstance(response, AgentResponse)
+        assert response.text == "terminated response"
+        assert client.call_count == 0
+
+    async def test_agent_run_returns_termination_stream(self) -> None:
+        client = MockBaseChatClient()
+
+        async def updates() -> AsyncIterable[AgentResponseUpdate]:
+            yield AgentResponseUpdate(contents=[Content.from_text("terminated stream")])
+
+        expected = ResponseStream(updates(), finalizer=AgentResponse.from_updates)
+
+        class TerminatingMiddleware(AgentMiddleware):
+            async def process(self, context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                raise MiddlewareTermination(result=expected)
+
+        agent = Agent(client=client, middleware=[TerminatingMiddleware()])
+        stream = agent.run("hi", stream=True)
+        streamed_updates = [update async for update in stream]
+        final_response = await stream.get_final_response()
+
+        assert [update.text for update in streamed_updates] == ["terminated stream"]
+        assert all(isinstance(update, AgentResponseUpdate) for update in streamed_updates)
+        assert isinstance(final_response, AgentResponse)
+        assert final_response.text == "terminated stream"
+        assert client.call_count == 0
 
     async def test_class_based_agent_middleware_with_chat_agent(self, client: SupportsChatGetResponse) -> None:
         """Test class-based agent middleware with Agent."""
@@ -196,7 +235,7 @@ class TestChatAgentFunctionBasedMiddleware:
                 execution_order.append("middleware_before")
                 await call_next()
                 execution_order.append("middleware_after")
-                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Create Agent with terminating middleware
         middleware = PostTerminationMiddleware()
@@ -233,7 +272,7 @@ class TestChatAgentFunctionBasedMiddleware:
                 call_next: Callable[[], Awaitable[None]],
             ) -> None:
                 execution_order.append("middleware_before")
-                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
                 # We call next() but since terminate=True, subsequent middleware and handler should not execute
                 await call_next()
                 execution_order.append("middleware_after")
@@ -253,7 +292,7 @@ class TestChatAgentFunctionBasedMiddleware:
                 execution_order.append("middleware_before")
                 await call_next()
                 execution_order.append("middleware_after")
-                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         Agent(client=client, middleware=[PostTerminationFunctionMiddleware()], tools=[])  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
 
@@ -946,7 +985,7 @@ class TestChatAgentFunctionMiddlewareWithTools:
 
         # Execute the agent with custom parameters passed as kwargs
         messages = [Message(role="user", contents=["test message"])]
-        response = await agent.run(messages, options={"additional_function_arguments": {"custom_param": "test_value"}})  # type: ignore[call-overload, typeddict-unknown-key, var-annotated]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[invalid-key, no-matching-overload]
+        response = await agent.run(messages, options={"additional_function_arguments": {"custom_param": "test_value"}})  # type: ignore[call-overload, typeddict-unknown-key, var-annotated]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[unknown-typed-dict-constructor-key, no-matching-overload]
 
         # Verify response
         assert response is not None
@@ -1047,7 +1086,7 @@ class TestChatAgentFunctionMiddlewareWithTools:
                 "tenant_id": "from-kwargs",
             },
             options={  # type: ignore[typeddict-unknown-key]
-                "additional_function_arguments": {  # ty: ignore[invalid-key]
+                "additional_function_arguments": {  # ty: ignore[unknown-typed-dict-constructor-key]
                     "user_id": "from-options",
                     "extra_key": "only-in-options",
                 }
@@ -1597,7 +1636,7 @@ class TestMiddlewareDecoratorLogic:
             ]
         )
         final_response = ChatResponse(messages=[Message(role="assistant", contents=["Final response"])])
-        chat_client_base.responses = [function_call_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.responses = [function_call_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Should work without errors
         agent = Agent(
@@ -1668,7 +1707,7 @@ class TestMiddlewareDecoratorLogic:
             ]
         )
         final_response = ChatResponse(messages=[Message(role="assistant", contents=["Final response"])])
-        chat_client_base.responses = [function_call_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.responses = [function_call_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Should work - relies on decorator
         agent = Agent(
@@ -1724,7 +1763,7 @@ class TestMiddlewareDecoratorLogic:
             ]
         )
         final_response = ChatResponse(messages=[Message(role="assistant", contents=["Final response"])])
-        chat_client_base.responses = [function_call_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.responses = [function_call_response, final_response]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Should work - relies on type annotations
         agent = Agent(
@@ -1990,7 +2029,7 @@ class TestChatAgentChatMiddleware:
                 messages=[Message(role="assistant", contents=["MiddlewareTypes overridden response"])],
                 response_id="middleware-response-123",
             )
-            context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Create Agent with response-overriding middleware
         client = MockBaseChatClient()
@@ -2119,7 +2158,7 @@ class TestChatAgentChatMiddleware:
                 execution_order.append("middleware_before")
                 await call_next()
                 execution_order.append("middleware_after")
-                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+                context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Create Agent with terminating middleware
         client = MockBaseChatClient()
@@ -2386,7 +2425,7 @@ class TestChatAgentChatMiddleware:
         messages = [Message(role="user", contents=["test message"])]
         response = await agent.run(  # type: ignore[call-overload, var-annotated]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
             messages,
-            options={"temperature": 0.7, "max_tokens": 100, "custom_param": "test_value"},  # type: ignore[typeddict-unknown-key]  # ty: ignore[invalid-key]
+            options={"temperature": 0.7, "max_tokens": 100, "custom_param": "test_value"},  # type: ignore[typeddict-unknown-key]  # ty: ignore[unknown-typed-dict-constructor-key]
         )
 
         # Verify response

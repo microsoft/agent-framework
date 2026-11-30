@@ -18,7 +18,7 @@ namespace Microsoft.Agents.AI.Workflows;
 /// </summary>
 /// <remarks>Use the WorkflowBuilder to incrementally add executors and edges, including fan-in and fan-out
 /// patterns, before building a strongly-typed workflow instance. Executors must be bound before building the workflow.
-/// All executors must be bound by calling into <see cref="BindExecutor"/> if they were intially specified as
+/// All executors must be bound by calling into <see cref="BindExecutor"/> if they were initially specified as
 /// <see cref="ExecutorBinding.IsPlaceholder"/>.</remarks>
 public class WorkflowBuilder
 {
@@ -75,6 +75,14 @@ public class WorkflowBuilder
                 {
                     throw new InvalidOperationException(
                         $"Cannot bind executor with ID '{binding.Id}' because an executor with the same ID but different instance is already bound.");
+                }
+
+                if (existing.IsSharedInstance != binding.IsSharedInstance ||
+                    existing.SupportsConcurrentSharedExecution != binding.SupportsConcurrentSharedExecution ||
+                    existing.SupportsResetting != binding.SupportsResetting)
+                {
+                    throw new InvalidOperationException(
+                        $"Cannot bind executor with ID '{binding.Id}' because an executor with the same ID but different sharing or reset capabilities is already bound.");
                 }
             }
             else
@@ -643,7 +651,7 @@ public class WorkflowBuilder
 
         // Using the start executor ID as a proxy for the workflow ID
         activity?.SetTag(Tags.WorkflowId, workflow.StartExecutorId);
-        if (workflow.Name is not null)
+        if (!string.IsNullOrWhiteSpace(workflow.Name))
         {
             activity?.SetTag(Tags.WorkflowName, workflow.Name);
         }

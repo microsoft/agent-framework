@@ -132,20 +132,20 @@ def test_resolve_type_annotation_string_custom_type() -> None:
     assert result is MyCustomType
 
     result = resolve_type_annotation("MyCustomType | str", {"MyCustomType": MyCustomType, "str": str})
-    assert set(result.__args__) == {MyCustomType, str}  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert set(result.__args__) == {MyCustomType, str}  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_resolve_type_annotation_string_typing_union() -> None:
     """Test resolve_type_annotation resolves Union[] syntax in strings."""
     result = resolve_type_annotation("Union[str, int]", {"str": str, "int": int})
-    assert set(result.__args__) == {str, int}  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert set(result.__args__) == {str, int}  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_resolve_type_annotation_string_optional() -> None:
     """Test resolve_type_annotation resolves Optional[] syntax in strings."""
     result = resolve_type_annotation("Optional[str]", {"str": str})
-    assert str in result.__args__  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert type(None) in result.__args__  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert str in result.__args__  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert type(None) in result.__args__  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_resolve_type_annotation_unresolvable_raises() -> None:
@@ -304,6 +304,8 @@ def test_serialize_type() -> None:
     assert serialize_type(dict) == "builtins.dict"
     assert serialize_type(tuple) == "builtins.tuple"
     assert serialize_type(set) == "builtins.set"
+    # ``type(None)`` claims the builtins module even though it is bound as ``types.NoneType``.
+    assert serialize_type(type(None)) == "builtins.NoneType"
 
     # Test custom class
     @dataclass
@@ -326,12 +328,13 @@ def test_deserialize_type() -> None:
     assert deserialize_type("builtins.dict") is dict
     assert deserialize_type("builtins.tuple") is tuple
     assert deserialize_type("builtins.set") is set
+    assert deserialize_type("builtins.NoneType") is type(None)
 
 
 def test_serialize_deserialize_roundtrip() -> None:
     """Test that serialization and deserialization are inverse operations."""
     # Test built-in types
-    types_to_test = [int, str, float, bool, list, dict, tuple, set]
+    types_to_test = [int, str, float, bool, list, dict, tuple, set, type(None)]
 
     for type_to_test in types_to_test:
         serialized = serialize_type(type_to_test)

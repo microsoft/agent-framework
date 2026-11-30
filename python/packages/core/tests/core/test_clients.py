@@ -208,7 +208,7 @@ def test_base_client_rejects_direct_additional_properties(chat_client_base: Supp
 
 
 def test_base_client_as_agent_uses_explicit_additional_properties(chat_client_base: SupportsChatGetResponse) -> None:
-    agent = chat_client_base.as_agent(additional_properties={"team": "core"})  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    agent = chat_client_base.as_agent(additional_properties={"team": "core"})  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     assert agent.additional_properties == {"team": "core"}
 
@@ -220,7 +220,7 @@ def test_base_client_as_agent_rejects_function_invocation_configuration(
         TypeError,
         match=r"as_agent\(\) got an unexpected keyword argument 'function_invocation_configuration'",
     ):
-        chat_client_base.as_agent(function_invocation_configuration={"enabled": False})  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.as_agent(function_invocation_configuration={"enabled": False})  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_base_client_get_response_uses_explicit_client_kwargs(chat_client_base: SupportsChatGetResponse) -> None:
@@ -256,10 +256,10 @@ async def test_base_client_get_response_streaming(chat_client_base: SupportsChat
 async def test_base_client_applies_compaction_before_non_streaming_inner_call(
     chat_client_base: SupportsChatGetResponse,
 ):
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = TruncationStrategy(max_n=1, compact_to=1)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = TruncationStrategy(max_n=1, compact_to=1)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     captured_roles: list[list[str]] = []
-    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def _capture(
         *,
@@ -270,7 +270,7 @@ async def test_base_client_applies_compaction_before_non_streaming_inner_call(
         captured_roles.append([message.role for message in messages])
         return await original(messages=messages, options=options, **kwargs)
 
-    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
     await chat_client_base.get_response([
         Message(role="user", contents=["Hello"]),
         Message(role="assistant", contents=["Previous response"]),
@@ -281,10 +281,10 @@ async def test_base_client_applies_compaction_before_non_streaming_inner_call(
 async def test_base_client_applies_compaction_before_streaming_inner_call(
     chat_client_base: SupportsChatGetResponse,
 ):
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = TruncationStrategy(max_n=1, compact_to=1)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = TruncationStrategy(max_n=1, compact_to=1)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     captured_roles: list[list[str]] = []
-    original = chat_client_base._get_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = chat_client_base._get_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def _capture(
         *,
@@ -295,7 +295,7 @@ async def test_base_client_applies_compaction_before_streaming_inner_call(
         captured_roles.append([message.role for message in messages])
         return original(messages=messages, options=options, **kwargs)
 
-    chat_client_base._get_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+    chat_client_base._get_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
     async for _ in chat_client_base.get_response(
         [
             Message(role="user", contents=["Hello"]),
@@ -310,9 +310,9 @@ async def test_base_client_applies_compaction_before_streaming_inner_call(
 async def test_base_client_per_call_compaction_override_applies_before_inner_call(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     captured_roles: list[list[str]] = []
-    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def _capture(
         *,
@@ -323,7 +323,7 @@ async def test_base_client_per_call_compaction_override_applies_before_inner_cal
         captured_roles.append([message.role for message in messages])
         return await original(messages=messages, options=options, **kwargs)
 
-    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
     await chat_client_base.get_response(
         [
             Message(role="user", contents=["Hello"]),
@@ -339,8 +339,8 @@ async def test_agent_triggered_compaction_rejects_default_service_storage(
     chat_client_base: SupportsChatGetResponse,
     stream: bool,
 ) -> None:
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     strategy = AgentTriggeredCompactionStrategy(TruncationStrategy(max_n=2, compact_to=1))
 
     with pytest.raises(ChatClientInvalidRequestException, match="store=False"):
@@ -364,7 +364,7 @@ async def test_agent_triggered_compaction_rejects_default_service_storage(
 async def test_agent_triggered_compaction_rejects_explicit_store_true(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     strategy = AgentTriggeredCompactionStrategy(TruncationStrategy(max_n=2, compact_to=1))
 
     with pytest.raises(ChatClientInvalidRequestException, match="store=False"):
@@ -386,8 +386,8 @@ async def test_nested_agent_triggered_compaction_rejects_service_storage(
         async def __call__(self, messages: list[Message]) -> bool:
             return await self.inner(messages)
 
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     strategy = StrategyWrapper(AgentTriggeredCompactionStrategy(TruncationStrategy(max_n=2, compact_to=1)))
 
     with pytest.raises(ChatClientInvalidRequestException, match="store=False"):
@@ -400,8 +400,8 @@ async def test_nested_agent_triggered_compaction_rejects_service_storage(
 async def test_composed_agent_triggered_compaction_rejects_service_storage(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     tokenizer = _FixedTokenizer(1)
     strategy = TokenBudgetComposedStrategy(
         token_budget=1,
@@ -420,7 +420,7 @@ async def test_composed_agent_triggered_compaction_rejects_service_storage(
 async def test_agent_triggered_compaction_rejects_service_conversation_id(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     strategy = AgentTriggeredCompactionStrategy(TruncationStrategy(max_n=2, compact_to=1))
 
     with pytest.raises(ChatClientInvalidRequestException, match="service-managed continuation"):
@@ -436,8 +436,8 @@ async def test_agent_triggered_compaction_allows_client_managed_history(
     chat_client_base: SupportsChatGetResponse,
     conversation_id: str | None,
 ) -> None:
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.STORES_BY_DEFAULT = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     strategy = AgentTriggeredCompactionStrategy(TruncationStrategy(max_n=2, compact_to=1))
     options = ChatOptions(store=False)
     if conversation_id is not None:
@@ -455,9 +455,9 @@ async def test_agent_triggered_compaction_allows_client_managed_history(
 async def test_base_client_per_call_tokenizer_override_annotates_messages(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     captured_token_counts: list[list[int | None]] = []
-    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def _capture(
         *,
@@ -471,7 +471,7 @@ async def test_base_client_per_call_tokenizer_override_annotates_messages(
         ])
         return await original(messages=messages, options=options, **kwargs)
 
-    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
     await chat_client_base.get_response(
         [
             Message(role="user", contents=["Hello"]),
@@ -486,9 +486,9 @@ async def test_base_client_per_call_tokenizer_override_annotates_messages(
 async def test_base_client_per_call_tokenizer_override_without_strategy_annotates_messages(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     captured_token_counts: list[list[int | None]] = []
-    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def _capture(
         *,
@@ -502,7 +502,7 @@ async def test_base_client_per_call_tokenizer_override_without_strategy_annotate
         ])
         return await original(messages=messages, options=options, **kwargs)
 
-    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
     await chat_client_base.get_response(
         [
             Message(role="user", contents=["Hello"]),
@@ -516,10 +516,10 @@ async def test_base_client_per_call_tokenizer_override_without_strategy_annotate
 async def test_base_client_default_tokenizer_without_strategy_annotates_messages(
     chat_client_base: SupportsChatGetResponse,
 ) -> None:
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.tokenizer = _FixedTokenizer(19)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.tokenizer = _FixedTokenizer(19)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     captured_token_counts: list[list[int | None]] = []
-    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def _capture(
         *,
@@ -533,7 +533,7 @@ async def test_base_client_default_tokenizer_without_strategy_annotates_messages
         ])
         return await original(messages=messages, options=options, **kwargs)
 
-    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
     await chat_client_base.get_response([
         Message(role="user", contents=["Hello"]),
         Message(role="assistant", contents=["Previous response"]),
@@ -575,24 +575,24 @@ async def test_function_loop_persists_inserted_summaries_across_iterations(
     # originals. Across tool-loop iterations the exclusion flags persisted (shared Message
     # objects) but the inserted summaries were dropped (they only lived on a throwaway copy),
     # so older tool groups were silently lost with no summary representing them.
-    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     if chat_middleware is not None:
-        chat_client_base.chat_middleware = [chat_middleware]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.chat_middleware = [chat_middleware]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     @tool(name="lookup_weather", approval_mode="never_require")
     def lookup_weather(location: str) -> str:
         return f"Weather in {location}: sunny"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _tool_call_response("call_1", "London"),
         _tool_call_response("call_2", "Paris"),
         _tool_call_response("call_3", "Tokyo"),
     ]
 
     captured_inputs: list[list[Message]] = []
-    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def _capture(
         *,
@@ -603,7 +603,7 @@ async def test_function_loop_persists_inserted_summaries_across_iterations(
         captured_inputs.append(list(messages))
         return await original(messages=messages, options=options, **kwargs)
 
-    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
 
     await chat_client_base.get_response(
         [Message(role="user", contents=["What is the weather in London?"])],
@@ -645,24 +645,24 @@ async def test_function_loop_persists_inserted_summaries_across_iterations_strea
 ) -> None:
     # Streaming counterpart of the #4991 regression test: the summary persistence fix in
     # ``_prepare_messages_for_model_call`` must cover the streaming tool loop too.
-    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     if with_chat_middleware:
-        chat_client_base.chat_middleware = [_NoOpChatMiddleware()]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.chat_middleware = [_NoOpChatMiddleware()]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     @tool(name="lookup_weather", approval_mode="never_require")
     def lookup_weather(location: str) -> str:
         return f"Weather in {location}: sunny"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _tool_call_update("call_1", "London"),
         _tool_call_update("call_2", "Paris"),
         _tool_call_update("call_3", "Tokyo"),
     ]
 
     captured_inputs: list[list[Message]] = []
-    original = chat_client_base._get_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = chat_client_base._get_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def _capture(
         *,
@@ -673,7 +673,7 @@ async def test_function_loop_persists_inserted_summaries_across_iterations_strea
         captured_inputs.append(list(messages))
         return original(messages=messages, options=options, **kwargs)
 
-    chat_client_base._get_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+    chat_client_base._get_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
 
     stream = chat_client_base.get_response(
         [Message(role="user", contents=["What is the weather in London?"])],
@@ -699,15 +699,15 @@ async def test_function_loop_returns_compaction_summaries_in_final_response(
     # objects shared with the returned transcript, but inserts summary messages only into
     # the model-input list. The final response kept only the exclusion flags, so persisted
     # history (loaded with skip_excluded=True) silently lost the summarized tool results.
-    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     @tool(name="lookup_weather", approval_mode="never_require")
     def lookup_weather(location: str) -> str:
         return f"Weather in {location}: sunny"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _tool_call_response("call_1", "London"),
         _tool_call_response("call_2", "Paris"),
         ChatResponse(messages=Message(role="assistant", contents=["done"]), response_id="resp_done"),
@@ -755,15 +755,15 @@ async def test_function_loop_returns_compaction_summaries_when_iteration_budget_
     # Companion of test_function_loop_returns_compaction_summaries_in_final_response for the
     # max-iterations terminal path: summaries inserted before the final no-tools model call
     # must reach the returned transcript too, not only the model input.
-    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     @tool(name="lookup_weather", approval_mode="never_require")
     def lookup_weather(location: str) -> str:
         return f"Weather in {location}: sunny"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _tool_call_response("call_1", "London"),
         _tool_call_response("call_2", "Paris"),
         _tool_call_response("call_3", "Tokyo"),
@@ -827,10 +827,10 @@ async def test_function_loop_reconciles_nested_compaction_summaries(
             )
             await call_next()
 
-    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.chat_middleware = [_CompactToolResultsBeforeDownstream()]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = SummarizationStrategy(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.chat_middleware = [_CompactToolResultsBeforeDownstream()]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = SummarizationStrategy(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         client=_FixedSummarizer(),  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
         target_count=2,
         threshold=0,
@@ -840,7 +840,7 @@ async def test_function_loop_reconciles_nested_compaction_summaries(
     def lookup_weather(location: str) -> str:
         return f"Weather in {location}: sunny"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _tool_call_response("call_1", "London"),
         _tool_call_response("call_2", "Paris"),
         ChatResponse(messages=Message(role="assistant", contents=["done"]), response_id="resp_done"),
@@ -877,9 +877,9 @@ async def test_function_loop_returns_compacted_transcript_on_early_terminal_exit
                 raise MiddlewareTermination
             await call_next()
 
-    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.function_invocation_configuration["max_iterations"] = 4  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 4  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     @tool(name="lookup_weather", approval_mode="never_require")
     def lookup_weather(location: str) -> str:
@@ -905,7 +905,7 @@ async def test_function_loop_returns_compacted_transcript_on_early_terminal_exit
         def terminal_tool() -> str:
             return "should not execute"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _tool_call_response("call_1", "London"),
         _tool_call_response("call_2", "Paris"),
         ChatResponse(
@@ -966,11 +966,11 @@ async def test_function_loop_compaction_conversation_id_mode_does_not_resend_his
     # In conversation-id mode the server owns prior context, so the tool loop clears
     # ``prepped_messages`` and only sends the latest message. Compaction must not fight that
     # by re-inserting summaries or re-sending earlier turns.
-    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     if with_chat_middleware:
-        chat_client_base.chat_middleware = [_NoOpChatMiddleware()]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.chat_middleware = [_NoOpChatMiddleware()]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     @tool(name="lookup_weather", approval_mode="never_require")
     def lookup_weather(location: str) -> str:
@@ -981,14 +981,14 @@ async def test_function_loop_compaction_conversation_id_mode_does_not_resend_his
         response.conversation_id = "conv_1"
         return response
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _conversation_tool_call("call_1", "London"),
         _conversation_tool_call("call_2", "Paris"),
         _conversation_tool_call("call_3", "Tokyo"),
     ]
 
     captured_inputs: list[list[Message]] = []
-    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def _capture(
         *,
@@ -999,7 +999,7 @@ async def test_function_loop_compaction_conversation_id_mode_does_not_resend_his
         captured_inputs.append(list(messages))
         return await original(messages=messages, options=options, **kwargs)
 
-    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
 
     await chat_client_base.get_response(
         [Message(role="user", contents=["What is the weather in London?"])],
@@ -1021,9 +1021,9 @@ async def test_chat_middleware_does_not_persist_summary_of_middleware_messages(
             context.messages.insert(1, Message(role="user", contents=["ephemeral middleware context"]))
             await call_next()
 
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.chat_middleware = [_InsertEphemeralMessage()]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = SummarizationStrategy(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.chat_middleware = [_InsertEphemeralMessage()]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = SummarizationStrategy(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         client=_FixedSummarizer(),  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
         target_count=1,
         threshold=0,
@@ -1064,8 +1064,8 @@ async def test_chat_middleware_reconciles_recorded_message_replacements(
             context.messages = rewritten
             await call_next()
 
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.chat_middleware = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.chat_middleware = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _SplitToolMessage(),
         _CompactAllButLatestChatMiddleware(),
     ]
@@ -1144,8 +1144,8 @@ async def test_chat_middleware_reconciles_transitive_message_replacements(
             context.messages = rewritten
             await call_next()
 
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.chat_middleware = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.chat_middleware = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _FirstReplacement(),
         _SecondReplacement(),
         _CompactAllButLatestChatMiddleware(),
@@ -1207,8 +1207,8 @@ async def test_chat_middleware_rejects_partial_replacement_coverage(
             context.messages = [summary, *messages[1:]]
             await call_next()
 
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.chat_middleware = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.chat_middleware = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _SplitToolMessage(),
         _CompactOnlyFirstFragment(),
     ]
@@ -1280,8 +1280,8 @@ async def test_chat_middleware_accepts_nested_complete_replacement_coverage(
             context.messages = [outer_summary, *inner_summaries, *messages[2:]]
             await call_next()
 
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.chat_middleware = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.chat_middleware = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _SplitToolMessage(),
         _NestedCompaction(),
     ]
@@ -1326,8 +1326,8 @@ async def test_chat_middleware_rejects_duplicate_summary_ids(
             context.messages = [*summaries, *messages[1:]]
             await call_next()
 
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.chat_middleware = [_DuplicateSummaryIds()]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.chat_middleware = [_DuplicateSummaryIds()]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     messages = [
         Message(role="user", contents=["q1"]),
         Message(role="user", contents=["q2"]),
@@ -1372,8 +1372,8 @@ async def test_chat_middleware_reconciles_recorded_replacement_before_terminatio
             context.messages = rewritten
             await call_next()
 
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.chat_middleware = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.chat_middleware = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _RestoreAfterCall(),
         _ReplaceToolMessage(),
         _CompactAllButLatestChatMiddleware(terminate=True),
@@ -1411,8 +1411,8 @@ async def test_chat_middleware_reconciles_compaction_before_downstream(
             else:
                 context.result = ChatResponse(messages=[Message(role="assistant", contents=["terminated"])])
 
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.chat_middleware = [_CompactBeforeDownstream()]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.chat_middleware = [_CompactBeforeDownstream()]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     messages = [
         Message(role="user", contents=["request"]),
         _tool_call_response("call_1", "first").messages[0],
@@ -1444,8 +1444,8 @@ async def test_chat_middleware_reconciles_compaction_before_termination_and_rest
             )
             context.result = ChatResponse(messages=[Message(role="assistant", contents=["terminated"])])
 
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.chat_middleware = [_RestoreAfterCall(), _CompactAndTerminate()]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.chat_middleware = [_RestoreAfterCall(), _CompactAndTerminate()]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     messages = [
         Message(role="user", contents=["request"]),
         _tool_call_response("call_1", "first").messages[0],
@@ -1471,9 +1471,9 @@ async def test_chat_middleware_reconciles_nested_compaction_summaries(
             )
             await call_next()
 
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.chat_middleware = [_CompactToolsBeforeDownstream()]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = SummarizationStrategy(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.chat_middleware = [_CompactToolsBeforeDownstream()]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = SummarizationStrategy(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         client=_FixedSummarizer(),  # type: ignore[arg-type]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[invalid-argument-type]
         target_count=1,
         threshold=0,
@@ -1498,9 +1498,9 @@ async def test_chat_middleware_persists_compaction_summary_when_model_call_fails
     async def _raise_after_compaction(**kwargs: Any) -> ChatResponse:
         raise RuntimeError("model call failed")
 
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.chat_middleware = [_NoOpChatMiddleware()]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.chat_middleware = [_NoOpChatMiddleware()]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = ToolResultCompactionStrategy(keep_last_tool_call_groups=1)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     messages = [
         Message(role="user", contents=["request"]),
         _tool_call_response("call_1", "first").messages[0],
@@ -1523,10 +1523,10 @@ def test_base_client_as_agent_does_not_copy_client_compaction_defaults(
 ) -> None:
     strategy = TruncationStrategy(max_n=1, compact_to=1)
     tokenizer = _FixedTokenizer(11)
-    chat_client_base.compaction_strategy = strategy  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.tokenizer = tokenizer  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.compaction_strategy = strategy  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.tokenizer = tokenizer  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
-    agent = chat_client_base.as_agent(name="shared-client-agent")  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    agent = chat_client_base.as_agent(name="shared-client-agent")  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     assert agent.compaction_strategy is None  # type: ignore[attr-defined]
     assert agent.tokenizer is None  # type: ignore[attr-defined]
@@ -1564,3 +1564,27 @@ async def test_chat_client_instructions_handling(chat_client_base: SupportsChatG
         assert appended_messages[0].text == "You are a helpful assistant."
         assert appended_messages[1].role == "user"
         assert appended_messages[1].text == "hello"
+
+
+def test_base_chat_client_to_dict_respects_exclude_and_exclude_none() -> None:
+    class DummyClient(BaseChatClient):
+        def _inner_get_response(self, *, messages, stream, options, **kwargs):
+            raise NotImplementedError
+
+    client = DummyClient(additional_properties={"kept": 1, "empty": None, "extra": "val"})
+
+    # By default, exclude_none=True excludes None values from additional_properties
+    d_default = client.to_dict()
+    assert d_default == {"type": "dummy_client", "kept": 1, "extra": "val"}
+
+    # exclude_none=False preserves None values
+    d_with_none = client.to_dict(exclude_none=False)
+    assert d_with_none == {"type": "dummy_client", "kept": 1, "empty": None, "extra": "val"}
+
+    # exclude={'additional_properties'} excludes all additional_properties
+    d_exclude_all = client.to_dict(exclude={"additional_properties"})
+    assert d_exclude_all == {"type": "dummy_client"}
+
+    # exclude={'extra'} excludes only the specified additional property key
+    d_exclude_key = client.to_dict(exclude={"extra"})
+    assert d_exclude_key == {"type": "dummy_client", "kept": 1}

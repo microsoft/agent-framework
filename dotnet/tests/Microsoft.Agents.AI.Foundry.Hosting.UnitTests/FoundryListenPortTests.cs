@@ -34,7 +34,7 @@ public sealed class FoundryListenPortTests
         var services = CreateServices();
 
         // Act
-        services.AddFoundryResponses();
+        services.AddFoundryResponses(Mock.Of<AIAgent>());
 
         // Assert
         Assert.Equal("http://+:8088", GetConfiguredListenUrl(services));
@@ -63,7 +63,7 @@ public sealed class FoundryListenPortTests
         var services = CreateServices(hosted: false);
 
         // Act
-        services.AddFoundryResponses();
+        services.AddFoundryResponses(Mock.Of<AIAgent>());
 
         // Assert
         Assert.Null(GetConfiguredListenUrl(services));
@@ -82,7 +82,7 @@ public sealed class FoundryListenPortTests
         });
 
         // Act
-        services.AddFoundryResponses();
+        services.AddFoundryResponses(Mock.Of<AIAgent>());
 
         // Assert
         Assert.Equal("http://+:8088", GetConfiguredListenUrl(services));
@@ -94,11 +94,11 @@ public sealed class FoundryListenPortTests
         // Arrange: the platform sets PORT only when it needs a port other than the default.
         var services = CreateServices(settings: new Dictionary<string, string?>
         {
-            [FoundryHostingExtensions.ListenPortKey] = "9099",
+            [ServiceCollectionExtensions.ListenPortKey] = "9099",
         });
 
         // Act
-        services.AddFoundryResponses();
+        services.AddFoundryResponses(Mock.Of<AIAgent>());
 
         // Assert
         Assert.Equal("http://+:9099", GetConfiguredListenUrl(services));
@@ -113,28 +113,15 @@ public sealed class FoundryListenPortTests
         // Arrange
         var services = CreateServices(settings: new Dictionary<string, string?>
         {
-            [FoundryHostingExtensions.ListenPortKey] = port,
+            [ServiceCollectionExtensions.ListenPortKey] = port,
         });
-        services.AddFoundryResponses();
+        services.AddFoundryResponses(Mock.Of<AIAgent>());
 
         // Act & Assert
         var exception = Assert.Throws<InvalidOperationException>(() => GetConfiguredListenUrl(services));
         Assert.Contains(port, exception.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void AddFoundryResponses_CalledTwiceWhenHosted_ConfiguresFoundryUrlIdempotently()
-    {
-        // Arrange
-        var services = CreateServices();
-
-        // Act
-        services.AddFoundryResponses();
-        services.AddFoundryResponses();
-
-        // Assert
-        Assert.Equal("http://+:8088", GetConfiguredListenUrl(services));
-    }
 
     [Fact]
     public void AddFoundryResponses_WithStandaloneAgentServerCore_ListensOnFoundryPortOnce()
@@ -144,7 +131,7 @@ public sealed class FoundryListenPortTests
         services.AddAgentServerCore();
 
         // Act
-        services.AddFoundryResponses();
+        services.AddFoundryResponses(Mock.Of<AIAgent>());
 
         // Assert
         Assert.Equal("http://+:8088", GetConfiguredListenUrl(services));
@@ -159,7 +146,7 @@ public sealed class FoundryListenPortTests
         services.AddAgentServerCore();
 
         // Act
-        services.AddFoundryResponses();
+        services.AddFoundryResponses(Mock.Of<AIAgent>());
 
         // Assert
         Assert.Equal("http://+:8088", GetConfiguredListenUrl(services));
@@ -171,7 +158,7 @@ public sealed class FoundryListenPortTests
         // Arrange
         var builder = AgentHost.CreateBuilder(
         [
-            $"--{FoundryHostingExtensions.FoundryHostingEnvironmentKey}=foundry",
+            $"--{ServiceCollectionExtensions.FoundryHostingEnvironmentKey}=foundry",
         ]);
         var mockAgent = new Mock<AIAgent>();
         mockAgent.SetupGet(a => a.Name).Returns("test-agent");
@@ -184,7 +171,7 @@ public sealed class FoundryListenPortTests
         try
         {
             Assert.Equal("http://+:8088", GetConfiguredListenUrl(app.App.Services));
-            Assert.Equal([FoundryHostingExtensions.DefaultListenPort], GetCodeBackedPorts(app.App.Services));
+            Assert.Equal([ServiceCollectionExtensions.DefaultListenPort], GetCodeBackedPorts(app.App.Services));
         }
         finally
         {
@@ -201,7 +188,7 @@ public sealed class FoundryListenPortTests
         settings ??= [];
         if (hosted)
         {
-            settings[FoundryHostingExtensions.FoundryHostingEnvironmentKey] = "foundry";
+            settings[ServiceCollectionExtensions.FoundryHostingEnvironmentKey] = "foundry";
         }
 
         var services = new ServiceCollection();

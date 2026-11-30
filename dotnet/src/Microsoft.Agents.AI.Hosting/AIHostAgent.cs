@@ -24,7 +24,7 @@ namespace Microsoft.Agents.AI.Hosting;
 /// as all session operations work through the base <see cref="AgentSession"/> abstraction.
 /// </para>
 /// </remarks>
-public class AIHostAgent : DelegatingAIAgent
+public sealed class AIHostAgent : DelegatingAIAgent
 {
     private readonly AgentSessionStore _sessionStore;
     private string? _capturedIsolationKey;

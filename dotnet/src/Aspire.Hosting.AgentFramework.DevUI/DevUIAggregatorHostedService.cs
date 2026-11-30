@@ -14,6 +14,7 @@ using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Aspire.Hosting.ApplicationModel;
+using Microsoft.Agents.AI.DevUI;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
@@ -34,6 +35,7 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
 {
     private static readonly FileExtensionContentTypeProvider s_contentTypeProvider = new();
     private static readonly string[] s_preferredBackendEndpointNames = ["https", "http"];
+    private const string FrameAncestorsNonePolicy = "frame-ancestors 'none'";
 
     private WebApplication? _app;
     private readonly DevUIResource _resource;
@@ -46,8 +48,10 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
     private int _tracingEnabledLogged;
     private int _disposed;
 
-    // Frontend resources loaded from the Microsoft.Agents.AI.DevUI assembly (null if unavailable)
-    private readonly Dictionary<string, (string ResourceName, string ContentType)>? _frontendResources;
+    private static readonly Assembly s_frontendAssembly = typeof(DevUIExtensions).Assembly;
+
+    // Frontend resources embedded in the Microsoft.Agents.AI.DevUI assembly
+    private readonly Dictionary<string, (string ResourceName, string ContentType)> _frontendResources;
 
     // Maps conversation IDs to backend URLs for routing GET requests that lack agent_id context.
     // Populated when the aggregator routes conversation requests to a positively-resolved backend.
@@ -60,14 +64,13 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
         DevUIResource resource,
         ILogger logger,
         IConfiguration? configuration = null,
-        AspireDashboardConnection? dashboardConnectionOverride = null,
-        bool loadFrontendResources = true)
+        AspireDashboardConnection? dashboardConnectionOverride = null)
     {
         this._resource = resource;
         this._logger = logger;
         this._configuration = configuration;
         this._dashboardConnectionOverride = dashboardConnectionOverride;
-        this._frontendResources = loadFrontendResources ? LoadFrontendResources(logger) : null;
+        this._frontendResources = LoadFrontendResources(logger);
     }
 
     /// <summary>
@@ -134,6 +137,13 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
 
     private static async Task ValidateLocalRequestAsync(HttpContext context, RequestDelegate next)
     {
+        // Registered first so rejected and proxied responses are covered too.
+        context.Response.OnStarting(static state =>
+        {
+            AddAntiFramingHeaders(((HttpResponse)state).Headers);
+            return Task.CompletedTask;
+        }, context.Response);
+
         if (!IsLoopbackHost(context.Request.Host.Host) ||
             !IsAllowedBrowserRequest(context.Request))
         {
@@ -142,6 +152,20 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
         }
 
         await next(context).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Prevents other sites from embedding DevUI in a frame (clickjacking).
+    /// </summary>
+    private static void AddAntiFramingHeaders(IHeaderDictionary headers)
+    {
+        // Proxied backend responses may already carry the same policy.
+        if (!headers.ContentSecurityPolicy.Contains(FrameAncestorsNonePolicy))
+        {
+            headers.Append("Content-Security-Policy", FrameAncestorsNonePolicy);
+        }
+
+        headers.XFrameOptions = "DENY";
     }
 
     private static bool IsLoopbackHost(string host)
@@ -205,25 +229,13 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
     /// <summary>
     /// Loads the DevUI frontend resources from the <c>Microsoft.Agents.AI.DevUI</c> assembly.
     /// The assembly embeds the Vite SPA build output as manifest resources.
-    /// Returns null if the assembly is not available.
     /// </summary>
-    private static Dictionary<string, (string ResourceName, string ContentType)>? LoadFrontendResources(ILogger logger)
+    private static Dictionary<string, (string ResourceName, string ContentType)> LoadFrontendResources(ILogger logger)
     {
-        Assembly assembly;
-        try
-        {
-            assembly = Assembly.Load("Microsoft.Agents.AI.DevUI");
-        }
-        catch (Exception ex)
-        {
-            logger.LogDebug(ex, "Microsoft.Agents.AI.DevUI assembly not found. Frontend will be proxied from backends.");
-            return null;
-        }
-
-        var prefix = $"{assembly.GetName().Name}.resources.";
+        var prefix = $"{s_frontendAssembly.GetName().Name}.resources.";
         var resources = new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var name in assembly.GetManifestResourceNames())
+        foreach (var name in s_frontendAssembly.GetManifestResourceNames())
         {
             if (!name.StartsWith(prefix, StringComparison.Ordinal))
             {
@@ -239,8 +251,7 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
 
         if (resources.Count == 0)
         {
-            logger.LogWarning("Microsoft.Agents.AI.DevUI assembly loaded but contains no frontend resources");
-            return null;
+            logger.LogWarning("Microsoft.Agents.AI.DevUI assembly contains no frontend resources");
         }
 
         logger.LogDebug("Loaded {Count} DevUI frontend resources from assembly", resources.Count);
@@ -248,8 +259,7 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
     }
 
     /// <summary>
-    /// Serves the DevUI frontend. Uses embedded assembly resources if available,
-    /// otherwise falls back to proxying from the first backend agent service.
+    /// Serves the DevUI frontend from the embedded <c>Microsoft.Agents.AI.DevUI</c> assembly resources.
     /// </summary>
     private async Task ServeDevUIFrontendAsync(HttpContext context, string? path)
     {
@@ -268,52 +278,25 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
             return;
         }
 
-        // Try embedded resources first
-        if (this._frontendResources is not null)
+        var resourcePath = string.IsNullOrEmpty(path) ? "index.html" : path;
+
+        if (await this.TryServeResourceAsync(context, resourcePath).ConfigureAwait(false))
         {
-            var resourcePath = string.IsNullOrEmpty(path) ? "index.html" : path;
-
-            if (await this.TryServeResourceAsync(context, resourcePath).ConfigureAwait(false))
-            {
-                return;
-            }
-
-            // SPA fallback: serve index.html for paths without a file extension (client-side routing)
-            if (!resourcePath.Contains('.', StringComparison.Ordinal) &&
-                await this.TryServeResourceAsync(context, "index.html").ConfigureAwait(false))
-            {
-                return;
-            }
-
-            context.Response.StatusCode = StatusCodes.Status404NotFound;
             return;
         }
 
-        // Fallback: proxy from the first backend that serves /devui
-        var backends = this.ResolveBackends();
-        var firstBackendUrl = backends.Values.FirstOrDefault();
-
-        if (firstBackendUrl is null)
+        // SPA fallback: serve index.html for paths without a file extension (client-side routing)
+        if (!resourcePath.Contains('.', StringComparison.Ordinal) &&
+            await this.TryServeResourceAsync(context, "index.html").ConfigureAwait(false))
         {
-            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-            context.Response.ContentType = "text/plain";
-            await context.Response.WriteAsync(
-                "DevUI: No agent service backends are available yet.", context.RequestAborted).ConfigureAwait(false);
             return;
         }
 
-        var targetPath = string.IsNullOrEmpty(path) ? "/devui/" : $"/devui/{path}";
-        await ProxyRequestAsync(
-            context, firstBackendUrl, targetPath + context.Request.QueryString, bodyBytes: null).ConfigureAwait(false);
+        context.Response.StatusCode = StatusCodes.Status404NotFound;
     }
 
     private async Task<bool> TryServeResourceAsync(HttpContext context, string resourcePath)
     {
-        if (this._frontendResources is null)
-        {
-            return false;
-        }
-
         var key = resourcePath.Replace('.', '/');
 
         if (!this._frontendResources.TryGetValue(key, out var entry))
@@ -321,17 +304,7 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
             return false;
         }
 
-        Assembly assembly;
-        try
-        {
-            assembly = Assembly.Load("Microsoft.Agents.AI.DevUI");
-        }
-        catch
-        {
-            return false;
-        }
-
-        using var stream = assembly.GetManifestResourceStream(entry.ResourceName);
+        using var stream = s_frontendAssembly.GetManifestResourceStream(entry.ResourceName);
 
         if (stream is null)
         {
@@ -615,7 +588,7 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
 
         var httpClientFactory = context.RequestServices.GetRequiredService<IHttpClientFactory>();
         using var client = httpClientFactory.CreateClient("devui-proxy");
-        var targetUrl = new Uri(new Uri(backendUrl), $"/v1/entities/{actualPath}");
+        var targetUrl = new Uri(new Uri(backendUrl), ExpandRoutePath("/v1/entities{/path*}", actualPath));
 
         using var response = await client.GetAsync(targetUrl, context.RequestAborted).ConfigureAwait(false);
         await CopyResponseAsync(response, context).ConfigureAwait(false);
@@ -729,6 +702,10 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
 
     private async Task ProxyConversationsAsync(HttpContext context, string? path)
     {
+        var targetPath = string.IsNullOrEmpty(path)
+            ? "/v1/conversations"
+            : ExpandRoutePath("/v1/conversations{/path*}", path);
+
         // Try to determine the backend from agent_id query param or request body
         string? backendUrl = null;
         string? actualAgentId = null;
@@ -787,8 +764,6 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
                     }
 
                     bodyBytes = JsonSerializer.SerializeToUtf8Bytes(json);
-                    var targetPath = string.IsNullOrEmpty(path) ? "/v1/conversations" : $"/v1/conversations/{path}";
-
                     // Also rewrite query string agent_id if present
                     var bodyQueryString = (agentId is not null)
                         ? RewriteAgentIdInQueryString(context.Request.QueryString, actualId)
@@ -808,9 +783,8 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
                 return;
             }
 
-            var targetPathFallback = string.IsNullOrEmpty(path) ? "/v1/conversations" : $"/v1/conversations/{path}";
             await ProxyRequestAsync(
-                context, backendUrl, targetPathFallback + queryString, bodyBytes).ConfigureAwait(false);
+                context, backendUrl, targetPath + queryString, bodyBytes).ConfigureAwait(false);
             return;
         }
 
@@ -823,18 +797,20 @@ internal sealed class DevUIAggregatorHostedService : IAsyncDisposable
             return;
         }
 
-        var convPath = string.IsNullOrEmpty(path) ? "/v1/conversations" : $"/v1/conversations/{path}";
         if (backendKnown)
         {
             await this.ProxyAndRecordConversationAsync(
-                context, backendUrl, path, convPath + queryString, bodyBytes).ConfigureAwait(false);
+                context, backendUrl, path, targetPath + queryString, bodyBytes).ConfigureAwait(false);
         }
         else
         {
             await ProxyRequestAsync(
-                context, backendUrl, convPath + queryString, bodyBytes).ConfigureAwait(false);
+                context, backendUrl, targetPath + queryString, bodyBytes).ConfigureAwait(false);
         }
     }
+
+    private static string ExpandRoutePath(string template, string path)
+        => Std.UriTemplate.Expand(template, new Dictionary<string, object> { ["path"] = path.Split('/') });
 
     /// <summary>
     /// Rewrites the agent_id query parameter to the un-prefixed value for backend routing.

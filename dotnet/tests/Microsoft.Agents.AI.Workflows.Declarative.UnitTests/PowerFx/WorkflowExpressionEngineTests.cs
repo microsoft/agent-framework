@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Immutable;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
 using Microsoft.Agents.AI.Workflows.Declarative.PowerFx;
@@ -373,6 +374,36 @@ public class WorkflowExpressionEngineTests : RecalcEngineTest
 
     #region IntExpression Tests
 
+    [Theory]
+    [InlineData("9223372036854775808")]
+    [InlineData("-9223372036854775809")]
+    public void IntExpressionGetValueForOutOfRangePreservesSensitivity(string value)
+    {
+        // Arrange
+        this.State.Set("Setting", FormulaValue.New(decimal.Parse(value, CultureInfo.InvariantCulture)),
+            VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        this.State.Bind();
+
+        // Act
+        EvaluationResult<long> result = this.State.Evaluator.GetValue(IntExpression.Expression("Env.Setting"));
+
+        // Assert
+        Assert.Equal(0, result.Value);
+        Assert.Equal(SensitivityLevel.Sensitive, result.Sensitivity);
+    }
+
+    [Theory]
+    [InlineData("9223372036854775808")]
+    [InlineData("-9223372036854775809")]
+    public void IntExpressionGetValueForNonSensitiveOutOfRangeStillThrows(string value)
+    {
+        // Arrange
+        IntExpression expression = IntExpression.Expression(value);
+
+        // Act & Assert
+        Assert.Throws<OverflowException>(() => this.State.Evaluator.GetValue(expression));
+    }
+
     [Fact]
     public void IntExpressionGetValueForNull() =>
         // Arrange, Act & Assert
@@ -454,6 +485,28 @@ public class WorkflowExpressionEngineTests : RecalcEngineTest
         this.EvaluateExpression(
             NumberExpression.Expression("31.1 + 2.2"),
             expectedValue: 33.3);
+
+    [Theory]
+    [InlineData("de-DE")]
+    [InlineData("fr-FR")]
+    public void NumberExpressionGetValueFormulaUsesInvariantCulture(string cultureName)
+    {
+        CultureInfo originalCulture = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = new CultureInfo(cultureName);
+            this.EvaluateExpression(
+                NumberExpression.Expression("Max(1, 2)"),
+                expectedValue: 2);
+            this.EvaluateExpression(
+                NumberExpression.Expression("31.1 + 2.2"),
+                expectedValue: 33.3);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+        }
+    }
 
     #endregion
 

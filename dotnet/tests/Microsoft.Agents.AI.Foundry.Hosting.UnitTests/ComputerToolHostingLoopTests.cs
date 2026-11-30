@@ -179,10 +179,8 @@ public sealed class ComputerToolHostingLoopTests
         });
 
         var services = new ServiceCollection();
-        services.AddSingleton<AgentSessionStore>(new InMemoryAgentSessionStore());
-        services.AddSingleton<AIAgent>(agent);
-        services.AddSingleton<HostedSessionIsolationKeyProvider>(new FakeHostedSessionIsolationKeyProvider());
-        return new AgentFrameworkResponseHandler(services.BuildServiceProvider(), NullLogger<AgentFrameworkResponseHandler>.Instance);
+        services.AddSingleton<AgentSessionStore>(new TestAgentSessionStore());
+        return new AgentFrameworkResponseHandler(services.BuildServiceProvider(), new FoundryHostedAgentSource(agent), NullLogger<AgentFrameworkResponseHandler>.Instance);
     }
 
     private static CreateResponse NewRequest(object[] input) =>

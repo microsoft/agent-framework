@@ -12,6 +12,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using A2A;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
+using Moq;
 
 namespace Microsoft.Agents.AI.A2A.UnitTests;
 
@@ -34,53 +36,23 @@ public sealed class A2AAgentTests : IDisposable
     }
 
     [Fact]
-    public void Constructor_WithAllParameters_InitializesPropertiesCorrectly()
-    {
-        // Arrange
-        const string TestId = "test-id";
-        const string TestName = "test-name";
-        const string TestDescription = "test-description";
-
-        // Act
-        var agent = new A2AAgent(this._a2aClient, TestId, TestName, TestDescription);
-
-        // Assert
-        Assert.Equal(TestId, agent.Id);
-        Assert.Equal(TestName, agent.Name);
-        Assert.Equal(TestDescription, agent.Description);
-    }
-
-    [Fact]
-    public void Constructor_WithNullA2AClient_ThrowsArgumentNullException() =>
-        // Act & Assert
-        Assert.Throws<ArgumentNullException>(() => new A2AAgent(null!));
-
-    [Fact]
     public void Constructor_WithIA2AClient_InitializesCorrectly()
     {
         // Arrange
         IA2AClient ia2aClient = this._a2aClient;
 
         // Act
-        var agent = new A2AAgent(ia2aClient, "ia2a-id", "IA2A Agent", "An agent from IA2AClient");
+        var agent = new A2AAgent(ia2aClient, new A2AAgentOptions
+        {
+            Id = "ia2a-id",
+            Name = "IA2A Agent",
+            Description = "An agent from IA2AClient"
+        });
 
         // Assert
         Assert.Equal("ia2a-id", agent.Id);
         Assert.Equal("IA2A Agent", agent.Name);
         Assert.Equal("An agent from IA2AClient", agent.Description);
-    }
-
-    [Fact]
-    public void Constructor_WithDefaultParameters_UsesBaseProperties()
-    {
-        // Act
-        var agent = new A2AAgent(this._a2aClient);
-
-        // Assert
-        Assert.NotNull(agent.Id);
-        Assert.NotEmpty(agent.Id);
-        Assert.Null(agent.Name);
-        Assert.Null(agent.Description);
     }
 
     [Fact]
@@ -126,10 +98,26 @@ public sealed class A2AAgentTests : IDisposable
         Assert.Equal("Original Description", agent.Description);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Constructor_WithoutOptions_UsesBaseProperties(bool explicitNull)
+    {
+        // Act
+        var agent = explicitNull
+            ? new A2AAgent(this._a2aClient, options: null)
+            : new A2AAgent(this._a2aClient);
+
+        // Assert
+        Assert.NotEmpty(agent.Id);
+        Assert.Null(agent.Name);
+        Assert.Null(agent.Description);
+    }
+
     [Fact]
-    public void Constructor_WithNullOptions_ThrowsArgumentNullException() =>
+    public void Constructor_WithoutOptions_NullA2AClient_ThrowsArgumentNullException() =>
         // Act & Assert
-        Assert.Throws<ArgumentNullException>(() => new A2AAgent(this._a2aClient, options: null!));
+        Assert.Throws<ArgumentNullException>(() => new A2AAgent(null!));
 
     [Fact]
     public void Constructor_WithEmptyOptions_UsesBaseProperties()
@@ -148,6 +136,62 @@ public sealed class A2AAgentTests : IDisposable
     public void Constructor_WithOptions_NullA2AClient_ThrowsArgumentNullException() =>
         // Act & Assert
         Assert.Throws<ArgumentNullException>(() => new A2AAgent(null!, new A2AAgentOptions()));
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RunAsync_DoesNotLogInvocationAsync(bool streaming, bool continuation)
+    {
+        // Arrange
+        var task = new AgentTask
+        {
+            Id = "task-123",
+            ContextId = "context-123",
+            Status = new() { State = TaskState.Completed }
+        };
+
+        this._handler.AgentTaskToReturn = task;
+        if (streaming)
+        {
+            this._handler.StreamingResponseToReturn = new StreamResponse { Task = task };
+        }
+        else
+        {
+            this._handler.ResponseToReturn = new SendMessageResponse { Task = task };
+        }
+
+        var logger = new Mock<ILogger>();
+        logger.Setup(l => l.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
+        var loggerFactory = new Mock<ILoggerFactory>();
+        loggerFactory.Setup(f => f.CreateLogger(It.IsAny<string>())).Returns(logger.Object);
+
+        var agent = new A2AAgent(this._a2aClient, new A2AAgentOptions { Id = "agent-123", Name = "Test agent" }, loggerFactory.Object);
+        ChatMessage[] messages = continuation ? [] : [new(ChatRole.User, "Hello")];
+        var options = continuation ? new AgentRunOptions { ContinuationToken = new A2AContinuationToken(task.Id) } : null;
+
+        // Act
+        if (streaming)
+        {
+            await foreach (var _ in agent.RunStreamingAsync(messages, options: options))
+            {
+                // Drain the stream to exercise the streaming path; output is not relevant to this logging assertion.
+            }
+        }
+        else
+        {
+            await agent.RunAsync(messages, options: options);
+        }
+
+        // Assert
+        logger.Verify(l => l.Log(
+            It.IsAny<LogLevel>(),
+            It.IsAny<EventId>(),
+            It.IsAny<It.IsAnyType>(),
+            It.IsAny<Exception?>(),
+            It.IsAny<Func<It.IsAnyType, Exception?, string>>()), Times.Never);
+    }
 
     [Theory]
     [InlineData(false, "empty messages")]
@@ -1354,6 +1398,71 @@ public sealed class A2AAgentTests : IDisposable
         var a2aSession = (A2AAgentSession)session;
         Assert.Equal(ContextId, a2aSession.ContextId);
         Assert.Equal(TaskId, a2aSession.TaskId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunStreamingAsync_WithContinuationToken_WhenSubscribeFallsBack_LogsSensitiveDetailsOnlyAtTraceAsync(bool traceEnabled)
+    {
+        // Arrange
+        const string AgentId = "private-agent-123";
+        const string AgentName = "Private agent";
+        const string TaskId = "private-task-123";
+        const string ErrorMessage = "Subscription failed for private task data.";
+
+        this._handler.StreamingErrorCodeToReturn = A2AErrorCode.UnsupportedOperation;
+        this._handler.StreamingErrorMessage = ErrorMessage;
+        this._handler.AgentTaskToReturn = new AgentTask
+        {
+            Id = TaskId,
+            ContextId = "ctx-completed",
+            Status = new() { State = TaskState.Completed }
+        };
+
+        var logger = new Mock<ILogger>();
+        logger.Setup(l => l.IsEnabled(LogLevel.Warning)).Returns(true);
+        logger.Setup(l => l.IsEnabled(LogLevel.Trace)).Returns(traceEnabled);
+        var loggerFactory = new Mock<ILoggerFactory>();
+        loggerFactory.Setup(f => f.CreateLogger(It.IsAny<string>())).Returns(logger.Object);
+
+        var agent = new A2AAgent(this._a2aClient, new A2AAgentOptions { Id = AgentId, Name = AgentName }, loggerFactory.Object);
+        var options = new AgentRunOptions { ContinuationToken = new A2AContinuationToken(TaskId) };
+
+        // Act
+        await foreach (var _ in agent.RunStreamingAsync([], null, options))
+        {
+            // Drain the stream to exercise fallback logging; output is not relevant to this assertion.
+        }
+
+        // Assert
+        logger.Verify(l => l.Log(
+            LogLevel.Warning,
+            It.IsAny<EventId>(),
+            It.Is<It.IsAnyType>((state, _) => string.Equals(state.ToString(), "Streaming continuation failed; fetching the task instead.", StringComparison.Ordinal)),
+            null,
+            It.IsAny<Func<It.IsAnyType, Exception?, string>>()), Times.Once);
+
+        logger.Verify(l => l.Log(
+            LogLevel.Trace,
+            It.IsAny<EventId>(),
+            It.IsAny<It.IsAnyType>(),
+            It.IsAny<Exception?>(),
+            It.IsAny<Func<It.IsAnyType, Exception?, string>>()), traceEnabled ? Times.Once() : Times.Never());
+
+        if (traceEnabled)
+        {
+            logger.Verify(l => l.Log(
+                LogLevel.Trace,
+                It.IsAny<EventId>(),
+                It.Is<It.IsAnyType>((state, _) =>
+                    state.ToString()!.Contains(AgentId, StringComparison.Ordinal) &&
+                    state.ToString()!.Contains(AgentName, StringComparison.Ordinal) &&
+                    state.ToString()!.Contains(TaskId, StringComparison.Ordinal) &&
+                    state.ToString()!.Contains(ErrorMessage, StringComparison.Ordinal)),
+                null,
+                It.IsAny<Func<It.IsAnyType, Exception?, string>>()), Times.Once);
+        }
     }
 
     [Fact]

@@ -55,10 +55,16 @@ internal sealed class DeclarativeWorkflowContext : IWorkflowContext
         {
             if (ManagedScopes.Contains(scopeName))
             {
+                scopeName = WorkflowFormulaState.GetScopeName(scopeName);
                 // Copy keys to array to avoid modifying collection during enumeration.
                 foreach (string key in this.State.Keys(scopeName).ToArray())
                 {
                     await this.UpdateStateAsync(key, UnassignedValue.Instance, scopeName, allowSystem: false, cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
+                foreach (string key in this.State.SensitivityKeys(scopeName).Except(this.State.Keys(scopeName)).ToArray())
+                {
+                    this.State.SetSensitivity(key, scopeName, SensitivityLevel.None);
+                    await this.QueueSensitivityUpdateAsync(key, scopeName, SensitivityLevel.None, cancellationToken).ConfigureAwait(false);
                 }
             }
             else

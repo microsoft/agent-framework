@@ -465,7 +465,7 @@ def test_parse_snapshot_contents_replaces_once_across_text_and_data_parts(
     a2a_agent: A2AAgent, *, data_first: bool
 ) -> None:
     from google.protobuf.json_format import ParseDict
-    from google.protobuf.struct_pb2 import Value  # ty: ignore[unresolved-import]
+    from google.protobuf.struct_pb2 import Value  # ty: ignore[missing-module-member]
 
     data_part = Part(data=ParseDict({"choice": "blue"}, Value()))
     parts = [data_part, Part(text=" selected")] if data_first else [Part(text="Selected "), data_part]
@@ -714,7 +714,7 @@ def test_prepare_message_for_a2a_a2a_session_context_id_takes_precedence() -> No
 def test_parse_contents_from_a2a_with_data_part() -> None:
     """Test conversion of A2A data Part."""
     from google.protobuf.json_format import ParseDict
-    from google.protobuf.struct_pb2 import Struct, Value  # ty: ignore[unresolved-import]
+    from google.protobuf.struct_pb2 import Struct, Value  # ty: ignore[missing-module-member]
 
     agent = A2AAgent(client=MagicMock(), http_client=None)
 
@@ -785,6 +785,19 @@ def test_parse_contents_from_a2a_with_hosted_file_uri() -> None:
     assert contents[0].type == "uri"
     assert contents[0].uri == "hosted://storage/document.pdf"
     assert contents[0].media_type == ""  # Converted None to empty string
+
+
+def test_parse_contents_from_a2a_raw_part_without_media_type_round_trips() -> None:
+    """A raw part without media_type becomes a valid data URI that can be sent back to an A2A agent."""
+
+    agent = A2AAgent(client=MagicMock(), http_client=None)
+
+    contents = agent._parse_contents_from_a2a([Part(raw=b"%PDF-1.7", filename="report.pdf")])  # noqa: SLF001
+
+    assert contents[0].type == "data"
+    assert contents[0].media_type == "application/octet-stream"
+    result = agent._prepare_message_for_a2a(Message(role="user", contents=contents))  # noqa: SLF001
+    assert result.parts[0].raw == b"%PDF-1.7"
 
 
 def test_auth_interceptor_parameter() -> None:

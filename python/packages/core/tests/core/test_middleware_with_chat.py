@@ -10,6 +10,8 @@ import pytest
 from agent_framework import (
     MESSAGE_INJECTION_PENDING_MESSAGES_STATE_KEY,
     Agent,
+    AgentResponse,
+    AgentResponseUpdate,
     AgentSession,
     ChatContext,
     ChatMiddleware,
@@ -21,6 +23,7 @@ from agent_framework import (
     FunctionTool,
     Message,
     MessageInjectionMiddleware,
+    MiddlewareTermination,
     ResponseStream,
     SupportsChatGetResponse,
     chat_middleware,
@@ -37,6 +40,45 @@ from .conftest import MockBaseChatClient
 class TestChatMiddleware:
     """Test cases for chat middleware functionality."""
 
+    async def test_agent_run_returns_chat_termination_result(self) -> None:
+        client = MockBaseChatClient()
+        expected = ChatResponse(messages=[Message(role="assistant", contents=["terminated response"])])
+
+        class TerminatingMiddleware(ChatMiddleware):
+            async def process(self, context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                raise MiddlewareTermination(result=expected)
+
+        agent = Agent(client=client, middleware=[TerminatingMiddleware()])
+        response = await agent.run("hi")
+
+        assert isinstance(response, AgentResponse)
+        assert response.text == "terminated response"
+        assert client.call_count == 0
+
+    async def test_agent_run_returns_chat_termination_stream(self) -> None:
+        client = MockBaseChatClient()
+
+        async def updates() -> AsyncIterable[ChatResponseUpdate]:
+            yield ChatResponseUpdate(contents=[Content.from_text("terminated chat stream")])
+
+        expected = ResponseStream(updates(), finalizer=ChatResponse.from_updates)
+
+        class TerminatingMiddleware(ChatMiddleware):
+            async def process(self, context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                raise MiddlewareTermination(result=expected)
+
+        agent = Agent(client=client, middleware=[TerminatingMiddleware()])
+        stream = agent.run("hi", stream=True)
+        streamed_updates = [update async for update in stream]
+        final_response = await stream.get_final_response()
+
+        # Agent.run also emits updates containing only response metadata.
+        assert [update.text for update in streamed_updates if update.contents] == ["terminated chat stream"]
+        assert all(isinstance(update, AgentResponseUpdate) for update in streamed_updates)
+        assert isinstance(final_response, AgentResponse)
+        assert final_response.text == "terminated chat stream"
+        assert client.call_count == 0
+
     async def test_class_based_chat_middleware(self, chat_client_base: SupportsChatGetResponse) -> None:
         """Test class-based chat middleware with ChatClient."""
         execution_order: list[str] = []
@@ -52,7 +94,7 @@ class TestChatMiddleware:
                 execution_order.append("chat_middleware_after")
 
         # Add middleware to chat client
-        chat_client_base.chat_middleware = [LoggingChatMiddleware()]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.chat_middleware = [LoggingChatMiddleware()]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Execute chat client directly
         messages = [Message(role="user", contents=["test message"])]
@@ -125,7 +167,7 @@ class TestChatMiddleware:
                 messages=[Message(role="assistant", contents=["MiddlewareTypes overridden response"])],
                 response_id="middleware-response-123",
             )
-            context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            context.terminate = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Add middleware to chat client
         chat_client_base.chat_middleware = [cast(ChatMiddlewareTypes, response_override_middleware)]
@@ -256,7 +298,7 @@ class TestChatMiddleware:
             def upper_case_update(update: ChatResponseUpdate) -> ChatResponseUpdate:
                 for content in update.contents:
                     if content.type == "text":
-                        content.text = content.text.upper()  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+                        content.text = content.text.upper()  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
                 return update
 
             context.stream_transform_hooks.append(upper_case_update)
@@ -274,7 +316,7 @@ class TestChatMiddleware:
 
         # Verify we got updates
         assert len(updates) > 0
-        assert all(update.text == update.text.upper() for update in updates)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert all(update.text == update.text.upper() for update in updates)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Verify middleware executed
         assert execution_order == ["streaming_before", "streaming_after"]
@@ -431,7 +473,7 @@ class TestChatMiddleware:
         messages = [Message(role="user", contents=["test message"])]
         response = await chat_client_base.get_response(  # type: ignore[call-overload, var-annotated]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
             messages,
-            options={"temperature": 0.7, "max_tokens": 100, "custom_param": "test_value"},  # type: ignore[typeddict-unknown-key]  # ty: ignore[invalid-key]
+            options={"temperature": 0.7, "max_tokens": 100, "custom_param": "test_value"},  # type: ignore[typeddict-unknown-key]  # ty: ignore[unknown-typed-dict-constructor-key]
         )
 
         # Verify response

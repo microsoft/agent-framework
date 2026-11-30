@@ -2262,7 +2262,7 @@ async def test_custom_run_loop_agent_nested_sub_agent_persists_inline() -> None:
 
             return _run()
 
-    class CustomLoopAgent(  # type: ignore[misc]  # ty: ignore[invalid-method-override]  # same shape as GitHubCopilotAgent
+    class CustomLoopAgent(  # type: ignore[misc]  # ty: ignore[incompatible-method-override]  # same shape as GitHubCopilotAgent
         AgentMiddlewareLayer, CustomLoopRawAgent
     ):
         pass

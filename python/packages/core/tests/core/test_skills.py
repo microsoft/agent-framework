@@ -78,7 +78,7 @@ class _NamedMockAgent(MockAgent):
 
 def _make_source_context(agent_name: str = "test-agent") -> SkillsSourceContext:
     """Build a :class:`SkillsSourceContext` for exercising skill sources in tests."""
-    return SkillsSourceContext(agent=_NamedMockAgent(agent_name))  # type: ignore[abstract]  # pyrefly: ignore[bad-instantiation]  # ty: ignore[call-non-callable]
+    return SkillsSourceContext(agent=_NamedMockAgent(agent_name))  # type: ignore[abstract]  # pyrefly: ignore[bad-instantiation]  # ty: ignore[abstract-class-instantiation]
 
 
 # Shared context for the common case where the agent/session are irrelevant.
@@ -121,7 +121,7 @@ async def _init_provider(provider: SkillsProvider) -> SkillsProvider:
     skills list itself is cached by the source pipeline (see
     ``CachingSkillsSource``); this helper just captures one built context.
     """
-    provider._test_context = await provider._create_context(_SOURCE_CTX)  # type: ignore[attr-defined]  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # ty: ignore[unresolved-attribute]
+    provider._test_context = await provider._create_context(_SOURCE_CTX)  # type: ignore[attr-defined]  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # ty: ignore[missing-attribute]
     return provider
 
 
@@ -2091,7 +2091,7 @@ class TestInlineSkill:
     def test_skill_is_abstract(self) -> None:
         """Skill base class cannot be instantiated directly."""
         with pytest.raises(TypeError):
-            Skill()  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+            Skill()  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     def test_inline_skill_is_skill(self) -> None:
         """InlineSkill is a subclass of Skill."""
@@ -2537,7 +2537,7 @@ class TestSkillsProviderCodeSkill:
         provider = SkillsProvider.from_paths(str(tmp_path), resource_extensions=(".json",))
         await _init_provider(provider)
         skill = _ctx(provider)[0]["my-skill"]
-        resource_names = [r.name for r in skill._resources]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        resource_names = [r.name for r in skill._resources]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert "references/data.json" in resource_names
         assert "references/notes.txt" not in resource_names
 
@@ -2581,6 +2581,86 @@ class TestFileBasedSkillParsing:
 # ---------------------------------------------------------------------------
 # Tests: _load_skill formatting
 # ---------------------------------------------------------------------------
+
+
+class TestFileSkillNameCollisions:
+    @pytest.mark.parametrize("kind", ["resource", "script"])
+    @pytest.mark.parametrize("names", [("readme.md", "README.md"), ("refs/one.md", "REFS/ONE.md")])
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_constructor_rejects_names_differing_only_by_case(
+        self, kind: str, names: tuple[str, str], reverse: bool
+    ) -> None:
+        names = (names[1], names[0]) if reverse else names
+        resources = [InlineSkillResource(name=name, content="data") for name in names]
+        scripts = [FileSkillScript(name=name, full_path=f"{_ABS}\\{name}") for name in names]
+        with pytest.raises(ValueError, match=f"{kind} names that differ only by case"):
+            FileSkill(
+                frontmatter=SkillFrontmatter(name="example", description="Example."),
+                content="Instructions.",
+                path=_ABS,
+                resources=resources if kind == "resource" else [],
+                scripts=scripts if kind == "script" else [],
+            )
+
+    async def test_resource_and_script_names_are_checked_separately(self) -> None:
+        resource = InlineSkillResource(name="run.py", content="data")
+        script = FileSkillScript(name="RUN.py", full_path=f"{_ABS}\\RUN.py")
+        skill = FileSkill(
+            frontmatter=SkillFrontmatter(name="example", description="Example."),
+            content="Instructions.",
+            path=_ABS,
+            resources=[resource],
+            scripts=[script],
+        )
+        assert await skill.get_resource("RUN.PY") is resource
+        assert await skill.get_script("run.py") is script
+
+    @pytest.mark.parametrize("names", [("\u03a3.md", "\u03c2.md"), ("stra\u00dfe.md", "strasse.md")])
+    async def test_unicode_names_with_distinct_lowercase_keys_remain_distinct(self, names: tuple[str, str]) -> None:
+        resources = [InlineSkillResource(name=name, content=name) for name in names]
+        scripts = [FileSkillScript(name=name, full_path=f"{_ABS}\\{name}") for name in names]
+        skill = FileSkill(
+            frontmatter=SkillFrontmatter(name="example", description="Example."),
+            content="Instructions.",
+            path=_ABS,
+            resources=resources,
+            scripts=scripts,
+        )
+
+        for resource, script in zip(resources, scripts):
+            assert await skill.get_resource(resource.name.lower()) is resource
+            assert await skill.get_script(script.name.lower()) is script
+
+    async def test_distinct_names_allow_case_insensitive_lookup(self) -> None:
+        names = ["readme.md", "refs/one.md", "REFS/two.md"]
+        resources = [InlineSkillResource(name=name, content=name) for name in names]
+        scripts = [FileSkillScript(name=name, full_path=f"{_ABS}\\{name}") for name in names]
+        skill = FileSkill(
+            frontmatter=SkillFrontmatter(name="example", description="Example."),
+            content="Instructions.",
+            path=_ABS,
+            resources=resources,
+            scripts=scripts,
+        )
+        for resource, script in zip(resources, scripts):
+            assert await skill.get_resource(resource.name.upper()) is resource
+            assert await skill.get_script(script.name.upper()) is script
+
+    async def test_filesystem_collision_skips_only_affected_skill(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _write_skill(tmp_path, "bad")
+        _write_skill(tmp_path, "good")
+        original = FileSkillsSource._discover_script_files
+
+        def discover_script_files(self: FileSkillsSource, skill_path: str, skill_name: str) -> list[str]:
+            return ["run.py", "RUN.py"] if skill_name == "bad" else original(self, skill_path, skill_name)
+
+        with patch.object(FileSkillsSource, "_discover_script_files", discover_script_files):
+            skills = await FileSkillsSource(tmp_path).get_skills(_SOURCE_CTX)
+
+        assert [skill.frontmatter.name for skill in skills] == ["good"]
+        assert "Skipping skill 'bad'" in caplog.text
 
 
 class TestLoadSkillFormatting:
@@ -2742,14 +2822,14 @@ class TestFileSkillsSourceSearchDepthAndFilters:
         # depth=1: only root
         source1 = FileSkillsSource(str(tmp_path), search_depth=1)
         skills1 = await source1.get_skills(_SOURCE_CTX)
-        names1 = [r.name for r in skills1[0]._resources]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        names1 = [r.name for r in skills1[0]._resources]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert "root.md" in names1
         assert "a/level1.md" not in names1
 
         # depth=2 (default): root + one level
         source2 = FileSkillsSource(str(tmp_path))
         skills2 = await source2.get_skills(_SOURCE_CTX)
-        names2 = [r.name for r in skills2[0]._resources]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        names2 = [r.name for r in skills2[0]._resources]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert "root.md" in names2
         assert "a/level1.md" in names2
         assert "a/b/level2.md" not in names2
@@ -2757,7 +2837,7 @@ class TestFileSkillsSourceSearchDepthAndFilters:
         # depth=3: finds all
         source3 = FileSkillsSource(str(tmp_path), search_depth=3)
         skills3 = await source3.get_skills(_SOURCE_CTX)
-        names3 = [r.name for r in skills3[0]._resources]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        names3 = [r.name for r in skills3[0]._resources]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert "a/b/level2.md" in names3
 
     async def test_resource_filter_excludes_files(self, tmp_path: Path) -> None:
@@ -2777,7 +2857,7 @@ class TestFileSkillsSourceSearchDepthAndFilters:
             resource_filter=lambda name, path: "secret" not in path,
         )
         skills = await source.get_skills(_SOURCE_CTX)
-        resource_names = [r.name for r in skills[0]._resources]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        resource_names = [r.name for r in skills[0]._resources]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert "references/keep.md" in resource_names
         assert "references/secret.md" not in resource_names
 
@@ -2797,7 +2877,7 @@ class TestFileSkillsSourceSearchDepthAndFilters:
             script_filter=lambda name, path: not path.startswith("test_"),
         )
         skills = await source.get_skills(_SOURCE_CTX)
-        script_names = [s.name for s in skills[0]._scripts]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        script_names = [s.name for s in skills[0]._scripts]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert "run.py" in script_names
         assert "test_run.py" not in script_names
 
@@ -2817,7 +2897,7 @@ class TestFileSkillsSourceSearchDepthAndFilters:
         provider = SkillsProvider.from_paths(str(tmp_path), search_depth=1)
         await _init_provider(provider)
         skill = _ctx(provider)[0]["my-skill"]
-        resource_names = [r.name for r in skill._resources]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        resource_names = [r.name for r in skill._resources]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert "root.md" in resource_names
         assert "sub/nested.md" not in resource_names
 
@@ -2838,7 +2918,7 @@ class TestFileSkillsSourceSearchDepthAndFilters:
         )
         await _init_provider(provider)
         skill = _ctx(provider)[0]["my-skill"]
-        resource_names = [r.name for r in skill._resources]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        resource_names = [r.name for r in skill._resources]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert "keep.md" in resource_names
         assert "drop.md" not in resource_names
 
@@ -2868,8 +2948,8 @@ class TestFileSkillsSourceSearchDepthAndFilters:
         assert "child-skill" not in skills_dict
 
         # The parent absorbs the nested directory's resources and scripts.
-        parent_resources = [r.name for r in skills_dict["parent-skill"]._resources]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        parent_scripts = [s.name for s in skills_dict["parent-skill"]._scripts]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        parent_resources = [r.name for r in skills_dict["parent-skill"]._resources]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        parent_scripts = [s.name for s in skills_dict["parent-skill"]._scripts]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert "parent-resource.md" in parent_resources
         assert "child-skill/child-resource.md" in parent_resources
         assert "child-skill/child-script.py" in parent_scripts
@@ -6327,10 +6407,10 @@ class TestFileScriptDiscovery:
 
         skills = await _discover_file_skills_for_test(str(tmp_path))
         script = skills["my-skill"]._scripts[0]
-        assert script.full_path is not None  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert os.path.isabs(script.full_path)  # type: ignore[attr-defined]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[unresolved-attribute]
+        assert script.full_path is not None  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert os.path.isabs(script.full_path)  # type: ignore[attr-defined]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[missing-attribute]
         expected = str(Path(str(skill_dir), "scripts", "generate.py"))
-        assert script.full_path == expected  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert script.full_path == expected  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def test_scripts_not_discovered_recursively(self, tmp_path: Path) -> None:
         """Scripts inside subdirectories of scripts/ are NOT discovered (non-recursive)."""
@@ -6412,7 +6492,7 @@ class TestCustomScriptExtensions:
         )
         await _init_provider(provider)
         skill = _ctx(provider)[0]["my-skill"]
-        script_names = [s.name for s in skill._scripts]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        script_names = [s.name for s in skill._scripts]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert "scripts/run.sh" in script_names
         assert "scripts/analyze.py" not in script_names
 
@@ -6436,7 +6516,7 @@ class TestCustomScriptExtensions:
         )
         await _init_provider(provider)
         skill = _ctx(provider)[0]["my-skill"]
-        script_names = [s.name for s in skill._scripts]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        script_names = [s.name for s in skill._scripts]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert "scripts/analyze.py" in script_names
         assert "scripts/run.sh" in script_names
         assert "scripts/notes.txt" not in script_names
@@ -7575,7 +7655,7 @@ class TestLoadSkillsMerging:
         result = await source.get_skills(_SOURCE_CTX)
         skills_by_name = {s.frontmatter.name: s for s in result}
         assert "my-skill" in skills_by_name
-        assert skills_by_name["my-skill"].path is not None  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]  # file-based skill has path set
+        assert skills_by_name["my-skill"].path is not None  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]  # file-based skill has path set
 
 
 # ---------------------------------------------------------------------------
@@ -7599,7 +7679,7 @@ class TestSkillsSource:
         skills = await source.get_skills(_SOURCE_CTX)
         assert len(skills) == 1
         assert skills[0].frontmatter.name == "my-skill"
-        assert skills[0].path is not None  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert skills[0].path is not None  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def test_file_skills_source_with_extensions(self, tmp_path: Path) -> None:
         """FileSkillsSource resource_extensions controls extension filtering."""
@@ -7617,7 +7697,7 @@ class TestSkillsSource:
         source = FileSkillsSource(str(tmp_path), resource_extensions=(".json",))
         skills = await source.get_skills(_SOURCE_CTX)
         assert len(skills) == 1
-        resource_names = [r.name for r in skills[0]._resources]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        resource_names = [r.name for r in skills[0]._resources]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert "references/data.json" in resource_names
         assert "references/data.csv" not in resource_names
 
@@ -7861,7 +7941,7 @@ class TestSkillsSourceContext:
 
     async def test_context_exposes_agent_and_session(self) -> None:
         """SkillsSourceContext carries the agent and optional session."""
-        agent = _NamedMockAgent()  # type: ignore[abstract]  # pyrefly: ignore[bad-instantiation]  # ty: ignore[call-non-callable]
+        agent = _NamedMockAgent()  # type: ignore[abstract]  # pyrefly: ignore[bad-instantiation]  # ty: ignore[abstract-class-instantiation]
         ctx = SkillsSourceContext(agent=agent)
         assert ctx.agent is agent
         assert ctx.session is None
