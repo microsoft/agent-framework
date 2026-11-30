@@ -43,6 +43,7 @@ from ._shared import (
     ExtraFieldsPolicy,
     ParsedHostedAgentRequest,
     StoreProvider,
+    _InputParserFailure,
     accepts_run_options,
     apply_extra_fields_policy,
     is_agent,
@@ -286,6 +287,12 @@ class InvocationsHostServer(InvocationAgentServerHost):
         try:
             parsed = await self._parse(request)
             options = deepcopy(dict(parsed.options))
+        except _InputParserFailure as exc:
+            logger.error(
+                "Invocations input parser failed (error_type=%s).",
+                type(exc.__cause__).__name__ if exc.__cause__ is not None else "unknown",
+            )
+            return JSONResponse({"error": "Failed to prepare invocation request."}, status_code=500)
         except (TypeError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except Exception:

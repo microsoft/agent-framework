@@ -2009,7 +2009,7 @@ class TestAgentSessionPersistence:
         first = await _post(server, input_text="first")
         second = await _post(server, input_text="second", previous_response_id=first.json()["id"])
 
-        assert second.json()["status"] == "completed"
+        assert second.json()["status"] == "completed", second.json()
         assert [[message.text for message in call] for call in client.calls] == [
             ["first"],
             ["first", "recorded", "second"],
@@ -2321,9 +2321,38 @@ class TestAgentSessionPersistence:
 
         assert second.json()["status"] == "completed"
         texts = [message.text for message in client.calls[1]]
-        # AgentServer history stores the caller's request input, not the parsed turn messages.
-        assert texts[0] == "first"
-        assert texts[-1] == "parsed: second"
+        assert texts == ["parsed: first", "recorded", "parsed: second"]
+
+    async def test_parse_input_history_rejects_a_capped_partial_input_group(self) -> None:
+        client = _RecordingHistoryClient()
+
+        def parse_turn(_request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest(
+                messages=[Message("user", ["parsed first"]), Message("user", ["parsed second"])]
+            )
+
+        server = _make_server(
+            Agent(client=client),
+            max_history_items=2,
+            parse_input=parse_turn,
+        )
+        first = await _post_json(
+            server,
+            {
+                "input": [
+                    {"role": "user", "content": "first"},
+                    {"role": "user", "content": "second"},
+                ],
+                "model": "test-model",
+            },
+        )
+        response = await _post_json(
+            server,
+            {"input": "next", "model": "test-model", "previous_response_id": first.json()["id"]},
+        )
+
+        assert response.json()["status"] == "failed"
+        assert "only partially present" in response.json()["error"]["message"]
 
     @pytest.mark.parametrize(
         ("turn", "payload", "error"),
@@ -2437,6 +2466,43 @@ class TestAgentSessionPersistence:
         assert "Only a RawAgent accepts run options" in response.json()["error"]["message"]
         assert agent.calls == []
 
+    async def test_parse_input_options_forwarded_to_custom_agent_that_accepts_options(self) -> None:
+        class OptionsAgent(_StrictCustomAgent):
+            def __init__(self) -> None:
+                super().__init__()
+                self.options_seen: dict[str, Any] | None = None
+
+            def run(
+                self,
+                messages: Any = None,
+                *,
+                stream: bool = False,
+                session: AgentSession | None = None,
+                options: Mapping[str, Any] | None = None,
+                function_invocation_kwargs: Mapping[str, Any] | None = None,
+                client_kwargs: Mapping[str, Any] | None = None,
+            ) -> ResponseStream[AgentResponseUpdate, AgentResponse]:
+                self.options_seen = dict(options or {})
+                return super().run(
+                    messages,
+                    stream=stream,
+                    session=session,
+                    function_invocation_kwargs=function_invocation_kwargs,
+                    client_kwargs=client_kwargs,
+                )
+
+        agent = OptionsAgent()
+        server = _make_server(
+            agent,
+            history_source="agent_managed",
+            parse_input=lambda _request: ParsedHostedAgentRequest(messages="hello", options={"temperature": 0.8}),
+        )
+        response = await _post_json(server, {"input": "hello"})
+
+        assert response.json()["status"] == "completed"
+        assert agent.options_seen == {"temperature": 0.8}
+        assert agent.calls[0][-1].text == "hello"
+
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("extra", [{"new": "testing"}, {"temperature": 0.8}, {"extra_body": {"new": "testing"}}])
     @pytest.mark.parametrize("prefix", ["", "v1/"])
@@ -2455,6 +2521,17 @@ class TestAgentSessionPersistence:
         assert response.json()["error"]["type"] == "invalid_request_error"
         assert "Supply parse_input" in response.json()["error"]["message"]
         assert ("temperature" if "temperature" in extra else "new") in response.json()["error"]["message"]
+        assert agent.calls == []
+
+    async def test_extra_fields_error_policy_handles_root_path(self) -> None:
+        agent = _StrictCustomAgent()
+        server = _make_server(agent, history_source="agent_managed", extra_fields="error")
+        transport = httpx.ASGITransport(app=server, root_path="/")
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post("/responses", json={"input": "hello", "temperature": 0.8})
+
+        assert response.status_code == 400
+        assert "temperature" in response.json()["error"]["message"]
         assert agent.calls == []
 
     @pytest.mark.parametrize("stream", [False, True])
@@ -8622,7 +8699,11 @@ class TestFunctionApprovalRoundTrip:
             ]
         )
         agent.create_session.side_effect = lambda: approval_session(request_content)
-        server = _make_server(agent, session_store=SessionStore())
+        server = _make_server(
+            agent,
+            session_store=SessionStore(),
+            parse_input=lambda _request: ParsedHostedAgentRequest(messages="parsed by custom parser"),
+        )
 
         first = await _post(server, stream=False)
         assert first.status_code == 200
@@ -8645,7 +8726,7 @@ class TestFunctionApprovalRoundTrip:
             "stream": False,
         }
         second = await _post_json(server, second_payload)
-        assert second.status_code == 200
+        assert second.status_code == 200, second.json()
 
         # The agent's second invocation must have received a
         # function_approval_response content carrying the original function_call.

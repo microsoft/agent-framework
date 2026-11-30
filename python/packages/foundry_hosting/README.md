@@ -44,6 +44,10 @@ Agent input handling is unified across `ResponsesHostServer` and `InvocationsHos
   applies to keys nested in `extra_body`. Protocol schema and value validation still apply to accepted fields.
 - The default Invocations body is `{"messages": ..., "stream": false}`; `message` is renamed to `messages` and the
   `options` key is no longer consumed.
+- With a custom `parse_input` and `history_source="host_managed"`, later turns replay the parsed messages instead of
+  the original request items. A conversation created before parsed-history tracking was added fails closed when a
+  custom parser is used; start a new conversation to continue. If `max_history_items` truncates part of a multi-item
+  input turn, the host also fails closed; increase the limit or start a new conversation.
 
 Agent history/background source literals also change without aliases:
 

@@ -95,6 +95,7 @@ from azure.ai.agentserver.responses.streaming._builders import (
     TextContentBuilder,
 )
 
+from ._shared import _InputParserFailure
 from ._toolbox import _is_allowed_oauth_consent_link  # pyright: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)
@@ -141,6 +142,8 @@ def _log_response_failure(  # pyright: ignore[reportUnusedFunction]
 ) -> None:
     """Log a correlated hosted response failure under the sensitive-data policy."""
     diagnostic_exception = exc.error if isinstance(exc, _PublicResponseFailure) else exc
+    if isinstance(diagnostic_exception, _InputParserFailure) and diagnostic_exception.__cause__ is not None:
+        diagnostic_exception = diagnostic_exception.__cause__
     if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
         logger.error(
             "Hosted Responses failure (phase=%s, response_id=%s, error_type=%s).",

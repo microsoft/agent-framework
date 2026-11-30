@@ -910,7 +910,8 @@ class TestParsedRequests:
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
         assert response.status_code == 500
         assert json.loads(bytes(response.body)) == {"error": "Failed to prepare invocation request."}
-        assert "internal parser secret" in caplog.text
+        assert "internal parser secret" not in caplog.text
+        assert "error_type=RuntimeError" in caplog.text
 
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("policy", ["ignore", "warn", "error"])

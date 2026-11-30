@@ -213,12 +213,24 @@ class ParsedHostedAgentRequest:
             raise TypeError("ParsedHostedAgentRequest.background must be a boolean or None.")
 
 
+class _InputParserFailure(Exception):
+    """A developer parser failed before returning a hosted request."""
+
+
 async def parse_agent_turn(
     parser: Callable[[RequestT], ParsedHostedAgentRequest | Awaitable[ParsedHostedAgentRequest]], request: RequestT
 ) -> ParsedHostedAgentRequest:
-    """Run a sync or async developer parser and validate its result type."""
-    result = parser(request)
-    parsed = await result if inspect.isawaitable(result) else result
+    """Run a sync or async developer parser and validate its result type.
+
+    Raises:
+        TypeError: If the parser returns a value other than ParsedHostedAgentRequest.
+        _InputParserFailure: If the developer parser raises an exception.
+    """
+    try:
+        result = parser(request)
+        parsed = await result if inspect.isawaitable(result) else result
+    except Exception as exc:
+        raise _InputParserFailure("parse_input raised an exception.") from exc
     if not isinstance(parsed, ParsedHostedAgentRequest):
         raise TypeError("parse_input must return ParsedHostedAgentRequest.")
     return parsed
@@ -226,8 +238,10 @@ async def parse_agent_turn(
 
 def apply_extra_fields_policy(policy: ExtraFieldsPolicy, fields: Iterable[str], *, protocol: str) -> None:
     """Warn about, silently ignore, or reject request fields that the default parser does not consume."""
+    if policy == "ignore":
+        return
     names = sorted(set(fields))
-    if not names or policy == "ignore":
+    if not names:
         return
     message = f"These {protocol} request fields are not allowed by the default input parser: {', '.join(names)}."
     if policy == "error":

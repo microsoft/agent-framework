@@ -8,6 +8,7 @@ import asyncio
 import inspect
 import json
 import logging
+import secrets
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -15,6 +16,7 @@ from collections.abc import (
     Callable,
     Generator,
     Mapping,
+    MutableMapping,
     Sequence,
 )
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing, suppress
@@ -53,6 +55,7 @@ from azure.ai.agentserver.responses.hosting import ResponsesAgentServerHost
 from azure.ai.agentserver.responses.models import (
     CreateResponse,
     OAuthConsentRequestOutputItem,
+    OutputItem,
     ResponseStreamEvent,
 )
 from azure.ai.agentserver.responses.streaming._checkpoint import ResponseCheckpointEvent
@@ -93,6 +96,8 @@ from ._shared import (
     ResponsesRequest,
     StoreProvider,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
+    _InputParserFailure,
+    accepts_run_options,
     apply_extra_fields_policy,
     is_agent,
     parse_agent_turn,
@@ -113,6 +118,8 @@ logger = logging.getLogger(__name__)
 
 
 _HOSTED_RESPONSES_HISTORY_SOURCE_ID = "_foundry_responses_history"
+_HOSTED_PARSED_INPUTS_KEY = "_foundry_parsed_responses_inputs"
+_NATIVE_APPROVAL_CONTENT_TYPES = frozenset({"function_approval_request", "function_approval_response"})
 _MAX_DEFERRED_APPROVAL_UPDATES = 4096
 _MAX_DEFERRED_APPROVAL_BYTES = 4 * 1024 * 1024
 
@@ -225,6 +232,169 @@ def _initialize_agent_history(agent: SupportsAgentRun, configuration: _AgentConf
         for provider in cast(Sequence[ContextProvider], agent.context_providers)
     ):
         agent.context_providers.append(InMemoryHistoryProvider(source_id=_HOSTED_RESPONSES_HISTORY_SOURCE_ID))
+
+
+def _record_parsed_input_history(
+    input_items: Sequence[OutputItem], response_id: str, messages: Sequence[Message], state: MutableMapping[str, Any]
+) -> None:
+    """Associate parsed messages with the IDs of this turn's persisted input items."""
+    if not input_items:
+        if messages:
+            raise _PublicResponseFailure(
+                ValueError(
+                    "Host-managed history cannot retain parsed messages without a stored Responses input item. "
+                    "Supply an input item or use history_source='agent_managed'."
+                )
+            )
+        return
+
+    raw_history = state.get(_HOSTED_PARSED_INPUTS_KEY, {})
+    if not isinstance(raw_history, Mapping) or any(not isinstance(key, str) for key in raw_history):
+        raise _PublicResponseFailure(ValueError("Stored parsed Responses history state is invalid."))
+    parsed_history = dict(raw_history)
+    group_id = secrets.token_urlsafe(18)
+    serialized_messages = [message.to_dict() for message in messages]
+    for index, input_item in enumerate(input_items):
+        item_id = input_item.get("id")
+        if not isinstance(item_id, str) or not item_id:
+            raise _PublicResponseFailure(ValueError("A persisted Responses input item has no item ID."))
+        marker: dict[str, Any] = {
+            "group_id": group_id,
+            "response_id": response_id,
+            "index": index,
+            "count": len(input_items),
+        }
+        if index == 0:
+            marker["messages"] = serialized_messages
+        parsed_history[item_id] = marker
+    state[_HOSTED_PARSED_INPUTS_KEY] = parsed_history
+
+
+async def _load_persisted_response_input_items(
+    context: ResponseContext, current_input_item_count: int
+) -> list[OutputItem]:
+    """Read the exact item IDs already assigned to this response by AgentServer."""
+    provider = context._provider  # pyright: ignore[reportPrivateUsage]
+    if provider is None:
+        raise _PublicResponseFailure(ValueError("Parsed host-managed history requires a response storage provider."))
+
+    items: list[OutputItem] = []
+    after: str | None = None
+    while True:
+        page = await provider.get_input_items(
+            context.response_id,
+            limit=100,
+            ascending=True,
+            after=after,
+            context=context.platform_context,
+        )
+        items.extend(page)
+        if len(page) < 100:
+            if len(items) < current_input_item_count:
+                raise _PublicResponseFailure(ValueError("Stored Responses input items are incomplete."))
+            return items[-current_input_item_count:] if current_input_item_count else []
+        next_after = page[-1].get("id")
+        if not isinstance(next_after, str) or not next_after or next_after == after:
+            raise _PublicResponseFailure(ValueError("Stored Responses input-item pagination is invalid."))
+        after = next_after
+
+
+async def _history_items_to_messages(
+    history: Sequence[OutputItem], parsed_input_history: Mapping[str, Any], *, custom_parser_enabled: bool
+) -> list[Message]:
+    """Restore parsed inputs while keeping unparsed historical inputs from leaking into model history."""
+    grouped_markers: dict[str, list[tuple[str, int, int, Mapping[str, Any]]]] = {}
+    for item in history:
+        item_id = item.get("id")
+        marker = parsed_input_history.get(item_id) if isinstance(item_id, str) else None
+        if marker is None:
+            if custom_parser_enabled and item.get("type") == "message" and item.get("role") == "user":
+                raise _PublicResponseFailure(
+                    ValueError(
+                        "Host-managed history contains an input from before parsed-history tracking. "
+                        "Start a new conversation to avoid replaying the original input."
+                    )
+                )
+            continue
+        if not isinstance(marker, Mapping):
+            raise _PublicResponseFailure(ValueError("Stored parsed Responses history is invalid."))
+
+        group_id = marker.get("group_id")
+        response_id = marker.get("response_id")
+        index = marker.get("index")
+        count = marker.get("count")
+        if (
+            not isinstance(group_id, str)
+            or not group_id
+            or not isinstance(response_id, str)
+            or not response_id
+            or type(index) is not int
+            or type(count) is not int
+            or count <= 0
+            or index < 0
+            or index >= count
+        ):
+            raise _PublicResponseFailure(ValueError("Stored parsed Responses history is invalid."))
+        grouped_markers.setdefault(group_id, []).append((item_id, index, count, marker))
+
+    parsed_groups: dict[str, list[Message]] = {}
+    for group_id, entries in grouped_markers.items():
+        count = entries[0][2]
+        indices = [index for _, index, entry_count, _ in entries if entry_count == count]
+        if len(indices) != count or sorted(indices) != list(range(count)) or len(indices) != len(entries):
+            raise _PublicResponseFailure(
+                ValueError(
+                    "A parsed input turn is only partially present in host-managed history. "
+                    "Increase max_history_items or start a new conversation."
+                )
+            )
+        first_marker = next(marker for _, index, _, marker in entries if index == 0)
+        raw_messages = first_marker.get("messages")
+        if not isinstance(raw_messages, list) or any(
+            not isinstance(message, (Mapping, Message)) for message in raw_messages
+        ):
+            raise _PublicResponseFailure(ValueError("Stored parsed Responses history is incomplete."))
+        try:
+            parsed_groups[group_id] = [
+                message if isinstance(message, Message) else Message.from_dict(dict(message))
+                for message in raw_messages
+            ]
+        except (TypeError, ValueError) as exc:
+            raise _PublicResponseFailure(ValueError("Stored parsed Responses history is invalid.")) from exc
+
+    messages: list[Message] = []
+    restored_groups: set[str] = set()
+    for item in history:
+        item_id = item.get("id")
+        marker = parsed_input_history.get(item_id) if isinstance(item_id, str) else None
+        if isinstance(marker, Mapping):
+            group_id = cast(str, marker["group_id"])
+            if group_id not in restored_groups:
+                messages.extend(parsed_groups[group_id])
+                restored_groups.add(group_id)
+            continue
+        messages.extend(await _output_items_to_messages((item,)))
+    return messages
+
+
+def _without_native_approval_controls(messages: Sequence[Message]) -> list[Message]:
+    """Remove parser-supplied approval controls; the host restores them from the original request."""
+    application_messages: list[Message] = []
+    for message in messages:
+        contents = [content for content in message.contents if content.type not in _NATIVE_APPROVAL_CONTENT_TYPES]
+        if contents:
+            application_messages.append(Message(role=message.role, contents=contents))
+    return application_messages
+
+
+def _native_approval_controls(messages: Sequence[Message]) -> list[Message]:
+    """Keep only approval controls converted and bound by the host."""
+    controls: list[Message] = []
+    for message in messages:
+        contents = [content for content in message.contents if content.type in _NATIVE_APPROVAL_CONTENT_TYPES]
+        if contents:
+            controls.append(Message(role=message.role, contents=contents))
+    return controls
 
 
 class ResponsesHostServer(ResponsesAgentServerHost):
@@ -445,7 +615,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
 
     async def _validate_extra_fields_request(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         """Reject unused fields before the SDK creates a response or starts streaming."""
-        path = request.scope["path"].removeprefix(request.scope.get("root_path", ""))
+        path = request.scope["path"]
+        root_path = request.scope.get("root_path", "").rstrip("/")
+        if root_path and not root_path.startswith("/"):
+            root_path = f"/{root_path}"
+        if root_path and (path == root_path or path.startswith(f"{root_path}/")):
+            path = path[len(root_path) :] or "/"
         if request.method == "POST" and path == self._create_response_path:
             try:
                 payload = await request.json()
@@ -499,11 +674,20 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         self, request: CreateResponse, hosted_request: ResponsesRequest
     ) -> ParsedHostedAgentRequest | None:
         """Apply the custom parser contract, or the default parser's extra-field policy."""
-        try:
-            if self._parse_input is None:
+        if self._parse_input is None:
+            try:
                 apply_extra_fields_policy(self._extra_fields, response_extra_fields(request), protocol="Responses")
-                return None
+            except (TypeError, ValueError) as exc:
+                raise _PublicResponseFailure(exc) from None
+            return None
+
+        try:
             turn = await parse_agent_turn(self._parse_input, hosted_request)
+        except _InputParserFailure:
+            raise
+        except (TypeError, ValueError) as exc:
+            raise _PublicResponseFailure(exc) from None
+        try:
             for name in ("stream", "background"):
                 requested = request.get(name) is True
                 parsed = getattr(turn, name)
@@ -513,9 +697,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                         f"the Responses request {name}={requested}."
                     )
             validate_run_options(turn.options)
-            return turn
         except (TypeError, ValueError) as exc:
             raise _PublicResponseFailure(exc) from None
+        return turn
 
     async def _handle_response(
         self,
@@ -784,6 +968,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         session: AgentSession | Awaitable[AgentSession] | None = None,
         configuration: _AgentConfiguration | None = None,
         input_messages: list[Message] | None = None,
+        stored: bool = True,
     ) -> list[Message]:
         """Load the request's input and prior history concurrently, assembled for the run.
 
@@ -804,9 +989,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             configuration.agent_server_history if configuration is not None else self._uses_agent_server_history
         )
 
-        async def _load_input() -> list[Message]:
-            if input_messages is not None:
-                return input_messages
+        async def _load_input() -> tuple[list[Message], int, list[Message] | None]:
             input_items = await context.get_input_items()
             resolved_session = await session if inspect.isawaitable(session) else session
             wire_ids: list[str] = []
@@ -827,23 +1010,30 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     if item is None or item["type"] != "mcp_approval_request" or item["id"] != wire_id:
                         raise _PublicResponseFailure(ValueError(f"No native pending approval matches {wire_id!r}."))
                     approval_ids[wire_id] = _native_approval_id(cast(Mapping[str, Any], item), session=resolved_session)
-            return await _items_to_messages(
+            original_messages = await _items_to_messages(
                 input_items,
                 session=resolved_session,
                 approval_ids=approval_ids,
                 include_hosted_approval_requests=uses_agent_server_history,
             )
+            if input_messages is None:
+                return original_messages, len(input_items), None
 
-        async def _load_history() -> list[Message]:
+            native_controls = _native_approval_controls(original_messages)
+            parsed_application_messages = _without_native_approval_controls(input_messages)
+            return [*native_controls, *parsed_application_messages], len(input_items), parsed_application_messages
+
+        async def _load_history() -> Sequence[OutputItem]:
             if not uses_agent_server_history:
-                return []
-            history = await context.get_history()
-            return await _output_items_to_messages(history)
+                return ()
+            return await context.get_history()
 
         input_task = asyncio.ensure_future(_load_input())
         history_task = asyncio.ensure_future(_load_history())
         try:
-            loaded_input, history_messages = await asyncio.gather(input_task, history_task)
+            (loaded_input, current_input_item_count, parsed_application_messages), history_items = await asyncio.gather(
+                input_task, history_task
+            )
         except BaseException:
             # gather surfaces the first failure without cancelling the sibling, and a
             # cancellation of this coroutine must not leave either read running. Cancel
@@ -852,6 +1042,24 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             history_task.cancel()
             await asyncio.gather(input_task, history_task, return_exceptions=True)
             raise
+        resolved_session = await session if inspect.isawaitable(session) else session
+        state = resolved_session.state if resolved_session is not None else {}
+        raw_parsed_history = state.get(_HOSTED_PARSED_INPUTS_KEY, {})
+        if not isinstance(raw_parsed_history, Mapping) or any(not isinstance(key, str) for key in raw_parsed_history):
+            raise _PublicResponseFailure(ValueError("Stored parsed Responses history state is invalid."))
+        parsed_history = dict(raw_parsed_history)
+        history_messages = await _history_items_to_messages(
+            history_items, parsed_history, custom_parser_enabled=self._parse_input is not None
+        )
+        history_item_ids = {item["id"] for item in history_items if isinstance(item.get("id"), str)}
+        parsed_history = {item_id: marker for item_id, marker in parsed_history.items() if item_id in history_item_ids}
+        if parsed_history or _HOSTED_PARSED_INPUTS_KEY in state:
+            state[_HOSTED_PARSED_INPUTS_KEY] = parsed_history
+        if parsed_application_messages is not None and uses_agent_server_history and stored:
+            if resolved_session is None:
+                raise _PublicResponseFailure(ValueError("Parsed host-managed history requires a stored session."))
+            persisted_input_items = await _load_persisted_response_input_items(context, current_input_item_count)
+            _record_parsed_input_history(persisted_input_items, context.response_id, parsed_application_messages, state)
         return [*history_messages, *loaded_input]
 
     async def _handle_inner_agent(
@@ -964,6 +1172,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     session=session_ready,
                     configuration=configuration,
                     input_messages=None if turn is None else normalize_messages(turn.messages),
+                    stored=stored,
                 )
             )
             session = (
@@ -1091,7 +1300,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             ):
                 chat_options["store"] = False
 
-            if isinstance(agent, RawAgent):
+            if isinstance(agent, RawAgent) or (are_options_set and accepts_run_options(agent)):
                 run_kwargs["options"] = chat_options
             elif are_options_set:
                 raise _PublicResponseFailure(TypeError("Only a RawAgent accepts run options returned by parse_input."))
