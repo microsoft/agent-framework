@@ -181,16 +181,16 @@ def _interrupt_after_workflow_event(
     event_type: str = "superstep_completed",
     signal: asyncio.Event | None = None,
     failure: BaseException | None = None,
-) -> Callable[[Any], Awaitable[Any]]:
+) -> Callable[[_SignalledIterator[WorkflowEvent[Any]]], Awaitable[WorkflowEvent[Any]]]:
     original = _SignalledIterator.__anext__
     armed = False
 
-    async def next_event(iterator: Any) -> Any:
+    async def next_event(iterator: _SignalledIterator[WorkflowEvent[Any]]) -> WorkflowEvent[Any]:
         nonlocal armed
         if armed and failure is not None:
             raise failure
-        event = await original(iterator)
-        if isinstance(event, WorkflowEvent) and event.type == event_type:
+        event: WorkflowEvent[Any] = await original(iterator)
+        if event.type == event_type:
             armed = True
             if signal is not None:
                 signal.set()
