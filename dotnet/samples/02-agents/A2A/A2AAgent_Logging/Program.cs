@@ -15,7 +15,8 @@ using var loggerFactory = LoggerFactory.Create(builder =>
 });
 
 A2ACardResolver agentCardResolver = new(new Uri(a2aAgentHost));
-AIAgent a2aAgent = await agentCardResolver.GetAIAgentAsync(loggerFactory: loggerFactory);
+// Only allow the agent card to point to the same host we fetched it from.
+AIAgent a2aAgent = await agentCardResolver.GetAIAgentAsync([new Uri(a2aAgentHost).Host], loggerFactory: loggerFactory);
 
 AIAgent agent = a2aAgent
     .AsBuilder()
