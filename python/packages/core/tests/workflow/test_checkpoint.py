@@ -1358,7 +1358,8 @@ async def test_file_checkpoint_storage_preserves_relative_ids(tmp_path: Path, ch
 
     assert await storage.save(checkpoint) == checkpoint_id
     assert (await storage.load(checkpoint_id)).checkpoint_id == checkpoint_id
-    assert await storage.delete(checkpoint_id)
+    deleted = await storage.delete(checkpoint_id)
+    assert deleted
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="These are only relative file names on POSIX")
@@ -1371,7 +1372,8 @@ async def test_file_checkpoint_storage_preserves_posix_literal_ids(tmp_path: Pat
 
     assert await storage.save(checkpoint) == checkpoint_id
     assert (await storage.load(checkpoint_id)).checkpoint_id == checkpoint_id
-    assert await storage.delete(checkpoint_id)
+    deleted = await storage.delete(checkpoint_id)
+    assert deleted
 
 
 async def test_file_checkpoint_storage_rejects_relative_path_outside_storage(tmp_path: Path) -> None:
