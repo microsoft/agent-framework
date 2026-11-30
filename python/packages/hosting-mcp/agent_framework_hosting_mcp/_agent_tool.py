@@ -129,7 +129,11 @@ class AgentMCPTool(Generic[AgentT]):
         )
 
     def mcp_from_run(self, result: AgentResponse[Any] | Message) -> list[types.ContentBlock]:
-        """Convert Agent Framework output into this tool's MCP result content."""
+        """Convert Agent Framework output into this tool's MCP result content.
+
+        Raises:
+            ValueError: If the output requires user input or contains invalid data content.
+        """
         return mcp_from_run(result)
 
     async def call_tool(
@@ -148,6 +152,7 @@ class AgentMCPTool(Generic[AgentT]):
 
         Raises:
             MCPError: If the tool name or arguments are invalid.
+            ValueError: If the agent output requires user input.
             jsonschema.SchemaError: If the configured input schema is invalid.
         """
         mark_feature_used(FeatureIndex.HOSTING_MCP)

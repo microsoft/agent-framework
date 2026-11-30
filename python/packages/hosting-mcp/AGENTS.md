@@ -55,6 +55,11 @@ The helper targets `CallToolResult.content`. Do not add sampling-only
 `ToolUseContent` to its output; MCP sampling has a separate response content
 union.
 
+Content marked with `user_input_request` raises `ValueError` before conversion,
+including mixed text/control output. Conversion expects current-run output,
+not replayed history. Applications own continuation and protocol error
+translation; the adapter still persists configured sessions before conversion.
+
 `CallToolResult` is a single final result. Streamable HTTP transports MCP
 messages rather than partial result content; progress notifications and
 experimental tasks remain application-owned protocol concerns.
