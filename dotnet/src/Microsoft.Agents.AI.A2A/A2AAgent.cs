@@ -42,7 +42,10 @@ public sealed class A2AAgent : AIAgent
     /// Optional configuration options that control the agent's identity, including its identifier, name, and description.
     /// When omitted or <see langword="null"/>, default options are used.
     /// </param>
-    /// <param name="loggerFactory">Optional logger factory to use for logging.</param>
+    /// <param name="loggerFactory">
+    /// Optional logger factory for A2A protocol diagnostics.
+    /// General invocation logging can be added with a <c>LoggingAgent</c> wrapper.
+    /// </param>
     public A2AAgent(IA2AClient a2aClient, A2AAgentOptions? options = null, ILoggerFactory? loggerFactory = null)
     {
         _ = Throw.IfNull(a2aClient);
@@ -98,13 +101,9 @@ public sealed class A2AAgent : AIAgent
         A2AAgentSession typedSession = await this.GetA2ASessionAsync(session, options, cancellationToken).ConfigureAwait(false);
         FeatureUsageMarker.MarkUsed();
 
-        this._logger.LogA2AAgentInvokingAgent(nameof(RunAsync), this.Id, this.Name);
-
         if (GetContinuationToken(inputMessages, options) is { } token)
         {
             AgentTask agentTask = await this._a2aClient.GetTaskAsync(new GetTaskRequest { Id = token.TaskId }, cancellationToken).ConfigureAwait(false);
-
-            this._logger.LogAgentChatClientInvokedAgent(nameof(RunAsync), this.Id, this.Name);
 
             UpdateSession(typedSession, agentTask.ContextId, agentTask.Id, agentTask.Status.State);
 
@@ -119,8 +118,6 @@ public sealed class A2AAgent : AIAgent
         };
 
         SendMessageResponse a2aResponse = await this._a2aClient.SendMessageAsync(sendParams, cancellationToken).ConfigureAwait(false);
-
-        this._logger.LogAgentChatClientInvokedAgent(nameof(RunAsync), this.Id, this.Name);
 
         if (a2aResponse.PayloadCase == SendMessageResponseCase.Message &&
             a2aResponse.Message is { } message)
@@ -149,8 +146,6 @@ public sealed class A2AAgent : AIAgent
         A2AAgentSession typedSession = await this.GetA2ASessionAsync(session, options, cancellationToken).ConfigureAwait(false);
         FeatureUsageMarker.MarkUsed();
 
-        this._logger.LogA2AAgentInvokingAgent(nameof(RunStreamingAsync), this.Id, this.Name);
-
         ConfiguredCancelableAsyncEnumerable<StreamResponse> streamEvents;
 
         if (GetContinuationToken(inputMessages, options) is { } token)
@@ -167,8 +162,6 @@ public sealed class A2AAgent : AIAgent
 
             streamEvents = this._a2aClient.SendStreamingMessageAsync(sendParams, cancellationToken).ConfigureAwait(false);
         }
-
-        this._logger.LogAgentChatClientInvokedAgent(nameof(RunStreamingAsync), this.Id, this.Name);
 
         string? contextId = null;
         string? taskId = null;
@@ -286,7 +279,8 @@ public sealed class A2AAgent : AIAgent
                 }
                 catch (A2AException ex) when (ex.ErrorCode == A2AErrorCode.UnsupportedOperation)
                 {
-                    this._logger.LogA2ASubscribeToTaskFallback(this.Id, this.Name, taskId, ex.Message);
+                    this._logger.LogA2ASubscribeToTaskFallback();
+                    this._logger.LogA2ASubscribeToTaskFallbackDetails(this.Id, this.Name, taskId, ex.Message);
 
                     // Dispose the enumerator before the fallback call to release the HTTP/SSE connection.
                     await enumerator.DisposeAsync().ConfigureAwait(false);

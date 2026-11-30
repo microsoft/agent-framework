@@ -1,9 +1,9 @@
 <Project>
   <PropertyGroup>
     <!-- Central version prefix - applies to all nuget packages. -->
-    <VersionPrefix>1.28.0</VersionPrefix>
+    <VersionPrefix>1.29.0</VersionPrefix>
     <RCNumber>1</RCNumber>
-    <DateSuffix>261106</DateSuffix>
+    <DateSuffix>261116</DateSuffix>
     <PackageVersion Condition="'$(IsReleaseCandidate)' == 'true'">$(VersionPrefix)-rc$(RCNumber)</PackageVersion>
     <PackageVersion Condition="'$(IsReleaseCandidate)' != 'true' AND '$(VersionSuffix)' != ''">$(VersionPrefix)-$(VersionSuffix).$(DateSuffix).1</PackageVersion>
     <PackageVersion Condition="'$(IsReleaseCandidate)' != 'true' AND '$(VersionSuffix)' == ''">$(VersionPrefix)-preview.$(DateSuffix).1</PackageVersion>
@@ -57,6 +57,11 @@
     <!-- Include the XML documentation file in the NuGet package. -->
     <DocumentationFile>bin\$(Configuration)\$(TargetFramework)\$(AssemblyName).xml</DocumentationFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- net8.0 and net9.0 were intentionally dropped; skip baseline package validation for those frameworks. -->
+    <PackageValidationBaselineFrameworkToIgnore Include="net8.0;net9.0" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- SourceLink allows step-through debugging for source hosted on GitHub. -->

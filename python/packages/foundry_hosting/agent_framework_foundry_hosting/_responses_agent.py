@@ -526,7 +526,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 `None` leaves the installed SDK default unchanged; it does not mean unlimited.
                 The cap does not limit tokens, turns, retention, or workflow checkpoints.
             sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
-                `None` inherits a positive `SSE_KEEPALIVE_INTERVAL`, otherwise heartbeats are disabled.
+                `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
+                Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
                 Zero and negative explicit values are invalid. This is not a request or inference timeout.
             shutdown_grace_period_seconds: Positive shutdown wait in seconds, defaulting to 10.
                 The SDK also uses it when DELETE waits for response persistence. Not a request timeout.
