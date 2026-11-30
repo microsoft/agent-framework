@@ -314,6 +314,82 @@ public class InProcessExecutionTests
         }
     }
 
+    [Fact]
+    public async Task ConcurrentRoutes_InitializeColdTargetOnceAsync()
+    {
+        // Arrange: two routes reach the same cold target in one superstep. The first initialization
+        // blocks until the other route has requested the target, so both requests overlap it.
+        using ManualResetEventSlim routeRequested = new();
+        ColdTargetExecutor target = new(routeRequested);
+        Func<int, int> forward = message => message;
+        var start = forward.BindAsExecutor("start");
+        ConcurrentRouteExecutor left = new("left", routeRequested);
+        ConcurrentRouteExecutor right = new("right", routeRequested);
+        Workflow workflow = new WorkflowBuilder(start)
+            .AddFanOutEdge(start, [left, right])
+            .AddEdge(left, target)
+            .AddEdge(right, target)
+            .Build();
+
+        // Act
+        await using Run run = await InProcessExecution.Lockstep.RunAsync(workflow, 1);
+
+        // Assert
+        Assert.True(target.OverlappedRoute);
+        Assert.Equal(1, target.Initializations);
+        Assert.Equal(2, target.Deliveries);
+        Assert.DoesNotContain(run.OutgoingEvents, e => e is WorkflowErrorEvent);
+    }
+
+    private sealed class ConcurrentRouteExecutor(string id, ManualResetEventSlim routeRequested) : Executor<int>(id), IResettableExecutor
+    {
+        protected override ProtocolBuilder ConfigureProtocol(ProtocolBuilder protocolBuilder)
+            => base.ConfigureProtocol(protocolBuilder).SendsMessage<int>();
+
+        public ValueTask ResetAsync() => default;
+
+        // Route from a thread-pool thread so one route can block in initialization while the other proceeds.
+        public override ValueTask HandleAsync(int message, IWorkflowContext context, CancellationToken cancellationToken = default)
+            => new(Task.Run(() => this.RouteAsync(message, context, cancellationToken), cancellationToken));
+
+        private async Task RouteAsync(int message, IWorkflowContext context, CancellationToken cancellationToken)
+        {
+            // The first route is blocked inside the target's initialization until this signal, so only the
+            // other route can set it, and only after it has requested the target.
+            ValueTask send = context.SendMessageAsync(message, cancellationToken: cancellationToken);
+            routeRequested.Set();
+            await send;
+        }
+    }
+
+    private sealed class ColdTargetExecutor(ManualResetEventSlim routeRequested) : Executor<int>("target"), IResettableExecutor
+    {
+        private int _initializations;
+        private int _deliveries;
+
+        public int Initializations => Volatile.Read(ref this._initializations);
+        public int Deliveries => Volatile.Read(ref this._deliveries);
+        public bool OverlappedRoute { get; private set; }
+
+        public ValueTask ResetAsync() => default;
+
+        protected internal override ValueTask InitializeAsync(IWorkflowContext context, CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Increment(ref this._initializations) == 1)
+            {
+                this.OverlappedRoute = routeRequested.Wait(TimeSpan.FromSeconds(30), cancellationToken);
+            }
+
+            return context.QueueStateUpdateAsync("value", 42, cancellationToken: cancellationToken);
+        }
+
+        public override ValueTask HandleAsync(int message, IWorkflowContext context, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref this._deliveries);
+            return default;
+        }
+    }
+
     private sealed class SuperstepStateExecutor(string id, CancellationTokenSource? cancellation) : Executor<int>(id), IResettableExecutor
     {
         protected override ProtocolBuilder ConfigureProtocol(ProtocolBuilder protocolBuilder)

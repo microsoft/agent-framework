@@ -85,9 +85,30 @@ internal sealed class InProcessRunnerContext : IRunnerContext
     public async ValueTask<Executor> EnsureExecutorAsync(string executorId, IStepTracer? tracer, CancellationToken cancellationToken = default)
     {
         this.CheckEnded();
-        Task<Executor> executorTask = this._executors.GetOrAdd(executorId, CreateExecutorAsync);
+        if (!this._executors.TryGetValue(executorId, out Task<Executor>? executorTask))
+        {
+            // Publish the pending task before initialization starts, so concurrent routes to a cold executor
+            // await a single initialization. GetOrAdd with a factory can run the factory more than once.
+            TaskCompletionSource<Executor> creation = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            executorTask = this._executors.GetOrAdd(executorId, creation.Task);
+            if (ReferenceEquals(executorTask, creation.Task))
+            {
+                try
+                {
+                    creation.SetResult(await CreateExecutorAsync().ConfigureAwait(false));
+                }
+                catch (OperationCanceledException e)
+                {
+                    creation.TrySetCanceled(e.CancellationToken);
+                }
+                catch (Exception e)
+                {
+                    creation.SetException(e);
+                }
+            }
+        }
 
-        async Task<Executor> CreateExecutorAsync(string id)
+        async Task<Executor> CreateExecutorAsync()
         {
             if (!this._workflow.ExecutorBindings.TryGetValue(executorId, out var registration))
             {
@@ -100,7 +121,6 @@ internal sealed class InProcessRunnerContext : IRunnerContext
             await executor.InitializeAsync(this.BindWorkflowContext(executorId), cancellationToken: cancellationToken)
                           .ConfigureAwait(false);
 
-            this.StateManager.PreserveExecutorInitialization(executorId);
             tracer?.TraceActivated(executorId);
 
             if (executor is RequestInfoExecutor requestInputExecutor)
@@ -113,6 +133,8 @@ internal sealed class InProcessRunnerContext : IRunnerContext
                 await workflowHostExecutor.AttachSuperStepContextAsync(this).ConfigureAwait(false);
             }
 
+            // Retain initialization writes only once the executor is fully created.
+            this.StateManager.PreserveExecutorInitialization(executorId);
             return executor;
         }
 
