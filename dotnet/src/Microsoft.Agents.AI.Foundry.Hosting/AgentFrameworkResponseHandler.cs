@@ -768,39 +768,34 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
         var contracts = new Dictionary<string, LocalMcpExecutionContract>(StringComparer.Ordinal);
         var functions = new Dictionary<string, (AIFunction Function, LocalMcpExecutionContract? Contract)>(
             StringComparer.Ordinal);
-        var observedTools = new HashSet<AITool>(ReferenceEqualityComparer.Instance);
-        foreach (var toolSet in toolSets)
+        var observedFunctions = new HashSet<AIFunction>(ReferenceEqualityComparer.Instance);
+        foreach (var function in toolSets
+            .Where(static toolSet => toolSet is not null)
+            .SelectMany(static toolSet => toolSet!)
+            .OfType<AIFunction>())
         {
-            if (toolSet is null)
+            if (!observedFunctions.Add(function))
             {
                 continue;
             }
 
-            foreach (var tool in toolSet)
+            LocalMcpExecutionContract? contract = function.GetService<LocalMcpExecutionContract>();
+            if (contract is not null)
             {
-                if (!observedTools.Add(tool) || tool is not AIFunction function)
+                contract = contract with
                 {
-                    continue;
-                }
-
-                LocalMcpExecutionContract? contract = function.GetService<LocalMcpExecutionContract>();
-                if (contract is not null)
-                {
-                    contract = contract with
-                    {
-                        RequiresApproval = function.GetService<ApprovalRequiredAIFunction>() is not null,
-                    };
-                }
-
-                if (functions.TryGetValue(function.Name, out var existing)
-                    && (existing.Contract is not null || contract is not null))
-                {
-                    throw new InvalidOperationException(
-                        $"Local MCP function name '{function.Name}' collides with another agent function.");
-                }
-
-                functions[function.Name] = (function, contract);
+                    RequiresApproval = function.GetService<ApprovalRequiredAIFunction>() is not null,
+                };
             }
+
+            if (functions.TryGetValue(function.Name, out var existing)
+                && (existing.Contract is not null || contract is not null))
+            {
+                throw new InvalidOperationException(
+                    $"Local MCP function name '{function.Name}' collides with another agent function.");
+            }
+
+            functions[function.Name] = (function, contract);
         }
 
         foreach (var (functionName, entry) in functions)

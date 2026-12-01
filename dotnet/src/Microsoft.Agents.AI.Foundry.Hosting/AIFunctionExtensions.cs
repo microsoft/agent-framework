@@ -8,10 +8,10 @@ using Microsoft.Shared.DiagnosticIds;
 namespace Microsoft.Agents.AI.Foundry.Hosting;
 
 /// <summary>
-/// Extension methods for locally executed MCP functions.
+/// Extension methods for <see cref="AIFunction"/>.
 /// </summary>
 [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
-public static class LocalMcpAIFunctionExtensions
+public static class AIFunctionExtensions
 {
     /// <summary>
     /// Marks a locally executed MCP function so Foundry hosting exposes its execution as a caller-facing
