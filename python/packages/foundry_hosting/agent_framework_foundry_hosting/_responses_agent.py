@@ -91,11 +91,11 @@ from ._responses_shared import (
     _set_agent_session,  # pyright: ignore[reportPrivateUsage]
     _SignalledIterator,  # pyright: ignore[reportPrivateUsage]
 )
-from ._scope import FoundryRequestScope
 from ._shared import (
     AgentSessionStoreProvider,
     AgentSource,
     ExtraFieldsPolicy,
+    FoundryRequestScope,
     InvalidHostedRequest,
     ParsedHostedAgentRequest,
     ResponsesRequest,

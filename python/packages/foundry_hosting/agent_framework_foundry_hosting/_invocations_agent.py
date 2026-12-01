@@ -36,11 +36,11 @@ from ._invocations_shared import (
     log_invocation_failure,
 )
 from ._request_fields import INVOCATIONS_ALLOWED_REQUEST_FIELDS
-from ._scope import FoundryRequestScope
 from ._shared import (
     AgentSessionStoreProvider,
     AgentSource,
     ExtraFieldsPolicy,
+    FoundryRequestScope,
     InvalidHostedRequest,
     ParsedHostedAgentRequest,
     StoreProvider,

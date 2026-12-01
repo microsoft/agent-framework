@@ -13,13 +13,13 @@ if TYPE_CHECKING:
     from ._request_fields import INVOCATIONS_ALLOWED_REQUEST_FIELDS, RESPONSES_ALLOWED_REQUEST_FIELDS
     from ._responses_agent import ResponsesHostServer
     from ._responses_workflow import ResponsesWorkflowHostServer
-    from ._scope import FoundryRequestScope
     from ._shared import (
         AgentSessionStoreProvider,
         CheckpointStoreProvider,
         ContextScopedStoreProvider,
         FoundryAgentSessionStore,
         FoundryCheckpointStore,
+        FoundryRequestScope,
         InvalidHostedRequest,
         ParsedHostedAgentRequest,
         ResponsesRequest,
@@ -43,7 +43,7 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
     "ContextScopedStoreProvider": "._shared",
     "FoundryAgentSessionStore": "._shared",
     "FoundryCheckpointStore": "._shared",
-    "FoundryRequestScope": "._scope",
+    "FoundryRequestScope": "._shared",
     "FoundryToolbox": "._toolbox",
     "InvocationsHostServer": "._invocations_agent",
     "InvocationsWorkflowHostServer": "._invocations_workflow",

@@ -27,7 +27,6 @@ def test_package_import_is_lazy() -> None:
         assert "agent_framework_foundry_hosting._responses_agent" not in sys.modules
         assert "agent_framework_foundry_hosting._responses_shared" not in sys.modules
         assert "agent_framework_foundry_hosting._responses_workflow" not in sys.modules
-        assert "agent_framework_foundry_hosting._scope" not in sys.modules
         assert "agent_framework_foundry_hosting._toolbox" not in sys.modules
         assert "agent_framework_foundry_hosting._shared" not in sys.modules
         """
@@ -93,6 +92,7 @@ def test_native_workflow_and_storage_exports_match_runtime_and_typing_namespace(
         "ContextScopedStoreProvider",
         "FoundryAgentSessionStore",
         "FoundryCheckpointStore",
+        "FoundryRequestScope",
         "ParsedHostedAgentRequest",
         "StoreProvider",
         "WorkflowTurn",

@@ -42,10 +42,10 @@ from ._invocations_shared import (
     invocation_request_scope,
     log_invocation_failure,
 )
-from ._scope import FoundryRequestScope
 from ._shared import (
     CheckpointStoreProvider,
     ContextScopedStoreProvider,
+    FoundryRequestScope,
     HostedWorkflowRun,
     WorkflowResolver,
     WorkflowSource,

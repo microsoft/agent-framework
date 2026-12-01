@@ -59,10 +59,10 @@ from ._responses_shared import (
     _request_without_reserved_metadata,  # pyright: ignore[reportPrivateUsage]
     _SignalledIterator,  # pyright: ignore[reportPrivateUsage]
 )
-from ._scope import FoundryRequestScope
 from ._shared import (
     CheckpointStoreProvider,
     ContextScopedStoreProvider,
+    FoundryRequestScope,
     HostedWorkflowRun,
     ResponsesRequest,
     WorkflowConflictError,
