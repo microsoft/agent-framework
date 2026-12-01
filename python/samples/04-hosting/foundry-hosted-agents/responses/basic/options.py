@@ -7,8 +7,9 @@ from __future__ import annotations
 import os
 
 from agent_framework import Agent
-from agent_framework.foundry import FoundryChatClient, FoundryChatOptions
-from agent_framework_foundry_hosting import (
+from agent_framework.foundry import (
+    FoundryChatClient,
+    FoundryChatOptions,
     ParsedHostedAgentRequest,
     ResponsesHostServer,
     ResponsesRequest,
@@ -19,13 +20,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
-async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[FoundryChatOptions]:
+def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[FoundryChatOptions]:
     """Forward the caller's temperature; keep the agent's own output-token default."""
     options: FoundryChatOptions = {}
-    temperature = request.request.get("temperature")
+    temperature = request.options.get("temperature")
     if temperature is not None:
         options["temperature"] = temperature
-    return ParsedHostedAgentRequest[FoundryChatOptions](messages=await request.get_input_messages(), options=options)
+    return ParsedHostedAgentRequest[FoundryChatOptions](messages=request.get_input_messages(), options=options)
 
 
 def main() -> None:

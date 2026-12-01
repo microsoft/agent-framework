@@ -33,13 +33,14 @@ from ._invocations_shared import (
     _sse,  # pyright: ignore[reportPrivateUsage]
     invocation_partition_key,
     invocation_request_scope,
+    log_invocation_failure,
 )
 from ._request_fields import INVOCATIONS_ALLOWED_REQUEST_FIELDS
-from ._scope import FoundryRequestScope
 from ._shared import (
     AgentSessionStoreProvider,
     AgentSource,
     ExtraFieldsPolicy,
+    FoundryRequestScope,
     InvalidHostedRequest,
     ParsedHostedAgentRequest,
     StoreProvider,
@@ -213,7 +214,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
             if session is None:
                 session = AgentSession(session_id=session_id)
         except Exception:
-            logger.exception("Failed to load invocation session")
+            log_invocation_failure(logger, "Failed to load invocation session")
             raise
         try:
             yield session
@@ -222,7 +223,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
             try:
                 await store.set(session_id, session)
             except Exception as exc:
-                logger.exception("Failed to persist invocation session")
+                log_invocation_failure(logger, "Failed to persist invocation session")
                 if failure is None:
                     raise
                 if isinstance(failure, Exception):
@@ -301,7 +302,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
         except (TypeError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except Exception:
-            logger.exception("Failed to prepare Invocations request")
+            log_invocation_failure(logger, "Failed to prepare Invocations request")
             return JSONResponse({"error": "Failed to prepare invocation request."}, status_code=500)
 
         if parsed.stream:
@@ -334,14 +335,16 @@ class InvocationsHostServer(InvocationAgentServerHost):
                                     try:
                                         await self._close_interrupted_stream(stream)
                                     except Exception:
-                                        logger.exception("Failed to close interrupted Invocations agent stream")
+                                        log_invocation_failure(
+                                            logger, "Failed to close interrupted Invocations agent stream"
+                                        )
                     session_id = partition_key[0] if isinstance(partition_key, tuple) else partition_key
                     if token is not None:
                         reset_request_context(token)
                         token = None
                     yield _sse("done", {"session_id": session_id})
                 except Exception as exc:
-                    logger.exception("Invocations agent stream failed")
+                    log_invocation_failure(logger, "Invocations agent stream failed")
                     message, status, code = _invocation_failure(exc)
                     if token is not None:
                         reset_request_context(token)
@@ -361,6 +364,6 @@ class InvocationsHostServer(InvocationAgentServerHost):
                     response = await agent.run(parsed.messages, session=session, **run_kwargs)
             return JSONResponse({"response": response.text})
         except Exception as exc:
-            logger.exception("Invocations agent request failed")
+            log_invocation_failure(logger, "Invocations agent request failed")
             message, status, _ = _invocation_failure(exc)
             return JSONResponse({"error": message}, status_code=status)

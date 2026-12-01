@@ -8,7 +8,7 @@
 import asyncio
 
 from agent_framework import Executor, Workflow, WorkflowBuilder, WorkflowContext, handler
-from agent_framework_foundry_hosting import (
+from agent_framework.foundry import (
     CheckpointStoreProvider,
     ResponsesRequest,
     ResponsesWorkflowHostServer,
@@ -58,8 +58,8 @@ def build_workflow(request: ResponsesRequest) -> Workflow:
     )
 
 
-async def parse_input(request: ResponsesRequest) -> WorkflowTurn[CountdownRequest]:
-    return WorkflowTurn(input=CountdownRequest.model_validate_json(await request.get_input_text() or ""))
+def parse_input(request: ResponsesRequest) -> WorkflowTurn[CountdownRequest]:
+    return WorkflowTurn(input=CountdownRequest.model_validate_json(request.get_input_text() or ""))
 
 
 def main() -> None:

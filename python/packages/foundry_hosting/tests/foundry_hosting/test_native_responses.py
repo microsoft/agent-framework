@@ -235,7 +235,7 @@ def _progress_factory(
 
 
 async def _parse_count(request: ResponsesRequest) -> WorkflowTurn[int]:
-    return WorkflowTurn(input=int(await request.get_input_text() or ""))
+    return WorkflowTurn(input=int(request.get_input_text() or ""))
 
 
 async def _poll(client: httpx.AsyncClient, response_id: str) -> dict[str, Any]:
@@ -252,17 +252,17 @@ def _build(executor: Executor | None = None, *, name: str = "native-responses") 
 
 
 async def _parse(request: ResponsesRequest) -> WorkflowTurn[Any]:
-    items = await request.get_input_items()
+    items = request.get_input_items()
     if any(item.get("type") in ("function_call_output", "mcp_approval_response") for item in items):
-        return WorkflowTurn(responses=await request.get_workflow_responses())
-    return WorkflowTurn(input=_Ticket.model_validate_json(await request.get_input_text() or ""))
+        return WorkflowTurn(responses=request.get_workflow_responses())
+    return WorkflowTurn(input=_Ticket.model_validate_json(request.get_input_text() or ""))
 
 
 async def _parse_text(request: ResponsesRequest) -> WorkflowTurn[Any]:
-    items = await request.get_input_items()
+    items = request.get_input_items()
     if any(item.get("type") in ("function_call_output", "mcp_approval_response") for item in items):
-        return WorkflowTurn(responses=await request.get_workflow_responses())
-    return WorkflowTurn(input=await request.get_input_text())
+        return WorkflowTurn(responses=request.get_workflow_responses())
+    return WorkflowTurn(input=request.get_input_text())
 
 
 def _server(
@@ -1051,7 +1051,15 @@ async def test_shutdown_at_pending_request_preserves_sources_through_recovery_an
     token = set_request_context(FoundryAgentRequestContext(session_id="sandbox", user_id="user", call_id="call"))
     try:
         with (
-            patch.object(context, "get_input_text", new=AsyncMock(return_value="cited")),
+            patch.object(
+                context,
+                "get_input_items",
+                new=AsyncMock(
+                    return_value=[
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "cited"}]}
+                    ]
+                ),
+            ),
             patch.object(_SignalledIterator, "__anext__", new=_interrupt_after_workflow_event(signal=context.shutdown)),
             patch.object(ResponseContext, "exit_for_recovery", new=AsyncMock(side_effect=ResponseExitForRecovery())),
             pytest.raises(ResponseExitForRecovery),
@@ -1255,12 +1263,10 @@ async def test_native_agent_executor_applies_options_without_mutating_defaults_o
         return _build(AgentExecutor(agent, id="model"))
 
     async def parse(request: ResponsesRequest) -> WorkflowTurn[Any]:
-        options = {"temperature": request.request["temperature"]}
-        if request.request.get("max_output_tokens") is not None:
-            options["max_tokens"] = request.request["max_output_tokens"]
-        return WorkflowTurn(
-            input=[Message("user", await request.get_input_text() or "")], client_kwargs={"options": options}
-        )
+        options = {"temperature": request.options["temperature"]}
+        if request.options.get("max_tokens") is not None:
+            options["max_tokens"] = request.options["max_tokens"]
+        return WorkflowTurn(input=[Message("user", request.get_input_text() or "")], client_kwargs={"options": options})
 
     server = _server(create, parser=parse)
     first = await _post(server, "one", temperature=0.7, max_output_tokens=12, store=True)
@@ -1292,8 +1298,8 @@ async def test_registry_backed_executor_gets_native_options_and_resource_lifecyc
 
     async def parse(request: ResponsesRequest) -> WorkflowTurn[Any]:
         return WorkflowTurn(
-            input=await request.get_input_text(),
-            client_kwargs={"options": {"temperature": request.request["temperature"]}},
+            input=request.get_input_text(),
+            client_kwargs={"options": {"temperature": request.options["temperature"]}},
         )
 
     response = await _post(_server(create, parser=parse), "hello", temperature=0.7)
@@ -1371,8 +1377,8 @@ async def test_raw_agent_fresh_factory_matches_explicit_defaults(stored: bool, s
             default_options=cast(
                 ChatOptions[Any],
                 {
-                    "temperature": request.request["temperature"],
-                    "max_tokens": request.request["max_output_tokens"],
+                    "temperature": request.options["temperature"],
+                    "max_tokens": request.options["max_tokens"],
                     "store": False,
                 },
             ),
@@ -1380,7 +1386,7 @@ async def test_raw_agent_fresh_factory_matches_explicit_defaults(stored: bool, s
         return _build(AgentExecutor(agent, id="raw"))
 
     async def parse(request: ResponsesRequest) -> WorkflowTurn[Any]:
-        return WorkflowTurn(input=[Message("user", await request.get_input_text() or "")])
+        return WorkflowTurn(input=[Message("user", request.get_input_text() or "")])
 
     server = _server(create, parser=parse)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:

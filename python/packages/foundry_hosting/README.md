@@ -21,6 +21,14 @@ the split does not promote them.
 - Use `ParsedHostedAgentRequest.options` for agent run options and `WorkflowTurn.client_kwargs` for workflow options.
   The former `prepare_options` hook is removed. `ParsedHostedAgentRequest` uses `ChatOptions` by default and supports
   provider-specific `ChatOptions` extensions for typed option keys.
+- In Responses parsers, replace `request.request` with `request.raw_request` or `request.options`. The input and
+  workflow response helpers are now synchronous.
+- The default Responses parser accepts only user messages and replies to host-issued requests. Use `parse_input` to
+  accept other input; see [Responses input policy](#responses-input-policy).
+- OAuth consent links default to known Foundry origins. `FoundryToolbox` rejects non-Foundry endpoints unless
+  `allow_non_foundry_endpoint=True` is set.
+- Native workflow hosts no longer pass `session_id`, `user_id`, and `call_id` as tool runtime kwargs. Read trusted
+  identity from `azure.ai.agentserver.core.get_request_context()` instead.
 - Rename history and background source values as shown below. The defaults and meanings are described in
   [Responses agent history and storage](#responses-agent-history-and-storage).
 
@@ -126,6 +134,12 @@ supplied through their configured Toolbox. The private metadata parser is intend
 Toolbox; reusing it elsewhere provides no security or compatibility guarantees. It is not a
 general-purpose MCP approval policy.
 
+**Endpoint:** every Toolbox request carries the agent's Microsoft Entra token and the platform request headers,
+including the caller's call ID. `FoundryToolbox` therefore accepts only an HTTPS endpoint on a Foundry host
+(`*.services.ai.azure.com` or `*.cognitiveservices.azure.com`), whether it comes from `url`, `TOOLBOX_ENDPOINT`
+or `FOUNDRY_PROJECT_ENDPOINT`, and raises `ValueError` otherwise. Pass `allow_non_foundry_endpoint=True` only
+for an endpoint you trust with those credentials, such as a sovereign-cloud Foundry host or a local test server.
+
 ## Toolbox search citations
 
 `FoundryToolbox` and generic MCP tools use the default `structured_first` result handling for Toolbox search results.
@@ -144,7 +158,9 @@ Factories must declare a required parameter named `request`, either keyword-only
 Additional parameters may have defaults, and the factory may ignore the request.
 Zero-argument factories and factories with only optional configuration parameters are rejected at construction;
 add a required `request` parameter when migrating them. Responses factories receive a
-`ResponsesRequest`, with trusted scope and current-turn input helpers.
+`ResponsesRequest`, with trusted scope, synchronous current-turn input helpers, normalized `ChatOptions` in
+`options`, and the copied raw payload in `raw_request`. Item references are resolved asynchronously before
+the factory or parser runs; the helpers themselves perform no I/O.
 Invocations factories receive the Starlette `Request`. On both hosts, `parse_input` runs before the factory.
 Factory exceptions are not retried with another call shape.
 
@@ -212,11 +228,11 @@ def build_workflow(request: ResponsesRequest):
     return build_fresh_graph()  # stable workflow/executor IDs; fresh mutable resources
 
 
-async def parse_input(request: ResponsesRequest) -> WorkflowTurn[Ticket]:
-    items = await request.get_input_items()
+def parse_input(request: ResponsesRequest) -> WorkflowTurn[Ticket]:
+    items = request.get_input_items()
     if any(item.get("type") in ("function_call_output", "mcp_approval_response") for item in items):
-        return WorkflowTurn(responses=await request.get_workflow_responses())
-    return WorkflowTurn(input=Ticket.model_validate_json(await request.get_input_text() or ""))
+        return WorkflowTurn(responses=request.get_workflow_responses())
+    return WorkflowTurn(input=Ticket.model_validate_json(request.get_input_text() or ""))
 
 
 ResponsesWorkflowHostServer(
@@ -383,6 +399,49 @@ official `azure-ai-agentserver-core` wheel containing
 dependencies and `uv.lock`, and a concurrent queue-overflow regression proving rejected turns leave no pending futures. No future SDK
 version is assumed. Non-steerable agent background polling is unchanged.
 
+### Responses input policy
+
+Without `parse_input`, the Responses host accepts only input that a user may write:
+
+- a string `input`, or `message` items with the `user` role;
+- replies to requests this host issued: `mcp_approval_response` (and its `mcp_approval_request`) for an approval,
+  and `function_call_output` or `computer_call_output` for a pending user-input or computer-use call. Approval
+  replies are bound to the native pending request. With `history_source="host_managed"`, each call output must
+  answer a call that this host issued in the conversation and that has no output yet; any other call output fails
+  the response. With the other history sources the host does not hold the transcript, so the inference service
+  or the agent's history provider pairs the output with its call.
+
+Every other item is rejected with HTTP 400 (`invalid_value`) before a response is created, stored or streamed:
+`system`, `developer` and `assistant` messages, `function_call`, `computer_call`, `mcp_call` and other tool-call
+items, reasoning items, and `item_reference` items, which can resolve to any stored item. A caller who could send
+these items would be able to replace the agent's instructions or invent tool calls and results.
+
+The AgentServer SDK stores the input of a turn even when the host then fails that turn, and returns it as history
+for the next one. Host-managed history therefore replays stored caller input only when the selected parser
+accepted it: an item the default policy rejects, an input a custom parser did not return messages for, and a call
+output with no pending call are all left out. This check identifies host output by the `response_id` that the SDK
+records on every output item.
+
+To accept more, or less, convert the input in `parse_input`. `request.get_input_messages()` converts the current
+turn without applying the host's default input policy. Pass `allowed_roles` and/or `allowed_content_types` to filter
+messages and content. Disallowed input raises `InvalidHostedRequest` by default; `on_disallowed="warn"` logs only
+counts and removes it. A parser that calls this method without filters and returns its result unchanged accepts
+everything. Do that only when all callers are trusted to write the transcript. The
+[input parsing samples](../../samples/04-hosting/foundry-hosted-agents/responses/input_parsing/) show a
+pass-through parser, one that accepts `assistant` but not `system` messages, and one that rejects file IDs and
+URLs. The Invocations default parser accepts user-role text only. Workflow hosts always require a parser, so the
+application owns the policy there; `get_input_messages()` applies only filters explicitly supplied by the parser.
+
+User messages are converted as sent, including `input_image` and `input_file` content. The host never fetches a
+`file_id`, `image_url` or `file_url`: it passes the reference to the model provider, which reads it with the
+agent's identity. A caller who knows a file ID in the agent's project can therefore ask the model to read that
+file. Reject or filter that content in `parse_input` if callers must not do this.
+
+**Size limits.** Foundry hosted agents and the AgentServer SDK define no maximum request body size, and this host
+adds none. The Responses protocol requires each input file to be under 50 MB; the host rejects larger inline
+`file_data` with HTTP 400, with or without a custom parser. It does not limit the number of input items or the size of text and image content. When the host is
+reachable outside Foundry, enforce a body limit in the reverse proxy.
+
 By default the Responses host consumes only the request input and host-owned protocol fields (`store`, `stream`,
 `background`, `conversation`, `previous_response_id`, `model`, `metadata`, ...). Generation fields such as
 `temperature`, `max_output_tokens` or flattened OpenAI `extra_body` values are **not** forwarded to the agent; its
@@ -401,29 +460,56 @@ is responsible for maintaining the selected history and storage contract. Raise 
 client-visible parser error; other parser exceptions are treated as internal failures. See the
 [agent history and options samples](../../samples/04-hosting/foundry-hosted-agents/responses/basic/).
 
+`request.options` provides a per-request `ChatOptions` dictionary. It translates `max_output_tokens` to
+`max_tokens`, `parallel_tool_calls` to `allow_multiple_tool_calls`, function tool choices to `ToolMode`, and
+`text.format` to `response_format`. Only outer host input, transport, storage, and continuation fields are
+excluded. Other caller settings, including `model`, `instructions`, `tools`, metadata, and provider-specific
+fields, remain available. **Do not blindly forward `request.options` into `ParsedHostedAgentRequest.options`.**
+Select or validate the fields your application permits; otherwise callers can change your model, instructions,
+tools, or provider settings.
+
+OpenAI SDK `extra_body` values are merged into the top-level HTTP JSON body before the request reaches this
+host. For example, `extra_body={"custom_setting": "value"}` arrives as a top-level `custom_setting` field.
+To pass an approved extension to an inner `OpenAIChatClient`, select and validate that field, then put it in
+the returned options as `{"extra_body": {"custom_setting": value}}`. Unknown option keys are not automatically
+collected into `extra_body`; forwarding them directly can produce an SDK unexpected-keyword error.
+Do not repack the whole request: `extra_body` can override ordinary fields, including `model`, `input`, and `store`.
+
 ### OAuth consent origin allowlist
 
-OAuth consent links keep their existing absolute-HTTPS safety validation. Hosts that know the expected authorization
-origins can add an exact origin allowlist:
+OAuth consent links must be absolute HTTPS URLs, and their origin must be on the host's allowlist. When
+`allowed_oauth_consent_origins` is omitted, both Responses hosts and `InvocationsWorkflowHostServer` allow only the
+Foundry connector consent origins in `DEFAULT_OAUTH_CONSENT_ORIGINS`:
+
+- `https://*.consent.azure-apihub.net`
+- `https://*.consent.azure-apim.net`
+
+A provided sequence replaces that default; an empty sequence rejects every consent link. Extend the default to
+add an origin:
 
 ```python
+from agent_framework_foundry_hosting import DEFAULT_OAUTH_CONSENT_ORIGINS, ResponsesHostServer
+
 server = ResponsesHostServer(
     agent,
-    allowed_oauth_consent_origins=[
-        "https://logic-region.consent.azure-apihub.net",
-        "https://auth.partner.example",
-    ],
+    allowed_oauth_consent_origins=[*DEFAULT_OAUTH_CONSENT_ORIGINS, "https://auth.partner.example"],
 )
 ```
 
-An omitted allowlist preserves existing behavior and does not restrict the HTTPS origin. A provided allowlist activates
-the gate, so an empty sequence rejects every consent link. Entries are normalized as origins, so paths and query strings
-belong on the emitted consent link, not in the configuration.
+Entries are origins, so paths and query strings belong on the emitted consent link, not in the configuration.
+An entry such as `https://*.partner.example` matches every subdomain of `partner.example` on the default port,
+but not `partner.example` itself. A consent link outside the allowlist fails the response instead of being
+relayed to the client. If your Foundry connections issue consent links from another origin, for example in a
+sovereign cloud, add that origin.
+
+Consent links can carry per-user state. The host logs only their origin unless Agent Framework sensitive-data
+logging is enabled.
 
 ## Computer use
 
 The Responses host emits native `computer_call` and `computer_call_output` items, including ordered `actions`,
-screenshots, and typed safety checks. It restores those items from request input and prior response history as
+screenshots, and typed safety checks. It restores `computer_call_output` from request input and both items from
+prior response history as
 `Content.from_computer_tool_call(...)` and `Content.from_computer_tool_result(...)`. The application must review
 `pending_safety_checks` before executing actions and return a screenshot `Content` with explicit
 `acknowledged_safety_checks`; the host never acknowledges checks automatically. Results correlate to calls by
@@ -454,6 +540,42 @@ For native workflows, a pause for user input or approval is not a final answer. 
 sources in the exact scoped checkpoint/output pair until the workflow produces its final answer text, even when
 non-text output follows that text.
 
+## Security model
+
+### Hosted in Foundry
+
+Foundry authenticates every caller and supplies the request identity: the user ID, the call ID and the sandbox
+session ID. This package fails closed when a hosted request lacks them, and stores all default agent-session and
+workflow state in a namespace derived from the user and the sandbox (see [User isolation](#user-isolation)).
+The package relies on the platform to authenticate callers, to set the identity headers and remove any copy a
+client sent, to limit request sizes, and to enforce user isolation in Foundry storage.
+
+Within one hosted session, the agent instance, its tools, its MCP connections and the mounted file system are
+shared by every user of that session. The package separates its own stored state per user. Separating users in
+your tools and files is the agent developer's responsibility.
+
+### Local and self-hosted runs
+
+Running a host outside Foundry is supported for one purpose: **one developer testing one agent on their own
+machine**, on `localhost` (`127.0.0.1`) or the SDK's default `0.0.0.0` bind. Any other use is not secure and not
+supported. In particular, do not expose a locally run host to other users or to a network you do not control,
+and do not put it into production behind your own proxy as a substitute for Foundry hosting.
+
+Outside Foundry none of the platform protections exist, and this package does not replace them:
+
+- **No authentication.** Anyone who can reach the port can call the agent.
+- **No trusted identity.** `x-agent-user-id`, `x-agent-foundry-call-id`, `x-agent-response-id` and
+  `agent_session_id` are accepted as the client sent them, so `request.scope.user_id` is whatever the client
+  claims. A client can read another user's stored response by sending that user's ID.
+- **No user isolation of agent sessions.** The local `agent_sessions` and `invocation_sessions` stores are shared
+  by all callers. Anyone who names the same conversation ID, `previous_response_id` or `agent_session_id` reads
+  and continues the same `AgentSession`, including its history and pending approvals.
+- **All network interfaces by default.** The AgentServer SDK binds `0.0.0.0:8088` (or `PORT`). On a shared or
+  untrusted network, pass `host="127.0.0.1"` to `run()` or block the port.
+- **Plaintext state.** Sessions, responses and checkpoints are JSON files under `~/.agentserver`, readable by any
+  process of the same OS user and, with a default umask, by other local users.
+- **No request limits.** There is no body-size, rate or concurrency limit.
+
 ## State store
 
 ### Local persistence
@@ -467,8 +589,10 @@ Each logical store is saved as one JSON file whose name is a URL-safe Base64
 encoding of the store name. For example:
 
 - Responses agent sessions: `YWdlbnRfc2Vzc2lvbnM.json`
-- Function approvals: `ZnVuY3Rpb25fYXBwcm92YWxz.json`
 - Workflow checkpoints: one file per context, encoded from `checkpoints/<context_id>`
+
+Local persistence is for single-developer testing only; see
+[Local and self-hosted runs](#local-and-self-hosted-runs).
 
 > Read more about the Foundry durable state store in the [developer guide](https://github.com/Azure/azure-sdk-for-python/blob/main/sdk/agentserver/azure-ai-agentserver-core/docs/state-store-guide.md).
 
@@ -548,6 +672,14 @@ cannot reuse the same downstream service thread; attempting to fork a named serv
 New hosted keys are created only if absent. Custom store providers must provide equivalent scoped conditional
 writes for concurrent turns, including the pre-dispatch claim. Local callers can still upsert directly without
 first loading a session.
+
+A response ID identifies one session snapshot. The AgentServer SDK rejects a second `POST /responses` with the
+same caller-supplied response ID (`x-agent-response-id`) while the first execution or its replay is retained. After
+that, the host checks the session store before running the agent: a stored request whose response ID already has
+a snapshot fails without invoking the agent or its tools, and the existing session snapshot is kept. Custom session
+stores must return the existing snapshot from `get` for this check to work. The check costs one additional session
+read per stored request. It cannot stop the SDK from recording the failed duplicate in the response store under
+the same ID, so do not reuse response IDs.
 
 See the [custom storage provider sample](../../samples/04-hosting/foundry-hosted-agents/responses/custom_storage/)
 for an example that uses an in-memory session store locally and Azure Cosmos DB when hosted.
@@ -631,6 +763,11 @@ Remove `function_approval_store_provider` and imports of `FunctionApprovalStore`
 Old approval-store records are not migrated. Start a fresh conversation rather
 than resuming approvals emitted before this migration.
 
+Each response keeps its own immutable session snapshot. With host-managed history, a caller can continue twice
+from the same `previous_response_id`; if both requests carry the same approval, the approved call can run twice,
+because the pending request is still present in that snapshot. Only the same user in the same sandbox can do this.
+Make side-effecting tools idempotent, or use a named `conversation`, whose head advances with a conditional write.
+
 Approval output waits for native finalization, and the session is saved before
 an approval request is published. This preserves Core's existing session-level
 guarantees, not durable single-consumption across
@@ -694,7 +831,10 @@ authority, so the complete valid batch can be retried. Native factories
 and explicit `client_kwargs`/`function_invocation_kwargs` keep their existing
 purposes; they do not introduce arbitrary entry-state or per-executor run-option
 APIs. Host-controlled identity, storage and execution controls cannot be supplied
-as caller generation settings.
+as caller generation settings. The host does not pass the platform identity to tools as
+runtime kwargs, because MCP tools forward every runtime kwarg whose name their server
+declares. Tools read the trusted user and call IDs from
+`azure.ai.agentserver.core.get_request_context()`.
 
 Non-streaming responses are JSON `{"output": [...]}` containing typed `output` and
 `request_info` event objects. JSON primitives, dataclasses, Pydantic models and

@@ -59,11 +59,12 @@ from ._responses_shared import (
     _request_without_reserved_metadata,  # pyright: ignore[reportPrivateUsage]
     _SignalledIterator,  # pyright: ignore[reportPrivateUsage]
 )
-from ._scope import FoundryRequestScope
 from ._shared import (
     CheckpointStoreProvider,
     ContextScopedStoreProvider,
+    FoundryRequestScope,
     HostedWorkflowRun,
+    InvalidHostedRequest,
     ResponsesRequest,
     WorkflowConflictError,
     WorkflowResolver,
@@ -162,8 +163,8 @@ def _snapshot(stream: ResponseEventStream) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(json.dumps(_wire_value(stream.response), allow_nan=False)))
 
 
-async def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str, Any]:
-    items = await request.get_input_items()
+def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str, Any]:
+    items = request.get_input_items()
     if not run.pending_requests or not items:
         raise _WorkflowRequestError("Workflow replies require an exact pending stored checkpoint.")
     replies: dict[str, Any] = {}
@@ -193,7 +194,7 @@ async def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> di
             if isinstance(pending.data, Content) and pending.data.type == "function_approval_request":
                 raise _WorkflowRequestError("An approval cannot be replaced by a function result.")
             if item.get("type") == "computer_call_output":
-                message = await _item_to_message(input_item)
+                message = _item_to_message(input_item)
                 if len(message.contents) != 1:
                     raise _WorkflowRequestError(
                         "A computer reply requires a typed screenshot and safety acknowledgement."
@@ -412,8 +413,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             response_store: Backend for caller-facing Responses persistence, not the wire-level `store` flag.
             checkpoint_store_provider: Scoped checkpoint storage. Defaults to `CheckpointStoreProvider`.
                 Native workflow history and pending replies are checkpoint-owned, not agent-session-owned.
-            allowed_oauth_consent_origins: Optional exact HTTPS origins for consent links. Omission retains
-                safe-HTTPS validation; an empty sequence rejects all origins.
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission allows
+                only the known Foundry consent origins in `DEFAULT_OAUTH_CONSENT_ORIGINS`; a provided
+                sequence replaces them, and an empty sequence rejects all origins. Entries are origins
+                such as `"https://auth.example.com"`, or `"https://*.example.com"` for any subdomain.
             sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
                 `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
                 Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
@@ -548,7 +551,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             scope = FoundryRequestScope.from_context(
                 self.config, platform_context, local_session_id=context.response_id
             )
-            hosted = ResponsesRequest(request, context, scope)
+            hosted = await ResponsesRequest.from_context(request, context, scope)
             workflow = await self._resolver.resolve(hosted)
             resources = AsyncExitStack()
             await resources.__aenter__()
@@ -807,7 +810,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             persisted_abort = await abort()
             message = (
                 str(exc)
-                if isinstance(exc, (_WorkflowRequestError, WorkflowConflictError))
+                if isinstance(exc, (_WorkflowRequestError, WorkflowConflictError, InvalidHostedRequest))
                 else f"Native workflow {phase} failed. Validate the typed input and current scoped continuation, "
                 "or start a fresh workflow lineage."
             )

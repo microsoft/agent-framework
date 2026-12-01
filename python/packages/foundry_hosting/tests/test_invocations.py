@@ -48,6 +48,7 @@ from agent_framework import (
     normalize_messages,
     tool,
 )
+from agent_framework.observability import OBSERVABILITY_SETTINGS
 from agent_framework.openai import OpenAIChatOptions
 from azure.ai.agentserver.core import (
     AgentConfig,
@@ -1295,12 +1296,19 @@ class TestStreamingFailuresAndCompatibility:
             ("error", {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500})
         ]
         assert "private provider details" not in body
-        assert "private provider details" in caplog.text
+        assert "private provider details" not in caplog.text
+        assert "Invocations agent stream failed (error_type=ValueError)." in caplog.text
         persisted = await store.get("partial")
         assert persisted is not None
         assert persisted.state == {"partial": True}
 
-    async def test_factory_failure_before_first_sse_event_is_sanitized(self, caplog: pytest.LogCaptureFixture) -> None:
+    @pytest.mark.parametrize("sensitive_data", [False, True])
+    async def test_factory_failure_before_first_sse_event_is_sanitized(
+        self, sensitive_data: bool, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(OBSERVABILITY_SETTINGS, "enable_instrumentation", sensitive_data)
+        monkeypatch.setattr(OBSERVABILITY_SETTINGS, "enable_sensitive_data", sensitive_data)
+
         async def unavailable_agent(*, request: Request) -> _FakeAgent:
             raise RuntimeError("secret agent initialization failure")
 
@@ -1314,7 +1322,9 @@ class TestStreamingFailuresAndCompatibility:
             assert _parse_sse_events(await _collect_stream(response)) == [
                 ("error", {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500})
             ]
-        assert "secret agent initialization failure" in caplog.text
+        assert "Invocations agent stream failed (error_type=RuntimeError)." in caplog.text
+        # Exception text and tracebacks can echo request detail, so they follow the sensitive-data setting.
+        assert ("secret agent initialization failure" in caplog.text) is sensitive_data
         assert provider.contexts == []
 
     async def test_http_stream_failure_before_first_delta_is_an_error_event(self) -> None:
@@ -1420,7 +1430,8 @@ class TestStreamingFailuresAndCompatibility:
             ("delta", {"text": "one"}),
             ("error", {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500}),
         ]
-        assert "private write failure" in caplog.text
+        assert "private write failure" not in caplog.text
+        assert "Failed to persist invocation session (error_type=RuntimeError)." in caplog.text
 
     async def test_invalid_json_uses_client_status_on_actual_http_route(self) -> None:
         agent = _make_agent(response_text="ok")

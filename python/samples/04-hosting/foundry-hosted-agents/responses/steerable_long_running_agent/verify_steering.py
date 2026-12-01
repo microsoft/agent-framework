@@ -11,7 +11,7 @@ Expected output: Steering is temporarily unavailable; no agent or host was start
 from typing import Any
 
 from agent_framework import SupportsAgentRun
-from agent_framework_foundry_hosting import ResponsesHostServer, ResponsesRequest
+from agent_framework.foundry import ResponsesHostServer, ResponsesRequest
 
 
 def _agent_factory(*, request: ResponsesRequest) -> SupportsAgentRun:
