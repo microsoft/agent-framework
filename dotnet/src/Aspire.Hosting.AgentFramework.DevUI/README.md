@@ -8,6 +8,8 @@ Provides extension methods and resource definitions for an Aspire AppHost to con
 The aggregator binds only to loopback and includes limited browser-request protections: every request must use
 `localhost` or a loopback IP address in its `Host` header, and state-changing requests with a mismatched or invalid
 `Origin` or `Sec-Fetch-Site: cross-site` are rejected. Non-browser clients that send neither header continue to work.
+Every aggregator response includes `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY` so
+other sites cannot embed DevUI in a frame (clickjacking).
 These checks reduce local DNS-rebinding and cross-site request risks, but they do not provide authentication,
 authorization, multi-user isolation, or protection for the backend services. Use the aggregator only for local,
 trusted development. After validating the incoming browser request, the aggregator does not forward browser
@@ -64,7 +66,7 @@ app.MapOpenAIConversations();
 
 `AddDevUI` starts an **in-process aggregator** inside the AppHost — no external container image is needed. The aggregator is a lightweight Kestrel server that:
 
-1. **Serves the DevUI frontend** from the `Microsoft.Agents.AI.DevUI` assembly's embedded resources (loaded at runtime). If the assembly is not available, it falls back to proxying the frontend from the first backend.
+1. **Serves the DevUI frontend** from the embedded resources of the `Microsoft.Agents.AI.DevUI` package, which this package depends on. Agent services don't need to call `MapDevUI()`.
 2. **Aggregates entities** from all configured agent service backends into a single `/v1/entities` listing. Each entity ID is prefixed with the backend name to ensure uniqueness across services (e.g., `writer-agent/writer`, `editor-agent/editor`).
 3. **Routes requests** to the correct backend based on the entity ID prefix. When DevUI sends a `POST /v1/responses` or `/v1/conversations` request, the aggregator strips the prefix and forwards it to the appropriate service.
 4. **Streams SSE responses** for the `/v1/responses` endpoint, so agent responses stream back to the DevUI frontend in real time.
@@ -114,10 +116,6 @@ You can specify a fixed host port for the DevUI web interface:
 ```csharp
 builder.AddDevUI("devui", port: 8090);
 ```
-
-### DevUI frontend assembly
-
-To serve the DevUI frontend directly from the aggregator (instead of proxying from a backend), add the `Microsoft.Agents.AI.DevUI` NuGet package to your AppHost project. The aggregator loads its embedded resources at runtime via `Assembly.Load`.
 
 ## Additional documentation
 

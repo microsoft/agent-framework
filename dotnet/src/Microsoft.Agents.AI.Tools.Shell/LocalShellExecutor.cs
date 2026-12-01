@@ -65,7 +65,7 @@ public sealed class LocalShellExecutor : ShellExecutor
     private readonly TimeSpan? _timeout;
     private readonly int _maxOutputBytes;
     private readonly string? _workingDirectory;
-    private readonly bool _confineWorkingDirectory;
+    private readonly bool _resetWorkingDirectoryEachCall;
     private readonly IReadOnlyDictionary<string, string?>? _environment;
     private readonly bool _cleanEnvironment;
     private readonly bool _acknowledgeUnsafe;
@@ -84,6 +84,10 @@ public sealed class LocalShellExecutor : ShellExecutor
     /// Initializes a new instance of the <see cref="LocalShellExecutor"/> class.
     /// </summary>
     /// <param name="options">Configuration. <see langword="null"/> selects defaults.</param>
+    /// <exception cref="ArgumentException">
+    /// The shell from <see cref="LocalShellExecutorOptions.Shell"/>, <see cref="LocalShellExecutorOptions.ShellArgv"/>,
+    /// or the <c>AGENT_FRAMEWORK_SHELL</c> environment variable is not a fully qualified path, or on Windows has no file extension.
+    /// </exception>
     public LocalShellExecutor(LocalShellExecutorOptions options)
     {
         options ??= new LocalShellExecutorOptions();
@@ -99,11 +103,13 @@ public sealed class LocalShellExecutor : ShellExecutor
 
         this._mode = options.Mode;
         this._policy = options.Policy ?? new ShellPolicy();
-        this._shell = options.ShellArgv is not null ? ShellResolver.ResolveArgv(options.ShellArgv) : ShellResolver.Resolve(options.Shell);
+        this._shell = options.ShellArgv is not null
+            ? ShellResolver.ResolveArgv(options.ShellArgv, $"{nameof(options)}.{nameof(options.ShellArgv)}")
+            : ShellResolver.Resolve(options.Shell, $"{nameof(options)}.{nameof(options.Shell)}");
         this._timeout = options.Timeout;
         this._maxOutputBytes = options.MaxOutputBytes;
         this._workingDirectory = options.WorkingDirectory;
-        this._confineWorkingDirectory = options.ConfineWorkingDirectory;
+        this._resetWorkingDirectoryEachCall = !options.DisableWorkingDirectoryResetOnEachCall;
         this._environment = options.Environment;
         this._cleanEnvironment = options.CleanEnvironment;
         this._acknowledgeUnsafe = options.AcknowledgeUnsafe;
@@ -125,6 +131,9 @@ public sealed class LocalShellExecutor : ShellExecutor
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The captured <see cref="ShellResult"/>.</returns>
     /// <exception cref="ShellCommandRejectedException">Thrown when the policy denies the command.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown on Linux and macOS when the shell's <c>PATH</c> is missing or has no fully qualified directories.
+    /// </exception>
     public override async Task<ShellResult> RunAsync(string command, CancellationToken cancellationToken = default)
     {
         if (command is null)
@@ -153,7 +162,7 @@ public sealed class LocalShellExecutor : ShellExecutor
             this._session ??= new ShellSession(
                 this._shell,
                 this._workingDirectory,
-                this._confineWorkingDirectory,
+                this._resetWorkingDirectoryEachCall,
                 this._environment,
                 this._cleanEnvironment,
                 this._maxOutputBytes);
@@ -177,7 +186,7 @@ public sealed class LocalShellExecutor : ShellExecutor
             this._session ??= new ShellSession(
                 this._shell,
                 this._workingDirectory,
-                this._confineWorkingDirectory,
+                this._resetWorkingDirectoryEachCall,
                 this._environment,
                 this._cleanEnvironment,
                 this._maxOutputBytes);
@@ -224,6 +233,8 @@ public sealed class LocalShellExecutor : ShellExecutor
                 }
             }
         }
+
+        EnvironmentSanitizer.RestrictExecutableSearch(startInfo.Environment);
 
         // PowerShell defaults to non-UTF8 output redirection; force UTF-8 to avoid mojibake.
         if (this._shell.Kind == ShellKind.PowerShell)

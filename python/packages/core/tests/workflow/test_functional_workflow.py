@@ -5172,7 +5172,7 @@ class TestFunctionalWorkflowExperimentalStage:
         ]
 
         for symbol in symbols:
-            assert symbol.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-            assert symbol.__feature_id__ == ExperimentalFeature.FUNCTIONAL_WORKFLOWS.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            assert symbol.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            assert symbol.__feature_id__ == ExperimentalFeature.FUNCTIONAL_WORKFLOWS.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             assert symbol.__doc__ is not None
             assert ".. warning:: Experimental" in symbol.__doc__

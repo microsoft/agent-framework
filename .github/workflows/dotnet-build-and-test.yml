@@ -18,7 +18,7 @@ on:
 
 env:
   COVERAGE_THRESHOLD: 80
-  COVERAGE_FRAMEWORK: net10.0 # framework target for which we run/report code coverage
+  COVERAGE_FRAMEWORK: net11.0 # framework target for which we run/report code coverage
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -102,10 +102,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Each leg builds every TFM in the solution; targetFramework only selects the package install check.
         include:
+          - { targetFramework: "net11.0", os: "ubuntu-latest", configuration: Release }
           - { targetFramework: "net10.0", os: "ubuntu-latest", configuration: Release }
-          - { targetFramework: "net9.0", os: "windows-latest", configuration: Debug }
-          - { targetFramework: "net8.0", os: "ubuntu-latest", configuration: Release }
+          - { targetFramework: "net11.0", os: "windows-latest", configuration: Debug }
           - { targetFramework: "net472", os: "windows-latest", configuration: Release }
 
     runs-on: ${{ matrix.os }}
@@ -124,7 +125,7 @@ jobs:
         uses: ./.github/actions/free-runner-disk-space
 
       - name: Setup dotnet
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: ${{ github.workspace }}/dotnet/global.json
 
@@ -133,7 +134,9 @@ jobs:
         run: |
           export SOLUTIONS=$(find ./dotnet/ -type f -name "*.slnx" | tr '\n' ' ')
           for solution in $SOLUTIONS; do
-            dotnet build $solution -c ${{ matrix.configuration }} --warnaserror
+            # Skip Copilot CLI binary downloads in compile-only CI builds (the binary is never executed here,
+            # and MSBuild DownloadFile has zero retries against transient GitHub Releases HTTP 618 errors).
+            dotnet build $solution -c ${{ matrix.configuration }} -p:CopilotSkipCliDownload=true --warnaserror
           done
       - name: Package install check
         shell: bash
@@ -145,13 +148,14 @@ jobs:
 
           export SOLUTIONS=$(find ./dotnet/ -type f -name "*.slnx" | tr '\n' ' ')
           for solution in $SOLUTIONS; do
-            dotnet pack $solution /property:TargetFrameworks=${{ matrix.targetFramework }} -c ${{ matrix.configuration }} --no-build --no-restore --output "$TEMP_DIR/artifacts"
+            dotnet pack $solution -c ${{ matrix.configuration }} --no-build --no-restore --output "$TEMP_DIR/artifacts"
           done
 
           pushd "$TEMP_DIR"
 
-          # Create a new console app to test the package installation
-          dotnet new console -f ${{ matrix.targetFramework }} --name packcheck --output consoleapp
+          # Create a new console app to test the package installation; SDK templates only accept the SDK's framework
+          dotnet new console --name packcheck --output consoleapp
+          sed -i 's|<TargetFramework>[^<]*</TargetFramework>|<TargetFramework>${{ matrix.targetFramework }}</TargetFramework>|' consoleapp/packcheck.csproj
 
           # Create minimal nuget.config and use only dotnet nuget commands
           echo '<?xml version="1.0" encoding="utf-8"?><configuration><packageSources><clear /></packageSources></configuration>' > consoleapp/nuget.config
@@ -181,7 +185,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { targetFramework: "net10.0", os: "ubuntu-latest", configuration: Release, integration-tests: false }
+          - { targetFramework: "net11.0", os: "ubuntu-latest", configuration: Release, integration-tests: false }
           - { targetFramework: "net472", os: "windows-latest", configuration: Release, integration-tests: false }
 
     runs-on: ${{ matrix.os }}
@@ -349,7 +353,7 @@ jobs:
           exit 1
 
       - name: Setup dotnet
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: ${{ github.workspace }}/dotnet/global.json
 
@@ -366,7 +370,9 @@ jobs:
 
       - name: Build src and tests
         shell: bash
-        run: dotnet build dotnet/filtered.slnx -c ${{ matrix.configuration }} -f ${{ matrix.targetFramework }} --warnaserror
+        # Unit tests do not launch the Copilot CLI, and dotnet-integration-test in this workflow
+        # does not supply GITHUB_TOKEN (live Copilot integration tests run in dotnet-integration-tests.yml).
+        run: dotnet build dotnet/filtered.slnx -c ${{ matrix.configuration }} -f ${{ matrix.targetFramework }} -p:CopilotSkipCliDownload=true --warnaserror
 
       - name: Generate test-type filtered solutions
         shell: pwsh
@@ -416,14 +422,6 @@ jobs:
         shell: bash
         run: echo "github.event_name:${{ github.event_name }} matrix.integration-tests:${{ matrix.integration-tests }} github.event.action:${{ github.event.action }} github.event.pull_request.merged:${{ github.event.pull_request.merged }}"
 
-      - name: Azure CLI Login
-        if: matrix.integration-tests
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
       - name: Run Integration Tests
         shell: pwsh
         working-directory: dotnet
@@ -466,7 +464,7 @@ jobs:
       # Generate test reports and check coverage
       - name: Generate test reports
         if: ${{ !matrix.integration-tests && matrix.targetFramework == env.COVERAGE_FRAMEWORK }}
-        uses: danielpalme/ReportGenerator-GitHub-Action@861674232075b2c6bd1405a04c4bb9b150653e81 # 5.5.12
+        uses: danielpalme/ReportGenerator-GitHub-Action@70c37c4d588cff5bf9cf190830c6f01dfcfb884b # 5.6.1
         with:
           reports: "./TestResults/Coverage/**/*.cobertura.xml"
           targetdir: "./TestResults/Reports"
@@ -500,12 +498,11 @@ jobs:
     if: needs.paths-filter.outputs.dotnetChanges == 'true' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'))
     permissions:
       contents: read
-      id-token: "write"
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { targetFramework: "net10.0", os: "ubuntu-latest", configuration: Release, integration-tests: true }
+          - { targetFramework: "net11.0", os: "ubuntu-latest", configuration: Release, integration-tests: true }
           - { targetFramework: "net472", os: "windows-latest", configuration: Release, integration-tests: true }
     runs-on: ${{ matrix.os }}
     environment: integration
@@ -540,12 +537,14 @@ jobs:
   # live agents on a separate Foundry project). Running it in its own job keeps the overall
   # workflow time roughly flat: it executes in parallel to dotnet-build and dotnet-test and is
   # gated on paths-filter.outputs.foundryHostingChanges so unrelated edits skip the work.
+  #
+  # Turned off for now: this job needs Azure (az acr login and a live Foundry project), and CI
+  # no longer signs in to Azure. To turn it back on, remove `false &&` from the condition below.
   dotnet-foundry-hosted-it:
     needs: paths-filter
-    if: needs.paths-filter.outputs.foundryHostingChanges == 'true' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'))
+    if: false && needs.paths-filter.outputs.foundryHostingChanges == 'true' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'))
     permissions:
       contents: read
-      id-token: "write"
     runs-on: ubuntu-latest
     environment: integration
     # Scenario agents share @latest endpoints across PRs and branch runs.
@@ -569,26 +568,19 @@ jobs:
         uses: ./.github/actions/free-runner-disk-space
 
       - name: Setup dotnet
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: ${{ github.workspace }}/dotnet/global.json
 
       # Build the test csproj directly instead of a filtered slnx + -f override.
-      # The test project pins TargetFrameworks=net10.0 and its ProjectReference closure
+      # The test project pins TargetFrameworks=$(TestTargetFrameworksCore) and its ProjectReference closure
       # gives MSBuild a single-rooted graph, so each multi-targeted dependency is invoked
-      # exactly once for net10.0. This avoids the MSB3026/MSB3491/MSB4018/MSB3883 file-lock
+      # exactly once for that framework. This avoids the MSB3026/MSB3491/MSB4018/MSB3883 file-lock
       # collisions caused by parallel inner-builds racing on shared bin/obj output paths
       # under the previous slnx + global TFM override approach.
       - name: Build Foundry hosted IT (and its deps)
         shell: bash
         run: dotnet build dotnet/tests/Foundry.Hosting.IntegrationTests/Foundry.Hosting.IntegrationTests.csproj -c "$configuration" --warnaserror
-
-      - name: Azure CLI Login
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       # We rebuild and push the test container image on every IT run so framework code changes
       # are picked up; the image tag is content-hashed across the test container source AND its

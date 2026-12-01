@@ -2684,7 +2684,7 @@ class TestBuilderEdgeWiring:
         exec3 = SendActivityExecutor({"kind": "SendActivity", "activity": {"text": "3"}}, id="e3")
 
         # Simulate a chain by dynamically setting attribute
-        exec1._chain_executors = [exec1, exec2, exec3]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        exec1._chain_executors = [exec1, exec2, exec3]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         exit_exec = graph_builder._get_branch_exit(exec1)
 
@@ -2722,7 +2722,7 @@ class TestBuilderEdgeWiring:
         )
 
         # Simulate a single-action branch chain
-        goto_executor._chain_executors = [goto_executor]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        goto_executor._chain_executors = [goto_executor]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         exit_exec = graph_builder._get_branch_exit(goto_executor)
         assert exit_exec is None
@@ -2739,7 +2739,7 @@ class TestBuilderEdgeWiring:
             {"kind": "EndWorkflow", "id": "end"},
             id="end",
         )
-        end_executor._chain_executors = [end_executor]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        end_executor._chain_executors = [end_executor]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         exit_exec = graph_builder._get_branch_exit(end_executor)
         assert exit_exec is None
@@ -2763,7 +2763,7 @@ class TestBuilderEdgeWiring:
             {"kind": "GotoAction", "id": "goto_target", "actionId": "some_target"},
             id="goto_target",
         )
-        activity._chain_executors = [activity, goto]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        activity._chain_executors = [activity, goto]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         exit_exec = graph_builder._get_branch_exit(activity)
         assert exit_exec is None
@@ -2778,7 +2778,7 @@ class TestBuilderEdgeWiring:
 
         exec1 = SendActivityExecutor({"kind": "SendActivity", "activity": {"text": "1"}}, id="e1")
         exec2 = SendActivityExecutor({"kind": "SendActivity", "activity": {"text": "2"}}, id="e2")
-        exec1._chain_executors = [exec1, exec2]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        exec1._chain_executors = [exec1, exec2]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         exit_exec = graph_builder._get_branch_exit(exec1)
         assert exit_exec == exec2

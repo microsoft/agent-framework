@@ -347,9 +347,10 @@ public sealed class FoundryToolboxApprovalTests
 
         var services = new ServiceCollection();
         services.AddSingleton<AgentSessionStore>(new InMemoryAgentSessionStore());
-        services.AddSingleton<AIAgent>(new ChatClientAgent(client.Object));
-        var handler = new AgentFrameworkResponseHandler(
-            services.BuildServiceProvider(),
+        using var provider = services.BuildServiceProvider();
+        using var handler = new AgentFrameworkResponseHandler(
+            provider,
+            new FoundryHostedAgentSource(new ChatClientAgent(client.Object)),
             NullLogger<AgentFrameworkResponseHandler>.Instance,
             new FoundryResponsesServerOptions(),
             toolboxService);
@@ -414,9 +415,10 @@ public sealed class FoundryToolboxApprovalTests
         });
         var services = new ServiceCollection();
         services.AddSingleton<AgentSessionStore>(new InMemoryAgentSessionStore());
-        services.AddSingleton<AIAgent>(agent);
-        var handler = new AgentFrameworkResponseHandler(
-            services.BuildServiceProvider(),
+        using var provider = services.BuildServiceProvider();
+        using var handler = new AgentFrameworkResponseHandler(
+            provider,
+            new FoundryHostedAgentSource(agent),
             NullLogger<AgentFrameworkResponseHandler>.Instance);
         var request = new CreateResponse { Model = "test" };
         request.Input = BinaryData.FromObjectAsJson(new[]
@@ -486,9 +488,10 @@ public sealed class FoundryToolboxApprovalTests
             .Build();
         var services = new ServiceCollection();
         services.AddSingleton<AgentSessionStore>(new InMemoryAgentSessionStore());
-        services.AddSingleton(agent);
-        var handler = new AgentFrameworkResponseHandler(
-            services.BuildServiceProvider(),
+        using var provider = services.BuildServiceProvider();
+        using var handler = new AgentFrameworkResponseHandler(
+            provider,
+            new FoundryHostedAgentSource(agent),
             NullLogger<AgentFrameworkResponseHandler>.Instance);
         var request = new CreateResponse { Model = "test" };
         request.Input = BinaryData.FromObjectAsJson(new[]
@@ -556,9 +559,10 @@ public sealed class FoundryToolboxApprovalTests
 
         var services = new ServiceCollection();
         services.AddSingleton<AgentSessionStore>(new InMemoryAgentSessionStore());
-        services.AddSingleton<AIAgent>(agent);
-        var handler = new AgentFrameworkResponseHandler(
-            services.BuildServiceProvider(),
+        using var provider = services.BuildServiceProvider();
+        using var handler = new AgentFrameworkResponseHandler(
+            provider,
+            new FoundryHostedAgentSource(agent),
             NullLogger<AgentFrameworkResponseHandler>.Instance,
             new FoundryResponsesServerOptions(),
             toolboxService);

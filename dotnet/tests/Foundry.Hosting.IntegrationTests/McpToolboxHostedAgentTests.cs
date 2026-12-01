@@ -25,7 +25,7 @@ public sealed class McpToolboxHostedAgentTests(McpToolboxHostedAgentFixture fixt
     public async Task ToolboxExecution_UsesMcpCallerContractAsync()
     {
         // Arrange
-        ResponsesClient responses = this._fixture.AgentOpenAIClient.GetProjectResponsesClient();
+        ResponsesClient responses = this._fixture.AgentResponsesClient;
         CreateResponseOptions options = ProjectResponsesTestOptions.Create();
         options.StoredOutputEnabled = false;
         options.InputItems.Add(ResponseItem.CreateUserMessageItem(

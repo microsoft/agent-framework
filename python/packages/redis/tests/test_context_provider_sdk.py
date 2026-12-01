@@ -35,6 +35,9 @@ class _TransportConnection(Connection):
     async def can_read_destructive(self) -> bool:
         return False
 
+    async def can_read(self) -> bool:
+        return False
+
     async def send_packed_command(self, command: bytes | str | Iterable[bytes], check_health: bool = True) -> None:
         if isinstance(command, str):
             packet = command.encode()

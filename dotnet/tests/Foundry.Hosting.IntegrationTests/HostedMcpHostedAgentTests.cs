@@ -24,7 +24,7 @@ public sealed class HostedMcpHostedAgentTests(HostedMcpHostedAgentFixture fixtur
     public async Task InferenceHostedMcpExecution_UsesMcpCallerContractAsync()
     {
         // Arrange
-        ResponsesClient responses = this._fixture.AgentOpenAIClient.GetProjectResponsesClient();
+        ResponsesClient responses = this._fixture.AgentResponsesClient;
         CreateResponseOptions options = ProjectResponsesTestOptions.Create();
         options.StoredOutputEnabled = false;
         options.InputItems.Add(ResponseItem.CreateUserMessageItem(
