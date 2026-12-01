@@ -8,9 +8,9 @@
 //   1. Skills        — package finance know-how (valuation, risk-scoring) as discoverable SKILL.md
 //                      files the agent loads on demand. Optionally fold in centrally-managed Foundry
 //                      skills from a Foundry Toolbox MCP endpoint (opt-in via FOUNDRY_TOOLBOX_MCP_SERVER_URL).
-//   2. Shell         — a sandboxed shell, confined to the trade-confirmation vault, that the agent
-//                      uses to reorganize the accumulated confirmation files (year/month, rename,
-//                      archive). Guarded by a deny-list policy and a confined working directory.
+//   2. Shell         — a local shell that starts each command in the trade-confirmation vault, which
+//                      the agent uses to reorganize the accumulated confirmation files (year/month,
+//                      rename, archive). Every command needs approval; the shell is not sandboxed.
 //   3. CodeAct       — the agent writes and runs Python to crunch portfolio numbers, in a sandboxed
 //                      Hyperlight micro-VM (needs hardware virtualization).
 //   4. Background agents — fan out a per-ticker research sub-agent so several tickers are researched
@@ -130,13 +130,15 @@ AIAgent researchAgent = ResearchAgent.Create(chatClient);
 // </background>
 
 // <shell>
-// A sandboxed shell, confined to the trade-confirmation vault. ConfineWorkingDirectory re-anchors
-// every command to the vault, and the deny-list policy pre-filters obviously destructive commands.
-// (Patterns are a UX guardrail, not a security boundary — for hard isolation use DockerShellExecutor.)
+// A local shell that starts each command in the trade-confirmation vault. ResetWorkingDirectoryEachCall
+// moves every command back to the vault before it runs, and the deny-list policy pre-filters obviously
+// destructive commands. Neither is a security boundary: a command can still reach files outside the
+// vault (for example with `cd ..` or an absolute path). Each command needs approval, which is the
+// actual check. For hard isolation use DockerShellExecutor.
 await using var shellExecutor = new LocalShellExecutor(new LocalShellExecutorOptions
 {
     WorkingDirectory = vaultDir,
-    ConfineWorkingDirectory = true,
+    ResetWorkingDirectoryEachCall = true,
     Policy = new ShellPolicy(denyList:
     [
         @"\brm\s+-rf\b",
@@ -158,7 +160,7 @@ using var codeAct = new HyperlightCodeActProvider(HyperlightCodeActProviderOptio
 
 // <create_agent>
 // Turn the chat client into a HarnessAgent. On top of Post 2's file access and approvals we add the
-// four "scaling" capabilities: skills (our own provider), background agents, a confined shell, and
+// four "scaling" capabilities: skills (our own provider), background agents, an approval-gated shell, and
 // CodeAct.
 // The shell is wired up in two parts: the ShellEnvironmentProvider injects OS/shell/CWD info into the
 // system prompt, and the shell tool is registered below in ChatOptions.
@@ -188,7 +190,7 @@ AIAgent agent = chatClient.AsHarnessAgent(new HarnessAgentOptions
         [
             StockTools.CreateGetStockPriceTool(),
             TradingTools.CreatePlaceTradeTool(),
-            // The confined shell, exposed as the approval-gated run_shell tool.
+            // The local shell, exposed as the approval-gated run_shell tool.
             shellExecutor.AsAIFunction(requireApproval: true),
         ],
         Reasoning = new() { Effort = ReasoningEffort.Medium },

@@ -137,11 +137,13 @@ Makes the assistant *more capable* along four axes.
   `FileSkillsSource(..., script_runner=subprocess_script_runner)` so the skills' Python
   scripts can run. Optionally folds in centrally-managed **Foundry skills** served from a
   Foundry Toolbox MCP endpoint via `MCPSkillsSource` (opt-in; see below).
-- **Shell** — a `LocalShellTool` confined to the trade-confirmation vault
+- **Shell** — a `LocalShellTool` that starts each command in the trade-confirmation vault
   (`working/confirmations/`) lets the agent tidy the accumulated confirmation files (reorganize into
-  `year/month`, rename to `YYYY-MM-DD_TICKER_BUY|SELL.txt`). Guarded by a `ShellPolicy` deny-list
-  **and** a confined working directory; left at the default
-  `approval_mode="always_require"` so each command is surfaced for approval.
+  `year/month`, rename to `YYYY-MM-DD_TICKER_BUY|SELL.txt`). `reset_workdir_each_call` moves every
+  command back to the vault before it runs, and a `ShellPolicy` deny-list pre-filters obviously
+  destructive commands. Neither is a security boundary: a command can still reach files outside
+  the vault. The shell is left at the default `approval_mode="always_require"` so each command is
+  surfaced for approval, which is the actual check. For hard isolation use `DockerShellTool`.
 - **CodeAct** — a `MontyCodeActProvider` gives the agent a sandboxed, cross-platform Python
   interpreter to crunch portfolio numbers by writing and running code.
 - **Background agents** — a lean, web-search-only `TickerResearchAgent` is registered via

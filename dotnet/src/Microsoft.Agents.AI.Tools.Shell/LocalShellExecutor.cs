@@ -65,7 +65,7 @@ public sealed class LocalShellExecutor : ShellExecutor
     private readonly TimeSpan? _timeout;
     private readonly int _maxOutputBytes;
     private readonly string? _workingDirectory;
-    private readonly bool _confineWorkingDirectory;
+    private readonly bool _resetWorkingDirectoryEachCall;
     private readonly IReadOnlyDictionary<string, string?>? _environment;
     private readonly bool _cleanEnvironment;
     private readonly bool _acknowledgeUnsafe;
@@ -109,7 +109,7 @@ public sealed class LocalShellExecutor : ShellExecutor
         this._timeout = options.Timeout;
         this._maxOutputBytes = options.MaxOutputBytes;
         this._workingDirectory = options.WorkingDirectory;
-        this._confineWorkingDirectory = options.ConfineWorkingDirectory;
+        this._resetWorkingDirectoryEachCall = options.ResetWorkingDirectoryEachCall;
         this._environment = options.Environment;
         this._cleanEnvironment = options.CleanEnvironment;
         this._acknowledgeUnsafe = options.AcknowledgeUnsafe;
@@ -162,7 +162,7 @@ public sealed class LocalShellExecutor : ShellExecutor
             this._session ??= new ShellSession(
                 this._shell,
                 this._workingDirectory,
-                this._confineWorkingDirectory,
+                this._resetWorkingDirectoryEachCall,
                 this._environment,
                 this._cleanEnvironment,
                 this._maxOutputBytes);
@@ -186,7 +186,7 @@ public sealed class LocalShellExecutor : ShellExecutor
             this._session ??= new ShellSession(
                 this._shell,
                 this._workingDirectory,
-                this._confineWorkingDirectory,
+                this._resetWorkingDirectoryEachCall,
                 this._environment,
                 this._cleanEnvironment,
                 this._maxOutputBytes);

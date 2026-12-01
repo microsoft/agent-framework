@@ -82,7 +82,7 @@ async def main() -> None:
     print("\n=== persistent mode ===")
     async with LocalShellTool(
         mode="persistent",
-        confine_workdir=False,
+        reset_workdir_each_call=False,
         approval_mode="never_require",
         acknowledge_unsafe=True,
     ) as shell:

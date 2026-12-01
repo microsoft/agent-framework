@@ -416,10 +416,10 @@ public sealed class LocalShellExecutorTests
     }
 
     [Fact]
-    public async Task Persistent_ConfineWorkdir_ReanchorsAfterCdAwayAsync()
+    public async Task Persistent_ResetWorkingDirectoryEachCall_StartsInWorkingDirectoryAfterCdAwayAsync()
     {
         var rootDir = Path.GetTempPath();
-        var subDir = Path.Combine(rootDir, "af-shell-confine-" + Guid.NewGuid().ToString("N")[..8]);
+        var subDir = Path.Combine(rootDir, "af-shell-reset-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(subDir);
         try
         {
@@ -427,7 +427,7 @@ public sealed class LocalShellExecutorTests
             {
                 Mode = ShellMode.Persistent,
                 WorkingDirectory = rootDir,
-                ConfineWorkingDirectory = true,
+                ResetWorkingDirectoryEachCall = true,
                 Timeout = TimeSpan.FromSeconds(20),
             });
 
@@ -437,7 +437,7 @@ public sealed class LocalShellExecutorTests
                 : $"cd \"{subDir}\"";
             _ = await shell.RunAsync(cd);
 
-            // Second call: pwd. With confinement we should be re-anchored to rootDir.
+            // Second call: pwd. With the reset enabled we should start in rootDir again.
             var pwdCmd = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "(Get-Location).Path" : "pwd";
             var result = await shell.RunAsync(pwdCmd);
             Assert.Equal(0, result.ExitCode);
@@ -452,10 +452,51 @@ public sealed class LocalShellExecutorTests
     }
 
     [Fact]
-    public async Task Persistent_ConfineDisabled_AllowsCdToLeakAsync()
+    public async Task Persistent_ResetWorkingDirectoryEachCall_DoesNotRestrictFileAccessAsync()
+    {
+        // Arrange
+        var rootDir = Path.Combine(Path.GetTempPath(), "af-shell-access-" + Guid.NewGuid().ToString("N")[..8]);
+        var workDir = Path.Combine(rootDir, "work");
+        Directory.CreateDirectory(workDir);
+        var outsideFile = Path.Combine(rootDir, "outside.txt");
+        File.WriteAllText(outsideFile, "outside-content");
+        try
+        {
+            await using var shell = new LocalShellExecutor(new()
+            {
+                Mode = ShellMode.Persistent,
+                WorkingDirectory = workDir,
+                Timeout = TimeSpan.FromSeconds(20),
+            });
+            var isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+            var readAfterCd = isWindows
+                ? "Set-Location ..; Get-Content -Raw outside.txt"
+                : "cd .. && cat outside.txt";
+            var readByPath = isWindows
+                ? $"Get-Content -Raw -LiteralPath '{outsideFile}'"
+                : $"cat '{outsideFile}'";
+
+            // Act
+            var afterCd = await shell.RunAsync(readAfterCd);
+            var byPath = await shell.RunAsync(readByPath);
+
+            // Assert: the option only sets where a command starts; it does not block access outside it.
+            Assert.Equal(0, afterCd.ExitCode);
+            Assert.Contains("outside-content", afterCd.Stdout, StringComparison.Ordinal);
+            Assert.Equal(0, byPath.ExitCode);
+            Assert.Contains("outside-content", byPath.Stdout, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(rootDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task Persistent_ResetWorkingDirectoryEachCallDisabled_AllowsCdToLeakAsync()
     {
         var rootDir = Path.GetTempPath();
-        var subDir = Path.Combine(rootDir, "af-shell-noconfine-" + Guid.NewGuid().ToString("N")[..8]);
+        var subDir = Path.Combine(rootDir, "af-shell-noreset-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(subDir);
         try
         {
@@ -463,7 +504,7 @@ public sealed class LocalShellExecutorTests
             {
                 Mode = ShellMode.Persistent,
                 WorkingDirectory = rootDir,
-                ConfineWorkingDirectory = false,
+                ResetWorkingDirectoryEachCall = false,
                 Timeout = TimeSpan.FromSeconds(20),
             });
 

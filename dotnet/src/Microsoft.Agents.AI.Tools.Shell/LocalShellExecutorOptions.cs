@@ -48,18 +48,31 @@ public sealed class LocalShellExecutorOptions
 
     /// <summary>
     /// Working directory for the spawned shell. Defaults to the current
-    /// process directory. Required when <see cref="ConfineWorkingDirectory"/>
-    /// is <see langword="true"/>.
+    /// process directory. This is only where commands start; it does not
+    /// limit which files a command can reach.
+    /// <see cref="ResetWorkingDirectoryEachCall"/> only has an effect when
+    /// this is set.
     /// </summary>
     public string? WorkingDirectory { get; set; }
 
     /// <summary>
     /// When <see langword="true"/> (the default), every command in
     /// persistent mode is prefixed with a <c>cd</c> back into
-    /// <see cref="WorkingDirectory"/> so a wandering <c>cd</c> in one call
-    /// doesn't leak to the next.
+    /// <see cref="WorkingDirectory"/> so a <c>cd</c> in one call
+    /// doesn't carry over to the next. It has no effect in stateless mode,
+    /// where every command already starts in <see cref="WorkingDirectory"/>.
     /// </summary>
-    public bool ConfineWorkingDirectory { get; set; } = true;
+    /// <remarks>
+    /// This does not restrict file access. It only sets where a command
+    /// starts. A command can still change directory or use absolute paths
+    /// within the same call: <c>cd /tmp &amp;&amp; rm -rf .</c> touches
+    /// <c>/tmp</c>, and <c>cat /etc/passwd</c> reads a file outside
+    /// <see cref="WorkingDirectory"/>. <see cref="ShellPolicy"/> only filters
+    /// command text; it does not restrict file access either. To limit what
+    /// commands can reach, use an executor with separately enforced isolation
+    /// and restricted permissions, such as <see cref="DockerShellExecutor"/>.
+    /// </remarks>
+    public bool ResetWorkingDirectoryEachCall { get; set; } = true;
 
     /// <summary>
     /// Extra environment variables. Pass a <see langword="null"/> value to

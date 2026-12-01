@@ -13,13 +13,13 @@ It builds on Post 2's personal finance assistant and makes it *more capable* alo
   harness default. Optionally folds in centrally-managed **Foundry skills** discovered live from a
   Foundry **Toolbox MCP** endpoint via `FoundrySkills.ConnectAsync(...)` + `UseMcpSkills(...)`
   (opt-in; see below).
-- **Shell** — a `LocalShellExecutor` confined to the trade-confirmation vault
+- **Shell** — a `LocalShellExecutor` that starts each command in the trade-confirmation vault
   (`working/confirmations/`) lets the agent tidy the accumulated confirmation files (reorganize into
-  `year/month`, rename to `YYYY-MM-DD_TICKER_BUY|SELL.txt`). `ConfineWorkingDirectory` re-anchors
-  every command to the vault and a `ShellPolicy` deny-list pre-filters obviously destructive
-  commands. Exposed as the `run_shell` tool, which prompts for approval before each command runs.
-  (The deny-list is a UX guardrail, not a security boundary — for hard isolation use a
-  `DockerShellExecutor`.)
+  `year/month`, rename to `YYYY-MM-DD_TICKER_BUY|SELL.txt`). `ResetWorkingDirectoryEachCall` moves
+  every command back to the vault before it runs and a `ShellPolicy` deny-list pre-filters obviously
+  destructive commands. Exposed as the `run_shell` tool, which prompts for approval before each
+  command runs. (Neither the working directory nor the deny-list is a security boundary: a command
+  can still reach files outside the vault. For hard isolation use a `DockerShellExecutor`.)
 - **CodeAct** — a `HyperlightCodeActProvider` gives the agent a sandboxed Python interpreter to
   crunch portfolio numbers by writing and running code. It runs on Hyperlight (a micro-VM), so it
   requires hardware virtualization. The guest module path is resolved automatically from the

@@ -145,15 +145,16 @@ public static class ClawAgentFactory
         AgentSkillsProvider skillsProvider = skillsBuilder.Build();
         AIAgent researchAgent = ResearchAgent.Create(chatClient);
 
-        // Shell access is a powerful capability. It is confined to the local vault directory with a
-        // deny-list here, but on shared/hosted deployments it is disabled entirely (see hosted host).
+        // Shell access is a powerful capability. Commands start in the local vault directory and a
+        // deny-list filters obvious mistakes, but neither stops a command from reaching other files;
+        // approval is the actual check. On shared/hosted deployments it is disabled entirely (see hosted host).
         LocalShellExecutor? shell = null;
         if (options.EnableShell)
         {
             shell = new LocalShellExecutor(new LocalShellExecutorOptions
             {
                 WorkingDirectory = vaultDir,
-                ConfineWorkingDirectory = true,
+                ResetWorkingDirectoryEachCall = true,
                 Policy = new ShellPolicy(denyList:
                 [
                     @"\brm\s+-rf\b",
@@ -164,7 +165,7 @@ public static class ClawAgentFactory
                 ]),
                 Timeout = TimeSpan.FromSeconds(15),
             });
-            log("Shell enabled (confined to the confirmations vault). ");
+            log("Shell enabled (commands start in the confirmations vault and require approval). ");
         }
         else
         {
