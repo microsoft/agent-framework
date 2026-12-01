@@ -2,7 +2,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text.Json;
 using Microsoft.Agents.AI.Hosting.OpenAI.Responses.Converters;
 using Microsoft.Agents.AI.Hosting.OpenAI.Responses.Models;
@@ -41,8 +40,16 @@ internal static class AgentResponseExtensions
             });
         }
 
-        output.AddRange(agentResponse.Messages
-            .SelectMany(msg => msg.ToItemResource(context.IdGenerator, context.JsonSerializerOptions)));
+        HashSet<string>? informationalCallIds = null;
+        foreach (ChatMessage message in agentResponse.Messages)
+        {
+            CollectInformationalFunctionCallIds(message.Contents, ref informationalCallIds);
+        }
+
+        foreach (ChatMessage message in agentResponse.Messages)
+        {
+            output.AddRange(message.ToItemResourceCore(context.IdGenerator, context.JsonSerializerOptions, informationalCallIds));
+        }
 
         return new Response
         {
@@ -91,13 +98,51 @@ internal static class AgentResponseExtensions
     /// <returns>An enumerable of ItemResource objects.</returns>
     public static IEnumerable<ItemResource> ToItemResource(this ChatMessage message, IdGenerator idGenerator, JsonSerializerOptions jsonSerializerOptions)
     {
+        HashSet<string>? informationalCallIds = null;
+        CollectInformationalFunctionCallIds(message.Contents, ref informationalCallIds);
+        return message.ToItemResourceCore(idGenerator, jsonSerializerOptions, informationalCallIds);
+    }
+
+    internal static void CollectInformationalFunctionCallIds(
+        IEnumerable<AIContent> contents,
+        ref HashSet<string>? informationalCallIds)
+    {
+        foreach (AIContent content in contents)
+        {
+            if (content is FunctionCallContent { InformationalOnly: true } functionCall &&
+                !string.IsNullOrEmpty(functionCall.CallId))
+            {
+                (informationalCallIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(functionCall.CallId);
+            }
+        }
+    }
+
+    internal static bool IsInformationalFunctionResult(
+        FunctionResultContent functionResult,
+        HashSet<string>? informationalCallIds) =>
+        !string.IsNullOrEmpty(functionResult.CallId) &&
+        informationalCallIds?.Contains(functionResult.CallId) == true;
+
+    private static IEnumerable<ItemResource> ToItemResourceCore(
+        this ChatMessage message,
+        IdGenerator idGenerator,
+        JsonSerializerOptions jsonSerializerOptions,
+        HashSet<string>? informationalCallIds)
+    {
         List<ItemContent> contents = [];
         foreach (AIContent content in message.Contents)
         {
             switch (content)
             {
+                case FunctionCallContent { InformationalOnly: true }:
+                    // Server-executed calls are notifications rather than client execution requests,
+                    // so they must not be emitted as OpenAI Responses function_call items.
+                    break;
                 case FunctionCallContent functionCallContent:
                     yield return functionCallContent.ToFunctionToolCallItemResource(idGenerator.GenerateFunctionCallId(), jsonSerializerOptions);
+                    break;
+                case FunctionResultContent functionResultContent when IsInformationalFunctionResult(functionResultContent, informationalCallIds):
+                    // Omit results paired with a suppressed server-executed function call.
                     break;
                 case FunctionResultContent functionResultContent:
                     yield return functionResultContent.ToFunctionToolCallOutputItemResource(

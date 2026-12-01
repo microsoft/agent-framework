@@ -1043,6 +1043,81 @@ public sealed class OpenAIResponsesIntegrationTests : IAsyncDisposable
             chatClient.FirstRequestOptions!.Tools!,
             tool => tool is AIFunction candidate && candidate.Name == FunctionName);
 
+        using System.Text.Json.JsonDocument document =
+            System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        List<System.Text.Json.JsonElement> outputItems =
+            document.RootElement.GetProperty("output").EnumerateArray().ToList();
+        System.Text.Json.JsonElement messageItem = Assert.Single(outputItems);
+        Assert.Equal("message", messageItem.GetProperty("type").GetString());
+        Assert.Equal("The weather tool completed.", messageItem.GetProperty("content")[0].GetProperty("text").GetString());
+
+        string GetWeather(string location)
+        {
+            invocationCount++;
+            return $"Sunny in {location}";
+        }
+    }
+
+    [Fact]
+    public async Task CreateResponseStreaming_WithHostedAIFunction_OmitsServerExecutedFunctionCallAndResultAsync()
+    {
+        // Arrange
+        const string AgentName = "hosted-function-tool-streaming-agent";
+        const string FunctionName = "get_weather";
+        int invocationCount = 0;
+        var chatClient = new TestHelpers.FunctionToolExecutingMockChatClient(FunctionName);
+        AIFunction function = AIFunctionFactory.Create(GetWeather, FunctionName);
+
+        this._httpClient = await this.CreateTestServerWithHostedToolAsync(
+            AgentName,
+            chatClient,
+            function);
+
+        using var content = new StringContent(
+            """{"input":"What's the weather in Valencia?","stream":true}""",
+            Encoding.UTF8,
+            "application/json");
+
+        // Act
+        using HttpResponseMessage response = await this._httpClient.PostAsync(
+            new Uri($"/{AgentName}/v1/responses", UriKind.Relative),
+            content);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(1, invocationCount);
+        Assert.Equal("Sunny in Valencia", chatClient.FunctionResult);
+
+        string ssePayload = await response.Content.ReadAsStringAsync();
+        List<System.Text.Json.JsonElement> events = ssePayload
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Where(line => line.StartsWith("data: ", StringComparison.Ordinal))
+            .Select(line =>
+            {
+                using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(line["data: ".Length..]);
+                return doc.RootElement.Clone();
+            })
+            .ToList();
+
+        Assert.DoesNotContain(events, e =>
+            string.Equals(e.GetProperty("type").GetString(), "response.function_call_arguments.delta", StringComparison.Ordinal) ||
+            string.Equals(e.GetProperty("type").GetString(), "response.function_call_arguments.done", StringComparison.Ordinal));
+
+        List<System.Text.Json.JsonElement> addedItems = events
+            .Where(e => string.Equals(e.GetProperty("type").GetString(), "response.output_item.added", StringComparison.Ordinal))
+            .ToList();
+        System.Text.Json.JsonElement addedItem = Assert.Single(addedItems);
+        Assert.Equal(0, addedItem.GetProperty("output_index").GetInt32());
+        Assert.Equal("message", addedItem.GetProperty("item").GetProperty("type").GetString());
+
+        System.Text.Json.JsonElement completedEvent = events.Last(
+            e => string.Equals(e.GetProperty("type").GetString(), "response.completed", StringComparison.Ordinal));
+        List<System.Text.Json.JsonElement> finalOutput =
+            completedEvent.GetProperty("response").GetProperty("output").EnumerateArray().ToList();
+        System.Text.Json.JsonElement finalMessage = Assert.Single(finalOutput);
+        Assert.Equal("message", finalMessage.GetProperty("type").GetString());
+        Assert.Equal("The weather tool completed.", finalMessage.GetProperty("content")[0].GetProperty("text").GetString());
+
         string GetWeather(string location)
         {
             invocationCount++;
