@@ -30,8 +30,8 @@ DecisionDefinition<RouteDecision> routing = DecisionDefinition<RouteDecision>.Cr
 // In production, consider using a specific credential (e.g., ManagedIdentityCredential) to avoid
 // latency issues, unintended credential probing, and potential security risks from fallback mechanisms.
 var projectClient = new AIProjectClient(new Uri(endpoint), new DefaultAzureCredential());
-using IChatClient fast = projectClient.GetProjectOpenAIClient().GetProjectResponsesClientForModel(fastModel).AsIChatClientWithStoredOutputDisabled(fastModel);
-using IChatClient reasoning = projectClient.GetProjectOpenAIClient().GetProjectResponsesClientForModel(reasoningModel).AsIChatClientWithStoredOutputDisabled(reasoningModel);
+using IChatClient fast = projectClient.GetProjectOpenAIClient().GetResponsesClient().AsIChatClientWithStoredOutputDisabled(fastModel);
+using IChatClient reasoning = projectClient.GetProjectOpenAIClient().GetResponsesClient().AsIChatClientWithStoredOutputDisabled(reasoningModel);
 Dictionary<Route, IChatClient> clients = new() { [Route.Fast] = fast, [Route.Reasoning] = reasoning };
 
 // <router>
