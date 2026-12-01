@@ -739,7 +739,6 @@ async def test_terminal_output_receives_sources_in_either_event_order(
             ]
             result = next(event["response"] for event in events if event["type"] == "response.completed")
         else:
-            events = []
             result = response.json()
         if stored:
             persisted = await client.get(f"/responses/{result['id']}")
