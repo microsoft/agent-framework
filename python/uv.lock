@@ -736,6 +736,7 @@ dependencies = [
     { name = "agent-framework-openai" },
     { name = "aiohttp" },
     { name = "azure-ai-projects" },
+    { name = "azure-identity" },
     { name = "httpx" },
 ]
 
@@ -750,6 +751,7 @@ requires-dist = [
     { name = "agent-framework-openai", editable = "packages/openai" },
     { name = "aiohttp", specifier = ">=3.9,<4" },
     { name = "azure-ai-projects", specifier = ">=2.2.0,<3" },
+    { name = "azure-identity", specifier = ">=1.15.0" },
     { name = "httpx", specifier = ">=0.28,<1" },
 ]
 

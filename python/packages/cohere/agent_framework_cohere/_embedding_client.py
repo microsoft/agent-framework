@@ -17,7 +17,7 @@ from agent_framework import (
     load_settings,
 )
 from agent_framework._settings import SecretString
-from agent_framework._telemetry import USER_AGENT_KEY, get_user_agent, mark_feature_used
+from agent_framework._telemetry import IS_TELEMETRY_ENABLED, USER_AGENT_KEY, get_user_agent, mark_feature_used
 from agent_framework.exceptions import (
     IntegrationException,
     IntegrationInvalidAuthException,
@@ -66,7 +66,7 @@ class CohereEmbeddingOptions(EmbeddingGenerationOptions, total=False):
             }
     """
 
-    input_type: Literal["search_document", "search_query", "classification", "clustering"]
+    input_type: Literal["search_document", "search_query", "classification", "clustering", "image"]
     """How the vectors are used. Defaults to ``"search_document"``."""
 
     truncate: Literal["NONE", "START", "END"]
@@ -98,27 +98,31 @@ class CohereEmbeddingSettings(TypedDict, total=False):
     base_url: str | None
 
 
-def _create_http_client() -> httpx.AsyncClient:
+def _create_http_client(*, auth: httpx.Auth | None = None) -> httpx.AsyncClient:
     """Create an HTTP client that adds the Agent Framework user agent to every request.
 
     ``AsyncClientV2`` does not accept custom headers, so the user agent is set by a request hook.
     """
 
     async def _add_user_agent(request: httpx.Request) -> None:  # ruff: ignore[unused-async] - httpx.AsyncClient hooks must be async
+        if not IS_TELEMETRY_ENABLED:
+            return
         sdk_user_agent = request.headers.get(USER_AGENT_KEY)
         user_agent = get_user_agent()
         request.headers[USER_AGENT_KEY] = f"{user_agent} {sdk_user_agent}" if sdk_user_agent else user_agent
 
-    return httpx.AsyncClient(timeout=300, follow_redirects=True, event_hooks={"request": [_add_user_agent]})
+    return httpx.AsyncClient(timeout=300, follow_redirects=True, auth=auth, event_hooks={"request": [_add_user_agent]})
 
 
-def create_cohere_client(*, api_key: str | CohereApiKeyProvider, base_url: str) -> AsyncClientV2:
+def create_cohere_client(
+    *, api_key: str | CohereApiKeyProvider, base_url: str, auth: httpx.Auth | None = None
+) -> AsyncClientV2:
     """Create a Cohere ``AsyncClientV2`` that the embedding client owns."""
     return AsyncClientV2(
         api_key=api_key,
         base_url=base_url,
         client_name="agent-framework",
-        httpx_client=_create_http_client(),
+        httpx_client=_create_http_client(auth=auth),
     )
 
 

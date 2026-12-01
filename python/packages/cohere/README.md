@@ -31,8 +31,9 @@ Each value passed to `get_embeddings` produces one vector:
 - A list of these parts is embedded as one combined input, for example a product photo with its
   description.
 
-Embed v4 accepts text, images, and combined inputs in the same call. Embed v3 models accept either
-text or images per call, so send them in separate `get_embeddings` calls.
+Embed v4 and newer accept text, images, and combined inputs in the same call. Embed v3 requires
+`input_type="image"` and accepts one image per request, separate from text requests. Model limits are
+enforced by the service; unsupported requests raise an integration error.
 
 ```python
 from agent_framework import Content
@@ -53,18 +54,28 @@ async with CohereEmbeddingClient(model="embed-v4.0") as client:
 `CohereFoundryEmbeddingClient` sends requests to the Foundry resource's
 `https://<resource>.services.ai.azure.com/providers/cohere` route. Use the deployment name as the model.
 
+For Microsoft Entra ID authentication, install `azure-identity` and `aiohttp`:
+
+```bash
+pip install azure-identity aiohttp
+```
+
 ```python
 from agent_framework_cohere import CohereFoundryEmbeddingClient
-from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+from azure.identity.aio import DefaultAzureCredential, get_bearer_token_provider
 
-token_provider = get_bearer_token_provider(DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default")
-async with CohereFoundryEmbeddingClient(
-    model="embed-v-4-0",
-    resource="my-foundry-resource",
-    azure_ad_token_provider=token_provider,
-) as client:
-    result = await client.get_embeddings(["Hello, world!"])
+async with DefaultAzureCredential() as credential:
+    token_provider = get_bearer_token_provider(credential, "https://cognitiveservices.azure.com/.default")
+    async with CohereFoundryEmbeddingClient(
+        model="embed-v-4-0",
+        resource="my-foundry-resource",
+        azure_ad_token_provider=token_provider,
+    ) as client:
+        result = await client.get_embeddings(["Hello, world!"])
 ```
+
+Synchronous token providers run in a worker thread and must not require a running event loop. They
+are serialized per client, so a synchronous provider shared across clients must be thread-safe.
 
 ### Configuration
 
@@ -83,7 +94,7 @@ async with CohereFoundryEmbeddingClient(
 
 | Option | Values | Purpose |
 |---|---|---|
-| `input_type` | `"search_document"` (default), `"search_query"`, `"classification"`, `"clustering"` | How the vectors are used |
+| `input_type` | `"search_document"` (default), `"search_query"`, `"classification"`, `"clustering"`, `"image"` | How the vectors are used |
 | `dimensions` | e.g. `256`, `512`, `1024`, `1536` | Sent as `output_dimension`; Embed v4 and newer |
 | `truncate` | `"NONE"`, `"START"`, `"END"` | How over-long input is handled |
 | `max_tokens` | `int` | Maximum tokens embedded per input |

@@ -1,9 +1,11 @@
 # Copyright (c) Microsoft. All rights reserved.
 
+import asyncio
 import json
+import threading
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -85,7 +87,11 @@ async def test_owned_client_is_closed() -> None:
     assert http_client.is_closed
 
 
-async def test_user_agent_hook_prepends_agent_framework() -> None:
+@pytest.mark.parametrize(
+    ("telemetry_enabled", "expected"),
+    [(True, "agent-framework-python/1 cohere/7.3.2"), (False, "cohere/7.3.2")],
+)
+async def test_user_agent_hook_respects_telemetry_opt_out(telemetry_enabled: bool, expected: str) -> None:
     seen: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -94,11 +100,14 @@ async def test_user_agent_hook_prepends_agent_framework() -> None:
 
     http_client = _create_http_client()
     http_client._transport = httpx.MockTransport(handler)
-    with patch("agent_framework_cohere._embedding_client.get_user_agent", return_value="agent-framework-python/1"):
+    with (
+        patch("agent_framework_cohere._embedding_client.IS_TELEMETRY_ENABLED", telemetry_enabled),
+        patch("agent_framework_cohere._embedding_client.get_user_agent", return_value="agent-framework-python/1"),
+    ):
         await http_client.get("https://cohere.test", headers={"User-Agent": "cohere/7.3.2"})
     await http_client.aclose()
 
-    assert seen == ["agent-framework-python/1 cohere/7.3.2"]
+    assert seen == [expected]
 
 
 # region get_embeddings
@@ -150,6 +159,24 @@ async def test_large_input_is_split_into_batches(
     assert len(result) == 97
     assert result[96].vector == pytest.approx([0.1, 0.2])
     assert result.usage == {"input_token_count": 16}
+
+
+async def test_older_model_image_limit_is_reported_by_service(
+    cohere_sdk_client: Callable[..., AsyncClientV2], embed_requests: list[httpx.Request]
+) -> None:
+    client = RawCohereEmbeddingClient(
+        model="custom-deployment",
+        client=cohere_sdk_client(status_code=400, error_message="total number of images must be at most 1"),
+    )
+    image = Content.from_data(data=PNG_BYTES, media_type="image/png")
+
+    with pytest.raises(IntegrationInvalidRequestException, match="total number of images must be at most 1"):
+        await client.get_embeddings([image, image], options={"input_type": "image"})
+
+    assert len(embed_requests) == 1
+    body = _body(embed_requests[0])
+    assert body["input_type"] == "image"
+    assert len(body["inputs"]) == 2
 
 
 async def test_remote_image_url_raises(
@@ -269,31 +296,154 @@ def test_foundry_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert client.service_url() == "https://custom.services.ai.azure.com/providers/cohere"
 
 
-def test_foundry_token_provider_takes_precedence() -> None:
-    calls: list[str] = []
+async def test_foundry_sync_token_provider_runs_off_event_loop_and_takes_precedence(
+    recording_token_provider: tuple[Callable[[], str], list[int]],
+    cohere_transport: Callable[..., httpx.MockTransport],
+    embed_requests: list[httpx.Request],
+) -> None:
+    token_provider, threads = recording_token_provider
+    event_loop_thread = threading.get_ident()
 
-    def token_provider() -> str:
-        calls.append("token")
-        return "entra-token"
-
-    client = RawCohereFoundryEmbeddingClient(
+    async with RawCohereFoundryEmbeddingClient(
         model="embed-v-4-0", resource="r", api_key="unused", azure_ad_token_provider=token_provider
+    ) as client:
+        client.client._client_wrapper.httpx_client.httpx_client._transport = cohere_transport()
+        await client.get_embeddings(["hello"])
+
+    assert embed_requests[0].headers["Authorization"] == "Bearer entra-token"
+    assert len(threads) == 1 and threads[0] != event_loop_thread
+
+
+async def test_cancelled_request_does_not_overlap_sync_token_provider_calls(
+    blocking_token_provider: tuple[Callable[[], str], threading.Event, threading.Event, threading.Event],
+    cohere_transport: Callable[..., httpx.MockTransport],
+) -> None:
+    token_provider, first_started, release_first, second_started = blocking_token_provider
+
+    async with RawCohereFoundryEmbeddingClient(
+        model="embed-v-4-0", resource="r", azure_ad_token_provider=token_provider
+    ) as client:
+        client.client._client_wrapper.httpx_client.httpx_client._transport = cohere_transport()
+        first_request = asyncio.create_task(client.get_embeddings(["first"]))
+        second_request: asyncio.Task[Any] | None = None
+        try:
+            assert await asyncio.to_thread(first_started.wait, 5)
+            first_request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first_request
+
+            second_request = asyncio.create_task(client.get_embeddings(["second"]))
+            assert not await asyncio.to_thread(second_started.wait, 0.2)
+        finally:
+            release_first.set()
+            if not first_request.done():
+                await asyncio.wait_for(first_request, 5)
+            if second_request is not None:
+                await asyncio.wait_for(second_request, 5)
+
+    assert second_started.is_set()
+
+
+async def test_cancelled_queued_request_does_not_call_sync_token_provider(
+    blocking_token_provider: tuple[Callable[[], str], threading.Event, threading.Event, threading.Event],
+    cohere_transport: Callable[..., httpx.MockTransport],
+) -> None:
+    token_provider, first_started, release_first, second_started = blocking_token_provider
+
+    async with RawCohereFoundryEmbeddingClient(
+        model="embed-v-4-0", resource="r", azure_ad_token_provider=token_provider
+    ) as client:
+        client.client._client_wrapper.httpx_client.httpx_client._transport = cohere_transport()
+        first_request = asyncio.create_task(client.get_embeddings(["first"]))
+        second_request: asyncio.Task[Any] | None = None
+        try:
+            assert await asyncio.to_thread(first_started.wait, 5)
+            second_request = asyncio.create_task(client.get_embeddings(["second"]))
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(second_request), 0.2)
+            second_request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await second_request
+        finally:
+            release_first.set()
+            await asyncio.wait_for(first_request, 5)
+            if second_request is not None and not second_request.done():
+                second_request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await second_request
+
+        assert not await asyncio.to_thread(second_started.wait, 0.2)
+
+
+async def test_foundry_async_token_provider(
+    cohere_transport: Callable[..., httpx.MockTransport], embed_requests: list[httpx.Request]
+) -> None:
+    token_provider = AsyncMock(return_value="entra-token")
+
+    async with RawCohereFoundryEmbeddingClient(
+        model="embed-v-4-0", resource="r", azure_ad_token_provider=token_provider
+    ) as client:
+        client.client._client_wrapper.httpx_client.httpx_client._transport = cohere_transport()
+        await client.get_embeddings(["hello"])
+
+    token_provider.assert_awaited_once()
+    assert embed_requests[0].headers["Authorization"] == "Bearer entra-token"
+
+
+async def test_foundry_token_provider_failure_does_not_send_request(
+    cohere_transport: Callable[..., httpx.MockTransport], embed_requests: list[httpx.Request]
+) -> None:
+    token_provider = AsyncMock(side_effect=RuntimeError("token acquisition failed"))
+
+    async with RawCohereFoundryEmbeddingClient(
+        model="embed-v-4-0", resource="r", azure_ad_token_provider=token_provider
+    ) as client:
+        client.client._client_wrapper.httpx_client.httpx_client._transport = cohere_transport()
+        with pytest.raises(IntegrationException, match="token acquisition failed"):
+            await client.get_embeddings(["hello"])
+
+    assert embed_requests == []
+
+
+async def test_foundry_token_provider_rejects_http(
+    cohere_transport: Callable[..., httpx.MockTransport], embed_requests: list[httpx.Request]
+) -> None:
+    token_provider = AsyncMock(return_value="entra-token")
+
+    async with RawCohereFoundryEmbeddingClient(
+        model="embed-v-4-0", base_url="http://example.test", azure_ad_token_provider=token_provider
+    ) as client:
+        client.client._client_wrapper.httpx_client.httpx_client._transport = cohere_transport()
+        with pytest.raises(IntegrationException, match="requires an HTTPS endpoint"):
+            await client.get_embeddings(["hello"])
+
+    token_provider.assert_not_awaited()
+    assert embed_requests == []
+
+
+async def test_foundry_token_is_not_sent_on_cross_origin_redirect() -> None:
+    token_provider = AsyncMock(return_value="entra-token")
+    handler = MagicMock(
+        side_effect=[
+            httpx.Response(307, headers={"Location": "https://other.example/v2/embed"}),
+            httpx.Response(
+                200,
+                json={"id": "embed-1", "response_type": "embeddings_by_type", "embeddings": {"float": [[0.1]]}},
+            ),
+        ]
     )
 
-    assert client.client._client_wrapper.get_headers()["Authorization"] == "Bearer entra-token"
-    assert calls == ["token"]
+    async with RawCohereFoundryEmbeddingClient(
+        model="embed-v-4-0", resource="r", azure_ad_token_provider=token_provider
+    ) as client:
+        client.client._client_wrapper.httpx_client.httpx_client._transport = httpx.MockTransport(handler)
+        await client.get_embeddings(["hello"])
 
-
-def test_foundry_rejects_async_token_provider() -> None:
-    async def token_provider() -> str:
-        return "entra-token"
-
-    with pytest.raises(TypeError, match="synchronous"):
-        RawCohereFoundryEmbeddingClient(
-            model="embed-v-4-0",
-            resource="r",
-            azure_ad_token_provider=token_provider,  # type: ignore[arg-type]
-        )
+    first_request = handler.call_args_list[0].args[0]
+    redirected_request = handler.call_args_list[1].args[0]
+    assert first_request.headers["Authorization"] == "Bearer entra-token"
+    assert "Authorization" not in redirected_request.headers
+    token_provider.assert_awaited_once()
 
 
 def test_foundry_requires_endpoint() -> None:

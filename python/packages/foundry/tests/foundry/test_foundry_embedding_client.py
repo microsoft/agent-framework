@@ -3,22 +3,29 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Sequence
+from importlib import import_module
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
+import agent_framework._telemetry as telemetry
 import pytest
 from agent_framework import Content, SecretString
 from agent_framework._telemetry import USER_AGENT_KEY, get_user_agent
 from agent_framework.exceptions import IntegrationInvalidResponseException
-from azure.core.credentials import AzureKeyCredential
+from azure.core.credentials import AccessToken, AzureKeyCredential
+from azure.core.credentials_async import AsyncTokenCredential
 from azure.identity.aio import AzureCliCredential
+from openai import DefaultAsyncHttpxClient
 
 from agent_framework_foundry import (
     FoundryEmbeddingClient,
     FoundryEmbeddingOptions,
     RawFoundryEmbeddingClient,
 )
+
+_OPENAI_HTTPX = cast(Any, import_module(DefaultAsyncHttpxClient.__mro__[1].__module__.partition(".")[0]))
 
 
 def _make_embed_response(
@@ -133,18 +140,62 @@ class TestRawFoundryEmbeddingClient:
 
         openai_type.assert_not_called()
 
-    async def test_models_endpoint_token_credential(self) -> None:
-        """A token credential is used as an async bearer token provider."""
-        credential = MagicMock()
-        credential.get_token = AsyncMock(return_value=MagicMock(token="entra-token"))
+    @pytest.mark.parametrize(("expires_in", "expected_tokens"), [(3600, ["first", "first"]), (1, ["first", "second"])])
+    async def test_models_endpoint_token_credential_caches_and_refreshes(
+        self, expires_in: int, expected_tokens: list[str]
+    ) -> None:
+        """The bearer token provider reuses valid tokens and refreshes expiring tokens."""
+        credential = MagicMock(spec=AsyncTokenCredential)
+        credential.get_token = AsyncMock(
+            side_effect=[
+                AccessToken("first", int(time.time()) + expires_in),
+                AccessToken("second", int(time.time()) + 3600),
+            ]
+        )
         with patch("openai.AsyncOpenAI") as openai_type:
             RawFoundryEmbeddingClient(
                 model="test-model", endpoint="https://test.services.ai.azure.com", credential=credential
             )
 
         token_provider = openai_type.call_args.kwargs["api_key"]
-        assert await token_provider() == "entra-token"
-        credential.get_token.assert_awaited_once_with("https://cognitiveservices.azure.com/.default")
+        assert [await token_provider(), await token_provider()] == expected_tokens
+        assert credential.get_token.await_count == len(set(expected_tokens))
+        credential.get_token.assert_awaited_with("https://cognitiveservices.azure.com/.default")
+
+    @pytest.mark.parametrize("telemetry_enabled", [True, False])
+    @pytest.mark.parametrize("user_agent_header", ["User-Agent", "user-agent"])
+    async def test_models_endpoint_user_agent_on_wire(self, telemetry_enabled: bool, user_agent_header: str) -> None:
+        """Models requests preserve custom headers and respect the User-Agent opt-out."""
+        handler = MagicMock(
+            return_value=_OPENAI_HTTPX.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [{"object": "embedding", "embedding": [0.1, 0.2], "index": 0}],
+                    "model": "test-model",
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                },
+            )
+        )
+        with patch.object(telemetry, "IS_TELEMETRY_ENABLED", telemetry_enabled):
+            client = RawFoundryEmbeddingClient(
+                model="test-model",
+                endpoint="https://test.services.ai.azure.com",
+                api_key="test-key",
+                default_headers={"X-Test": "value", user_agent_header: "custom/1.0"},
+            )
+            openai_client = client._openai_client
+            assert openai_client is not None
+            openai_client._client._transport = _OPENAI_HTTPX.MockTransport(handler)
+            try:
+                await client.get_embeddings(["hello"])
+            finally:
+                await client.close()
+
+        request = handler.call_args.args[0]
+        assert request.headers["X-Test"] == "value"
+        assert "custom/1.0" in request.headers["User-Agent"]
+        assert ("agent-framework-python/" in request.headers["User-Agent"]) is telemetry_enabled
 
     def test_models_endpoint_requires_credential(self) -> None:
         """A Foundry Models endpoint requires an API key or credential."""
@@ -391,7 +442,9 @@ class TestRawFoundryEmbeddingClient:
         )
         assert project_client_type.call_args.kwargs["credential"] is credential
         assert project_client_type.call_args.kwargs["allow_preview"] is True
-        assert project_client_type.call_args.kwargs["user_agent"] == get_user_agent()
+        assert ("user_agent" in project_client_type.call_args.kwargs) is telemetry.IS_TELEMETRY_ENABLED
+        if telemetry.IS_TELEMETRY_ENABLED:
+            assert project_client_type.call_args.kwargs["user_agent"] == get_user_agent()
         project_client.get_openai_client.assert_called_once_with(
             default_headers=default_headers,
             http_client=ANY,
@@ -491,6 +544,7 @@ class TestRawFoundryEmbeddingClient:
                 },
                 clear=True,
             ),
+            patch.object(telemetry, "IS_TELEMETRY_ENABLED", True),
             patch("openai.AsyncOpenAI") as openai_type,
         ):
             client = RawFoundryEmbeddingClient()
@@ -499,7 +553,7 @@ class TestRawFoundryEmbeddingClient:
         openai_type.assert_called_once_with(
             base_url="https://env.openai.azure.com/openai/v1/",
             api_key="env-key",
-            default_headers=None,
+            default_headers={USER_AGENT_KEY: get_user_agent()},
             http_client=ANY,
         )
 

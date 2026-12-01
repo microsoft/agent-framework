@@ -10,10 +10,11 @@ Integration with Cohere for multimodal embedding generation.
 - Images are sent as `image_url` parts. `Content.from_data` produces a data URI, which Cohere accepts
   directly.
 - `AsyncClientV2` does not accept custom headers, so the Agent Framework user agent is added by an
-  httpx request hook on the owned HTTP client.
+  httpx request hook on the owned HTTP client when user-agent telemetry is enabled.
 - `CohereFoundryEmbeddingClient` mirrors `AnthropicFoundryClient`: separate settings with
-  `COHERE_FOUNDRY_*` variables, `resource` or `base_url`, and an API key or a synchronous Microsoft
-  Entra token provider. The Cohere SDK passes a callable `api_key` as a bearer token.
+  `COHERE_FOUNDRY_*` variables, `resource` or `base_url`, and an API key or an asynchronous or
+  synchronous Microsoft Entra token provider. An httpx authentication flow supplies bearer tokens
+  without blocking the event loop.
 - A client passed in by the caller is never closed by `close()`.
 
 ## Main Classes

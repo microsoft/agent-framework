@@ -21,11 +21,18 @@ from agent_framework import (
     UsageDetails,
     load_settings,
 )
-from agent_framework._telemetry import IS_TELEMETRY_ENABLED, USER_AGENT_KEY, get_user_agent, mark_feature_used
+from agent_framework._telemetry import (
+    IS_TELEMETRY_ENABLED,
+    USER_AGENT_KEY,
+    get_user_agent,
+    mark_feature_used,
+    prepend_agent_framework_to_user_agent,
+)
 from agent_framework.exceptions import IntegrationInvalidResponseException
 from agent_framework.observability import EmbeddingTelemetryLayer
 from azure.core.credentials import AzureKeyCredential
 from azure.core.credentials_async import AsyncTokenCredential
+from azure.identity.aio import get_bearer_token_provider
 
 from ._feature_usage import (
     FeatureIndex,
@@ -81,15 +88,6 @@ def _get_models_openai_base_url(endpoint: str) -> str:
 
 
 _COGNITIVE_SERVICES_SCOPE = "https://cognitiveservices.azure.com/.default"
-
-
-def _token_provider(credential: AsyncTokenCredential) -> Callable[[], Awaitable[str]]:
-    """Return an OpenAI SDK ``api_key`` callable that gets a bearer token from an async credential."""
-
-    async def _get_token() -> str:
-        return (await credential.get_token(_COGNITIVE_SERVICES_SCOPE)).token
-
-    return _get_token
 
 
 def _is_image_content(value: Content) -> bool:
@@ -175,7 +173,7 @@ class RawFoundryEmbeddingClient(
             Models endpoint, it can be used instead of ``api_key``.
         allow_preview: Enables preview opt-in on an internally created
             ``AIProjectClient``.
-        default_headers: Additional HTTP headers for project OpenAI requests.
+        default_headers: Additional HTTP headers for OpenAI requests.
         env_file_path: Path to .env file for settings.
         env_file_encoding: Encoding for .env file.
     """
@@ -258,7 +256,7 @@ class RawFoundryEmbeddingClient(
             if isinstance(credential, AzureKeyCredential):
                 openai_api_key = credential.key
             elif credential is not None:
-                openai_api_key = _token_provider(credential)
+                openai_api_key = get_bearer_token_provider(credential, _COGNITIVE_SERVICES_SCOPE)
             elif models_api_key := settings.get("models_api_key"):
                 openai_api_key = models_api_key.get_secret_value()
             else:
@@ -269,7 +267,7 @@ class RawFoundryEmbeddingClient(
             self._openai_client = AsyncOpenAI(
                 base_url=_get_models_openai_base_url(resolved_models_endpoint),
                 api_key=openai_api_key,
-                default_headers=self.default_headers,
+                default_headers=prepend_agent_framework_to_user_agent(dict(default_headers or {})),
                 http_client=create_foundry_feature_usage_http_client(),
             )
             self._endpoint = str(self._openai_client.base_url)
@@ -467,7 +465,7 @@ class FoundryEmbeddingClient(
         credential: Async Azure credential.
         allow_preview: Enables preview opt-in on an internally created
             ``AIProjectClient``.
-        default_headers: Additional HTTP headers for project OpenAI requests.
+        default_headers: Additional HTTP headers for OpenAI requests.
         otel_provider_name: Override for the OpenTelemetry provider name.
         env_file_path: Path to .env file for settings.
         env_file_encoding: Encoding for .env file.

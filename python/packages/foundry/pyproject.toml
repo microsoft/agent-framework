@@ -27,6 +27,7 @@ dependencies = [
     "agent-framework-openai>=1.18.0,<2",
     "aiohttp>=3.9,<4",
     "azure-ai-projects>=2.2.0,<3",
+    "azure-identity>=1.15.0",
     "httpx>=0.28,<1",
 ]
 
