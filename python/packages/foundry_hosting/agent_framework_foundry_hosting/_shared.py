@@ -16,7 +16,6 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Ite
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
-from functools import cached_property
 from types import MappingProxyType
 from typing import Any, Generic, Literal, Protocol, TypeAlias, TypeGuard, cast
 
@@ -391,6 +390,13 @@ class ResponsesRequest:
         self.conversation_id = context.conversation_id
         self._input_items = deepcopy(list(input_items))
         self._workflow_responses: Callable[[], dict[str, Any]] | None = None
+        self._options: ChatOptions | None = None
+        self._options_error: InvalidHostedRequest | None = None
+        try:
+            self._options = _responses_chat_options(cast(CreateResponse, deepcopy(dict(request))))
+        except InvalidHostedRequest as exc:
+            # Parsers that ignore options must still accept the request.
+            self._options_error = exc
 
     @classmethod
     async def from_context(
@@ -399,9 +405,9 @@ class ResponsesRequest:
         """Resolve this turn's item references before invoking a developer callback."""
         return cls(request, context, scope, input_items=await context.get_input_items())
 
-    @cached_property
+    @property
     def options(self) -> ChatOptions:
-        """Normalize caller inference settings without automatically applying them.
+        """Caller inference settings, normalized to ``ChatOptions`` and never applied automatically.
 
         Only host input, transport, storage, and continuation fields are excluded.
         Other caller settings, including model, instructions, tools, metadata, and
@@ -414,9 +420,13 @@ class ResponsesRequest:
 
         A tool selection without a generic equivalent raises ``InvalidHostedRequest``
         rather than weakening its constraints; use ``raw_request`` to handle it.
-        Normalization is deferred so raw parsers and default hosts can ignore these settings.
+        Options are prepared when the request is created. A normalization error is
+        raised only on access, so parsers that ignore options still accept the request.
+        Each access returns a new copy.
         """
-        return _responses_chat_options(cast(CreateResponse, deepcopy(dict(self.raw_request))))
+        if self._options_error is not None:
+            raise self._options_error
+        return cast(ChatOptions, deepcopy(self._options))
 
     def get_input_items(self) -> list[Item]:
         """Read only this turn's input items, not earlier conversation history."""
