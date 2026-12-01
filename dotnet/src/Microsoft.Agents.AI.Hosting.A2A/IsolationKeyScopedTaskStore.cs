@@ -25,7 +25,7 @@ namespace Microsoft.Agents.AI.Hosting.A2A;
 /// values are stripped again before being returned, so callers only ever observe bare identifiers.
 /// </para>
 /// </remarks>
-public sealed class IsolationKeyScopedTaskStore : ITaskStore
+internal sealed class IsolationKeyScopedTaskStore : ITaskStore
 {
     private readonly ITaskStore _innerStore;
     private readonly AgentIsolationKeyProvider? _keyProvider;

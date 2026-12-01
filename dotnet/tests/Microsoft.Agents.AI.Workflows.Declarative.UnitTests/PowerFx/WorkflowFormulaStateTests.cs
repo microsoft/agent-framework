@@ -189,6 +189,128 @@ public class WorkflowFormulaStateTests
     }
 
     [Theory]
+    [InlineData(VariableScopeNames.Local, false)]
+    [InlineData(VariableScopeNames.Global, false)]
+    [InlineData(VariableScopeNames.System, false)]
+    [InlineData(VariableScopeNames.Local, true)]
+    [InlineData(VariableScopeNames.Global, true)]
+    [InlineData(VariableScopeNames.System, true)]
+    public async Task RestoreAsync_RestoresSensitivityWithoutCreatingValuesAsync(string scope, bool snapshot)
+    {
+        // Arrange
+        Dictionary<(string? Scope, string Key), PortableValue> values = [];
+        Dictionary<(string? Scope, string Key), SensitivityLevel> sensitivities = new()
+        {
+            [(WorkflowFormulaState.GetSensitivityScopeName(scope), "Result")] = SensitivityLevel.Sensitive,
+        };
+        IWorkflowContext context = CreateStateContext(values, sensitivities).Object;
+
+        // Act
+        if (snapshot)
+        {
+            await this.State.RestoreSnapshotAsync(context, CancellationToken.None);
+        }
+        else
+        {
+            await this.State.RestoreCheckpointAsync(context, CancellationToken.None);
+        }
+
+        // Assert
+        Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("Result", scope));
+        Assert.IsType<BlankValue>(this.State.Get("Result", scope));
+        Assert.DoesNotContain("Result", this.State.Keys(scope));
+        Assert.Empty(values);
+    }
+
+    [Theory]
+    [InlineData(VariableScopeNames.Local, false)]
+    [InlineData(VariableScopeNames.Topic, false)]
+    [InlineData(VariableScopeNames.Global, false)]
+    [InlineData(VariableScopeNames.Local, true)]
+    [InlineData(VariableScopeNames.Topic, true)]
+    [InlineData(VariableScopeNames.Global, true)]
+    public async Task ClearScopeAsync_ClearsSensitivityOnlyEntriesAsync(string scope, bool snapshot)
+    {
+        // Arrange
+        string canonicalScope = WorkflowFormulaState.GetScopeName(scope);
+        string otherScope = string.Equals(canonicalScope, VariableScopeNames.Local, StringComparison.Ordinal)
+            ? VariableScopeNames.Global : VariableScopeNames.Local;
+        Dictionary<(string? Scope, string Key), PortableValue> values = new()
+        {
+            [(VariableScopeNames.Topic, "Result")] = new("native"),
+        };
+        Dictionary<(string? Scope, string Key), SensitivityLevel> sensitivities = [];
+        Mock<IWorkflowContext> source = CreateStateContext(values, sensitivities);
+        DeclarativeWorkflowContext context = new(source.Object, this.State);
+        foreach (string targetScope in new[] { canonicalScope, otherScope })
+        {
+            this.State.SetSensitivity("Result", targetScope, SensitivityLevel.Sensitive);
+            await WorkflowFormulaState.QueueSensitivityUpdateAsync(source.Object, "Result", targetScope,
+                SensitivityLevel.Sensitive, delete: false, CancellationToken.None);
+        }
+        await context.QueueStateUpdateAsync("Existing", "value", scope, SensitivityLevel.Sensitive);
+
+        // Act
+        await context.QueueClearScopeAsync(scope);
+        WorkflowFormulaState restored = new(RecalcEngineFactory.Create());
+        if (snapshot)
+        {
+            await restored.RestoreSnapshotAsync(source.Object, CancellationToken.None);
+        }
+        else
+        {
+            await restored.RestoreCheckpointAsync(source.Object, CancellationToken.None);
+        }
+
+        // Assert
+        Assert.Equal(SensitivityLevel.None, this.State.GetSensitivity("Result", scope));
+        Assert.Equal(SensitivityLevel.None, this.State.GetScopeSensitivity(scope));
+        Assert.Equal(SensitivityLevel.None, restored.GetSensitivity("Result", scope));
+        Assert.Equal(SensitivityLevel.None, restored.GetScopeSensitivity(scope));
+        Assert.DoesNotContain("Result", this.State.Keys(scope));
+        Assert.DoesNotContain("Result", restored.Keys(scope));
+        Assert.False(values.ContainsKey((canonicalScope, "Result")));
+        Assert.IsType<BlankValue>(restored.Get("Existing", scope));
+        Assert.Equal(SensitivityLevel.Sensitive, restored.GetSensitivity("Result", otherScope));
+        Assert.Equal("native", values[(VariableScopeNames.Topic, "Result")].As<string>());
+        source.Verify(c => c.QueueStateUpdateAsync(
+            "Result", It.IsAny<UnassignedValue>(), canonicalScope, It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RestoreAsync_FiltersSensitivityOnlyEnvironmentEntriesAsync(bool snapshot)
+    {
+        // Arrange
+        Dictionary<(string? Scope, string Key), PortableValue> values = [];
+        string scope = WorkflowFormulaState.GetSensitivityScopeName(VariableScopeNames.Environment);
+        Dictionary<(string? Scope, string Key), SensitivityLevel> sensitivities = new()
+        {
+            [(scope, "Allowed")] = SensitivityLevel.Sensitive,
+            [(scope, "Excluded")] = SensitivityLevel.Sensitive,
+        };
+        IWorkflowContext context = CreateStateContext(values, sensitivities).Object;
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(), restorableEnvironmentVariables: ["Allowed"]);
+
+        // Act
+        if (snapshot)
+        {
+            await state.RestoreSnapshotAsync(context, CancellationToken.None);
+        }
+        else
+        {
+            await state.RestoreCheckpointAsync(context, CancellationToken.None);
+        }
+
+        // Assert
+        Assert.Equal(SensitivityLevel.Sensitive, state.GetSensitivity("Allowed", VariableScopeNames.Environment));
+        Assert.Equal(SensitivityLevel.None, state.GetSensitivity("Excluded", VariableScopeNames.Environment));
+        Assert.Empty(state.Keys(VariableScopeNames.Environment));
+        Assert.Empty(values);
+    }
+
+    [Theory]
     [InlineData(VariableScopeNames.Local, VariableScopeNames.Topic, false, false)]
     [InlineData(VariableScopeNames.Topic, VariableScopeNames.Local, false, false)]
     [InlineData(VariableScopeNames.Local, VariableScopeNames.Topic, true, false)]
