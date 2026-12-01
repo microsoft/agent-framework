@@ -36,6 +36,7 @@ public class HostedUserIdTests
         var capturingAgent = new HostedContextCapturingAgent();
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
+        TestResponsesProvider.ConfigureIsolatedLocalHost(builder);
         builder.Services.AddFoundryResponses(capturingAgent, new TestAgentSessionStore());
         builder.Services.AddLogging();
 

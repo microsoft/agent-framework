@@ -93,6 +93,7 @@ public sealed class HostedOutboundUserAgentTests : IAsyncDisposable
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
+        TestResponsesProvider.ConfigureIsolatedLocalHost(builder);
 
         // Build a real ChatClientAgent whose IChatClient is MEAI's OpenAIResponsesChatClient
         // wrapping a ProjectResponsesClient backed by a fake HTTP handler. After AgentFrameworkResponseHandler
