@@ -380,23 +380,22 @@ internal sealed class WorkflowExpressionEngine
             throw new DeclarativeActionException($"Expression can't be more than {maximumLength} characters.");
         }
 
-        if (GetDepth(this._state.Engine.Parse(expressionText, this._parserOptions).Root) > MaximumExpressionDepth)
-        {
-            throw new DeclarativeActionException($"Expression can't be nested more than {MaximumExpressionDepth} levels.");
-        }
+        ValidateExpressionDepth(this._state.Engine.Parse(expressionText, this._parserOptions).Root);
     }
 
-    // Measured without recursion since the tree depth isn't known to be bounded yet.
-    private static int GetDepth(TexlNode root)
+    // Walk iteratively to avoid recursion on an unvalidated tree.
+    private static void ValidateExpressionDepth(TexlNode root)
     {
-        int maximumDepth = 0;
         Stack<(TexlNode Node, int Depth)> pending = new();
         pending.Push((root, 1));
 
         while (pending.Count > 0)
         {
             (TexlNode node, int depth) = pending.Pop();
-            maximumDepth = Math.Max(maximumDepth, depth);
+            if (depth > MaximumExpressionDepth)
+            {
+                throw new DeclarativeActionException($"Expression can't be nested more than {MaximumExpressionDepth} levels.");
+            }
 
             switch (node)
             {
@@ -429,8 +428,6 @@ internal sealed class WorkflowExpressionEngine
                     break;
             }
         }
-
-        return maximumDepth;
     }
 
     private static bool ContainsError(FormulaValue value) =>
