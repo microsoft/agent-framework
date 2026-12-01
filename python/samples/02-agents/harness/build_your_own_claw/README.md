@@ -139,7 +139,7 @@ Makes the assistant *more capable* along four axes.
   Foundry Toolbox MCP endpoint via `MCPSkillsSource` (opt-in; see below).
 - **Shell** — a `LocalShellTool` that starts each command in the trade-confirmation vault
   (`working/confirmations/`) lets the agent tidy the accumulated confirmation files (reorganize into
-  `year/month`, rename to `YYYY-MM-DD_TICKER_BUY|SELL.txt`). `reset_workdir_each_call` moves every
+  `year/month`, rename to `YYYY-MM-DD_TICKER_BUY|SELL.txt`). By default the tool moves every
   command back to the vault before it runs, and a `ShellPolicy` deny-list pre-filters obviously
   destructive commands. Neither is a security boundary: a command can still reach files outside
   the vault. The shell is left at the default `approval_mode="always_require"` so each command is

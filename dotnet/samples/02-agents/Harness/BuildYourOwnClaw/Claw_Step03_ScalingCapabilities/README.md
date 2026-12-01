@@ -15,7 +15,7 @@ It builds on Post 2's personal finance assistant and makes it *more capable* alo
   (opt-in; see below).
 - **Shell** — a `LocalShellExecutor` that starts each command in the trade-confirmation vault
   (`working/confirmations/`) lets the agent tidy the accumulated confirmation files (reorganize into
-  `year/month`, rename to `YYYY-MM-DD_TICKER_BUY|SELL.txt`). `ResetWorkingDirectoryEachCall` moves
+  `year/month`, rename to `YYYY-MM-DD_TICKER_BUY|SELL.txt`). By default the executor moves
   every command back to the vault before it runs and a `ShellPolicy` deny-list pre-filters obviously
   destructive commands. Exposed as the `run_shell` tool, which prompts for approval before each
   command runs. (Neither the working directory nor the deny-list is a security boundary: a command

@@ -113,16 +113,17 @@ class LocalShellTool:
         workdir: Working directory for commands. Defaults to the current
             working directory. This is only where commands start; it does
             not limit which files a command can reach. In persistent mode,
-            each command starts here again when
-            ``reset_workdir_each_call=True`` — see that argument.
-        reset_workdir_each_call: When ``True`` (default), each command in
-            persistent mode is prefixed with a ``cd`` back into ``workdir``,
-            so a ``cd`` in one call does not carry over to the next. It only
-            has an effect when ``workdir`` is set explicitly. It has no
-            effect in stateless mode, where every command already starts in
-            ``workdir``.
+            each command starts here again unless
+            ``disable_workdir_reset_on_each_call=True`` — see that argument.
+        disable_workdir_reset_on_each_call: When ``False`` (default), each
+            command in persistent mode is prefixed with a ``cd`` back into
+            ``workdir``, so a ``cd`` in one call does not carry over to the
+            next. Set to ``True`` to let a ``cd`` carry over to later calls.
+            The reset only happens when ``workdir`` is set explicitly. This
+            argument has no effect in stateless mode, where every command
+            already starts in ``workdir``.
 
-            **This does not restrict file access.** It only sets where a
+            **The reset does not restrict file access.** It only sets where a
             command starts. A command can still change directory or use
             absolute paths within the same call: ``cd /tmp && rm -rf .``
             touches ``/tmp``, and ``cat /etc/passwd`` reads a file outside
@@ -179,7 +180,7 @@ class LocalShellTool:
         mode: ShellMode = "persistent",
         shell: str | Sequence[str] | None = None,
         workdir: str | os.PathLike[str] | None = None,
-        reset_workdir_each_call: bool = True,
+        disable_workdir_reset_on_each_call: bool = False,
         env: Mapping[str, str] | None = None,
         clean_env: bool = False,
         policy: ShellPolicy | None = None,
@@ -206,7 +207,7 @@ class LocalShellTool:
         self._mode: ShellMode = mode
         self._shell_override = shell
         self._workdir: str | None = os.fspath(workdir) if workdir is not None else None
-        self._reset_workdir_each_call = reset_workdir_each_call
+        self._reset_workdir_each_call = not disable_workdir_reset_on_each_call
         self._policy = policy or ShellPolicy()
         self._timeout = timeout
         self._max_stdout_bytes = max_stdout_bytes
@@ -369,7 +370,7 @@ class LocalShellTool:
     # ------------------------------------------------------------------ helpers
 
     def _maybe_reset_workdir(self, command: str) -> str:
-        """Prefix ``cd`` when ``reset_workdir_each_call`` is enabled and workdir is set."""
+        """Prefix ``cd`` unless the reset is disabled or workdir is not set."""
         if not self._reset_workdir_each_call or self._workdir is None:
             return command
         # Idempotent prefix: cd back before each command so a `cd` in one

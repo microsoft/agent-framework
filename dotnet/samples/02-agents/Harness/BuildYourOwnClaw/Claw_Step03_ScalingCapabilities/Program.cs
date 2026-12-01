@@ -130,7 +130,7 @@ AIAgent researchAgent = ResearchAgent.Create(chatClient);
 // </background>
 
 // <shell>
-// A local shell that starts each command in the trade-confirmation vault. ResetWorkingDirectoryEachCall
+// A local shell that starts each command in the trade-confirmation vault. By default the executor
 // moves every command back to the vault before it runs, and the deny-list policy pre-filters obviously
 // destructive commands. Neither is a security boundary: a command can still reach files outside the
 // vault (for example with `cd ..` or an absolute path). Each command needs approval, which is the
@@ -138,7 +138,6 @@ AIAgent researchAgent = ResearchAgent.Create(chatClient);
 await using var shellExecutor = new LocalShellExecutor(new LocalShellExecutorOptions
 {
     WorkingDirectory = vaultDir,
-    ResetWorkingDirectoryEachCall = true,
     Policy = new ShellPolicy(denyList:
     [
         @"\brm\s+-rf\b",

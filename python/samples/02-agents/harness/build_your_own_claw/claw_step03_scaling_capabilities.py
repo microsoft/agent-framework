@@ -260,7 +260,7 @@ def _build_research_agent(client: FoundryChatClient) -> Any:
 def _build_shell() -> LocalShellTool:
     """A local shell that starts each command in the trade-confirmation vault.
 
-    ``reset_workdir_each_call`` moves every command back to the vault before it runs, and the
+    By default the tool moves every command back to the vault before it runs, and the
     deny-list pre-filters obviously destructive command shapes. Neither is a security boundary:
     a command can still reach files outside the vault (for example with ``cd ..`` or an absolute
     path). Left at the default ``approval_mode="always_require"`` so each command is surfaced for
@@ -269,7 +269,6 @@ def _build_shell() -> LocalShellTool:
     return LocalShellTool(
         mode="persistent",
         workdir=str(_VAULT_DIR),
-        reset_workdir_each_call=True,
         policy=ShellPolicy(
             denylist=[
                 r"\brm\s+-rf\b",

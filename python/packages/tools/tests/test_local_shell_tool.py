@@ -715,7 +715,7 @@ async def test_persistent_preserves_cwd_and_exports_across_calls(tmp_path: os.Pa
         approval_mode="never_require",
         acknowledge_unsafe=True,
         workdir=str(tmp_path),
-        reset_workdir_each_call=False,
+        disable_workdir_reset_on_each_call=True,
     ) as tool:
         await tool.run("export AGENT_FRAMEWORK_TEST_MARKER=xyz")
         result = await tool.run("echo $AGENT_FRAMEWORK_TEST_MARKER")
@@ -824,7 +824,7 @@ async def test_persistent_preserves_state_powershell(tmp_path: os.PathLike[str])
         approval_mode="never_require",
         acknowledge_unsafe=True,
         workdir=str(tmp_path),
-        reset_workdir_each_call=False,
+        disable_workdir_reset_on_each_call=True,
     ) as tool:
         await tool.run("$env:AGENT_FRAMEWORK_TEST_MARKER = 'xyz'")
         result = await tool.run("Write-Output $env:AGENT_FRAMEWORK_TEST_MARKER")
@@ -964,7 +964,7 @@ async def test_variable_shell_approval_cannot_be_replayed_on_later_turn_or_sessi
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX persistent workdir reset test")
 async def test_persistent_resets_workdir_each_call_by_default(tmp_path: os.PathLike[str]) -> None:
-    """With the default ``reset_workdir_each_call=True``, a ``cd`` in one call
+    """By default (``disable_workdir_reset_on_each_call=False``), a ``cd`` in one call
     must not leak into the next: each command starts in ``workdir`` again."""
     subdir = os.path.join(str(tmp_path), "sub")
     os.mkdir(subdir)
@@ -980,8 +980,8 @@ async def test_persistent_resets_workdir_each_call_by_default(tmp_path: os.PathL
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX persistent workdir reset test")
-async def test_persistent_reset_workdir_each_call_does_not_restrict_file_access(tmp_path: Path) -> None:
-    """``reset_workdir_each_call`` only sets where a command starts. A single
+async def test_persistent_workdir_reset_does_not_restrict_file_access(tmp_path: Path) -> None:
+    """The per-call workdir reset only sets where a command starts. A single
     command can still leave ``workdir`` and read files outside it; only the
     next call starts back in ``workdir``."""
     workdir = tmp_path / "work"

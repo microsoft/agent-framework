@@ -109,7 +109,7 @@ public sealed class LocalShellExecutor : ShellExecutor
         this._timeout = options.Timeout;
         this._maxOutputBytes = options.MaxOutputBytes;
         this._workingDirectory = options.WorkingDirectory;
-        this._resetWorkingDirectoryEachCall = options.ResetWorkingDirectoryEachCall;
+        this._resetWorkingDirectoryEachCall = !options.DisableWorkingDirectoryResetOnEachCall;
         this._environment = options.Environment;
         this._cleanEnvironment = options.CleanEnvironment;
         this._acknowledgeUnsafe = options.AcknowledgeUnsafe;

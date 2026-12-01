@@ -258,7 +258,6 @@ def _build_shell() -> LocalShellTool:
     return LocalShellTool(
         mode="persistent",
         workdir=str(_VAULT_DIR),
-        reset_workdir_each_call=True,
         policy=ShellPolicy(
             denylist=[
                 r"\brm\s+-rf\b",

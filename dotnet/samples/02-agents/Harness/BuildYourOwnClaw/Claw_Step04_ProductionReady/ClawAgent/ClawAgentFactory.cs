@@ -154,7 +154,6 @@ public static class ClawAgentFactory
             shell = new LocalShellExecutor(new LocalShellExecutorOptions
             {
                 WorkingDirectory = vaultDir,
-                ResetWorkingDirectoryEachCall = true,
                 Policy = new ShellPolicy(denyList:
                 [
                     @"\brm\s+-rf\b",

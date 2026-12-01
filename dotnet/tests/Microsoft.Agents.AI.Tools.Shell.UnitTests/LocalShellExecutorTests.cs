@@ -416,7 +416,7 @@ public sealed class LocalShellExecutorTests
     }
 
     [Fact]
-    public async Task Persistent_ResetWorkingDirectoryEachCall_StartsInWorkingDirectoryAfterCdAwayAsync()
+    public async Task Persistent_ByDefault_StartsInWorkingDirectoryAfterCdAwayAsync()
     {
         var rootDir = Path.GetTempPath();
         var subDir = Path.Join(rootDir, "af-shell-reset-" + Guid.NewGuid().ToString("N")[..8]);
@@ -427,7 +427,6 @@ public sealed class LocalShellExecutorTests
             {
                 Mode = ShellMode.Persistent,
                 WorkingDirectory = rootDir,
-                ResetWorkingDirectoryEachCall = true,
                 Timeout = TimeSpan.FromSeconds(20),
             });
 
@@ -452,7 +451,7 @@ public sealed class LocalShellExecutorTests
     }
 
     [Fact]
-    public async Task Persistent_ResetWorkingDirectoryEachCall_DoesNotRestrictFileAccessAsync()
+    public async Task Persistent_WorkingDirectoryReset_DoesNotRestrictFileAccessAsync()
     {
         // Arrange
         var rootDir = Path.Join(Path.GetTempPath(), "af-shell-access-" + Guid.NewGuid().ToString("N")[..8]);
@@ -493,7 +492,7 @@ public sealed class LocalShellExecutorTests
     }
 
     [Fact]
-    public async Task Persistent_ResetWorkingDirectoryEachCallDisabled_AllowsCdToLeakAsync()
+    public async Task Persistent_DisableWorkingDirectoryResetOnEachCall_AllowsCdToLeakAsync()
     {
         var rootDir = Path.GetTempPath();
         var subDir = Path.Join(rootDir, "af-shell-noreset-" + Guid.NewGuid().ToString("N")[..8]);
@@ -504,7 +503,7 @@ public sealed class LocalShellExecutorTests
             {
                 Mode = ShellMode.Persistent,
                 WorkingDirectory = rootDir,
-                ResetWorkingDirectoryEachCall = false,
+                DisableWorkingDirectoryResetOnEachCall = true,
                 Timeout = TimeSpan.FromSeconds(20),
             });
 
