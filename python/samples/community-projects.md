@@ -17,6 +17,7 @@ the Agent Framework Python SDK. Entries are reviewed against the
 
 | Name | Brief description | Scenarios | Project | Issues |
 | --- | --- | --- | --- | --- |
+| Agent Commerce Gateway | Function tools for the API endpoints behind a self-hosted Agent Commerce Gateway, which pay with x402 within spending limits set in code. | Discover a gateway's endpoints as function tools; per-call and daily USDC limits checked before a payment is signed; tool approval before paid calls | [agent-framework-agent-commerce](https://acg.devlab.group/docs/integrations/microsoft-agent-framework) | [Open an issue](https://github.com/devlab-group/agent-commerce-clients/issues/new) |
 | Engram | Durable memory tools with optional middleware for Agent Framework agents. | Explicit cross-session memory recall and persistence; automatic recall and capture | [agent-framework-engram](https://github.com/lumetra-io/engram-agent-framework) | [Open an issue](https://github.com/lumetra-io/engram-agent-framework/issues/new/choose) |
 
 ## Context providers
