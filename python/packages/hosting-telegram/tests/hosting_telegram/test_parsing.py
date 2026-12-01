@@ -252,6 +252,8 @@ class TestTelegramToRun:
             f"https://api.telegram.org/file/bot123456:{'x' * 35}/photos/p1.jpg",
             f"https://proxy.example/fetch?u=https%3A%2F%2Fapi.telegram.org%2Ffile%2Fbot123456%3A{'x' * 35}%2Fp1.jpg",
             f"https://proxy.example/fetch?u=https%253A%252F%252Fapi.telegram.org%252Ffile%252Fbot123456%253A{'x' * 35}",
+            f"https://proxy.example/file?token=123456:{'x' * 35}&path=p1.jpg",
+            f"https://proxy.example/file?token=123456%3A{'x' * 35}&path=p1.jpg",
         ],
     )
     async def test_media_resolver_rejects_bot_token_url(self, url: str) -> None:

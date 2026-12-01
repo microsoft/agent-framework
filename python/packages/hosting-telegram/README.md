@@ -47,7 +47,9 @@ long-running service. Your app remains fully responsible for:
   the file with `getFile` and return a `data:` URI, or return a
   credential-free URL. Do not return the Bot API file URL
   (`https://api.telegram.org/file/bot<token>/...`): it carries the bot token,
-  and `telegram_to_run` raises `RuntimeError` for it.
+  and `telegram_to_run` raises `RuntimeError` for it. The same applies to any
+  other URL that contains the token, such as a proxy URL with the token in a
+  query value.
 - `telegram_from_run(result, *, chat_id, parse_mode=None)` -- render a
   finished run as one `TelegramOperation` (`sendPhoto` when the response has
   an image, otherwise `sendMessage`, falling back to `"(no response)"`).

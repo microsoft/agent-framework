@@ -168,6 +168,9 @@ def test_a2a_to_run_validates_url_part_input_modes() -> None:
     with raises(ValueError, match="image/png"):
         a2a_to_run(data_uri, input_modes=["text"])
 
+    with raises(ValueError, match="application/octet-stream"):
+        a2a_to_run(url_message("data:not-a-media-type"), input_modes=["image/*"])
+
 
 def test_a2a_from_run_converts_final_response() -> None:
     response = AgentResponse(

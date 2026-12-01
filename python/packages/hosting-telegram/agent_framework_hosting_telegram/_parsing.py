@@ -42,7 +42,7 @@ _COMMAND_PATTERN = re.compile(r"^/(?P<name>[A-Za-z0-9_]+)(?:@(?P<bot>[A-Za-z0-9_
 
 # Matches the `bot<id>:<secret>` token in Bot API file URLs such as
 # `https://api.telegram.org/file/bot<token>/<file_path>`.
-_BOT_TOKEN_PATTERN = re.compile(r"(?<![A-Za-z0-9])bot\d+:[A-Za-z0-9_-]{30,}", re.IGNORECASE)
+_BOT_TOKEN_PATTERN = re.compile(r"(?<![A-Za-z0-9])(?:bot)?\d+:[A-Za-z0-9_-]{30,}", re.IGNORECASE)
 _MAX_URL_DECODE_ROUNDS = 5
 
 ResolveFileUrl = Callable[[str], Awaitable[str | None]]
