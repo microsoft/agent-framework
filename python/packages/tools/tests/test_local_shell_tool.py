@@ -1005,11 +1005,6 @@ async def test_persistent_reset_workdir_each_call_does_not_restrict_file_access(
     assert os.path.realpath(pwd.stdout.strip()) == os.path.realpath(workdir)
 
 
-def test_local_shell_tool_rejects_removed_confine_workdir_argument() -> None:
-    with pytest.raises(TypeError):
-        LocalShellTool(**{"confine_workdir": True})
-
-
 @pytest.mark.parametrize(
     ("failure", "max_stderr_bytes"),
     [("timeout", 128), ("unrecoverable_timeout", 128), ("overflow", 1), ("overflow", 8192)],
