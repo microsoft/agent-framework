@@ -418,8 +418,14 @@ class ResponsesRequest:
         callers could replace your model, instructions, tools, or provider settings.
         Explicitly select or validate the options your application permits.
 
-        A tool selection without a generic equivalent raises ``InvalidHostedRequest``
-        rather than weakening its constraints; use ``raw_request`` to handle it.
+        ``tool_choice`` is converted when it is ``"auto"``, ``"none"``, or
+        ``"required"``, a named function choice, or an ``allowed_tools`` choice
+        listing only named functions. Other forms cannot be represented by
+        ``ChatOptions`` and accessing ``options`` raises ``InvalidHostedRequest``.
+        If your agent's client supports one of those forms, read it from
+        ``raw_request`` and pass it through using that client's API; otherwise,
+        reject it with your parser's validation error. The raw request preserves
+        the original value, so you do not need to reconstruct it.
         Options are prepared when the request is created. A normalization error is
         raised only on access, so parsers that ignore options still accept the request.
         Each access returns a new copy.
@@ -433,7 +439,10 @@ class ResponsesRequest:
         return list(self._input_items)
 
     def get_input_text(self) -> str:
-        """Join this turn's input text, returning an empty string when it has none."""
+        """Join this turn's input text, returning an empty string when it has none.
+
+        Use ``get_input_messages`` when the parser needs richer input content.
+        """
         texts: list[str] = []
         for item in self._input_items:
             if item["type"] == "message":
