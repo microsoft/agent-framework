@@ -104,7 +104,9 @@ def native_approval_agent(request: pytest.FixtureRequest) -> tuple[Agent, list[s
 
     executions: list[str] = []
     calls: list[list[Message]] = []
-    paths: tuple[str, ...] = getattr(request, "param", ("/safe",))
+    fixture_param = getattr(request, "param", ("/safe",))
+    with_middleware = isinstance(fixture_param, Mapping)
+    paths: tuple[str, ...] = tuple(fixture_param["paths"]) if with_middleware else fixture_param
 
     @tool(approval_mode="always_require")
     def delete_file(path: str) -> str:
@@ -136,7 +138,12 @@ def native_approval_agent(request: pytest.FixtureRequest) -> tuple[Agent, list[s
 
             return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
 
-    return Agent[ChatOptions](client=ApprovalClient(), tools=[delete_file]), executions, calls
+    middleware = None
+    if with_middleware:
+        from agent_framework import ToolApprovalMiddleware
+
+        middleware = [ToolApprovalMiddleware()]
+    return Agent[ChatOptions](client=ApprovalClient(), tools=[delete_file], middleware=middleware), executions, calls
 
 
 @pytest.fixture

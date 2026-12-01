@@ -170,13 +170,16 @@ This migration preserves Core's existing session-level guarantees. Durable singl
 workers and independently restored old snapshots requires separate native session-store coordination.
 Do not implement that guarantee in a hosting-specific approval manager.
 
-For #9530, both Responses hosts require complete pending MCP approval batches. The agent host validates
-all unanswered decisions before agent initialization or dispatch and rejects missing, duplicate,
-unknown, stale, or mismatched replies without mutating the session. A complete batch may mix approvals
-and rejections but not new user messages. Existing agent-host partial `function_call_output`
-continuations remain supported; native workflows require a complete batch of all pending replies.
-Clients must collect partial MCP decisions and submit them together, retrying an invalid batch against
-the original continuation.
+For #9530, both Responses hosts require complete MCP approval batches. The agent host validates all
+unanswered approvals already issued to the client before agent initialization or dispatch and rejects
+missing, duplicate, unknown, stale, or mismatched replies without changing pending approval state. A
+complete batch may mix approvals and rejections but not new user messages. Approvals queued by
+`ToolApprovalMiddleware` are issued one at a time; each response can reveal the next approval. Existing
+agent-host partial `function_call_output` continuations remain supported. Native workflows require a
+complete batch of all pending replies.
+
+Clients must submit every decision in the currently issued MCP batch together, then check the next
+response for additional approvals. Retry an invalid batch against the original continuation.
 
 The interim transport emits a terminal failed response with HTTP 200 after `response.created`. The
 intended HTTP contract rejects incomplete hosted MCP approval sets before streaming, response headers,

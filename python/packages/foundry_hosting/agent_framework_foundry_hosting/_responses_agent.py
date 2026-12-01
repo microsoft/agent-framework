@@ -43,8 +43,10 @@ from agent_framework import (
 )
 from agent_framework._telemetry import mark_feature_used
 from agent_framework._tools import (
+    _load_collected_approval_response_ids,  # pyright: ignore[reportPrivateUsage]
     _load_pending_approval_ids,  # pyright: ignore[reportPrivateUsage]
     _load_pending_approval_requests,  # pyright: ignore[reportPrivateUsage]
+    _load_queued_approval_ids,  # pyright: ignore[reportPrivateUsage]
     _store_pending_approval_requests,  # pyright: ignore[reportPrivateUsage]
 )
 from agent_framework.exceptions import AgentFrameworkException
@@ -1105,8 +1107,22 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         ]
         if len(set(reply_ids)) != len(reply_ids):
             raise _PublicResponseFailure(ValueError("Duplicate approval replies are not allowed."))
-        if set(reply_ids) != _load_pending_approval_ids(session):
-            raise _PublicResponseFailure(ValueError("Answer exactly the complete pending approval request batch."))
+        pending_requests = _load_pending_approval_requests(session)
+        issued_ids: set[str] = set()
+        for request_id in _load_pending_approval_ids(session):
+            pending_request = pending_requests.get(request_id)
+            occurrence_id = (
+                None
+                if pending_request is None
+                else pending_request.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
+            )
+            if isinstance(occurrence_id, str) and occurrence_id:
+                issued_ids.add(request_id)
+        issued_ids.difference_update(_load_collected_approval_response_ids(session))
+        if set(reply_ids) != issued_ids:
+            raise _PublicResponseFailure(
+                ValueError("Answer exactly the complete pending approval request batch that was issued.")
+            )
         return _PreparedApprovalTurn(session=session, session_storage=session_storage, input=loaded_input)
 
     async def _load_request_input(
@@ -1515,37 +1531,51 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             updates: _SignalledIterator[AgentResponseUpdate] | None = None
             deferred_updates: list[AgentResponseUpdate] = []
             deferred_bytes = 0
-            published_approvals: set[str] = set()
 
-            async def publish_update(
-                update: AgentResponseUpdate, *, complete_message: bool = False
+            async def publish_updates(
+                update_batch: Sequence[AgentResponseUpdate], *, complete_message: bool = False
             ) -> AsyncGenerator[ResponseStreamEvent]:
-                approval_requests = [
-                    content for content in update.contents if content.type == "function_approval_request"
+                projected_updates = list(update_batch)
+                approval_locations = [
+                    (update_index, content_index, content)
+                    for update_index, update in enumerate(update_batch)
+                    for content_index, content in enumerate(update.contents)
+                    if content.type == "function_approval_request"
                 ]
-                projected_update = update
-                if approval_requests:
+                if approval_locations:
                     if not stored or session_storage is None:
                         raise ValueError("Approval and user-input continuation requires store=true.")
                     pending = _load_pending_approval_requests(session)
-                    projected_requests: dict[int, Content] = {}
+                    pending_ids = _load_pending_approval_ids(session)
+                    eligible_ids = pending_ids - _load_queued_approval_ids(session)
+                    emitted_ids = [request.id for _, _, request in approval_locations]
+                    if len(set(emitted_ids)) != len(emitted_ids):
+                        raise _PublicResponseFailure(ValueError("The agent emitted duplicate approval requests."))
+                    projected_requests: dict[tuple[int, int], Content] = {}
                     assigned_occurrence = False
-                    for request in approval_requests:
-                        recorded = pending.get(request.id) if request.id is not None else None
+                    for update_index, content_index, request in approval_locations:
+                        if request.id is None or request.id not in eligible_ids:
+                            raise _PublicResponseFailure(
+                                ValueError("The agent emitted an approval request that is not currently pending.")
+                            )
+                        recorded = pending.get(request.id)
                         comparable = Content.from_dict(recorded.to_dict()) if recorded is not None else None
                         emitted = Content.from_dict(request.to_dict())
                         if comparable is not None:
                             comparable.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY, None)
                         emitted.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY, None)
-                        if comparable is None or comparable.to_dict() != emitted.to_dict():
+                        if (
+                            recorded is None
+                            or recorded.function_call is None
+                            or comparable is None
+                            or comparable.to_dict() != emitted.to_dict()
+                        ):
                             raise _PublicResponseFailure(
                                 ValueError(
                                     "The agent emitted an approval request without matching native pending state. "
                                     "Use native agent/session approval handling before the run completes."
                                 )
                             )
-                        if recorded is None or recorded.function_call is None or request.id is None:
-                            raise _PublicResponseFailure(ValueError("An approval request requires a native call."))
                         occurrence_id = recorded.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
                         if not isinstance(occurrence_id, str) or not occurrence_id:
                             occurrence_id = secrets.token_hex(16)
@@ -1553,14 +1583,27 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                             assigned_occurrence = True
                         projection = copy(request)
                         projection.id = _encode_native_approval_id(request.id, occurrence_id)
-                        projected_requests[id(request)] = projection
-                        published_approvals.add(request.id)
+                        projected_requests[update_index, content_index] = projection
+
+                    if any(
+                        (recorded := pending.get(request_id)) is None
+                        or not isinstance(recorded.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY), str)
+                        or not recorded.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
+                        for request_id in eligible_ids
+                    ):
+                        raise _PublicResponseFailure(
+                            ValueError("The agent must emit every unqueued pending approval request in the batch.")
+                        )
+
+                    for update_index in {location[0] for location in approval_locations}:
+                        projected_update = copy(update_batch[update_index])
+                        projected_update.contents = [
+                            projected_requests.get((update_index, content_index), content)
+                            for content_index, content in enumerate(update_batch[update_index].contents)
+                        ]
+                        projected_updates[update_index] = projected_update
                     if assigned_occurrence:
                         _store_pending_approval_requests(session, list(pending.values()))
-                    projected_update = copy(update)
-                    projected_update.contents = [
-                        projected_requests.get(id(content), content) for content in update.contents
-                    ]
                     await _set_agent_session(session_storage, context.response_id, session)
                     if context.conversation_id is not None and not conversation_already_committed:
                         if not configuration.agent_server_history:
@@ -1569,9 +1612,16 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                             await _set_agent_session(session_storage, context.conversation_id, session)
                         finally:
                             session.state.pop(_HOSTED_CONVERSATION_CLAIM_KEY, None)
-                async for event in tracker.handle_update(
-                    projected_update, complete_message=complete_message, approval_session_id=session.session_id
-                ):
+                for projected_update in projected_updates:
+                    async for event in tracker.handle_update(
+                        projected_update, complete_message=complete_message, approval_session_id=session.session_id
+                    ):
+                        yield event
+
+            async def publish_update(
+                update: AgentResponseUpdate, *, complete_message: bool = False
+            ) -> AsyncGenerator[ResponseStreamEvent]:
+                async for event in publish_updates([update], complete_message=complete_message):
                     yield event
 
             if provider_background:
@@ -1594,11 +1644,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 )
                 async with aclosing(responses):
                     async for response, output_count in responses:
-                        for update in _agent_response_updates(response, context.response_id):
-                            if context.shutdown.is_set() or cancellation_signal.is_set():
-                                break
-                            async for event in publish_update(update, complete_message=True):
-                                yield event
+                        response_updates = list(_agent_response_updates(response, context.response_id))
+                        if context.shutdown.is_set() or cancellation_signal.is_set():
+                            continue
+                        async for event in publish_updates(response_updates, complete_message=True):
+                            yield event
                         if context.shutdown.is_set() or cancellation_signal.is_set():
                             continue
                         for event in tracker.close():
@@ -1654,19 +1704,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                         "configure background_source='inference_service' with history_source='inference_service' "
                         "to resume it."
                     )
-                for update in deferred_updates:
-                    async for event in publish_update(update):
-                        yield event
-            if published_approvals:
-                pending = _load_pending_approval_requests(session)
-                if any(
-                    request_id not in pending
-                    or not pending[request_id].additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
-                    for request_id in _load_pending_approval_ids(session)
-                ):
-                    raise _PublicResponseFailure(
-                        ValueError("The agent must emit every pending approval request in the batch.")
-                    )
+                async for event in publish_updates(deferred_updates):
+                    yield event
         except (asyncio.CancelledError, GeneratorExit):
             request_interrupted = True
             raise

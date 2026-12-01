@@ -3374,6 +3374,55 @@ def _load_pending_approval_ids(invocation_session: AgentSession | None) -> set[s
     return pending - answered
 
 
+def _load_queued_approval_ids(invocation_session: AgentSession | None) -> set[str]:  # pyright: ignore[reportUnusedFunction]
+    """Return approval IDs queued by ToolApprovalMiddleware without changing session state."""
+    if not _has_authoritative_approval_session(invocation_session):
+        return set()
+    from ._harness._tool_approval import ToolApprovalState
+
+    queued: set[str] = set()
+    for raw_state in cast("AgentSession", invocation_session).state.values():
+        if isinstance(raw_state, ToolApprovalState):
+            raw_requests: Any = raw_state.queued_approval_requests
+        elif isinstance(raw_state, Mapping):
+            raw_requests = cast(Mapping[str, Any], raw_state).get("queued_approval_requests", [])
+        else:
+            continue
+        if not isinstance(raw_requests, list):
+            continue
+        for raw_request in cast(list[Any], raw_requests):
+            request = _content_from_state(raw_request)
+            if request is not None and request.type == "function_approval_request" and request.id is not None:
+                queued.add(request.id)
+    return queued
+
+
+def _load_collected_approval_response_ids(invocation_session: AgentSession | None) -> set[str]:  # pyright: ignore[reportUnusedFunction]
+    """Return approval IDs with decisions buffered by ToolApprovalMiddleware."""
+    if not _has_authoritative_approval_session(invocation_session):
+        return set()
+    from ._harness._tool_approval import ToolApprovalState
+
+    collected: set[str] = set()
+    for raw_state in cast("AgentSession", invocation_session).state.values():
+        if isinstance(raw_state, ToolApprovalState):
+            raw_responses: Any = raw_state.collected_approval_responses
+        elif isinstance(raw_state, Mapping):
+            raw_responses = cast(Mapping[str, Any], raw_state).get("collected_approval_responses", [])
+        else:
+            continue
+        if not isinstance(raw_responses, list):
+            continue
+        for raw_response in cast(list[Any], raw_responses):
+            response = _content_from_state(raw_response)
+            if response is None or response.type != "function_approval_response":
+                continue
+            request_id = response.additional_properties.get(_APPROVAL_REQUEST_ID_KEY)
+            if isinstance(request_id, str):
+                collected.add(request_id)
+    return collected
+
+
 def _save_pending_approval_requests(
     invocation_session: AgentSession | None,
     pending_requests: Mapping[str, Content],

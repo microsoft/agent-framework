@@ -665,6 +665,38 @@ def test_loading_pending_approval_ids_does_not_convert_typed_state() -> None:
     assert session.state["tool_approval"] is state
 
 
+def test_loading_queued_approval_ids_reads_all_middleware_states_without_mutating() -> None:
+    from agent_framework._harness._tool_approval import ToolApprovalState
+    from agent_framework._tools import _load_collected_approval_response_ids, _load_queued_approval_ids
+
+    default_request = Content.from_function_approval_request(
+        id="queued-default",
+        function_call=Content.from_function_call("queued-default", "tool", arguments={}, hosted=True),
+    )
+    custom_request = Content.from_function_approval_request(
+        id="queued-custom",
+        function_call=Content.from_function_call("queued-custom", "tool", arguments={}, hosted=True),
+    )
+    collected_response = default_request.to_function_approval_response(approved=False)
+    collected_response.additional_properties["_approval_request_id"] = "queued-default"
+    session = AgentSession(session_id="queued-approval-read-only")
+    session.state["tool_approval"] = {
+        "queued_approval_requests": [default_request.to_dict()],
+        "collected_approval_responses": [collected_response.to_dict()],
+    }
+    custom_state = ToolApprovalState(
+        queued_approval_requests=[custom_request],
+        collected_approval_responses=[collected_response],
+    )
+    session.state["custom_approval"] = custom_state
+    original_default_state = copy.deepcopy(session.state["tool_approval"])
+
+    assert _load_queued_approval_ids(session) == {"queued-default", "queued-custom"}
+    assert _load_collected_approval_response_ids(session) == {"queued-default"}
+    assert session.state["tool_approval"] == original_default_state
+    assert session.state["custom_approval"] is custom_state
+
+
 def test_occurrence_aware_approval_rejects_stale_reused_call_id_response(caplog: pytest.LogCaptureFixture) -> None:
     from agent_framework._tools import (
         _bind_approval_responses_to_pending_requests,
