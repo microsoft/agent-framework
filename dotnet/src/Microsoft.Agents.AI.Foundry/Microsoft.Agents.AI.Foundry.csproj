@@ -5,6 +5,7 @@
     <InjectSharedFeatureUsageUserAgent>true</InjectSharedFeatureUsageUserAgent>
     <InjectSharedHttpHeaderValidation>true</InjectSharedHttpHeaderValidation>
     <InjectSharedThrow>true</InjectSharedThrow>
+    <InjectSharedOpenAIDecisions>true</InjectSharedOpenAIDecisions>
     <NoWarn>$(NoWarn);AAIP001;AAIP002;OPENAI001;SCME0001</NoWarn>
   </PropertyGroup>
 

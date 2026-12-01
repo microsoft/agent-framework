@@ -916,6 +916,21 @@ internal static class AgentsSamples
             ],
         },
 
+        new SampleDefinition
+        {
+            Name = "FoundryAgent_Step27_DecisionRouting",
+            ProjectPath = "samples/02-agents/AgentProviders/foundry/Agent_Step27_DecisionRouting",
+            RequiredEnvironmentVariables = ["FOUNDRY_PROJECT_ENDPOINT", "FOUNDRY_DECISION_MODEL"],
+            OptionalEnvironmentVariables = ["FOUNDRY_MODEL", "FOUNDRY_REASONING_MODEL"],
+            MustContain = ["User:", "Route:", "Agent:"],
+            ExpectedOutputDescription =
+            [
+                "The question about the capital of France should be routed to Fast and answered with Paris.",
+                "The demand forecasting request should be routed to Reasoning and answered with a comparison of three methods and a recommendation.",
+                "The output should not contain error messages or stack traces.",
+            ],
+        },
+
         // ── Skipped samples ─────────────────────────────────────────────────
 
         new SampleDefinition
@@ -1226,6 +1241,20 @@ internal static class AgentsSamples
             [
                 "The output should show a multi-turn conversation about France: capital, landmarks, and height of the most famous one.",
                 "The output should show the conversation history retrieved from the server.",
+                "The output should not contain error messages or stack traces.",
+            ],
+        },
+
+        new SampleDefinition
+        {
+            Name = "Agent_OpenAI_Step07_DecisionTool",
+            ProjectPath = "samples/02-agents/AgentProviders/openai/Agent_OpenAI_Step07_DecisionTool",
+            RequiredEnvironmentVariables = ["OPENAI_API_KEY", "OPENAI_DECISION_MODEL_NAME"],
+            OptionalEnvironmentVariables = ["OPENAI_CHAT_MODEL_NAME"],
+            MustContain = ["Ticket:", "Tool result:", "Agent:"],
+            ExpectedOutputDescription =
+            [
+                "Each ticket should show a tool result with department, urgentProbability, and frustration values, followed by a one-line agent reply.",
                 "The output should not contain error messages or stack traces.",
             ],
         },

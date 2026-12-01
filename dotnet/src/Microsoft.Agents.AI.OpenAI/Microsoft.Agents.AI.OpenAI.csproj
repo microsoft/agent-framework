@@ -5,6 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <InjectSharedFeatureUsageUserAgent>true</InjectSharedFeatureUsageUserAgent>
     <InjectSharedThrow>true</InjectSharedThrow>
+    <InjectSharedOpenAIDecisions>true</InjectSharedOpenAIDecisions>
   </PropertyGroup>
 
   <Import Project="$(RepoRoot)/dotnet/nuget/nuget-package.props" />

@@ -99,6 +99,7 @@ covering basics, function tools, structured output, middleware, MCP, code interp
 | [Create from Response Client](./openai/Agent_OpenAI_Step04_CreateFromOpenAIResponseClient/) | Create agent from OpenAI Response client |
 | [Conversation](./openai/Agent_OpenAI_Step05_Conversation/) | Multi-turn conversations with OpenAI |
 | [Code Interpreter](./openai/Agent_OpenAI_Step06_CodeInterpreterFileDownload/) | Code interpreter with file downloads |
+| [Decision Tool](./openai/Agent_OpenAI_Step07_DecisionTool/) | Give an OpenAI agent a typed decision tool backed by `OpenAIClient.GetDecisionsClient().AsIDecisionClient(...)` |
 
 ### [TypeSafe](./typesafe/)
 
