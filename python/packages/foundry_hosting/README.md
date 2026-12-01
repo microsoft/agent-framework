@@ -8,62 +8,31 @@ Applications use the public package imports below.
 
 Use `ResponsesHostServer` or `InvocationsHostServer` for agents. Use
 `ResponsesWorkflowHostServer` or `InvocationsWorkflowHostServer` for native workflows.
-Each workflow host requires a request-aware sync/async factory and an explicit parser.
 All four hosts remain in `agent-framework-foundry-hosting`, with matching lazy exports
 under `agent_framework.foundry`. Invocations and Toolbox retain their experimental boundary;
 the split does not promote them.
 
-**Breaking migration:** replace `ResponsesHostServer(workflow=..., parse_response=...)` with
-`ResponsesWorkflowHostServer(workflow=..., parse_input=...)`, and replace
-`InvocationsHostServer(workflow=..., parse_request=...)` with
-`InvocationsWorkflowHostServer(workflow=..., parse_input=...)`.
-There is no combined-host compatibility shim. Agent host construction still uses `agent=`.
-All custom parsers now use `parse_input`, including agent parsers on `InvocationsHostServer`.
-Rename `HostedResponseRequest` imports and annotations to `ResponsesRequest`, including factories.
-`WorkflowTurn` is unchanged. Workflow parsers still adapt either typed start input
-or a complete batch of pending replies; they are not limited to initial input or raw JSON deserialization.
-The old parser keywords and request-type name have no compatibility aliases.
+### Breaking changes
 
-Agent input handling is unified across `ResponsesHostServer` and `InvocationsHostServer` (breaking, no aliases):
+- Move native workflows from `ResponsesHostServer` or `InvocationsHostServer` to the corresponding workflow host.
+  Agent hosts still take `agent=`.
+- Rename `parse_response` and `parse_request` to `parse_input`, `HostedResponseRequest` to `ResponsesRequest`,
+  and `InvocationRun` to `ParsedHostedAgentRequest`. These aliases are not retained.
+- Use `ParsedHostedAgentRequest.options` for agent run options and `WorkflowTurn.client_kwargs` for workflow options.
+  The former `prepare_options` hook is removed. `ParsedHostedAgentRequest` uses `ChatOptions` by default and supports
+  provider-specific `ChatOptions` extensions for typed option keys.
+- In Responses parsers, replace `request.request` with `request.raw_request` or `request.options`. The input and
+  workflow response helpers are now synchronous.
+- The default Responses parser accepts only user messages and replies to host-issued requests. Use `parse_input` to
+  accept other input; see [Responses input policy](#responses-input-policy).
+- OAuth consent links default to known Foundry origins. `FoundryToolbox` rejects non-Foundry endpoints unless
+  `allow_non_foundry_endpoint=True` is set.
+- Native workflow hosts no longer pass `session_id`, `user_id`, and `call_id` as tool runtime kwargs. Read trusted
+  identity from `azure.ai.agentserver.core.get_request_context()` instead.
+- Rename history and background source values as shown below. The defaults and meanings are described in
+  [Responses agent history and storage](#responses-agent-history-and-storage).
 
-- Agent parsers on both hosts return `ParsedHostedAgentRequest(messages, options, stream=None, background=None)`.
-  Replace `InvocationRun` with `ParsedHostedAgentRequest`.
-  Options use `ChatOptions` by default. Annotate provider-specific parsers with
-  `ParsedHostedAgentRequest[OpenAIChatOptions]`, `ParsedHostedAgentRequest[FoundryChatOptions]`, or another
-  `ChatOptions` extension for typed option keys and autocomplete. Pass typed options directly rather than
-  converting them to an untyped dictionary. Pass `options={}` when no options are needed. The generic annotation
-  does not add provider defaults or runtime schema validation.
-- `legacy_wire_format` and `unsupported_options` are removed. Invocations uses JSON and framed SSE.
-  Use `extra_fields` for default-parser policy and `parse_input` to accept additional fields.
-- The `prepare_options` hook is removed from agent hosts and `ResponsesWorkflowHostServer`. Build run options in
-  `parse_input` (agents) or `WorkflowTurn.client_kwargs` (workflows) instead.
-- Request fields are no longer forwarded as agent run options by default. Responses fields such as `temperature`,
-  `max_output_tokens` and `extra_body`, and unknown Invocations JSON keys, are reported by the new
-  `extra_fields` policy: `"warn"` (default) logs and ignores them, `"ignore"` drops them silently, and `"error"`
-  rejects the request with HTTP 400 before starting a streaming or non-streaming response. The policy has no effect when `parse_input` is supplied.
-  The fields accepted by the default parsers are published as `RESPONSES_ALLOWED_REQUEST_FIELDS` and
-  `INVOCATIONS_ALLOWED_REQUEST_FIELDS` (also available from `agent_framework.foundry`). A literal `extra_body`
-  key is reported like any other unconsumed field; its contents are not inspected. Protocol schema and value
-  validation still apply to accepted fields.
-- The default Invocations body is `{"messages": ..., "stream": false}`; `message` is renamed to `messages` and the
-  `options` key is no longer consumed. Default messages support strings and serialized user-role text only.
-- The default Responses parser accepts only user messages and replies to requests the host issued. Requests that
-  contain `system`, `developer` or `assistant` messages, `function_call` or other tool-call items, or reasoning
-  items now fail with HTTP 400. Clients that resend the whole conversation need a `parse_input` that accepts those
-  items; see [Responses input policy](#responses-input-policy).
-- OAuth consent links are limited to the known Foundry consent origins unless `allowed_oauth_consent_origins`
-  is supplied, and `FoundryToolbox` rejects endpoints outside Foundry hosts unless
-  `allow_non_foundry_endpoint=True` is passed.
-- Native workflow hosts no longer add `session_id`, `user_id` and `call_id` to tool runtime kwargs. Read the
-  trusted identity from `azure.ai.agentserver.core.get_request_context()` instead.
-- With a custom `parse_input` and `history_source="host_managed"`, later turns replay the parsed messages instead of
-  the original request items. A conversation created before parsed-history tracking was added fails closed when a
-  custom parser is used; start a new conversation to continue. If `max_history_items` truncates part of a multi-item
-  input turn, the host also fails closed; increase the limit or start a new conversation.
-
-Agent history/background source literals also change without aliases:
-
-| Setting | Previous literal | New literal |
+| Setting | Previous value | New value |
 | --- | --- | --- |
 | `history_source` | `"agent_server"` | `"host_managed"` |
 | `history_source` | `"agent"` | `"agent_managed"` |
@@ -71,22 +40,13 @@ Agent history/background source literals also change without aliases:
 | `background_source` | `"agent_server"` | `"host_managed"` |
 | `background_source` | `"provider"` | `"inference_service"` |
 
-These are terminology changes only. The default remains host-managed history and background execution.
-`agent_managed` retains developer-owned provider **or** service storage, not just `HistoryProvider` storage.
-`response_store=` and the wire-level `store` flag keep their existing meanings.
-The deprecated constructor `store=` backend alias is removed. Replace it with `response_store=`;
-even `store=None` is rejected. This does not rename the caller's per-request `store` flag.
+- Replace the removed constructor `store=` backend alias with `response_store=`. The request's wire-level `store`
+  flag keeps its meaning.
+- Workflow hosts require a request-aware factory and explicit parser. They do not accept `WorkflowAgent` or convert
+  agent state. See [Native Responses workflows](#native-responses-workflows) and
+  [Native Invocations workflows](#native-invocations-workflows).
 
-`WorkflowSource` now describes a factory only; passing a built workflow fails at construction,
-including local one-shot use. Move graph and executor construction inside the factory;
-returning a new wrapper around shared executors does not isolate execution state.
-
-Workflow hosts expose checkpoint storage, not agent-session storage or agent history/background
-policies. Both workflow hosts take model options only from the parser's explicit workflow kwargs. Regular-agent approval state belongs to the native
-agent and its `AgentSession`; no separate approval-store API is exposed.
-Agent hosts reject `WorkflowAgent`, whether supplied directly or returned by a factory.
-`checkpoint_store_provider` is available only on workflow hosts.
-No stored state is converted between native workflow and agent execution models.
+The protocol sections below document request fields, parser behavior, storage, and migration details.
 
 ## Explicit host configuration
 

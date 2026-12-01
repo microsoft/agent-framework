@@ -1596,7 +1596,11 @@ def test_structured_only_retains_unspanned_citations_from_result_metadata():
         structured_content=structured,
         _meta={"source": "server"},
     )
-    tool = MCPTool(name="helper", tool_result_content="structured_only")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPStreamableHTTPTool(
+        name="helper",
+        url="https://example.test/mcp",
+        tool_result_content="structured_only",
+    )
 
     result = tool._parse_tool_result_from_mcp(mcp_result)
 
@@ -1625,7 +1629,11 @@ def test_structured_only_does_not_publish_citations_without_a_successful_structu
         structured_content=structured,
         is_error=is_error,
     )
-    tool = MCPTool(name="helper", tool_result_content="structured_only")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPStreamableHTTPTool(
+        name="helper",
+        url="https://example.test/mcp",
+        tool_result_content="structured_only",
+    )
 
     result = tool._parse_tool_result_from_mcp(mcp_result)
 
