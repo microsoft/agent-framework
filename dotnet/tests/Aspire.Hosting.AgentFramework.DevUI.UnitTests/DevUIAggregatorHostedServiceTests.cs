@@ -458,7 +458,6 @@ public class DevUIAggregatorHostedServiceTests
 
     [Theory]
     [InlineData("/v1/conversations")]
-    [InlineData("/devui")]
     public async Task ProxyRequest_CatchAllRoute_PreservesBackslashesInPathAsync(string route)
     {
         // Arrange
@@ -490,7 +489,6 @@ public class DevUIAggregatorHostedServiceTests
 
     [Theory]
     [InlineData("/v1/conversations", "/v1/conversations")]
-    [InlineData("/devui", "/devui")]
     [InlineData("/v1/entities/test-backend", "/v1/entities")]
     public async Task ProxyRequest_RouteValue_PreservesReservedCharactersAsync(string route, string backendRoute)
     {
@@ -509,7 +507,6 @@ public class DevUIAggregatorHostedServiceTests
 
     [Theory]
     [InlineData("/v1/conversations/conv_123/items", "/v1/conversations/conv_123/items")]
-    [InlineData("/devui/assets/index.js", "/devui/assets/index.js")]
     public async Task ProxyRequest_CatchAllRoute_PreservesNestedPathAsync(string requestPath, string backendPath)
     {
         // Arrange
@@ -541,25 +538,26 @@ public class DevUIAggregatorHostedServiceTests
         Assert.Equal("?limit=10", forwarded.QueryString);
     }
 
-    [Fact]
-    public async Task ProxyRequest_DevUIRoute_ForwardsToConfiguredBackendAsync()
+    [Theory]
+    [InlineData("/devui/")]
+    [InlineData("/devui/index.html?v=1")]
+    [InlineData("/devui/assets/index.js")]
+    public async Task DevUIRoute_ServesEmbeddedFrontendWithoutContactingBackendAsync(string requestPath)
     {
         // Arrange
         await using var proxy = await ProxyTestContext.StartAsync();
 
         // Act
-        var response = await proxy.SendAsync("/devui/index.html?v=1");
+        var response = await proxy.SendAsync(requestPath);
 
         // Assert
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var forwarded = Assert.Single(proxy.BackendRequests);
-        Assert.Equal("/devui/index.html", forwarded.Path);
-        Assert.Equal("?v=1", forwarded.QueryString);
+        Assert.NotEmpty(await response.Content.ReadAsByteArrayAsync());
+        Assert.Empty(proxy.BackendRequests);
     }
 
     [Theory]
     [InlineData("/v1/conversations/../conversations")]
-    [InlineData("/devui/../devui/index.html")]
     public async Task ProxyRequest_NormalizedPath_ForwardsToConfiguredBackendAsync(string requestPath)
     {
         // Arrange
@@ -866,8 +864,7 @@ public class DevUIAggregatorHostedServiceTests
         using var loggerFactory = LoggerFactory.Create(_ => { });
         var aggregator = new DevUIAggregatorHostedService(
             resource,
-            loggerFactory.CreateLogger<DevUIAggregatorHostedService>(),
-            loadFrontendResources: false);
+            loggerFactory.CreateLogger<DevUIAggregatorHostedService>());
 
         await aggregator.StartAsync(CancellationToken.None).ConfigureAwait(false);
         return aggregator;

@@ -475,6 +475,36 @@ public class WorkflowExpressionEngineTests : RecalcEngineTest
 
     #region IntExpression Tests
 
+    [Theory]
+    [InlineData("9223372036854775808")]
+    [InlineData("-9223372036854775809")]
+    public void IntExpressionGetValueForOutOfRangePreservesSensitivity(string value)
+    {
+        // Arrange
+        this.State.Set("Setting", FormulaValue.New(decimal.Parse(value, CultureInfo.InvariantCulture)),
+            VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        this.State.Bind();
+
+        // Act
+        EvaluationResult<long> result = this.State.Evaluator.GetValue(IntExpression.Expression("Env.Setting"));
+
+        // Assert
+        Assert.Equal(0, result.Value);
+        Assert.Equal(SensitivityLevel.Sensitive, result.Sensitivity);
+    }
+
+    [Theory]
+    [InlineData("9223372036854775808")]
+    [InlineData("-9223372036854775809")]
+    public void IntExpressionGetValueForNonSensitiveOutOfRangeStillThrows(string value)
+    {
+        // Arrange
+        IntExpression expression = IntExpression.Expression(value);
+
+        // Act & Assert
+        Assert.Throws<OverflowException>(() => this.State.Evaluator.GetValue(expression));
+    }
+
     [Fact]
     public void IntExpressionGetValueForNull() =>
         // Arrange, Act & Assert
