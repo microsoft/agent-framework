@@ -11542,7 +11542,7 @@ async def test_oauth_consent_preserves_all_batch_results(
         Content.from_function_call(name, name, arguments={}, id=f"occurrence-{name}")
         for name in ("completed_tool", "consent_tool", "later_tool")
     ]
-    chat_client_base.function_invocation_configuration["allow_concurrent_invocation"] = concurrent  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["allow_concurrent_invocation"] = concurrent  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     budget_state: dict[str, int] = {}
     session = AgentSession()
     options: ChatOptions = {"tools": [completed_tool, consent_tool, later_tool]}
@@ -11553,7 +11553,7 @@ async def test_oauth_consent_preserves_all_batch_results(
     }
     updates: list[ChatResponseUpdate] = []
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=function_calls)]
         ]
         stream = chat_client_base.get_response(
@@ -11565,7 +11565,7 @@ async def test_oauth_consent_preserves_all_batch_results(
         updates = [update async for update in stream]
         response = await stream.get_final_response()
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=[Message("assistant", contents=function_calls)])
         ]
         response = await chat_client_base.get_response(
@@ -11670,14 +11670,14 @@ async def test_oauth_mixed_pause_retains_partial_input_and_budget(
             ("input-2", "input_tool"),
         )
     ]
-    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.function_invocation_configuration["max_function_calls"] = 4  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.function_invocation_configuration["max_function_calls"] = 4  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=calls, conversation_id="service-calls")],
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=[Message("assistant", contents=calls)], conversation_id="service-calls"),
         ]
     options: ChatOptions = {"tools": [completed_tool, consent_tool, input_tool]}
@@ -11789,9 +11789,9 @@ async def test_oauth_consent_reconciles_real_results_and_advances_service_histor
         conversation_id="resp_settled",
         usage_details={"input_token_count": 3, "output_token_count": 2},
     )
-    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [
                 ChatResponseUpdate(
                     role="assistant",
@@ -11801,9 +11801,9 @@ async def test_oauth_consent_reconciles_real_results_and_advances_service_histor
                 )
             ]
         ]
-        chat_client_base.run_responses = [settlement]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [settlement]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(
                 messages=[Message("assistant", contents=function_calls)],
                 response_id="resp_calls",
@@ -11917,13 +11917,13 @@ async def test_oauth_consent_settlement_failure_withholds_user_input(
         raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
 
     function_call = Content.from_function_call("consent", "consent_tool", arguments={})
-    chat_client_base.chat_middleware = [settlement_outcome]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.chat_middleware = [settlement_outcome]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=[function_call], conversation_id="resp_calls")]
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=[Message("assistant", contents=[function_call])], conversation_id="resp_calls")
         ]
     session = AgentSession()
@@ -11983,14 +11983,14 @@ async def test_oauth_consent_preserves_already_dispatched_sibling(
     ]
     options: ChatOptions = {"tools": [inflight_tool, consent_tool]}
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=function_calls)]
         ]
         stream = chat_client_base.get_response([Message("user", contents=["run"])], stream=True, options=options)
         _ = [update async for update in stream]
         response = await stream.get_final_response()
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=[Message("assistant", contents=function_calls)])
         ]
         response = await chat_client_base.get_response([Message("user", contents=["run"])], options=options)
@@ -12014,7 +12014,7 @@ async def test_provider_oauth_consent_is_not_locally_settled(
     contents = [Content.from_oauth_consent_request("https://consent.example.com/provider")]
     session = AgentSession()
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=contents, conversation_id="resp_provider_consent")]
         ]
         stream = chat_client_base.get_response(
@@ -12026,7 +12026,7 @@ async def test_provider_oauth_consent_is_not_locally_settled(
         _ = [update async for update in stream]
         response = await stream.get_final_response()
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=[Message("assistant", contents=contents)], conversation_id="resp_provider_consent")
         ]
         response = await chat_client_base.get_response(
@@ -12034,7 +12034,7 @@ async def test_provider_oauth_consent_is_not_locally_settled(
             options={"tools": [unused_tool]},
             client_kwargs={"session": session},
         )
-    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert session.service_session_id == "resp_provider_consent"
     assert [content.type for message in response.messages for content in message.contents] == ["oauth_consent_request"]
 
@@ -12055,7 +12055,7 @@ async def test_oauth_consent_supplied_terminal_result_stays_single_and_immutable
     async def request_consent() -> str:
         raise UserInputRequiredException(contents)
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=[
                 Message(

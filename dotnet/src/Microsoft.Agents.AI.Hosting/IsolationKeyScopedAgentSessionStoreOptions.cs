@@ -5,7 +5,7 @@ namespace Microsoft.Agents.AI.Hosting;
 /// <summary>
 /// Options for configuring <see cref="IsolationKeyScopedAgentSessionStore"/>.
 /// </summary>
-public class IsolationKeyScopedAgentSessionStoreOptions
+public sealed class IsolationKeyScopedAgentSessionStoreOptions
 {
     /// <summary>
     /// Gets or sets a value indicating whether an exception should be thrown when the isolation key cannot be determined.

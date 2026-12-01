@@ -6,9 +6,11 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, MutableMapping, Sequence
-from typing import Any, cast
-from unittest.mock import patch
+from contextlib import suppress
+from typing import Any, Literal, cast
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import anyio
 import httpx
 import pytest
 from agent_framework import (
@@ -35,8 +37,15 @@ from agent_framework import (
 )
 from agent_framework._workflows._agent_utils import prepare_executor_run_kwargs
 from agent_framework._workflows._const import RESOLVED_WORKFLOW_RUN_KWARGS_KEY, WORKFLOW_RUN_KWARGS_KEY
-from azure.ai.agentserver.responses import FileResponseStore, InMemoryResponseProvider
+from azure.ai.agentserver.core import FoundryAgentRequestContext, reset_request_context, set_request_context
+from azure.ai.agentserver.responses import (
+    FileResponseStore,
+    InMemoryResponseProvider,
+    ResponseContext,
+    ResponseExitForRecovery,
+)
 from azure.ai.agentserver.responses._id_generator import IdGenerator
+from azure.ai.agentserver.responses.models import CreateResponse
 from pydantic import BaseModel
 
 from agent_framework_foundry_hosting import (
@@ -47,7 +56,24 @@ from agent_framework_foundry_hosting import (
     ResponsesWorkflowHostServer,
     WorkflowTurn,
 )
+from agent_framework_foundry_hosting._responses_shared import _SignalledIterator
 from agent_framework_foundry_hosting._shared import FoundryWorkflowBindingStore, HostedWorkflowRun
+
+from .web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    _citation_reply,
+    _CitationWorkflowExecutor,
+    _collect_workflow_events,
+    _expected_source_citations,
+    _fail_after_workflow_stage,
+    _gate_workflow_stage,
+    _interrupt_after_workflow_event,
+    _ordered_citation_workflow,
+    _PausedCitationExecutor,
+    _read_citation_response,
+    _record_workflow_stages,
+    _recoverable_citation_workflow,
+    _TextThenStructuredExecutor,
+)
 
 
 class _Ticket(BaseModel):
@@ -819,6 +845,575 @@ async def test_streaming_framework_output_keeps_occurrence_relative_citation_off
     assert message["content"][0]["annotations"] == [_expected_url_citation(start_index=4, end_index=10)]
 
 
+@pytest.mark.parametrize("stored", [False, True])
+async def test_native_workflow_attaches_tool_sources_only_to_final_answer(stored: bool) -> None:
+    def create(request: ResponsesRequest) -> Workflow:
+        source = _CitationWorkflowExecutor()
+        return WorkflowBuilder(name="citation-workflow", start_executor=source).add_edge(source, source).build()
+
+    server = _server(create, parser=_parse_count)
+    response = await _post(server, "1", store=stored)
+
+    assert response["status"] == "completed", response
+    messages = [item for item in response["output"] if item["type"] == "message"]
+    assert [item["content"][0]["text"] for item in messages] == ["Checking.", "Final answer"]
+    assert messages[0]["content"][0]["annotations"] == []
+    assert messages[1]["content"][0]["annotations"] == _expected_source_citations("Final answer")
+    assert "_foundry_pending_url_citations" not in response.get("internal_metadata", {})
+
+
+async def test_native_workflow_streams_final_sources_consistently() -> None:
+    def create(request: ResponsesRequest) -> Workflow:
+        source = _CitationWorkflowExecutor()
+        return WorkflowBuilder(name="citation-stream", start_executor=source).add_edge(source, source).build()
+
+    server = _server(create, parser=_parse_count)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+        response = await client.post("/responses", json={"input": "1", "store": False, "stream": True})
+
+    assert response.status_code == 200
+    events = [
+        json.loads(line[5:].strip())
+        for line in response.text.splitlines()
+        if line.startswith("data:") and line[5:].strip() != "[DONE]"
+    ]
+    expected = _expected_source_citations("Final answer")
+    assert [event["annotation"] for event in events if event["type"] == "response.output_text.annotation.added"] == (
+        expected
+    )
+    done = [event for event in events if event["type"] == "response.content_part.done"]
+    assert [event["part"]["annotations"] for event in done] == [[], expected]
+    completed = next(event["response"] for event in events if event["type"] == "response.completed")
+    messages = [item for item in completed["output"] if item["type"] == "message"]
+    assert messages[-1]["content"][0]["annotations"] == expected
+
+
+@pytest.mark.parametrize("output_first", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stored", [False, True])
+@pytest.mark.parametrize("output_shape", ["message", "chunked", "compound", "empty_part"])
+async def test_terminal_output_receives_sources_in_either_event_order(
+    output_first: bool,
+    stream: bool,
+    stored: bool,
+    output_shape: Literal["message", "chunked", "compound", "empty_part"],
+) -> None:
+    server = _server(
+        lambda request: _ordered_citation_workflow(output_first=output_first, output_shape=output_shape),
+        parser=_parse_count,
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+        response = await client.post("/responses", json={"input": "1", "store": stored, "stream": stream})
+        assert response.status_code == 200
+        if stream:
+            events = [
+                json.loads(line[5:].strip())
+                for line in response.text.splitlines()
+                if line.startswith("data:") and line[5:].strip() != "[DONE]"
+            ]
+            result = next(event["response"] for event in events if event["type"] == "response.completed")
+            streamed_final = next(
+                item
+                for item in result["output"]
+                if item["type"] == "message" and item["content"][0]["text"] == "Final answer"
+            )
+            expected_streamed = _expected_source_citations("Final answer")
+            annotations = [event for event in events if event["type"] == "response.output_text.annotation.added"]
+            assert [event["annotation"] for event in annotations] == expected_streamed
+            assert all(event["item_id"] == streamed_final["id"] for event in annotations)
+            part_done = next(
+                event
+                for event in events
+                if event["type"] == "response.content_part.done" and event["item_id"] == streamed_final["id"]
+            )
+            assert part_done["part"]["annotations"] == expected_streamed
+            assert events.index(annotations[-1]) < events.index(part_done)
+        else:
+            result = response.json()
+        if stored:
+            persisted = await client.get(f"/responses/{result['id']}")
+            assert persisted.status_code == 200
+            assert persisted.json()["output"] == result["output"]
+
+    assert result["status"] == "completed", result
+    messages = [item for item in result["output"] if item["type"] == "message"]
+    expected_order = ["Final answer", "Checking."] if output_first else ["Checking.", "Final answer"]
+    assert [item["content"][0]["text"] for item in messages] == expected_order
+    final = next(item for item in messages if item["content"][0]["text"] == "Final answer")
+    intermediate = next(item for item in messages if item["content"][0]["text"] == "Checking.")
+    expected = _expected_source_citations("Final answer")
+    assert final["content"][0]["annotations"] == expected
+    assert intermediate["content"][0]["annotations"] == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stored", [False, True])
+async def test_final_text_receives_sources_before_later_structured_output(stream: bool, stored: bool) -> None:
+    server = _server(lambda request: _build(_TextThenStructuredExecutor()), parser=_parse_text)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+        result, events = _read_citation_response(
+            await client.post("/responses", json={"input": "go", "store": stored, "stream": stream}), stream=stream
+        )
+    assert result["status"] == "completed", result
+    assert [item["type"] for item in result["output"]] == ["function_call_output", "message", "structured_outputs"]
+    assert result["output"][-1]["output"] == {"result": "complete"}
+    expected = _expected_source_citations("Final answer")
+    assert result["output"][1]["content"][0]["annotations"] == expected
+    if stream:
+        assert [
+            event["annotation"] for event in events if event["type"] == "response.output_text.annotation.added"
+        ] == (expected)
+        added = [event["item"]["type"] for event in events if event["type"] == "response.output_item.added"]
+        assert added == ["function_call_output", "message", "structured_outputs"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("approval", [False, True])
+@pytest.mark.parametrize("named_conversation", [False, True])
+async def test_paused_workflow_preserves_sources_for_exact_continuation(
+    stream: bool, approval: bool, named_conversation: bool
+) -> None:
+    server = _server(lambda request: _build(_PausedCitationExecutor(approval=approval)), parser=_parse_text)
+    conversation = {"conversation": IdGenerator.new_id("conv")} if named_conversation else {}
+    payload = {"agent_session_id": "sandbox", "stream": stream, "store": True}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=server),
+        base_url="http://test",
+        params={"agent_session_id": "sandbox"},
+        headers={"x-agent-user-id": "user", "x-agent-foundry-call-id": "call"},
+    ) as client:
+        first, first_events = _read_citation_response(
+            await client.post("/responses", json={**payload, **conversation, "input": "cited"}), stream=stream
+        )
+        assert first["status"] == "completed", first
+        assert _texts(first) == ["Checking."]
+        interim = next(item for item in first["output"] if item["type"] == "message")
+        assert interim["content"][0]["annotations"] == []
+        assert not any(event["type"] == "response.output_text.annotation.added" for event in first_events)
+        persisted = await client.get(f"/responses/{first['id']}")
+        assert persisted.status_code == 200
+        assert persisted.json()["output"] == first["output"]
+        continuation = conversation or {"previous_response_id": first["id"]}
+        reply = _citation_reply(first, approval=approval)
+        wrong_scope, _ = _read_citation_response(
+            await client.post(
+                "/responses",
+                headers={"x-agent-user-id": "other"},
+                json={**payload, **continuation, "input": reply},
+            ),
+            stream=stream,
+        )
+        assert wrong_scope["status"] == "failed"
+        assert not wrong_scope["output"]
+
+        unrelated_conversation = {"conversation": IdGenerator.new_id("conv")} if named_conversation else {}
+        unrelated, _ = _read_citation_response(
+            await client.post("/responses", json={**payload, **unrelated_conversation, "input": "uncited"}),
+            stream=stream,
+        )
+        unrelated_continuation = unrelated_conversation or {"previous_response_id": unrelated["id"]}
+        unrelated_final, _ = _read_citation_response(
+            await client.post(
+                "/responses",
+                json={
+                    **payload,
+                    **unrelated_continuation,
+                    "input": _citation_reply(unrelated, approval=approval),
+                },
+            ),
+            stream=stream,
+        )
+        assert unrelated_final["status"] == "completed", unrelated_final
+        assert _texts(unrelated_final) == ["Final answer"]
+        assert unrelated_final["output"][0]["content"][0]["annotations"] == []
+
+        final, final_events = _read_citation_response(
+            await client.post("/responses", json={**payload, **continuation, "input": reply}), stream=stream
+        )
+        assert final["status"] == "completed", final
+        assert _texts(final) == ["Final answer"]
+        expected = _expected_source_citations("Final answer")
+        assert final["output"][0]["content"][0]["annotations"] == expected
+        assert [
+            event["annotation"] for event in final_events if event["type"] == "response.output_text.annotation.added"
+        ] == (expected if stream else [])
+
+
+@pytest.mark.parametrize(("sources", "expected_count"), [("many", 100), ("large", 3)])
+async def test_paused_workflow_source_limits_survive_continuation(
+    sources: Literal["many", "large"], expected_count: int
+) -> None:
+    server = _server(lambda request: _build(_PausedCitationExecutor(sources=sources)), parser=_parse_text)
+    first = await _post(server, "cited")
+    final = await _post(server, _citation_reply(first, approval=False), previous_response_id=first["id"])
+    assert final["status"] == "completed", final
+    annotations = final["output"][0]["content"][0]["annotations"]
+    assert len(annotations) == expected_count
+    assert sum(len(item["url"].encode()) + len(item["title"].encode()) for item in annotations) <= 64 * 1024
+
+
+async def test_native_workflow_discards_sources_without_a_final_answer() -> None:
+    def create(request: ResponsesRequest) -> Workflow:
+        source = _CitationWorkflowExecutor(final_text=None)
+        return WorkflowBuilder(name="citation-no-answer", start_executor=source).add_edge(source, source).build()
+
+    committed: list[dict[str, Any]] = []
+    original = HostedWorkflowRun.commit
+
+    async def commit(run: HostedWorkflowRun, snapshot: Any = None) -> None:
+        committed.append(snapshot)
+        await original(run, snapshot)
+
+    with patch.object(HostedWorkflowRun, "commit", commit):
+        response = await _post(_server(create, parser=_parse_count), "1")
+
+    assert response["status"] == "completed", response
+    message = next(item for item in response["output"] if item["type"] == "message")
+    assert message["content"][0]["annotations"] == []
+    assert "_foundry_pending_url_citations" not in committed[-1].get("internal_metadata", {})
+
+
+async def test_native_workflow_does_not_cite_terminal_intermediate_output() -> None:
+    def create(request: ResponsesRequest) -> Workflow:
+        source = _CitationWorkflowExecutor()
+        return (
+            WorkflowBuilder(
+                name="citation-intermediate",
+                start_executor=source,
+                output_from=[],
+                intermediate_output_from="all",
+            )
+            .add_edge(source, source)
+            .build()
+        )
+
+    response = await _post(_server(create, parser=_parse_count), "1", store=False)
+
+    assert response["status"] == "completed", response
+    messages = [item for item in response["output"] if item["type"] == "message"]
+    assert [item["content"][0]["annotations"] for item in messages] == [[], []]
+
+
+async def test_native_workflow_recovers_pending_sources(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from azure.ai.agentserver.core.tasks import resilient_tasks_enabled, set_resilient_tasks_enabled
+
+    enabled = resilient_tasks_enabled()
+    set_resilient_tasks_enabled(True)
+    monkeypatch.setenv("AGENTSERVER_SHUTDOWN_GRACE_SECONDS", "0.1")
+    started, release, stopped, paired = (asyncio.Event() for _ in range(4))
+
+    def create(request: ResponsesRequest) -> Workflow:
+        source = _CitationWorkflowExecutor(started, release, stopped)
+        return WorkflowBuilder(name="citation-recovery", start_executor=source).add_edge(source, source).build()
+
+    provider = FileResponseStore(storage_dir=tmp_path / "responses")
+    options: dict[str, Any] = {"resilient_background": True, "shutdown_grace_period_seconds": 1}
+    server = _server(create, parser=_parse_count, response_store=provider, **options)
+    original = HostedWorkflowRun.stage
+
+    async def stage(run: HostedWorkflowRun, snapshot: Any, **kwargs: Any) -> None:
+        await original(run, snapshot, **kwargs)
+        if snapshot.get("internal_metadata", {}).get("_foundry_pending_url_citations"):
+            paired.set()
+
+    try:
+        with patch.object(HostedWorkflowRun, "stage", stage):
+            async with (
+                server.router.lifespan_context(server),
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client,
+            ):
+                pending = await client.post(
+                    "/responses",
+                    json={"input": "1", "agent_session_id": "sandbox", "store": True, "background": True},
+                )
+                assert pending.status_code == 200
+                response_id = pending.json()["id"]
+                await asyncio.wait_for(started.wait(), timeout=3)
+                await asyncio.wait_for(paired.wait(), timeout=3)
+        assert stopped.is_set()
+        release.set()
+        restarted = _server(create, parser=_parse_count, response_store=provider, **options)
+        async with (
+            restarted.router.lifespan_context(restarted),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=restarted), base_url="http://test") as client,
+        ):
+            result = await _poll(client, response_id)
+        assert result["status"] == "completed", result
+        messages = [item for item in result["output"] if item["type"] == "message"]
+        assert [item["content"][0]["text"] for item in messages] == ["Checking.", "Final answer"]
+        assert messages[0]["content"][0]["annotations"] == []
+        assert messages[1]["content"][0]["annotations"] == _expected_source_citations("Final answer")
+    finally:
+        release.set()
+        set_resilient_tasks_enabled(enabled)
+
+
+@pytest.mark.parametrize("initial_step", [0, 1])
+async def test_shutdown_pairs_completed_superstep_before_recovery(
+    initial_step: int, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    effects: list[int] = []
+    stages: list[Mapping[str, Any]] = []
+    final_gate = asyncio.Event()
+    if initial_step == 0:
+        final_gate.set()
+    server = _server(
+        lambda request: _recoverable_citation_workflow(effects, final_gate),
+        parser=lambda request: WorkflowTurn(input=initial_step),
+        response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
+        resilient_background=True,
+    )
+    request = CreateResponse(input="ignored", store=True, background=True)
+    context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+    cancellation = asyncio.Event()
+    platform = FoundryAgentRequestContext(session_id="sandbox", user_id="user", call_id="call")
+    token = set_request_context(platform)
+    try:
+        with (
+            patch.object(_SignalledIterator, "__anext__", new=_interrupt_after_workflow_event(signal=context.shutdown)),
+            patch.object(HostedWorkflowRun, "stage", new=_record_workflow_stages(stages)),
+            patch.object(ResponseContext, "exit_for_recovery", new=AsyncMock(side_effect=ResponseExitForRecovery())),
+            pytest.raises(ResponseExitForRecovery),
+        ):
+            await _collect_workflow_events(server, request, context, cancellation)
+
+        binding_store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", "user", "call", False))
+        record, _ = await binding_store.get_response(context.response_id)
+        assert record is not None and record.status == "active"
+        assert record.binding.checkpoint_id is not None
+        assert record.snapshot is not None
+        assert _texts(record.snapshot) == [f"Step {initial_step}"]
+        assert sum(_texts(dict(stage)) == [f"Step {initial_step}"] for stage in stages) == 1
+        if initial_step == 0:
+            message = next(item for item in record.snapshot["output"] if item["type"] == "message")
+            assert message["content"][0]["annotations"] == _expected_source_citations("Step 0")
+
+        final_gate.set()
+        recovered = ResponseContext(response_id=context.response_id, mode_flags=MagicMock())
+        recovered.is_recovery = True
+        events = await _collect_workflow_events(server, request, recovered, asyncio.Event())
+        completed = next(
+            event["response"]
+            for event in events
+            if isinstance(event, Mapping) and event.get("type") == "response.completed"
+        )
+        assert _texts(completed) == [f"Step {step}" for step in range(initial_step, -1, -1)]
+        assert effects == list(range(initial_step, -1, -1))
+        final = next(
+            item for item in completed["output"] if item["type"] == "message" and item["content"][0]["text"] == "Step 0"
+        )
+        assert final["content"][0]["annotations"] == _expected_source_citations("Step 0")
+    finally:
+        final_gate.set()
+        reset_request_context(token)
+
+
+@pytest.mark.parametrize("approval", [False, True])
+async def test_shutdown_at_pending_request_preserves_sources_through_recovery_and_resume(
+    approval: bool, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    server = _server(
+        lambda request: _build(_PausedCitationExecutor(approval=approval)),
+        parser=_parse_text,
+        response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
+        resilient_background=True,
+    )
+    request = CreateResponse(input="cited", store=True, background=True)
+    context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+    token = set_request_context(FoundryAgentRequestContext(session_id="sandbox", user_id="user", call_id="call"))
+    try:
+        with (
+            patch.object(context, "get_input_text", new=AsyncMock(return_value="cited")),
+            patch.object(_SignalledIterator, "__anext__", new=_interrupt_after_workflow_event(signal=context.shutdown)),
+            patch.object(ResponseContext, "exit_for_recovery", new=AsyncMock(side_effect=ResponseExitForRecovery())),
+            pytest.raises(ResponseExitForRecovery),
+        ):
+            await _collect_workflow_events(server, request, context, asyncio.Event())
+        binding_store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", "user", "call", False))
+        record, _ = await binding_store.get_response(context.response_id)
+        assert record is not None and record.status == "active" and record.snapshot is not None
+        interim = next(item for item in record.snapshot["output"] if item["type"] == "message")
+        assert interim["content"][0]["annotations"] == []
+        assert len(record.snapshot["internal_metadata"]["_foundry_pending_url_citations"]) == 2
+
+        recovered = ResponseContext(response_id=context.response_id, mode_flags=MagicMock())
+        recovered.is_recovery = True
+        events = await _collect_workflow_events(server, request, recovered, asyncio.Event())
+        paused = next(
+            event["response"]
+            for event in events
+            if isinstance(event, Mapping) and event.get("type") == "response.completed"
+        )
+        assert _texts(paused) == ["Checking."]
+        assert not any(
+            isinstance(event, Mapping) and event.get("type") == "response.output_text.annotation.added"
+            for event in events
+        )
+        resumed = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+        reply = _citation_reply(paused, approval=approval)
+        with patch.object(resumed, "get_input_items", new=AsyncMock(return_value=reply)):
+            events = await _collect_workflow_events(
+                server,
+                CreateResponse(input=reply, store=True, previous_response_id=context.response_id),
+                resumed,
+                asyncio.Event(),
+            )
+        final = next(
+            event["response"]
+            for event in events
+            if isinstance(event, Mapping) and event.get("type") == "response.completed"
+        )
+        assert _texts(final) == ["Final answer"]
+        assert final["output"][0]["content"][0]["annotations"] == _expected_source_citations("Final answer")
+    finally:
+        reset_request_context(token)
+
+
+@pytest.mark.parametrize("interruption", ["cancel_signal", "cancelled", "error", "incomplete"])
+async def test_interruption_stages_only_completed_supersteps(
+    interruption: str, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    effects: list[int] = []
+    stages: list[Mapping[str, Any]] = []
+    final_gate = asyncio.Event()
+    server = _server(
+        lambda request: _recoverable_citation_workflow(effects, final_gate),
+        parser=lambda request: WorkflowTurn(input=1),
+        response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
+        resilient_background=True,
+    )
+    request = CreateResponse(input="ignored", store=True, background=True)
+    context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+    cancellation = asyncio.Event()
+    failure: BaseException | None = None
+    if interruption == "cancelled":
+        failure = asyncio.CancelledError()
+    elif interruption in ("error", "incomplete"):
+        failure = RuntimeError("interrupted workflow")
+    trigger = _interrupt_after_workflow_event(
+        event_type="output" if interruption == "incomplete" else "superstep_completed",
+        signal=cancellation if interruption == "cancel_signal" else None,
+        failure=failure,
+    )
+    token = set_request_context(FoundryAgentRequestContext(session_id="sandbox", user_id="user", call_id="call"))
+    try:
+        with (
+            patch.object(_SignalledIterator, "__anext__", new=trigger),
+            patch.object(HostedWorkflowRun, "stage", new=_record_workflow_stages(stages)),
+        ):
+            if interruption == "cancelled":
+                with pytest.raises(asyncio.CancelledError):
+                    await _collect_workflow_events(server, request, context, cancellation)
+            else:
+                events = await _collect_workflow_events(server, request, context, cancellation)
+                if interruption in ("error", "incomplete"):
+                    assert any(
+                        isinstance(event, Mapping) and event.get("type") == "response.failed" for event in events
+                    )
+
+        binding_store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", "user", "call", False))
+        record, _ = await binding_store.get_response(context.response_id)
+        assert record is not None and record.status == "blocked" and record.snapshot is not None
+        expected = [] if interruption == "incomplete" else ["Step 1"]
+        assert _texts(record.snapshot) == expected
+        assert sum(_texts(dict(stage)) == ["Step 1"] for stage in stages) == (0 if interruption == "incomplete" else 1)
+    finally:
+        final_gate.set()
+        reset_request_context(token)
+
+
+@pytest.mark.parametrize("cancellation", ["asyncio", "anyio"])
+async def test_cancellation_during_stage_preserves_the_completed_pair(
+    cancellation: str, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    effects: list[int] = []
+    final_gate, started, release = (asyncio.Event() for _ in range(3))
+    final_gate.set()
+    server = _server(
+        lambda request: _recoverable_citation_workflow(effects, final_gate),
+        parser=lambda request: WorkflowTurn(input=0),
+        response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
+        resilient_background=True,
+    )
+    request = CreateResponse(input="ignored", store=True, background=True)
+    context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+    token = set_request_context(FoundryAgentRequestContext(session_id="sandbox", user_id="user", call_id="call"))
+    try:
+        with patch.object(HostedWorkflowRun, "stage", new=_gate_workflow_stage(started, release)):
+            if cancellation == "asyncio":
+                task = asyncio.create_task(_collect_workflow_events(server, request, context, asyncio.Event()))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=3)
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    task.cancel()
+                    release.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                finally:
+                    release.set()
+                    if not task.done():
+                        task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await task
+            else:
+                release_handle: asyncio.TimerHandle | None = None
+                try:
+                    async with anyio.create_task_group() as group:
+                        group.start_soon(_collect_workflow_events, server, request, context, asyncio.Event())
+                        await asyncio.wait_for(started.wait(), timeout=3)
+                        group.cancel_scope.cancel()
+                        release_handle = asyncio.get_running_loop().call_later(0.01, release.set)
+                finally:
+                    if release_handle is not None:
+                        release_handle.cancel()
+                    release.set()
+        binding_store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", "user", "call", False))
+        record, _ = await binding_store.get_response(context.response_id)
+        assert record is not None and record.status == "blocked" and record.snapshot is not None
+        assert _texts(record.snapshot) == ["Step 0"]
+        assert effects == [0]
+    finally:
+        reset_request_context(token)
+
+
+async def test_failed_stage_is_not_retried_after_the_pair_was_saved(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    effects: list[int] = []
+    attempts: list[Mapping[str, Any]] = []
+    final_gate = asyncio.Event()
+    final_gate.set()
+    server = _server(
+        lambda request: _recoverable_citation_workflow(effects, final_gate),
+        parser=lambda request: WorkflowTurn(input=0),
+        response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
+        resilient_background=True,
+    )
+    request = CreateResponse(input="ignored", store=True, background=True)
+    context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+    token = set_request_context(FoundryAgentRequestContext(session_id="sandbox", user_id="user", call_id="call"))
+    try:
+        with patch.object(HostedWorkflowRun, "stage", new=_fail_after_workflow_stage(attempts)):
+            events = await _collect_workflow_events(server, request, context, asyncio.Event())
+        assert any(isinstance(event, Mapping) and event.get("type") == "response.failed" for event in events)
+        assert not any(
+            isinstance(event, Mapping) and event.get("type") == "response.output_item.added" for event in events
+        )
+        assert len(attempts) == 1
+        binding_store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", "user", "call", False))
+        record, _ = await binding_store.get_response(context.response_id)
+        assert record is not None and record.status == "blocked" and record.snapshot is not None
+        assert _texts(record.snapshot) == ["Step 0"]
+    finally:
+        reset_request_context(token)
+
+
 async def test_native_agent_executor_applies_options_without_mutating_defaults_or_double_keywords() -> None:
     calls: list[dict[str, Any]] = []
     lifecycle: list[str] = []
@@ -1089,9 +1684,13 @@ async def test_real_sdk_background_cancel_drains_suspended_executor_and_blocks_c
         await asyncio.wait_for(stopped.wait(), timeout=2)
         result = await _poll(client, response_id)
     assert result["status"] == "cancelled"
-    record, _ = await FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", None, None, False)).get_response(
-        response_id
-    )
+    binding_store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", None, None, False))
+    # Executor shutdown can precede asynchronous persistence of the blocked binding.
+    for _ in range(150):
+        record, _ = await binding_store.get_response(response_id)
+        if record is not None and record.status == "blocked":
+            break
+        await asyncio.sleep(0.01)
     assert record is not None and record.status == "blocked"
 
 
