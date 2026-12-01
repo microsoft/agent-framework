@@ -2232,14 +2232,14 @@ class SkillsProvider(ContextProvider):
 
     @staticmethod
     def _is_local_tool_call(function_call: Content) -> bool:
-        """Return whether a function call targets this provider's local tools.
+        """Return whether a function call is a local (not hosted) tool call.
 
         Hosted-tool calls set ``hosted=True`` and are a separate server-scoped approval
         boundary that must be passed through untouched (see
-        :func:`agent_framework._tools._is_hosted_tool_approval`). These rules
-        only ever auto-approve the provider's own local tools, so any call that
-        is hosted is rejected even if its name collides with a
-        skill tool name.
+        :func:`agent_framework._tools._is_hosted_tool_approval`), so any call that
+        is hosted is rejected even if its name collides with a skill tool name.
+        This check does not identify which local tool the call targets: tools
+        loaded from a directly connected MCP server are local tools too.
         """
         return not function_call.hosted
 
@@ -2258,16 +2258,20 @@ class SkillsProvider(ContextProvider):
 
         Hosted-tool calls are never
         auto-approved, even when their name matches a skill tool, so the rule
-        stays scoped to this provider's local tools.
+        stays scoped to local tool calls.
 
         .. warning::
             **Security — avoid tool-name collisions.** This rule approves local
             tool calls by tool name only (``load_skill`` and
             ``read_skill_resource``). Any other local tool registered under one
             of these names — for example a tool with a caller-configurable name
-            such as the shell tool — may also be auto-approved, bypassing the
-            human approval boundary. Ensure no other tool collides with these
-            reserved names.
+            such as the shell tool, or a tool loaded from a directly connected
+            MCP server, which chooses its own tool names — may also be
+            auto-approved, bypassing the human approval boundary. Ensure no other
+            tool collides with these reserved names: set ``tool_name_prefix`` or
+            ``allowed_tools`` on MCP tools, and pass this rule only to agents
+            where this provider registers these tools (a provider with no skills
+            registers none).
 
         Args:
             function_call: The pending ``function_call`` content.
@@ -2295,16 +2299,20 @@ class SkillsProvider(ContextProvider):
 
         Hosted-tool calls are never
         auto-approved, even when their name matches a skill tool, so the rule
-        stays scoped to this provider's local tools.
+        stays scoped to local tool calls.
 
         .. warning::
             **Security — avoid tool-name collisions.** This rule approves local
             tool calls by tool name only (``load_skill``,
             ``read_skill_resource``, and ``run_skill_script``). Any other local
             tool registered under one of these names — for example a tool with a
-            caller-configurable name such as the shell tool — may also be
-            auto-approved, bypassing the human approval boundary. Ensure no other
-            tool collides with these reserved names.
+            caller-configurable name such as the shell tool, or a tool loaded
+            from a directly connected MCP server, which chooses its own tool
+            names — may also be auto-approved, bypassing the human approval
+            boundary. Ensure no other tool collides with these reserved names:
+            set ``tool_name_prefix`` or ``allowed_tools`` on MCP tools, and pass
+            this rule only to agents where this provider registers these tools
+            (a provider with no skills registers none).
 
         Args:
             function_call: The pending ``function_call`` content.
