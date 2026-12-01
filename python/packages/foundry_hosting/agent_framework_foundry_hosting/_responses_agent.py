@@ -1005,7 +1005,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 # below so its partial output is not misreported as a failure.
                 return
 
-            for event in tracker.close():
+            for event in tracker.close(final_answer=True):
                 yield event
 
             if cancellation_signal.is_set() and context.client_cancelled:
@@ -1016,7 +1016,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 # selecting the terminal event. Same ``client_cancelled`` gate as above.
                 return
 
-            tracker.discard_pending_container_file_citations()
+            tracker.discard_pending_citations()
             incomplete_reason = tracker.incomplete_reason
             if tracker.oauth_consent_requested or incomplete_reason is not None:
                 yield response_event_stream.emit_incomplete(reason=incomplete_reason, usage=tracker.usage)
@@ -1554,18 +1554,19 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     projected_requests: dict[tuple[int, int], Content] = {}
                     assigned_occurrence = False
                     for update_index, content_index, request in approval_locations:
-                        if request.id is None or request.id not in eligible_ids:
+                        if request.id in pending_ids and request.id not in eligible_ids:
                             raise _PublicResponseFailure(
                                 ValueError("The agent emitted an approval request that is not currently pending.")
                             )
-                        recorded = pending.get(request.id)
+                        recorded = pending.get(request.id) if request.id in pending_ids else None
                         comparable = Content.from_dict(recorded.to_dict()) if recorded is not None else None
                         emitted = Content.from_dict(request.to_dict())
                         if comparable is not None:
                             comparable.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY, None)
                         emitted.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY, None)
                         if (
-                            recorded is None
+                            request.id is None
+                            or recorded is None
                             or recorded.function_call is None
                             or comparable is None
                             or comparable.to_dict() != emitted.to_dict()
@@ -1651,7 +1652,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                             yield event
                         if context.shutdown.is_set() or cancellation_signal.is_set():
                             continue
-                        for event in tracker.close():
+                        # Unfinished provider outputs end at a function result, so text is still
+                        # active here only when it ends the finished answer.
+                        for event in tracker.close(final_answer=True):
                             yield event
                         private_metadata = _hosted_internal_metadata(response_event_stream)
                         private_metadata[_HOSTED_PROVIDER_OUTPUT_COUNT_KEY] = output_count
@@ -2043,7 +2046,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 yield from tracker.close()
             except Exception as close_error:
                 _log_response_failure("failed tracker cleanup", response_id, close_error)
-            tracker.discard_pending_container_file_citations()
+            tracker.discard_pending_citations()
         if public_message is not None:
             message = public_message
         elif isinstance(ex, _PublicResponseFailure):

@@ -104,7 +104,7 @@ def native_approval_agent(request: pytest.FixtureRequest) -> tuple[Agent, list[s
 
     executions: list[str] = []
     calls: list[list[Message]] = []
-    fixture_param = getattr(request, "param", ("/safe",))
+    fixture_param: Any = getattr(request, "param", ("/safe",))
     with_middleware = isinstance(fixture_param, Mapping)
     paths: tuple[str, ...] = tuple(fixture_param["paths"]) if with_middleware else fixture_param
 
@@ -323,9 +323,23 @@ def isolate_local_agentserver_state_root(monkeypatch: pytest.MonkeyPatch) -> Ite
 def host_type(
     request: pytest.FixtureRequest,
 ) -> type[ResponsesHostServer | ResponsesWorkflowHostServer | InvocationsHostServer | InvocationsWorkflowHostServer]:
-    import agent_framework_foundry_hosting
+    from agent_framework_foundry_hosting import (
+        InvocationsHostServer,
+        InvocationsWorkflowHostServer,
+        ResponsesHostServer,
+        ResponsesWorkflowHostServer,
+    )
 
-    return getattr(agent_framework_foundry_hosting, request.param)
+    hosts: dict[
+        str,
+        type[ResponsesHostServer | ResponsesWorkflowHostServer | InvocationsHostServer | InvocationsWorkflowHostServer],
+    ] = {
+        "ResponsesHostServer": ResponsesHostServer,
+        "ResponsesWorkflowHostServer": ResponsesWorkflowHostServer,
+        "InvocationsHostServer": InvocationsHostServer,
+        "InvocationsWorkflowHostServer": InvocationsWorkflowHostServer,
+    }
+    return hosts[request.param]
 
 
 @pytest.fixture

@@ -120,7 +120,8 @@ def _validate_workflow_mapping_keys(value: Any, path: str, active: set[int]) -> 
             active.remove(identifier)
 
 
-def _workflow_serialized_value(value: Any, path: str) -> Any:
+def _serialize_workflow_object(value: Any, path: str) -> Any:
+    """Convert one supported non-JSON object (framework response, model, dataclass) to plain data."""
     if isinstance(value, (AgentResponse, AgentResponseUpdate, ChatResponse, ChatResponseUpdate)):
         return value.to_dict(exclude={"continuation_token"})
     if isinstance(value, BaseModel):
@@ -136,7 +137,8 @@ def _workflow_serialized_value(value: Any, path: str) -> Any:
     )
 
 
-def _workflow_json_value(value: Any, path: str, active: set[int]) -> Any:
+def _normalize_workflow_json(value: Any, path: str, active: set[int]) -> Any:
+    """Recursively validate and normalize workflow output into strict JSON-compatible values."""
     if value is None or isinstance(value, (str, int, bool)):
         return value
     if isinstance(value, float):
@@ -157,7 +159,7 @@ def _workflow_json_value(value: Any, path: str, active: set[int]) -> Any:
                         f"Workflow output at {path} is not JSON-serializable: "
                         f"mapping keys must be strings, found {type(key).__name__}."
                     )
-                result[key] = _workflow_json_value(item, f"{path}.value[{index}]", active)
+                result[key] = _normalize_workflow_json(item, f"{path}.value[{index}]", active)
             return result
         finally:
             active.remove(identifier)
@@ -168,7 +170,7 @@ def _workflow_json_value(value: Any, path: str, active: set[int]) -> Any:
             raise _WorkflowOutputError(f"Workflow output at {path} is not JSON-serializable: circular sequence.")
         active.add(identifier)
         try:
-            return [_workflow_json_value(item, f"{path}[{index}]", active) for index, item in enumerate(sequence)]
+            return [_normalize_workflow_json(item, f"{path}[{index}]", active) for index, item in enumerate(sequence)]
         finally:
             active.remove(identifier)
     identifier = id(value)
@@ -176,8 +178,8 @@ def _workflow_json_value(value: Any, path: str, active: set[int]) -> Any:
         raise _WorkflowOutputError(f"Workflow output at {path} is not JSON-serializable: circular serialized value.")
     active.add(identifier)
     try:
-        serialized = _workflow_serialized_value(value, path)
-        return _workflow_json_value(serialized, f"{path}.serialized", active)
+        serialized = _serialize_workflow_object(value, path)
+        return _normalize_workflow_json(serialized, f"{path}.serialized", active)
     finally:
         active.remove(identifier)
 
@@ -185,7 +187,7 @@ def _workflow_json_value(value: Any, path: str, active: set[int]) -> Any:
 def _workflow_output(value: Any) -> Any:
     """Normalize typed application data without text coercion or skipped values."""
     try:
-        normalized = _workflow_json_value(value, "$", set())
+        normalized = _normalize_workflow_json(value, "$", set())
         return json.loads(json.dumps(normalized, allow_nan=False, ensure_ascii=False).encode("utf-8"))
     except _WorkflowOutputError:
         raise
