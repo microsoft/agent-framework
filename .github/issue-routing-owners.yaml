@@ -12,6 +12,7 @@ routes:
   - { path: python/packages/bedrock/, owner: eavanvalkenburg, labels: [agents] }
   - { path: python/packages/chatkit/, owner: eavanvalkenburg, labels: [chat-kit] }
   - { path: python/packages/claude/, owner: eavanvalkenburg, labels: [agents] }
+  - { path: python/packages/cohere/, owner: eavanvalkenburg, labels: [] }
   - { path: python/packages/copilotstudio/, owner: eavanvalkenburg, labels: [agents] }
   - { path: python/packages/core/, owner: eavanvalkenburg, labels: [agents], topics: [compaction, foundry, mcp, middleware, observability, skills] }
   - { path: python/packages/core/agent_framework/_harness/, owner: westey-m, labels: [harness] }
