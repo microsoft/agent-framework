@@ -12,10 +12,9 @@ from __future__ import annotations
 
 import os
 
-from agent_framework import Agent, ChatOptions, Content
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_foundry_hosting import (
-    InvalidHostedRequest,
+from agent_framework import Agent, ChatOptions
+from agent_framework.foundry import (
+    FoundryChatClient,
     ParsedHostedAgentRequest,
     ResponsesHostServer,
     ResponsesRequest,
@@ -26,22 +25,12 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
-def is_accepted(content: Content) -> bool:
-    """Accept text and inline data; reject hosted files and remote URLs."""
-    # `hosted_file` is a file ID, and `uri` is a URL the provider fetches. Inline `data:` content
-    # has the type `data`, so it carries its own bytes and names nothing in the project.
-    return content.type in ("text", "data")
-
-
-async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[ChatOptions]:
+def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[ChatOptions]:
     """Keep user messages whose content the provider does not have to fetch."""
-    messages = await request.get_input_messages()
-    for message in messages:
-        if message.role != "user":
-            raise InvalidHostedRequest("Only user messages are accepted.")
-        if not all(is_accepted(content) for content in message.contents):
-            # Reject rather than silently drop, so the caller knows the file was not read.
-            raise InvalidHostedRequest("File IDs and remote URLs are not accepted; send the content inline.")
+    messages = request.get_input_messages(
+        allowed_roles={"user"},
+        allowed_content_types={"text", "data"},
+    )
     return ParsedHostedAgentRequest(messages=messages, options={})
 
 

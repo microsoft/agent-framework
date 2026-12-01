@@ -76,6 +76,13 @@ Host output is identified by the `response_id` the SDK records on output items. 
 the input in `parse_input`, where `ResponsesRequest.get_input_messages()` remains the unfiltered standard conversion.
 File IDs and URLs inside user messages pass to the model provider unchanged; filtering them is also a parser concern.
 Use `ResponsesRequest` for the Responses wrapper, including factory inputs.
+Resolve SDK input references asynchronously before invoking a factory or parser. The wrapper's current-turn
+input and workflow-reply helpers then perform no I/O and are synchronous. Preserve a copied wire payload in
+`raw_request` and expose normalized `ChatOptions` through `options`, excluding only input and outer host controls.
+Retain other caller settings, including model, instructions, tools, metadata, and provider-specific fields.
+This view does not grant permission to forward them: parsers must select or validate the fields they permit.
+Do not automatically collect unknown fields into `extra_body`; the OpenAI SDK has already flattened inbound
+`extra_body` into the wire payload, and an outbound `extra_body` can override host storage controls.
 Do not retain aliases for the former parser keywords or request-type name.
 
 Agent hosts accept an instance or a sync/async factory implementing a named-request callable protocol.

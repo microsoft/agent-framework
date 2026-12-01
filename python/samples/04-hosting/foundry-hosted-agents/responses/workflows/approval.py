@@ -16,7 +16,7 @@ from agent_framework import (
     handler,
     response_handler,
 )
-from agent_framework_foundry_hosting import (
+from agent_framework.foundry import (
     CheckpointStoreProvider,
     ResponsesRequest,
     ResponsesWorkflowHostServer,
@@ -59,11 +59,11 @@ def build_workflow(request: ResponsesRequest) -> Workflow:
     return WorkflowBuilder(name="approved-publication-v1", start_executor=PublicationExecutor()).build()
 
 
-async def parse_input(request: ResponsesRequest) -> WorkflowTurn[PublicationRequest]:
-    items = await request.get_input_items()
+def parse_input(request: ResponsesRequest) -> WorkflowTurn[PublicationRequest]:
+    items = request.get_input_items()
     if any(item.get("type") == "mcp_approval_response" for item in items):
-        return WorkflowTurn(responses=await request.get_workflow_responses())
-    return WorkflowTurn(input=PublicationRequest.model_validate_json(await request.get_input_text() or ""))
+        return WorkflowTurn(responses=request.get_workflow_responses())
+    return WorkflowTurn(input=PublicationRequest.model_validate_json(request.get_input_text() or ""))
 
 
 def main() -> None:

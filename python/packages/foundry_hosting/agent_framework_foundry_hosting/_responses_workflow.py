@@ -64,6 +64,7 @@ from ._shared import (
     ContextScopedStoreProvider,
     FoundryRequestScope,
     HostedWorkflowRun,
+    InvalidHostedRequest,
     ResponsesRequest,
     WorkflowConflictError,
     WorkflowResolver,
@@ -162,8 +163,8 @@ def _snapshot(stream: ResponseEventStream) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(json.dumps(_wire_value(stream.response), allow_nan=False)))
 
 
-async def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str, Any]:
-    items = await request.get_input_items()
+def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str, Any]:
+    items = request.get_input_items()
     if not run.pending_requests or not items:
         raise _WorkflowRequestError("Workflow replies require an exact pending stored checkpoint.")
     replies: dict[str, Any] = {}
@@ -193,7 +194,7 @@ async def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> di
             if isinstance(pending.data, Content) and pending.data.type == "function_approval_request":
                 raise _WorkflowRequestError("An approval cannot be replaced by a function result.")
             if item.get("type") == "computer_call_output":
-                message = await _item_to_message(input_item)
+                message = _item_to_message(input_item)
                 if len(message.contents) != 1:
                     raise _WorkflowRequestError(
                         "A computer reply requires a typed screenshot and safety acknowledgement."
@@ -550,7 +551,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             scope = FoundryRequestScope.from_context(
                 self.config, platform_context, local_session_id=context.response_id
             )
-            hosted = ResponsesRequest(request, context, scope)
+            hosted = await ResponsesRequest.from_context(request, context, scope)
             workflow = await self._resolver.resolve(hosted)
             resources = AsyncExitStack()
             await resources.__aenter__()
@@ -809,7 +810,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             persisted_abort = await abort()
             message = (
                 str(exc)
-                if isinstance(exc, (_WorkflowRequestError, WorkflowConflictError))
+                if isinstance(exc, (_WorkflowRequestError, WorkflowConflictError, InvalidHostedRequest))
                 else f"Native workflow {phase} failed. Validate the typed input and current scoped continuation, "
                 "or start a fresh workflow lineage."
             )

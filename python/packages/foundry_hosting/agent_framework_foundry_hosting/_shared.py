@@ -12,10 +12,11 @@ import secrets
 import weakref
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+from functools import cached_property
 from types import MappingProxyType
 from typing import Any, Generic, Literal, Protocol, TypeAlias, TypeGuard, cast
 
@@ -321,44 +322,196 @@ def response_extra_fields(request: CreateResponse) -> list[str]:
     )
 
 
+def _responses_chat_options(request: CreateResponse) -> ChatOptions:
+    """Translate common option names and preserve unconsumed caller settings."""
+    host_fields = (RESPONSES_ALLOWED_REQUEST_FIELDS - {"model", "metadata"}) | {"messages", "stream_options"}
+    options: dict[str, Any] = {
+        key: value for key, value in request.items() if key not in host_fields and value is not None
+    }
+    for source, target in (
+        ("max_output_tokens", "max_tokens"),
+        ("parallel_tool_calls", "allow_multiple_tool_calls"),
+    ):
+        if source in options:
+            if target in options and options[target] != options[source]:
+                raise InvalidHostedRequest(f"{source} conflicts with {target}.")
+            options[target] = options.pop(source)
+    if (choice := request.get("tool_choice")) is not None:
+        if isinstance(choice, str):
+            options["tool_choice"] = choice
+        elif choice["type"] == "function":
+            options["tool_choice"] = {"mode": "required", "required_function_name": choice["name"]}
+        elif choice["type"] == "allowed_tools":
+            names: list[str] = []
+            for selection in choice["tools"]:
+                name = selection.get("name")
+                if selection.get("type") != "function" or not isinstance(name, str):
+                    raise InvalidHostedRequest(
+                        "This tool_choice cannot be represented by ChatOptions; parse raw_request explicitly."
+                    )
+                names.append(name)
+            options["tool_choice"] = {"mode": choice["mode"], "allowed_tools": names}
+        else:
+            raise InvalidHostedRequest(
+                "This tool_choice cannot be represented by ChatOptions; parse raw_request explicitly."
+            )
+    if (text := request.get("text")) is not None and (response_format := text.get("format")) is not None:
+        remaining_text = {key: value for key, value in text.items() if key != "format"}
+        if remaining_text:
+            options["text"] = remaining_text
+        else:
+            options.pop("text")
+        if response_format["type"] == "json_schema":
+            normalized_format: dict[str, Any] = {
+                "type": "json_schema",
+                "json_schema": {key: value for key, value in response_format.items() if key != "type"},
+            }
+        else:
+            normalized_format = dict(response_format)
+        if "response_format" in options and options["response_format"] != normalized_format:
+            raise InvalidHostedRequest("text.format conflicts with response_format.")
+        options["response_format"] = normalized_format
+    return cast(ChatOptions, options)
+
+
 class ResponsesRequest:
-    """Expose a copied request, trusted scope, and this turn's input to factories and parsers."""
+    """Expose generic inference options, the raw payload, trusted scope, and prepared input."""
 
     def __init__(
         self,
         request: CreateResponse,
         context: ResponseContext,
         scope: FoundryRequestScope,
+        *,
+        input_items: Sequence[Item],
     ) -> None:
-        self.request: Mapping[str, Any] = MappingProxyType(deepcopy(dict(request)))
+        self.raw_request: Mapping[str, Any] = MappingProxyType(deepcopy(dict(request)))
         self.scope = scope
         self.response_id = context.response_id
         self.conversation_id = context.conversation_id
-        self._context = context
-        self._workflow_responses: Callable[[], Awaitable[dict[str, Any]]] | None = None
+        self._input_items = deepcopy(list(input_items))
+        self._workflow_responses: Callable[[], dict[str, Any]] | None = None
 
-    async def get_input_items(self) -> list[Item]:
+    @classmethod
+    async def from_context(
+        cls, request: CreateResponse, context: ResponseContext, scope: FoundryRequestScope
+    ) -> ResponsesRequest:
+        """Resolve this turn's item references before invoking a developer callback."""
+        return cls(request, context, scope, input_items=await context.get_input_items())
+
+    @cached_property
+    def options(self) -> ChatOptions:
+        """Normalize caller inference settings without automatically applying them.
+
+        Only host input, transport, storage, and continuation fields are excluded.
+        Other caller settings, including model, instructions, tools, metadata, and
+        provider-specific fields, are retained. Common option names are translated
+        to ``ChatOptions`` names; provider-specific fields keep their original names.
+
+        Do not blindly pass this dictionary to ``ParsedHostedAgentRequest.options``:
+        callers could replace your model, instructions, tools, or provider settings.
+        Explicitly select or validate the options your application permits.
+
+        A tool selection without a generic equivalent raises ``InvalidHostedRequest``
+        rather than weakening its constraints; use ``raw_request`` to handle it.
+        Normalization is deferred so raw parsers and default hosts can ignore these settings.
+        """
+        return _responses_chat_options(cast(CreateResponse, deepcopy(dict(self.raw_request))))
+
+    def get_input_items(self) -> list[Item]:
         """Read only this turn's input items, not earlier conversation history."""
-        return list(await self._context.get_input_items())
+        return list(self._input_items)
 
-    async def get_input_text(self) -> str | None:
-        """Read this turn's text input, if present."""
-        return await self._context.get_input_text()
+    def get_input_text(self) -> str:
+        """Join this turn's input text, returning an empty string when it has none."""
+        texts: list[str] = []
+        for item in self._input_items:
+            if item["type"] == "message":
+                content = item["content"]
+                if isinstance(content, str):
+                    texts.append(content)
+                else:
+                    texts.extend(part["text"] for part in content if part["type"] == "input_text")
+        return "\n".join(texts)
 
-    async def get_input_messages(self) -> list[Message]:
+    @staticmethod
+    def _validate_filter(values: Collection[str] | None, name: str) -> frozenset[str] | None:
+        if values is None:
+            return None
+        if isinstance(values, str) or not isinstance(values, Collection):
+            raise TypeError(f"{name} must be a collection of strings or None.")
+        if any(not isinstance(value, str) for value in values):
+            raise TypeError(f"{name} must contain only strings.")
+        return frozenset(values)
+
+    def get_input_messages(
+        self,
+        *,
+        allowed_roles: Collection[str] | None = None,
+        allowed_content_types: Collection[str] | None = None,
+        on_disallowed: Literal["raise", "warn"] = "raise",
+    ) -> list[Message]:
         """Convert current input to messages, excluding native approval controls.
 
         Agent hosts validate and restore approval controls independently. Native
         workflow parsers should use ``get_workflow_responses`` for pending replies.
+
+        ``allowed_roles`` and ``allowed_content_types`` filter converted messages and
+        their content. Disallowed input raises ``InvalidHostedRequest`` by default.
+        With ``on_disallowed="warn"``, it is removed and a warning reports only counts.
         """
+        if on_disallowed not in ("raise", "warn"):
+            raise ValueError("on_disallowed must be 'raise' or 'warn'.")
+
+        role_filter = self._validate_filter(allowed_roles, "allowed_roles")
+        content_filter = self._validate_filter(allowed_content_types, "allowed_content_types")
         from ._responses_shared import _items_to_messages  # pyright: ignore[reportPrivateUsage]
 
-        items = await self.get_input_items()
-        return await _items_to_messages([
+        items = self.get_input_items()
+        messages = _items_to_messages([
             item for item in items if item["type"] not in ("mcp_approval_request", "mcp_approval_response")
         ])
+        if role_filter is None and content_filter is None:
+            return messages
 
-    async def get_workflow_responses(self) -> dict[str, Any]:
+        filtered_messages: list[Message] = []
+        removed_messages = 0
+        removed_content_items = 0
+        for message in messages:
+            if role_filter is not None and message.role not in role_filter:
+                if on_disallowed == "raise":
+                    raise InvalidHostedRequest("Input contains a message role that is not accepted.")
+                removed_messages += 1
+                continue
+
+            if content_filter is not None:
+                allowed_contents = [content for content in message.contents if content.type in content_filter]
+                removed_count = len(message.contents) - len(allowed_contents)
+                if removed_count:
+                    if on_disallowed == "raise":
+                        raise InvalidHostedRequest("Input contains content that is not accepted.")
+                    removed_content_items += removed_count
+                    if not allowed_contents:
+                        continue
+                    message = Message(
+                        role=message.role,
+                        contents=allowed_contents,
+                        author_name=message.author_name,
+                        message_id=message.message_id,
+                        additional_properties=message.additional_properties,
+                        raw_representation=message.raw_representation,
+                    )
+            filtered_messages.append(message)
+
+        if removed_messages or removed_content_items:
+            logger.warning(
+                "Responses input filtering removed messages=%d, content_items=%d.",
+                removed_messages,
+                removed_content_items,
+            )
+        return filtered_messages
+
+    def get_workflow_responses(self) -> dict[str, Any]:
         """Decode replies against this turn's exact scoped workflow checkpoint.
 
         Use this explicitly in ``parse_input`` to resume a native workflow.
@@ -367,9 +520,9 @@ class ResponsesRequest:
         """
         if self._workflow_responses is None:
             raise RuntimeError("Workflow replies require a native workflow host and a pending stored checkpoint.")
-        return await self._workflow_responses()
+        return self._workflow_responses()
 
-    def _set_workflow_responses(self, loader: Callable[[], Awaitable[dict[str, Any]]]) -> None:
+    def _set_workflow_responses(self, loader: Callable[[], dict[str, Any]]) -> None:
         self._workflow_responses = loader
 
 

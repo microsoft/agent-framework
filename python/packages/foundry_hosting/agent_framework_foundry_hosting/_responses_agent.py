@@ -336,7 +336,7 @@ async def _load_persisted_response_input_items(
         after = next_after
 
 
-async def _history_items_to_messages(
+def _history_items_to_messages(
     history: Sequence[OutputItem], parsed_input_history: Mapping[str, Any], *, custom_parser_enabled: bool
 ) -> list[Message]:
     """Restore parsed inputs while keeping unparsed historical inputs from leaking into model history."""
@@ -432,7 +432,7 @@ async def _history_items_to_messages(
                 messages.extend(parsed_groups[group_id])
                 restored_groups.add(group_id)
             continue
-        messages.extend(await _output_items_to_messages((item,)))
+        messages.extend(_output_items_to_messages((item,)))
     return messages
 
 
@@ -882,7 +882,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             await stack.aclose()
 
     async def _parse_turn(
-        self, request: CreateResponse, hosted_request: ResponsesRequest
+        self, request: CreateResponse, hosted_request: ResponsesRequest | None
     ) -> ParsedHostedAgentRequest[Any] | None:
         """Apply the custom parser contract, or the default parser's extra-field policy."""
         if self._parse_input is None:
@@ -892,6 +892,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 raise _PublicResponseFailure(exc) from None
             return None
 
+        if hosted_request is None:
+            raise RuntimeError("Custom input parsing requires a prepared ResponsesRequest.")
         try:
             turn = await parse_agent_turn(self._parse_input, hosted_request)
         except InvalidHostedRequest as exc:
@@ -934,9 +936,21 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 )
             except (TypeError, ValueError, RuntimeError) as exc:
                 raise _PublicResponseFailure(exc) from None
-            hosted_request = ResponsesRequest(request, context, scope)
+            hosted_request = (
+                await ResponsesRequest.from_context(request, context, scope)
+                if self._parse_input is not None or self._agent is None
+                else None
+            )
             turn = await self._parse_turn(request, hosted_request)
-            agent = await resolve_agent(self._agent_source, hosted_request)
+            try:
+                if self._agent is not None:
+                    agent = self._agent
+                else:
+                    if hosted_request is None:
+                        raise RuntimeError("An agent factory requires a prepared ResponsesRequest.")
+                    agent = await resolve_agent(self._agent_source, hosted_request)
+            except InvalidHostedRequest as exc:
+                raise _PublicResponseFailure(exc) from None
             try:
                 configuration = self._configuration or _validate_agent_configuration(
                     agent, self._history_source, self._host_options, background_source=self._background_source
@@ -1238,7 +1252,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     if item is None or item["type"] != "mcp_approval_request" or item["id"] != wire_id:
                         raise _PublicResponseFailure(ValueError(f"No native pending approval matches {wire_id!r}."))
                     approval_ids[wire_id] = _native_approval_id(cast(Mapping[str, Any], item), session=resolved_session)
-            original_messages = await _items_to_messages(
+            original_messages = _items_to_messages(
                 input_items
                 if input_messages is None
                 else [
@@ -1285,7 +1299,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         )
         if self._parse_input is None and uses_agent_server_history:
             _bind_call_outputs(current_input_items, open_calls)
-        history_messages = await _history_items_to_messages(
+        history_messages = _history_items_to_messages(
             history_items, parsed_history, custom_parser_enabled=self._parse_input is not None
         )
         history_item_ids = {item_id for item in history_items if isinstance(item_id := item.get("id"), str)}

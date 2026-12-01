@@ -35,8 +35,13 @@ from types import TracebackType
 from typing import Any
 
 from agent_framework import Agent, AgentSession, SessionStore
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_foundry_hosting import FoundryRequestScope, ResponsesHostServer, ResponsesRequest, StoreProvider
+from agent_framework.foundry import (
+    FoundryChatClient,
+    FoundryRequestScope,
+    ResponsesHostServer,
+    ResponsesRequest,
+    StoreProvider,
+)
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext, get_request_context
 from azure.core import MatchConditions
 from azure.cosmos.aio import ContainerProxy, CosmosClient

@@ -16,17 +16,21 @@ from __future__ import annotations
 import os
 
 from agent_framework import Agent, ChatOptions
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_foundry_hosting import ParsedHostedAgentRequest, ResponsesHostServer, ResponsesRequest
+from agent_framework.foundry import (
+    FoundryChatClient,
+    ParsedHostedAgentRequest,
+    ResponsesHostServer,
+    ResponsesRequest,
+)
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
 
 load_dotenv()
 
 
-async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[ChatOptions]:
+def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[ChatOptions]:
     """Convert the whole turn without filtering roles, item types, or content."""
-    return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options={})
+    return ParsedHostedAgentRequest(messages=request.get_input_messages(), options={})
 
 
 def main() -> None:

@@ -5,8 +5,7 @@
 import os
 
 from agent_framework import Agent
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_foundry_hosting import ResponsesHostServer, ResponsesRequest
+from agent_framework.foundry import FoundryChatClient, ResponsesHostServer, ResponsesRequest
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
 

@@ -1539,7 +1539,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
 # region Input Message Conversion
 
 
-async def _items_to_messages(  # pyright: ignore[reportUnusedFunction]
+def _items_to_messages(  # pyright: ignore[reportUnusedFunction]
     input_items: Sequence[Item],
     *,
     session: AgentSession | None = None,
@@ -1573,7 +1573,7 @@ async def _items_to_messages(  # pyright: ignore[reportUnusedFunction]
             # pairs; hosted snapshots belong only in the host-managed stateless transcript.
             messages.append(Message(role="assistant", contents=requests))
     for item in input_items:
-        messages.append(await _item_to_message(item, session=session, approval_ids=approval_ids))
+        messages.append(_item_to_message(item, session=session, approval_ids=approval_ids))
     return messages
 
 
@@ -1665,7 +1665,7 @@ def _shell_command_output_to_content(output: Mapping[str, Any]) -> Content:
     )
 
 
-async def _item_to_message(  # ruff: ignore[unused-async] -- Keep the shared async conversion contract.
+def _item_to_message(
     item: Item,
     *,
     session: AgentSession | None = None,
@@ -1977,7 +1977,7 @@ async def _item_to_message(  # ruff: ignore[unused-async] -- Keep the shared asy
     raise ValueError(f"Unsupported {_item_type_name} type: {item['type']}")
 
 
-async def _output_items_to_messages(  # pyright: ignore[reportUnusedFunction]
+def _output_items_to_messages(  # pyright: ignore[reportUnusedFunction]
     history: Sequence[OutputItem],
 ) -> list[Message]:
     """Converts a sequence of OutputItem objects to a list of Message objects.
@@ -1995,7 +1995,7 @@ async def _output_items_to_messages(  # pyright: ignore[reportUnusedFunction]
     for item in history:
         if item["type"] in ("mcp_approval_request", "mcp_approval_response"):
             continue
-        messages.append(await _output_item_to_message(item))
+        messages.append(_output_item_to_message(item))
     return messages
 
 
@@ -2060,7 +2060,7 @@ def _native_approval_id(  # pyright: ignore[reportUnusedFunction]
     return request_id
 
 
-async def _output_item_to_message(item: OutputItem, *, session: AgentSession | None = None) -> Message:
+def _output_item_to_message(item: OutputItem, *, session: AgentSession | None = None) -> Message:
     """Converts an OutputItem to a Message.
 
     Args:
@@ -2097,7 +2097,7 @@ async def _output_item_to_message(item: OutputItem, *, session: AgentSession | N
     if item["type"] == "structured_outputs":
         return Message(role="assistant", contents=[Content.from_text(_json_safe_to_str(item["output"]))])
 
-    return await _item_to_message(
+    return _item_to_message(
         cast(Item, item),
         session=session,
         _item_type_name="OutputItem",

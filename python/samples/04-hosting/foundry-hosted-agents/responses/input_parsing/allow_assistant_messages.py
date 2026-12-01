@@ -12,9 +12,8 @@ from __future__ import annotations
 import os
 
 from agent_framework import Agent, ChatOptions
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_foundry_hosting import (
-    InvalidHostedRequest,
+from agent_framework.foundry import (
+    FoundryChatClient,
     ParsedHostedAgentRequest,
     ResponsesHostServer,
     ResponsesRequest,
@@ -28,18 +27,12 @@ ALLOWED_ROLES = {"user", "assistant"}
 ALLOWED_CONTENT_TYPES = {"text"}
 
 
-async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[ChatOptions]:
+def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[ChatOptions]:
     """Keep plain-text user and assistant messages and reject everything else."""
-    messages = await request.get_input_messages()
-    for message in messages:
-        if message.role not in ALLOWED_ROLES:
-            # InvalidHostedRequest reports a client error; its message is returned to the caller.
-            raise InvalidHostedRequest(f"Messages with the role {message.role!r} are not accepted.")
-        # Tool calls arrive as assistant messages and tool results as tool messages, so the
-        # content check is what keeps a caller from inventing them.
-        for content in message.contents:
-            if content.type not in ALLOWED_CONTENT_TYPES:
-                raise InvalidHostedRequest(f"Input content of type {content.type!r} is not accepted.")
+    messages = request.get_input_messages(
+        allowed_roles=ALLOWED_ROLES,
+        allowed_content_types=ALLOWED_CONTENT_TYPES,
+    )
     return ParsedHostedAgentRequest(messages=messages, options={})
 
 

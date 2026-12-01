@@ -801,7 +801,7 @@ _SESSION_STORE_UNSET = object()
 def _temperature_turn(request: ResponsesRequest) -> ParsedHostedAgentRequest:
     """Parse the request input and forward its temperature as an explicit run option."""
     return ParsedHostedAgentRequest(
-        messages=request.request["input"], options=ChatOptions(temperature=request.request["temperature"])
+        messages=request.raw_request["input"], options=ChatOptions(temperature=request.options["temperature"])
     )
 
 
@@ -963,7 +963,7 @@ async def test_output_item_tracker_keeps_mixed_text_and_refusal_in_one_message()
 
 
 async def test_item_to_message_marks_refusal_text() -> None:
-    message = await _item_to_message(
+    message = _item_to_message(
         cast(
             Item,
             {
@@ -2256,6 +2256,9 @@ class TestAgentSessionPersistence:
                 {
                     "input": "hello",
                     "model": "test-model",
+                    "instructions": "caller override",
+                    "tools": [{"type": "function", "name": "caller_tool", "parameters": {"type": "object"}}],
+                    "tool_choice": {"type": "web_search_preview"},
                     "temperature": 0.8,
                     "max_output_tokens": 300,
                     "max_tokens": 150,
@@ -2266,9 +2269,11 @@ class TestAgentSessionPersistence:
         assert response.json()["status"] == "completed"
         assert client.options[0]["temperature"] == 0.2
         assert client.options[0]["max_tokens"] == 256
+        assert "instructions" not in client.options[0]
+        assert not client.options[0].get("tools")
         assert "session_id" not in client.options[0]
         assert agent.default_options == defaults
-        assert "max_output_tokens, max_tokens, session_id, temperature" in caplog.text
+        assert "instructions, max_output_tokens, max_tokens, session_id, temperature, tool_choice, tools" in caplog.text
         assert "Supply parse_input to consume them." in caplog.text
 
     @pytest.mark.parametrize("is_async", [False, True])
@@ -2281,8 +2286,8 @@ class TestAgentSessionPersistence:
         def build_turn(request: ResponsesRequest) -> ParsedHostedAgentRequest[OpenAIChatOptions]:
             seen.append(request)
             return ParsedHostedAgentRequest[OpenAIChatOptions](
-                messages=f"parsed: {request.request['input']}",
-                options={"temperature": request.request["temperature"], "reasoning": {"effort": "high"}},
+                messages=f"parsed: {request.raw_request['input']}",
+                options={"temperature": request.options["temperature"], "reasoning": {"effort": "high"}},
             )
 
         async def parse_async(request: ResponsesRequest) -> ParsedHostedAgentRequest[OpenAIChatOptions]:
@@ -2299,12 +2304,40 @@ class TestAgentSessionPersistence:
         assert agent.default_options == defaults
         assert seen[0].response_id == response.json()["id"]
 
+    @pytest.mark.parametrize("factory", [False, True])
+    @pytest.mark.parametrize("read_options", [False, True])
+    async def test_callbacks_normalize_options_only_when_consumed(self, factory: bool, read_options: bool) -> None:
+        agent = _make_agent(
+            response=AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("done")])])
+        )
+        choice = {"type": "web_search_preview"}
+
+        def create_agent(request: ResponsesRequest) -> MagicMock:
+            assert request.raw_request["tool_choice"] == choice
+            assert request.get_input_text() == "hello"
+            if read_options:
+                _ = request.options
+            return agent
+
+        def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[ChatOptions]:
+            assert request.raw_request["tool_choice"] == choice
+            if read_options:
+                _ = request.options
+            return ParsedHostedAgentRequest(messages=request.get_input_messages(), options={})
+
+        server = _make_server(create_agent if factory else agent, parse_input=None if factory else parse_input)
+        response = await _post_json(server, {"input": "hello", "tool_choice": choice})
+
+        assert response.json()["status"] == ("failed" if read_options else "completed")
+        if read_options:
+            assert "cannot be represented by ChatOptions" in response.json()["error"]["message"]
+
     async def test_parse_input_messages_follow_stored_history(self) -> None:
         client = _RecordingHistoryClient()
         server = _make_server(
             Agent(client=client),
             parse_input=lambda request: ParsedHostedAgentRequest(
-                messages=f"parsed: {request.request['input']}", options=ChatOptions()
+                messages=f"parsed: {request.raw_request['input']}", options=ChatOptions()
             ),
         )
         first = await _post_json(server, {"input": "first", "model": "test-model"})
@@ -2736,7 +2769,7 @@ class TestAgentSessionPersistence:
         """The SDK stores a failed turn's input; later turns must not hand it to the model."""
 
         async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[Any]:
-            messages = await request.get_input_messages()
+            messages = request.get_input_messages()
             if any(message.role != "user" for message in messages):
                 raise InvalidHostedRequest("Only user messages are accepted.")
             return ParsedHostedAgentRequest(messages=messages, options={})
@@ -5306,7 +5339,7 @@ class TestNonStreaming:
         assert result.screenshot is not None
         assert output_result["output"]["image_url"] == result.screenshot.uri
 
-        history = [await _output_item_to_message(cast(OutputItem, item)) for item in (output_call, output_result)]
+        history = [_output_item_to_message(cast(OutputItem, item)) for item in (output_call, output_result)]
         replay = OpenAIChatClient(model="test-model", api_key="test-key")._prepare_messages_for_openai(
             history, request_uses_service_side_storage=False
         )
@@ -5706,12 +5739,12 @@ class TestNonStreaming:
         server = _make_server(
             agent,
             parse_input=lambda request: ParsedHostedAgentRequest(
-                messages=request.request["input"],
+                messages=request.raw_request["input"],
                 options=ChatOptions(
-                    temperature=request.request["temperature"],
-                    top_p=request.request["top_p"],
-                    max_tokens=request.request["max_output_tokens"],
-                    allow_multiple_tool_calls=request.request["parallel_tool_calls"],
+                    temperature=request.options["temperature"],
+                    top_p=request.options["top_p"],
+                    max_tokens=request.options["max_tokens"],
+                    allow_multiple_tool_calls=request.options["allow_multiple_tool_calls"],
                 ),
             ),
         )
@@ -5759,12 +5792,12 @@ class TestStreaming:
         server = _make_server(
             agent,
             parse_input=lambda request: ParsedHostedAgentRequest(
-                messages=request.request["input"],
+                messages=request.raw_request["input"],
                 options=ChatOptions(
-                    temperature=request.request["temperature"],
-                    top_p=request.request["top_p"],
-                    max_tokens=request.request["max_output_tokens"],
-                    allow_multiple_tool_calls=request.request["parallel_tool_calls"],
+                    temperature=request.options["temperature"],
+                    top_p=request.options["top_p"],
+                    max_tokens=request.options["max_tokens"],
+                    allow_multiple_tool_calls=request.options["allow_multiple_tool_calls"],
                 ),
             ),
         )
@@ -6891,7 +6924,7 @@ class TestOutputItemToMessage:
                 "id": "msg-1",
             },
         )
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert len(msg.contents) == 1
         assert msg.contents[0].type == "text"
@@ -6908,7 +6941,7 @@ class TestOutputItemToMessage:
                 "content": [MessageContentInputTextContent({"type": "input_text", "text": "hi"})],
             },
         )
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "user"
         assert len(msg.contents) == 1
         assert msg.contents[0].text == "hi"
@@ -6924,7 +6957,7 @@ class TestOutputItemToMessage:
             "status": "completed",
             "id": "fc-1",
         })
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "function_call"
         assert msg.contents[0].call_id == "call_1"
@@ -6938,7 +6971,7 @@ class TestOutputItemToMessage:
         from azure.ai.agentserver.responses.models import FunctionCallOutputItemParam
 
         item = FunctionCallOutputItemParam({"type": "function_call_output", "call_id": "call_1", "output": "sunny"})
-        msg = await _output_item_to_message(item)  # type: ignore[arg-type] # ty: ignore[invalid-argument-type]
+        msg = _output_item_to_message(item)  # type: ignore[arg-type] # ty: ignore[invalid-argument-type]
         assert msg.role == "tool"
         assert msg.contents[0].type == "function_result"
         assert msg.contents[0].call_id == "call_1"
@@ -6954,7 +6987,7 @@ class TestOutputItemToMessage:
             },
         )
 
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
 
         assert json.loads(msg.contents[0].result) == {"count": 0, "ok": False}
 
@@ -6963,7 +6996,7 @@ class TestOutputItemToMessage:
 
         item = FunctionCallOutputItemParam({"type": "function_call_output", "output": "sunny"})
         with pytest.raises(ValueError, match="missing a call_id"):
-            await _output_item_to_message(item)  # type: ignore[arg-type] # ty: ignore[invalid-argument-type]
+            _output_item_to_message(item)  # type: ignore[arg-type] # ty: ignore[invalid-argument-type]
 
     async def test_reasoning(self) -> None:
         from azure.ai.agentserver.responses.models import OutputItemReasoningItem, SummaryTextContent
@@ -6974,7 +7007,7 @@ class TestOutputItemToMessage:
             "encrypted_content": "encrypted-reasoning",
             "summary": [SummaryTextContent({"type": "summary_text", "text": "thinking hard"})],
         })
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert len(msg.contents) == 1
         assert msg.contents[0].type == "text_reasoning"
@@ -6986,7 +7019,7 @@ class TestOutputItemToMessage:
         from azure.ai.agentserver.responses.models import OutputItemReasoningItem
 
         item = cast(OutputItemReasoningItem, {"type": "reasoning", "id": "r-2"})
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert len(msg.contents) == 1
         assert msg.contents[0].type == "text_reasoning"
@@ -7003,7 +7036,7 @@ class TestOutputItemToMessage:
             "name": "search",
             "arguments": '{"q": "test"}',
         })
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "mcp_server_tool_call"
         assert msg.contents[0].server_name == "my_server"
@@ -7020,7 +7053,7 @@ class TestOutputItemToMessage:
             "arguments": '{"q": "test"}',
             "output": "found 10 cats",
         })
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert len(msg.contents) == 2
         assert msg.contents[0].type == "mcp_server_tool_call"
@@ -7040,7 +7073,7 @@ class TestOutputItemToMessage:
             "name": "dangerous_tool",
             "arguments": "{}",
         })
-        msg = await _output_item_to_message(item, session=session)
+        msg = _output_item_to_message(item, session=session)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "function_approval_request"
 
@@ -7056,7 +7089,7 @@ class TestOutputItemToMessage:
             "approval_request_id": "apr-1",
             "approve": True,
         })
-        msg = await _output_item_to_message(item, session=session)
+        msg = _output_item_to_message(item, session=session)
         assert msg.role == "user"
         assert msg.contents[0].type == "function_approval_response"
         assert msg.contents[0].approved is True
@@ -7072,7 +7105,7 @@ class TestOutputItemToMessage:
             "code": "print('hi')",
             "outputs": [],
         })
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "code_interpreter_tool_call"
 
@@ -7083,7 +7116,7 @@ class TestOutputItemToMessage:
             OutputItemImageGenToolCall,
             {"type": "image_generation_call", "id": "ig-1", "status": "completed"},
         )
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "image_generation_tool_call"
 
@@ -7099,7 +7132,7 @@ class TestOutputItemToMessage:
                 "environment": {"type": "local"},
             },
         )
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "shell_tool_call"
         assert msg.contents[0].commands == ["ls", "-la"]
@@ -7126,7 +7159,7 @@ class TestOutputItemToMessage:
             "output": [output],
             "max_output_length": 1024,
         }
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "tool"
         assert msg.contents[0].type == "shell_tool_result"
         assert msg.contents[0].call_id == "call_sc"
@@ -7156,7 +7189,7 @@ class TestOutputItemToMessage:
             "max_output_length": 1024,
         }
 
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
 
         assert msg.contents[0].outputs is not None
         assert msg.contents[0].outputs[0].stdout == "partial"
@@ -7179,7 +7212,7 @@ class TestOutputItemToMessage:
             }),
             "status": "completed",
         })
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "shell_tool_call"
         assert msg.contents[0].commands == ["echo", "hello"]
@@ -7193,7 +7226,7 @@ class TestOutputItemToMessage:
             "id": "lsco-1",
             "output": "hello\n",
         })
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "tool"
         assert msg.contents[0].type == "shell_tool_result"
 
@@ -7206,7 +7239,7 @@ class TestOutputItemToMessage:
             "status": "completed",
             "queries": ["what is AI"],
         })
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "function_call"
         assert msg.contents[0].name == "file_search"
@@ -7223,7 +7256,7 @@ class TestOutputItemToMessage:
             "status": "completed",
             "action": WebSearchActionSearch({"type": "search", "query": "test"}),
         })
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "function_call"
         assert msg.contents[0].name == "web_search"
@@ -7242,7 +7275,7 @@ class TestOutputItemToMessage:
                 "status": "completed",
             },
         )
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "computer_tool_call"
         assert msg.contents[0].id == "cc-1"
@@ -7264,7 +7297,7 @@ class TestOutputItemToMessage:
                 },
             },
         )
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "tool"
         assert msg.contents[0].type == "computer_tool_result"
         assert msg.contents[0].call_id == "call_cc"
@@ -7283,11 +7316,11 @@ class TestOutputItemToMessage:
         item = cast(OutputItem, {"type": "computer_call_output", "call_id": "call_cc", "output": output})
 
         with pytest.raises(ValueError, match=error):
-            await _output_item_to_message(item)
+            _output_item_to_message(item)
 
     async def test_computer_history_preserves_ordered_actions_ids_and_safety_checks(self) -> None:
         actions = [{"type": "click", "x": 1, "y": 2}, {"type": "keypress", "keys": ["ENTER"]}]
-        messages = await _output_items_to_messages([
+        messages = _output_items_to_messages([
             cast(
                 OutputItem,
                 {
@@ -7336,7 +7369,7 @@ class TestOutputItemToMessage:
                 "input": '{"key": "value"}',
             },
         )
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "function_call"
         assert msg.contents[0].name == "my_tool"
@@ -7353,7 +7386,7 @@ class TestOutputItemToMessage:
                 "output": "result text",
             },
         )
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "tool"
         assert msg.contents[0].type == "function_result"
         assert msg.contents[0].result == "result text"
@@ -7374,7 +7407,7 @@ class TestOutputItemToMessage:
                 "output": "found 10 cats",
             },
         )
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "tool"
         assert len(msg.contents) == 1
         c = msg.contents[0]
@@ -7397,7 +7430,7 @@ class TestOutputItemToMessage:
                 "diff": "+ new line",
             }),
         })
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "function_call"
         assert msg.contents[0].name == "apply_patch"
@@ -7421,7 +7454,7 @@ class TestOutputItemToMessage:
             "status": "completed",
             "output": "patch applied",
         })
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "tool"
         assert msg.contents[0].type == "function_result"
         assert msg.contents[0].result == "patch applied"
@@ -7435,7 +7468,7 @@ class TestOutputItemToMessage:
             "consent_link": "https://example.com/consent",
             "server_label": "my_server",
         })
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "oauth_consent_request"
         assert msg.contents[0].consent_link == "https://example.com/consent"
@@ -7446,7 +7479,7 @@ class TestOutputItemToMessage:
         from azure.ai.agentserver.responses.models import StructuredOutputsOutputItem
 
         item = StructuredOutputsOutputItem({"type": "structured_outputs", "id": "so-1", "output": {"answer": 42}})
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "text"
         assert json.loads(msg.contents[0].text or "") == {"answer": 42}
@@ -7455,14 +7488,14 @@ class TestOutputItemToMessage:
         from azure.ai.agentserver.responses.models import StructuredOutputsOutputItem
 
         item = StructuredOutputsOutputItem({"type": "structured_outputs", "id": "so-2", "output": "plain text"})
-        msg = await _output_item_to_message(item)
+        msg = _output_item_to_message(item)
         assert msg.role == "assistant"
         assert msg.contents[0].text == "plain text"
 
     async def test_unsupported_type_raises(self) -> None:
         item = cast(OutputItem, {"type": "some_unknown_type"})
         with pytest.raises(ValueError, match="Unsupported OutputItem type: some_unknown_type"):
-            await _output_item_to_message(item)
+            _output_item_to_message(item)
 
 
 # endregion
@@ -7478,7 +7511,7 @@ class TestItemToMessage:
         from azure.ai.agentserver.responses.models import ItemMessage
 
         item = ItemMessage({"type": "message", "role": "user", "content": "hello"})
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "user"
         assert len(msg.contents) == 1
@@ -7493,7 +7526,7 @@ class TestItemToMessage:
             "role": "user",
             "content": [MessageContentInputTextContent({"type": "input_text", "text": "hi there"})],
         })
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "user"
         assert len(msg.contents) == 1
@@ -7510,7 +7543,7 @@ class TestItemToMessage:
                 MessageContentInputTextContent({"type": "input_text", "text": "second"}),
             ],
         })
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert len(msg.contents) == 2
         assert msg.contents[0].text == "first"
@@ -7529,7 +7562,7 @@ class TestItemToMessage:
                 "id": "msg-1",
             },
         )
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert len(msg.contents) == 1
@@ -7550,7 +7583,7 @@ class TestItemToMessage:
                 "id": "fc-1",
             },
         )
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert msg.contents[0].type == "function_call"
@@ -7566,7 +7599,7 @@ class TestItemToMessage:
         from azure.ai.agentserver.responses.models import FunctionCallOutputItemParam
 
         item = FunctionCallOutputItemParam({"type": "function_call_output", "call_id": "call_1", "output": "sunny"})
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "tool"
         assert msg.contents[0].type == "function_result"
@@ -7581,7 +7614,7 @@ class TestItemToMessage:
             FunctionCallOutputItemParam,
             {"type": "function_call_output", "call_id": "call_2", "output": output},
         )
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "tool"
         assert json.loads(msg.contents[0].result) == output
@@ -7591,7 +7624,7 @@ class TestItemToMessage:
 
         item = FunctionCallOutputItemParam({"type": "function_call_output", "output": "sunny"})
         with pytest.raises(ValueError, match="missing a call_id"):
-            await _item_to_message(item)
+            _item_to_message(item)
 
     async def test_reasoning_with_summary(self) -> None:
         from azure.ai.agentserver.responses.models import ItemReasoningItem, SummaryTextContent
@@ -7602,7 +7635,7 @@ class TestItemToMessage:
             "encrypted_content": "encrypted-reasoning",
             "summary": [SummaryTextContent({"type": "summary_text", "text": "thinking hard"})],
         })
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert len(msg.contents) == 1
@@ -7615,7 +7648,7 @@ class TestItemToMessage:
         from azure.ai.agentserver.responses.models import ItemReasoningItem
 
         item = cast(ItemReasoningItem, {"type": "reasoning", "id": "r-2"})
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert len(msg.contents) == 1
@@ -7633,7 +7666,7 @@ class TestItemToMessage:
             "name": "search",
             "arguments": '{"q": "test"}',
         })
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert msg.contents[0].type == "mcp_server_tool_call"
@@ -7651,7 +7684,7 @@ class TestItemToMessage:
             "arguments": '{"q": "test"}',
             "output": "found 10 cats",
         })
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert len(msg.contents) == 2
@@ -7672,7 +7705,7 @@ class TestItemToMessage:
             "name": "dangerous_tool",
             "arguments": "{}",
         })
-        msg = await _item_to_message(item, session=session)
+        msg = _item_to_message(item, session=session)
         assert msg is not None
         assert msg.role == "assistant"
         assert msg.contents[0].type == "function_approval_request"
@@ -7688,7 +7721,7 @@ class TestItemToMessage:
             "approval_request_id": "apr-1",
             "approve": True,
         })
-        msg = await _item_to_message(item, session=session)
+        msg = _item_to_message(item, session=session)
         assert msg is not None
         assert msg.role == "user"
         assert msg.contents[0].type == "function_approval_response"
@@ -7705,7 +7738,7 @@ class TestItemToMessage:
             "code": "print('hi')",
             "outputs": [],
         })
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert msg.contents[0].type == "code_interpreter_tool_call"
@@ -7717,7 +7750,7 @@ class TestItemToMessage:
             ItemImageGenToolCall,
             {"type": "image_generation_call", "id": "ig-1", "status": "completed"},
         )
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert msg.contents[0].type == "image_generation_tool_call"
@@ -7738,7 +7771,7 @@ class TestItemToMessage:
                 "status": "in_progress",
             },
         )
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert msg.contents[0].type == "shell_tool_call"
@@ -7764,7 +7797,7 @@ class TestItemToMessage:
             "output": [output],
             "max_output_length": 1024,
         }
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "tool"
         assert msg.contents[0].type == "shell_tool_result"
@@ -7793,7 +7826,7 @@ class TestItemToMessage:
             "max_output_length": 1024,
         }
 
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
 
         assert msg.contents[0].outputs is not None
         assert msg.contents[0].outputs[0].stdout == "partial"
@@ -7816,7 +7849,7 @@ class TestItemToMessage:
             }),
             "status": "completed",
         })
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert msg.contents[0].type == "shell_tool_call"
@@ -7831,7 +7864,7 @@ class TestItemToMessage:
             "id": "lsco-1",
             "output": "hello\n",
         })
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "tool"
         assert msg.contents[0].type == "shell_tool_result"
@@ -7845,7 +7878,7 @@ class TestItemToMessage:
             "status": "completed",
             "queries": ["what is AI"],
         })
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert msg.contents[0].type == "function_call"
@@ -7865,7 +7898,7 @@ class TestItemToMessage:
                 "status": "completed",
             },
         )
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert msg.contents[0].type == "function_call"
@@ -7885,7 +7918,7 @@ class TestItemToMessage:
                 "status": "completed",
             },
         )
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert msg.contents[0].type == "computer_tool_call"
@@ -7907,7 +7940,7 @@ class TestItemToMessage:
                 "image_url": "data:image/png;base64,abc",
             }),
         })
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "tool"
         assert msg.contents[0].type == "computer_tool_result"
@@ -7930,7 +7963,7 @@ class TestItemToMessage:
                 "status": "completed",
             },
         )
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         call = msg.contents[0]
         assert call.type == "computer_tool_call"
         assert call.actions == actions
@@ -7949,7 +7982,7 @@ class TestItemToMessage:
                 "status": "completed",
             },
         )
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         result = msg.contents[0]
         assert result.type == "computer_tool_result"
         assert result.id == "cco-plural"
@@ -7966,7 +7999,7 @@ class TestItemToMessage:
             "name": "my_tool",
             "input": '{"key": "value"}',
         })
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert msg.contents[0].type == "function_call"
@@ -7986,7 +8019,7 @@ class TestItemToMessage:
                 "output": "result text",
             },
         )
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "tool"
         assert msg.contents[0].type == "function_result"
@@ -8003,7 +8036,7 @@ class TestItemToMessage:
                 "output": 123,
             },
         )
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.contents[0].result == "123"
 
@@ -8023,7 +8056,7 @@ class TestItemToMessage:
             "call_id": "mcp_06b686e11f118cf40169f0e5badb3081979842929d5cf04920",
             "output": "found 10 cats",
         })
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "tool"
         assert len(msg.contents) == 1
@@ -8048,7 +8081,7 @@ class TestItemToMessage:
                 }),
             },
         )
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "assistant"
         assert msg.contents[0].type == "function_call"
@@ -8074,7 +8107,7 @@ class TestItemToMessage:
                 "output": "patch applied",
             },
         )
-        msg = await _item_to_message(item)
+        msg = _item_to_message(item)
         assert msg is not None
         assert msg.role == "tool"
         assert msg.contents[0].type == "function_result"
@@ -8083,7 +8116,7 @@ class TestItemToMessage:
     async def test_unsupported_type_raises(self) -> None:
         item = cast(Item, {"type": "some_unknown_type"})
         with pytest.raises(ValueError, match="Unsupported Item type: some_unknown_type"):
-            await _item_to_message(item)
+            _item_to_message(item)
 
 
 # endregion
@@ -9080,7 +9113,7 @@ class TestFunctionApprovalConversion:
             "name": "dangerous_tool",
             "arguments": "{}",
         })
-        msg = await _output_item_to_message(item, session=session)
+        msg = _output_item_to_message(item, session=session)
         assert msg.role == "assistant"
         c = msg.contents[0]
         assert c.type == "function_approval_request"
@@ -9101,7 +9134,7 @@ class TestFunctionApprovalConversion:
             "arguments": "{}",
         })
         with pytest.raises(_PublicResponseFailure, match="No native pending approval"):
-            await _output_item_to_message(item)
+            _output_item_to_message(item)
 
     async def test_output_item_mcp_approval_response_resolves_to_approval_response(
         self, approval_session: Callable[[Content], AgentSession]
@@ -9117,7 +9150,7 @@ class TestFunctionApprovalConversion:
             "approval_request_id": "apr-1",
             "approve": True,
         })
-        msg = await _output_item_to_message(item, session=session)
+        msg = _output_item_to_message(item, session=session)
         assert msg.role == "user"
         c = msg.contents[0]
         assert c.type == "function_approval_response"
@@ -9137,7 +9170,7 @@ class TestFunctionApprovalConversion:
             "approve": False,
         })
         with pytest.raises(_PublicResponseFailure, match="No native pending approval"):
-            await _output_item_to_message(item)
+            _output_item_to_message(item)
 
     async def test_input_item_mcp_approval_request_uses_native_session(
         self, approval_session: Callable[[Content], AgentSession]
@@ -9154,7 +9187,7 @@ class TestFunctionApprovalConversion:
             "name": "dangerous_tool",
             "arguments": "{}",
         })
-        msg = await _item_to_message(item, session=session)
+        msg = _item_to_message(item, session=session)
         assert msg.role == "assistant"
         assert msg.contents[0].type == "function_approval_request"
         assert msg.contents[0].id == "apr-1"
@@ -9172,7 +9205,7 @@ class TestFunctionApprovalConversion:
             "approval_request_id": "apr-1",
             "approve": False,
         })
-        msg = await _item_to_message(item, session=session)
+        msg = _item_to_message(item, session=session)
         assert msg.role == "user"
         c = msg.contents[0]
         assert c.type == "function_approval_response"
@@ -9195,7 +9228,7 @@ class TestFunctionApprovalConversion:
         )
         session = approval_session(pending)
         item = MCPApprovalResponse(type="mcp_approval_response", approval_request_id=request_id, approve=True)
-        converted = await _item_to_message(item, session=session)
+        converted = _item_to_message(item, session=session)
         assert converted.contents[0].id == request_id
         assert converted.contents[0].function_call == call
         assert set(_load_pending_approval_requests(session)) == {request_id}
@@ -9327,7 +9360,7 @@ class TestFunctionApprovalRoundTrip:
         agent.create_session.side_effect = lambda: approval_session(request_content)
 
         async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
-            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options=ChatOptions())
+            return ParsedHostedAgentRequest(messages=request.get_input_messages(), options=ChatOptions())
 
         server = _make_server(
             agent,
@@ -9428,7 +9461,7 @@ class TestFunctionApprovalRoundTrip:
         )
 
         async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
-            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options=ChatOptions())
+            return ParsedHostedAgentRequest(messages=request.get_input_messages(), options=ChatOptions())
 
         server = _make_server(agent, parse_input=parse_input if custom_parser else None)
 
@@ -9480,7 +9513,7 @@ class TestFunctionApprovalRoundTrip:
         )
 
         async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
-            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options=ChatOptions())
+            return ParsedHostedAgentRequest(messages=request.get_input_messages(), options=ChatOptions())
 
         server = _make_server(
             agent,
@@ -9568,7 +9601,7 @@ class TestFunctionApprovalRoundTrip:
         store = SessionStore()
 
         async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
-            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options=ChatOptions())
+            return ParsedHostedAgentRequest(messages=request.get_input_messages(), options=ChatOptions())
 
         server = _make_server(
             agent,
@@ -10288,12 +10321,14 @@ class TestAgentLifecycle:
             requests.append(request)
             assert request.response_id
             assert request.scope.session_id
-            agent = _make_agent(response=AgentResponse(messages=[Message("assistant", request.request["input"])]))
+            assert request.options["max_tokens"] == 17
+            assert "input" not in request.options
+            agent = _make_agent(response=AgentResponse(messages=[Message("assistant", request.raw_request["input"])]))
             agents.append(agent)
             return agent
 
         async def create_agent_async(request: ResponsesRequest) -> MagicMock:
-            input_texts.append(await request.get_input_text())
+            input_texts.append(request.get_input_text())
             return create_agent(request)
 
         def configured_agent(model: str = "gpt-4", *, request: ResponsesRequest, temperature: float = 0.7) -> MagicMock:
@@ -10316,7 +10351,7 @@ class TestAgentLifecycle:
         server = _make_server(
             factory,
             parse_input=lambda request: ParsedHostedAgentRequest(
-                messages=request.request["input"], options=ChatOptions(temperature=0.2)
+                messages=request.raw_request["input"], options=ChatOptions(temperature=0.2)
             ),
         )
         for text in ("first", "second"):
@@ -10334,7 +10369,7 @@ class TestAgentLifecycle:
             assert body["status"] == "completed"
             assert body["output"][0]["content"][0]["text"] == text
 
-        assert [request.request["input"] for request in requests] == ["first", "second"]
+        assert [request.raw_request["input"] for request in requests] == ["first", "second"]
         assert requests[0] is not requests[1]
         assert [agent.run.call_args.kwargs["options"]["temperature"] for agent in agents] == [0.2, 0.2]
         assert input_texts == (["first", "second"] if async_factory else [])
@@ -11223,7 +11258,7 @@ class TestParallelRequestReads:
 
     @staticmethod
     def _identity_converters(monkeypatch: pytest.MonkeyPatch) -> None:
-        async def _passthrough(
+        def _passthrough(
             items: Any,
             *,
             session: Any = None,

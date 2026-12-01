@@ -8,8 +8,13 @@ import os
 from typing import Any
 
 from agent_framework import Agent, InMemoryHistoryProvider
-from agent_framework.foundry import FoundryChatClient, FoundryChatOptions
-from agent_framework_foundry_hosting import InvalidHostedRequest, InvocationsHostServer, ParsedHostedAgentRequest
+from agent_framework.foundry import (
+    FoundryChatClient,
+    FoundryChatOptions,
+    InvalidHostedRequest,
+    InvocationsHostServer,
+    ParsedHostedAgentRequest,
+)
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
 from starlette.requests import Request

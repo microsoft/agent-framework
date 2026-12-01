@@ -198,7 +198,9 @@ Factories must declare a required parameter named `request`, either keyword-only
 Additional parameters may have defaults, and the factory may ignore the request.
 Zero-argument factories and factories with only optional configuration parameters are rejected at construction;
 add a required `request` parameter when migrating them. Responses factories receive a
-`ResponsesRequest`, with trusted scope and current-turn input helpers.
+`ResponsesRequest`, with trusted scope, synchronous current-turn input helpers, normalized `ChatOptions` in
+`options`, and the copied raw payload in `raw_request`. Item references are resolved asynchronously before
+the factory or parser runs; the helpers themselves perform no I/O.
 Invocations factories receive the Starlette `Request`. On both hosts, `parse_input` runs before the factory.
 Factory exceptions are not retried with another call shape.
 
@@ -266,11 +268,11 @@ def build_workflow(request: ResponsesRequest):
     return build_fresh_graph()  # stable workflow/executor IDs; fresh mutable resources
 
 
-async def parse_input(request: ResponsesRequest) -> WorkflowTurn[Ticket]:
-    items = await request.get_input_items()
+def parse_input(request: ResponsesRequest) -> WorkflowTurn[Ticket]:
+    items = request.get_input_items()
     if any(item.get("type") in ("function_call_output", "mcp_approval_response") for item in items):
-        return WorkflowTurn(responses=await request.get_workflow_responses())
-    return WorkflowTurn(input=Ticket.model_validate_json(await request.get_input_text() or ""))
+        return WorkflowTurn(responses=request.get_workflow_responses())
+    return WorkflowTurn(input=Ticket.model_validate_json(request.get_input_text() or ""))
 
 
 ResponsesWorkflowHostServer(
@@ -460,13 +462,15 @@ accepted it: an item the default policy rejects, an input a custom parser did no
 output with no pending call are all left out. This check identifies host output by the `response_id` that the SDK
 records on every output item.
 
-To accept more, or less, convert the input in `parse_input`. `request.get_input_messages()` converts every item
-of the current turn without this policy, so a parser that returns its result unchanged accepts everything.
-Do that only when all callers are trusted to write the transcript. The
+To accept more, or less, convert the input in `parse_input`. `request.get_input_messages()` converts the current
+turn without applying the host's default input policy. Pass `allowed_roles` and/or `allowed_content_types` to filter
+messages and content. Disallowed input raises `InvalidHostedRequest` by default; `on_disallowed="warn"` logs only
+counts and removes it. A parser that calls this method without filters and returns its result unchanged accepts
+everything. Do that only when all callers are trusted to write the transcript. The
 [input parsing samples](../../samples/04-hosting/foundry-hosted-agents/responses/input_parsing/) show a
 pass-through parser, one that accepts `assistant` but not `system` messages, and one that rejects file IDs and
 URLs. The Invocations default parser accepts user-role text only. Workflow hosts always require a parser, so the
-application owns the policy there; `get_input_messages()` applies no role filter in a workflow parser either.
+application owns the policy there; `get_input_messages()` applies only filters explicitly supplied by the parser.
 
 User messages are converted as sent, including `input_image` and `input_file` content. The host never fetches a
 `file_id`, `image_url` or `file_url`: it passes the reference to the model provider, which reads it with the
@@ -495,6 +499,21 @@ developer-provided `extra_body`; a nested transport override can supersede the h
 is responsible for maintaining the selected history and storage contract. Raise `InvalidHostedRequest` for a
 client-visible parser error; other parser exceptions are treated as internal failures. See the
 [agent history and options samples](../../samples/04-hosting/foundry-hosted-agents/responses/basic/).
+
+`request.options` provides a per-request `ChatOptions` dictionary. It translates `max_output_tokens` to
+`max_tokens`, `parallel_tool_calls` to `allow_multiple_tool_calls`, function tool choices to `ToolMode`, and
+`text.format` to `response_format`. Only outer host input, transport, storage, and continuation fields are
+excluded. Other caller settings, including `model`, `instructions`, `tools`, metadata, and provider-specific
+fields, remain available. **Do not blindly forward `request.options` into `ParsedHostedAgentRequest.options`.**
+Select or validate the fields your application permits; otherwise callers can change your model, instructions,
+tools, or provider settings.
+
+OpenAI SDK `extra_body` values are merged into the top-level HTTP JSON body before the request reaches this
+host. For example, `extra_body={"custom_setting": "value"}` arrives as a top-level `custom_setting` field.
+To pass an approved extension to an inner `OpenAIChatClient`, select and validate that field, then put it in
+the returned options as `{"extra_body": {"custom_setting": value}}`. Unknown option keys are not automatically
+collected into `extra_body`; forwarding them directly can produce an SDK unexpected-keyword error.
+Do not repack the whole request: `extra_body` can override ordinary fields, including `model`, `input`, and `store`.
 
 ### OAuth consent origin allowlist
 
