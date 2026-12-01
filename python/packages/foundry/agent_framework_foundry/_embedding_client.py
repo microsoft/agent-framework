@@ -6,7 +6,7 @@ import base64
 import logging
 import struct
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypedDict
 from urllib.parse import urlsplit, urlunsplit
@@ -24,8 +24,6 @@ from agent_framework import (
 from agent_framework._telemetry import IS_TELEMETRY_ENABLED, USER_AGENT_KEY, get_user_agent, mark_feature_used
 from agent_framework.exceptions import IntegrationInvalidResponseException
 from agent_framework.observability import EmbeddingTelemetryLayer
-from azure.ai.inference.aio import EmbeddingsClient, ImageEmbeddingsClient
-from azure.ai.inference.models import ImageEmbeddingInput
 from azure.core.credentials import AzureKeyCredential
 from azure.core.credentials_async import AsyncTokenCredential
 
@@ -47,8 +45,6 @@ else:
 
 logger = logging.getLogger("agent_framework.foundry")
 
-_IMAGE_MEDIA_PREFIXES = ("image/",)
-
 
 def _get_openai_model_base_url(endpoint: str) -> str:
     """Get the documented resource-scoped OpenAI model URL from a Foundry endpoint."""
@@ -59,48 +55,45 @@ def _get_openai_model_base_url(endpoint: str) -> str:
     return urlunsplit((parts.scheme, openai_netloc, "/openai/v1/", "", ""))
 
 
-def _injected_client_endpoint(client: Any) -> str | None:
-    """Return the endpoint configured on an injected Azure AI Inference client.
+def _get_models_openai_base_url(endpoint: str) -> str:
+    """Get the OpenAI-compatible ``/openai/v1/`` URL for a Foundry Models endpoint.
 
-    ``EmbeddingsClient`` and ``ImageEmbeddingsClient`` store the endpoint passed to
-    their constructor on ``_config.endpoint``. The pipeline base URL is an unresolved
-    ``{endpoint}`` template, so it is not a service URL. Non-string values, including
-    those produced by test doubles, are ignored.
+    Foundry resource hosts use the resource-scoped route. Other hosts, such as API gateways in front of a
+    Foundry resource, keep their path, without a trailing ``/models`` segment.
     """
-    config = getattr(client, "_config", None)
-    endpoint = getattr(config, "endpoint", None) if config is not None else None
-    if not isinstance(endpoint, str):
-        return None
-    endpoint = endpoint.strip()
-    return endpoint or None
+    parts = urlsplit(endpoint)
+    if not parts.scheme or not parts.netloc:
+        raise ValueError(f"Invalid Foundry endpoint: {endpoint!r}")
+    host = (parts.hostname or "").lower()
+    if host.endswith((".inference.ai.azure.com", ".models.ai.azure.com")):
+        raise ValueError(
+            f"Serverless endpoint {endpoint!r} is not supported by FoundryEmbeddingClient. Use the Foundry resource "
+            "endpoint (https://<resource>.services.ai.azure.com) instead, or CohereEmbeddingClient from "
+            "agent-framework-cohere for Cohere serverless deployments."
+        )
+    path = parts.path.rstrip("/")
+    if path.endswith("/openai/v1"):
+        return urlunsplit((parts.scheme, parts.netloc, f"{path}/", "", ""))
+    if any(marker in host for marker in (".services.ai.azure.", ".openai.azure.", ".cognitiveservices.azure.")):
+        return _get_openai_model_base_url(endpoint)
+    path = path.removesuffix("/models")
+    return urlunsplit((parts.scheme, parts.netloc, f"{path}/openai/v1/", "", ""))
 
 
-def _service_url_for_inference_clients(
-    *,
-    text_client: Any,
-    image_client: Any,
-    explicit_endpoint: str | None,
-    resolved_endpoint: str | None,
-) -> str:
-    """Choose a service URL without letting ambient settings replace an injected transport."""
-    if text_client is not None or image_client is not None:
-        for client in (text_client, image_client):
-            if client is None:
-                continue
-            if endpoint := _injected_client_endpoint(client):
-                return endpoint
-        return explicit_endpoint or ""
-    return resolved_endpoint or ""
+_COGNITIVE_SERVICES_SCOPE = "https://cognitiveservices.azure.com/.default"
 
 
-_MISSING_TEXT_EMBEDDING_TRANSPORT = (
-    "Text embeddings require an injected 'text_client' or enough Foundry Models settings to create one. "
-    "Set 'endpoint' or 'FOUNDRY_MODELS_ENDPOINT', and 'api_key', 'credential', or 'FOUNDRY_MODELS_API_KEY'."
-)
-_MISSING_IMAGE_EMBEDDING_TRANSPORT = (
-    "Image embeddings require an injected 'image_client' or enough Foundry Models settings to create one. "
-    "Set 'endpoint' or 'FOUNDRY_MODELS_ENDPOINT', and 'api_key', 'credential', or 'FOUNDRY_MODELS_API_KEY'."
-)
+def _token_provider(credential: AsyncTokenCredential) -> Callable[[], Awaitable[str]]:
+    """Return an OpenAI SDK ``api_key`` callable that gets a bearer token from an async credential."""
+
+    async def _get_token() -> str:
+        return (await credential.get_token(_COGNITIVE_SERVICES_SCOPE)).token
+
+    return _get_token
+
+
+def _is_image_content(value: Content) -> bool:
+    return value.type in ("data", "uri") and bool(value.media_type and value.media_type.startswith("image/"))
 
 
 class FoundryEmbeddingOptions(EmbeddingGenerationOptions, total=False):
@@ -123,9 +116,6 @@ class FoundryEmbeddingOptions(EmbeddingGenerationOptions, total=False):
 
     input_type: str
     """Input type hint for the model. Common values: ``"text"``, ``"query"``, ``"document"``."""
-
-    image_model: str
-    """Override model for image embeddings. Falls back to the client's ``image_model``."""
 
     encoding_format: str
     """Output encoding format.
@@ -153,7 +143,6 @@ class FoundryEmbeddingSettings(TypedDict, total=False):
     models_endpoint: str | None
     models_api_key: SecretString | None
     embedding_model: str | None
-    image_embedding_model: str | None
 
 
 class RawFoundryEmbeddingClient(
@@ -162,36 +151,28 @@ class RawFoundryEmbeddingClient(
 ):
     """Raw Foundry embedding client without telemetry.
 
-    Text embeddings can be generated through OpenAI model deployments in a
-    Foundry project or through a Foundry Models inference endpoint. Image
-    embeddings use the Foundry Models inference endpoint. Results are
-    reassembled in the original input order.
+    Text embeddings are generated through the OpenAI-compatible ``/openai/v1``
+    route of a Foundry resource, reached either through a Foundry project or
+    through a Foundry Models endpoint. Image embeddings are not supported by this
+    client; use ``CohereFoundryEmbeddingClient`` from ``agent-framework-cohere``
+    for multimodal Cohere embedding models.
 
     Keyword Args:
         model: The text embedding model (e.g. "text-embedding-3-small").
             Can also be set via environment variable FOUNDRY_EMBEDDING_MODEL.
-        image_model: The image embedding model (e.g. "Cohere-embed-v3-english").
-            Can also be set via environment variable FOUNDRY_IMAGE_EMBEDDING_MODEL.
-            Falls back to ``model`` if not provided.
         project_endpoint: The Foundry project endpoint URL used for OpenAI
             embedding deployments. Can also be set via environment variable
             FOUNDRY_PROJECT_ENDPOINT.
         project_client: An existing ``AIProjectClient``. If provided, its
-            OpenAI-compatible client is used for text embeddings unless ``text_client`` is supplied.
-        endpoint: The Foundry inference endpoint URL.
-            Can also be set via environment variable FOUNDRY_MODELS_ENDPOINT.
+            OpenAI-compatible client is used for text embeddings.
+        endpoint: The Foundry Models endpoint URL. Requests are sent to the
+            resource's ``/openai/v1`` route. Can also be set via environment
+            variable FOUNDRY_MODELS_ENDPOINT.
         api_key: API key for authentication.
             Can also be set via environment variable FOUNDRY_MODELS_API_KEY.
-        text_client: Optional pre-configured ``EmbeddingsClient``. When supplied,
-            it is the text-embedding transport: endpoint, API key, credential,
-            and Foundry environment settings are not required and do not replace it.
-        image_client: Optional pre-configured ``ImageEmbeddingsClient``. When supplied,
-            it is the image-embedding transport: endpoint, API key, credential,
-            and Foundry environment settings are not required and do not replace it.
         credential: Async Azure credential. Required when using
             ``project_endpoint`` without a ``project_client``. For a Foundry
-            Models endpoint, an ``AzureKeyCredential`` is created from
-            ``api_key`` when a client still needs to be created.
+            Models endpoint, it can be used instead of ``api_key``.
         allow_preview: Enables preview opt-in on an internally created
             ``AIProjectClient``.
         default_headers: Additional HTTP headers for project OpenAI requests.
@@ -199,19 +180,16 @@ class RawFoundryEmbeddingClient(
         env_file_encoding: Encoding for .env file.
     """
 
-    INJECTABLE: ClassVar[set[str]] = {"image_client", "project_client", "text_client"}
+    INJECTABLE: ClassVar[set[str]] = {"project_client"}
 
     def __init__(
         self,
         *,
         model: str | None = None,
-        image_model: str | None = None,
         endpoint: str | None = None,
         project_endpoint: str | None = None,
         project_client: AIProjectClient | None = None,
         api_key: str | SecretString | None = None,
-        text_client: EmbeddingsClient | None = None,
-        image_client: ImageEmbeddingsClient | None = None,
         credential: AzureKeyCredential | AsyncTokenCredential | None = None,
         allow_preview: bool | None = None,
         default_headers: Mapping[str, str] | None = None,
@@ -229,10 +207,9 @@ class RawFoundryEmbeddingClient(
         ):
             api_key = None
 
-        has_injected_client = text_client is not None or image_client is not None
         explicit_project_source = project_client is not None or project_endpoint is not None
-        explicit_inference_source = endpoint is not None or api_key is not None
-        if not has_injected_client and explicit_project_source and explicit_inference_source:
+        explicit_models_source = endpoint is not None or api_key is not None
+        if explicit_project_source and explicit_models_source:
             raise ValueError(
                 "Foundry project embedding configuration cannot be combined with Foundry Models "
                 "'endpoint' or 'api_key' configuration."
@@ -246,23 +223,15 @@ class RawFoundryEmbeddingClient(
             models_endpoint=endpoint,
             models_api_key=api_key,
             embedding_model=model,
-            image_embedding_model=image_model,
             env_file_path=env_file_path,
             env_file_encoding=env_file_encoding,
         )
 
         self.model = settings["embedding_model"]  # type: ignore[reportTypedDictNotRequiredAccess]
-        self.image_model: str = settings.get("image_embedding_model") or self.model  # type: ignore[assignment]
         resolved_models_endpoint = settings.get("models_endpoint") or None
         resolved_project_endpoint = settings.get("project_endpoint") or None
-        # Only an injected text client overrides project-backed text embeddings.
-        use_project_client = text_client is None and (
-            explicit_project_source
-            or (
-                not explicit_inference_source
-                and resolved_models_endpoint is None
-                and resolved_project_endpoint is not None
-            )
+        use_project_client = explicit_project_source or (
+            not explicit_models_source and resolved_models_endpoint is None and resolved_project_endpoint is not None
         )
 
         self.project_client: AIProjectClient | None = project_client if use_project_client else None
@@ -272,56 +241,38 @@ class RawFoundryEmbeddingClient(
         self._project_default_headers = default_headers
         self._owns_project_client = False
         self._openai_client: AsyncOpenAI | None = None
-        self._text_client = text_client
-        self._image_client = image_client
-        self._inference_client_kwargs: dict[str, Any] | None = None
-        self._endpoint = _service_url_for_inference_clients(
-            text_client=text_client,
-            image_client=image_client,
-            explicit_endpoint=endpoint,
-            resolved_endpoint=resolved_models_endpoint,
-        )
         self.default_headers = (
             {key: value for key, value in default_headers.items() if key != USER_AGENT_KEY} if default_headers else None
         )
 
         if use_project_client:
-            # Image-only operations must not initialize or validate the unrelated text transport.
-            if not has_injected_client:
-                self._endpoint = str(self._ensure_openai_client().base_url)
+            self._endpoint = str(self._ensure_openai_client().base_url)
         else:
-            # An injected SDK client is a complete transport. Connection settings are
-            # required only for a text or image operation that still needs a client created.
-            if not resolved_models_endpoint and text_client is None and image_client is None:
+            if not resolved_models_endpoint:
                 raise ValueError(
                     "Either 'project_endpoint', 'project_client', or 'endpoint' is required. "
                     "Set a Foundry project endpoint via 'FOUNDRY_PROJECT_ENDPOINT' or a Foundry Models "
                     "endpoint via 'FOUNDRY_MODELS_ENDPOINT'."
                 )
+            openai_api_key: str | Callable[[], Awaitable[str]]
+            if isinstance(credential, AzureKeyCredential):
+                openai_api_key = credential.key
+            elif credential is not None:
+                openai_api_key = _token_provider(credential)
+            elif models_api_key := settings.get("models_api_key"):
+                openai_api_key = models_api_key.get_secret_value()
+            else:
+                raise ValueError("Either 'api_key' or 'credential' must be provided for a Foundry Models endpoint.")
 
-            if credential is None and (models_api_key := settings.get("models_api_key")):
-                credential = AzureKeyCredential(models_api_key.get_secret_value())
+            from openai import AsyncOpenAI
 
-            if credential is None and text_client is None and image_client is None:
-                raise ValueError("Either 'api_key', 'credential', or pre-configured client(s) must be provided.")
-
-            client_kwargs: dict[str, Any] | None = None
-            if resolved_models_endpoint and credential is not None:
-                client_kwargs = {
-                    "endpoint": resolved_models_endpoint,
-                    "credential": credential,
-                }
-                if IS_TELEMETRY_ENABLED:
-                    client_kwargs["user_agent"] = get_user_agent()
-
-            self._inference_client_kwargs = client_kwargs
-            # Create missing clients immediately only when the caller supplied no transport.
-            # An injected client must not be replaced, and an unrelated or invalid ambient
-            # endpoint must not fail construction of the transport the caller already provided.
-            # The other modality is created later, when a request needs it and settings allow it.
-            if client_kwargs is not None and text_client is None and image_client is None:
-                self._ensure_text_client()
-                self._ensure_image_client()
+            self._openai_client = AsyncOpenAI(
+                base_url=_get_models_openai_base_url(resolved_models_endpoint),
+                api_key=openai_api_key,
+                default_headers=self.default_headers,
+                http_client=create_foundry_feature_usage_http_client(),
+            )
+            self._endpoint = str(self._openai_client.base_url)
 
         super().__init__(additional_properties=additional_properties)
 
@@ -333,12 +284,6 @@ class RawFoundryEmbeddingClient(
         if self._owns_project_client and self.project_client is not None:
             with suppress(Exception):
                 await self.project_client.close()
-        if self._text_client is not None:
-            with suppress(Exception):
-                await self._text_client.close()
-        if self._image_client is not None:
-            with suppress(Exception):
-                await self._image_client.close()
 
     async def __aenter__(self) -> RawFoundryEmbeddingClient[FoundryEmbeddingOptionsT]:
         """Enter the async context manager."""
@@ -349,14 +294,8 @@ class RawFoundryEmbeddingClient(
         await self.close()
 
     def service_url(self) -> str:
-        """Get the URL of the service.
-
-        When a text or image SDK client is injected, the URL is taken from that client
-        when its endpoint can be read. An explicit ``endpoint`` argument is used if the
-        injected client does not expose one. Ambient endpoint settings are not substituted
-        for an injected transport; an unknown endpoint is reported as an empty string.
-        """
-        return self._endpoint or ""
+        """Get the URL of the service."""
+        return self._endpoint
 
     def _ensure_openai_client(self) -> AsyncOpenAI:
         """Return the project text transport, initializing it from retained settings when needed."""
@@ -400,227 +339,105 @@ class RawFoundryEmbeddingClient(
         self._openai_client = openai_client
         return openai_client
 
-    def _ensure_text_client(self) -> EmbeddingsClient:
-        """Return the text embeddings transport, creating it from stored settings when needed."""
-        if self._text_client is not None:
-            return self._text_client
-        client_kwargs = self._inference_client_kwargs
-        if client_kwargs is None:
-            raise ValueError(_MISSING_TEXT_EMBEDDING_TRANSPORT)
-        created = EmbeddingsClient(
-            **client_kwargs,
-            per_retry_policies=[create_feature_usage_policy()],
-        )
-        self._text_client = created
-        return created
-
-    def _ensure_image_client(self) -> ImageEmbeddingsClient:
-        """Return the image embeddings transport, creating it from stored settings when needed."""
-        if self._image_client is not None:
-            return self._image_client
-        if self.project_client is not None or self._openai_client is not None:
-            raise ValueError(
-                "Image embeddings require a Foundry Models inference endpoint. "
-                "Configure 'endpoint' or 'FOUNDRY_MODELS_ENDPOINT' instead of a project endpoint."
-            )
-        client_kwargs = self._inference_client_kwargs
-        if client_kwargs is None:
-            raise ValueError(_MISSING_IMAGE_EMBEDDING_TRANSPORT)
-        created = ImageEmbeddingsClient(
-            **client_kwargs,
-            per_retry_policies=[create_feature_usage_policy()],
-        )
-        self._image_client = created
-        return created
-
     async def get_embeddings(
         self,
         values: Sequence[Content | str],
         *,
         options: FoundryEmbeddingOptionsT | None = None,
     ) -> GeneratedEmbeddings[list[float], FoundryEmbeddingOptionsT]:
-        """Generate embeddings for text and/or image inputs.
-
-        Text inputs (``str`` or ``Content`` with ``type="text"``) are sent to the
-        text embeddings endpoint. Image inputs (``Content`` with an image
-        ``media_type``) are sent to the image embeddings endpoint. Results are
-        returned in the same order as the input.
+        """Generate embeddings for text inputs.
 
         Args:
-            values: A sequence of text strings or ``Content`` instances.
+            values: A sequence of text strings or text ``Content`` instances.
             options: Optional embedding generation options.
 
         Returns:
-            Generated embeddings with usage metadata.
+            Generated embeddings with usage metadata, in the same order as the input.
 
         Raises:
-            ValueError: If model is not provided, an unsupported content type is encountered,
-                or the requested text or image operation has neither an injected transport nor
-                enough settings to create one.
+            ValueError: If model is not provided, or an image or other unsupported input is encountered.
+                Image embeddings are available through ``CohereFoundryEmbeddingClient`` in
+                ``agent-framework-cohere``.
         """
         if not values:
             return GeneratedEmbeddings([], options=options)
-        mark_feature_used(FeatureIndex.FOUNDRY_EMBEDDING)
 
-        opts: dict[str, Any] = dict(options) if options else {}
-
-        # Separate text and image inputs, tracking original indices.
-        text_items: list[tuple[int, str]] = []
-        image_items: list[tuple[int, ImageEmbeddingInput]] = []
-
+        text_inputs: list[str] = []
         for idx, value in enumerate(values):
             if isinstance(value, str):
-                text_items.append((idx, value))
+                text_inputs.append(value)
             elif isinstance(value, Content):
                 if value.type == "text" and value.text is not None:
-                    text_items.append((idx, value.text))
-                elif (
-                    value.type in ("data", "uri")
-                    and value.media_type
-                    and value.media_type.startswith(_IMAGE_MEDIA_PREFIXES[0])
-                ):
-                    if not value.uri:
-                        raise ValueError(f"Image Content at index {idx} has no URI.")
-                    image_input = ImageEmbeddingInput(image=value.uri, text=value.text)
-                    image_items.append((idx, image_input))
+                    text_inputs.append(value.text)
+                elif _is_image_content(value):
+                    raise ValueError(
+                        f"Image Content at index {idx} is not supported by FoundryEmbeddingClient. "
+                        "Use CohereFoundryEmbeddingClient from the agent-framework-cohere package "
+                        "for multimodal Cohere embedding models deployed in Foundry."
+                    )
                 else:
                     raise ValueError(
                         f"Unsupported Content type '{value.type}' with media_type "
-                        f"'{value.media_type}' at index {idx}. Expected text content or "
-                        f"image content (media_type starting with 'image/')."
+                        f"'{value.media_type}' at index {idx}. Expected text content."
                     )
             else:
                 raise ValueError(f"Unsupported input type {type(value).__name__} at index {idx}.")
 
-        # Build shared API kwargs (without model, which differs per client).
-        common_kwargs: dict[str, Any] = {}
+        opts: dict[str, Any] = dict(options) if options else {}
+        if not (text_model := opts.get("model") or self.model):
+            raise ValueError("A model is required, either in the client or options.")
+        mark_feature_used(FeatureIndex.FOUNDRY_EMBEDDING)
+
+        openai_kwargs: dict[str, Any] = {
+            "input": text_inputs,
+            "model": text_model,
+        }
         if dimensions := opts.get("dimensions"):
-            common_kwargs["dimensions"] = dimensions
+            openai_kwargs["dimensions"] = dimensions
         if encoding_format := opts.get("encoding_format"):
-            common_kwargs["encoding_format"] = encoding_format
+            openai_kwargs["encoding_format"] = encoding_format
+
+        extra_body = dict(opts.get("extra_parameters") or {})
         if input_type := opts.get("input_type"):
-            common_kwargs["input_type"] = input_type
-        if extra_parameters := opts.get("extra_parameters"):
-            common_kwargs["model_extras"] = extra_parameters
+            extra_body["input_type"] = input_type
+        if extra_body:
+            openai_kwargs["extra_body"] = extra_body
 
-        # Allocate results array.
-        embeddings: list[Embedding[list[float]] | None] = [None] * len(values)
-        usage_details: UsageDetails = {}
-
-        # Resolve an image transport before any request so a mixed batch cannot send text
-        # and then fail to embed the images.
-        image_client: ImageEmbeddingsClient | None = None
-        if image_items:
-            image_client = self._ensure_image_client()
-
-        # Embed text inputs.
-        if text_items:
-            if not (text_model := opts.get("model") or self.model):
-                raise ValueError("A model is required, either in the client or options, for text inputs.")
-            text_inputs = [t for _, t in text_items]
-            openai_client = self._openai_client
-            if openai_client is None and (self.project_client is not None or self._project_endpoint is not None):
-                openai_client = self._ensure_openai_client()
-            if openai_client is not None:
-                openai_kwargs: dict[str, Any] = {
-                    "input": text_inputs,
-                    "model": text_model,
-                }
-                if dimensions := opts.get("dimensions"):
-                    openai_kwargs["dimensions"] = dimensions
-                if encoding_format := opts.get("encoding_format"):
-                    openai_kwargs["encoding_format"] = encoding_format
-
-                extra_body = dict(opts.get("extra_parameters") or {})
-                if input_type := opts.get("input_type"):
-                    extra_body["input_type"] = input_type
-                if extra_body:
-                    openai_kwargs["extra_body"] = extra_body
-
-                openai_response = await openai_client.embeddings.create(**openai_kwargs)
-                encoding = openai_kwargs.get("encoding_format", "float")
-                for item in sorted(openai_response.data, key=lambda value: value.index):
-                    original_idx = text_items[item.index][0]
-                    if encoding == "base64" and isinstance(item.embedding, str):
-                        # base64.b64decode raises binascii.Error for bad padding/alphabet and
-                        # UnicodeEncodeError for non-ASCII input; both are ValueError subclasses.
-                        try:
-                            raw = base64.b64decode(item.embedding)
-                        except ValueError as exc:
-                            raise IntegrationInvalidResponseException(
-                                f"The base64 embedding returned for input index {original_idx} could not be "
-                                f"decoded: {exc}"
-                            ) from exc
-                        if len(raw) % 4 != 0:
-                            # struct.unpack would fail with a bare "unpack requires a buffer of N bytes",
-                            # which says nothing about which input broke or why.
-                            raise IntegrationInvalidResponseException(
-                                f"The base64 embedding returned for input index {original_idx} decoded to "
-                                f"{len(raw)} bytes, which is not a multiple of the 4 bytes a float32 value occupies."
-                            )
-                        vector = list(struct.unpack(f"<{len(raw) // 4}f", raw))
-                    else:
-                        vector = [float(value) for value in item.embedding]
-                    embeddings[original_idx] = Embedding(
-                        vector=vector,
-                        dimensions=len(vector),
-                        model=openai_response.model or text_model,
+        openai_response = await self._ensure_openai_client().embeddings.create(**openai_kwargs)
+        encoding = openai_kwargs.get("encoding_format", "float")
+        embeddings: list[Embedding[list[float]]] = []
+        for item in sorted(openai_response.data, key=lambda value: value.index):
+            if encoding == "base64" and isinstance(item.embedding, str):
+                # base64.b64decode raises binascii.Error for bad padding/alphabet and
+                # UnicodeEncodeError for non-ASCII input; both are ValueError subclasses.
+                try:
+                    raw = base64.b64decode(item.embedding)
+                except ValueError as exc:
+                    raise IntegrationInvalidResponseException(
+                        f"The base64 embedding returned for input index {item.index} could not be decoded: {exc}"
+                    ) from exc
+                if len(raw) % 4 != 0:
+                    # struct.unpack would fail with a bare "unpack requires a buffer of N bytes",
+                    # which says nothing about which input broke or why.
+                    raise IntegrationInvalidResponseException(
+                        f"The base64 embedding returned for input index {item.index} decoded to "
+                        f"{len(raw)} bytes, which is not a multiple of the 4 bytes a float32 value occupies."
                     )
-                if openai_response.usage:
-                    usage_details["input_token_count"] = openai_response.usage.prompt_tokens
-                    usage_details["total_token_count"] = openai_response.usage.total_tokens
+                vector = list(struct.unpack(f"<{len(raw) // 4}f", raw))
             else:
-                inference_response = await self._ensure_text_client().embed(
-                    input=text_inputs,
-                    model=text_model,
-                    **common_kwargs,
+                vector = [float(value) for value in item.embedding]
+            embeddings.append(
+                Embedding(
+                    vector=vector,
+                    dimensions=len(vector),
+                    model=openai_response.model or text_model,
                 )
-                for i, item in enumerate(inference_response.data):
-                    original_idx = text_items[i][0]
-                    vector = [float(value) for value in item.embedding]
-                    embeddings[original_idx] = Embedding(
-                        vector=vector,
-                        dimensions=len(vector),
-                        model=inference_response.model or text_model,
-                    )
-                if inference_response.usage:
-                    usage_details["input_token_count"] = (usage_details.get("input_token_count") or 0) + (
-                        inference_response.usage.prompt_tokens or 0
-                    )
-                    usage_details["output_token_count"] = (usage_details.get("output_token_count") or 0) + (
-                        getattr(inference_response.usage, "completion_tokens", 0) or 0
-                    )
-
-        # Embed image inputs.
-        if image_client is not None:
-            if not (image_model := opts.get("image_model") or self.image_model):
-                raise ValueError("An image_model is required, either in the client or options, for image inputs.")
-            image_inputs = [img for _, img in image_items]
-            image_response = await image_client.embed(
-                input=image_inputs,
-                model=image_model,
-                **common_kwargs,
             )
-            for i, item in enumerate(image_response.data):
-                original_idx = image_items[i][0]
-                image_vector: list[float] = [float(v) for v in item.embedding]
-                embeddings[original_idx] = Embedding(
-                    vector=image_vector,
-                    dimensions=len(image_vector),
-                    model=image_response.model or image_model,
-                )
-            if image_response.usage:
-                usage_details["input_token_count"] = (usage_details.get("input_token_count") or 0) + (
-                    image_response.usage.prompt_tokens or 0
-                )
-                usage_details["output_token_count"] = (usage_details.get("output_token_count") or 0) + (
-                    getattr(image_response.usage, "completion_tokens", 0) or 0
-                )
-        return GeneratedEmbeddings(
-            [embedding for embedding in embeddings if embedding is not None],
-            options=options,
-            usage=usage_details,
-        )
+        usage_details: UsageDetails = {}
+        if openai_response.usage:
+            usage_details["input_token_count"] = openai_response.usage.prompt_tokens
+            usage_details["total_token_count"] = openai_response.usage.total_tokens
+        return GeneratedEmbeddings(embeddings, options=options, usage=usage_details)
 
 
 class FoundryEmbeddingClient(
@@ -630,29 +447,23 @@ class FoundryEmbeddingClient(
 ):
     """Foundry embedding client with telemetry support.
 
-    Supports OpenAI text embedding deployments through a Foundry project and
-    text or image models through a Foundry Models inference endpoint.
+    Supports text embedding deployments through a Foundry project or a Foundry
+    Models endpoint, using the resource's OpenAI-compatible ``/openai/v1`` route.
+    For multimodal Cohere embedding models, use ``CohereFoundryEmbeddingClient``
+    from ``agent-framework-cohere``.
 
     Keyword Args:
         model: The text embedding model (e.g. "text-embedding-3-small").
             Can also be set via environment variable FOUNDRY_EMBEDDING_MODEL.
-        image_model: The image embedding model
-            (e.g. "Cohere-embed-v3-english"). Can also be set via environment variable
-            FOUNDRY_IMAGE_EMBEDDING_MODEL. Falls back to ``model``.
         project_endpoint: The Foundry project endpoint URL used for OpenAI
             embedding deployments. Can also be set via environment variable
             FOUNDRY_PROJECT_ENDPOINT.
         project_client: An existing ``AIProjectClient``.
-        endpoint: The Foundry inference endpoint URL.
-            Can also be set via environment variable FOUNDRY_MODELS_ENDPOINT.
+        endpoint: The Foundry Models endpoint URL. Requests are sent to the
+            resource's ``/openai/v1`` route. Can also be set via environment
+            variable FOUNDRY_MODELS_ENDPOINT.
         api_key: API key for authentication.
             Can also be set via environment variable FOUNDRY_MODELS_API_KEY.
-        text_client: Optional pre-configured ``EmbeddingsClient``. When supplied,
-            it is the text-embedding transport and does not require endpoint, API key,
-            credential, or Foundry environment settings.
-        image_client: Optional pre-configured ``ImageEmbeddingsClient``. When supplied,
-            it is the image-embedding transport and does not require endpoint, API key,
-            credential, or Foundry environment settings.
         credential: Async Azure credential.
         allow_preview: Enables preview opt-in on an internally created
             ``AIProjectClient``.
@@ -671,38 +482,24 @@ class FoundryEmbeddingClient(
             # Set FOUNDRY_EMBEDDING_MODEL=text-embedding-3-small
             client = FoundryEmbeddingClient(credential=azure_credential)
 
-            # Foundry Models inference endpoint (required for image embeddings)
-            # Set FOUNDRY_MODELS_ENDPOINT=https://your-endpoint.inference.ai.azure.com
+            # Foundry Models endpoint, using the resource's /openai/v1 route
+            # Set FOUNDRY_MODELS_ENDPOINT=https://your-resource.services.ai.azure.com
             # Set FOUNDRY_MODELS_API_KEY=your-key
-            # Set FOUNDRY_IMAGE_EMBEDDING_MODEL=Cohere-embed-v3-english
-            image_client = FoundryEmbeddingClient()
+            models_client = FoundryEmbeddingClient()
 
-            # Text embeddings
             result = await client.get_embeddings(["Hello, world!"])
-
-            # Image embeddings
-            from agent_framework import Content
-
-            image = Content.from_data(data=image_bytes, media_type="image/png")
-            result = await image_client.get_embeddings([image])
-
-            # Mixed text and image
-            result = await image_client.get_embeddings(["hello", image])
     """
 
-    OTEL_PROVIDER_NAME: ClassVar[str] = "azure.ai.inference"
+    OTEL_PROVIDER_NAME: ClassVar[str] = "azure.ai.foundry"
 
     def __init__(
         self,
         *,
         model: str | None = None,
-        image_model: str | None = None,
         endpoint: str | None = None,
         project_endpoint: str | None = None,
         project_client: AIProjectClient | None = None,
         api_key: str | SecretString | None = None,
-        text_client: EmbeddingsClient | None = None,
-        image_client: ImageEmbeddingsClient | None = None,
         credential: AzureKeyCredential | AsyncTokenCredential | None = None,
         allow_preview: bool | None = None,
         default_headers: Mapping[str, str] | None = None,
@@ -714,13 +511,10 @@ class FoundryEmbeddingClient(
         """Initialize a Foundry embedding client."""
         super().__init__(
             model=model,
-            image_model=image_model,
             endpoint=endpoint,
             project_endpoint=project_endpoint,
             project_client=project_client,
             api_key=api_key,
-            text_client=text_client,
-            image_client=image_client,
             credential=credential,
             allow_preview=allow_preview,
             default_headers=default_headers,
@@ -729,5 +523,3 @@ class FoundryEmbeddingClient(
             env_file_path=env_file_path,
             env_file_encoding=env_file_encoding,
         )
-        if otel_provider_name is None and self.project_client is not None:
-            self.otel_provider_name = "azure.ai.foundry"
