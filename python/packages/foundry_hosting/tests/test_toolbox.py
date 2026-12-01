@@ -221,7 +221,7 @@ async def test_same_call_id_overlaps_tool_and_skill_reads_without_freezing_beare
 
     server.before_request = hold_response
     credential = _FakeCredential("before-refresh")
-    toolbox = FoundryToolbox(credential, url="https://h/toolboxes/tb/mcp")  # type: ignore
+    toolbox = FoundryToolbox(credential, url="https://h.services.ai.azure.com/toolboxes/tb/mcp")  # type: ignore
     await _attach_loopback_transport(toolbox, server)
     try:
         await _run_with_request_context("parallel-call", toolbox.connect)
@@ -261,7 +261,7 @@ async def test_same_call_id_overlaps_tool_and_skill_reads_without_freezing_beare
 
 
 async def test_cancelled_close_keeps_http_client_alive_until_owner_finishes() -> None:
-    toolbox = FoundryToolbox(_FakeCredential(), url="https://h/toolboxes/tb/mcp")  # type: ignore
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/toolboxes/tb/mcp")  # type: ignore
     await _attach_loopback_transport(toolbox, _ToolboxLoopbackServer())
     await _run_with_request_context("closing-call", toolbox.connect)
     client = toolbox._httpx_client
@@ -296,7 +296,7 @@ async def test_cancelled_close_keeps_http_client_alive_until_owner_finishes() ->
 async def test_toolbox_close_fences_recovery_before_waiting_for_its_barrier() -> None:
     from anyio import ClosedResourceError
 
-    toolbox = FoundryToolbox(_FakeCredential(), url="https://h/toolboxes/tb/mcp")  # type: ignore
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/toolboxes/tb/mcp")  # type: ignore
     server = _ToolboxLoopbackServer()
     await _attach_loopback_transport(toolbox, server)
     started = asyncio.Event()
@@ -340,15 +340,15 @@ async def test_toolbox_close_fences_recovery_before_waiting_for_its_barrier() ->
 
 
 def test_resolve_endpoint_prefers_explicit_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("TOOLBOX_ENDPOINT", "https://host/toolboxes/tb/mcp?api-version=v1")
-    assert _resolve_toolbox_endpoint() == "https://host/toolboxes/tb/mcp?api-version=v1"
+    monkeypatch.setenv("TOOLBOX_ENDPOINT", "https://host.services.ai.azure.com/toolboxes/tb/mcp?api-version=v1")
+    assert _resolve_toolbox_endpoint() == "https://host.services.ai.azure.com/toolboxes/tb/mcp?api-version=v1"
 
 
 def test_resolve_endpoint_builds_from_project_and_name(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TOOLBOX_ENDPOINT", raising=False)
-    monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", "https://proj.example.com/")
+    monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", "https://proj.services.ai.azure.com/")
     monkeypatch.setenv("TOOLBOX_NAME", "mybox")
-    assert _resolve_toolbox_endpoint() == "https://proj.example.com/toolboxes/mybox/mcp?api-version=v1"
+    assert _resolve_toolbox_endpoint() == "https://proj.services.ai.azure.com/toolboxes/mybox/mcp?api-version=v1"
 
 
 def test_resolve_endpoint_empty_explicit_raises(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -368,9 +368,9 @@ def test_resolve_endpoint_missing_inputs_raises(monkeypatch: pytest.MonkeyPatch)
 @pytest.mark.parametrize(
     ("endpoint", "expected"),
     [
-        ("https://h/toolboxes/alpha/mcp?api-version=v1", "alpha"),
-        ("https://h/toolboxes/beta/versions/3/mcp", "beta"),
-        ("https://h/something/else", "toolbox"),
+        ("https://h.services.ai.azure.com/toolboxes/alpha/mcp?api-version=v1", "alpha"),
+        ("https://h.services.ai.azure.com/toolboxes/beta/versions/3/mcp", "beta"),
+        ("https://h.services.ai.azure.com/something/else", "toolbox"),
     ],
 )
 def test_toolbox_name_from_endpoint(endpoint: str, expected: str) -> None:
@@ -380,18 +380,49 @@ def test_toolbox_name_from_endpoint(endpoint: str, expected: str) -> None:
 def test_init_derives_name_and_defaults() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/sales/mcp?api-version=v1",
+        url="https://h.services.ai.azure.com/toolboxes/sales/mcp?api-version=v1",
     )
     assert toolbox.name == "sales"
-    assert toolbox.url == "https://h/toolboxes/sales/mcp?api-version=v1"
+    assert toolbox.url == "https://h.services.ai.azure.com/toolboxes/sales/mcp?api-version=v1"
     # Toolboxes expose tools, not prompts.
     assert toolbox.load_prompts_flag is False
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://h.services.ai.azure.com/toolboxes/sales/mcp",
+        "https://tools.example.com/toolboxes/sales/mcp",
+        "https://services.ai.azure.com.example.com/toolboxes/sales/mcp",
+        "https://evilservices.ai.azure.com/toolboxes/sales/mcp",
+        "https://user:secret@h.services.ai.azure.com/toolboxes/sales/mcp",
+        "http://localhost:8080/toolboxes/sales/mcp",
+    ],
+)
+@pytest.mark.parametrize("from_environment", [False, True])
+def test_init_rejects_non_foundry_endpoint_unless_opted_out(
+    endpoint: str, from_environment: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The endpoint receives the agent's bearer token, so a mistaken URL must not be reachable by default."""
+    if from_environment:
+        monkeypatch.setenv("TOOLBOX_ENDPOINT", endpoint)
+    url = None if from_environment else endpoint
+
+    with pytest.raises(ValueError, match="allow_non_foundry_endpoint"):
+        FoundryToolbox(_FakeCredential(), url=url)  # type: ignore
+
+    assert FoundryToolbox(_FakeCredential(), url=url, allow_non_foundry_endpoint=True).url == endpoint  # type: ignore
+
+
+def test_init_accepts_cognitive_services_foundry_host() -> None:
+    url = "https://H.CognitiveServices.Azure.com/toolboxes/sales/mcp"
+    assert FoundryToolbox(_FakeCredential(), url=url).url == url  # type: ignore
 
 
 def test_init_forwards_additional_tool_arguments_and_parent_kwargs() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/sales/mcp?api-version=v1",
+        url="https://h.services.ai.azure.com/toolboxes/sales/mcp?api-version=v1",
         description="Sales tools",
         additional_tool_argument_names={"*": ["tenant_id"], "search": ["thread"]},
     )
@@ -818,7 +849,7 @@ async def test_toolbox_marks_feature_on_successful_connect_not_construction() ->
     ):
         toolbox = FoundryToolbox(
             _FakeCredential(),  # type: ignore
-            url="https://h/toolboxes/sales/mcp?api-version=v1",
+            url="https://h.services.ai.azure.com/toolboxes/sales/mcp?api-version=v1",
         )
         mark_used.assert_not_called()
 
@@ -831,7 +862,7 @@ async def test_toolbox_marks_feature_on_successful_connect_not_construction() ->
 async def test_auth_flow_injects_bearer_token() -> None:
     cred = _FakeCredential("abc123")
     auth = _ToolboxAuth(cred, "https://ai.azure.com/.default")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     prepared = await anext(auth.async_auth_flow(request))
 
@@ -842,7 +873,7 @@ async def test_auth_flow_injects_bearer_token() -> None:
 async def test_auth_flow_injects_bearer_token_async_credential() -> None:
     cred = _FakeAsyncCredential("async123")
     auth = _ToolboxAuth(cred, "https://ai.azure.com/.default")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     prepared = await anext(auth.async_auth_flow(request))
 
@@ -869,7 +900,7 @@ async def test_auth_flow_injects_foundry_features_header(
     else:
         monkeypatch.setenv("FOUNDRY_AGENT_TOOLSET_FEATURES", additional_features)
     auth = _ToolboxAuth(_FakeCredential(), "scope")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     prepared = await anext(auth.async_auth_flow(request))
 
@@ -879,7 +910,7 @@ async def test_auth_flow_injects_foundry_features_header(
 def test_sync_auth_flow_injects_foundry_features_header(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FOUNDRY_AGENT_TOOLSET_FEATURES", "FeatureOne=Enabled")
     auth = _ToolboxAuth(_FakeCredential(), "scope")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     prepared = next(auth.sync_auth_flow(request))
 
@@ -889,7 +920,7 @@ def test_sync_auth_flow_injects_foundry_features_header(monkeypatch: pytest.Monk
 def test_sync_auth_flow_injects_bearer_token() -> None:
     cred = _FakeCredential("sync123")
     auth = _ToolboxAuth(cred, "https://ai.azure.com/.default")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     prepared = next(auth.sync_auth_flow(request))
 
@@ -899,7 +930,7 @@ def test_sync_auth_flow_injects_bearer_token() -> None:
 
 def test_sync_auth_flow_rejects_async_credential() -> None:
     auth = _ToolboxAuth(_FakeAsyncCredential(), "scope")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     with pytest.raises(RuntimeError, match="async credential"):
         next(auth.sync_auth_flow(request))
@@ -908,7 +939,7 @@ def test_sync_auth_flow_rejects_async_credential() -> None:
 async def test_toolbox_header_provider_forwards_platform_headers_and_preserves_caller_headers() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
         header_provider=lambda kwargs: {
             "X-Custom-Header": kwargs["custom"],
             "x-agent-foundry-call-id": "untrusted-override",
@@ -929,7 +960,7 @@ async def test_toolbox_header_provider_forwards_platform_headers_and_preserves_c
 async def test_toolbox_header_provider_does_not_retain_prior_platform_context() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
 
     token = set_request_context(FoundryAgentRequestContext(call_id="canary-call-id"))
@@ -954,7 +985,7 @@ async def test_prompt_in_detached_child_uses_current_platform_context(generated:
     children: list[asyncio.Task[str]] = []
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
         load_prompts=True,
     )
     await _attach_loopback_transport(toolbox, server)
@@ -1002,7 +1033,7 @@ async def test_custom_header_provider_key_error_does_not_drop_platform_headers()
     server = _ToolboxLoopbackServer()
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
         header_provider=lambda kwargs: {"X-Custom-Header": kwargs["custom"]},
     )
     await _attach_loopback_transport(toolbox, server)
@@ -1034,7 +1065,7 @@ async def test_custom_header_provider_missing_seeded_value_still_fails_connect()
     server = _ToolboxLoopbackServer()
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
         header_provider=lambda kwargs: {"X-Custom-Header": kwargs["custom"]},
     )
     await _attach_loopback_transport(toolbox, server)
@@ -1053,7 +1084,7 @@ async def test_custom_header_provider_missing_seeded_value_still_fails_connect()
 
 async def test_auth_flow_does_not_resolve_platform_context() -> None:
     auth = _ToolboxAuth(_FakeCredential(), "scope")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     token = set_request_context(FoundryAgentRequestContext(call_id="call-xyz"))
     try:
@@ -1068,7 +1099,7 @@ async def test_toolbox_rebinds_after_connection_without_request_context() -> Non
     server = _ToolboxLoopbackServer()
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
     )
     await _attach_loopback_transport(toolbox, server)
 
@@ -1092,7 +1123,7 @@ async def test_toolbox_concurrent_callers_use_their_own_call_id() -> None:
     server = _ToolboxLoopbackServer()
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
     )
     await _attach_loopback_transport(toolbox, server)
 
@@ -1123,7 +1154,7 @@ async def test_toolbox_concurrent_skill_reads_use_their_own_call_id() -> None:
     server = _ToolboxLoopbackServer()
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
         load_tools=False,
         header_provider=lambda _kwargs: {"X-Custom-Header": "resource-value"},
     )
@@ -1165,7 +1196,7 @@ async def test_toolbox_concurrent_skill_reads_use_their_own_call_id() -> None:
 
 async def test_retained_skill_read_waits_for_replacement_initialization() -> None:
     server = _ToolboxLoopbackServer()
-    toolbox = FoundryToolbox(_FakeCredential(), url="https://loopback.invalid/mcp")  # type: ignore
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://loopback.services.ai.azure.com/mcp")  # type: ignore
     await _attach_loopback_transport(toolbox, server)
     source = toolbox.as_skills_provider()._source
     initializing = asyncio.Event()
@@ -1219,7 +1250,7 @@ async def test_toolbox_skills_reject_header_provider_that_requires_runtime_kwarg
     server = _ToolboxLoopbackServer()
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
         load_tools=False,
         header_provider=lambda kwargs: {"X-Custom-Header": kwargs["custom"]},
     )
@@ -1239,7 +1270,7 @@ async def test_toolbox_skills_reject_header_provider_that_requires_runtime_kwarg
 async def test_close_closes_owned_http_client(monkeypatch: pytest.MonkeyPatch) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     client = toolbox._httpx_client
     assert client is not None
@@ -1257,7 +1288,7 @@ async def test_close_closes_owned_http_client(monkeypatch: pytest.MonkeyPatch) -
 def test_as_skills_provider_returns_provider() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     provider = toolbox.as_skills_provider(source_id="toolbox-skills")
     assert isinstance(provider, SkillsProvider)
@@ -1267,7 +1298,7 @@ def test_as_skills_provider_returns_provider() -> None:
 def test_as_skills_provider_requires_approval_by_default() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     provider = toolbox.as_skills_provider()
     # By default every skill tool keeps its approval requirement.
@@ -1279,7 +1310,7 @@ def test_as_skills_provider_requires_approval_by_default() -> None:
 def test_as_skills_provider_forwards_approval_overrides() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     provider = toolbox.as_skills_provider(
         disable_load_skill_approval=True,
@@ -1296,7 +1327,7 @@ def test_as_skills_provider_forwards_approval_overrides() -> None:
 async def test_skills_source_requires_connection() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     # The toolbox has not been connected, so there is no MCP session yet.
     assert toolbox.session is None
@@ -1308,7 +1339,7 @@ async def test_skills_source_requires_connection() -> None:
 async def test_skills_source_uses_connected_session(monkeypatch: pytest.MonkeyPatch) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     sentinel_session = AsyncMock()
     toolbox.session = sentinel_session  # type: ignore
@@ -1352,7 +1383,7 @@ async def test_skills_source_keeps_identity_adapter_when_high_level_client_chang
 ) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     sentinel_client = object()
     sentinel_session = object()
@@ -1386,7 +1417,7 @@ async def test_skills_source_keeps_identity_adapter_when_high_level_client_chang
 async def test_skills_source_forwards_archive_options(monkeypatch: pytest.MonkeyPatch) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     toolbox.session = object()  # type: ignore
 
@@ -1414,7 +1445,7 @@ async def test_skills_source_forwards_archive_options(monkeypatch: pytest.Monkey
 async def test_skills_source_requires_connection_via_provider() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     toolbox.session = object()  # type: ignore
     source = _FoundryToolboxSkillsSource(toolbox)
@@ -1456,7 +1487,7 @@ def _patch_counting_mcp_source(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 async def test_as_skills_provider_caches_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     toolbox.session = object()  # type: ignore
     read_count = _patch_counting_mcp_source(monkeypatch)
@@ -1475,7 +1506,7 @@ async def test_as_skills_provider_rebuilds_cache_when_platform_identity_changes(
 ) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     toolbox.session = object()  # type: ignore
     read_count = _patch_counting_mcp_source(monkeypatch)
@@ -1492,7 +1523,7 @@ async def test_as_skills_provider_rebuilds_cache_when_platform_identity_changes(
 async def test_as_skills_provider_disable_caching_rereads_every_run(monkeypatch: pytest.MonkeyPatch) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     toolbox.session = object()  # type: ignore
     read_count = _patch_counting_mcp_source(monkeypatch)
@@ -1511,7 +1542,7 @@ async def test_as_skills_provider_cache_refresh_interval_rereads_after_staleness
 ) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     toolbox.session = object()  # type: ignore
     read_count = _patch_counting_mcp_source(monkeypatch)
@@ -1529,7 +1560,7 @@ async def test_as_skills_provider_cache_refresh_interval_rereads_after_staleness
 def test_as_skills_provider_forwards_only_set_archive_options() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     # Unset archive kwargs are not forwarded (fall back to MCPSkillsSource defaults);
     # set ones are collected for forwarding. ``disable_caching=True`` keeps ``_source``
@@ -1560,7 +1591,7 @@ class TestFoundryToolboxReconnection:
         cred = _FakeCredential("reconnect-token")
         toolbox = FoundryToolbox(
             cred,  # type: ignore
-            url="https://h/toolboxes/recon/mcp",
+            url="https://h.services.ai.azure.com/toolboxes/recon/mcp",
             timeout=60.0,
         )
 
@@ -1601,7 +1632,7 @@ class TestFoundryToolboxReconnection:
         cred = _FakeCredential()
         toolbox = FoundryToolbox(
             cred,  # type: ignore
-            url="https://h/toolboxes/idem/mcp",
+            url="https://h.services.ai.azure.com/toolboxes/idem/mcp",
         )
 
         await toolbox.close()
@@ -1747,7 +1778,7 @@ async def test_ordinary_mcp_does_not_interpret_foundry_metadata_or_replace_custo
     async with (
         httpx.AsyncClient(transport=httpx.MockTransport(server.handle)) as transport,
         MCPStreamableHTTPTool(
-            name="ordinary", url="https://toolbox.invalid/mcp", http_client=transport, approval_mode=None
+            name="ordinary", url="https://toolbox.services.ai.azure.com/mcp", http_client=transport, approval_mode=None
         ) as toolbox,
     ):
         function = toolbox.functions[0]
@@ -1977,7 +2008,7 @@ async def test_callable_approval_policy_is_composable_without_a_subclass() -> No
         httpx.AsyncClient(transport=httpx.MockTransport(server.handle)) as transport,
         MCPStreamableHTTPTool(
             name="ordinary",
-            url="https://toolbox.invalid/mcp",
+            url="https://toolbox.services.ai.azure.com/mcp",
             http_client=transport,
             tool_name_prefix="local",
             approval_mode=policy,
@@ -2325,7 +2356,7 @@ async def test_toolbox_oauth_consent_allows_an_internally_queued_mcp_dispatch(
     "error",
     [
         {"code": -32000, "message": "ordinary tool failure"},
-        {"code": -32006, "message": "https://consent.example.com/unstructured"},
+        {"code": -32006, "message": "https://test.consent.azure-apihub.net/unstructured"},
         {"code": -32006, "message": '{"errors": {}}'},
         {"code": -32006, "message": '{"errors": [null, 1, {"type": "mcp", "error": null}]}'},
         {"code": -32006, "message": '{"errors": [{"type": "mcp", "error": {"code": "OTHER"}}]}'},
@@ -2481,7 +2512,9 @@ async def test_generic_mcp_does_not_translate_toolbox_consent() -> None:
     mcp = ToolboxConsentServer()
     async with (
         httpx.AsyncClient(transport=httpx.MockTransport(mcp.handle)) as http_client,
-        MCPStreamableHTTPTool(name="generic", url="https://toolbox.invalid/mcp", http_client=http_client) as generic,
+        MCPStreamableHTTPTool(
+            name="generic", url="https://toolbox.services.ai.azure.com/mcp", http_client=http_client
+        ) as generic,
     ):
         with pytest.raises(ToolExecutionException):
             await generic.call_tool("learn___protected")
@@ -2513,7 +2546,7 @@ async def test_toolbox_oauth_consent_collects_requests_and_preserves_sibling_res
     stream: bool, history_source: Literal["host_managed", "inference_service"]
 ) -> None:
     mcp = ToolboxConsentServer()
-    second_link = "https://calendar.example.com/authorize"
+    second_link = "https://calendar.consent.azure-apihub.net/authorize"
     mcp.error["message"] = "tools/call failed " + json.dumps({
         "errors": [
             {"name": "learn", "type": "mcp", "error": {"code": "CONSENT_REQUIRED", "message": CONSENT_LINK}},

@@ -3374,6 +3374,34 @@ def _load_pending_approval_ids(invocation_session: AgentSession | None) -> set[s
     return pending - answered
 
 
+def _load_mixed_pause_host_calls(  # pyright: ignore[reportUnusedFunction]
+    invocation_session: AgentSession | None,
+) -> dict[tuple[str, str], bool]:
+    """Return each active mixed-batch host call and whether it is still unanswered."""
+    state = _read_tool_approval_state(invocation_session)
+    if state is None:
+        return {}
+    raw_batch = state.get(_PENDING_MIXED_PAUSE_BATCH_KEY)
+    if not isinstance(raw_batch, Mapping):
+        return {}
+    raw_items = cast(Mapping[str, Any], raw_batch).get("items")
+    if not isinstance(raw_items, list):
+        return {}
+    calls: dict[tuple[str, str], bool] = {}
+    for raw_item in cast(list[Any], raw_items):
+        if not isinstance(raw_item, Mapping):
+            continue
+        item = cast(Mapping[str, Any], raw_item)
+        if item.get("kind") != "host":
+            continue
+        request = _content_from_state(item.get("request"))
+        if request is None or request.type not in ("function_call", "computer_tool_call") or request.call_id is None:
+            continue
+        key = (request.type, request.call_id)
+        calls[key] = calls.get(key, False) or item.get("response") is None
+    return calls
+
+
 def _load_queued_approval_ids(invocation_session: AgentSession | None) -> set[str]:  # pyright: ignore[reportUnusedFunction]
     """Return approval IDs queued by ToolApprovalMiddleware without changing session state."""
     if not _has_authoritative_approval_session(invocation_session):

@@ -12,7 +12,7 @@ import secrets
 import weakref
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -73,7 +73,6 @@ from azure.ai.agentserver.responses.models import CreateResponse, Item
 from typing_extensions import TypeVar
 
 from ._request_fields import RESPONSES_ALLOWED_REQUEST_FIELDS
-from ._scope import FoundryRequestScope
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +80,59 @@ RequestT = TypeVar("RequestT")
 AgentRequestT = TypeVar("AgentRequestT", contravariant=True)
 
 ExtraFieldsPolicy: TypeAlias = Literal["ignore", "warn", "error"]
+
+
+@dataclass(frozen=True)
+class FoundryRequestScope:
+    """Separate the platform sandbox and user from caller-facing continuation IDs."""
+
+    session_id: str
+    user_id: str | None
+    call_id: str | None
+    is_hosted: bool
+
+    @classmethod
+    def from_context(
+        cls,
+        config: AgentConfig,
+        context: FoundryAgentRequestContext,
+        *,
+        local_session_id: str | None = None,
+    ) -> FoundryRequestScope:
+        """Resolve hosted identity from platform configuration, not caller-controlled session IDs.
+
+        Args:
+            config: AgentServer's configuration for this host.
+            context: Request context with platform user/call IDs and a potentially caller-supplied session ID.
+            local_session_id: Fallback session ID for local, non-hosted requests only.
+
+        Raises:
+            RuntimeError: If a required platform identity is missing.
+        """
+        if config.is_hosted:
+            if not config.session_id.strip():
+                raise RuntimeError("Foundry hosted requests require a platform FOUNDRY_AGENT_SESSION_ID.")
+            if context.session_id and context.session_id != config.session_id:
+                raise RuntimeError("The request agent_session_id does not match the platform session ID.")
+            if not context.user_id or not context.call_id:
+                raise RuntimeError("Foundry hosted requests require a trusted user ID and call ID.")
+            session_id = config.session_id
+        else:
+            session_id = context.session_id or local_session_id
+            if not session_id:
+                raise RuntimeError("A Foundry agent session ID is required to handle the request.")
+        return cls(
+            session_id=session_id,
+            user_id=context.user_id,
+            call_id=context.call_id,
+            is_hosted=config.is_hosted,
+        )
+
+    @property
+    def storage_key(self) -> str:
+        """Hash the framed platform identity so store names reveal neither ID."""
+        identity = json.dumps([self.user_id, self.session_id], ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
 def validate_sse_keep_alive_interval(value: int | None) -> None:
@@ -136,8 +188,9 @@ class WorkflowTurn(Generic[InputT]):
         responses: Replies keyed by the exact pending workflow request IDs. The host validates
             the batch against its scoped checkpoint before consuming any reply authority.
         client_kwargs: Existing workflow kwargs forwarded to agent clients, not raw workflow run arguments.
-        function_invocation_kwargs: Existing workflow kwargs forwarded to tools. Trusted hosting
-            identity is supplied separately and cannot be overridden.
+        function_invocation_kwargs: Existing workflow kwargs forwarded to tools. Hosting adds no
+            platform identity to them; tools read the trusted user and call IDs from the AgentServer
+            request context (``get_request_context()``).
         stream: Application streaming intent for protocols with a custom request parser.
             Responses continues to use its native request's ``stream`` flag.
     """
@@ -268,44 +321,216 @@ def response_extra_fields(request: CreateResponse) -> list[str]:
     )
 
 
+def _responses_chat_options(request: CreateResponse) -> ChatOptions:
+    """Translate common option names and preserve unconsumed caller settings."""
+    host_fields = (RESPONSES_ALLOWED_REQUEST_FIELDS - {"model", "metadata"}) | {"messages", "stream_options"}
+    options: dict[str, Any] = {
+        key: value for key, value in request.items() if key not in host_fields and value is not None
+    }
+    for source, target in (
+        ("max_output_tokens", "max_tokens"),
+        ("parallel_tool_calls", "allow_multiple_tool_calls"),
+    ):
+        if source in options:
+            if target in options and options[target] != options[source]:
+                raise InvalidHostedRequest(f"{source} conflicts with {target}.")
+            options[target] = options.pop(source)
+    if (choice := request.get("tool_choice")) is not None:
+        if isinstance(choice, str):
+            options["tool_choice"] = choice
+        elif choice["type"] == "function":
+            options["tool_choice"] = {"mode": "required", "required_function_name": choice["name"]}
+        elif choice["type"] == "allowed_tools":
+            names: list[str] = []
+            for selection in choice["tools"]:
+                name = selection.get("name")
+                if selection.get("type") != "function" or not isinstance(name, str):
+                    raise InvalidHostedRequest(
+                        "This tool_choice cannot be represented by ChatOptions; parse raw_request explicitly."
+                    )
+                names.append(name)
+            options["tool_choice"] = {"mode": choice["mode"], "allowed_tools": names}
+        else:
+            raise InvalidHostedRequest(
+                "This tool_choice cannot be represented by ChatOptions; parse raw_request explicitly."
+            )
+    if (text := request.get("text")) is not None and (response_format := text.get("format")) is not None:
+        remaining_text = {key: value for key, value in text.items() if key != "format"}
+        if remaining_text:
+            options["text"] = remaining_text
+        else:
+            options.pop("text")
+        if response_format["type"] == "json_schema":
+            normalized_format: dict[str, Any] = {
+                "type": "json_schema",
+                "json_schema": {key: value for key, value in response_format.items() if key != "type"},
+            }
+        else:
+            normalized_format = dict(response_format)
+        if "response_format" in options and options["response_format"] != normalized_format:
+            raise InvalidHostedRequest("text.format conflicts with response_format.")
+        options["response_format"] = normalized_format
+    return cast(ChatOptions, options)
+
+
 class ResponsesRequest:
-    """Expose a copied request, trusted scope, and this turn's input to factories and parsers."""
+    """Expose generic inference options, the raw payload, trusted scope, and prepared input."""
 
     def __init__(
         self,
         request: CreateResponse,
         context: ResponseContext,
         scope: FoundryRequestScope,
+        *,
+        input_items: Sequence[Item],
     ) -> None:
-        self.request: Mapping[str, Any] = MappingProxyType(deepcopy(dict(request)))
+        self.raw_request: Mapping[str, Any] = MappingProxyType(deepcopy(dict(request)))
         self.scope = scope
         self.response_id = context.response_id
         self.conversation_id = context.conversation_id
-        self._context = context
-        self._workflow_responses: Callable[[], Awaitable[dict[str, Any]]] | None = None
+        self._input_items = deepcopy(list(input_items))
+        self._workflow_responses: Callable[[], dict[str, Any]] | None = None
+        self._options: ChatOptions | None = None
+        self._options_error: InvalidHostedRequest | None = None
+        try:
+            self._options = _responses_chat_options(cast(CreateResponse, deepcopy(dict(request))))
+        except InvalidHostedRequest as exc:
+            # Parsers that ignore options must still accept the request.
+            self._options_error = exc
 
-    async def get_input_items(self) -> list[Item]:
+    @classmethod
+    async def from_context(
+        cls, request: CreateResponse, context: ResponseContext, scope: FoundryRequestScope
+    ) -> ResponsesRequest:
+        """Resolve this turn's item references before invoking a developer callback."""
+        return cls(request, context, scope, input_items=await context.get_input_items())
+
+    @property
+    def options(self) -> ChatOptions:
+        """Caller inference settings, normalized to ``ChatOptions`` and never applied automatically.
+
+        Only host input, transport, storage, and continuation fields are excluded.
+        Other caller settings, including model, instructions, tools, metadata, and
+        provider-specific fields, are retained. Common option names are translated
+        to ``ChatOptions`` names; provider-specific fields keep their original names.
+
+        Do not blindly pass this dictionary to ``ParsedHostedAgentRequest.options``:
+        callers could replace your model, instructions, tools, or provider settings.
+        Explicitly select or validate the options your application permits.
+
+        ``tool_choice`` is converted when it is ``"auto"``, ``"none"``, or
+        ``"required"``, a named function choice, or an ``allowed_tools`` choice
+        listing only named functions. Other forms cannot be represented by
+        ``ChatOptions`` and accessing ``options`` raises ``InvalidHostedRequest``.
+        If your agent's client supports one of those forms, read it from
+        ``raw_request`` and pass it through using that client's API; otherwise,
+        reject it with your parser's validation error. The raw request preserves
+        the original value, so you do not need to reconstruct it.
+        Options are prepared when the request is created. A normalization error is
+        raised only on access, so parsers that ignore options still accept the request.
+        Each access returns a new copy.
+        """
+        if self._options_error is not None:
+            raise self._options_error
+        return cast(ChatOptions, deepcopy(self._options))
+
+    def get_input_items(self) -> list[Item]:
         """Read only this turn's input items, not earlier conversation history."""
-        return list(await self._context.get_input_items())
+        return list(self._input_items)
 
-    async def get_input_text(self) -> str | None:
-        """Read this turn's text input, if present."""
-        return await self._context.get_input_text()
+    def get_input_text(self) -> str:
+        """Join this turn's input text, returning an empty string when it has none.
 
-    async def get_input_messages(self) -> list[Message]:
+        Use ``get_input_messages`` when the parser needs richer input content.
+        """
+        texts: list[str] = []
+        for item in self._input_items:
+            if item["type"] == "message":
+                content = item["content"]
+                if isinstance(content, str):
+                    texts.append(content)
+                else:
+                    texts.extend(part["text"] for part in content if part["type"] == "input_text")
+        return "\n".join(texts)
+
+    @staticmethod
+    def _validate_filter(values: Collection[str] | None, name: str) -> frozenset[str] | None:
+        if values is None:
+            return None
+        if isinstance(values, str) or not isinstance(values, Collection):
+            raise TypeError(f"{name} must be a collection of strings or None.")
+        if any(not isinstance(value, str) for value in values):
+            raise TypeError(f"{name} must contain only strings.")
+        return frozenset(values)
+
+    def get_input_messages(
+        self,
+        *,
+        allowed_roles: Collection[str] | None = None,
+        allowed_content_types: Collection[str] | None = None,
+        on_disallowed: Literal["raise", "warn"] = "raise",
+    ) -> list[Message]:
         """Convert current input to messages, excluding native approval controls.
 
         Agent hosts validate and restore approval controls independently. Native
         workflow parsers should use ``get_workflow_responses`` for pending replies.
+
+        ``allowed_roles`` and ``allowed_content_types`` filter converted messages and
+        their content. Disallowed input raises ``InvalidHostedRequest`` by default.
+        With ``on_disallowed="warn"``, it is removed and a warning reports only counts.
         """
+        if on_disallowed not in ("raise", "warn"):
+            raise ValueError("on_disallowed must be 'raise' or 'warn'.")
+
+        role_filter = self._validate_filter(allowed_roles, "allowed_roles")
+        content_filter = self._validate_filter(allowed_content_types, "allowed_content_types")
         from ._responses_shared import _items_to_messages  # pyright: ignore[reportPrivateUsage]
 
-        items = await self.get_input_items()
-        return await _items_to_messages([
+        items = self.get_input_items()
+        messages = _items_to_messages([
             item for item in items if item["type"] not in ("mcp_approval_request", "mcp_approval_response")
         ])
+        if role_filter is None and content_filter is None:
+            return messages
 
-    async def get_workflow_responses(self) -> dict[str, Any]:
+        filtered_messages: list[Message] = []
+        removed_messages = 0
+        removed_content_items = 0
+        for message in messages:
+            if role_filter is not None and message.role not in role_filter:
+                if on_disallowed == "raise":
+                    raise InvalidHostedRequest("Input contains a message role that is not accepted.")
+                removed_messages += 1
+                continue
+
+            if content_filter is not None:
+                allowed_contents = [content for content in message.contents if content.type in content_filter]
+                removed_count = len(message.contents) - len(allowed_contents)
+                if removed_count:
+                    if on_disallowed == "raise":
+                        raise InvalidHostedRequest("Input contains content that is not accepted.")
+                    removed_content_items += removed_count
+                    if not allowed_contents:
+                        continue
+                    message = Message(
+                        role=message.role,
+                        contents=allowed_contents,
+                        author_name=message.author_name,
+                        message_id=message.message_id,
+                        additional_properties=message.additional_properties,
+                        raw_representation=message.raw_representation,
+                    )
+            filtered_messages.append(message)
+
+        if removed_messages or removed_content_items:
+            logger.warning(
+                "Responses input filtering removed messages=%d, content_items=%d.",
+                removed_messages,
+                removed_content_items,
+            )
+        return filtered_messages
+
+    def get_workflow_responses(self) -> dict[str, Any]:
         """Decode replies against this turn's exact scoped workflow checkpoint.
 
         Use this explicitly in ``parse_input`` to resume a native workflow.
@@ -314,9 +539,9 @@ class ResponsesRequest:
         """
         if self._workflow_responses is None:
             raise RuntimeError("Workflow replies require a native workflow host and a pending stored checkpoint.")
-        return await self._workflow_responses()
+        return self._workflow_responses()
 
-    def _set_workflow_responses(self, loader: Callable[[], Awaitable[dict[str, Any]]]) -> None:
+    def _set_workflow_responses(self, loader: Callable[[], dict[str, Any]]) -> None:
         self._workflow_responses = loader
 
 
@@ -450,11 +675,6 @@ class _NativeAgentOptions(AgentMiddleware):
             if effective.pop("store", None) is True:
                 raise RuntimeError("The native workflow client cannot safely override a storing runtime option.")
         context.options = effective
-        context.client_kwargs["additional_function_arguments"] = {
-            "session_id": self.scope.session_id,
-            "user_id": self.scope.user_id,
-            "call_id": self.scope.call_id,
-        }
 
         def check_result(result: AgentResponse[Any]) -> None:
             if context.session is not None and context.session.service_session_id is not None:
@@ -511,8 +731,8 @@ def prepare_workflow_kwargs(
             if _CLIENT_CONTROLS.intersection(values["options"]):
                 raise ValueError("Workflow model options cannot override hosting, agent, or transport controls.")
 
-    identity = {"session_id": scope.session_id, "user_id": scope.user_id, "call_id": scope.call_id}
-    global_client["additional_function_arguments"] = identity
+    # Platform identity is never passed as tool runtime kwargs: MCP tools forward any runtime kwarg whose
+    # name their server declares. Tools read it from the AgentServer request context instead.
     global_model_options = global_client.pop("options", {})
     agents = list(workflow_agent_targets(workflow))
     for executor_id, agent_value in agents:
@@ -541,7 +761,6 @@ def prepare_workflow_kwargs(
             raise ValueError("store=false cannot disable an external workflow HistoryProvider.")
         values = specific_client.setdefault(executor_id, {})
         effective = {**global_model_options, **values.get("options", {})}
-        values["additional_function_arguments"] = identity
         if isinstance(agent_value, Agent):
             if stores:
                 effective["store"] = False
@@ -1727,8 +1946,8 @@ class HostedWorkflowRun:
         """Restore application kwargs without re-parsing already consumed approval input.
 
         The checkpoint, rather than a new start input or replayed reply, is the
-        recovery action. Host-injected identity and storage controls are replaced
-        by ``prepare_workflow_kwargs`` for the current trusted request.
+        recovery action. Storage controls are replaced by ``prepare_workflow_kwargs`` for the
+        current trusted request, and identity kwargs saved by earlier versions are dropped.
         """
         if not self.recovery or self._checkpoint is None:
             raise RuntimeError("A recovery turn requires an exact restored checkpoint.")

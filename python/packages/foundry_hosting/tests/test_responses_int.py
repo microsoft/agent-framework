@@ -1063,7 +1063,7 @@ def _run_resilient_server(
     set_resilient_tasks_enabled(True)
 
     async def parse_input(request: ResponsesRequest) -> WorkflowTurn[list[Message]]:
-        return WorkflowTurn(input=await request.get_input_messages())
+        return WorkflowTurn(input=request.get_input_messages())
 
     server = ResponsesWorkflowHostServer(
         workflow=lambda request: build_workflow(sleep_seconds),

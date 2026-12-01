@@ -665,6 +665,38 @@ def test_loading_pending_approval_ids_does_not_convert_typed_state() -> None:
     assert session.state["tool_approval"] is state
 
 
+def test_loading_mixed_pause_host_calls_reads_pending_and_answered_without_mutation() -> None:
+    from agent_framework._tools import _load_mixed_pause_host_calls
+
+    session = AgentSession(session_id="mixed-pause-read-only")
+    first = Content.from_function_call("host-a", "tool", id="occurrence-a")
+    second = Content.from_function_call("host-b", "tool", id="occurrence-b")
+    computer = Content.from_computer_tool_call(id="computer-item", call_id="computer", actions=[{"type": "screenshot"}])
+    session.state["tool_approval"] = {
+        "pending_mixed_pause_batch": {
+            "items": [
+                {"kind": "host", "request": first.to_dict()},
+                {
+                    "kind": "host",
+                    "request": second.to_dict(),
+                    "response": Content.from_function_result("host-b", result="done").to_dict(),
+                },
+                {"kind": "host", "request": computer.to_dict()},
+                {"kind": "approval", "request": first.to_dict()},
+            ]
+        }
+    }
+    original_state = copy.deepcopy(session.state)
+
+    assert _load_mixed_pause_host_calls(None) == {}
+    assert _load_mixed_pause_host_calls(session) == {
+        ("function_call", "host-a"): True,
+        ("function_call", "host-b"): False,
+        ("computer_tool_call", "computer"): True,
+    }
+    assert session.state == original_state
+
+
 def test_loading_queued_approval_ids_reads_all_middleware_states_without_mutating() -> None:
     from agent_framework._harness._tool_approval import ToolApprovalState
     from agent_framework._tools import _load_collected_approval_response_ids, _load_queued_approval_ids

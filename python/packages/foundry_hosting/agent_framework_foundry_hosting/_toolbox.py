@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import _AsyncGeneratorContextManager  # pyright: ignore[reportPrivateUsage]
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeGuard, cast
 from urllib.parse import urlparse, urlsplit
 
 import httpx2 as httpx
@@ -55,6 +55,17 @@ logger = logging.getLogger(__name__)
 
 # Default Microsoft Entra scope for Foundry data-plane access.
 DEFAULT_TOOLBOX_SCOPE = "https://ai.azure.com/.default"
+# Hosts that may receive the Toolbox bearer token and platform headers unless the developer opts out.
+_FOUNDRY_ENDPOINT_HOST_SUFFIXES = ("services.ai.azure.com", "cognitiveservices.azure.com")
+DEFAULT_OAUTH_CONSENT_ORIGINS: Final[tuple[str, ...]] = (
+    "https://*.consent.azure-apihub.net",
+    "https://*.consent.azure-apim.net",
+)
+"""OAuth consent origins the Foundry connector gateway issues, used when a host sets no allowlist.
+
+A ``https://*.`` entry matches any subdomain of the host that follows it.
+"""
+_WILDCARD_ORIGIN_PREFIX = "https://*."
 # Default timeout (seconds) for toolbox MCP requests.
 _DEFAULT_TIMEOUT = 120.0
 _DEFAULT_APPROVAL_MODE: Literal["always_require", "never_require"] = "never_require"
@@ -130,24 +141,78 @@ def _normalize_oauth_consent_origin(value: str, *, require_origin_only: bool) ->
     return f"https://{normalized_host}" if port in (None, 443) else f"https://{normalized_host}:{port}"
 
 
-def _normalize_allowed_oauth_consent_origins(  # pyright: ignore[reportUnusedFunction]
+def _normalize_allowed_oauth_consent_origins(
     allowed_origins: Sequence[str] | None,
-) -> frozenset[str] | None:
-    """Normalize exact HTTPS origins; ``None`` retains the safe-link-only policy."""
-    if allowed_origins is None:
-        return None
-    return frozenset(_normalize_oauth_consent_origin(origin, require_origin_only=True) for origin in allowed_origins)
+) -> frozenset[str]:
+    """Normalize HTTPS origin entries; ``None`` selects the known Foundry consent origins."""
+    entries = DEFAULT_OAUTH_CONSENT_ORIGINS if allowed_origins is None else allowed_origins
+    if isinstance(entries, str):
+        raise TypeError("allowed_oauth_consent_origins must be a sequence of origins, not a string.")
+    normalized: set[str] = set()
+    for entry in entries:
+        if not entry.startswith(_WILDCARD_ORIGIN_PREFIX):
+            normalized.add(_normalize_oauth_consent_origin(entry, require_origin_only=True))
+            continue
+        parent = _normalize_oauth_consent_origin(
+            f"https://{entry[len(_WILDCARD_ORIGIN_PREFIX) :]}", require_origin_only=True
+        )
+        host = parent[len("https://") :]
+        # A wildcard must name a registrable parent, never a bare suffix such as "https://*.com".
+        if host.startswith("[") or "." not in host.split(":", 1)[0].strip("."):
+            raise ValueError("A wildcard OAuth consent origin must be 'https://*.<domain>' with at least two labels.")
+        normalized.add(f"{_WILDCARD_ORIGIN_PREFIX}{host}")
+    return frozenset(normalized)
+
+
+_DEFAULT_ALLOWED_OAUTH_CONSENT_ORIGINS = _normalize_allowed_oauth_consent_origins(None)
 
 
 def _is_allowed_oauth_consent_link(  # pyright: ignore[reportUnusedFunction]
-    consent_link: object, allowed_origins: frozenset[str] | None
+    consent_link: object, allowed_origins: frozenset[str] | None = None
 ) -> TypeGuard[str]:
-    """Validate a link against safety rules and the optional normalized origin allowlist."""
+    """Validate a link against safety rules and the normalized origin allowlist.
+
+    ``None`` selects the known Foundry consent origins, so an unconfigured caller never relays an
+    arbitrary destination.
+    """
     if not _is_safe_oauth_consent_link(consent_link):
         return False
     if allowed_origins is None:
+        allowed_origins = _DEFAULT_ALLOWED_OAUTH_CONSENT_ORIGINS
+    origin = _normalize_oauth_consent_origin(consent_link, require_origin_only=False)
+    if origin in allowed_origins:
         return True
-    return _normalize_oauth_consent_origin(consent_link, require_origin_only=False) in allowed_origins
+    host = origin[len("https://") :]
+    return any(
+        entry.startswith(_WILDCARD_ORIGIN_PREFIX)
+        # Keep the leading dot so "evil-consent.example" cannot match "*.consent.example".
+        and host.endswith(entry[len(_WILDCARD_ORIGIN_PREFIX) - 1 :])
+        for entry in allowed_origins
+    )
+
+
+def _validate_toolbox_endpoint(endpoint: str, *, allow_non_foundry_endpoint: bool) -> None:
+    """Keep the Toolbox bearer token and platform headers on Foundry hosts unless explicitly opted out."""
+    if allow_non_foundry_endpoint:
+        return
+    try:
+        parsed = urlsplit(endpoint)
+        host = (parsed.hostname or "").rstrip(".").lower()
+    except ValueError:
+        host, parsed = "", None
+    if (
+        parsed is None
+        or parsed.scheme.lower() != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or not any(host.endswith(f".{suffix}") for suffix in _FOUNDRY_ENDPOINT_HOST_SUFFIXES)
+    ):
+        raise ValueError(
+            "The Foundry toolbox endpoint must be an HTTPS URL on a Foundry host "
+            f"({', '.join(f'*.{suffix}' for suffix in _FOUNDRY_ENDPOINT_HOST_SUFFIXES)}) because it receives "
+            "the agent's Microsoft Entra token and platform request headers. Pass "
+            "allow_non_foundry_endpoint=True only for an endpoint you trust with them."
+        )
 
 
 def consent_url_from_error(exc: BaseException) -> list[ConsentError] | None:
@@ -458,6 +523,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         load_tools: bool = True,
         additional_tool_argument_names: Sequence[str] | Mapping[str, Sequence[str]] | None = None,
         timeout: float = _DEFAULT_TIMEOUT,
+        allow_non_foundry_endpoint: bool = False,
         **kwargs: Any,
     ) -> None:
         """Initialize a Foundry toolbox tool.
@@ -493,12 +559,23 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 parameters declared by toolbox functions. A sequence applies globally; a
                 mapping configures names per remote function, with ``"*"`` as the global key.
             timeout: Request timeout in seconds for the underlying HTTP client.
+            allow_non_foundry_endpoint: Whether the endpoint may be something other than an HTTPS URL on
+                a Foundry host (``*.services.ai.azure.com`` or ``*.cognitiveservices.azure.com``).
+                Defaults to ``False``, which rejects other endpoints at construction. Every request to the
+                endpoint carries the agent's Microsoft Entra token and the platform request headers,
+                so set this to ``True`` only for an endpoint you trust with them, such as a sovereign-cloud
+                Foundry host or a local test server.
             kwargs: Additional options forwarded to :class:`~agent_framework.MCPStreamableHTTPTool`.
                 A custom ``header_provider`` used with :meth:`as_skills_provider`
                 must resolve without runtime kwargs; skill/resource reads do not
                 have a function invocation context.
+
+        Raises:
+            ValueError: If the endpoint cannot be resolved, or is not an HTTPS Foundry endpoint while
+                ``allow_non_foundry_endpoint`` is ``False``.
         """
         endpoint = url or _resolve_toolbox_endpoint()
+        _validate_toolbox_endpoint(endpoint, allow_non_foundry_endpoint=allow_non_foundry_endpoint)
         tool_name = name or os.environ.get("TOOLBOX_NAME") or _toolbox_name_from_endpoint(endpoint)
 
         http_client = httpx.AsyncClient(

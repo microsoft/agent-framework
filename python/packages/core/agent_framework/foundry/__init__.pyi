@@ -32,6 +32,7 @@ from agent_framework_foundry import (
     to_prompt_agent,
 )
 from agent_framework_foundry_hosting import (
+    DEFAULT_OAUTH_CONSENT_ORIGINS,
     INVOCATIONS_ALLOWED_REQUEST_FIELDS,
     RESPONSES_ALLOWED_REQUEST_FIELDS,
     AgentSessionStoreProvider,
@@ -59,6 +60,7 @@ from agent_framework_foundry_local import (
 )
 
 __all__ = [
+    "DEFAULT_OAUTH_CONSENT_ORIGINS",
     "FOUNDRY_HOSTED_AGENT_SESSION_ID_KEY",
     "INVOCATIONS_ALLOWED_REQUEST_FIELDS",
     "RESPONSES_ALLOWED_REQUEST_FIELDS",

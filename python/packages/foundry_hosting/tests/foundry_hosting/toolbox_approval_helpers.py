@@ -38,7 +38,7 @@ from agent_framework_foundry_hosting import FoundryToolbox, ResponsesHostServer
 from agent_framework_foundry_hosting._shared import StoreProvider
 
 TOOL_NAMES = ("learn___completed", "learn___protected", "learn___later")
-CONSENT_LINK = "https://consent.example.com/authorize"
+CONSENT_LINK = "https://test.consent.azure-apihub.net/authorize"
 
 
 class ToolboxCredential:
@@ -102,7 +102,7 @@ class ToolboxApprovalServer:
 async def toolbox_connection(
     server: ToolboxApprovalServer, *, connect: bool = True, **kwargs: Any
 ) -> AsyncGenerator[FoundryToolbox]:
-    toolbox = FoundryToolbox(ToolboxCredential(), url="https://toolbox.invalid/mcp", **kwargs)
+    toolbox = FoundryToolbox(ToolboxCredential(), url="https://toolbox.services.ai.azure.com/mcp", **kwargs)
     original = toolbox._httpx_client
     assert original is not None
     await original.aclose()

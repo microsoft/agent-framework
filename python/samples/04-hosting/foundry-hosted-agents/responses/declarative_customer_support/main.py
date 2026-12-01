@@ -21,13 +21,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agent_framework import Agent, Message, Workflow
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_declarative import WorkflowFactory
-from agent_framework_foundry_hosting import (
+from agent_framework.foundry import (
+    FoundryChatClient,
     ResponsesRequest,
     ResponsesWorkflowHostServer,
     WorkflowTurn,
 )
+from agent_framework_declarative import WorkflowFactory
 from agent_framework_openai import OpenAIChatOptions
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
@@ -104,9 +104,9 @@ def build_workflow(request: ResponsesRequest) -> Workflow:
     return factory.create_workflow_from_yaml_path(str(Path(__file__).parent / "workflow.yaml"))
 
 
-async def parse_input(request: ResponsesRequest) -> WorkflowTurn[list[Message]]:
+def parse_input(request: ResponsesRequest) -> WorkflowTurn[list[Message]]:
     """Use the explicit current-turn message migration helper; checkpoints retain prior workflow state."""
-    return WorkflowTurn(input=await request.get_input_messages())
+    return WorkflowTurn(input=request.get_input_messages())
 
 
 def main() -> None:

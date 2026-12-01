@@ -10,7 +10,7 @@ import logging
 import sys
 import uuid
 import weakref
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from contextvars import Token
 from typing import Any, Literal
@@ -40,11 +40,12 @@ from ._invocations_shared import (
     _WorkflowStreamingResponse,  # pyright: ignore[reportPrivateUsage]
     invocation_partition_key,
     invocation_request_scope,
+    log_invocation_failure,
 )
-from ._scope import FoundryRequestScope
 from ._shared import (
     CheckpointStoreProvider,
     ContextScopedStoreProvider,
+    FoundryRequestScope,
     HostedWorkflowRun,
     WorkflowResolver,
     WorkflowSource,
@@ -52,6 +53,7 @@ from ._shared import (
     validate_sse_keep_alive_interval,
     workflow_agents,
 )
+from ._toolbox import _normalize_allowed_oauth_consent_origins  # pyright: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +71,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         parse_input: Callable[[Request], WorkflowTurn[Any] | Awaitable[WorkflowTurn[Any]]],
         openapi_spec: dict[str, Any] | None = None,
         checkpoint_store_provider: ContextScopedStoreProvider[CheckpointStorage] | None = None,
+        allowed_oauth_consent_origins: Sequence[str] | None = None,
         sse_keep_alive_interval_seconds: int | None = None,
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
         agent_server_kwargs: Mapping[str, Any] | None = None,
@@ -90,6 +93,10 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             openapi_spec: Application OpenAPI specification forwarded to AgentServer.
             checkpoint_store_provider: Scoped checkpoint storage. Defaults to `CheckpointStoreProvider`.
                 Native workflow history and pending replies are checkpoint-owned, not agent-session-owned.
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links in workflow output
+                and request frames. Omission allows only the known Foundry consent origins in
+                `DEFAULT_OAUTH_CONSENT_ORIGINS`; a provided sequence replaces them, and an empty sequence
+                rejects all origins. A frame carrying another link fails the turn.
             sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
                 `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
                 Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
@@ -101,12 +108,13 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         Raises:
             TypeError: If the workflow is not a request-aware factory, the parser is invalid,
                 or the heartbeat type is invalid.
-            ValueError: If the heartbeat interval is nonpositive.
+            ValueError: If the heartbeat interval is nonpositive or a consent origin is invalid.
         """
         self._workflow_resolver = WorkflowResolver(workflow)
         if not callable(parse_input):
             raise TypeError("parse_input must be a callable.")
         validate_sse_keep_alive_interval(sse_keep_alive_interval_seconds)
+        allowed_origins = _normalize_allowed_oauth_consent_origins(allowed_oauth_consent_origins)
         super().__init__(
             openapi_spec=openapi_spec,
             log_level=log_level,
@@ -115,6 +123,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         if sse_keep_alive_interval_seconds is not None:
             self.config.sse_keepalive_interval = sse_keep_alive_interval_seconds
         self._parse_input = parse_input
+        self._allowed_origins = allowed_origins
         self._checkpoint_storage_provider = (
             CheckpointStoreProvider() if checkpoint_store_provider is None else checkpoint_store_provider
         )
@@ -146,7 +155,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         except (TypeError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except Exception:
-            logger.exception("Failed to prepare Invocations request")
+            log_invocation_failure(logger, "Failed to prepare Invocations request")
             return JSONResponse({"error": "Failed to prepare invocation request."}, status_code=500)
 
         scope = hosted_scope or FoundryRequestScope.from_context(self.config, context)
@@ -166,7 +175,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                     token = None
                     yield _sse("done", {"session_id": scope.session_id})
                 except Exception as exc:
-                    logger.exception("Invocations workflow stream failed")
+                    log_invocation_failure(logger, "Invocations workflow stream failed")
                     message, status, code = _workflow_failure(exc)
                     if token is not None:
                         reset_request_context(token)
@@ -187,7 +196,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             frames = [frame async for frame in self._workflow_events(request, turn, scope, context, partition_key)]
             return JSONResponse({"output": frames})
         except Exception as exc:
-            logger.exception("Invocations workflow request failed")
+            log_invocation_failure(logger, "Invocations workflow request failed")
             message, status, _ = _workflow_failure(exc)
             return JSONResponse({"error": message}, status_code=status)
 
@@ -265,7 +274,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                     events = run.events(turn)
                     resources.push_async_callback(events.aclose)
                     async for event in events:
-                        frame = _workflow_frame(event)
+                        frame = _workflow_frame(event, self._allowed_origins)
                         if frame is None:
                             continue
                         frame_size = _workflow_frame_size(frame)
@@ -296,7 +305,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                         with CancelScope(shield=True):
                             await run.abort()
                     except Exception as exc:
-                        logger.exception("Failed to persist interrupted Invocations workflow state")
+                        log_invocation_failure(logger, "Failed to persist interrupted Invocations workflow state")
                         if failure is None:
                             raise
                         if isinstance(failure, Exception):

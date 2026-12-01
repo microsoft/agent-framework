@@ -23,9 +23,35 @@ if TYPE_CHECKING:
     from agent_framework_foundry_hosting import (
         InvocationsHostServer,
         InvocationsWorkflowHostServer,
+        ParsedHostedAgentRequest,
         ResponsesHostServer,
+        ResponsesRequest,
         ResponsesWorkflowHostServer,
     )
+
+
+@pytest.fixture
+def response_request_context() -> MagicMock:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from azure.ai.agentserver.responses import ResponseContext
+
+    context = MagicMock(spec=ResponseContext)
+    context.response_id = "response"
+    context.conversation_id = None
+    context.get_input_items = AsyncMock(return_value=[])
+    return context
+
+
+@pytest.fixture
+def passthrough_parse_input() -> Callable[[ResponsesRequest], Awaitable[ParsedHostedAgentRequest[Any]]]:
+    """Parser that opts in to every role and item type the standard conversion supports."""
+    from agent_framework_foundry_hosting import ParsedHostedAgentRequest
+
+    async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[Any]:
+        return ParsedHostedAgentRequest(messages=request.get_input_messages(), options={})
+
+    return parse_input
 
 
 @pytest.fixture

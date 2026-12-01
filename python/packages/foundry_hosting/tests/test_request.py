@@ -8,13 +8,17 @@ from typing import Any, assert_type, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from agent_framework import ChatOptions
+from agent_framework import ChatOptions, Content, Message
 from agent_framework.openai import OpenAIChatOptions
 from azure.ai.agentserver.responses import ResponseContext
 from azure.ai.agentserver.responses.models import CreateResponse
 
-from agent_framework_foundry_hosting import ParsedHostedAgentRequest, ResponsesRequest
-from agent_framework_foundry_hosting._scope import FoundryRequestScope
+from agent_framework_foundry_hosting import (
+    FoundryRequestScope,
+    InvalidHostedRequest,
+    ParsedHostedAgentRequest,
+    ResponsesRequest,
+)
 from agent_framework_foundry_hosting._shared import (
     apply_extra_fields_policy,
     parse_agent_turn,
@@ -55,13 +59,15 @@ def test_response_request_copies_the_payload() -> None:
     context.response_id = "outer-id"
     context.conversation_id = None
     scope = FoundryRequestScope(session_id="sandbox", user_id="user", call_id="call", is_hosted=True)
-    request = ResponsesRequest(payload, context, scope)
+    request = ResponsesRequest(payload, context, scope, input_items=[])
 
-    request.request["metadata"]["source"] = "copied"
+    request.options["metadata"]["source"] = "copied"
     assert payload["metadata"] == {"source": "caller"}
+    assert request.raw_request["metadata"] == {"source": "caller"}
     assert request.scope is scope
     assert request.response_id == "outer-id"
-    assert not hasattr(request, "options")
+    assert not hasattr(request, "request")
+    assert not hasattr(request, "parameters")
 
 
 async def test_explicit_message_migration_helper_converts_only_current_turn() -> None:
@@ -71,7 +77,7 @@ async def test_explicit_message_migration_helper_converts_only_current_turn() ->
     items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "current"}]}]
     approval = {"type": "mcp_approval_response", "approval_request_id": "pending", "approve": True}
     context.get_input_items = AsyncMock(return_value=[*items, approval])
-    request = ResponsesRequest(
+    request = await ResponsesRequest.from_context(
         cast(CreateResponse, {"input": "current"}),
         context,
         FoundryRequestScope("sandbox", "user", "call", True),
@@ -79,12 +85,258 @@ async def test_explicit_message_migration_helper_converts_only_current_turn() ->
     converted = [MagicMock()]
     with patch(
         "agent_framework_foundry_hosting._responses_shared._items_to_messages",
-        new=AsyncMock(return_value=converted),
+        return_value=converted,
     ) as converter:
-        result = await request.get_input_messages()
+        result = request.get_input_messages()
 
     assert result is converted
-    converter.assert_awaited_once_with(items)
+    converter.assert_called_once_with(items)
+    context.get_input_items.assert_awaited_once_with()
+
+
+def test_input_message_filters_raise_for_disallowed_role_or_content() -> None:
+    context = MagicMock(spec=ResponseContext)
+    context.response_id = "outer-id"
+    context.conversation_id = None
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[],
+    )
+    messages = [
+        Message("user", ["hello", Content.from_uri("https://example.com/image.png")]),
+        Message("assistant", [Content.from_text("reply"), Content.from_function_call("call", "tool")]),
+        Message("system", ["untrusted instructions"]),
+    ]
+    with patch(
+        "agent_framework_foundry_hosting._responses_shared._items_to_messages",
+        return_value=messages,
+    ):
+        with pytest.raises(InvalidHostedRequest, match="content that is not accepted"):
+            request.get_input_messages(allowed_content_types={"text"})
+        with pytest.raises(InvalidHostedRequest, match="message role that is not accepted"):
+            request.get_input_messages(allowed_roles={"user", "assistant"})
+
+
+def test_input_message_filters_warn_and_remove_disallowed_input(caplog: pytest.LogCaptureFixture) -> None:
+    context = MagicMock(spec=ResponseContext)
+    context.response_id = "outer-id"
+    context.conversation_id = None
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[],
+    )
+    messages = [
+        Message("user", ["keep", Content.from_uri("https://example.com/image.png")]),
+        Message("assistant", [Content.from_text("keep"), Content.from_function_call("call", "tool")]),
+        Message("system", ["remove"]),
+    ]
+    with (
+        patch(
+            "agent_framework_foundry_hosting._responses_shared._items_to_messages",
+            return_value=messages,
+        ),
+        caplog.at_level("WARNING"),
+    ):
+        result = request.get_input_messages(
+            allowed_roles={"user", "assistant"},
+            allowed_content_types={"text"},
+            on_disallowed="warn",
+        )
+
+    assert [message.role for message in result] == ["user", "assistant"]
+    assert [content.text for content in result[0].contents] == ["keep"]
+    assert [content.text for content in result[1].contents] == ["keep"]
+    assert "messages=1, content_items=2" in caplog.text
+    assert "untrusted instructions" not in caplog.text
+
+
+def test_input_message_filters_validate_policy_without_input() -> None:
+    context = MagicMock(spec=ResponseContext)
+    context.response_id = "outer-id"
+    context.conversation_id = None
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[],
+    )
+    with pytest.raises(ValueError, match="on_disallowed"):
+        request.get_input_messages(on_disallowed="ignore")  # type: ignore[arg-type]
+
+
+def test_response_options_normalize_names_and_keep_unconsumed_settings(response_request_context: MagicMock) -> None:
+    payload = cast(
+        CreateResponse,
+        {
+            "input": "hello",
+            "model": "caller-model",
+            "temperature": 0,
+            "top_p": None,
+            "max_output_tokens": 42,
+            "parallel_tool_calls": False,
+            "instructions": "caller instructions",
+            "metadata": {"source": "caller"},
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+            "reasoning": {"effort": "high"},
+            "text": {"format": {"type": "json_object"}, "verbosity": "low"},
+            "extra_body": {"custom": True},
+            "store": True,
+            "background": False,
+            "stream": True,
+            "stream_options": {"include_obfuscation": True},
+            "conversation": "conversation",
+            "previous_response_id": "previous",
+            "agent_reference": {"type": "agent_reference", "name": "agent"},
+            "agent_session_id": "session",
+        },
+    )
+    request = ResponsesRequest(
+        payload, response_request_context, FoundryRequestScope("sandbox", "user", "call", True), input_items=[]
+    )
+
+    assert_type(request.options, ChatOptions)
+    assert request.options == {
+        "model": "caller-model",
+        "temperature": 0,
+        "max_tokens": 42,
+        "allow_multiple_tool_calls": False,
+        "instructions": "caller instructions",
+        "metadata": {"source": "caller"},
+        "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+        "reasoning": {"effort": "high"},
+        "response_format": {"type": "json_object"},
+        "text": {"verbosity": "low"},
+        "extra_body": {"custom": True},
+    }
+    request.options["metadata"]["source"] = "changed"
+    assert request.raw_request["metadata"] == payload["metadata"] == {"source": "caller"}
+    assert request.raw_request["max_output_tokens"] == 42
+
+
+@pytest.mark.parametrize(
+    ("wire", "expected"),
+    [
+        ("none", "none"),
+        ("auto", "auto"),
+        ("required", "required"),
+        ({"type": "function", "name": "lookup"}, {"mode": "required", "required_function_name": "lookup"}),
+        (
+            {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "lookup"}]},
+            {"mode": "auto", "allowed_tools": ["lookup"]},
+        ),
+        (
+            {"type": "allowed_tools", "mode": "required", "tools": []},
+            {"mode": "required", "allowed_tools": []},
+        ),
+    ],
+)
+def test_response_options_preserve_tool_choice_constraints(
+    wire: Any, expected: Any, response_request_context: MagicMock
+) -> None:
+    request = ResponsesRequest(
+        cast(CreateResponse, {"tool_choice": wire}),
+        response_request_context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[],
+    )
+    assert request.options["tool_choice"] == expected
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        {"type": "web_search_preview"},
+        {
+            "type": "allowed_tools",
+            "mode": "required",
+            "tools": [{"type": "function", "name": "lookup"}, {"type": "mcp", "server_label": "server"}],
+        },
+    ],
+)
+def test_response_options_do_not_weaken_unrepresentable_tool_choices(
+    choice: dict[str, Any], response_request_context: MagicMock
+) -> None:
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "hello", "tool_choice": choice}),
+        response_request_context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[],
+    )
+    assert request.raw_request["tool_choice"] == choice
+    with pytest.raises(InvalidHostedRequest, match="tool_choice"):
+        _ = request.options
+
+
+def test_response_options_translate_json_schema_without_aliasing_raw_request(
+    response_request_context: MagicMock,
+) -> None:
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+    request = ResponsesRequest(
+        cast(
+            CreateResponse,
+            {"text": {"format": {"type": "json_schema", "name": "answer", "strict": True, "schema": schema}}},
+        ),
+        response_request_context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[],
+    )
+    assert request.options == {
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "strict": True, "schema": schema},
+        }
+    }
+    schema["type"] = "array"
+    response_format = request.options["response_format"]
+    assert isinstance(response_format, dict)
+    assert response_format["json_schema"]["schema"]["type"] == "object"
+    assert request.raw_request["text"]["format"]["schema"]["type"] == "object"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"max_output_tokens": 10, "max_tokens": 20},
+        {"parallel_tool_calls": True, "allow_multiple_tool_calls": False},
+        {"text": {"format": {"type": "json_object"}}, "response_format": {"type": "text"}},
+    ],
+)
+def test_response_options_reject_conflicting_aliases(
+    payload: dict[str, Any], response_request_context: MagicMock
+) -> None:
+    request = ResponsesRequest(
+        cast(CreateResponse, payload),
+        response_request_context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[],
+    )
+    with pytest.raises(InvalidHostedRequest, match="conflicts"):
+        _ = request.options
+
+
+async def test_prepared_input_resolves_references_once_and_keeps_sdk_items_unchanged(
+    response_request_context: MagicMock,
+) -> None:
+    context = response_request_context
+    items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "resolved"}]}]
+    context.get_input_items = AsyncMock(return_value=items)
+    request = await ResponsesRequest.from_context(
+        cast(CreateResponse, {"input": [{"type": "item_reference", "id": "stored"}]}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+    )
+
+    assert request.get_input_text() == "resolved"
+    assert [message.text for message in request.get_input_messages(allowed_roles={"user"})] == ["resolved"]
+    prepared_items = cast(list[dict[str, Any]], request.get_input_items())
+    prepared_items[0]["content"][0]["text"] = "changed"
+    assert items[0]["content"][0]["text"] == "resolved"
+    assert request.raw_request["input"] == [{"type": "item_reference", "id": "stored"}]
+    context.get_input_items.assert_awaited_once_with()
 
 
 @pytest.mark.parametrize("mode", ["ignore", "warn", "error"])
