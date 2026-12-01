@@ -67,7 +67,7 @@ internal sealed class JevHttpClient
         // Transports leave the cancellation check to the HTTP handler, so a canceled call is stopped here before
         // anything is sent.
         cancellationToken.ThrowIfCancellationRequested();
-        await this._pipeline.SendAsync(message).ConfigureAwait(false);
+        await this._pipeline.SendAsync(message, cancellationToken).ConfigureAwait(false);
 
         PipelineResponse response = message.Response!;
         if (response.IsError)
