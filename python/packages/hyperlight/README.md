@@ -74,8 +74,7 @@ enforce their own cancellation and time limits. Completed results and unrelated
 execution failures are not replaced with a timeout that arrives late.
 
 Guest execution uses the cross-thread `Sandbox.interrupt_handle()` API documented
-for Hyperlight SDK 0.9.0 or later. Installation permits SDK 0.8.0, but guest
-execution still requires an SDK that provides this API.
+for Hyperlight SDK 0.9.0 or later. Installation requires SDK 0.10.0 or later.
 
 To run the native regressions on a KVM host with the required SDK and both
 backends installed:

@@ -1,20 +1,22 @@
+# Pull request title prefixes are handled by label-pr.yml, which also runs for labeled PRs.
+
 name: Label title prefix
 on:
   issues:
     types: [labeled]
-  pull_request_target:
-    types: [labeled]
+
+permissions: {}
 
 jobs:
-  add_title_prefix:
-    name: "Issue/PR: add title prefix"
-    continue-on-error: true
+  issue_title_prefix:
+    name: "Issue: add title prefix"
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       issues: write
-      pull-requests: write
 
     steps:
+      # Load the trusted title-sync helper.
       - name: Checkout scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -23,9 +25,10 @@ jobs:
           persist-credentials: false
 
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        name: "Issue/PR: update title"
+        name: "Issue: update title"
+        # Add missing title prefixes for the issue's current labels.
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-token: ${{ github.token }}
           script: |
-            const { updateTitleForAddedLabel } = require('./.github/scripts/title_prefix.js');
-            await updateTitleForAddedLabel({ github, context, core });
+            const { syncTitleFromLabels } = require('./.github/scripts/title_prefix.js');
+            await syncTitleFromLabels({ github, context, core });

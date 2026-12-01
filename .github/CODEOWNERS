@@ -12,6 +12,3 @@
 
 # .NET owners
 /dotnet/ @eavanvalkenburg @SergeyMenshykh @rogerbarreto @westey-m @baywet
-
-# Public Python consumer skill
-/skills/agent-framework-builder-python/ @eavanvalkenburg @SergeyMenshykh @rogerbarreto @westey-m @jpalvarezl @sophia-ramsey @dargilco

@@ -7,7 +7,7 @@ namespace Microsoft.Agents.AI.Hosting.A2A;
 /// <summary>
 /// Provides context for a custom A2A run mode decision.
 /// </summary>
-public sealed class A2ARunDecisionContext
+internal sealed class A2ARunDecisionContext
 {
     internal A2ARunDecisionContext(RequestContext requestContext)
     {

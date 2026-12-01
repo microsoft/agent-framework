@@ -231,7 +231,7 @@ only to approved first-party endpoints.
 | 54 | `openai` | OpenAI integration | `Microsoft.Agents.AI.OpenAI` |
 | 55 | `anthropic` | Anthropic integration | `Microsoft.Agents.AI.Anthropic` |
 | 56 | `copilotstudio` | Copilot Studio agent | `Microsoft.Agents.AI.CopilotStudio.CopilotStudioAgent` |
-| 57 | `github_copilot` | GitHub Copilot agent | `Microsoft.Agents.AI.GitHub.Copilot.GitHubCopilotAgent` |
+| 57 | `github_copilot` | GitHub Copilot agent (legacy) | `Microsoft.Agents.AI.GitHub.Copilot.GitHubCopilotAgent` |
 | 58 | `azure_cosmos` | Cosmos history / checkpoint store | `Microsoft.Agents.AI.CosmosChatHistoryProvider` |
 | 59 | `valkey` | Valkey chat-history provider | `Microsoft.Agents.AI.Valkey.ValkeyChatHistoryProvider` |
 | 60 | `mem0` | Mem0 memory provider | `Microsoft.Agents.AI.Mem0.Mem0Provider` |
@@ -249,7 +249,8 @@ only to approved first-party endpoints.
 | 72 | `local_codeact` | Local Python CodeAct provider | `Microsoft.Agents.AI.LocalCodeAct.LocalCodeActProvider` |
 | 73 | `hosting.a2a` | A2A hosting endpoints | `Microsoft.AspNetCore.Builder.A2AEndpointRouteBuilderExtensions.MapA2AJsonRpc` |
 | 74 | `hosting.openai` | OpenAI-compatible hosting endpoints | `Microsoft.AspNetCore.Builder.MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExtensions.MapOpenAIResponses` |
-| 75–127 | _reserved_ | future packages | — |
+| 75 | `microsoft_copilot` | Microsoft Copilot agent | `Microsoft.Agents.AI.Copilot.MicrosoftCopilotAgent` |
+| 76–127 | _reserved_ | future packages | — |
 
 ## Opt-out
 
