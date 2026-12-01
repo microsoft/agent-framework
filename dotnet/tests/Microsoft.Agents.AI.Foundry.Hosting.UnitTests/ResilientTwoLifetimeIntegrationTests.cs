@@ -125,8 +125,11 @@ public sealed class ResilientTwoLifetimeIntegrationTests
         }
     }
 
-    [Fact]
-    public async Task StoppedHost_RecoversWorkflowWithCompleteOrderedOutputAsync()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(ServiceLifetime.Scoped)]
+    [InlineData(ServiceLifetime.Transient)]
+    public async Task StoppedHost_RecoversWorkflowWithCompleteOrderedOutputAsync(ServiceLifetime? factoryLifetime)
     {
         // Arrange
         string stateRoot = Path.Combine(
@@ -152,7 +155,8 @@ public sealed class ResilientTwoLifetimeIntegrationTests
                 Directory.CreateDirectory(checkpointRoot)))
             {
                 WebApplication firstHost = await StartServerAsync(
-                    BuildCountdownWorkflowAgent(coordinator, checkpointStore),
+                    () => BuildCountdownWorkflowAgent(coordinator, checkpointStore),
+                    factoryLifetime,
                     new FoundryAgentSessionStore(storeName: sessionStoreName),
                     coordinator);
                 try
@@ -193,7 +197,8 @@ public sealed class ResilientTwoLifetimeIntegrationTests
             using var recoveryCheckpointStore = new FileSystemJsonCheckpointStore(
                 Directory.CreateDirectory(checkpointRoot));
             await using WebApplication secondHost = await StartServerAsync(
-                BuildCountdownWorkflowAgent(coordinator, recoveryCheckpointStore),
+                () => BuildCountdownWorkflowAgent(coordinator, recoveryCheckpointStore),
+                factoryLifetime,
                 new FoundryAgentSessionStore(storeName: sessionStoreName));
             using HttpClient secondClient = GetClient(secondHost);
             JsonElement completed = await WaitForTerminalAsync(
@@ -229,17 +234,38 @@ public sealed class ResilientTwoLifetimeIntegrationTests
         }
     }
 
-    private static async Task<WebApplication> StartServerAsync(
+    private static Task<WebApplication> StartServerAsync(
         AIAgent agent,
+        AgentSessionStore sessionStore,
+        CountdownRecoveryCoordinator? recoveryCoordinator = null) =>
+        StartServerAsync(() => agent, factoryLifetime: null, sessionStore, recoveryCoordinator);
+
+    /// <summary>
+    /// Starts a host that registers the agent instance with <c>AddFoundryResponses(agent)</c> when
+    /// <paramref name="factoryLifetime"/> is <see langword="null"/>, or with the factory overload and
+    /// that lifetime otherwise.
+    /// </summary>
+    private static async Task<WebApplication> StartServerAsync(
+        Func<AIAgent> createAgent,
+        ServiceLifetime? factoryLifetime,
         AgentSessionStore sessionStore,
         CountdownRecoveryCoordinator? recoveryCoordinator = null)
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
-        builder.Services.AddFoundryResponses(
-            agent,
-            sessionStore,
-            new FoundryResponsesServerOptions { ResilientBackground = true });
+        // The countdown workflow brings a checkpoint store of its own, and these tests cover recovery, so an agent
+        // created per response is served without the agent telemetry hosting otherwise requires.
+        var options = new FoundryResponsesServerOptions { ResilientBackground = true, RequireOpenTelemetryAgent = false };
+        if (factoryLifetime is { } lifetime)
+        {
+            builder.Services.AddFoundryResponses(_ => createAgent(), lifetime, options);
+            builder.Services.AddFoundryAgentSessionStore(sessionStore);
+        }
+        else
+        {
+            builder.Services.AddFoundryResponses(createAgent(), sessionStore, options);
+        }
+
         builder.Services.AddLogging();
         if (recoveryCoordinator is not null)
         {

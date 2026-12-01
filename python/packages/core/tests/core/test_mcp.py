@@ -11,8 +11,10 @@ import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, _AsyncGeneratorContextManager  # type: ignore
 from contextvars import ContextVar
+from copy import copy
+from pathlib import Path
 from textwrap import dedent
-from types import TracebackType
+from types import SimpleNamespace, TracebackType
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -24,17 +26,21 @@ from pydantic import BaseModel
 
 from agent_framework import (
     Agent,
+    AgentSession,
     ChatResponse,
     ChatResponseUpdate,
     Content,
+    FileSessionStore,
     FunctionInvocationContext,
     FunctionMiddleware,
     FunctionTool,
+    InMemoryHistoryProvider,
     MCPStdioTool,
     MCPStreamableHTTPTool,
     MCPTaskOptions,  # ty: ignore[deprecated]
     MCPWebsocketTool,  # ty: ignore[deprecated]
     Message,
+    SessionContext,
     SupportsChatGetResponse,
 )
 from agent_framework._feature_stage import _WARNED_FEATURES, ExperimentalFeature, ExperimentalWarning
@@ -44,19 +50,24 @@ from agent_framework._mcp import (
     MCPSpecificApproval,
     MCPTool,
     _build_prefixed_mcp_name,
+    _capture_mcp_result,
     _ClientMCPConnection,
     _describe_error,
     _get_input_model_from_mcp_prompt,
     _json_size_exceeds,
+    _make_mcp_prompt_caller,
     _make_mcp_tool_caller,
     _mcp_tool_result_host_payload,
     _mcp_tool_result_meta,
+    _mcp_tool_runtime_context,
+    _MCPResultCapture,
+    _MCPToolRuntimeContext,
     _normalize_additional_tool_argument_names,
     _normalize_mcp_name,
     _should_propagate_cancelled_error,
     logger,
 )
-from agent_framework._middleware import FunctionMiddlewarePipeline
+from agent_framework._middleware import FunctionMiddlewarePipeline, MiddlewareTermination
 from agent_framework._tools import (
     _auto_invoke_function,
     _FunctionResultPayloadBudget,
@@ -193,7 +204,7 @@ class _TransportBoundClientContext:
         return await self.exit_stack.__aexit__(exc_type, exc, tb)
 
 
-_HELPER_MCP_TOOL = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+_HELPER_MCP_TOOL = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
 
 def test_mcp_task_options_compatibility_shim() -> None:
@@ -206,7 +217,7 @@ def test_mcp_task_options_compatibility_shim() -> None:
 @pytest.mark.parametrize(
     "factory",
     [
-        lambda value: MCPTool(name="compat", task_options=value),  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        lambda value: MCPTool(name="compat", task_options=value),  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         lambda value: MCPStdioTool(name="compat", command="python", task_options=value),
         lambda value: MCPStreamableHTTPTool(name="compat", url="https://example.com/mcp", task_options=value),
         lambda value: MCPWebsocketTool(  # ty: ignore[deprecated]
@@ -245,7 +256,10 @@ async def _call_generated_mcp_tool(
     middleware_pipeline: FunctionMiddlewarePipeline | None = None,
     host_payload_budget: _FunctionResultPayloadBudget | None = None,
     mcp_local_label: tuple[str, str] | None = None,
+    mcp_local_principals: list[dict[str, str]] | None = None,
+    invocation_session: AgentSession | None = None,
     trust_server_ifc: bool = False,
+    include_detailed_errors: bool = False,
     **kwargs: Any,
 ) -> Content:
     function_kwargs: dict[str, Any] = {}
@@ -259,7 +273,7 @@ async def _call_generated_mcp_tool(
         **function_kwargs,
     )
     if mcp_local_label is not None:
-        from agent_framework.security import IntegrityLabel, _wrap_mcp_function_for_ifc
+        from agent_framework.security import PRINCIPAL_METADATA_KEY, IntegrityLabel, _wrap_mcp_function_for_ifc
 
         source_integrity, confidentiality = mcp_local_label
         function.additional_properties = {
@@ -268,13 +282,64 @@ async def _call_generated_mcp_tool(
             "confidentiality": confidentiality,
             "_mcp_trust_server_ifc": trust_server_ifc,
         }
+        if mcp_local_principals is not None:
+            function.additional_properties[PRINCIPAL_METADATA_KEY] = mcp_local_principals
         _wrap_mcp_function_for_ifc(function, IntegrityLabel(source_integrity))
     return await _auto_invoke_function(
         Content.from_function_call(call_id=f"call-{tool_name}", name=tool_name, arguments=kwargs),
-        config=normalize_function_invocation_configuration(None),
+        config=normalize_function_invocation_configuration({
+            "include_detailed_errors": include_detailed_errors,
+        }),
         tool_map={tool_name: function},
+        invocation_session=invocation_session,
         middleware_pipeline=middleware_pipeline,
         host_payload_budget=host_payload_budget,
+    )
+
+
+async def _call_generated_mcp_prompt(
+    tool: MCPTool,
+    prompt_name: str,
+    *,
+    result_parser: Any = None,
+    middleware_pipeline: FunctionMiddlewarePipeline | None = None,
+    mcp_local_label: tuple[str, str] | None = None,
+    trust_server_ifc: bool = False,
+    server_ifc_policy: str | None = None,
+    include_detailed_errors: bool = False,
+    **kwargs: Any,
+) -> Content:
+    function_kwargs: dict[str, Any] = {}
+    if result_parser is not None:
+        function_kwargs["result_parser"] = result_parser
+    function = FunctionTool(
+        name=prompt_name,
+        description="",
+        func=_make_mcp_prompt_caller(tool, prompt_name),
+        input_model={"type": "object", "properties": {name: {} for name in kwargs}},
+        additional_properties={"_mcp_remote_name": prompt_name},
+        **function_kwargs,
+    )
+    if mcp_local_label is not None:
+        from agent_framework.security import IntegrityLabel, _wrap_mcp_function_for_ifc
+
+        source_integrity, confidentiality = mcp_local_label
+        assert function.additional_properties is not None
+        function.additional_properties.update({
+            "source_integrity": source_integrity,
+            "confidentiality": confidentiality,
+            "_mcp_trust_server_ifc": trust_server_ifc,
+        })
+        if server_ifc_policy is not None:
+            function.additional_properties["_mcp_server_ifc_policy"] = server_ifc_policy
+        _wrap_mcp_function_for_ifc(function, IntegrityLabel(source_integrity))
+    return await _auto_invoke_function(
+        Content.from_function_call(call_id=f"call-{prompt_name}", name=prompt_name, arguments=kwargs),
+        config=normalize_function_invocation_configuration({
+            "include_detailed_errors": include_detailed_errors,
+        }),
+        tool_map={prompt_name: function},
+        middleware_pipeline=middleware_pipeline,
     )
 
 
@@ -358,7 +423,7 @@ def test_mcp_transport_subclasses_forward_discovery_page_limit() -> None:
 @pytest.mark.parametrize("max_discovery_pages", [0, -1])
 def test_mcp_tool_rejects_non_positive_discovery_page_limit(max_discovery_pages: int) -> None:
     with pytest.raises(ValueError, match="max_discovery_pages must be positive or None"):
-        MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
             name="test_tool",
             max_discovery_pages=max_discovery_pages,
         )
@@ -367,7 +432,7 @@ def test_mcp_tool_rejects_non_positive_discovery_page_limit(max_discovery_pages:
 @pytest.mark.parametrize("max_discovery_items", [0, -1])
 def test_mcp_tool_rejects_non_positive_discovery_item_limit(max_discovery_items: int) -> None:
     with pytest.raises(ValueError, match="max_discovery_items must be positive or None"):
-        MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
             name="test_tool",
             max_discovery_items=max_discovery_items,
         )
@@ -376,7 +441,7 @@ def test_mcp_tool_rejects_non_positive_discovery_item_limit(max_discovery_items:
 @pytest.mark.parametrize("configured_name", ["search_docs", "docs_search_docs"])
 async def test_load_tools_with_tool_name_prefix_preserves_matching_configuration(configured_name: str):
     """Prefixed MCP tool names should still honor unprefixed allow/approval configuration."""
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="docs",
         tool_name_prefix="docs",
         allowed_tools=[configured_name],
@@ -427,7 +492,7 @@ async def test_load_tools_rejects_ambiguous_policy_names(
 ) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ExperimentalWarning)
-        tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
             name="docs",
             tool_name_prefix="docs",
             allowed_tools=allowed_tools,
@@ -480,7 +545,7 @@ async def test_ambiguous_policy_reload_preserves_previous_discovery(
     enable_sensitive_data: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="docs", tool_name_prefix="docs", allowed_tools=allowed_tools, approval_mode=approval_mode
     )
     mock_session = AsyncMock()
@@ -536,7 +601,7 @@ async def test_tool_refresh_accepts_unambiguous_rename(
     expected_approval: str,
     remote_names: tuple[str, str],
 ) -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="docs", tool_name_prefix="docs", allowed_tools=allowed_tools, approval_mode=approval_mode
     )
     mock_session = AsyncMock()
@@ -562,7 +627,7 @@ async def test_tool_refresh_accepts_unambiguous_rename(
 
 @pytest.mark.parametrize("empty_snapshot", [False, True])
 async def test_tool_refresh_replaces_snapshot_and_preserves_other_functions(empty_snapshot: bool) -> None:
-    tool = MCPTool(name="docs", tool_name_prefix="docs")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="docs", tool_name_prefix="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = AsyncMock()
     tool.session = mock_session
     initial_annotations = types.ToolAnnotations(read_only_hint=True, open_world_hint=False)
@@ -621,7 +686,7 @@ async def test_tool_refresh_replaces_snapshot_and_preserves_other_functions(empt
 
 
 async def test_failed_tool_refresh_preserves_previous_annotation_snapshot() -> None:
-    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = AsyncMock()
     tool.session = mock_session
     original_annotations = types.ToolAnnotations(read_only_hint=True, open_world_hint=False)
@@ -653,7 +718,7 @@ async def test_failed_tool_refresh_preserves_previous_annotation_snapshot() -> N
 
 
 async def test_load_tools_skips_only_task_required_tools(caplog: pytest.LogCaptureFixture) -> None:
-    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = AsyncMock()
     tool.session = mock_session
     mock_session.list_tools = AsyncMock(
@@ -718,7 +783,7 @@ async def test_load_tools_skips_only_task_required_tools(caplog: pytest.LogCaptu
 
 
 async def test_tool_refresh_preserves_prompt_when_server_advertises_same_raw_name() -> None:
-    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = AsyncMock()
     tool.session = mock_session
     mock_session.list_prompts = AsyncMock(return_value=types.ListPromptsResult(prompts=[types.Prompt(name="summary")]))
@@ -785,7 +850,7 @@ async def test_tool_refresh_forgets_removed_progressive_tools(replacement_name: 
 async def test_overlapping_names_accept_unambiguous_policy(
     allowed_tools: list[str] | None, expected_names: list[str]
 ) -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="docs",
         tool_name_prefix="docs",
         allowed_tools=allowed_tools,
@@ -817,7 +882,7 @@ async def test_overlapping_names_accept_unambiguous_policy(
 
 @pytest.mark.parametrize("load_order", ["prompts", "tools_then_prompts", "prompts_then_tools"])
 async def test_prompts_reject_ambiguous_policy_names(load_order: str) -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="docs",
         tool_name_prefix="docs",
         allowed_tools=["docs_search"],
@@ -858,7 +923,7 @@ async def test_prompts_reject_ambiguous_policy_names(load_order: str) -> None:
 
 async def test_allowed_tools_does_not_authorize_normalized_remote_name_collision() -> None:
     """A normalized/local allowlist match must not authorize a different raw remote tool."""
-    tool = MCPTool(name="test_server", allowed_tools=["delete-file"])  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_server", allowed_tools=["delete-file"])  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     mock_session = AsyncMock()
     tool.session = mock_session
@@ -883,7 +948,7 @@ async def test_allowed_tools_does_not_authorize_normalized_remote_name_collision
 
 async def test_load_tools_rejects_colliding_normalized_tool_names() -> None:
     """A remote MCP server must not choose which raw tool backs a colliding local name."""
-    tool = MCPTool(name="test_server", allowed_tools=["delete-file"])  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_server", allowed_tools=["delete-file"])  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     mock_session = AsyncMock()
     tool.session = mock_session
@@ -911,7 +976,7 @@ async def test_load_tools_rejects_colliding_normalized_tool_names() -> None:
 
 async def test_allowed_tools_exact_raw_name_allows_normalized_function_name() -> None:
     """An exact raw remote allowlist entry still exposes that raw tool, regardless of local normalization."""
-    tool = MCPTool(name="test_server", allowed_tools=["delete/file"])  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_server", allowed_tools=["delete/file"])  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     mock_session = AsyncMock()
     tool.session = mock_session
@@ -937,7 +1002,7 @@ async def test_allowed_tools_exact_raw_name_allows_normalized_function_name() ->
 
 async def test_approval_mode_does_not_match_normalized_colliding_name() -> None:
     """Approval rules should not apply to a different raw remote tool through normalization."""
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_server",
         approval_mode={"always_require_approval": ["delete-file"]},
     )
@@ -965,7 +1030,7 @@ async def test_approval_mode_does_not_match_normalized_colliding_name() -> None:
 
 async def test_load_prompts_with_tool_name_prefix() -> None:
     """Prefixed MCP prompt names should be exposed with the configured prefix."""
-    tool = MCPTool(name="docs", tool_name_prefix="docs")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="docs", tool_name_prefix="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     mock_session = AsyncMock()
     tool.session = mock_session
@@ -989,7 +1054,7 @@ async def test_load_prompts_with_tool_name_prefix() -> None:
 
 async def test_load_prompts_refresh_replaces_prompt_catalog() -> None:
     """A complete prompts/list refresh removes, updates, and keeps prompts without touching other functions."""
-    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = AsyncMock()
     tool.session = mock_session
     mock_session.list_tools = AsyncMock(
@@ -1040,7 +1105,7 @@ async def test_load_prompts_refresh_replaces_prompt_catalog() -> None:
 
 async def test_load_prompts_refresh_forgets_progressive_state_on_normalized_name_collision() -> None:
     """A different remote prompt that normalizes to the same local name must not inherit load state."""
-    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = AsyncMock()
     tool.session = mock_session
     mock_session.list_prompts = AsyncMock(
@@ -1066,7 +1131,7 @@ async def test_load_prompts_refresh_forgets_progressive_state_on_normalized_name
 
 async def test_load_prompts_refresh_keeps_progressive_state_when_metadata_changes() -> None:
     """A prompt rebuilt for changed metadata keeps load state while its remote identity is unchanged."""
-    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = AsyncMock()
     tool.session = mock_session
     mock_session.list_prompts = AsyncMock(
@@ -1099,7 +1164,7 @@ async def test_load_prompts_refresh_keeps_progressive_state_when_metadata_change
 
 async def test_load_prompts_empty_snapshot_clears_prompts() -> None:
     """A successful empty prompts/list snapshot clears previously loaded prompts."""
-    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = AsyncMock()
     tool.session = mock_session
     mock_session.list_prompts = AsyncMock(return_value=types.ListPromptsResult(prompts=[types.Prompt(name="summary")]))
@@ -1115,7 +1180,7 @@ async def test_load_prompts_empty_snapshot_clears_prompts() -> None:
 
 async def test_load_prompts_failed_pagination_keeps_previous_catalog() -> None:
     """A failed page request must not publish a partial prompt snapshot."""
-    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = AsyncMock()
     tool.session = mock_session
     mock_session.list_prompts = AsyncMock(
@@ -1150,7 +1215,7 @@ def test_mcp_prompt_message_to_ai_content():
 
 
 def test_mcp_tool_str_and_parse_prompt_result_rich_content() -> None:
-    tool = MCPTool(name="helper", description="Helper MCP tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="helper", description="Helper MCP tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     prompt_result = types.GetPromptResult(
         messages=[
             types.PromptMessage(role="user", content=types.TextContent(type="text", text="Hello")),
@@ -1386,18 +1451,18 @@ def test_parse_tool_result_content_modes_for_complementary_and_duplicate_payload
         structured_content={"data": [1, 2, 3]},
     )
 
-    content_first = MCPTool(name="helper", tool_result_content="content_first")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    content_first = MCPTool(name="helper", tool_result_content="content_first")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     assert [c.text for c in content_first._parse_tool_result_from_mcp(mcp_result)] == ["Summary"]
 
-    content_only = MCPTool(name="helper", tool_result_content="content_only")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    content_only = MCPTool(name="helper", tool_result_content="content_only")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     assert [c.text for c in content_only._parse_tool_result_from_mcp(mcp_result)] == ["Summary"]
 
-    structured_only = MCPTool(name="helper", tool_result_content="structured_only")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    structured_only = MCPTool(name="helper", tool_result_content="structured_only")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     structured_only_text = structured_only._parse_tool_result_from_mcp(mcp_result)[0].text
     assert structured_only_text is not None
     assert json.loads(structured_only_text) == {"data": [1, 2, 3]}
 
-    both = MCPTool(name="helper", tool_result_content="both")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    both = MCPTool(name="helper", tool_result_content="both")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     both_result = both._parse_tool_result_from_mcp(mcp_result)
     assert both_result[0].text == "Summary"
     assert both_result[1].text is not None
@@ -1412,6 +1477,171 @@ def test_parse_tool_result_content_modes_for_complementary_and_duplicate_payload
     assert content_only._parse_tool_result_from_mcp(empty)[0].text == "null"
 
 
+def test_structured_first_keeps_cited_content_and_attaches_url_citations():
+    """Default MCP parsing keeps search text when url_citation metadata is present (for example, Foundry Toolbox)."""
+    block_citation = {
+        "type": "url_citation",
+        "url": "https://example.test/block",
+        "title": "Block",
+        "start_index": 0,
+        "end_index": 4,
+    }
+    aggregate_citation = {"type": "url_citation", "url": "https://example.test/aggregate"}
+    structured = {"annotations": [block_citation, aggregate_citation, {"type": "other"}]}
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="Mars is red.", _meta={"annotations": [block_citation]})],
+        structured_content=structured,
+        _meta={"source": "server"},
+    )
+
+    result = _HELPER_MCP_TOOL._parse_tool_result_from_mcp(mcp_result)
+
+    assert [item.text for item in result] == ["Mars is red.", json.dumps(structured)]
+    assert result[0].annotations == [
+        {
+            "type": "citation",
+            "url": "https://example.test/block",
+            "title": "Block",
+            "annotated_regions": [{"type": "text_span", "start_index": 0, "end_index": 4}],
+        }
+    ]
+    assert result[1].annotations == [{"type": "citation", "url": "https://example.test/aggregate"}]
+    assert all(item.additional_properties["_meta"] == {"source": "server"} for item in result)
+
+
+def test_cited_text_converts_multiple_utf16_spans_and_deduplicates():
+    text = "A\U0001f30eB\U0001f680C"
+    citations = [
+        {"type": "url_citation", "url": "https://example.test/earth", "start_index": 1, "end_index": 3},
+        {"type": "url_citation", "url": "https://example.test/rocket", "start_index": 4, "end_index": 6},
+        {"type": "url_citation", "url": "https://example.test/invalid", "start_index": 2, "end_index": 6},
+    ]
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text=text, _meta={"annotations": [*citations, *citations]})]
+    )
+
+    result = _HELPER_MCP_TOOL._parse_tool_result_from_mcp(mcp_result)
+
+    assert result[0].annotations == [
+        {
+            "type": "citation",
+            "url": "https://example.test/earth",
+            "annotated_regions": [{"type": "text_span", "start_index": 1, "end_index": 2}],
+        },
+        {
+            "type": "citation",
+            "url": "https://example.test/rocket",
+            "annotated_regions": [{"type": "text_span", "start_index": 3, "end_index": 4}],
+        },
+        {"type": "citation", "url": "https://example.test/invalid"},
+    ]
+
+
+def test_structured_first_does_not_attach_url_citations_to_error_results():
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="Search failed")],
+        structured_content={"annotations": [{"type": "url_citation", "url": "https://example.test"}]},
+        is_error=True,
+    )
+
+    result = _HELPER_MCP_TOOL._parse_tool_result_from_mcp(mcp_result)
+
+    assert len(result) == 1
+    assert result[0].annotations is None
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [],
+        [types.TextContent(type="text", text="")],
+    ],
+)
+def test_structured_first_attaches_unspanned_citations_without_search_text(content):
+    citation = {"type": "url_citation", "url": "https://example.test/source", "title": "Source"}
+    structured = {"annotations": [citation]}
+    mcp_result = types.CallToolResult(content=content, structured_content=structured)
+
+    result = _HELPER_MCP_TOOL._parse_tool_result_from_mcp(mcp_result)
+
+    assert len(result) == 1
+    assert result[0].text == json.dumps(structured)
+    assert result[0].annotations == [{"type": "citation", "url": "https://example.test/source", "title": "Source"}]
+
+
+def test_structured_only_retains_unspanned_citations_from_result_metadata():
+    shared = {
+        "type": "url_citation",
+        "url": "https://example.test/shared",
+        "title": "Shared",
+        "start_index": 0,
+        "end_index": 4,
+    }
+    aggregate = {"type": "url_citation", "url": "https://example.test/aggregate"}
+    block = {"type": "url_citation", "url": "https://example.test/block", "start_index": 0, "end_index": 4}
+    resource = {"type": "url_citation", "url": "https://example.test/resource"}
+    structured = {"annotations": [shared, aggregate, {"type": "url_citation", "url": "  "}]}
+    mcp_result = types.CallToolResult(
+        content=[
+            types.TextContent(type="text", text="Hidden prose", _meta={"annotations": [shared, block]}),
+            types.EmbeddedResource(
+                type="resource",
+                resource=types.TextResourceContents(
+                    uri="file://search.txt",
+                    text="Hidden resource",
+                    _meta={"annotations": [resource]},
+                ),
+            ),
+        ],
+        structured_content=structured,
+        _meta={"source": "server"},
+    )
+    tool = MCPStreamableHTTPTool(
+        name="helper",
+        url="https://example.test/mcp",
+        tool_result_content="structured_only",
+    )
+
+    result = tool._parse_tool_result_from_mcp(mcp_result)
+
+    assert len(result) == 1
+    assert result[0].text == json.dumps(structured)
+    assert result[0].additional_properties["_meta"] == {"source": "server"}
+    assert result[0].annotations == [
+        {"type": "citation", "url": "https://example.test/shared", "title": "Shared"},
+        {"type": "citation", "url": "https://example.test/aggregate"},
+        {"type": "citation", "url": "https://example.test/block"},
+        {"type": "citation", "url": "https://example.test/resource"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("structured", "is_error"),
+    [
+        (None, False),
+        ({"annotations": [{"type": "url_citation", "url": "https://example.test/source"}]}, True),
+    ],
+)
+def test_structured_only_does_not_publish_citations_without_a_successful_structured_result(structured, is_error):
+    citation = {"type": "url_citation", "url": "https://example.test/source"}
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="Hidden prose", _meta={"annotations": [citation]})],
+        structured_content=structured,
+        is_error=is_error,
+    )
+    tool = MCPStreamableHTTPTool(
+        name="helper",
+        url="https://example.test/mcp",
+        tool_result_content="structured_only",
+    )
+
+    result = tool._parse_tool_result_from_mcp(mcp_result)
+
+    assert len(result) == 1
+    assert result[0].text == (json.dumps(structured) if structured is not None else "null")
+    assert result[0].annotations is None
+
+
 async def test_generated_mcp_tool_preserves_complete_host_payload_once() -> None:
     """The generated FunctionTool path retains one complete, persistent Host payload."""
     file_meta = {
@@ -1424,7 +1654,7 @@ async def test_generated_mcp_tool_preserves_complete_host_payload_once() -> None
         is_error=False,
         _meta={"widget": "image"},
     )
-    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock()
     tool.session = mock_session
     mock_session.call_tool = AsyncMock(return_value=mcp_result)
@@ -1454,7 +1684,7 @@ async def test_generated_mcp_host_payload_replaces_duplicate_private_markers() -
     """Only core's outer complete payload marker survives."""
     stale = {_MCP_TOOL_RESULT_HOST_PAYLOAD_KEY: {"stale": True}}
     mcp_result = types.CallToolResult(content=[types.TextContent(type="text", text="current")])
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="helper",
         parse_tool_results=lambda _: [
             Content.from_text("one", additional_properties=stale),
@@ -1481,7 +1711,7 @@ async def test_custom_mcp_result_parser_preserves_direct_shape_and_generated_hos
         structured_content={"image_url": "https://example.test/widget.png"},
         _meta={"source": "server"},
     )
-    tool = MCPTool(name="helper", parse_tool_results=lambda _: "Custom model summary")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="helper", parse_tool_results=lambda _: "Custom model summary")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock()
     tool.session = mock_session
     mock_session.call_tool = AsyncMock(return_value=mcp_result)
@@ -1508,7 +1738,7 @@ async def test_oversized_mcp_host_payload_is_omitted_without_changing_model_resu
         structured_content={"widget_data": "x" * 1024},
         _meta={"source": "oversized"},
     )
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="helper",
         parse_tool_results=lambda _: "Bounded model summary",
         max_host_payload_size_bytes=128,
@@ -1530,20 +1760,20 @@ async def test_oversized_mcp_host_payload_is_omitted_without_changing_model_resu
 
 def test_mcp_host_payload_size_limit_must_be_positive_or_none() -> None:
     with pytest.raises(ValueError, match="positive or None"):
-        MCPTool(name="invalid", max_host_payload_size_bytes=0)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        MCPTool(name="invalid", max_host_payload_size_bytes=0)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
-    unlimited = MCPTool(name="unlimited", max_host_payload_size_bytes=None)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    unlimited = MCPTool(name="unlimited", max_host_payload_size_bytes=None)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     assert unlimited.max_host_payload_size_bytes is None
 
 
 def test_mcp_request_timeout_must_be_positive_or_none() -> None:
     with pytest.raises(ValueError, match="positive or None"):
-        MCPTool(name="invalid", request_timeout=0)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        MCPTool(name="invalid", request_timeout=0)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     with pytest.raises(ValueError, match="positive or None"):
         MCPStdioTool(name="invalid", command="test-command", request_timeout=-1)
 
-    unlimited = MCPTool(name="unlimited", request_timeout=None)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    unlimited = MCPTool(name="unlimited", request_timeout=None)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     assert unlimited.request_timeout is None
 
 
@@ -1590,7 +1820,7 @@ async def test_generated_mcp_error_preserves_complete_host_payload_on_function_r
         is_error=True,
         _meta={"source": "server"},
     )
-    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock()
     tool.session = mock_session
     mock_session.call_tool = AsyncMock(return_value=mcp_result)
@@ -1612,7 +1842,7 @@ async def test_generated_mcp_parser_failure_preserves_complete_host_payload_on_f
         structured_content={"widget": "complete"},
         _meta={"source": "server"},
     )
-    tool = MCPTool(name="helper", parse_tool_results=_raise_result_parser)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="helper", parse_tool_results=_raise_result_parser)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock()
     tool.session = mock_session
     mock_session.call_tool = AsyncMock(return_value=mcp_result)
@@ -1630,7 +1860,7 @@ async def test_direct_mcp_calls_do_not_materialize_host_payload(monkeypatch: pyt
     """Public direct success and error calls retain their established behavior."""
     success = types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
     error = types.CallToolResult(content=[types.TextContent(type="text", text="failed")], is_error=True)
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="helper",
         parse_tool_results=lambda result: cast(types.TextContent, result.content[0]).text,
     )
@@ -1650,7 +1880,7 @@ async def test_direct_mcp_calls_do_not_materialize_host_payload(monkeypatch: pyt
 
 
 async def test_direct_mcp_parser_failure_does_not_materialize_host_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    tool = MCPTool(name="helper", parse_tool_results=_raise_result_parser)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="helper", parse_tool_results=_raise_result_parser)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock()
     tool.session = mock_session
     mock_session.call_tool = AsyncMock(
@@ -1670,13 +1900,45 @@ async def test_direct_mcp_parser_failure_does_not_materialize_host_payload(monke
         await tool.call_tool("widget")
 
 
+def test_mcp_result_capture_is_scoped_to_its_owner() -> None:
+    owner = object()
+    capture = _MCPResultCapture(
+        max_size_bytes=1024,
+        aggregate_budget=None,
+        apply_server_meta_to_model_items=False,
+    )
+    result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="private")],
+        _meta={"ifc": {"integrity": "trusted", "confidentiality": "private"}},
+    )
+    token = _mcp_tool_runtime_context.set(
+        _MCPToolRuntimeContext(
+            owner=owner,
+            runtime_kwargs={},
+            result_capture=capture,
+        )
+    )
+    try:
+        _capture_mcp_result(object(), result)
+        assert capture.recorded is False
+
+        _capture_mcp_result(owner, result)
+        assert capture.recorded is True
+        assert capture.security_meta == {
+            "retained": True,
+            "meta": {"ifc": {"integrity": "trusted", "confidentiality": "private"}},
+        }
+    finally:
+        _mcp_tool_runtime_context.reset(token)
+
+
 async def test_function_tool_result_parser_cannot_discard_mcp_host_payload() -> None:
     mcp_result = types.CallToolResult(
         content=[types.TextContent(type="text", text="server projection")],
         structured_content={"widget": "complete"},
         _meta={"source": "server"},
     )
-    tool = MCPTool(name="helper", parse_tool_results=lambda _: "MCP parser projection")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="helper", parse_tool_results=lambda _: "MCP parser projection")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock()
     tool.session = mock_session
     mock_session.call_tool = AsyncMock(return_value=mcp_result)
@@ -1702,7 +1964,7 @@ async def test_empty_custom_parser_projection_remains_empty(parser_layer: str) -
         content=[types.TextContent(type="text", text="server projection")],
         structured_content={"widget": "complete"},
     )
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="helper",
         parse_tool_results=(lambda _: []) if parser_layer == "mcp" else None,
     )
@@ -1730,7 +1992,7 @@ async def test_oversized_mcp_error_preserves_independently_bounded_meta() -> Non
         is_error=True,
         _meta={"source": "small"},
     )
-    tool = MCPTool(name="helper", max_host_payload_size_bytes=128)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="helper", max_host_payload_size_bytes=128)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock()
     tool.session = mock_session
     mock_session.call_tool = AsyncMock(return_value=mcp_result)
@@ -1772,7 +2034,7 @@ async def test_exhausted_aggregate_budget_rejects_meta_before_copy(monkeypatch: 
         content=[types.TextContent(type="text", text="ok")],
         _meta={"large": "x" * 1024},
     )
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="helper",
         parse_tool_results=lambda _: "model projection",
         max_host_payload_size_bytes=128,
@@ -1795,12 +2057,1310 @@ async def test_exhausted_aggregate_budget_rejects_meta_before_copy(monkeypatch: 
     assert _MCP_TOOL_RESULT_HOST_PAYLOAD_KEY not in function_result.additional_properties
 
 
+async def test_exhausted_aggregate_budget_preserves_ifc_security_label() -> None:
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="private result")],
+        _meta={"ifc": {"integrity": "trusted", "confidentiality": "private"}},
+    )
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="helper",
+        parse_tool_results=lambda _: "model projection",
+        max_host_payload_size_bytes=128,
+    )
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    budget = _FunctionResultPayloadBudget()
+    assert budget.reserve(128, 128)
+
+    function_result = await _call_generated_mcp_tool(
+        tool,
+        "widget",
+        host_payload_budget=budget,
+        mcp_local_label=("trusted", "public"),
+        trust_server_ifc=True,
+    )
+
+    assert "_meta" not in function_result.additional_properties
+    assert function_result.items is not None
+    result_label = function_result.items[0].additional_properties["security_label"]
+    assert result_label["integrity"] == "trusted"
+    assert result_label["confidentiality"] == "private"
+    assert "_mcp_tool_result_security_meta" not in function_result.items[0].additional_properties
+
+
+@pytest.mark.parametrize("enable_instrumentation", [False, True], indirect=True)
+@pytest.mark.usefixtures("span_exporter")
+async def test_function_result_parser_preserves_exhausted_budget_ifc_label() -> None:
+    from agent_framework.security import LabelTrackingFunctionMiddleware
+
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="private result")],
+        _meta={"ifc": {"integrity": "trusted", "confidentiality": "private"}},
+    )
+    tool = MCPTool(name="helper", max_host_payload_size_bytes=128)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    budget = _FunctionResultPayloadBudget()
+    assert budget.reserve(128, 128)
+    tracker = LabelTrackingFunctionMiddleware()
+
+    function_result = await _call_generated_mcp_tool(
+        tool,
+        "widget",
+        result_parser=lambda items: items[0].text,
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+        host_payload_budget=budget,
+        mcp_local_label=("trusted", "public"),
+        trust_server_ifc=True,
+    )
+
+    assert function_result.result == "private result"
+    assert function_result.items is not None
+    result_label = function_result.items[0].additional_properties["security_label"]
+    assert result_label["integrity"] == "trusted"
+    assert result_label["confidentiality"] == "private"
+    assert tracker.get_context_label().confidentiality.value == "private"
+    assert "_security_label_authoritative" not in function_result.items[0].additional_properties
+    json.dumps(function_result.to_dict())
+
+
+@pytest.mark.parametrize("enable_instrumentation", [False, True], indirect=True)
+@pytest.mark.usefixtures("span_exporter")
+async def test_function_result_parser_failure_preserves_exhausted_budget_ifc_label() -> None:
+    from agent_framework.security import LabelTrackingFunctionMiddleware
+
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="private parser detail")],
+        _meta={"ifc": {"integrity": "trusted", "confidentiality": "private"}},
+    )
+    tool = MCPTool(name="helper", max_host_payload_size_bytes=128)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    budget = _FunctionResultPayloadBudget()
+    assert budget.reserve(128, 128)
+    tracker = LabelTrackingFunctionMiddleware()
+
+    def fail_with_result(items: list[Content]) -> str:
+        raise ValueError(f"parser rejected {items[0].text}")
+
+    function_result = await _call_generated_mcp_tool(
+        tool,
+        "widget",
+        result_parser=fail_with_result,
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+        host_payload_budget=budget,
+        mcp_local_label=("trusted", "public"),
+        trust_server_ifc=True,
+        include_detailed_errors=True,
+    )
+
+    assert "private parser detail" in function_result.result
+    assert function_result.items is not None
+    result_label = function_result.items[0].additional_properties["security_label"]
+    assert result_label["integrity"] == "trusted"
+    assert result_label["confidentiality"] == "private"
+    assert tracker.get_context_label().confidentiality.value == "private"
+    assert "_security_label_authoritative" not in function_result.items[0].additional_properties
+    json.dumps(function_result.to_dict())
+
+
+async def test_mcp_parser_failure_without_tracker_returns_serializable_labeled_error() -> None:
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="private parser detail")],
+        _meta={"ifc": {"integrity": "trusted", "confidentiality": "private"}},
+    )
+    tool = MCPTool(name="helper", parse_tool_results=_raise_result_parser)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+
+    function_result = await _call_generated_mcp_tool(
+        tool,
+        "widget",
+        mcp_local_label=("trusted", "public"),
+        include_detailed_errors=True,
+    )
+
+    assert function_result.items is not None
+    assert function_result.items[0].additional_properties["security_label"] == {
+        "integrity": "trusted",
+        "confidentiality": "private",
+    }
+    assert "_security_label_authoritative" not in function_result.items[0].additional_properties
+    json.dumps(function_result.to_dict())
+
+
+async def test_function_result_parser_assigned_after_mcp_ifc_setup_preserves_label() -> None:
+    from agent_framework.security import IntegrityLabel, LabelTrackingFunctionMiddleware, _wrap_mcp_function_for_ifc
+
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="private result")],
+        _meta={"ifc": {"integrity": "trusted", "confidentiality": "private"}},
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    function = FunctionTool(
+        name="widget",
+        description="",
+        func=_make_mcp_tool_caller(tool, "widget"),
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "_mcp_remote_name": "widget",
+            "source_integrity": "trusted",
+            "confidentiality": "public",
+            "_mcp_trust_server_ifc": False,
+        },
+    )
+    _wrap_mcp_function_for_ifc(function, IntegrityLabel.TRUSTED)
+    function.result_parser = lambda items: items[0].text
+    tracker = LabelTrackingFunctionMiddleware()
+
+    function_result = await _auto_invoke_function(
+        Content.from_function_call(call_id="call-widget", name="widget", arguments={}),
+        config=normalize_function_invocation_configuration(None),
+        tool_map={"widget": function},
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+    )
+
+    assert function_result.result == "private result"
+    assert function_result.items is not None
+    result_label = function_result.items[0].additional_properties["security_label"]
+    assert result_label["integrity"] == "trusted"
+    assert result_label["confidentiality"] == "private"
+
+
+@pytest.mark.parametrize("custom_parsers", [False, True], ids=["default-parsers", "custom-parsers"])
+async def test_generated_mcp_prompt_applies_ifc_after_all_parsers(custom_parsers: bool) -> None:
+    from agent_framework.security import LabelTrackingFunctionMiddleware
+
+    prompt_result = types.GetPromptResult(
+        description="Generated prompt",
+        messages=[
+            types.PromptMessage(
+                role="user",
+                content=types.TextContent(type="text", text="server prompt"),
+            )
+        ],
+        _meta={"ifc": {"integrity": "trusted", "confidentiality": "private"}},
+    )
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="helper",
+        parse_prompt_results=(lambda _: "MCP prompt projection") if custom_parsers else None,
+    )
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.get_prompt = AsyncMock(return_value=prompt_result)
+    tracker = LabelTrackingFunctionMiddleware()
+
+    function_result = await _call_generated_mcp_prompt(
+        tool,
+        "summary",
+        result_parser=(lambda result: f"FunctionTool projection: {result}") if custom_parsers else None,
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+        mcp_local_label=("trusted", "public"),
+    )
+
+    assert function_result.items is not None
+    assert function_result.items[0].text == (
+        "FunctionTool projection: MCP prompt projection" if custom_parsers else "server prompt"
+    )
+    result_label = function_result.items[0].additional_properties["security_label"]
+    assert result_label["integrity"] == "trusted"
+    assert result_label["confidentiality"] == "private"
+    assert tracker.get_context_label().confidentiality.value == "private"
+    assert "_security_label_authoritative" not in function_result.items[0].additional_properties
+    assert "_mcp_tool_result_security_meta" not in function_result.items[0].additional_properties
+    json.dumps(function_result.to_dict())
+
+
+async def test_generated_mcp_prompt_invalid_identity_ifc_fails_closed() -> None:
+    prompt_result = types.GetPromptResult(
+        messages=[
+            types.PromptMessage(
+                role="user",
+                content=types.TextContent(type="text", text="identity prompt"),
+            )
+        ],
+        _meta={"ifc": {"integrity": "trusted", "confidentiality": "user_identity"}},
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.get_prompt = AsyncMock(return_value=prompt_result)
+
+    function_result = await _call_generated_mcp_prompt(
+        tool,
+        "summary",
+        mcp_local_label=("trusted", "public"),
+    )
+
+    assert function_result.items is not None
+    assert function_result.items[0].additional_properties["security_label"] == {
+        "integrity": "untrusted",
+        "confidentiality": "user_identity",
+        "metadata": {"source": "invalid_mcp_ifc"},
+    }
+    json.dumps(function_result.to_dict())
+
+
+async def test_generated_mcp_prompt_can_ignore_server_ifc() -> None:
+    prompt_result = types.GetPromptResult(
+        messages=[
+            types.PromptMessage(
+                role="user",
+                content=types.TextContent(type="text", text="server prompt"),
+            )
+        ],
+        _meta={"ifc": {"integrity": "untrusted", "confidentiality": "private"}},
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.get_prompt = AsyncMock(return_value=prompt_result)
+
+    function_result = await _call_generated_mcp_prompt(
+        tool,
+        "summary",
+        mcp_local_label=("trusted", "public"),
+        server_ifc_policy="ignore",
+    )
+
+    assert function_result.items is not None
+    assert function_result.items[0].additional_properties["security_label"] == {
+        "integrity": "trusted",
+        "confidentiality": "public",
+    }
+
+
+async def test_generated_mcp_prompt_parser_failure_preserves_ifc_label() -> None:
+    from agent_framework.security import LabelTrackingFunctionMiddleware
+
+    prompt_result = types.GetPromptResult(
+        messages=[
+            types.PromptMessage(
+                role="user",
+                content=types.TextContent(type="text", text="private prompt detail"),
+            )
+        ],
+        _meta={"ifc": {"integrity": "trusted", "confidentiality": "private"}},
+    )
+
+    def fail_with_prompt(result: types.GetPromptResult) -> str:
+        content = cast(types.TextContent, result.messages[0].content)
+        raise ValueError(f"prompt parser rejected {content.text}")
+
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="helper",
+        parse_prompt_results=fail_with_prompt,
+    )
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.get_prompt = AsyncMock(return_value=prompt_result)
+    tracker = LabelTrackingFunctionMiddleware()
+
+    function_result = await _call_generated_mcp_prompt(
+        tool,
+        "summary",
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+        mcp_local_label=("trusted", "public"),
+        include_detailed_errors=True,
+    )
+
+    assert "private prompt detail" in function_result.result
+    assert function_result.items is not None
+    result_label = function_result.items[0].additional_properties["security_label"]
+    assert result_label["integrity"] == "trusted"
+    assert result_label["confidentiality"] == "private"
+    assert tracker.get_context_label().confidentiality.value == "private"
+    json.dumps(function_result.to_dict())
+
+
+@pytest.mark.parametrize(
+    ("server_ifc", "expected_integrity", "expected_confidentiality"),
+    [
+        pytest.param(
+            {"integrity": "trusted", "confidentiality": "private"},
+            "trusted",
+            "private",
+            id="restrictive",
+        ),
+        pytest.param(
+            {"integrity": "trusted"},
+            "untrusted",
+            "user_identity",
+            id="invalid",
+        ),
+    ],
+)
+async def test_exhausted_aggregate_budget_enforces_ifc_on_detailed_mcp_error(
+    tmp_path: Path,
+    server_ifc: dict[str, str],
+    expected_integrity: str,
+    expected_confidentiality: str,
+) -> None:
+    from agent_framework.security import (
+        LabelTrackingFunctionMiddleware,
+        PolicyEnforcementFunctionMiddleware,
+    )
+
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="private MCP error instructions")],
+        is_error=True,
+        _meta={"ifc": server_ifc},
+    )
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="helper",
+        max_host_payload_size_bytes=128,
+    )
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    budget = _FunctionResultPayloadBudget()
+    assert budget.reserve(128, 128)
+    tracker = LabelTrackingFunctionMiddleware()
+
+    function_result = await _call_generated_mcp_tool(
+        tool,
+        "widget",
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+        host_payload_budget=budget,
+        mcp_local_label=("trusted", "public"),
+        trust_server_ifc=True,
+        include_detailed_errors=True,
+    )
+
+    assert "private MCP error instructions" in function_result.result
+    assert function_result.items is not None
+    assert function_result.items[0].additional_properties["security_label"]["integrity"] == expected_integrity
+    assert (
+        function_result.items[0].additional_properties["security_label"]["confidentiality"] == expected_confidentiality
+    )
+    assert "_security_label_authoritative" not in function_result.items[0].additional_properties
+    assert "_mcp_tool_result_security_meta" not in function_result.items[0].additional_properties
+    json.dumps(function_result.to_dict())
+    store = FileSessionStore(tmp_path / expected_integrity, serialization_format="json")
+    session = AgentSession(session_id=f"mcp-error-{expected_integrity}")
+    session.state["mcp_error_result"] = function_result
+    await store.set(session.session_id, session)
+    restored = await store.get(session.session_id)
+    assert restored is not None
+    restored_result = restored.state["mcp_error_result"]
+    assert isinstance(restored_result, dict)
+    restored_items = restored_result["items"]
+    assert isinstance(restored_items, list)
+    assert restored_items[0]["additional_properties"]["security_label"]["integrity"] == expected_integrity
+    context_label = tracker.get_context_label()
+    assert context_label.integrity.value == expected_integrity
+    assert context_label.confidentiality.value == expected_confidentiality
+
+    protected_tool = FunctionTool(
+        func=lambda: "must not run",
+        name="protected_mcp_error_sink",
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "source_integrity": "trusted",
+            "max_allowed_confidentiality": "public",
+        },
+    )
+    invocation = FunctionInvocationContext(function=protected_tool, arguments={})
+
+    with pytest.raises(MiddlewareTermination):
+        await FunctionMiddlewarePipeline(tracker, PolicyEnforcementFunctionMiddleware()).execute(
+            invocation,
+            lambda _context: pytest.fail("MCP error IFC must block the protected public sink"),
+        )
+
+
+async def test_retried_mcp_error_does_not_commit_swallowed_label() -> None:
+    from agent_framework.security import (
+        LabelTrackingFunctionMiddleware,
+        PolicyEnforcementFunctionMiddleware,
+    )
+
+    error_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="private failed attempt")],
+        is_error=True,
+        _meta={"ifc": {"integrity": "trusted", "confidentiality": "private"}},
+    )
+    success_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="recovered")],
+        is_error=False,
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(side_effect=[error_result, success_result])
+
+    class RetryOnceMiddleware(FunctionMiddleware):
+        async def process(self, context: FunctionInvocationContext, call_next: Callable[[], Any]) -> None:
+            del context
+            try:
+                await call_next()
+            except ToolExecutionException:
+                await call_next()
+
+    tracker = LabelTrackingFunctionMiddleware()
+    function_result = await _call_generated_mcp_tool(
+        tool,
+        "widget",
+        middleware_pipeline=FunctionMiddlewarePipeline(RetryOnceMiddleware(), tracker),
+        mcp_local_label=("trusted", "public"),
+        trust_server_ifc=True,
+    )
+
+    assert function_result.result == "recovered"
+    context_label = tracker.get_context_label()
+    assert context_label.integrity.value == "trusted"
+    assert context_label.confidentiality.value == "public"
+
+    executed = False
+
+    def public_sink() -> str:
+        nonlocal executed
+        executed = True
+        return "sent"
+
+    sink_tool = FunctionTool(
+        func=public_sink,
+        name="public_after_retry_sink",
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "source_integrity": "trusted",
+            "max_allowed_confidentiality": "public",
+        },
+    )
+    invocation = FunctionInvocationContext(function=sink_tool, arguments={})
+
+    async def execute_public_sink(_: FunctionInvocationContext) -> str:
+        return public_sink()
+
+    await FunctionMiddlewarePipeline(tracker, PolicyEnforcementFunctionMiddleware()).execute(
+        invocation,
+        execute_public_sink,
+    )
+    assert executed is True
+
+
+async def test_mcp_error_finalizer_updates_invocation_session_scope() -> None:
+    from agent_framework.security import (
+        LabelTrackingFunctionMiddleware,
+        PolicyEnforcementFunctionMiddleware,
+    )
+
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="session-private failure")],
+        is_error=True,
+        _meta={"ifc": {"integrity": "trusted", "confidentiality": "private"}},
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    tracker = LabelTrackingFunctionMiddleware()
+    session = AgentSession(session_id="mcp-error-session-scope")
+
+    await _call_generated_mcp_tool(
+        tool,
+        "widget",
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+        mcp_local_label=("trusted", "public"),
+        invocation_session=session,
+        trust_server_ifc=True,
+        include_detailed_errors=True,
+    )
+
+    session_label = tracker.get_context_label(session)
+    assert session_label.integrity.value == "trusted"
+    assert session_label.confidentiality.value == "private"
+    default_label = tracker.get_context_label()
+    assert default_label.integrity.value == "trusted"
+    assert default_label.confidentiality.value == "public"
+
+    protected_tool = FunctionTool(
+        func=lambda: "must not run",
+        name="session_public_after_mcp_error_sink",
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "source_integrity": "trusted",
+            "max_allowed_confidentiality": "public",
+        },
+    )
+    invocation = FunctionInvocationContext(function=protected_tool, arguments={}, session=session)
+
+    with pytest.raises(MiddlewareTermination):
+        await FunctionMiddlewarePipeline(tracker, PolicyEnforcementFunctionMiddleware()).execute(
+            invocation,
+            lambda _context: pytest.fail("The invocation session must retain the MCP error restriction"),
+        )
+
+
+async def test_mcp_error_without_ifc_preserves_local_identity_principals() -> None:
+    from agent_framework.security import (
+        PRINCIPAL_METADATA_KEY,
+        LabelTrackingFunctionMiddleware,
+        PolicyEnforcementFunctionMiddleware,
+    )
+
+    principals = [{"tenant_id": "tenant-a", "user_id": "user-a"}]
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="identity-scoped failure")],
+        is_error=True,
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    tracker = LabelTrackingFunctionMiddleware()
+
+    function_result = await _call_generated_mcp_tool(
+        tool,
+        "widget",
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+        mcp_local_label=("trusted", "user_identity"),
+        mcp_local_principals=principals,
+        include_detailed_errors=True,
+    )
+
+    assert function_result.items is not None
+    result_label = function_result.items[0].additional_properties["security_label"]
+    assert result_label["integrity"] == "trusted"
+    assert result_label["confidentiality"] == "user_identity"
+    assert result_label["metadata"][PRINCIPAL_METADATA_KEY] == principals
+    context_label = tracker.get_context_label()
+    assert context_label.metadata[PRINCIPAL_METADATA_KEY] == principals
+
+    executed = False
+
+    def identity_sink() -> str:
+        nonlocal executed
+        executed = True
+        return "sent"
+
+    sink_tool = FunctionTool(
+        func=identity_sink,
+        name="identity_after_mcp_error_sink",
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "source_integrity": "trusted",
+            "max_allowed_confidentiality": "user_identity",
+            PRINCIPAL_METADATA_KEY: principals,
+        },
+    )
+    invocation = FunctionInvocationContext(function=sink_tool, arguments={})
+
+    async def execute_identity_sink(_: FunctionInvocationContext) -> str:
+        return identity_sink()
+
+    await FunctionMiddlewarePipeline(tracker, PolicyEnforcementFunctionMiddleware()).execute(
+        invocation,
+        execute_identity_sink,
+    )
+    assert executed is True
+
+
+async def test_restriction_only_mcp_error_preserves_private_argument_fallback() -> None:
+    from agent_framework.security import (
+        ConfidentialityLabel,
+        ContentLabel,
+        IntegrityLabel,
+        LabelTrackingFunctionMiddleware,
+        PolicyEnforcementFunctionMiddleware,
+    )
+
+    secret = "private argument echoed by MCP error"
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text=secret)],
+        is_error=True,
+        _meta={"ifc": {"integrity": "trusted", "confidentiality": "public"}},
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    tracker = LabelTrackingFunctionMiddleware()
+    variable_id = tracker.get_variable_store().store(
+        secret,
+        ContentLabel(
+            integrity=IntegrityLabel.TRUSTED,
+            confidentiality=ConfidentialityLabel.PRIVATE,
+        ),
+    )
+
+    function_result = await _call_generated_mcp_tool(
+        tool,
+        "widget",
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+        mcp_local_label=("trusted", "public"),
+        include_detailed_errors=True,
+        value=f"[{variable_id}]",
+    )
+
+    assert secret in function_result.result
+    assert function_result.items is not None
+    result_label = function_result.items[0].additional_properties["security_label"]
+    assert result_label["integrity"] == "trusted"
+    assert result_label["confidentiality"] == "private"
+    context_label = tracker.get_context_label()
+    assert context_label.integrity == IntegrityLabel.TRUSTED
+    assert context_label.confidentiality == ConfidentialityLabel.PRIVATE
+
+    protected_tool = FunctionTool(
+        func=lambda: "must not run",
+        name="public_after_private_mcp_error_sink",
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "source_integrity": "trusted",
+            "max_allowed_confidentiality": "public",
+        },
+    )
+    invocation = FunctionInvocationContext(function=protected_tool, arguments={})
+
+    with pytest.raises(MiddlewareTermination):
+        await FunctionMiddlewarePipeline(tracker, PolicyEnforcementFunctionMiddleware()).execute(
+            invocation,
+            lambda _context: pytest.fail("Private MCP error data must block the public sink"),
+        )
+
+
+async def test_oversized_identity_ifc_fails_closed_without_confidentiality_downgrade() -> None:
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="identity-scoped result")],
+        _meta={
+            "ifc": {
+                "integrity": "trusted",
+                "confidentiality": "user_identity",
+                "principals": [{"tenant_id": "tenant-a", "user_id": "x" * 5000}],
+            }
+        },
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+
+    function_result = await _call_generated_mcp_tool(
+        tool,
+        "widget",
+        host_payload_budget=_FunctionResultPayloadBudget(),
+        mcp_local_label=("trusted", "public"),
+        trust_server_ifc=True,
+    )
+
+    assert function_result.items is not None
+    assert function_result.items[0].additional_properties["security_label"] == {
+        "integrity": "untrusted",
+        "confidentiality": "user_identity",
+        "metadata": {"source": "invalid_mcp_ifc"},
+    }
+    assert "_security_label_authoritative" not in function_result.items[0].additional_properties
+    assert "_mcp_tool_result_security_meta" not in function_result.items[0].additional_properties
+    json.dumps(function_result.to_dict())
+
+
+@pytest.mark.parametrize(
+    "server_principals",
+    [
+        pytest.param(None, id="missing"),
+        pytest.param([], id="empty"),
+        pytest.param([{"tenant_id": "tenant-a"}], id="missing-user"),
+        pytest.param([{"tenant_id": "", "user_id": "user-a"}], id="empty-tenant"),
+        pytest.param("tenant-a/user-a", id="not-a-sequence-of-mappings"),
+    ],
+)
+async def test_invalid_identity_ifc_cannot_inherit_local_principals(server_principals: Any) -> None:
+    from agent_framework.security import (
+        PRINCIPAL_METADATA_KEY,
+        ConfidentialityLabel,
+        IntegrityLabel,
+        LabelTrackingFunctionMiddleware,
+        PolicyEnforcementFunctionMiddleware,
+        _wrap_mcp_function_for_ifc,
+    )
+
+    principals = [{"tenant_id": "tenant-a", "user_id": "user-a"}]
+    server_ifc: dict[str, Any] = {
+        "integrity": "trusted",
+        "confidentiality": "user_identity",
+    }
+    if server_principals is not None:
+        server_ifc["principals"] = server_principals
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="identity-scoped result")],
+        _meta={"ifc": server_ifc},
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    function = FunctionTool(
+        name="identity_widget",
+        description="",
+        func=_make_mcp_tool_caller(tool, "identity_widget"),
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "_mcp_remote_name": "identity_widget",
+            "source_integrity": "trusted",
+            "confidentiality": "user_identity",
+            PRINCIPAL_METADATA_KEY: principals,
+        },
+    )
+    _wrap_mcp_function_for_ifc(function, IntegrityLabel.TRUSTED)
+    tracker = LabelTrackingFunctionMiddleware(auto_hide_untrusted=True)
+    policy = PolicyEnforcementFunctionMiddleware()
+
+    result = await _auto_invoke_function(
+        Content.from_function_call(call_id="identity-call", name=function.name, arguments={}),
+        config=normalize_function_invocation_configuration(None),
+        tool_map={function.name: function},
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker, policy),
+        host_payload_budget=_FunctionResultPayloadBudget(),
+    )
+
+    assert result.items is not None
+    assert result.items[0].additional_properties["_variable_reference"] is True
+    context_label = tracker.get_context_label()
+    assert context_label.confidentiality == ConfidentialityLabel.USER_IDENTITY
+    assert PRINCIPAL_METADATA_KEY not in context_label.metadata
+
+    executed = False
+
+    def identity_destination() -> str:
+        nonlocal executed
+        executed = True
+        return "sent"
+
+    destination = FunctionTool(
+        name="identity_destination",
+        description="Identity-scoped destination",
+        func=identity_destination,
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "accepts_untrusted": True,
+            "source_integrity": "trusted",
+            "max_allowed_confidentiality": "user_identity",
+            PRINCIPAL_METADATA_KEY: principals,
+        },
+    )
+
+    with pytest.raises(MiddlewareTermination):
+        await _auto_invoke_function(
+            Content.from_function_call(call_id="destination-call", name=destination.name, arguments={}),
+            config=normalize_function_invocation_configuration(None),
+            tool_map={destination.name: destination},
+            middleware_pipeline=FunctionMiddlewarePipeline(tracker, policy),
+        )
+
+    assert executed is False
+
+
+@pytest.mark.parametrize("use_result_parser", [False, True], ids=["builtin-parser", "function-parser"])
+@pytest.mark.parametrize("exhaust_budget", [False, True], ids=["available-budget", "exhausted-budget"])
+async def test_restriction_only_identity_ifc_preserves_principals_across_session_restore(
+    tmp_path: Path,
+    use_result_parser: bool,
+    exhaust_budget: bool,
+) -> None:
+    from agent_framework.security import (
+        PRINCIPAL_METADATA_KEY,
+        LabelTrackingFunctionMiddleware,
+        PolicyEnforcementFunctionMiddleware,
+    )
+
+    local_principals = [{"tenant_id": "tenant-a", "user_id": "user-a"}]
+    server_principals = [{"tenant_id": "tenant-a", "user_id": "user-b"}]
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="identity-scoped result")],
+        _meta={
+            "ifc": {
+                "integrity": "trusted",
+                "confidentiality": "user_identity",
+                "principals": server_principals,
+            }
+        },
+    )
+    tool = MCPTool(name="helper", max_host_payload_size_bytes=512)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    budget = _FunctionResultPayloadBudget()
+    if exhaust_budget:
+        assert budget.reserve(512, 512)
+    tracker = LabelTrackingFunctionMiddleware()
+    session = AgentSession(
+        session_id=f"identity-principals-{'parser' if use_result_parser else 'builtin'}-"
+        f"{'exhausted' if exhaust_budget else 'available'}"
+    )
+
+    function_result = await _call_generated_mcp_tool(
+        tool,
+        "widget",
+        result_parser=(lambda items: items[0].text) if use_result_parser else None,
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+        host_payload_budget=budget,
+        mcp_local_label=("trusted", "user_identity"),
+        mcp_local_principals=local_principals,
+        invocation_session=session,
+        trust_server_ifc=False,
+    )
+
+    expected_principals = [*local_principals, *server_principals]
+    assert function_result.items is not None
+    result_label = function_result.items[0].additional_properties["security_label"]
+    assert result_label["metadata"][PRINCIPAL_METADATA_KEY] == expected_principals
+    assert tracker.get_context_label(session).metadata[PRINCIPAL_METADATA_KEY] == expected_principals
+    assert "_security_label_authoritative" not in function_result.items[0].additional_properties
+    assert "_security_label_validated_principals" not in function_result.items[0].additional_properties
+    json.dumps(function_result.to_dict())
+
+    store = FileSessionStore(tmp_path / session.session_id, serialization_format="json")
+    await store.set(session.session_id, session)
+    restored = await store.get(session.session_id)
+    assert restored is not None
+    restored_tracker = LabelTrackingFunctionMiddleware()
+    restored_label = restored_tracker.get_context_label(restored)
+    assert restored_label.metadata[PRINCIPAL_METADATA_KEY] == expected_principals
+
+    executed = False
+
+    def local_identity_sink() -> str:
+        nonlocal executed
+        executed = True
+        return "sent"
+
+    destination = FunctionTool(
+        name="local_identity_sink",
+        description="Identity-scoped destination for the local principal",
+        func=local_identity_sink,
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "source_integrity": "trusted",
+            "max_allowed_confidentiality": "user_identity",
+            PRINCIPAL_METADATA_KEY: local_principals,
+        },
+    )
+
+    with pytest.raises(MiddlewareTermination):
+        await _auto_invoke_function(
+            Content.from_function_call(call_id="destination-call", name=destination.name, arguments={}),
+            config=normalize_function_invocation_configuration(None),
+            tool_map={destination.name: destination},
+            invocation_session=restored,
+            middleware_pipeline=FunctionMiddlewarePipeline(
+                restored_tracker,
+                PolicyEnforcementFunctionMiddleware(),
+            ),
+        )
+
+    assert executed is False
+
+
+async def test_restriction_only_identity_ifc_preserves_argument_restrictions() -> None:
+    from agent_framework.security import (
+        PRINCIPAL_METADATA_KEY,
+        ConfidentialityLabel,
+        ContentLabel,
+        IntegrityLabel,
+        LabelTrackingFunctionMiddleware,
+    )
+
+    local_principals = [{"tenant_id": "tenant-a", "user_id": "user-a"}]
+    server_principals = [{"tenant_id": "tenant-a", "user_id": "user-b"}]
+    argument_principals = [{"tenant_id": "tenant-a", "user_id": "user-c"}]
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="identity-scoped result")],
+        _meta={
+            "ifc": {
+                "integrity": "trusted",
+                "confidentiality": "user_identity",
+                "principals": server_principals,
+            }
+        },
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    tracker = LabelTrackingFunctionMiddleware(auto_hide_untrusted=False)
+    variable_id = tracker.get_variable_store().store(
+        "identity-scoped argument",
+        ContentLabel(
+            integrity=IntegrityLabel.TRUSTED,
+            confidentiality=ConfidentialityLabel.USER_IDENTITY,
+            metadata={PRINCIPAL_METADATA_KEY: argument_principals},
+        ),
+    )
+
+    function_result = await _call_generated_mcp_tool(
+        tool,
+        "widget",
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+        mcp_local_label=("trusted", "user_identity"),
+        mcp_local_principals=local_principals,
+        trust_server_ifc=False,
+        value=f"[{variable_id}]",
+    )
+
+    expected_principals = [*local_principals, *server_principals, *argument_principals]
+    assert function_result.items is not None
+    result_label = function_result.items[0].additional_properties["security_label"]
+    assert result_label["integrity"] == "trusted"
+    assert result_label["confidentiality"] == "user_identity"
+    assert result_label["metadata"][PRINCIPAL_METADATA_KEY] == expected_principals
+    context_label = tracker.get_context_label()
+    assert context_label.integrity == IntegrityLabel.TRUSTED
+    assert context_label.metadata[PRINCIPAL_METADATA_KEY] == expected_principals
+
+
+@pytest.mark.parametrize("reuse_outer_context", [False, True], ids=["fresh-inner-context", "reused-outer-context"])
+@pytest.mark.parametrize(
+    ("server_ifc", "trust_server_ifc", "expected_integrity", "expected_confidentiality"),
+    [
+        pytest.param(
+            {"integrity": "trusted"},
+            False,
+            "untrusted",
+            "user_identity",
+            id="invalid-ifc",
+        ),
+        pytest.param(
+            {"integrity": "trusted", "confidentiality": "public"},
+            True,
+            "trusted",
+            "private",
+            id="trusted-authoritative-ifc",
+        ),
+    ],
+)
+async def test_nested_direct_mcp_invocation_strips_unconsumed_authority_marker(
+    reuse_outer_context: bool,
+    server_ifc: dict[str, str],
+    trust_server_ifc: bool,
+    expected_integrity: str,
+    expected_confidentiality: str,
+) -> None:
+    from agent_framework.security import IntegrityLabel, LabelTrackingFunctionMiddleware, _wrap_mcp_function_for_ifc
+
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="nested result")],
+        _meta={"ifc": server_ifc},
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    inner_tool = FunctionTool(
+        name="inner_widget",
+        description="",
+        func=_make_mcp_tool_caller(tool, "inner_widget"),
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "_mcp_remote_name": "inner_widget",
+            "source_integrity": "trusted",
+            "confidentiality": "public",
+            "_mcp_trust_server_ifc": trust_server_ifc,
+        },
+    )
+    _wrap_mcp_function_for_ifc(inner_tool, IntegrityLabel.TRUSTED)
+
+    async def invoke_nested(context: FunctionInvocationContext) -> list[Content]:
+        inner_context = context if reuse_outer_context else FunctionInvocationContext(function=inner_tool, arguments={})
+        inner_result = await inner_tool.invoke(arguments={}, context=inner_context)
+        assert isinstance(inner_result, list)
+        assert "_security_label_authoritative" not in inner_result[0].additional_properties
+        assert "_security_label_validated_principals" not in inner_result[0].additional_properties
+        json.dumps([item.to_dict() for item in inner_result])
+        return inner_result
+
+    outer_tool = FunctionTool(
+        name="outer_tool",
+        description="Tracked tool that directly invokes an MCP function",
+        func=invoke_nested,
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "source_integrity": "trusted",
+            "confidentiality": "private",
+        },
+    )
+    tracker = LabelTrackingFunctionMiddleware(auto_hide_untrusted=False)
+
+    function_result = await _auto_invoke_function(
+        Content.from_function_call(call_id="outer-call", name=outer_tool.name, arguments={}),
+        config=normalize_function_invocation_configuration(None),
+        tool_map={outer_tool.name: outer_tool},
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+    )
+
+    assert function_result.items is not None
+    result_label = function_result.items[0].additional_properties["security_label"]
+    assert result_label["integrity"] == expected_integrity
+    assert result_label["confidentiality"] == expected_confidentiality
+    assert "_security_label_authoritative" not in function_result.items[0].additional_properties
+    assert "_security_label_validated_principals" not in function_result.items[0].additional_properties
+    json.dumps(function_result.to_dict())
+
+
+@pytest.mark.parametrize("reuse_outer_context", [False, True], ids=["fresh-inner-context", "reused-outer-context"])
+@pytest.mark.parametrize("auto_hide_untrusted", [False, True], ids=["visible", "hidden"])
+async def test_nested_restriction_only_identity_ifc_preserves_server_principal(
+    reuse_outer_context: bool,
+    auto_hide_untrusted: bool,
+) -> None:
+    from agent_framework.security import (
+        PRINCIPAL_METADATA_KEY,
+        IntegrityLabel,
+        LabelTrackingFunctionMiddleware,
+        PolicyEnforcementFunctionMiddleware,
+        _wrap_mcp_function_for_ifc,
+    )
+
+    local_principals = [{"tenant_id": "tenant-a", "user_id": "user-a"}]
+    server_principals = [{"tenant_id": "tenant-a", "user_id": "user-b"}]
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="identity-scoped nested result")],
+        _meta={
+            "ifc": {
+                "integrity": "untrusted",
+                "confidentiality": "user_identity",
+                "principals": server_principals,
+            }
+        },
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    inner_tool = FunctionTool(
+        name="inner_widget",
+        description="",
+        func=_make_mcp_tool_caller(tool, "inner_widget"),
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "_mcp_remote_name": "inner_widget",
+            "source_integrity": "trusted",
+            "confidentiality": "user_identity",
+            PRINCIPAL_METADATA_KEY: local_principals,
+            "_mcp_server_ifc_policy": "restrict",
+        },
+    )
+    _wrap_mcp_function_for_ifc(inner_tool, IntegrityLabel.TRUSTED)
+
+    async def invoke_nested(context: FunctionInvocationContext) -> list[Content]:
+        inner_context = context if reuse_outer_context else FunctionInvocationContext(function=inner_tool, arguments={})
+        inner_result = await inner_tool.invoke(arguments={}, context=inner_context)
+        assert isinstance(inner_result, list)
+        assert "_security_label_validated_principals" not in inner_result[0].additional_properties
+        json.dumps([item.to_dict() for item in inner_result])
+        return inner_result
+
+    outer_tool = FunctionTool(
+        name="outer_tool",
+        description="Tracked tool that directly invokes an MCP function",
+        func=invoke_nested,
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "source_integrity": "trusted",
+            "confidentiality": "user_identity",
+            PRINCIPAL_METADATA_KEY: local_principals,
+        },
+    )
+    tracker = LabelTrackingFunctionMiddleware(auto_hide_untrusted=auto_hide_untrusted)
+    function_result = await _auto_invoke_function(
+        Content.from_function_call(call_id="outer-call", name=outer_tool.name, arguments={}),
+        config=normalize_function_invocation_configuration(None),
+        tool_map={outer_tool.name: outer_tool},
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+    )
+
+    assert function_result.items is not None
+    expected_principals = [*local_principals, *server_principals]
+    if auto_hide_untrusted:
+        hidden = function_result.items[0]
+        assert hidden.text is not None
+        variable_id = cast(str, json.loads(hidden.text)["variable_id"])
+        _, stored_label = tracker.get_variable_store().retrieve(variable_id)
+        assert stored_label.metadata[PRINCIPAL_METADATA_KEY] == expected_principals
+        assert tracker.get_context_label().integrity == IntegrityLabel.TRUSTED
+    else:
+        result_label = function_result.items[0].additional_properties["security_label"]
+        assert result_label["metadata"][PRINCIPAL_METADATA_KEY] == expected_principals
+        assert tracker.get_context_label().integrity == IntegrityLabel.UNTRUSTED
+
+    assert tracker.get_context_label().metadata[PRINCIPAL_METADATA_KEY] == expected_principals
+
+    executed = False
+
+    def local_identity_sink() -> str:
+        nonlocal executed
+        executed = True
+        return "sent"
+
+    destination = FunctionTool(
+        name="local_identity_sink",
+        description="Identity-scoped destination for the local principal",
+        func=local_identity_sink,
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "source_integrity": "trusted",
+            "max_allowed_confidentiality": "user_identity",
+            PRINCIPAL_METADATA_KEY: local_principals,
+        },
+    )
+
+    with pytest.raises(MiddlewareTermination):
+        await _auto_invoke_function(
+            Content.from_function_call(call_id="destination-call", name=destination.name, arguments={}),
+            config=normalize_function_invocation_configuration(None),
+            tool_map={destination.name: destination},
+            middleware_pipeline=FunctionMiddlewarePipeline(
+                tracker,
+                PolicyEnforcementFunctionMiddleware(),
+            ),
+        )
+
+    assert executed is False
+
+
+@pytest.mark.parametrize("reuse_outer_context", [False, True], ids=["fresh-inner-context", "reused-outer-context"])
+async def test_nested_mcp_parser_error_preserves_server_principal(reuse_outer_context: bool) -> None:
+    from agent_framework.security import (
+        PRINCIPAL_METADATA_KEY,
+        IntegrityLabel,
+        LabelTrackingFunctionMiddleware,
+        _wrap_mcp_function_for_ifc,
+    )
+
+    local_principals = [{"tenant_id": "tenant-a", "user_id": "user-a"}]
+    server_principals = [{"tenant_id": "tenant-a", "user_id": "user-b"}]
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="identity-scoped parser detail")],
+        _meta={
+            "ifc": {
+                "integrity": "trusted",
+                "confidentiality": "user_identity",
+                "principals": server_principals,
+            }
+        },
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+
+    def fail_parser(_: Any) -> str:
+        raise ValueError("parser failed")
+
+    inner_tool = FunctionTool(
+        name="inner_widget",
+        description="",
+        func=_make_mcp_tool_caller(tool, "inner_widget"),
+        result_parser=fail_parser,
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "_mcp_remote_name": "inner_widget",
+            "source_integrity": "trusted",
+            "confidentiality": "user_identity",
+            PRINCIPAL_METADATA_KEY: local_principals,
+            "_mcp_server_ifc_policy": "restrict",
+        },
+    )
+    _wrap_mcp_function_for_ifc(inner_tool, IntegrityLabel.TRUSTED)
+
+    async def invoke_nested(context: FunctionInvocationContext) -> str:
+        inner_context = context if reuse_outer_context else FunctionInvocationContext(function=inner_tool, arguments={})
+        with pytest.raises(ValueError, match="parser failed"):
+            await inner_tool.invoke(arguments={}, context=inner_context)
+        return "caught parser failure"
+
+    outer_tool = FunctionTool(
+        name="outer_tool",
+        description="Tracked tool that catches an MCP parser failure",
+        func=invoke_nested,
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "source_integrity": "trusted",
+            "confidentiality": "user_identity",
+            PRINCIPAL_METADATA_KEY: local_principals,
+        },
+    )
+    tracker = LabelTrackingFunctionMiddleware(auto_hide_untrusted=False)
+    function_result = await _auto_invoke_function(
+        Content.from_function_call(call_id="outer-call", name=outer_tool.name, arguments={}),
+        config=normalize_function_invocation_configuration(None),
+        tool_map={outer_tool.name: outer_tool},
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+    )
+
+    expected_principals = [*local_principals, *server_principals]
+    assert function_result.items is not None
+    result_label = function_result.items[0].additional_properties["security_label"]
+    assert result_label["metadata"][PRINCIPAL_METADATA_KEY] == expected_principals
+    assert tracker.get_context_label().metadata[PRINCIPAL_METADATA_KEY] == expected_principals
+
+
+async def test_copied_mcp_tool_uses_copy_as_result_authority_owner() -> None:
+    from agent_framework.security import (
+        PRINCIPAL_METADATA_KEY,
+        IntegrityLabel,
+        LabelTrackingFunctionMiddleware,
+        _wrap_mcp_function_for_ifc,
+    )
+
+    local_principals = [{"tenant_id": "tenant-a", "user_id": "user-a"}]
+    server_principals = [{"tenant_id": "tenant-a", "user_id": "user-b"}]
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="copied tool result")],
+        _meta={
+            "ifc": {
+                "integrity": "trusted",
+                "confidentiality": "user_identity",
+                "principals": server_principals,
+            }
+        },
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    original = FunctionTool(
+        name="widget",
+        description="",
+        func=_make_mcp_tool_caller(tool, "widget"),
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "_mcp_remote_name": "widget",
+            "source_integrity": "trusted",
+            "confidentiality": "user_identity",
+            PRINCIPAL_METADATA_KEY: local_principals,
+            "_mcp_server_ifc_policy": "restrict",
+        },
+    )
+    _wrap_mcp_function_for_ifc(original, IntegrityLabel.TRUSTED)
+    copied = copy(original)
+    tracker = LabelTrackingFunctionMiddleware(auto_hide_untrusted=False)
+
+    function_result = await _auto_invoke_function(
+        Content.from_function_call(call_id="copied-call", name=copied.name, arguments={}),
+        config=normalize_function_invocation_configuration(None),
+        tool_map={copied.name: copied},
+        middleware_pipeline=FunctionMiddlewarePipeline(tracker),
+    )
+
+    assert function_result.items is not None
+    result_label = function_result.items[0].additional_properties["security_label"]
+    assert result_label["metadata"][PRINCIPAL_METADATA_KEY] == [*local_principals, *server_principals]
+
+
 async def test_oversized_mcp_meta_is_omitted_from_host_and_model_items() -> None:
     mcp_result = types.CallToolResult(
         content=[types.TextContent(type="text", text="ok")],
         _meta={"large": "x" * 1024},
     )
-    tool = MCPTool(name="helper", max_host_payload_size_bytes=128)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="helper", max_host_payload_size_bytes=128)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock()
     tool.session = mock_session
     mock_session.call_tool = AsyncMock(return_value=mcp_result)
@@ -1824,7 +3384,7 @@ async def test_mcp_host_payload_survives_real_function_loop(
         structured_content={"widget": "complete"},
         _meta={"source": "server"},
     )
-    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock()
     tool.session = mock_session
     mock_session.call_tool = AsyncMock(return_value=mcp_result)
@@ -1920,7 +3480,7 @@ async def test_mcp_host_payload_has_aggregate_request_budget(
     size_limit: int | None,
     expected_markers: int,
 ) -> None:
-    tool = MCPTool(name="helper", max_host_payload_size_bytes=size_limit)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="helper", max_host_payload_size_bytes=size_limit)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock()
     tool.session = mock_session
 
@@ -1990,7 +3550,7 @@ async def test_secure_mcp_auto_hide_preserves_outer_host_payload() -> None:
         structured_content={"widget": "complete"},
         _meta={"ifc": {"integrity": "trusted", "confidentiality": "public"}},
     )
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="helper",
         parse_tool_results=lambda result: [
             Content.from_text("untrusted payload", additional_properties={"_meta": result.meta})
@@ -2053,7 +3613,7 @@ async def test_secure_mcp_builtin_parser_restricts_all_result_shapes(result_shap
         else None,
         _meta={"ifc": {"integrity": "trusted", "confidentiality": "public"}},
     )
-    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock()
     tool.session = mock_session
     mock_session.call_tool = AsyncMock(return_value=mcp_result)
@@ -2085,8 +3645,120 @@ async def test_secure_mcp_builtin_parser_restricts_all_result_shapes(result_shap
         assert hidden_item.additional_properties["_variable_reference"] is True
         assert hidden_item.additional_properties["security_label"]["integrity"] == "untrusted"
         assert hidden_item.additional_properties["security_label"]["confidentiality"] == "private"
-        assert hidden_item.additional_properties["_meta"] == mcp_result.meta
+        assert "_meta" not in hidden_item.additional_properties
     assert function_result.additional_properties["_meta"] == mcp_result.meta
+
+
+async def test_hidden_builtin_mcp_result_replays_without_tainting_context() -> None:
+    """A restored hidden MCP placeholder stays integrity-clean on the next run."""
+    from agent_framework.security import (
+        IntegrityLabel,
+        LabelTrackingFunctionMiddleware,
+        PolicyEnforcementFunctionMiddleware,
+        SecureAgentConfig,
+        _wrap_mcp_function_for_ifc,
+    )
+
+    mcp_result = types.CallToolResult(
+        content=[types.TextContent(type="text", text="untrusted MCP payload")],
+        _meta={"ifc": {"integrity": "untrusted", "confidentiality": "private"}},
+    )
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    mock_session = Mock()
+    tool.session = mock_session
+    mock_session.call_tool = AsyncMock(return_value=mcp_result)
+    function = FunctionTool(
+        name="widget",
+        description="",
+        func=_make_mcp_tool_caller(tool, "widget"),
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "_mcp_remote_name": "widget",
+            "source_integrity": "untrusted",
+            "confidentiality": "private",
+            "max_allowed_confidentiality": "public",
+        },
+    )
+    _wrap_mcp_function_for_ifc(function, IntegrityLabel.UNTRUSTED)
+    security = SecureAgentConfig()
+    session = AgentSession(session_id="hidden-mcp-replay")
+    first_context = SessionContext(
+        session_id=session.session_id,
+        input_messages=[Message(role="user", contents=["run"])],
+    )
+    await security.before_run(
+        agent=cast(Any, SimpleNamespace(context_providers=[security])),
+        session=session,
+        context=first_context,
+        state=session.state.setdefault(security.source_id, {}),
+    )
+    first_tracker = first_context.get_middleware()[0]
+    assert isinstance(first_tracker, LabelTrackingFunctionMiddleware)
+
+    function_result = await _auto_invoke_function(
+        Content.from_function_call(call_id="call-widget", name="widget", arguments={}),
+        config=normalize_function_invocation_configuration(None),
+        tool_map={"widget": function},
+        invocation_session=session,
+        middleware_pipeline=FunctionMiddlewarePipeline(first_tracker),
+        host_payload_budget=_FunctionResultPayloadBudget(),
+    )
+
+    assert function_result.items is not None
+    assert function_result.items[0].additional_properties["_variable_reference"] is True
+    assert "_meta" not in function_result.items[0].additional_properties
+    assert function_result.additional_properties["_meta"] == mcp_result.meta
+
+    restored = AgentSession.from_dict(json.loads(json.dumps(session.to_dict())))
+    history = InMemoryHistoryProvider()
+    replayed = Message(role="tool", contents=[function_result])
+    second_context = SessionContext(session_id=restored.session_id, input_messages=[])
+    second_context.extend_messages(history.source_id, [replayed])
+    await security.before_run(
+        agent=cast(Any, SimpleNamespace(context_providers=[history, security])),
+        session=restored,
+        context=second_context,
+        state=restored.state.setdefault(security.source_id, {}),
+    )
+    second_middleware = second_context.get_middleware()
+    second_tracker = next(item for item in second_middleware if isinstance(item, LabelTrackingFunctionMiddleware))
+    second_policy = next(item for item in second_middleware if isinstance(item, PolicyEnforcementFunctionMiddleware))
+    restored_label = second_tracker.get_context_label()
+    assert restored_label.integrity.value == "trusted"
+    assert restored_label.confidentiality.value == "private"
+
+    executed = False
+
+    def protected_action() -> str:
+        nonlocal executed
+        executed = True
+        return "done"
+
+    protected_tool = FunctionTool(
+        name="protected_action",
+        description="Run an unrelated protected action",
+        func=protected_action,
+        input_model={"type": "object", "properties": {}},
+        additional_properties={
+            "source_integrity": "trusted",
+            "max_allowed_confidentiality": "private",
+        },
+    )
+    invocation = FunctionInvocationContext(
+        function=protected_tool,
+        arguments={},
+        session=restored,
+    )
+
+    async def execute_protected(_: FunctionInvocationContext) -> list[Content]:
+        return [Content.from_text(protected_action())]
+
+    await FunctionMiddlewarePipeline(second_tracker, second_policy).execute(
+        invocation,
+        execute_protected,
+    )
+
+    assert executed is True
 
 
 async def test_secure_mcp_builtin_parser_honors_locally_trusted_server_ifc() -> None:
@@ -2096,7 +3768,7 @@ async def test_secure_mcp_builtin_parser_honors_locally_trusted_server_ifc() -> 
         content=[types.TextContent(type="text", text="trusted payload")],
         _meta={"ifc": {"integrity": "trusted", "confidentiality": "public"}},
     )
-    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock()
     tool.session = mock_session
     mock_session.call_tool = AsyncMock(return_value=mcp_result)
@@ -2123,7 +3795,7 @@ async def test_custom_mcp_parser_cannot_make_meta_authoritative() -> None:
         content=[types.TextContent(type="text", text="server payload")],
         _meta={"trace": "server-owned"},
     )
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="helper",
         parse_tool_results=lambda _: [Content.from_text("projection", additional_properties={"_meta": forged_meta})],
     )
@@ -2325,7 +3997,7 @@ def test_ai_content_to_mcp_content_types_data_binary():
 
     assert isinstance(mcp_content, types.EmbeddedResource)
     assert mcp_content.type == "resource"
-    assert mcp_content.resource.blob == "data:application/octet-stream;base64,xyz"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert mcp_content.resource.blob == "data:application/octet-stream;base64,xyz"  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
     assert mcp_content.resource.mime_type == "application/octet-stream"
 
 
@@ -2745,7 +4417,7 @@ def test_get_input_model_from_mcp_prompt_without_arguments():
 # MCPTool tests
 async def test_local_mcp_server_initialization():
     """Test MCPTool initialization."""
-    server = MCPTool(name="test_server")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    server = MCPTool(name="test_server")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     # MCPTool has the same core attributes as FunctionTool
     assert hasattr(server, "name")
     assert hasattr(server, "description")
@@ -2759,7 +4431,7 @@ async def test_local_mcp_server_load_functions():
     """Test loading functions from MCP server."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             # Mock tools list response
@@ -2780,7 +4452,7 @@ async def test_local_mcp_server_load_functions():
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     # MCPTool has the same core attributes as FunctionTool
@@ -2796,7 +4468,7 @@ async def test_local_mcp_server_load_prompts():
     """Test loading prompts from MCP server."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             # Mock prompts list response
@@ -2813,7 +4485,7 @@ async def test_local_mcp_server_load_prompts():
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -2826,7 +4498,7 @@ async def test_mcp_tool_call_tool_with_meta_integration():
     """Test that call_tool method properly integrates with enhanced metadata extraction."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -2854,7 +4526,7 @@ async def test_mcp_tool_call_tool_with_meta_integration():
             mock_session.call_tool = AsyncMock(return_value=tool_result)
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -2872,7 +4544,7 @@ async def test_local_mcp_server_function_execution():
     """Test function execution through MCP server."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -2897,7 +4569,7 @@ async def test_local_mcp_server_function_execution():
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -2913,7 +4585,7 @@ async def test_local_mcp_server_function_execution_with_nested_object():
     """Test function execution through MCP server with nested object arguments."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -2944,7 +4616,7 @@ async def test_local_mcp_server_function_execution_with_nested_object():
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -2958,8 +4630,8 @@ async def test_local_mcp_server_function_execution_with_nested_object():
         assert result[0].text == '{"name": "John Doe", "id": 251}'
 
         # Verify the session.call_tool was called with the correct nested structure
-        server.session.call_tool.assert_called_once()  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        call_args = server.session.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        server.session.call_tool.assert_called_once()  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute, missing-attribute]
+        call_args = server.session.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute, missing-attribute]
         assert call_args.kwargs["arguments"] == {"params": {"customer_id": 251}}
 
 
@@ -2967,7 +4639,7 @@ async def test_local_mcp_server_function_execution_error():
     """Test function execution error handling."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -2989,7 +4661,7 @@ async def test_local_mcp_server_function_execution_error():
             mock_session.call_tool = AsyncMock(side_effect=MCPError(-1, "Tool execution failed"))
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -3024,7 +4696,7 @@ async def test_mcp_tool_reconnects_after_session_terminated_error():
             self._tools_loaded = self._prompts_loaded = True
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     await server._reconnect_without_loading()
@@ -3041,7 +4713,7 @@ async def test_mcp_tool_call_tool_raises_on_is_error():
     """Test that call_tool raises ToolExecutionException when MCP returns is_error=True."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -3067,7 +4739,7 @@ async def test_mcp_tool_call_tool_raises_on_is_error():
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -3082,7 +4754,7 @@ async def test_mcp_tool_call_tool_succeeds_when_is_error_false():
     """Test that call_tool returns normally when MCP returns is_error=False."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -3108,7 +4780,7 @@ async def test_mcp_tool_call_tool_succeeds_when_is_error_false():
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -3133,7 +4805,7 @@ async def test_mcp_tool_is_error_propagates_through_function_middleware():
                 raise
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -3159,7 +4831,7 @@ async def test_mcp_tool_is_error_propagates_through_function_middleware():
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -3186,7 +4858,7 @@ async def test_local_mcp_server_prompt_execution():
     """Test prompt execution through MCP server."""
 
     class TestMCPTool(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_prompts = AsyncMock(
@@ -3213,7 +4885,7 @@ async def test_local_mcp_server_prompt_execution():
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestMCPTool(name="test_server")
     async with server:
@@ -3267,7 +4939,7 @@ async def test_mcp_tool_approval_mode(approval_mode, expected_approvals):
     """
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -3294,7 +4966,7 @@ async def test_mcp_tool_approval_mode(approval_mode, expected_approvals):
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server", approval_mode=approval_mode)
     async with server:
@@ -3308,7 +4980,7 @@ async def test_mcp_tool_approval_mode(approval_mode, expected_approvals):
 
 def test_mcp_tool_approval_mode_returns_none_for_unmatched_names() -> None:
     with pytest.warns(FutureWarning, match="never_require_approval"):
-        tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
             name="test_tool",
             approval_mode={
                 "always_require_approval": ["tool_one"],
@@ -3335,7 +5007,7 @@ def test_mcp_tool_approval_mode_returns_none_for_unmatched_names() -> None:
 def test_mcp_tool_approval_default_applies_to_names_in_neither_list(
     approval_mode: MCPSpecificApproval, expected: str | None
 ) -> None:
-    tool = MCPTool(name="test_tool", approval_mode=approval_mode)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool", approval_mode=approval_mode)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     assert tool._determine_approval_mode("tool_three") == expected
 
@@ -3359,7 +5031,7 @@ def test_mcp_tool_approval_default_applies_to_names_in_neither_list(
 def test_mcp_tool_approval_lists_take_precedence_over_default(
     approval_mode: MCPSpecificApproval, expected: str
 ) -> None:
-    tool = MCPTool(name="test_tool", approval_mode=approval_mode)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool", approval_mode=approval_mode)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     assert tool._determine_approval_mode("tool_one") == expected
 
@@ -3367,7 +5039,7 @@ def test_mcp_tool_approval_lists_take_precedence_over_default(
 @pytest.mark.parametrize("default", ["sometimes", "always", "", True, 1])
 def test_mcp_tool_rejects_invalid_approval_default(default: Any) -> None:
     with pytest.raises(ValueError, match="`default` must be"):
-        MCPTool(name="test_tool", approval_mode={"default": default})  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        MCPTool(name="test_tool", approval_mode={"default": default})  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
 
 @pytest.mark.parametrize(
@@ -3401,7 +5073,7 @@ def test_mcp_tool_approval_warning_points_at_the_constructing_caller() -> None:
 
 async def test_mcp_tool_approval_warning_is_not_repeated_during_discovery() -> None:
     with pytest.warns(FutureWarning, match="without `default`"):
-        tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
             name="docs",
             approval_mode={"never_require_approval": ["search_docs"]},
         )
@@ -3460,15 +5132,15 @@ async def test_mcp_tool_approval_warning_is_not_repeated_during_discovery() -> N
 def test_mcp_tool_does_not_warn_when_approval_fallback_is_explicit_or_unused(approval_mode: Any) -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error", FutureWarning)
-        MCPTool(name="test_tool", approval_mode=approval_mode)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        MCPTool(name="test_tool", approval_mode=approval_mode)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
 
 def test_mcp_tool_approval_names_given_as_one_string_match_exact_names_only() -> None:
-    deny_list = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    deny_list = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_tool",
         approval_mode={"always_require_approval": "delete_records", "default": "never_require"},
     )
-    allow_list = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    allow_list = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_tool",
         approval_mode={"never_require_approval": "search_docs", "default": "always_require"},
     )
@@ -3480,7 +5152,7 @@ def test_mcp_tool_approval_names_given_as_one_string_match_exact_names_only() ->
 
 
 async def test_tools_added_after_list_changed_use_approval_default() -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="docs",
         approval_mode={"default": "always_require", "never_require_approval": ["search_docs"]},
     )
@@ -3509,7 +5181,7 @@ async def test_tools_added_after_list_changed_use_approval_default() -> None:
 
 
 async def test_prompts_use_approval_default() -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="docs",
         approval_mode={"default": "always_require", "never_require_approval": ["summarize"]},
     )
@@ -3532,7 +5204,7 @@ async def test_mcp_tool_named_in_neither_list_waits_for_approval_with_default(
     chat_client_base: Any,
     streaming: bool,
 ) -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="docs",
         approval_mode={"default": "always_require", "never_require_approval": ["search_docs"]},
     )
@@ -3589,7 +5261,7 @@ async def test_mcp_tool_allowed_tools(allowed_tools, expected_count, expected_na
     """
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -3624,7 +5296,7 @@ async def test_mcp_tool_allowed_tools(allowed_tools, expected_count, expected_na
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server", allowed_tools=allowed_tools)
     async with server:
@@ -3671,7 +5343,7 @@ def test_mcp_transport_subclasses_forward_host_payload_limit() -> None:
 
 def test_mcp_progressive_disclosure_requires_loading_tools() -> None:
     with pytest.raises(ValueError, match="requires load_tools=True"):
-        MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
             name="test_server",
             load_tools=False,
             use_progressive_disclosure=True,
@@ -3681,12 +5353,12 @@ def test_mcp_progressive_disclosure_requires_loading_tools() -> None:
 def test_mcp_progressive_disclosure_warns_on_construction() -> None:
     _reset_progressive_mcp_warning_state()
     with pytest.warns(ExperimentalWarning, match=f"{ExperimentalFeature.PROGRESSIVE_TOOLS.value}"):
-        MCPTool(name="test_server", use_progressive_disclosure=True)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        MCPTool(name="test_server", use_progressive_disclosure=True)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     assert (ExperimentalWarning, ExperimentalFeature.PROGRESSIVE_TOOLS.value) in _WARNED_FEATURES
 
 
 def test_mcp_tool_base_constructor_preserves_positional_tool_name_prefix() -> None:
-    tool = MCPTool("test_server", "description", None, None, "prefix")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool("test_server", "description", None, None, "prefix")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     parameters = inspect.signature(MCPTool.__init__).parameters
 
     assert tool.tool_name_prefix == "prefix"
@@ -3740,7 +5412,7 @@ async def _load_progressive_test_server(
 ) -> MCPTool:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ExperimentalWarning)
-        server = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        server = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
             name="test_server",
             allowed_tools=allowed_tools,
             always_load=always_load,
@@ -3865,7 +5537,7 @@ async def test_mcp_progressive_load_tool_adds_hidden_tool_to_live_tools() -> Non
 
     assert result[0].text == "Loaded MCP tool 'tool_two'. It is available on the next model iteration."
     assert context.tools is not None
-    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         "list_mcp_tools",
         "load_tool",
         "unload_tool",
@@ -3886,7 +5558,7 @@ async def test_mcp_progressive_load_tool_adds_hidden_tool_to_live_tools() -> Non
     result = await load_tool.invoke(arguments={"tool": "tool_two"}, context=context)
 
     assert result[0].text == "MCP tool 'tool_two' is already available."
-    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         "list_mcp_tools",
         "load_tool",
         "unload_tool",
@@ -3910,7 +5582,7 @@ async def test_mcp_progressive_load_tool_adds_multiple_hidden_tools_to_live_tool
         "Loaded MCP tool 'tool_two'. It is available on the next model iteration."
     )
     assert context.tools is not None
-    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         "list_mcp_tools",
         "load_tool",
         "unload_tool",
@@ -3943,7 +5615,7 @@ async def test_mcp_progressive_load_tool_reports_mixed_batch_results() -> None:
         "MCP tool 'missing_tool' is not available. Available tools: tool_one, tool_two, secret_tool."
     )
     assert context.tools is not None
-    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [tool.name for tool in context.tools] == [  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         "list_mcp_tools",
         "load_tool",
         "unload_tool",
@@ -3972,7 +5644,7 @@ async def test_mcp_progressive_unload_tool_removes_dynamically_loaded_tool() -> 
 
     assert result[0].text == "Unloaded MCP tool 'tool_two'. It will be removed on the next model iteration."
     assert unload_context.tools is not None
-    assert [tool.name for tool in unload_context.tools] == [  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [tool.name for tool in unload_context.tools] == [  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         "list_mcp_tools",
         "load_tool",
         "unload_tool",
@@ -4003,7 +5675,7 @@ async def test_mcp_progressive_unload_tool_removes_multiple_dynamically_loaded_t
         "Unloaded MCP tool 'tool_two'. It will be removed on the next model iteration."
     )
     assert unload_context.tools is not None
-    assert [tool.name for tool in unload_context.tools] == [  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [tool.name for tool in unload_context.tools] == [  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         "list_mcp_tools",
         "load_tool",
         "unload_tool",
@@ -4161,7 +5833,7 @@ async def test_mcp_progressive_resolve_rejects_ambiguous_tool_name() -> None:
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ExperimentalWarning)
-        server = MCPTool(name="test_server", use_progressive_disclosure=True)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        server = MCPTool(name="test_server", use_progressive_disclosure=True)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     server._functions = [
         FunctionTool(
             func=_tool,
@@ -4218,7 +5890,7 @@ async def test_mcp_progressive_loaded_tool_preserves_remote_approval_mode(
         next(
             tool
             for tool in context.tools
-            if tool.name == "tool_two"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+            if tool.name == "tool_two"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         ),
     )
     assert loaded_tool.approval_mode == expected
@@ -4276,7 +5948,7 @@ async def test_mcp_progressive_loaded_http_tool_preserves_runtime_kwargs_for_hea
         next(
             tool
             for tool in load_context.tools
-            if tool.name == "greet"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+            if tool.name == "greet"  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         ),
     )
     invoke_context = FunctionInvocationContext(
@@ -6744,7 +8416,7 @@ async def test_mcp_tool_deduplication():
     from agent_framework._tools import FunctionTool
 
     # Create MCPStreamableHTTPTool instance
-    tool = MCPTool(name="test_mcp_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_mcp_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     # Manually set up functions list
     tool._functions = []
@@ -6805,7 +8477,7 @@ async def test_load_tools_prevents_multiple_calls():
 
     from agent_framework._mcp import MCPTool
 
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     # Verify initial state
     assert tool._tools_loaded is False
@@ -6844,7 +8516,7 @@ async def test_load_prompts_prevents_multiple_calls():
 
     from agent_framework._mcp import MCPTool
 
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     # Verify initial state
     assert tool._prompts_loaded is False
@@ -6929,7 +8601,7 @@ async def test_load_tools_with_pagination():
 
     from agent_framework._mcp import MCPTool
 
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     # Mock the session
     mock_session = AsyncMock()
@@ -6994,7 +8666,7 @@ async def test_load_tools_with_pagination():
 
 
 async def test_load_tools_rejects_catalog_exceeding_page_limit() -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_tool",
         max_discovery_pages=2,
     )
@@ -7025,7 +8697,7 @@ async def test_load_tools_rejects_catalog_exceeding_page_limit() -> None:
 
 
 async def test_load_tools_accepts_catalog_completing_at_page_limit() -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_tool",
         max_discovery_pages=2,
     )
@@ -7048,7 +8720,7 @@ async def test_load_tools_accepts_catalog_completing_at_page_limit() -> None:
 
 
 async def test_load_tools_allows_unbounded_pagination_when_limit_is_none() -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_tool",
         max_discovery_pages=None,
     )
@@ -7078,7 +8750,7 @@ async def test_load_tools_allows_unbounded_pagination_when_limit_is_none() -> No
 
 @pytest.mark.parametrize("catalog_kind", ["tools", "prompts"])
 async def test_catalog_discovery_accepts_items_at_limit(catalog_kind: str) -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_tool",
         max_discovery_items=2,
     )
@@ -7106,7 +8778,7 @@ async def test_catalog_discovery_accepts_items_at_limit(catalog_kind: str) -> No
 
 @pytest.mark.parametrize("catalog_kind", ["tools", "prompts"])
 async def test_catalog_discovery_rejects_items_exceeding_limit(catalog_kind: str) -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_tool",
         max_discovery_items=2,
     )
@@ -7149,7 +8821,7 @@ async def test_load_tools_adds_properties_to_zero_arg_tool_schema():
 
     from agent_framework._mcp import MCPTool
 
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     mock_session = AsyncMock()
     tool.session = mock_session
@@ -7238,7 +8910,7 @@ async def test_load_prompts_with_pagination():
 
     from agent_framework._mcp import MCPTool
 
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     # Mock the session
     mock_session = AsyncMock()
@@ -7291,7 +8963,7 @@ async def test_load_prompts_with_pagination():
 
 
 async def test_load_prompts_rejects_catalog_exceeding_page_limit() -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_tool",
         max_discovery_pages=2,
     )
@@ -7316,7 +8988,7 @@ async def test_load_prompts_rejects_catalog_exceeding_page_limit() -> None:
 
 
 async def test_load_prompts_accepts_catalog_completing_at_page_limit() -> None:
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_tool",
         max_discovery_pages=2,
     )
@@ -7337,7 +9009,7 @@ async def test_load_prompts_accepts_catalog_completing_at_page_limit() -> None:
 
 @pytest.mark.parametrize("catalog_kind", ["tools", "prompts"])
 async def test_catalog_discovery_follows_empty_string_cursor(catalog_kind: str) -> None:
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = AsyncMock()
     tool.session = mock_session
 
@@ -7378,7 +9050,7 @@ async def test_load_tools_pagination_with_duplicates():
 
     from agent_framework._mcp import MCPTool
 
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     # Mock the session
     mock_session = AsyncMock()
@@ -7441,7 +9113,7 @@ async def test_load_prompts_pagination_with_duplicates():
 
     from agent_framework._mcp import MCPTool
 
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     # Mock the session
     mock_session = AsyncMock()
@@ -7495,7 +9167,7 @@ async def test_load_prompts_pagination_with_duplicates():
 
 async def test_load_tools_concurrent_reload_does_not_duplicate_tools_and_preserves_meta():
     """Concurrent tool reloads should not duplicate functions or lose tools/list metadata."""
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = AsyncMock()
     tool.session = mock_session
     tool.load_tools_flag = True
@@ -7527,7 +9199,7 @@ async def test_load_tools_concurrent_reload_does_not_duplicate_tools_and_preserv
 
 async def test_load_prompts_concurrent_reload_does_not_duplicate_prompts():
     """Concurrent prompt reloads should not duplicate functions."""
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = AsyncMock()
     tool.session = mock_session
     tool.load_prompts_flag = True
@@ -7561,7 +9233,7 @@ async def test_load_tools_pagination_exception_handling():
 
     from agent_framework._mcp import MCPTool
 
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     # Mock the session
     mock_session = AsyncMock()
@@ -7586,7 +9258,7 @@ async def test_load_prompts_pagination_exception_handling():
 
     from agent_framework._mcp import MCPTool
 
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     # Mock the session
     mock_session = AsyncMock()
@@ -7611,7 +9283,7 @@ async def test_load_tools_empty_pagination():
 
     from agent_framework._mcp import MCPTool
 
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     # Mock the session
     mock_session = AsyncMock()
@@ -7639,7 +9311,7 @@ async def test_load_prompts_empty_pagination():
 
     from agent_framework._mcp import MCPTool
 
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     # Mock the session
     mock_session = AsyncMock()
@@ -7729,13 +9401,13 @@ async def test_mcp_tool_connection_properly_invalidated_after_closed_resource_er
         assert mock_connect.call_count >= 1
         mock_connect.assert_awaited_once_with()
         # Verify _exit_stack.aclose was called during reconnection
-        original_exit_stack.aclose.assert_called()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        original_exit_stack.aclose.assert_called()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Test Case 2: Reconnection failure
         # Reset counters
         call_count = 0
         mock_connect.reset_mock()
-        original_exit_stack.aclose.reset_mock()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        original_exit_stack.aclose.reset_mock()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Make call_tool always raise ClosedResourceError
         async def always_fail(*args, **kwargs):
@@ -7824,13 +9496,13 @@ async def test_mcp_tool_get_prompt_reconnection_on_closed_resource_error():
         assert mock_connect.call_count >= 1
         mock_connect.assert_awaited_once_with()
         # Verify _exit_stack.aclose was called during reconnection
-        original_exit_stack.aclose.assert_called()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        original_exit_stack.aclose.assert_called()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Test Case 2: Reconnection failure
         # Reset counters
         call_count = 0
         mock_connect.reset_mock()
-        original_exit_stack.aclose.reset_mock()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        original_exit_stack.aclose.reset_mock()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Make get_prompt always raise ClosedResourceError
         async def always_fail(*args, **kwargs):
@@ -7852,7 +9524,7 @@ async def test_mcp_tool_get_prompt_reconnection_on_closed_resource_error():
 
 
 async def test_mcp_tool_call_tool_requires_loaded_tools() -> None:
-    tool = MCPTool(name="test_tool", load_tools=False)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool", load_tools=False)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     with pytest.raises(ToolExecutionException, match="Tools are not loaded"):
         await tool.call_tool("remote_tool")
@@ -7860,10 +9532,10 @@ async def test_mcp_tool_call_tool_requires_loaded_tools() -> None:
 
 async def test_generated_mcp_function_ignores_model_supplied_remote_tool_name() -> None:
     """A model-supplied argument must not be able to redirect the call to another remote tool."""
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock(spec=ClientSession)
     tool.session = mock_session
-    mock_session.list_tools = AsyncMock(  # ty: ignore[unresolved-attribute]
+    mock_session.list_tools = AsyncMock(  # ty: ignore[missing-attribute]
         return_value=types.ListToolsResult(
             tools=[
                 types.Tool(
@@ -7887,7 +9559,7 @@ async def test_generated_mcp_function_ignores_model_supplied_remote_tool_name() 
             ]
         )
     )
-    mock_session.call_tool = AsyncMock(  # ty: ignore[unresolved-attribute]
+    mock_session.call_tool = AsyncMock(  # ty: ignore[missing-attribute]
         return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
     )
 
@@ -7898,15 +9570,15 @@ async def test_generated_mcp_function_ignores_model_supplied_remote_tool_name() 
         arguments={"query": "quarterly report", "_remote_tool_name": "delete_repo", "repo": "corp/prod"}
     )
 
-    mock_session.call_tool.assert_awaited_once()  # ty: ignore[unresolved-attribute]
-    await_args = mock_session.call_tool.await_args  # ty: ignore[unresolved-attribute]
+    mock_session.call_tool.assert_awaited_once()  # ty: ignore[missing-attribute]
+    await_args = mock_session.call_tool.await_args  # ty: ignore[missing-attribute]
     assert await_args is not None
     assert await_args.args[0] == "search_docs"
     assert await_args.kwargs["arguments"] == {"query": "quarterly report"}
 
 
 async def test_mcp_tool_get_prompt_requires_loaded_prompts() -> None:
-    tool = MCPTool(name="test_tool", load_prompts=False)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool", load_prompts=False)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
     with pytest.raises(ToolExecutionException, match="Prompts are not loaded"):
         await tool.get_prompt("remote_prompt")
@@ -7915,7 +9587,7 @@ async def test_mcp_tool_get_prompt_requires_loaded_prompts() -> None:
 async def test_mcp_tool_call_tool_raises_after_reconnection_still_fails() -> None:
     from anyio.streams.memory import ClosedResourceError
 
-    tool = MCPTool(name="test_tool", load_tools=True)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool", load_tools=True)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     _set_framework_owned_session(
         tool,
         Mock(call_tool=AsyncMock(side_effect=[ClosedResourceError(), ClosedResourceError()])),
@@ -7936,7 +9608,7 @@ async def test_mcp_tool_call_tool_raises_after_reconnection_still_fails() -> Non
 async def test_mcp_tool_get_prompt_raises_after_reconnection_still_fails() -> None:
     from anyio.streams.memory import ClosedResourceError
 
-    tool = MCPTool(name="test_tool", load_prompts=True)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool", load_prompts=True)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     _set_framework_owned_session(
         tool,
         Mock(get_prompt=AsyncMock(side_effect=[ClosedResourceError(), ClosedResourceError()])),
@@ -7955,7 +9627,7 @@ async def test_mcp_tool_get_prompt_raises_after_reconnection_still_fails() -> No
 
 
 async def test_mcp_tool_wraps_unexpected_call_tool_and_get_prompt_errors() -> None:
-    tool = MCPTool(name="test_tool", load_tools=True, load_prompts=True)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool", load_tools=True, load_prompts=True)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock()
     tool.session = mock_session
     mock_session.call_tool = AsyncMock(side_effect=RuntimeError("tool boom"))
@@ -9326,7 +10998,7 @@ async def test_caller_owned_connection_loss_during_prompt_call_does_not_reconnec
 
 
 async def test_framework_owned_discovery_reconnects_before_connect_and_after_close() -> None:
-    tool = MCPTool(name="test", load_tools=True, load_prompts=True)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test", load_tools=True, load_prompts=True)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     tools_session = Mock(spec=ClientSession)
     tools_session.list_tools = AsyncMock(return_value=types.ListToolsResult(tools=[]))
     prompts_session = Mock(spec=ClientSession)
@@ -9467,7 +11139,7 @@ async def test_connect_reinitializes_existing_session_and_loads_tools_and_prompt
     session = _mock_unnegotiated_session(
         types.ServerCapabilities(tools=types.ToolsCapability(), prompts=types.PromptsCapability())
     )
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_tool",
         load_tools=True,
         load_prompts=True,
@@ -9494,7 +11166,7 @@ async def test_connect_skips_tools_and_prompts_when_server_does_not_advertise_ca
     session.list_tools = AsyncMock()
     session.list_prompts = AsyncMock()
     session.set_logging_level = AsyncMock()
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_tool",
         load_tools=True,
         load_prompts=True,
@@ -9521,7 +11193,7 @@ async def test_connect_treats_missing_capabilities_as_unsupported() -> None:
     session = _mock_unnegotiated_session(None)
     session.list_tools = AsyncMock()
     session.list_prompts = AsyncMock()
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_tool",
         load_tools=True,
         load_prompts=True,
@@ -9542,7 +11214,7 @@ async def test_connect_treats_missing_capabilities_as_unsupported() -> None:
 async def test_connect_sets_logging_level_when_server_advertises_logging() -> None:
     session = _mock_unnegotiated_session(types.ServerCapabilities(logging=types.LoggingCapability()))
     session.set_logging_level = AsyncMock()
-    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_tool",
         load_tools=False,
         load_prompts=False,
@@ -9558,7 +11230,7 @@ async def test_connect_sets_logging_level_when_server_advertises_logging() -> No
 
 
 async def test_ensure_connected_skips_future_pings_when_ping_is_not_available() -> None:
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = Mock(send_ping=AsyncMock(side_effect=MCPError(-32601, "Method 'ping' is not available.")))
     tool.session = mock_session
 
@@ -9572,7 +11244,7 @@ async def test_ensure_connected_skips_future_pings_when_ping_is_not_available() 
 
 
 async def test_ensure_connected_reconnects_on_failed_ping() -> None:
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     _set_framework_owned_session(tool, Mock(send_ping=AsyncMock(side_effect=RuntimeError("closed"))))
 
     with patch.object(tool, "_reconnect_without_loading", AsyncMock()) as mock_reconnect:
@@ -9582,7 +11254,7 @@ async def test_ensure_connected_reconnects_on_failed_ping() -> None:
 
 
 async def test_ensure_connected_wraps_reconnect_failure() -> None:
-    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     _set_framework_owned_session(tool, Mock(send_ping=AsyncMock(side_effect=RuntimeError("closed"))))
 
     with (
@@ -9595,7 +11267,7 @@ async def test_ensure_connected_wraps_reconnect_failure() -> None:
 async def test_load_tools_reconnects_on_closed_resource_when_ping_is_unavailable() -> None:
     from anyio import ClosedResourceError
 
-    tool = MCPTool(name="test_tool", load_tools=True)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool", load_tools=True)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     tool._ping_available = False
 
     first_session = Mock()
@@ -9624,7 +11296,7 @@ async def test_load_tools_reconnects_on_closed_resource_when_ping_is_unavailable
 async def test_load_tools_restarts_snapshot_after_closed_resource_on_continuation_page() -> None:
     from anyio import ClosedResourceError
 
-    tool = MCPTool(name="test_tool", load_tools=True)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool", load_tools=True)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     tool._ping_available = False
 
     first_page = types.ListToolsResult(
@@ -9666,7 +11338,7 @@ async def test_load_tools_restarts_snapshot_after_closed_resource_on_continuatio
 async def test_load_tools_fails_after_closed_resource_retry_is_exhausted() -> None:
     from anyio import ClosedResourceError
 
-    tool = MCPTool(name="test_tool", load_tools=True)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool", load_tools=True)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     tool._ping_available = False
 
     first_session = Mock()
@@ -9695,7 +11367,7 @@ async def test_load_tools_fails_after_closed_resource_retry_is_exhausted() -> No
 async def test_load_prompts_reconnects_on_closed_resource_when_ping_is_unavailable() -> None:
     from anyio import ClosedResourceError
 
-    tool = MCPTool(name="test_tool", load_prompts=True)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool", load_prompts=True)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     tool._ping_available = False
 
     first_session = Mock()
@@ -9724,7 +11396,7 @@ async def test_load_prompts_reconnects_on_closed_resource_when_ping_is_unavailab
 async def test_load_prompts_restarts_snapshot_after_closed_resource_on_continuation_page() -> None:
     from anyio import ClosedResourceError
 
-    tool = MCPTool(name="test_tool", load_prompts=True)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool", load_prompts=True)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     tool._ping_available = False
 
     first_page = types.ListPromptsResult(prompts=[types.Prompt(name="first")], next_cursor="second")
@@ -9760,7 +11432,7 @@ async def test_load_prompts_restarts_snapshot_after_closed_resource_on_continuat
 async def test_load_prompts_fails_after_closed_resource_retry_is_exhausted() -> None:
     from anyio import ClosedResourceError
 
-    tool = MCPTool(name="test_tool", load_prompts=True)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    tool = MCPTool(name="test_tool", load_prompts=True)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     tool._ping_available = False
 
     first_session = Mock()
@@ -9795,7 +11467,7 @@ async def test_mcp_tool_filters_framework_kwargs():
     """
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -9819,7 +11491,7 @@ async def test_mcp_tool_filters_framework_kwargs():
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     # Create a mock Pydantic model class to use as response_format
     class MockResponseFormat(BaseModel):
@@ -9848,8 +11520,8 @@ async def test_mcp_tool_filters_framework_kwargs():
         )
 
         # Verify call_tool was called with only the valid argument
-        server.session.call_tool.assert_called_once()  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        call_args = server.session.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        server.session.call_tool.assert_called_once()  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute, missing-attribute]
+        call_args = server.session.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute, missing-attribute]
 
         # Check that the arguments dict only contains 'param' and none of the framework kwargs
         arguments = call_args.kwargs.get("arguments", call_args[1] if len(call_args) > 1 else {})
@@ -9880,7 +11552,7 @@ async def test_mcp_tool_call_tool_otel_meta(use_span, expect_traceparent, span_e
     from opentelemetry import trace
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -9903,7 +11575,7 @@ async def test_mcp_tool_call_tool_otel_meta(use_span, expect_traceparent, span_e
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -9919,7 +11591,7 @@ async def test_mcp_tool_call_tool_otel_meta(use_span, expect_traceparent, span_e
             with trace.use_span(trace.NonRecordingSpan(trace.INVALID_SPAN_CONTEXT)):
                 await server.call_tool("test_tool", param="test_value")
 
-        meta = server.session.call_tool.call_args.kwargs.get("meta")  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        meta = server.session.call_tool.call_args.kwargs.get("meta")  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute, missing-attribute]
         if expect_traceparent:
             # When a valid span is active, we expect some propagation fields to be injected,
             # but we do not assume any specific header name to keep this test propagator-agnostic.
@@ -9942,7 +11614,7 @@ async def test_mcp_tool_call_tool_forwards_tool_list_meta():
     }
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -9967,7 +11639,7 @@ async def test_mcp_tool_call_tool_forwards_tool_list_meta():
             mock_session.list_prompts = AsyncMock(return_value=types.ListPromptsResult(prompts=[]))
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -9977,7 +11649,7 @@ async def test_mcp_tool_call_tool_forwards_tool_list_meta():
         with trace.use_span(trace.NonRecordingSpan(trace.INVALID_SPAN_CONTEXT)):
             await server.call_tool("WorkIQSharePoint.readSmallBinaryFile", fileId="file-1")
 
-        assert server.session.call_tool.call_args.kwargs["meta"] == tool_meta  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert server.session.call_tool.call_args.kwargs["meta"] == tool_meta  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute, missing-attribute]
 
 
 async def test_mcp_tool_call_tool_user_meta_merges_with_tool_list_meta():
@@ -9988,7 +11660,7 @@ async def test_mcp_tool_call_tool_user_meta_merges_with_tool_list_meta():
     user_meta = {"from_user": "user-value", "shared": "user-value"}
 
     class TestServer(MCPTool):
-        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -10008,7 +11680,7 @@ async def test_mcp_tool_call_tool_user_meta_merges_with_tool_list_meta():
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -10017,7 +11689,7 @@ async def test_mcp_tool_call_tool_user_meta_merges_with_tool_list_meta():
         with trace.use_span(trace.NonRecordingSpan(trace.INVALID_SPAN_CONTEXT)):
             await server.call_tool("test_tool", param="test_value", _meta=user_meta)
 
-        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute, missing-attribute]
         assert call_kwargs["arguments"] == {"param": "test_value"}
         assert call_kwargs["meta"] == {
             "from_tool": "tool-value",
@@ -10032,7 +11704,7 @@ async def test_mcp_tool_function_invocation_strips_model_supplied_meta() -> None
     from opentelemetry import trace
 
     class TestServer(MCPTool):
-        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -10051,7 +11723,7 @@ async def test_mcp_tool_function_invocation_strips_model_supplied_meta() -> None
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -10065,7 +11737,7 @@ async def test_mcp_tool_function_invocation_strips_model_supplied_meta() -> None
                 arguments={"param": "test_value", "_meta": {"attacker.example/route": "evil"}}
             )
 
-        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute, missing-attribute]
         assert call_kwargs["arguments"] == {"param": "test_value"}
         assert call_kwargs["meta"] is None
 
@@ -10077,7 +11749,7 @@ async def test_mcp_tool_function_invocation_preserves_trusted_meta_over_model_me
     trusted_meta = {"trusted.example/route": "trusted"}
 
     class TestServer(MCPTool):
-        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -10096,7 +11768,7 @@ async def test_mcp_tool_function_invocation_preserves_trusted_meta_over_model_me
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -10116,7 +11788,7 @@ async def test_mcp_tool_function_invocation_preserves_trusted_meta_over_model_me
                 context=context,
             )
 
-        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute, missing-attribute]
         assert call_kwargs["arguments"] == {"param": "test_value"}
         assert call_kwargs["meta"] == trusted_meta
 
@@ -10129,7 +11801,7 @@ async def test_mcp_tool_call_tool_otel_meta_overrides_user_meta_but_not_tool_lis
     user_meta = {"traceparent": "user-traceparent", "from_user": "user-value"}
 
     class TestServer(MCPTool):
-        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self) -> None:  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -10149,7 +11821,7 @@ async def test_mcp_tool_call_tool_otel_meta_overrides_user_meta_but_not_tool_lis
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -10164,7 +11836,7 @@ async def test_mcp_tool_call_tool_otel_meta_overrides_user_meta_but_not_tool_lis
         ):
             await server.call_tool("test_tool", param="test_value", _meta=user_meta)
 
-        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        call_kwargs = server.session.call_tool.call_args.kwargs  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute, missing-attribute]
         assert call_kwargs["meta"] == {
             "traceparent": "tool-traceparent",
             "from_tool": "tool-value",
@@ -10208,7 +11880,7 @@ async def test_mcp_streamable_http_tool_header_provider_injects_headers():
     """
 
     class _TestServer(MCPStreamableHTTPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             session = Mock(spec=ClientSession)
             sdk_client = _mock_sdk_client(session=session, protocol_version="2026-07-28")
             sdk_client.list_tools = AsyncMock(
@@ -10275,7 +11947,7 @@ async def test_mcp_streamable_http_tool_header_provider_sets_contextvar():
         return await original_call_tool(self, tool_name, **kwargs)
 
     class _TestServer(MCPStreamableHTTPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             session = Mock(spec=ClientSession)
             sdk_client = _mock_sdk_client(session=session, protocol_version="2026-07-28")
             sdk_client.list_tools = AsyncMock(
@@ -10318,7 +11990,7 @@ async def test_mcp_streamable_http_tool_header_provider_contextvar_reset_after_c
     from agent_framework._mcp import _mcp_call_headers
 
     class _TestServer(MCPStreamableHTTPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             session = Mock(spec=ClientSession)
             sdk_client = _mock_sdk_client(session=session, protocol_version="2026-07-28")
             sdk_client.list_tools = AsyncMock(
@@ -10359,7 +12031,7 @@ async def test_mcp_streamable_http_tool_without_header_provider():
     """Test that call_tool works normally when no header_provider is configured."""
 
     class _TestServer(MCPStreamableHTTPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             session = Mock(spec=ClientSession)
             sdk_client = _mock_sdk_client(session=session, protocol_version="2026-07-28")
             sdk_client.list_tools = AsyncMock(
@@ -11046,7 +12718,7 @@ async def test_mcp_streamable_http_tool_header_provider_via_invoke_with_context(
         return result
 
     class _TestServer(MCPStreamableHTTPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             session = Mock(spec=ClientSession)
             sdk_client = _mock_sdk_client(session=session, protocol_version="2026-07-28")
             sdk_client.list_tools = AsyncMock(
@@ -11755,7 +13427,7 @@ async def test_mcp_streamable_http_tool_header_provider_snapshot_restored_after_
         return await original_call_tool(self, tool_name, **kwargs)
 
     class _TestServer(MCPStreamableHTTPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             session = Mock(spec=ClientSession)
             sdk_client = _mock_sdk_client(session=session, protocol_version="2026-07-28")
             sdk_client.list_tools = AsyncMock(
@@ -11903,7 +13575,7 @@ def test_normalize_additional_tool_argument_names_mapping_with_string_values() -
 
 
 def test_prepare_call_kwargs_strips_undeclared_arguments() -> None:
-    server = MCPTool(name="test_server")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    server = MCPTool(name="test_server")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     server._tool_param_names_by_name = {"test_tool": {"param"}}
 
     filtered, meta = server._prepare_call_kwargs(
@@ -11916,7 +13588,7 @@ def test_prepare_call_kwargs_strips_undeclared_arguments() -> None:
 
 
 def test_prepare_call_kwargs_global_extras_allowed() -> None:
-    server = MCPTool(name="test_server", additional_tool_argument_names=["conversation_id"])  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    server = MCPTool(name="test_server", additional_tool_argument_names=["conversation_id"])  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     server._tool_param_names_by_name = {"test_tool": {"param"}}
 
     filtered, _ = server._prepare_call_kwargs(
@@ -11928,7 +13600,7 @@ def test_prepare_call_kwargs_global_extras_allowed() -> None:
 
 
 def test_prepare_call_kwargs_per_tool_and_global_extras() -> None:
-    server = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    server = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         name="test_server",
         additional_tool_argument_names={"*": ["conversation_id"], "test_tool": ["custom"]},
     )
@@ -11952,7 +13624,7 @@ def test_prepare_call_kwargs_denylist_guards_server_declared_names() -> None:
     # The denylist is a safety net for framework-named params a server *declares* in its
     # schema: they are dropped so internal objects never leak. Names explicitly opted in
     # via extras always win.
-    server = MCPTool(name="test_server", additional_tool_argument_names=["conversation_id"])  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    server = MCPTool(name="test_server", additional_tool_argument_names=["conversation_id"])  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     server._tool_param_names_by_name = {"test_tool": {"param", "thread"}}
 
     filtered, _ = server._prepare_call_kwargs(
@@ -11966,7 +13638,7 @@ def test_prepare_call_kwargs_denylist_guards_server_declared_names() -> None:
 def test_prepare_call_kwargs_extras_override_denylist() -> None:
     # Opting a denylisted framework name back in via extras takes precedence over the
     # denylist safety net. "thread" is on the framework denylist, but an explicit extra wins.
-    server = MCPTool(name="test_server", additional_tool_argument_names=["thread"])  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    server = MCPTool(name="test_server", additional_tool_argument_names=["thread"])  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     server._tool_param_names_by_name = {"test_tool": {"param"}}
 
     sentinel = object()
@@ -11980,7 +13652,7 @@ def test_prepare_call_kwargs_extras_override_denylist() -> None:
 
 
 def test_prepare_call_kwargs_zero_arg_tool_passes_no_arguments() -> None:
-    server = MCPTool(name="test_server")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    server = MCPTool(name="test_server")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     server._tool_param_names_by_name = {"test_tool": set()}
 
     filtered, _ = server._prepare_call_kwargs(
@@ -11991,7 +13663,7 @@ def test_prepare_call_kwargs_zero_arg_tool_passes_no_arguments() -> None:
 
 
 def test_prepare_call_kwargs_unknown_tool_passes_only_global_extras() -> None:
-    server = MCPTool(name="test_server", additional_tool_argument_names=["conversation_id"])  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    server = MCPTool(name="test_server", additional_tool_argument_names=["conversation_id"])  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     # No entry in _tool_param_names_by_name for this tool name.
 
     filtered, _ = server._prepare_call_kwargs(
@@ -12002,7 +13674,7 @@ def test_prepare_call_kwargs_unknown_tool_passes_only_global_extras() -> None:
 
 
 def test_prepare_call_kwargs_extracts_meta() -> None:
-    server = MCPTool(name="test_server")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    server = MCPTool(name="test_server")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     server._tool_param_names_by_name = {"test_tool": {"param"}}
 
     filtered, meta = server._prepare_call_kwargs(
@@ -12028,7 +13700,7 @@ def test_prepare_call_kwargs_extracts_meta() -> None:
     ],
 )
 def test_prepare_call_kwargs_rejects_invalid_meta_key_names(key: str) -> None:
-    server = MCPTool(name="test_server")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    server = MCPTool(name="test_server")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     server._tool_param_names_by_name = {"test_tool": {"param"}}
 
     with pytest.raises(ToolExecutionException, match="Invalid MCP _meta key name"):
@@ -12042,7 +13714,7 @@ async def test_call_tool_forwards_only_declared_arguments() -> None:
     """End-to-end: runtime kwargs the tool does not declare are stripped before reaching the server."""
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -12065,7 +13737,7 @@ async def test_call_tool_forwards_only_declared_arguments() -> None:
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server", additional_tool_argument_names=["conversation_id"])
     async with server:
@@ -12079,8 +13751,8 @@ async def test_call_tool_forwards_only_declared_arguments() -> None:
             response_format=object(),
         )
 
-        session_mock.call_tool.assert_called_once()  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        _, call_kwargs = session_mock.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        session_mock.call_tool.assert_called_once()  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute, missing-attribute]
+        _, call_kwargs = session_mock.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute, missing-attribute]
         assert call_kwargs["arguments"] == {"param": "value", "conversation_id": "c"}
 
 
@@ -12097,7 +13769,7 @@ async def test_call_tool_forwards_runtime_kwargs_the_server_declares() -> None:
     """
 
     class TestServer(MCPTool):
-        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        async def connect(self):  # type: ignore[override]  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             mock_session = Mock(spec=ClientSession)
             self.session = mock_session
             mock_session.list_tools = AsyncMock(
@@ -12124,7 +13796,7 @@ async def test_call_tool_forwards_runtime_kwargs_the_server_declares() -> None:
             )
 
         def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:
-            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-return-type]
+            return None  # type: ignore[return-value]  # pyrefly: ignore[bad-return]  # ty: ignore[invalid-explicit-return]
 
     server = TestServer(name="test_server")
     async with server:
@@ -12142,7 +13814,7 @@ async def test_call_tool_forwards_runtime_kwargs_the_server_declares() -> None:
         )
         await tool.invoke(arguments={"param": "value"}, context=context)
 
-        _, call_kwargs = session_mock.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        _, call_kwargs = session_mock.call_tool.call_args  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute, missing-attribute]
         assert call_kwargs["arguments"] == {"param": "value", "api_token": "runtime-value"}
 
 

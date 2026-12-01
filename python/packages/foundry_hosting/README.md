@@ -2,36 +2,29 @@
 
 This package provides the integration of Agent Framework agents and workflows with the Foundry Agent Server, which can be hosted on Foundry infrastructure.
 
-Implementation is grouped by protocol: `_responses_agent.py` and `_responses_workflow.py` define the Responses hosts,
-and `_responses_shared.py` contains their wire and streaming helpers. Invocations uses the same `_invocations_agent.py`,
-`_invocations_workflow.py`, and `_invocations_shared.py` layout. Cross-protocol request contracts, option validation,
-and agent/workflow factories live in `_shared.py`. Applications use the public package imports below.
-Both Invocations hosts inherit directly from the SDK host; shared functions handle identity, wire conversion,
-and streaming cleanup without a combined agent/workflow host.
+Applications use the public package imports below.
 
 ## Choose the host
 
 Use `ResponsesHostServer` or `InvocationsHostServer` for agents. Use
 `ResponsesWorkflowHostServer` or `InvocationsWorkflowHostServer` for native workflows.
-Each workflow host requires a request-aware sync/async factory and an explicit parser.
 All four hosts remain in `agent-framework-foundry-hosting`, with matching lazy exports
 under `agent_framework.foundry`. Invocations and Toolbox retain their experimental boundary;
 the split does not promote them.
 
-**Breaking migration:** replace `ResponsesHostServer(workflow=..., parse_response=...)` with
-`ResponsesWorkflowHostServer(workflow=..., parse_input=...)`, and replace
-`InvocationsHostServer(workflow=..., parse_request=...)` with
-`InvocationsWorkflowHostServer(workflow=..., parse_input=...)`.
-There is no combined-host compatibility shim. Agent host construction still uses `agent=`.
-All custom parsers now use `parse_input`, including agent parsers on `InvocationsHostServer`.
-Rename `HostedResponseRequest` imports and annotations to `ResponsesRequest`, including factories and option hooks.
-`InvocationRun` and `WorkflowTurn` are unchanged. Workflow parsers still adapt either typed start input
-or a complete batch of pending replies; they are not limited to initial input or raw JSON deserialization.
-The old parser keywords and request-type name have no compatibility aliases.
+### Breaking changes
 
-Agent history/background source literals also change without aliases:
+- Move native workflows from `ResponsesHostServer` or `InvocationsHostServer` to the corresponding workflow host.
+  Agent hosts still take `agent=`.
+- Rename `parse_response` and `parse_request` to `parse_input`, `HostedResponseRequest` to `ResponsesRequest`,
+  and `InvocationRun` to `ParsedHostedAgentRequest`. These aliases are not retained.
+- Use `ParsedHostedAgentRequest.options` for agent run options and `WorkflowTurn.client_kwargs` for workflow options.
+  The former `prepare_options` hook is removed. `ParsedHostedAgentRequest` uses `ChatOptions` by default and supports
+  provider-specific `ChatOptions` extensions for typed option keys.
+- Rename history and background source values as shown below. The defaults and meanings are described in
+  [Responses agent history and storage](#responses-agent-history-and-storage).
 
-| Setting | Previous literal | New literal |
+| Setting | Previous value | New value |
 | --- | --- | --- |
 | `history_source` | `"agent_server"` | `"host_managed"` |
 | `history_source` | `"agent"` | `"agent_managed"` |
@@ -39,23 +32,13 @@ Agent history/background source literals also change without aliases:
 | `background_source` | `"agent_server"` | `"host_managed"` |
 | `background_source` | `"provider"` | `"inference_service"` |
 
-These are terminology changes only. The default remains host-managed history and background execution.
-`agent_managed` retains developer-owned provider **or** service storage, not just `HistoryProvider` storage.
-`response_store=` and the wire-level `store` flag keep their existing meanings.
-The deprecated constructor `store=` backend alias is removed. Replace it with `response_store=`;
-even `store=None` is rejected. This does not rename the caller's per-request `store` flag.
+- Replace the removed constructor `store=` backend alias with `response_store=`. The request's wire-level `store`
+  flag keeps its meaning.
+- Workflow hosts require a request-aware factory and explicit parser. They do not accept `WorkflowAgent` or convert
+  agent state. See [Native Responses workflows](#native-responses-workflows) and
+  [Native Invocations workflows](#native-invocations-workflows).
 
-`WorkflowSource` now describes a factory only; passing a built workflow fails at construction,
-including local one-shot use. Move graph and executor construction inside the factory;
-returning a new wrapper around shared executors does not isolate execution state.
-
-Workflow hosts expose checkpoint storage, not agent-session storage or agent history/background
-policies. Responses workflows retain `prepare_options`; Invocations workflows use the parser's
-explicit workflow kwargs instead. Regular-agent approval state belongs to the native
-agent and its `AgentSession`; no separate approval-store API is exposed.
-Agent hosts reject `WorkflowAgent`, whether supplied directly or returned by a factory.
-`checkpoint_store_provider` is available only on workflow hosts.
-No stored state is converted between native workflow and agent execution models.
+The protocol sections below document request fields, parser behavior, storage, and migration details.
 
 ## Explicit host configuration
 
@@ -67,7 +50,7 @@ Use first-class host parameters rather than importing an SDK options bag:
 | --- | --- | --- |
 | `log_level=None` | All four hosts | A literal `"DEBUG"`, `"INFO"`, `"WARNING"`, `"ERROR"`, or `"CRITICAL"`, forwarded unchanged to the AgentServer SDK constructor. `None` preserves the SDK default. |
 | `max_history_items: int \| None = None` | Responses agent host, with `history_source="host_managed"` | A positive cap on prior outer history items, passed to the SDK history loader as `default_fetch_history_count`. `None` supplies no override and inherits the installed supported SDK's default. |
-| `sse_keep_alive_interval_seconds: int \| None = None` | All four hosts with framed SSE | A positive streaming heartbeat interval in seconds. Responses forwards it to SDK streaming routes; Invocations sets the host's SDK heartbeat configuration. `None` inherits a positive `SSE_KEEPALIVE_INTERVAL`, otherwise heartbeats are disabled. |
+| `sse_keep_alive_interval_seconds: int \| None = None` | All four hosts with framed SSE | A positive streaming heartbeat interval in seconds. Responses forwards it to SDK streaming routes; Invocations sets the host's SDK heartbeat configuration. `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default. |
 | `shutdown_grace_period_seconds: int = 10` | Both Responses hosts | A positive shutdown wait in seconds. The SDK also uses it when DELETE waits for response persistence. It is not a request or inference timeout. |
 | `resilient_background: bool = False` | Both Responses hosts | Uses the SDK's recovery setting without renaming it. It permits eligible recovery, not background execution or exactly-once side effects. |
 
@@ -76,9 +59,10 @@ Supported SDK versions can have different defaults. Explicit caps count prior hi
 turns, retention, or workflow checkpoints. Other agent history modes and workflow hosts do not accept a cap.
 
 Explicit heartbeat intervals must be positive: zero, negative values, and booleans are invalid, not
-force-disable switches or requests to inherit the environment. The SDK still parses its environment
+force-disable switches or requests to inherit the environment. Set `SSE_KEEPALIVE_INTERVAL=0` to disable
+heartbeats when no explicit interval is supplied. The SDK default can vary by version; it is 15 seconds
+with `azure-ai-agentserver-core` 2.3.1b1. The SDK still parses its environment
 configuration during construction; a malformed `SSE_KEEPALIVE_INTERVAL` can fail even with an explicit interval.
-The agent-only `legacy_wire_format=True` disables heartbeats and cannot be combined with an explicit interval.
 
 For regular-agent recovery, select both `history_source="inference_service"` and
 `background_source="inference_service"`. Native workflows recover from their own checkpoints.
@@ -142,6 +126,15 @@ supplied through their configured Toolbox. The private metadata parser is intend
 Toolbox; reusing it elsewhere provides no security or compatibility guarantees. It is not a
 general-purpose MCP approval policy.
 
+## Toolbox search citations
+
+`FoundryToolbox` and generic MCP tools use the default `structured_first` result handling for Toolbox search results.
+When a result contains text content and `url_citation` annotations, the text stays visible to the model before the
+structured JSON, and the citations are attached to the tool result. If the result has citations but no text content,
+they are attached without spans to the selected structured result. With `structured_only`, only the structured JSON
+is model-visible, while recognized citations from structured and content metadata are attached without spans.
+The other `tool_result_content` modes and custom `parse_tool_results` bypass this built-in citation handling.
+
 ## Agent instances and factories
 
 `ResponsesHostServer` and `InvocationsHostServer` accept an agent instance or a callable through the
@@ -151,9 +144,8 @@ Factories must declare a required parameter named `request`, either keyword-only
 Additional parameters may have defaults, and the factory may ignore the request.
 Zero-argument factories and factories with only optional configuration parameters are rejected at construction;
 add a required `request` parameter when migrating them. Responses factories receive a
-`ResponsesRequest`, with trusted scope, current-turn input helpers, and translated caller options.
-They run before `prepare_options`; the hook can subsequently replace those options.
-Invocations factories receive the Starlette `Request` after parsing and option preparation.
+`ResponsesRequest`, with trusted scope and current-turn input helpers.
+Invocations factories receive the Starlette `Request`. On both hosts, `parse_input` runs before the factory.
 Factory exceptions are not retried with another call shape.
 
 ```python
@@ -270,7 +262,7 @@ fresh factory when its model overrides are already materialized in unchanged
 defaults and a storing client explicitly defaults to `store=False`. Private
 provider continuation is rejected before output is paired or committed.
 
-For legacy message-input workflows, `response_input_messages(request)` converts
+For legacy message-input workflows, `request.get_input_messages()` converts
 only the current Responses turn to `list[Message]`. It does not load outer
 history or decode pending replies. `agent=workflow.as_agent()` is no longer supported.
 Wrapper context providers, history, event projection, and request-info translation are
@@ -391,16 +383,22 @@ official `azure-ai-agentserver-core` wheel containing
 dependencies and `uv.lock`, and a concurrent queue-overflow regression proving rejected turns leave no pending futures. No future SDK
 version is assumed. Non-steerable agent background polling is unchanged.
 
-Native CreateResponse generation fields become MAF runtime options (notably `max_output_tokens` -> `max_tokens` and
-`parallel_tool_calls` -> `allow_multiple_tool_calls`). Flattened OpenAI `extra_body` fields overlay translated keys
-**last**. A sync or async `prepare_options(request: ResponsesRequest, options: dict)` hook can remove or replace
-*caller* options before `Agent.run`; removed values fall back to the developer's unchanged agent defaults. Hosting
-filters caller platform IDs and private continuation/storage controls from model options and rejects attempts to
-reintroduce them through the hook. Nested `extra_body` transport overrides are rejected for both caller
-input and developer hooks, because they could override the host's `store=False` after the OpenAI SDK merges
-the body. Developer defaults also cannot use this transport channel for host-controlled fields on
-explicit history modes or unstored requests. A custom agent cannot accept MAF runtime options: choose
-`unsupported_options` as `"ignore"`, `"warn"` (default), or `"error"` for that case. See the
+By default the Responses host consumes only the request input and host-owned protocol fields (`store`, `stream`,
+`background`, `conversation`, `previous_response_id`, `model`, `metadata`, ...). Generation fields such as
+`temperature`, `max_output_tokens` or flattened OpenAI `extra_body` values are **not** forwarded to the agent; its
+unchanged `default_options` apply. The `extra_fields` policy reports unconsumed fields: `"warn"` (default) logs and
+ignores them, `"ignore"` drops them silently and `"error"` fails the response.
+
+To accept caller settings, supply a sync or async `parse_input(request: ResponsesRequest)` that returns
+`ParsedHostedAgentRequest(messages, options, stream=None, background=None)`. `messages` replace the current-turn
+input (stored history is still prepended), and a copy of `options` is passed as this turn's run options without
+changing the agent's `default_options`. `stream` and `background`, when set, must match the request flags. The parser
+owns the options it returns: the host checks only that they are a string-keyed mapping and does not inspect their keys
+or `extra_body` contents. The host still applies its own `store` decision for the selected history mode. Agents whose
+`run` does not accept an `options` keyword fail when the parser returns any options. The host does not inspect
+developer-provided `extra_body`; a nested transport override can supersede the host's storage setting. The developer
+is responsible for maintaining the selected history and storage contract. Raise `InvalidHostedRequest` for a
+client-visible parser error; other parser exceptions are treated as internal failures. See the
 [agent history and options samples](../../samples/04-hosting/foundry-hosted-agents/responses/basic/).
 
 ### OAuth consent origin allowlist
@@ -445,6 +443,16 @@ is still converted.
 Completed provider responses retain separate text content parts, keeping citation offsets relative to
 their original part. Ordinary streaming deltas still merge within their existing text occurrence,
 without shifting citation offsets.
+
+Web URL citations on function results, such as `FoundryToolbox` search results, are listed as sources on the
+final answer text when the response completes. These citations do not identify which part of the answer each
+source supports, so the host emits each one as a zero-length `url_citation` at the end of that text. Sources are
+deduplicated by URL, limited to `http` and `https`, skipped when the answer already cites the same URL, and not
+attached to interim text. A response retains at most 100 sources and 64 KiB of UTF-8 URL and title data;
+additional or oversized sources are skipped with a warning. Plain `agent.run()` responses do not include these sources.
+For native workflows, a pause for user input or approval is not a final answer. Stored continuations retain pending
+sources in the exact scoped checkpoint/output pair until the workflow produces its final answer text, even when
+non-text output follows that text.
 
 ## State store
 
@@ -556,22 +564,21 @@ Locally, the platform session ID is used unchanged.
 
 ### Invocations agent requests and wire compatibility
 
-By default, `POST /invocations` accepts `{"message": "Hi", "options": {}, "stream": false}`. Applications can supply
-a sync or async `parse_input(request)` returning a typed `InvocationRun(messages, options, stream)` to accept their
-own JSON shape and MAF `Message` inputs. A sync or async `prepare_options(request, options)` hook can filter or replace
-a **copy** of this turn's caller options without changing the agent's `default_options`. It must return a mapping
-with string keys. The host rejects reserved platform/session fields, `store`, `extra_body`, and private continuation
-fields after the hook; callers cannot select another sandbox or enable downstream service continuation through
-runtime options. It also rejects agent execution controls: `additional_function_arguments`, `function_invocation_kwargs`,
-`client_kwargs`, `middleware`, `session`, `tools`, `instructions`, `compaction_strategy`, and `tokenizer`. Trusted tool
-arguments belong in developer-configured agent defaults or middleware/factories, not in request options or hook output.
-A hook may strip denied caller fields before validation; allowed generation and provider-specific options remain
-available. These restrictions apply to both wire formats and every `unsupported_options` policy.
-When an agent cannot accept runtime options, `unsupported_options="warn"` (default) logs and ignores
-them; `"ignore"` silently drops them and `"error"` rejects them. For request-scoped factories, unsupported options
-discovered after streaming starts are reported as an SSE `error` event with `status: 400`.
+By default, `POST /invocations` accepts `{"messages": "Hi", "stream": false}`. `messages` is a string, a serialized
+MAF `Message` or `Content` object, or a non-empty list of them. Other keys are not used as run options; the
+`extra_fields` policy reports them (`"warn"` default, `"ignore"` or `"error"`). Invocations does not support
+background execution, so `background: true` is rejected. A `RawAgent` must not set `background=True` in
+`default_options`; `background=False` remains valid.
 
-**New default:** non-streaming success is JSON `{"response": "..."}`. Streaming success is real SSE
+Applications can supply a sync or async `parse_input(request)` that returns
+`ParsedHostedAgentRequest(messages, options, stream)`, the same type used by the Responses host, to accept their own
+JSON shape and explicit run options. A **copy** of the options is used for this turn without changing the agent's
+`default_options`. The parser owns the options it returns: the host checks only that they are a string-keyed
+mapping and forwards them without inspecting keys or `extra_body` contents. Agents that cannot accept runtime
+options fail when run; streaming failures are reported in an SSE `error` event. Raise `InvalidHostedRequest` to
+report a client input error; other parser exceptions are internal failures.
+
+Non-streaming success is JSON `{"response": "..."}`. Streaming success is real SSE
 `event: delta` with `{"text": "..."}`, followed by `event: done` with the platform sandbox `session_id`.
 The `done` event is sent only after the final MAF `ResponseStream` is finalized and the session is persisted.
 Client validation errors return JSON HTTP 400 before streaming where possible. Provider errors are logged and
@@ -580,14 +587,6 @@ with `code: "session_conflict"` and `status: 409`. A stream may emit deltas befo
 same-session requests in one process, but a CAS conflict can still follow external tool effects in separate
 processes; it does not guarantee exactly-once execution. See the
 [Invocations agent/parser example](../../samples/04-hosting/foundry-hosted-agents/invocations/basic/).
-
-**Deprecated opt-in:** set `InvocationsHostServer(agent, legacy_wire_format=True)` only for existing clients
-that must keep the previous plain-text non-streaming response and raw text-chunk streaming format. The host logs
-and emits a deprecation warning once on construction. Errors are never returned as successful text: non-stream
-failures still use JSON error statuses; a post-start legacy stream failure terminates the stream rather than
-injecting unexpected SSE framing. Migrate all opted-in clients to JSON/SSE; remove the compatibility mode only
-after those callers have migrated and a separate, deliberate breaking-change decision, never by silently
-switching an opted-in deployment.
 
 Both hosts accept `agent_session_store_provider` to select a `StoreProvider[SessionStore]`.
 Session state must support `AgentSession` serialization. Use `register_state_type()` codecs for
@@ -732,7 +731,7 @@ including the verified `agent_session_id` query alternative when the platform
 does not configure `FOUNDRY_AGENT_SESSION_ID`. Body/header IDs cannot establish
 sandbox routing or select private checkpoints. The agent path still uses its
 separate `invocation_sessions` store, existing hooks/defaults and JSON/`delta` SSE
-contract. Agent-only `legacy_wire_format=True`, `prepare_options` and
+contract. Agent-only `extra_fields` and
 `agent_session_store_provider` are rejected for native workflows rather than
 silently reinterpreted.
 

@@ -10,6 +10,8 @@ import re
 import sys
 import warnings
 from abc import abstractmethod
+from array import array
+from bisect import bisect_left
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Generator, Mapping, Sequence
 from contextlib import AsyncExitStack, _AsyncGeneratorContextManager, asynccontextmanager, contextmanager  # type: ignore
 from contextvars import ContextVar
@@ -46,6 +48,7 @@ from ._tools import (
     _FunctionResultPayloadBudget,  # pyright: ignore[reportPrivateUsage]
 )
 from ._types import (
+    Annotation,
     ChatOptions,
     Content,
     Message,
@@ -194,20 +197,184 @@ MCPToolResultContentMode = Literal[
 MCP servers disagree on whether the two fields are duplicates or complementary (#7866).
 Callers pick an explicit policy:
 
-- ``structured_first`` (default): use ``structuredContent`` when present, else ``content``
+- ``structured_first`` (default): use ``structuredContent`` when present, else ``content``. When the result
+  has text content and ``url_citation`` entries in ``structuredContent.annotations`` or a content block's
+  ``_meta.annotations`` (for example, Foundry Toolbox web search), the text content is kept before
+  ``structuredContent`` and the citations are attached as framework annotations. Without text content, citations
+  are attached without spans to the selected structured result, when present.
 - ``content_first``: use ``content`` when non-empty, else ``structuredContent``
 - ``content_only``: ignore ``structuredContent`` for the model-visible result
-- ``structured_only``: ignore ``content`` for the model-visible result
+- ``structured_only``: ignore ``content`` for the model-visible result; attach recognized citations from
+  structured and content metadata without spans to the selected structured result
 - ``both``: append serialized ``structuredContent`` after ``content`` blocks
 
 The full MCP payload is still retained on the Host channel regardless of mode.
 Custom ``parse_tool_results`` overrides this policy entirely.
 """
 
+_MCPCitationKey: TypeAlias = tuple[str, str | None, int | None, int | None]
+
+
+def _utf16_surrogate_offsets(text: str) -> tuple[int, array[int]]:
+    """Return UTF-16 length and low-surrogate offsets belonging to pairs."""
+    offset = 0
+    previous_high = False
+    low_offsets = array("Q")
+    for character in text:
+        code = ord(character)
+        if code > 0xFFFF:
+            low_offsets.append(offset + 1)
+            offset += 2
+            previous_high = False
+        else:
+            if previous_high and 0xDC00 <= code <= 0xDFFF:
+                low_offsets.append(offset)
+            previous_high = 0xD800 <= code <= 0xDBFF
+            offset += 1
+    return offset, low_offsets
+
+
+def _parse_mcp_url_citation(value: Any) -> tuple[Annotation, _MCPCitationKey] | None:
+    """Validate an MCP ``url_citation`` entry."""
+    if not isinstance(value, Mapping):
+        return None
+    raw = cast(Mapping[str, Any], value)
+    url = raw.get("url")
+    if raw.get("type") != "url_citation" or not isinstance(url, str) or not url.strip():
+        return None
+
+    raw_title = raw.get("title")
+    title = raw_title if isinstance(raw_title, str) else None
+    raw_start, raw_end = raw.get("start_index"), raw.get("end_index")
+    start = raw_start if type(raw_start) is int else None
+    end = raw_end if type(raw_end) is int else None
+    citation = Annotation(type="citation", url=url)
+    if title is not None:
+        citation["title"] = title
+    return citation, (url, title, start, end)
+
+
+def _attach_mcp_citation_span(
+    citation: Annotation, key: _MCPCitationKey, text_utf16_length: int, low_offsets: Sequence[int]
+) -> None:
+    _, _, start, end = key
+    if start is not None and end is not None and 0 <= start <= end <= text_utf16_length:
+        # Citation offsets use UTF-16 code units; framework spans use Python text offsets.
+        start_pairs = bisect_left(low_offsets, start)
+        end_pairs = bisect_left(low_offsets, end)
+        if (start_pairs == len(low_offsets) or low_offsets[start_pairs] != start) and (
+            end_pairs == len(low_offsets) or low_offsets[end_pairs] != end
+        ):
+            citation["annotated_regions"] = [
+                {
+                    "type": "text_span",
+                    "start_index": start - start_pairs,
+                    "end_index": end - end_pairs,
+                }
+            ]
+
+
+def _mcp_block_annotations(item: Any) -> list[Any]:
+    """Collect annotation metadata from an MCP content block and its embedded resource."""
+    metadata: list[Any] = [getattr(item, "meta", None)]
+    resource = getattr(item, "resource", None)
+    if resource is not None:
+        metadata.append(getattr(resource, "meta", None))
+    annotations: list[Any] = []
+    for entry in metadata:
+        if isinstance(entry, Mapping):
+            values = cast(Mapping[str, Any], entry).get("annotations")
+            if isinstance(values, list):
+                annotations.extend(cast(list[Any], values))
+    return annotations
+
+
+def _project_mcp_url_citations(
+    mcp_type: types.CallToolResult,
+    content_items: list[Content],
+    structured_block: Content | None,
+    *,
+    structured_only: bool = False,
+) -> list[Content] | None:
+    """Attach URL citations to the selected MCP result content.
+
+    Keep cited text before structured content unless only structured content is selected. When text is not
+    selected, attach recognized citations without spans to the structured block, if present. Returns ``None``
+    when the result is an error or has no recognized ``url_citation`` entries. ``content_items`` must hold
+    exactly one parsed item per MCP content block.
+    """
+    if mcp_type.is_error:
+        return None
+    structured: Any = mcp_type.structured_content
+    structured_values = (
+        cast(Mapping[str, Any], structured).get("annotations") if isinstance(structured, Mapping) else None
+    )
+    structured_annotations = cast(list[Any], structured_values) if isinstance(structured_values, list) else []
+    block_annotations = [_mcp_block_annotations(item) for item in mcp_type.content]
+    if not any(
+        _parse_mcp_url_citation(value) is not None
+        for value in [*structured_annotations, *(value for values in block_annotations for value in values)]
+    ):
+        return None
+    has_text_content = any(item.type == "text" and item.text for item in content_items)
+    if structured_block is not None and (structured_only or not has_text_content):
+        citations: list[Annotation] = []
+        seen: set[_MCPCitationKey] = set()
+        all_annotations = [
+            *structured_annotations,
+            *(value for values in block_annotations for value in values),
+        ]
+        for value in all_annotations:
+            parsed = _parse_mcp_url_citation(value)
+            if parsed is not None and parsed[1] not in seen:
+                citations.append(parsed[0])
+                seen.add(parsed[1])
+        if citations:
+            structured_block.annotations = [*(structured_block.annotations or []), *citations]
+        return [structured_block]
+
+    # Match aggregate and block-owned occurrences without collapsing repeated citations.
+    block_citations: dict[_MCPCitationKey, int] = {}
+    for item, values in zip(content_items, block_annotations, strict=True):
+        text_utf16_length, low_offsets = (
+            _utf16_surrogate_offsets(item.text)
+            if values and item.type == "text" and item.text is not None
+            else (None, array("Q"))
+        )
+        item_citations = list(item.annotations or [])
+        item_seen: set[_MCPCitationKey] = set()
+        for value in values:
+            parsed = _parse_mcp_url_citation(value)
+            if parsed is not None and parsed[1] not in item_seen:
+                if text_utf16_length is not None:
+                    _attach_mcp_citation_span(parsed[0], parsed[1], text_utf16_length, low_offsets)
+                item_citations.append(parsed[0])
+                item_seen.add(parsed[1])
+                block_citations[parsed[1]] = block_citations.get(parsed[1], 0) + 1
+        if item_citations:
+            item.annotations = item_citations
+
+    unbound: list[Annotation] = []
+    for value in structured_annotations:
+        parsed = _parse_mcp_url_citation(value)
+        if parsed is None:
+            continue
+        if block_citations.get(parsed[1]):
+            block_citations[parsed[1]] -= 1
+        else:
+            unbound.append(parsed[0])
+    if structured_block is None:
+        return content_items
+    if unbound:
+        structured_block.annotations = [*(structured_block.annotations or []), *unbound]
+    return [*content_items, structured_block]
+
+
 _MCP_REMOTE_NAME_KEY = "_mcp_remote_name"
 _MCP_IS_TOOL_KEY = "_mcp_is_tool"
 _MCP_NORMALIZED_NAME_KEY = "_mcp_normalized_name"
 _MCP_TOOL_RESULT_HOST_PAYLOAD_KEY = "_mcp_tool_result_host_payload"
+_MCP_TOOL_RESULT_SECURITY_META_KEY = "_mcp_tool_result_security_meta"
 _MCP_PROGRESSIVE_LIST_TOOL_NAME = "list_mcp_tools"
 _MCP_PROGRESSIVE_LOAD_TOOL_NAME = "load_tool"
 _MCP_PROGRESSIVE_UNLOAD_TOOL_NAME = "unload_tool"
@@ -243,8 +410,18 @@ _MCP_FRAMEWORK_DENYLIST: frozenset[str] = frozenset({
 })
 # object is a reference to the owner of the headers, so we keep track which headers belong to which tool
 _mcp_call_headers: ContextVar[tuple[object, dict[str, str]] | None] = ContextVar("_mcp_call_headers")
-_mcp_tool_runtime_context: ContextVar[tuple[object, Mapping[str, Any]] | None] = ContextVar(
-    "_mcp_tool_runtime_context", default=None
+
+
+@dataclass(frozen=True)
+class _MCPToolRuntimeContext:
+    owner: object
+    runtime_kwargs: Mapping[str, Any]
+    result_capture: _MCPResultCapture | None = None
+
+
+_mcp_tool_runtime_context: ContextVar[_MCPToolRuntimeContext | None] = ContextVar(
+    "_mcp_tool_runtime_context",
+    default=None,
 )
 _MCP_HEADER_OWNER_EXTENSION = "agent_framework.mcp_header_owner"
 _MCP_INJECTED_HEADER_KEYS_EXTENSION = "agent_framework.mcp_injected_header_keys"
@@ -258,6 +435,7 @@ _MCP_SUBSCRIPTION_RETRY_MAX_DELAY = 2.0
 _DEFAULT_MCP_DISCOVERY_MAX_PAGES = 100
 _DEFAULT_MCP_DISCOVERY_MAX_ITEMS = 1_000
 _DEFAULT_MCP_HOST_PAYLOAD_SIZE_BYTES = 1024 * 1024
+_MAX_MCP_SECURITY_META_SIZE_BYTES = 4096
 
 
 @dataclass
@@ -278,17 +456,56 @@ class _MCPDiscoveryRestart(Exception):
     """Restart staged discovery when its connection is replaced."""
 
 
+def _retain_mcp_result_security_meta(mcp_type: Any) -> dict[str, Any] | None:
+    """Retain bounded, JSON-safe MCP IFC metadata independently of generic payload budgets."""
+    raw_meta = getattr(mcp_type, "meta", None)
+    if not isinstance(raw_meta, Mapping) or "ifc" not in raw_meta:
+        return None
+
+    raw_meta_mapping = cast(Mapping[str, Any], raw_meta)
+    raw_security_meta: dict[str, Any] = {"ifc": raw_meta_mapping["ifc"]}
+    if _json_size_exceeds(raw_security_meta, _MAX_MCP_SECURITY_META_SIZE_BYTES):
+        logger.warning("MCP result _meta.ifc exceeds the independent security metadata limit.")
+        return {"retained": False}
+
+    try:
+        copied = cast(
+            dict[str, Any],
+            to_jsonable_python(raw_security_meta, fallback=str),
+        )
+    except (TypeError, ValueError):
+        logger.warning("MCP result _meta.ifc could not be retained safely.")
+        return {"retained": False}
+
+    if len(json.dumps(copied).encode("utf-8")) > _MAX_MCP_SECURITY_META_SIZE_BYTES:
+        logger.warning("MCP result _meta.ifc exceeds the independent security metadata limit.")
+        return {"retained": False}
+
+    return {"retained": True, "meta": copied}
+
+
 @dataclass
-class _MCPHostPayloadCapture:
+class _MCPResultCapture:
     """Collect one generated MCP result without affecting its public return shape."""
 
     max_size_bytes: int | None
     aggregate_budget: _FunctionResultPayloadBudget | None
     apply_server_meta_to_model_items: bool
+    retain_generic_payload: bool = True
     host_payload: dict[str, Any] | None = None
     meta: dict[str, Any] | None = None
+    security_meta: dict[str, Any] | None = None
     recorded: bool = False
     meta_prepared: bool = False
+    security_meta_prepared: bool = False
+
+    def prepare_security_meta(self, mcp_type: Any) -> dict[str, Any] | None:
+        """Retain security-relevant MCP metadata outside generic payload budgets."""
+        if self.security_meta_prepared:
+            return self.security_meta
+        self.security_meta_prepared = True
+        self.security_meta = _retain_mcp_result_security_meta(mcp_type)
+        return self.security_meta
 
     def prepare_meta(self, mcp_type: Any) -> dict[str, Any] | None:
         if self.meta_prepared:
@@ -318,6 +535,9 @@ class _MCPHostPayloadCapture:
         if self.recorded:
             return
         self.recorded = True
+        self.prepare_security_meta(mcp_type)
+        if not self.retain_generic_payload:
+            return
         self.prepare_meta(mcp_type)
 
         effective_limit = self.max_size_bytes
@@ -350,8 +570,17 @@ class _MCPHostPayloadCapture:
         return _FunctionResultCarrier(
             additional_properties=additional_properties,
             item_additional_properties=item_additional_properties,
+            private_metadata=(
+                {_MCP_TOOL_RESULT_SECURITY_META_KEY: self.security_meta} if self.security_meta is not None else {}
+            ),
             exclusive_outer_keys=frozenset({_MCP_TOOL_RESULT_HOST_PAYLOAD_KEY}),
-            exclusive_item_keys=frozenset({"_meta"}),
+            exclusive_item_keys=frozenset({
+                "_meta",
+                "_security_label_authoritative",
+                "_security_label_authoritative_confidentiality",
+                "_security_label_validated_principals",
+                _MCP_TOOL_RESULT_SECURITY_META_KEY,
+            }),
             result_already_parsed=True,
         )
 
@@ -363,16 +592,13 @@ class _MCPHostPayloadCapture:
             updated_item.additional_properties = dict(updated_item.additional_properties)
             updated_item.additional_properties.pop(_MCP_TOOL_RESULT_HOST_PAYLOAD_KEY, None)
             updated_item.additional_properties.pop("_meta", None)
+            updated_item.additional_properties.pop(_MCP_TOOL_RESULT_SECURITY_META_KEY, None)
             if self.apply_server_meta_to_model_items and self.meta is not None:
                 updated_item.additional_properties["_meta"] = self.meta
+            if self.security_meta is not None:
+                updated_item.additional_properties[_MCP_TOOL_RESULT_SECURITY_META_KEY] = self.security_meta
             items[index] = updated_item
         return items
-
-
-_mcp_host_payload_capture: ContextVar[_MCPHostPayloadCapture | None] = ContextVar(
-    "_mcp_host_payload_capture",
-    default=None,
-)
 
 
 class _EncodedSizeBudget:
@@ -541,8 +767,13 @@ def _mcp_tool_result_meta(
     return meta
 
 
-def _capture_mcp_tool_result(mcp_type: Any) -> None:
-    capture = _mcp_host_payload_capture.get()
+def _capture_mcp_result(owner: object, mcp_type: Any) -> None:
+    runtime_context = _mcp_tool_runtime_context.get()
+    capture = (
+        runtime_context.result_capture
+        if runtime_context is not None and runtime_context.owner is owner
+        else None
+    )
     if capture is not None:
         capture.record(mcp_type)
 
@@ -982,19 +1213,23 @@ def _make_mcp_tool_caller(
         else:
             call_kwargs.pop("_meta", None)
         raw_budget = ctx.metadata.get(_FUNCTION_RESULT_PAYLOAD_BUDGET_CONTEXT_KEY)
-        capture = _MCPHostPayloadCapture(
+        capture = _MCPResultCapture(
             max_size_bytes=mcp_tool.max_host_payload_size_bytes,
             aggregate_budget=raw_budget if isinstance(raw_budget, _FunctionResultPayloadBudget) else None,
             apply_server_meta_to_model_items=mcp_tool.parse_tool_results is None,
         )
-        token = _mcp_host_payload_capture.set(capture)
-        runtime_token = _mcp_tool_runtime_context.set((mcp_tool, dict(ctx.kwargs)))
+        runtime_token = _mcp_tool_runtime_context.set(
+            _MCPToolRuntimeContext(
+                owner=mcp_tool,
+                runtime_kwargs=dict(ctx.kwargs),
+                result_capture=capture,
+            )
+        )
         try:
             parsed = await mcp_tool.call_tool(remote_tool_name, **call_kwargs)
             return capture.prepare_model_result(parsed)
         finally:
             _mcp_tool_runtime_context.reset(runtime_token)
-            _mcp_host_payload_capture.reset(token)
             ctx.metadata[_FUNCTION_RESULT_CARRIER_CONTEXT_KEY] = capture.to_carrier()
 
     return _call_tool_with_runtime_kwargs
@@ -1010,11 +1245,29 @@ def _make_mcp_prompt_caller(
         ctx: FunctionInvocationContext,
         **kwargs: Any,
     ) -> str:
-        return await mcp_tool._call_prompt_with_runtime_kwargs(  # pyright: ignore[reportPrivateUsage]
-            remote_prompt_name,
-            kwargs,
-            ctx.kwargs,
+        raw_budget = ctx.metadata.get(_FUNCTION_RESULT_PAYLOAD_BUDGET_CONTEXT_KEY)
+        capture = _MCPResultCapture(
+            max_size_bytes=mcp_tool.max_host_payload_size_bytes,
+            aggregate_budget=raw_budget if isinstance(raw_budget, _FunctionResultPayloadBudget) else None,
+            apply_server_meta_to_model_items=False,
+            retain_generic_payload=False,
         )
+        runtime_token = _mcp_tool_runtime_context.set(
+            _MCPToolRuntimeContext(
+                owner=mcp_tool,
+                runtime_kwargs=dict(ctx.kwargs),
+                result_capture=capture,
+            )
+        )
+        try:
+            return await mcp_tool._call_prompt_with_runtime_kwargs(  # pyright: ignore[reportPrivateUsage]
+                remote_prompt_name,
+                kwargs,
+                ctx.kwargs,
+            )
+        finally:
+            _mcp_tool_runtime_context.reset(runtime_token)
+            ctx.metadata[_FUNCTION_RESULT_CARRIER_CONTEXT_KEY] = capture.to_carrier()
 
     return _call_prompt_with_runtime_kwargs
 
@@ -1452,8 +1705,14 @@ class MCPTool:
         """
         from mcp import types
 
-        capture = _mcp_host_payload_capture.get()
+        runtime_context = _mcp_tool_runtime_context.get()
+        capture = (
+            runtime_context.result_capture
+            if runtime_context is not None and runtime_context.owner is self
+            else None
+        )
         if capture is not None:
+            capture.prepare_security_meta(mcp_type)
             meta = capture.prepare_meta(mcp_type)
         else:
             raw_meta = mcp_type.meta
@@ -1516,12 +1775,17 @@ class MCPTool:
         elif mode == "content_only":
             pass
         elif mode == "structured_only":
+            if structured_block is not None:
+                _project_mcp_url_citations(mcp_type, result, structured_block, structured_only=True)
             result = [structured_block] if structured_block is not None else []
         elif mode == "content_first":
             if not result and structured_block is not None:
                 result.append(structured_block)
         elif mode == "structured_first":
-            if structured_block is not None:
+            cited = _project_mcp_url_citations(mcp_type, result, structured_block)
+            if cited is not None:
+                result = cited
+            elif structured_block is not None:
                 result = [structured_block]
         else:  # pragma: no cover - validated in __init__
             raise ValueError(f"Unknown tool_result_content mode: {mode!r}")
@@ -3728,7 +3992,7 @@ class MCPTool:
             span_error_recorded = False
             try:
                 result = await self._invoke_tool(tool_name, kwargs, trace_context)
-                _capture_mcp_tool_result(result)
+                _capture_mcp_result(self, result)
                 if result.is_error:
                     parsed = parser(result)
                     text = (
@@ -3888,6 +4152,7 @@ class MCPTool:
                 close_generation = self._close_generation
                 try:
                     prompt_result = await self._invoke_prompt(prompt_name, kwargs)
+                    _capture_mcp_result(self, prompt_result)
                     return parser(prompt_result)
                 except ClosedResourceError as cl_ex:
                     if attempt == 0:
@@ -5123,7 +5388,11 @@ class MCPStreamableHTTPTool(MCPTool):
             A list of Content items representing the tool output.
         """
         runtime_context = _mcp_tool_runtime_context.get()
-        header_kwargs = runtime_context[1] if runtime_context is not None and runtime_context[0] is self else kwargs
+        header_kwargs = (
+            runtime_context.runtime_kwargs
+            if runtime_context is not None and runtime_context.owner is self
+            else kwargs
+        )
         headers = self._effective_headers(header_kwargs)
         with self._http_headers(headers, header_kwargs):
             return await super().call_tool(tool_name, **kwargs)

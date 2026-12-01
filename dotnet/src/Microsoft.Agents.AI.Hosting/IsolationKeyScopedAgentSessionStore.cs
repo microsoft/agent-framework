@@ -14,7 +14,7 @@ namespace Microsoft.Agents.AI.Hosting;
 /// <see cref="AgentIsolationKeyProvider"/>.
 /// </summary>
 [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
-public class IsolationKeyScopedAgentSessionStore : DelegatingAgentSessionStore
+public sealed class IsolationKeyScopedAgentSessionStore : DelegatingAgentSessionStore
 {
     private const string IsolationPartitionName = "isolation";
     private static readonly AsyncLocal<string?> s_capturedIsolationKey = new();

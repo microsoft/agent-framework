@@ -15,13 +15,16 @@ from collections.abc import (
     Awaitable,
     Callable,
     Generator,
+    Iterator,
     Mapping,
     Sequence,
 )
 from contextlib import suppress
 from dataclasses import asdict, dataclass, is_dataclass
 from decimal import Decimal
+from itertools import chain
 from typing import Any, Generic, Literal, TypeVar, cast
+from urllib.parse import urlparse
 
 from agent_framework import (
     AgentResponse,
@@ -95,6 +98,7 @@ from azure.ai.agentserver.responses.streaming._builders import (
     TextContentBuilder,
 )
 
+from ._shared import _InputParserFailure  # pyright: ignore[reportPrivateUsage]
 from ._toolbox import _is_allowed_oauth_consent_link  # pyright: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)
@@ -111,6 +115,9 @@ _HOSTED_CONVERSATION_COMMITTED_KEY = "_foundry_conversation_committed"
 _HOSTED_PROVIDER_OUTPUT_COUNT_KEY = "_foundry_provider_output_count"
 _HOSTED_PROVIDER_USAGE_KEY = "_foundry_provider_usage"
 _PENDING_CONTAINER_FILE_CITATIONS_KEY = "_foundry_pending_container_file_citations"
+_PENDING_URL_CITATIONS_KEY = "_foundry_pending_url_citations"
+_MAX_PENDING_URL_CITATIONS = 100
+_MAX_PENDING_URL_CITATION_BYTES = 64 * 1024
 _CONTAINER_FILE_CITATIONS_KEY = "container_file_citations"
 _PUBLIC_STREAM_FAILURE_MESSAGE = "An internal server error occurred."
 
@@ -141,6 +148,8 @@ def _log_response_failure(  # pyright: ignore[reportUnusedFunction]
 ) -> None:
     """Log a correlated hosted response failure under the sensitive-data policy."""
     diagnostic_exception = exc.error if isinstance(exc, _PublicResponseFailure) else exc
+    if isinstance(diagnostic_exception, _InputParserFailure) and diagnostic_exception.__cause__ is not None:
+        diagnostic_exception = diagnostic_exception.__cause__
     if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
         logger.error(
             "Hosted Responses failure (phase=%s, response_id=%s, error_type=%s).",
@@ -240,6 +249,30 @@ def _container_file_citations_from_function_result(content: Content) -> list[_Co
             )
 
     return citations
+
+
+def _url_citations_from_function_result(content: Content) -> Iterator[tuple[str, str]]:
+    """Yield web sources cited by a function result in their original order."""
+    candidates = chain(
+        content.annotations or [], chain.from_iterable(item.annotations or [] for item in content.items or [])
+    )
+    for annotation in candidates:
+        if not isinstance(annotation, Mapping):
+            continue
+        annotation_mapping = cast(Mapping[str, Any], annotation)
+        if annotation_mapping.get("type") != "citation" or annotation_mapping.get("file_id"):
+            continue
+        url = annotation_mapping.get("url")
+        if not isinstance(url, str):
+            continue
+        try:
+            scheme = urlparse(url).scheme.lower()
+        except ValueError:
+            continue
+        if scheme not in {"http", "https"}:
+            continue
+        title = annotation_mapping.get("title")
+        yield url, title if isinstance(title, str) else ""
 
 
 def _annotations_to_output_text(
@@ -619,14 +652,6 @@ class _SignalledIterator(Generic[_T]):
             await self._driver
 
 
-# Reserved response metadata key pinning the workflow checkpoint that was current at the moment of
-# the last successfully persisted response-stream checkpoint. Recovery MUST resume from this specific
-# checkpoint if it exists, not simply the latest one in checkpoint_storage: the workflow may have
-# saved further checkpoints after it but before a crash, without their output ever being durably
-# recorded in response.output. If this key is missing, the workflow will resume from the latest
-# checkpoint in storage (if any), or replay the original input if none exists as no output was ever
-# durably persisted.
-_LATEST_CHECKPOINT_ID_KEY = "_last_checkpoint_id"
 # ``internal_metadata`` key carrying a truncating finish reason across resilient checkpoints, so a
 # turn cut short before a crash still ends ``incomplete`` after recovery.
 _INCOMPLETE_REASON_KEY = "_incomplete_reason"
@@ -690,8 +715,11 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._outstanding_computer_calls: set[str] = set()
         self._oauth_consent_requests: set[tuple[str, str]] = set()
         self._pending_container_file_citations: dict[str, _ContainerFileCitation] = {}
+        self._pending_url_citations: dict[str, str] = {}
+        self._pending_url_citation_bytes = 0
         self._text_annotations: list[ResponsesAnnotation] = []
         self._message_text_annotations: dict[int, list[ResponsesAnnotation]] = {}
+        self._attach_sources_on_text_close = False
         # Set when an agent update reports the model stopped early (content filter, token
         # limit); the response then ends as ``incomplete`` instead of ``completed`` so callers
         # can tell a cut-short turn from a successful one. Mirrored onto the response so it
@@ -729,6 +757,25 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                     file_id=file_id,
                     filename=filename,
                 )
+        persisted_url_citations = _hosted_internal_metadata(stream).get(_PENDING_URL_CITATIONS_KEY)
+        if persisted_url_citations is not None:
+            if not isinstance(persisted_url_citations, Sequence) or isinstance(
+                persisted_url_citations, (str, bytes, bytearray)
+            ):
+                raise RuntimeError("The persisted URL citations are invalid.")
+            skipped_url_citation = False
+            for raw_url_citation in cast(Sequence[Any], persisted_url_citations):
+                if not isinstance(raw_url_citation, Mapping):
+                    raise RuntimeError("The persisted URL citations are invalid.")
+                url_citation = cast(Mapping[str, Any], raw_url_citation)
+                url = url_citation.get("url")
+                title = url_citation.get("title")
+                if not isinstance(url, str) or not url or not isinstance(title, str):
+                    raise RuntimeError("The persisted URL citations are invalid.")
+                skipped_url_citation |= not self._retain_pending_url_citation(url, title)
+            if skipped_url_citation:
+                logger.warning("Pending URL citations exceeded the hosted source limits; excess sources were skipped.")
+                self._persist_pending_url_citations()
         for item in stream.response.get("output", []):
             if not isinstance(item, Mapping):
                 continue
@@ -737,9 +784,10 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 call_id = persisted_item.get("call_id")
                 if isinstance(call_id, str):
                     self._outstanding_computer_calls.add(call_id)
-            elif persisted_item.get("type") == "computer_call_output":
-                if isinstance(call_id := persisted_item.get("call_id"), str):
-                    self._outstanding_computer_calls.discard(call_id)
+            elif persisted_item.get("type") == "computer_call_output" and isinstance(
+                call_id := persisted_item.get("call_id"), str
+            ):
+                self._outstanding_computer_calls.discard(call_id)
             if persisted_item.get("type") != "oauth_consent_request":
                 continue
             consent_link = persisted_item.get("consent_link")
@@ -835,6 +883,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         complete_message: bool = False,
         approval_session_id: str | None = None,
         usage_source: str | None = None,
+        final_answer_content_index: int | None = None,
     ) -> AsyncGenerator[ResponseStreamEvent]:
         """Process one agent update: note its finish reason, then handle each of its contents.
 
@@ -843,9 +892,10 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         update contains a completed message's independent content parts rather than streaming
         deltas; text and refusal parts then retain their original boundaries and citation offsets.
         ``usage_source`` identifies the producer whose usage a ``replace`` snapshot replaces.
+        Set ``final_answer_content_index`` to attach sources when that final text part closes.
         """
         self.record_finish_reason(update.finish_reason)
-        for content in update.contents:
+        for index, content in enumerate(update.contents):
             async for event in self.handle(
                 content,
                 message_id=update.message_id,
@@ -854,6 +904,8 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 usage_source=usage_source,
             ):
                 yield event
+            if index == final_answer_content_index:
+                self._attach_sources_on_text_close = True
 
     async def handle(
         self,
@@ -938,6 +990,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 for citation in citations:
                     self._pending_container_file_citations[citation.filename] = citation
                 self._persist_pending_container_file_citations()
+            self.record_function_result_sources(content)
             async for event in self._stream.output_item_function_call_output(
                 content.call_id,  # type: ignore[arg-type]
                 _json_safe_to_str(content.result),
@@ -1185,14 +1238,33 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             # response stream isn't broken by one unsupported content item.
             logger.warning(f"Content type '{content.type}' is not supported yet. This is usually safe to ignore.")
 
-    def close(self) -> Generator[ResponseStreamEvent]:
-        """Flush any remaining active builder without discarding recoverable state."""
-        yield from self._close()
+    def close(self, *, final_answer: bool = False) -> Generator[ResponseStreamEvent]:
+        """Flush any remaining active builder without discarding recoverable state.
 
-    def discard_pending_container_file_citations(self) -> None:
+        Set ``final_answer`` only when the active text ends the agent's answer, so pending tool-result
+        sources attach there instead of to interim text.
+        """
+        yield from self._close(attach_sources=final_answer)
+
+    def discard_pending_citations(self) -> None:
         """Discard unmatched citations immediately before a terminal response event."""
         self._pending_container_file_citations.clear()
         self._persist_pending_container_file_citations()
+        self._pending_url_citations.clear()
+        self._pending_url_citation_bytes = 0
+        self._persist_pending_url_citations()
+
+    def record_function_result_sources(self, content: Content) -> None:
+        """Retain the bounded web sources from a function result."""
+        skipped = False
+        had_sources = False
+        for url, title in _url_citations_from_function_result(content):
+            had_sources = True
+            skipped |= not self._retain_pending_url_citation(url, title)
+        if skipped:
+            logger.warning("Pending URL citations exceeded the hosted source limits; excess sources were skipped.")
+        if had_sources:
+            self._persist_pending_url_citations()
 
     # -- Private open/close helpers --
 
@@ -1281,9 +1353,9 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._active_id = content.call_id or f"{content.server_name or 'default'}::{content.tool_name}"
         yield self._mcp_builder.emit_added()
 
-    def _close(self) -> Generator[ResponseStreamEvent]:
+    def _close(self, *, attach_sources: bool = False) -> Generator[ResponseStreamEvent]:
         if self._active_type in {"text", "refusal"}:
-            yield from self._close_message_content()
+            yield from self._close_message_content(attach_sources=attach_sources)
             if self._message_item is not None:
                 message_done = self._message_item.emit_done()
                 if self._message_text_annotations:
@@ -1341,13 +1413,18 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._active_message_id = None
         self._accumulated.clear()
 
-    def _close_message_content(self) -> Generator[ResponseStreamEvent]:
+    def _close_message_content(self, *, attach_sources: bool = False) -> Generator[ResponseStreamEvent]:
         accumulated = "".join(self._accumulated)
         if self._active_type == "text" and self._text_content is not None:
             annotations = list(self._text_annotations)
             for annotation in self._container_file_annotations_for_text(accumulated):
                 if annotation not in annotations:
                     annotations.append(annotation)
+            if attach_sources or self._attach_sources_on_text_close:
+                earlier_annotations = chain.from_iterable(self._message_text_annotations.values())
+                annotations.extend(
+                    self._source_url_annotations_for_text(accumulated, [*earlier_annotations, *annotations])
+                )
             yield self._text_content.emit_text_done(accumulated)
             for annotation in annotations:
                 yield self._text_content.emit_annotation_added(annotation)
@@ -1367,6 +1444,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._active_type = None
         self._active_id = None
         self._accumulated.clear()
+        self._attach_sources_on_text_close = False
 
     def _container_file_annotations_for_text(self, text: str) -> list[ContainerFileCitationBody]:
         candidates: list[tuple[int, int, str, _ContainerFileCitation]] = []
@@ -1412,6 +1490,53 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         if annotations:
             self._persist_pending_container_file_citations()
         return annotations
+
+    def _source_url_annotations_for_text(
+        self,
+        text: str,
+        existing: Sequence[ResponsesAnnotation],
+    ) -> list[UrlCitationBody]:
+        """Cite pending tool-result sources at the end of the final answer text, without claiming a supported span."""
+        if not text or not self._pending_url_citations:
+            return []
+        cited_urls = {
+            cast(Mapping[str, Any], annotation).get("url")
+            for annotation in existing
+            if cast(Mapping[str, Any], annotation).get("type") == "url_citation"
+        }
+        end_index = len(text)
+        annotations = [
+            UrlCitationBody(type="url_citation", url=url, title=title, start_index=end_index, end_index=end_index)
+            for url, title in self._pending_url_citations.items()
+            if url not in cited_urls
+        ]
+        self._pending_url_citations.clear()
+        self._pending_url_citation_bytes = 0
+        self._persist_pending_url_citations()
+        return annotations
+
+    def _retain_pending_url_citation(self, url: str, title: str) -> bool:
+        if url in self._pending_url_citations:
+            return True
+        if (
+            len(self._pending_url_citations) >= _MAX_PENDING_URL_CITATIONS
+            or len(url) + len(title) > _MAX_PENDING_URL_CITATION_BYTES
+        ):
+            return False
+        size = len(url.encode("utf-8", errors="surrogatepass")) + len(title.encode("utf-8", errors="surrogatepass"))
+        if self._pending_url_citation_bytes + size > _MAX_PENDING_URL_CITATION_BYTES:
+            return False
+        self._pending_url_citations[url] = title
+        self._pending_url_citation_bytes += size
+        return True
+
+    def _persist_pending_url_citations(self) -> None:
+        if not self._pending_url_citations:
+            _hosted_internal_metadata(self._stream).pop(_PENDING_URL_CITATIONS_KEY, None)
+            return
+        _hosted_internal_metadata(self._stream)[_PENDING_URL_CITATIONS_KEY] = [
+            {"url": url, "title": title} for url, title in self._pending_url_citations.items()
+        ]
 
     def _persist_pending_container_file_citations(self) -> None:
         if not self._pending_container_file_citations:

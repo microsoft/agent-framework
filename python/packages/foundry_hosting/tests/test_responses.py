@@ -15,6 +15,7 @@ import copy
 import json
 import logging
 import os
+import threading
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -58,6 +59,7 @@ from agent_framework._mcp import _MCP_TOOL_RESULT_HOST_PAYLOAD_KEY  # pyright: i
 from agent_framework.ag_ui import AgentFrameworkAgent, InMemoryAGUIThreadSnapshotStore
 from agent_framework.observability import OBSERVABILITY_SETTINGS
 from agent_framework.openai import OpenAIChatClient, OpenAIChatOptions, OpenAIContinuationToken
+from agent_framework.security import ContentLabel, IntegrityLabel, LabeledMessage
 from azure.ai.agentserver.core import FoundryAgentRequestContext, get_request_context
 from azure.ai.agentserver.responses import (
     FileResponseStore,
@@ -84,11 +86,15 @@ from openai.types.responses.response_input_item_param import ResponseInputItemPa
 from openai.types.responses.response_usage import ResponseUsage as OpenAIResponseUsage
 from pydantic import TypeAdapter
 
-from agent_framework_foundry_hosting import ResponsesHostServer, ResponsesRequest
+from agent_framework_foundry_hosting import (
+    InvalidHostedRequest,
+    ParsedHostedAgentRequest,
+    ResponsesHostServer,
+    ResponsesRequest,
+)
 from agent_framework_foundry_hosting._responses_shared import (
     _HOSTED_PROVIDER_USAGE_KEY,  # pyright: ignore[reportPrivateUsage]
     _INCOMPLETE_REASON_KEY,  # pyright: ignore[reportPrivateUsage]
-    _LATEST_CHECKPOINT_ID_KEY,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _annotations_to_output_text,  # pyright: ignore[reportPrivateUsage]
     _await_before_signal,  # pyright: ignore[reportPrivateUsage]
@@ -115,9 +121,20 @@ from agent_framework_foundry_hosting._toolbox import (
     consent_url_from_error,
 )
 
+from .foundry_hosting.web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    _DOCS_SOURCE_URL,
+    _expected_source_citations,
+    _expected_url_citation,
+    _url_citation,
+    _web_search_citation_updates,
+    _web_search_result,
+)
+
 _OPENAI_HTTPX = cast(Any, import_module(DefaultAsyncHttpxClient.__mro__[1].__module__.partition(".")[0]))
 _PRIVATE_ERROR_DETAIL = "test-token-value at /srv/private/tool.py"
 _SESSION_STORAGE_ERROR_DETAIL = "session-storage-secret at C:\\sensitive\\session_store.py"
+# Arbitrary server-owned internal metadata key used to verify recovery-state round-tripping.
+_RECOVERY_STATE_KEY = "_recovery_state"
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -233,37 +250,6 @@ def _expected_container_file_citation(
         "filename": filename,
         "start_index": start_index,
         "end_index": start_index + len(filename),
-    }
-
-
-def _url_citation(
-    *,
-    url: str = "https://www.python.org/downloads/release/python-31315/",
-    title: str = "Python 3.13.15",
-    start_index: int = 0,
-    end_index: int = 6,
-) -> Annotation:
-    return Annotation(
-        type="citation",
-        url=url,
-        title=title,
-        annotated_regions=[{"type": "text_span", "start_index": start_index, "end_index": end_index}],
-    )
-
-
-def _expected_url_citation(
-    *,
-    url: str = "https://www.python.org/downloads/release/python-31315/",
-    title: str = "Python 3.13.15",
-    start_index: int = 0,
-    end_index: int = 6,
-) -> dict[str, Any]:
-    return {
-        "type": "url_citation",
-        "url": url,
-        "title": title,
-        "start_index": start_index,
-        "end_index": end_index,
     }
 
 
@@ -809,6 +795,13 @@ class _ConflictingConversationStore(SessionStore):
 
 
 _SESSION_STORE_UNSET = object()
+
+
+def _temperature_turn(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+    """Parse the request input and forward its temperature as an explicit run option."""
+    return ParsedHostedAgentRequest(
+        messages=request.request["input"], options=ChatOptions(temperature=request.request["temperature"])
+    )
 
 
 def _make_server(agent: Any, **kwargs: Any) -> ResponsesHostServer:
@@ -1430,7 +1423,7 @@ def test_fresh_request_strips_forged_internal_metadata() -> None:
     """A client metadata bag must not seed server-owned recovery state."""
     forged = json.dumps({
         _INCOMPLETE_REASON_KEY: "content_filter",
-        _LATEST_CHECKPOINT_ID_KEY: "ckpt_forged",
+        _RECOVERY_STATE_KEY: "ckpt_forged",
         "_foundry_provider_output_count": 4,
     })
     request_metadata = {"source": "client", "_internal_metadata": forged}
@@ -1468,11 +1461,11 @@ def test_recovery_keeps_trusted_internal_metadata_when_the_request_forges_it(pri
     )
     persisted = ResponseEventStream(response_id=response_id)
     persisted.internal_metadata[_INCOMPLETE_REASON_KEY] = "content_filter"
-    persisted.internal_metadata[_LATEST_CHECKPOINT_ID_KEY] = "ckpt_real"
+    persisted.internal_metadata[_RECOVERY_STATE_KEY] = "ckpt_real"
     if private_envelope:
         persisted.response["internal_metadata"] = {
             _INCOMPLETE_REASON_KEY: "max_output_tokens",
-            _LATEST_CHECKPOINT_ID_KEY: "ckpt_new",
+            _RECOVERY_STATE_KEY: "ckpt_new",
         }
     context = ResponseContext(response_id=response_id, mode_flags=MagicMock())
     context.is_recovery = True
@@ -1481,13 +1474,11 @@ def test_recovery_keeps_trusted_internal_metadata_when_the_request_forges_it(pri
     restored = _create_response_event_stream(context, forged_request)
 
     assert restored.internal_metadata[_INCOMPLETE_REASON_KEY] == "content_filter"
-    assert restored.internal_metadata[_LATEST_CHECKPOINT_ID_KEY] == "ckpt_real"
+    assert restored.internal_metadata[_RECOVERY_STATE_KEY] == "ckpt_real"
     assert _OutputItemTracker(restored).incomplete_reason == (
         ResponseIncompleteReason.MAX_OUTPUT_TOKENS if private_envelope else ResponseIncompleteReason.CONTENT_FILTER
     )
-    assert _hosted_internal_metadata(restored)[_LATEST_CHECKPOINT_ID_KEY] == (
-        "ckpt_new" if private_envelope else "ckpt_real"
-    )
+    assert _hosted_internal_metadata(restored)[_RECOVERY_STATE_KEY] == ("ckpt_new" if private_envelope else "ckpt_real")
 
 
 @pytest.mark.parametrize("invalid", [[], "corrupt", 1])
@@ -1540,12 +1531,12 @@ def test_full_public_metadata_records_incomplete_reason_outside_the_quota() -> N
 
     tracker.record_finish_reason("length")
     tracker.record_finish_reason("content_filter")
-    _hosted_internal_metadata(stream)[_LATEST_CHECKPOINT_ID_KEY] = "ckpt_saved"
+    _hosted_internal_metadata(stream)[_RECOVERY_STATE_KEY] = "ckpt_saved"
 
     assert tracker.incomplete_reason == ResponseIncompleteReason.CONTENT_FILTER
     assert stream.response["metadata"] == metadata
     assert "_internal_metadata" not in stream.response["metadata"]
-    assert stream.response["internal_metadata"][_LATEST_CHECKPOINT_ID_KEY] == "ckpt_saved"
+    assert stream.response["internal_metadata"][_RECOVERY_STATE_KEY] == "ckpt_saved"
     assert stream.response["internal_metadata"][_INCOMPLETE_REASON_KEY] == "content_filter"
 
     recovered = _OutputItemTracker(
@@ -1832,8 +1823,8 @@ class TestResponsesHostServerInit:
             _make_server(agent, history_source="host")
         with pytest.raises(ValueError, match="background_source"):
             _make_server(agent, background_source="host")
-        with pytest.raises(ValueError, match="unsupported_options"):
-            _make_server(agent, unsupported_options="silent")
+        with pytest.raises(ValueError, match="extra_fields"):
+            _make_server(agent, extra_fields="silent")
 
     @pytest.mark.parametrize(
         ("setting", "value"),
@@ -2028,7 +2019,7 @@ class TestAgentSessionPersistence:
         first = await _post(server, input_text="first")
         second = await _post(server, input_text="second", previous_response_id=first.json()["id"])
 
-        assert second.json()["status"] == "completed"
+        assert second.json()["status"] == "completed", second.json()
         assert [[message.text for message in call] for call in client.calls] == [
             ["first"],
             ["first", "recorded", "second"],
@@ -2273,59 +2264,237 @@ class TestAgentSessionPersistence:
         assert "store=false cannot continue agent-managed downstream service history" in _failure_message(events)
         assert len(client.calls) == 1
 
-    async def test_extra_options_overlay_then_developer_hook_preserves_defaults(self) -> None:
+    async def test_default_parser_does_not_forward_request_fields_as_run_options(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         client = _RecordingHistoryClient()
         agent = Agent(client=client, default_options=OpenAIChatOptions(temperature=0.2, max_tokens=256))
         defaults = dict(agent.default_options)
+        server = _make_server(agent)
 
-        def prepare_options(_request: Any, options: dict[str, Any]) -> dict[str, Any]:
-            options.pop("temperature")
-            return options
-
-        server = _make_server(agent, prepare_options=prepare_options)
-        response = await _post_json(
-            server,
-            {
-                "input": "hello",
-                "model": "test-model",
-                "temperature": 0.8,
-                "max_output_tokens": 300,
-                "max_tokens": 150,
-                "session_id": "forged-sandbox",
-                "call_id": "forged-call",
-            },
-        )
+        with caplog.at_level(logging.WARNING):
+            response = await _post_json(
+                server,
+                {
+                    "input": "hello",
+                    "model": "test-model",
+                    "temperature": 0.8,
+                    "max_output_tokens": 300,
+                    "max_tokens": 150,
+                    "session_id": "forged-sandbox",
+                },
+            )
 
         assert response.json()["status"] == "completed"
         assert client.options[0]["temperature"] == 0.2
-        assert client.options[0]["max_tokens"] == 150
+        assert client.options[0]["max_tokens"] == 256
         assert "session_id" not in client.options[0]
-        assert "call_id" not in client.options[0]
         assert agent.default_options == defaults
+        assert "max_output_tokens, max_tokens, session_id, temperature" in caplog.text
+        assert "Supply parse_input to consume them." in caplog.text
 
-    async def test_hook_cannot_reintroduce_host_owned_storage_or_identity(self) -> None:
-        agent = _make_agent()
+    @pytest.mark.parametrize("is_async", [False, True])
+    async def test_parse_input_supplies_run_options_and_current_messages(self, is_async: bool) -> None:
+        client = _RecordingHistoryClient()
+        agent = Agent(client=client, default_options=OpenAIChatOptions(temperature=0.2, max_tokens=256))
+        defaults = dict(agent.default_options)
+        seen: list[ResponsesRequest] = []
+
+        def build_turn(request: ResponsesRequest) -> ParsedHostedAgentRequest[OpenAIChatOptions]:
+            seen.append(request)
+            return ParsedHostedAgentRequest[OpenAIChatOptions](
+                messages=f"parsed: {request.request['input']}",
+                options={"temperature": request.request["temperature"], "reasoning": {"effort": "high"}},
+            )
+
+        async def parse_async(request: ResponsesRequest) -> ParsedHostedAgentRequest[OpenAIChatOptions]:
+            return build_turn(request)
+
+        server = _make_server(agent, parse_input=parse_async if is_async else build_turn, extra_fields="error")
+        response = await _post_json(server, {"input": "hello", "model": "test-model", "temperature": 0.8})
+
+        assert response.json()["status"] == "completed"
+        assert client.options[0]["temperature"] == 0.8
+        assert client.options[0]["reasoning"] == {"effort": "high"}
+        assert client.options[0]["max_tokens"] == 256
+        assert client.calls[0][-1].text == "parsed: hello"
+        assert agent.default_options == defaults
+        assert seen[0].response_id == response.json()["id"]
+
+    async def test_parse_input_messages_follow_stored_history(self) -> None:
+        client = _RecordingHistoryClient()
         server = _make_server(
-            agent,
-            prepare_options=lambda _request, options: {**options, "store": True, "agent_session_id": "forged"},
+            Agent(client=client),
+            parse_input=lambda request: ParsedHostedAgentRequest(
+                messages=f"parsed: {request.request['input']}", options=ChatOptions()
+            ),
         )
-        response = await _post_json(server, {"input": "one shot", "store": False})
+        first = await _post_json(server, {"input": "first", "model": "test-model"})
+        second = await _post_json(
+            server, {"input": "second", "model": "test-model", "previous_response_id": first.json()["id"]}
+        )
+
+        assert second.json()["status"] == "completed"
+        texts = [message.text for message in client.calls[1]]
+        assert texts == ["parsed: first", "recorded", "parsed: second"]
+
+    @pytest.mark.parametrize("content_list", [False, True])
+    async def test_parsed_message_metadata_and_labels_survive_history(self, content_list: bool) -> None:
+        client = _RecordingHistoryClient()
+        content = [Content.from_text("labeled")] if content_list else "labeled"
+        labeled = LabeledMessage(
+            role="user", content=content, security_label=ContentLabel(integrity=IntegrityLabel.UNTRUSTED)
+        )
+        labeled.author_name = "external"
+        labeled.message_id = "labeled-id"
+        labeled.additional_properties["source"] = "external"
+        message = Message(
+            "user",
+            ["parsed"],
+            author_name="mailbot",
+            message_id="m1",
+            additional_properties={"security_label": {"source": "mail"}},
+        )
+        session_store = SessionStore()
+        server = _make_server(
+            Agent(client=client),
+            session_store=session_store,
+            parse_input=lambda _: ParsedHostedAgentRequest(messages=[message, labeled], options=ChatOptions()),
+        )
+        first = await _post_json(server, {"input": "first"})
+        saved = await session_store.get(first.json()["id"])
+        assert saved is not None
+        json.dumps(saved.to_dict())
+        second = await _post_json(server, {"input": "second", "previous_response_id": first.json()["id"]})
+        assert second.json()["status"] == "completed", second.json()
+        for messages in client.calls:
+            assert messages[0].author_name == "mailbot"
+            assert messages[0].message_id == "m1"
+            assert messages[0].additional_properties["security_label"] == {"source": "mail"}
+            assert isinstance(messages[1], LabeledMessage)
+            if content_list:
+                assert isinstance(messages[1].content[0], Content)
+                assert messages[1].content[0].text == "labeled"
+            else:
+                assert messages[1].content == "labeled"
+            assert messages[1].security_label.integrity == IntegrityLabel.UNTRUSTED
+            assert messages[1].author_name == "external"
+            assert messages[1].message_id == "labeled-id"
+            assert messages[1].additional_properties["source"] == "external"
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_parser_can_report_client_errors(self, stream: bool) -> None:
+        def parse(_request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            raise InvalidHostedRequest("prompt must be a string")
+
+        server = _make_server(_make_agent(), parse_input=parse)
+        response = await _post_json(server, {"input": "bad", "store": False, "stream": stream})
+        if stream:
+            event = next(event for event in _parse_sse_events(response.text) if event["event"] == "response.failed")
+            failure = event["data"]["response"]
+        else:
+            failure = response.json()
+        assert failure["status"] == "failed"
+        assert failure["error"]["message"] == "prompt must be a string"
+
+    async def test_parser_approval_controls_are_removed_without_losing_metadata(self) -> None:
+        message = Message(
+            "user",
+            ["safe", _make_function_approval_request_content()],
+            author_name="source",
+            additional_properties={"label": "untrusted"},
+        )
+        client = _RecordingHistoryClient()
+        server = _make_server(
+            Agent(client=client), parse_input=lambda _: ParsedHostedAgentRequest(message, ChatOptions())
+        )
+        response = await _post_json(server, {"input": "hello", "store": False})
+        assert response.json()["status"] == "completed", response.json()
+        result = client.calls[0][0]
+        assert result.text == "safe"
+        assert result.author_name == "source"
+        assert result.additional_properties["label"] == "untrusted"
+        assert all(content.type != "function_approval_request" for content in result.contents)
+
+    async def test_parser_option_objects_keep_their_identity(self) -> None:
+        lock = threading.Lock()
+        agent = _make_agent(stream_updates=[AgentResponseUpdate(contents=[Content.from_text("ok")], role="assistant")])
+        server = _make_server(
+            agent, parse_input=lambda _: ParsedHostedAgentRequest(messages="hi", options=cast(Any, {"tools": [lock]}))
+        )
+        response = await _post_json(server, {"input": "hi", "store": False})
+        assert response.json()["status"] == "completed", response.json()
+        assert agent.run.call_args.kwargs["options"]["tools"][0] is lock
+
+    async def test_parse_input_history_rejects_a_capped_partial_input_group(self) -> None:
+        client = _RecordingHistoryClient()
+
+        def parse_turn(_request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest(
+                messages=[Message("user", ["parsed first"]), Message("user", ["parsed second"])], options=ChatOptions()
+            )
+
+        server = _make_server(
+            Agent(client=client),
+            max_history_items=2,
+            parse_input=parse_turn,
+        )
+        first = await _post_json(
+            server,
+            {
+                "input": [
+                    {"role": "user", "content": "first"},
+                    {"role": "user", "content": "second"},
+                ],
+                "model": "test-model",
+            },
+        )
+        response = await _post_json(
+            server,
+            {"input": "next", "model": "test-model", "previous_response_id": first.json()["id"]},
+        )
 
         assert response.json()["status"] == "failed"
-        assert "host-controlled" in response.json()["error"]["message"]
+        assert "only partially present" in response.json()["error"]["message"]
+
+    @pytest.mark.parametrize(
+        ("turn", "payload", "error"),
+        [
+            (
+                ParsedHostedAgentRequest(messages="x", options=ChatOptions(), stream=True),
+                {"stream": False},
+                "ParsedHostedAgentRequest.stream=True",
+            ),
+            (
+                ParsedHostedAgentRequest(messages="x", options=ChatOptions(), background=True),
+                {},
+                "ParsedHostedAgentRequest.background=True",
+            ),
+            ("not a turn", {}, "parse_input must return ParsedHostedAgentRequest"),
+        ],
+    )
+    async def test_parse_input_contract_failures_are_public(
+        self, turn: Any, payload: dict[str, Any], error: str
+    ) -> None:
+        agent = _make_agent()
+        server = _make_server(agent, parse_input=lambda _request: turn)
+        response = await _post_json(server, {"input": "one shot", "store": False, **payload})
+
+        assert response.json()["status"] == "failed"
+        assert error in response.json()["error"]["message"]
         agent.run.assert_not_called()
 
-    async def test_prepare_options_failure_is_sanitized(
+    async def test_parse_input_failure_is_sanitized(
         self,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        private_error_detail = "prepare-options-secret at C:\\sensitive\\prepare_options.py"
+        private_error_detail = "parse-input-secret at C:\\sensitive\\parse_input.py"
 
-        def prepare_options(_request: Any, _options: dict[str, Any]) -> dict[str, Any]:
+        def parse_input(_request: Any) -> ParsedHostedAgentRequest:
             raise RuntimeError(private_error_detail)
 
         agent = _make_agent()
-        server = _make_server(agent, prepare_options=prepare_options)
+        server = _make_server(agent, parse_input=parse_input)
 
         with caplog.at_level(logging.ERROR, logger="agent_framework_foundry_hosting._responses_shared"):
             response = await _post_json(server, {"input": "one shot", "store": False})
@@ -2340,7 +2509,7 @@ class TestAgentSessionPersistence:
         assert "error_type=RuntimeError" in caplog.text
         agent.run.assert_not_called()
 
-    async def test_nested_extra_body_cannot_override_unstored_openai_request(self) -> None:
+    async def test_extra_body_is_ignored_on_requests_and_forwarded_from_parser_options(self) -> None:
         outbound: list[dict[str, Any]] = []
 
         def handle_request(request: Any) -> Any:
@@ -2367,57 +2536,154 @@ class TestAgentSessionPersistence:
             max_retries=0,
         ) as openai:
             agent = Agent(client=OpenAIChatClient(model="test-model", async_client=openai))
-            server = _make_server(agent)
-            rejected = await _post_json(
-                server,
-                {"input": "unsafe", "store": False, "extra_body": {"extra_body": {"store": True}}},
-            )
-            assert rejected.json()["status"] == "failed"
-            assert "Nested extra_body" in rejected.json()["error"]["message"]
-            assert outbound == []
-
-            legacy_default = Agent(
-                client=OpenAIChatClient(model="test-model", async_client=openai),
-                default_options=cast(Any, {"extra_body": {"store": True}}),
-            )
-            legacy_server = _make_server(legacy_default, history_source="agent_managed")
-            rejected_default = await _post_json(legacy_server, {"input": "unsafe", "store": False})
-            assert rejected_default.json()["status"] == "failed"
-            assert "default extra_body" in rejected_default.json()["error"]["message"]
-            assert outbound == []
-
-            unstored = await _post_json(
+            server = _make_server(agent, extra_fields="ignore")
+            ignored = await _post_json(
                 server,
                 {"input": "safe", "store": False, "extra_body": {"temperature": 0.1}},
             )
+            parsed_server = _make_server(
+                agent,
+                parse_input=lambda _request: ParsedHostedAgentRequest(
+                    messages="parsed", options=cast(Any, {"extra_body": {"custom_setting": "value"}})
+                ),
+            )
+            parsed = await _post_json(parsed_server, {"input": "parsed", "store": False})
 
-        assert unstored.json()["status"] == "completed", unstored.json()
-        assert len(outbound) == 1
+        assert ignored.json()["status"] == "completed", ignored.json()
+        assert parsed.json()["status"] == "completed", parsed.json()
+        assert len(outbound) == 2
         assert outbound[0]["store"] is False
-        assert outbound[0]["temperature"] == 0.1
+        assert "temperature" not in outbound[0]
         assert "extra_body" not in outbound[0]
+        assert outbound[1]["store"] is False
+        assert outbound[1]["custom_setting"] == "value"
 
-    async def test_unsupported_options_policy_rejects_custom_agent(self) -> None:
+    async def test_parse_input_options_reject_custom_agent(self) -> None:
         agent = _StrictCustomAgent()
-        server = _make_server(agent, history_source="agent_managed", unsupported_options="error")
-        response = await _post_json(server, {"input": "hello", "temperature": 0.8})
+        server = _make_server(
+            agent,
+            history_source="agent_managed",
+            parse_input=lambda _request: ParsedHostedAgentRequest(
+                messages="hello", options=ChatOptions(temperature=0.8)
+            ),
+        )
+        response = await _post_json(server, {"input": "hello"})
 
         assert response.json()["status"] == "failed"
-        assert "does not accept caller runtime options" in response.json()["error"]["message"]
+        assert response.json()["error"]["message"] == "An internal server error occurred."
+        assert agent.calls == []
+
+    async def test_parse_input_options_forwarded_to_custom_agent_that_accepts_options(self) -> None:
+        class OptionsAgent(_StrictCustomAgent):
+            def __init__(self) -> None:
+                super().__init__()
+                self.options_seen: dict[str, Any] | None = None
+
+            def run(
+                self,
+                messages: Any = None,
+                *,
+                stream: bool = False,
+                session: AgentSession | None = None,
+                options: Mapping[str, Any] | None = None,
+                function_invocation_kwargs: Mapping[str, Any] | None = None,
+                client_kwargs: Mapping[str, Any] | None = None,
+            ) -> ResponseStream[AgentResponseUpdate, AgentResponse]:
+                self.options_seen = dict(options or {})
+                return super().run(
+                    messages,
+                    stream=stream,
+                    session=session,
+                    function_invocation_kwargs=function_invocation_kwargs,
+                    client_kwargs=client_kwargs,
+                )
+
+        agent = OptionsAgent()
+        server = _make_server(
+            agent,
+            history_source="agent_managed",
+            parse_input=lambda _request: ParsedHostedAgentRequest(
+                messages="hello", options=ChatOptions(temperature=0.8)
+            ),
+        )
+        response = await _post_json(server, {"input": "hello"})
+
+        assert response.json()["status"] == "completed"
+        assert agent.options_seen == {"temperature": 0.8}
+        assert agent.calls[0][-1].text == "hello"
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("extra", [{"new": "testing"}, {"temperature": 0.8}, {"extra_body": {"new": "testing"}}])
+    @pytest.mark.parametrize("prefix", ["", "v1/"])
+    async def test_extra_fields_error_policy_rejects_request(
+        self, stream: bool, extra: dict[str, Any], prefix: str
+    ) -> None:
+        agent = _StrictCustomAgent()
+        server = _make_server(agent, history_source="agent_managed", extra_fields="error", prefix=prefix)
+        path = "/v1/responses" if prefix else "/responses"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+            response = await client.post(path, json={"input": "hello", "stream": stream, **extra})
+
+        assert response.status_code == 400
+        assert response.headers["content-type"] == "application/json"
+        assert response.json()["error"]["code"] == "unsupported_parameter"
+        assert response.json()["error"]["type"] == "invalid_request_error"
+        assert "Supply parse_input" in response.json()["error"]["message"]
+        assert next(iter(extra)) in response.json()["error"]["message"]
+        assert agent.calls == []
+
+    async def test_extra_fields_error_policy_handles_root_path(self) -> None:
+        agent = _StrictCustomAgent()
+        server = _make_server(agent, history_source="agent_managed", extra_fields="error")
+        transport = httpx.ASGITransport(app=server, root_path="/")
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post("/responses", json={"input": "hello", "temperature": 0.8})
+
+        assert response.status_code == 400
+        assert "temperature" in response.json()["error"]["message"]
+        assert agent.calls == []
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_extra_fields_error_policy_accepts_consumed_fields(self, stream: bool) -> None:
+        agent = _StrictCustomAgent()
+        server = _make_server(agent, history_source="agent_managed", extra_fields="error")
+
+        response = await _post_json(
+            server, {"input": "hello", "stream": stream, "model": "test-model", "metadata": {"key": "value"}}
+        )
+
+        assert response.status_code == 200
+        assert len(agent.calls) == 1
+        if stream:
+            assert response.headers["content-type"].startswith("text/event-stream")
+            assert "event: response.completed" in response.text
+        else:
+            assert response.json()["status"] == "completed"
+
+    @pytest.mark.parametrize(("body", "code"), [("{", "invalid_request_error"), ("[]", "invalid_request")])
+    async def test_extra_fields_error_policy_preserves_sdk_body_validation(self, body: str, code: str) -> None:
+        agent = _StrictCustomAgent()
+        server = _make_server(agent, history_source="agent_managed", extra_fields="error")
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+            response = await client.post("/responses", content=body, headers={"content-type": "application/json"})
+
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == code
         assert agent.calls == []
 
     @pytest.mark.parametrize(("policy", "warn"), [("warn", True), ("ignore", False)])
-    async def test_custom_agent_unsupported_options_warning_policy(
+    async def test_custom_agent_extra_fields_warning_policy(
         self, policy: str, warn: bool, caplog: pytest.LogCaptureFixture
     ) -> None:
         agent = _StrictCustomAgent()
-        server = _make_server(agent, history_source="agent_managed", unsupported_options=policy)
+        server = _make_server(agent, history_source="agent_managed", extra_fields=policy)
 
         with caplog.at_level(logging.WARNING):
             response = await _post(server, temperature=0.5)
 
         assert response.json()["status"] == "completed"
-        assert ("Agent doesn't support runtime options" in caplog.text) is warn
+        assert ("not allowed by the default input parser: temperature" in caplog.text) is warn
 
     @pytest.mark.parametrize(
         ("finish_reason", "expected_status"),
@@ -2554,6 +2820,58 @@ class TestAgentSessionPersistence:
         assert output_done["item"] == message
         assert response.to_dict() == original_response
 
+    async def test_provider_background_attaches_tool_result_sources_to_final_answer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        answer = "Python 3.13.15 is out."
+        response = AgentResponse(
+            messages=[
+                Message(
+                    role="assistant",
+                    contents=[
+                        Content.from_text("Let me search."),
+                        Content.from_function_call("call_1", "web_search", arguments={}),
+                    ],
+                ),
+                Message(role="tool", contents=[_web_search_result("call_1")]),
+                Message(role="assistant", contents=[Content.from_text(answer)]),
+            ],
+            finish_reason="stop",
+        )
+        agent = Agent(client=_ServiceStorageRecordingClient())
+
+        async def run(messages: Any = None, *, session: AgentSession, **kwargs: Any) -> AgentResponse:
+            del messages, kwargs
+            session.service_session_id = "private-service-conversation"
+            return response
+
+        monkeypatch.setattr(agent, "run", MagicMock(side_effect=run))
+        server = _make_server(
+            agent,
+            session_store=SessionStore(),
+            history_source="inference_service",
+            background_source="inference_service",
+            resilient_background=True,
+            response_store=FileResponseStore(storage_dir=tmp_path),
+        )
+        request = CreateResponse(input="hello", store=True, background=True)
+        context = ResponseContext(response_id="outer-response", mode_flags=MagicMock())
+
+        with patch.object(ResponseContext, "get_input_items", new=AsyncMock(return_value=[])):
+            events = [
+                event
+                async for event in server._handle_response(request, context, asyncio.Event())
+                if isinstance(event, Mapping)
+            ]
+
+        completed = next(event["response"] for event in events if event["type"] == "response.completed")
+        messages = [item for item in completed["output"] if item["type"] == "message"]
+        parts = [part for message in messages for part in message["content"] if part["type"] == "output_text"]
+        assert len(parts) == len(messages)
+        assert [part["text"] for part in parts] == ["Let me search.", answer]
+        assert parts[0]["annotations"] == []
+        assert parts[1]["annotations"] == _expected_source_citations(answer)
+
     async def test_provider_background_keeps_private_token_under_outer_response(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2585,6 +2903,7 @@ class TestAgentSessionPersistence:
             background_source="inference_service",
             resilient_background=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
+            parse_input=_temperature_turn,
         )
         request = CreateResponse(input="hello", store=True, background=True, temperature=0.35)
         context = ResponseContext(response_id="outer-response", mode_flags=MagicMock())
@@ -2820,6 +3139,7 @@ class TestAgentSessionPersistence:
                 background_source="inference_service",
                 resilient_background=True,
                 response_store=FileResponseStore(storage_dir=tmp_path),
+                parse_input=_temperature_turn,
             )
 
         request = CreateResponse(input="hello", store=True, background=True, temperature=0.25)
@@ -3096,6 +3416,7 @@ class TestAgentSessionPersistence:
             background_source="inference_service",
             resilient_background=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
+            parse_input=_temperature_turn,
         )
         context = ResponseContext(response_id="outer-tool-response", mode_flags=MagicMock())
         request = CreateResponse(input="email bob", store=True, background=True, temperature=0.42)
@@ -4524,6 +4845,56 @@ class TestNonStreaming:
             _expected_file_citation(),
         ]
 
+    async def test_function_result_url_citations_wait_for_final_output_text(self) -> None:
+        answer = "Python 3.13.15 is out."
+        releases_url = "https://www.python.org/downloads/"
+        second_search = Content.from_function_result(
+            "call_2",
+            result=[
+                Content.from_text(
+                    "Release list.", annotations=[Annotation(type="citation", url=releases_url, title="Releases")]
+                )
+            ],
+        )
+        updates = [
+            *_web_search_citation_updates("Let me search more.")[:-1],
+            AgentResponseUpdate(
+                contents=[Content.from_text("Let me search more.")], role="assistant", message_id="msg_interim"
+            ),
+            AgentResponseUpdate(
+                contents=[Content.from_function_call("call_2", "web_search", arguments={})],
+                role="assistant",
+                message_id="msg_call_2",
+            ),
+            AgentResponseUpdate(contents=[second_search], role="tool", message_id="msg_result_2"),
+            AgentResponseUpdate(
+                contents=[Content.from_text(answer, annotations=[_url_citation()])],
+                role="assistant",
+                message_id="msg_answer",
+            ),
+        ]
+
+        resp = await _post(_make_server(_make_agent(stream_updates=updates)), stream=False)
+
+        assert resp.status_code == 200
+        output = resp.json()["output"]
+        assert [item["type"] for item in output] == [
+            "function_call",
+            "function_call_output",
+            "message",
+            "function_call",
+            "function_call_output",
+            "message",
+        ]
+        assert output[2]["content"][0]["annotations"] == []
+        assert output[5]["content"][0]["annotations"] == [
+            _expected_url_citation(),
+            _expected_url_citation(
+                url=_DOCS_SOURCE_URL, title="What's New", start_index=len(answer), end_index=len(answer)
+            ),
+            _expected_url_citation(url=releases_url, title="Releases", start_index=len(answer), end_index=len(answer)),
+        ]
+
     async def test_latest_pending_container_file_citation_replaces_same_filename(self) -> None:
         agent = _make_agent(
             stream_updates=[
@@ -5157,12 +5528,23 @@ class TestNonStreaming:
         body = resp.json()
         assert body["status"] == "completed"
 
-    async def test_chat_options_forwarded(self) -> None:
+    async def test_parse_input_options_forwarded(self) -> None:
         agent = _make_agent(
             response=AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("ok")])]),
             raw_agent=True,
         )
-        server = _make_server(agent)
+        server = _make_server(
+            agent,
+            parse_input=lambda request: ParsedHostedAgentRequest(
+                messages=request.request["input"],
+                options=ChatOptions(
+                    temperature=request.request["temperature"],
+                    top_p=request.request["top_p"],
+                    max_tokens=request.request["max_output_tokens"],
+                    allow_multiple_tool_calls=request.request["parallel_tool_calls"],
+                ),
+            ),
+        )
         resp = await _post(
             server,
             stream=False,
@@ -5199,12 +5581,23 @@ class TestStreaming:
     The opposite case, where the client requested a non-streaming response, is tested in `TestNonStreaming`.
     """
 
-    async def test_chat_options_forwarded(self) -> None:
+    async def test_parse_input_options_forwarded(self) -> None:
         agent = _make_agent(
             stream_updates=[AgentResponseUpdate(contents=[Content.from_text("ok")], role="assistant")],
             raw_agent=True,
         )
-        server = _make_server(agent)
+        server = _make_server(
+            agent,
+            parse_input=lambda request: ParsedHostedAgentRequest(
+                messages=request.request["input"],
+                options=ChatOptions(
+                    temperature=request.request["temperature"],
+                    top_p=request.request["top_p"],
+                    max_tokens=request.request["max_output_tokens"],
+                    allow_multiple_tool_calls=request.request["parallel_tool_calls"],
+                ),
+            ),
+        )
         resp = await _post(
             server,
             stream=True,
@@ -5400,6 +5793,199 @@ class TestStreaming:
         completed = next(event["data"]["response"] for event in events if event["event"] == "response.completed")
         final_message = next(item for item in completed["output"] if item["type"] == "message")
         assert final_message["content"][0]["annotations"] == [expected_annotation]
+
+    async def test_function_result_url_citations_are_consistent_across_stream_events(self) -> None:
+        answer = "Python 3.13.15 is out."
+        resp = await _post(
+            _make_server(_make_agent(stream_updates=_web_search_citation_updates(answer))),
+            stream=True,
+        )
+
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.text)
+        expected = _expected_source_citations(answer)
+        annotation_events = [event for event in events if event["event"] == "response.output_text.annotation.added"]
+        assert [event["data"]["annotation"] for event in annotation_events] == expected
+        content_done = next(event for event in events if event["event"] == "response.content_part.done")
+        assert content_done["data"]["part"]["annotations"] == expected
+        completed = next(event["data"]["response"] for event in events if event["event"] == "response.completed")
+        final_message = next(item for item in completed["output"] if item["type"] == "message")
+        assert final_message["content"][0]["annotations"] == expected
+
+    async def test_pending_url_citations_survive_recovery_and_are_discarded_at_completion(self) -> None:
+        stream = ResponseEventStream(response_id="resp_url_citations")
+        stream.emit_created()
+        stream.emit_in_progress()
+        tracker = _OutputItemTracker(stream)
+        _ = [event async for event in tracker.handle(Content.from_function_call("call_1", "web_search", arguments={}))]
+        _ = [event async for event in tracker.handle(_web_search_result("call_1"))]
+        _ = list(tracker.close())
+        _ = stream.checkpoint()
+
+        recovered = _OutputItemTracker(stream)
+        interim = [event async for event in recovered.handle(Content.from_text("Checking."), message_id="msg_interim")]
+        interim.extend(recovered.close())
+        assert not any(event["type"] == "response.output_text.annotation.added" for event in interim)
+
+        events = [event async for event in recovered.handle(Content.from_text("Done."), message_id="msg_final")]
+        events.extend(recovered.close(final_answer=True))
+        annotations = [
+            event["annotation"] for event in events if event["type"] == "response.output_text.annotation.added"
+        ]
+        assert annotations == _expected_source_citations("Done.")
+
+        _ = [event async for event in recovered.handle(_web_search_result("call_2"))]
+        recovered.discard_pending_citations()
+        discarded = _OutputItemTracker(stream)
+        events = [event async for event in discarded.handle(Content.from_text("Later."), message_id="msg_later")]
+        events.extend(discarded.close(final_answer=True))
+        assert not any(event["type"] == "response.output_text.annotation.added" for event in events)
+
+    @pytest.mark.parametrize("final_already_cites", [False, True])
+    async def test_pending_sources_deduplicate_across_final_message_parts_only(self, final_already_cites: bool) -> None:
+        stream = ResponseEventStream(response_id="resp_multipart_citations")
+        stream.emit_created()
+        stream.emit_in_progress()
+        tracker = _OutputItemTracker(stream)
+        _ = [event async for event in tracker.handle(Content.from_text("Interim", annotations=[_url_citation()]))]
+        _ = list(tracker.close())
+        _ = [event async for event in tracker.handle(_web_search_result("call_1"))]
+        update = AgentResponseUpdate(
+            contents=[
+                Content.from_text("First", annotations=[_url_citation()] if final_already_cites else None),
+                Content.from_text(" final"),
+            ],
+            role="assistant",
+            message_id="final",
+        )
+        events = [event async for event in tracker.handle_update(update, complete_message=True)]
+        events.extend(tracker.close(final_answer=True))
+
+        annotations = [
+            event["annotation"] for event in events if event["type"] == "response.output_text.annotation.added"
+        ]
+        expected = (
+            [
+                _expected_url_citation(),
+                _expected_url_citation(url=_DOCS_SOURCE_URL, title="What's New", start_index=6, end_index=6),
+            ]
+            if final_already_cites
+            else _expected_source_citations(" final")
+        )
+        assert annotations == expected
+        message = next(
+            event["item"]
+            for event in events
+            if event["type"] == "response.output_item.done" and event["item"]["type"] == "message"
+        )
+        parts = [part for part in message["content"] if part["type"] == "output_text"]
+        assert [part["annotations"] for part in parts] == (
+            [[expected[0]], [expected[1]]] if final_already_cites else [[], expected]
+        )
+
+    async def test_pending_source_limits_apply_across_results_and_recovery(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr("agent_framework_foundry_hosting._responses_shared._MAX_PENDING_URL_CITATIONS", 2)
+        monkeypatch.setattr("agent_framework_foundry_hosting._responses_shared._MAX_PENDING_URL_CITATION_BYTES", 64)
+        stream = ResponseEventStream(response_id="resp_source_limits")
+        stream.emit_created()
+        stream.emit_in_progress()
+        tracker = _OutputItemTracker(stream)
+        first = Content.from_function_result(
+            "call_1",
+            result=[
+                Content.from_text(
+                    "Result",
+                    annotations=[
+                        Annotation(type="citation", url="https://example.test/1", title="A"),
+                        Annotation(type="citation", url="https://example.test/too-large", title="x" * 64),
+                    ],
+                )
+            ],
+        )
+        _ = [event async for event in tracker.handle(first)]
+        recovered = _OutputItemTracker(stream)
+        second = Content.from_function_result(
+            "call_2",
+            result=[
+                Content.from_text(
+                    "Result",
+                    annotations=[
+                        Annotation(type="citation", url="https://example.test/2", title="B"),
+                        Annotation(type="citation", url="https://example.test/3", title="C"),
+                    ],
+                )
+            ],
+        )
+        _ = [event async for event in recovered.handle(second)]
+        events = [event async for event in recovered.handle(Content.from_text("Done."), message_id="final")]
+        events.extend(recovered.close(final_answer=True))
+
+        annotations = [
+            event["annotation"]["url"]
+            for event in events
+            if event["type"] == "response.output_text.annotation.added"
+            and event["annotation"]["type"] == "url_citation"
+        ]
+        assert annotations == [
+            "https://example.test/1",
+            "https://example.test/2",
+        ]
+        assert "excess sources were skipped" in caplog.text
+
+    async def test_pending_source_byte_limit_counts_utf8_and_skips_oversized_entries(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("agent_framework_foundry_hosting._responses_shared._MAX_PENDING_URL_CITATION_BYTES", 33)
+        stream = ResponseEventStream(response_id="resp_source_bytes")
+        stream.emit_created()
+        stream.emit_in_progress()
+        tracker = _OutputItemTracker(stream)
+        result = Content.from_function_result(
+            "call_1",
+            result=[
+                Content.from_text(
+                    "Result",
+                    annotations=[
+                        Annotation(type="citation", url="https://x", title="\U0001f30e" * 4),
+                        Annotation(type="citation", url="https://y"),
+                        Annotation(type="citation", url="http://z"),
+                    ],
+                )
+            ],
+        )
+        _ = [event async for event in tracker.handle(result)]
+        recovered = _OutputItemTracker(stream)
+        events = [event async for event in recovered.handle(Content.from_text("Done."), message_id="final")]
+        events.extend(recovered.close(final_answer=True))
+
+        assert [
+            event["annotation"]["url"]
+            for event in events
+            if event["type"] == "response.output_text.annotation.added"
+            and event["annotation"]["type"] == "url_citation"
+        ] == ["https://x", "http://z"]
+
+    async def test_recovery_bounds_previously_persisted_sources(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("agent_framework_foundry_hosting._responses_shared._MAX_PENDING_URL_CITATIONS", 2)
+        stream = ResponseEventStream(response_id="resp_oversized_source_snapshot")
+        stream.emit_created()
+        stream.emit_in_progress()
+        _hosted_internal_metadata(stream)["_foundry_pending_url_citations"] = [
+            {"url": f"https://example.test/{index}", "title": str(index)} for index in range(3)
+        ]
+
+        recovered = _OutputItemTracker(stream)
+        events = [event async for event in recovered.handle(Content.from_text("Done."), message_id="final")]
+        events.extend(recovered.close(final_answer=True))
+
+        assert [
+            event["annotation"]["url"]
+            for event in events
+            if event["type"] == "response.output_text.annotation.added"
+            and event["annotation"]["type"] == "url_citation"
+        ] == ["https://example.test/0", "https://example.test/1"]
 
     async def test_pending_container_file_citation_survives_tracker_recovery(self) -> None:
         stream = ResponseEventStream(response_id="resp_container_file")
@@ -8542,8 +9128,9 @@ class TestFunctionApprovalRoundTrip:
         assert loaded is not None
         assert loaded.to_dict()["state"] == approval_session(request_content).to_dict()["state"]
 
+    @pytest.mark.parametrize("stream", [False, True])
     async def test_round_trip_approval_response_reaches_agent(
-        self, approval_session: Callable[[Content], AgentSession]
+        self, approval_session: Callable[[Content], AgentSession], stream: bool
     ) -> None:
         """Two-turn: turn 1 emits an approval request; turn 2 sends an
         approval response and the agent receives a `function_approval_response`."""
@@ -8556,7 +9143,15 @@ class TestFunctionApprovalRoundTrip:
             ]
         )
         agent.create_session.side_effect = lambda: approval_session(request_content)
-        server = _make_server(agent, session_store=SessionStore())
+
+        async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options=ChatOptions())
+
+        server = _make_server(
+            agent,
+            session_store=SessionStore(),
+            parse_input=parse_input,
+        )
 
         first = await _post(server, stream=False)
         assert first.status_code == 200
@@ -8576,10 +9171,14 @@ class TestFunctionApprovalRoundTrip:
                     "approve": True,
                 }
             ],
-            "stream": False,
+            "stream": stream,
         }
         second = await _post_json(server, second_payload)
         assert second.status_code == 200
+        if stream:
+            assert any(event["event"] == "response.completed" for event in _parse_sse_events(second.text))
+        else:
+            assert second.json()["status"] == "completed"
 
         # The agent's second invocation must have received a
         # function_approval_response content carrying the original function_call.
@@ -8637,14 +9236,19 @@ class TestFunctionApprovalRoundTrip:
         assert len(approval_responses) == 1
         assert approval_responses[0].approved is False
 
-    async def test_approval_response_referencing_unknown_id_fails(self) -> None:
+    @pytest.mark.parametrize("custom_parser", [False, True])
+    async def test_approval_response_referencing_unknown_id_fails(self, custom_parser: bool) -> None:
         """Sending an `mcp_approval_response` for a request id that was
         never persisted must surface as a ``response.failed`` event whose
         ``error.message`` contains the missing approval request id."""
         agent = _make_agent(
             response=AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("ok")])])
         )
-        server = _make_server(agent)
+
+        async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options=ChatOptions())
+
+        server = _make_server(agent, parse_input=parse_input if custom_parser else None)
 
         resp = await _post_json(
             server,
@@ -8672,6 +9276,7 @@ class TestFunctionApprovalRoundTrip:
 
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("approved", [False, True])
+    @pytest.mark.parametrize("custom_parser", [False, True])
     @pytest.mark.parametrize(
         "history_source, downstream_store",
         [("host_managed", False), ("inference_service", True), ("agent_managed", True), ("agent_managed", False)],
@@ -8680,6 +9285,7 @@ class TestFunctionApprovalRoundTrip:
         self,
         stream: bool,
         approved: bool,
+        custom_parser: bool,
         history_source: str,
         downstream_store: bool,
         hosted_approval_client: tuple[OpenAIChatClient, list[dict[str, Any]]],
@@ -8690,10 +9296,15 @@ class TestFunctionApprovalRoundTrip:
             default_options=OpenAIChatOptions(store=downstream_store),
             context_providers=[InMemoryHistoryProvider()] if history_source == "agent_managed" else [],
         )
+
+        async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options=ChatOptions())
+
         server = _make_server(
             agent,
             session_store=SessionStore(),
             history_source=history_source,
+            parse_input=parse_input if custom_parser else None,
             **({"max_history_items": 1} if history_source == "host_managed" else {}),
         )
         first = await _post(server, stream=stream)
@@ -8737,6 +9348,7 @@ class TestFunctionApprovalRoundTrip:
 
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("history_source", ["host_managed", "agent_managed"])
+    @pytest.mark.parametrize("custom_parser", [False, True])
     @pytest.mark.parametrize(
         "arguments, changes",
         [
@@ -8757,6 +9369,7 @@ class TestFunctionApprovalRoundTrip:
         self,
         stream: bool,
         history_source: str,
+        custom_parser: bool,
         arguments: str,
         changes: dict[str, str],
         approval_session: Callable[[Content], AgentSession],
@@ -8771,7 +9384,16 @@ class TestFunctionApprovalRoundTrip:
         agent = _make_agent(response=AgentResponse(messages=[Message(role="assistant", contents=[request])]))
         agent.create_session.side_effect = lambda: approval_session(request)
         store = SessionStore()
-        server = _make_server(agent, session_store=store, history_source=history_source)
+
+        async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+            return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options=ChatOptions())
+
+        server = _make_server(
+            agent,
+            session_store=store,
+            history_source=history_source,
+            parse_input=parse_input if custom_parser else None,
+        )
         first_response = await _post(server, stream=stream)
         first = _parse_sse_events(first_response.text)[-1]["data"]["response"] if stream else first_response.json()
         assert first["status"] == "completed", first
@@ -9433,7 +10055,7 @@ class TestAgentLifecycle:
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("async_factory", [False, True])
     @pytest.mark.parametrize("configured_factory", [False, True])
-    async def test_factory_receives_current_request_input_scope_and_options(
+    async def test_factory_receives_current_request_input_scope_and_parsed_options(
         self, stream: bool, async_factory: bool, configured_factory: bool
     ) -> None:
         requests: list[ResponsesRequest] = []
@@ -9442,8 +10064,6 @@ class TestAgentLifecycle:
 
         def create_agent(request: ResponsesRequest) -> MagicMock:
             requests.append(request)
-            assert request.options["temperature"] == 0.7
-            assert request.options["max_tokens"] == 17
             assert request.response_id
             assert request.scope.session_id
             agent = _make_agent(response=AgentResponse(messages=[Message("assistant", request.request["input"])]))
@@ -9473,7 +10093,9 @@ class TestAgentLifecycle:
         )
         server = _make_server(
             factory,
-            prepare_options=lambda request, options: {**options, "temperature": 0.2},
+            parse_input=lambda request: ParsedHostedAgentRequest(
+                messages=request.request["input"], options=ChatOptions(temperature=0.2)
+            ),
         )
         for text in ("first", "second"):
             result = await _post(server, input_text=text, temperature=0.7, max_output_tokens=17, stream=stream)
@@ -9492,7 +10114,7 @@ class TestAgentLifecycle:
 
         assert [request.request["input"] for request in requests] == ["first", "second"]
         assert requests[0] is not requests[1]
-        assert [request.options["temperature"] for request in requests] == [0.2, 0.2]
+        assert [agent.run.call_args.kwargs["options"]["temperature"] for agent in agents] == [0.2, 0.2]
         assert input_texts == (["first", "second"] if async_factory else [])
         assert [agent.__aenter__.await_count for agent in agents] == [1, 1]
         assert [agent.__aexit__.await_count for agent in agents] == [1, 1]

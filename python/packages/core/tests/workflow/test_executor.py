@@ -636,7 +636,7 @@ class TestHandlerExplicitTypes:
 
         # Handler spec should have int as output type (explicit)
         handler_func = exec_instance._handlers[str]  # pyright: ignore[reportPrivateUsage]
-        assert handler_func._handler_spec["output_types"] == [int]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]  # pyright: ignore[reportFunctionMemberAccess]
+        assert handler_func._handler_spec["output_types"] == [int]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]  # pyright: ignore[reportFunctionMemberAccess]
 
         # Executor output_types property should reflect explicit type
         assert int in exec_instance.output_types
@@ -659,7 +659,7 @@ class TestHandlerExplicitTypes:
 
         # Output type should be list (explicit)
         handler_func = exec_instance._handlers[dict]  # pyright: ignore[reportPrivateUsage]
-        assert handler_func._handler_spec["output_types"] == [list]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]  # pyright: ignore[reportFunctionMemberAccess]
+        assert handler_func._handler_spec["output_types"] == [list]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]  # pyright: ignore[reportFunctionMemberAccess]
 
         # Verify can_handle
         assert exec_instance.can_handle(WorkflowMessage(data={"key": "value"}, source_id="mock"))
@@ -852,7 +852,7 @@ class TestHandlerExplicitTypes:
 
         # Handler spec should have bool as workflow_output_type (explicit)
         handler_func = exec_instance._handlers[str]  # pyright: ignore[reportPrivateUsage]
-        assert handler_func._handler_spec["workflow_output_types"] == [bool]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]  # pyright: ignore[reportFunctionMemberAccess]
+        assert handler_func._handler_spec["workflow_output_types"] == [bool]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]  # pyright: ignore[reportFunctionMemberAccess]
 
         # Executor workflow_output_types property should reflect explicit type
         assert bool in exec_instance.workflow_output_types

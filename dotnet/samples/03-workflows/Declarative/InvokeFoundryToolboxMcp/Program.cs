@@ -87,7 +87,8 @@ internal sealed class Program
             .SetHandlerLifetime(TimeSpan.FromMinutes(2));
         await using ServiceProvider serviceProvider = services.BuildServiceProvider();
         DefaultMcpToolHandler mcpToolHandler = new(
-            serviceProvider.GetRequiredService<IHttpClientFactory>(), McpHttpClientName);
+            [new Uri(toolboxMcpServerUrl).Authority],
+            serviceProvider.GetRequiredService<IHttpMessageHandlerFactory>(), McpHttpClientName);
 
         // Create the workflow factory with MCP tool provider
         WorkflowFactory workflowFactory = new("InvokeFoundryToolboxMcp.yaml", foundryEndpoint)
@@ -143,7 +144,7 @@ internal sealed class Program
 
         WebSearchToolboxTool webTool = new();
 
-        MCPToolboxTool mcpTool = new(serverLabel)
+        McpToolboxTool mcpTool = new(serverLabel)
         {
             ServerUri = new Uri("https://learn.microsoft.com/api/mcp"),
             ToolCallApprovalPolicy = new McpToolCallApprovalPolicy(DefaultMcpToolCallApprovalPolicy.NeverRequireApproval),
