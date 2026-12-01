@@ -2,6 +2,7 @@
 
 using Azure.Storage.Blobs;
 using Microsoft.Extensions.DependencyInjection;
+using Moq;
 
 namespace Microsoft.Agents.AI.Hosting.AzureStorage.UnitTests;
 
@@ -10,8 +11,10 @@ namespace Microsoft.Agents.AI.Hosting.AzureStorage.UnitTests;
 /// </summary>
 public sealed class AzureBlobHostedAgentBuilderExtensionsTests
 {
-    [Fact]
-    public void WithAzureBlobSessionStore_RegistersSingletonWithIsolation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WithAzureBlobSessionStore_RegistersSingletonWithIsolationOnlyWhenProviderIsRegistered(bool registerProvider)
     {
         // Arrange
         var services = new ServiceCollection();
@@ -19,6 +22,10 @@ public sealed class AzureBlobHostedAgentBuilderExtensionsTests
             "assistant",
             (_, key) => new ChatClientAgent(new NotInvokedChatClient(), name: key));
         BlobContainerClient containerClient = new("UseDevelopmentStorage=true", "agent-sessions");
+        if (registerProvider)
+        {
+            services.AddSingleton(Mock.Of<AgentIsolationKeyProvider>());
+        }
 
         // Act
         builder.WithAzureBlobSessionStore(containerClient);
@@ -32,11 +39,18 @@ public sealed class AzureBlobHostedAgentBuilderExtensionsTests
                 service.ServiceType == typeof(AgentSessionStore) &&
                 service.ServiceKey as string == "assistant");
         Assert.Equal(ServiceLifetime.Singleton, descriptor.Lifetime);
-        Assert.IsType<IsolationKeyScopedAgentSessionStore>(store);
+        if (registerProvider)
+        {
+            Assert.IsType<IsolationKeyScopedAgentSessionStore>(store);
+        }
+        else
+        {
+            Assert.IsType<AzureBlobAgentSessionStore>(store);
+        }
     }
 
     [Fact]
-    public void WithAzureBlobSessionStoreFactory_UsesAgentNameLifetimeAndIsolationOptions()
+    public void WithAzureBlobSessionStoreFactory_UsesAgentNameAndLifetime()
     {
         // Arrange
         var services = new ServiceCollection();
@@ -53,8 +67,7 @@ public sealed class AzureBlobHostedAgentBuilderExtensionsTests
                 receivedAgentName = agentName;
                 return containerClient;
             },
-            lifetime: ServiceLifetime.Scoped,
-            withIsolation: false);
+            lifetime: ServiceLifetime.Scoped);
         using ServiceProvider serviceProvider = services.BuildServiceProvider();
         AgentSessionStore store = serviceProvider.GetRequiredKeyedService<AgentSessionStore>("assistant");
 

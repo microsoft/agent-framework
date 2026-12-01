@@ -186,14 +186,10 @@ public static class AGUIEndpointRouteBuilderExtensions
     /// <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>.
     /// </para>
     /// <para>
-    /// This method automatically wraps the keyed session store in
-    /// <see cref="IsolationKeyScopedAgentSessionStore"/> unless that decorator is already present.
-    /// The wrapper adds the caller's isolation partition to both session lookups and saves.
-    /// When a provider is registered, the automatically added wrapper rejects missing or blank
-    /// isolation keys instead of falling back to shared storage. Without a provider, that wrapper
-    /// leaves keys unchanged: any caller who knows a thread ID can access that persisted session.
-    /// This shared mode is unsafe for multi-user hosts. An existing isolation decorator retains
-    /// its configured strictness.
+    /// With a registered <see cref="AgentIsolationKeyProvider"/>, session lookups and saves include a caller-specific partition.
+    /// When adding an isolation decorator, this method sets <see cref="IsolationKeyScopedAgentSessionStoreOptions.Strict"/>
+    /// to <see langword="true"/>, so session operations throw <see cref="InvalidOperationException"/> for missing or blank isolation keys.
+    /// Existing isolation decorators retain their configured options.
     /// </para>
     /// <para>
     /// Isolation does not authenticate callers or authorize access to the agent or its tools.
@@ -283,14 +279,13 @@ public static class AGUIEndpointRouteBuilderExtensions
         string? sessionStoreKey,
         string? sessionStorageIdentity)
     {
-        var agentSessionStore = services.GetKeyedService<AgentSessionStore>(sessionStoreKey);
+        var agentSessionStore = services.GetKeyedService<AgentSessionStore>(sessionStoreKey) ?? new NoopAgentSessionStore();
 
-        // Ensure that we have an IsolationKeyScopedAgentSessionStore registered.
         var isolationKeyProvider = services.GetService<AgentIsolationKeyProvider>();
-        if (agentSessionStore?.GetService<IsolationKeyScopedAgentSessionStore>() is null)
+        if (agentSessionStore.GetService<IsolationKeyScopedAgentSessionStore>() is null &&
+            isolationKeyProvider is not null)
         {
-            agentSessionStore ??= new NoopAgentSessionStore();
-            agentSessionStore = new IsolationKeyScopedAgentSessionStore(agentSessionStore, isolationKeyProvider, new() { Strict = isolationKeyProvider != null });
+            agentSessionStore = new IsolationKeyScopedAgentSessionStore(agentSessionStore, isolationKeyProvider, new() { Strict = true });
         }
 
         return new AIHostAgent(agent, agentSessionStore, sessionStorageIdentity);

@@ -30,6 +30,17 @@ public class IsolationKeyScopedAgentSessionStoreTests
     }
 
     [Fact]
+    public void RequiresKeyProvider()
+    {
+        // Arrange
+        AgentSessionStore innerStore = this._innerStoreMock.Object;
+
+        // Act and assert
+        Assert.Throws<ArgumentNullException>("keyProvider", () =>
+            new IsolationKeyScopedAgentSessionStore(innerStore, null!));
+    }
+
+    [Fact]
     public async Task GetSessionAsync_AddsIsolationPartitionAsync()
     {
         // Arrange

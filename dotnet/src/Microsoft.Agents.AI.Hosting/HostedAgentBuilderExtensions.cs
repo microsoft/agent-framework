@@ -17,15 +17,14 @@ public static class HostedAgentBuilderExtensions
     /// Configures the host agent builder to use an in-memory session store for agent session management.
     /// </summary>
     /// <param name="builder">The host agent builder to configure with the in-memory session store.</param>
-    /// <param name="withIsolation">When <see langword="true"/>, wraps the session store with an <see cref="IsolationKeyScopedAgentSessionStore"/>
-    /// that adds a partition from <see cref="AgentIsolationKeyProvider"/>. Defaults to <see langword="true"/>.</param>
     /// <returns>The same <paramref name="builder"/> instance, configured to use an in-memory session store.</returns>
     /// <remarks>
-    /// Isolation is enabled by default and its default strict wrapper requires a key from an
-    /// <see cref="AgentIsolationKeyProvider"/>. This does not configure authentication or endpoint authorization.
+    /// Register an <see cref="AgentIsolationKeyProvider"/> to keep each caller's sessions separate.
+    /// Missing or blank isolation keys are handled according to <see cref="IsolationKeyScopedAgentSessionStoreOptions.Strict"/>.
+    /// Authentication and endpoint authorization must be configured separately.
     /// </remarks>
-    public static IHostedAgentBuilder WithInMemorySessionStore(this IHostedAgentBuilder builder, bool withIsolation = true)
-        => builder.WithSessionStore(new InMemoryAgentSessionStore(), withIsolation);
+    public static IHostedAgentBuilder WithInMemorySessionStore(this IHostedAgentBuilder builder)
+        => builder.WithSessionStore(new InMemoryAgentSessionStore());
 
     /// <summary>
     /// Registers the specified agent session store with the host agent builder, enabling session-specific storage for
@@ -33,15 +32,14 @@ public static class HostedAgentBuilderExtensions
     /// </summary>
     /// <param name="builder">The host agent builder to configure with the session store. Cannot be null.</param>
     /// <param name="store">The agent session store instance to register. Cannot be null.</param>
-    /// <param name="withIsolation">When <see langword="true"/>, wraps the session store with an <see cref="IsolationKeyScopedAgentSessionStore"/>
-    /// that adds a partition from <see cref="AgentIsolationKeyProvider"/>. Defaults to <see langword="true"/>.</param>
     /// <returns>The same host agent builder instance, allowing for method chaining.</returns>
     /// <remarks>
-    /// Isolation is enabled by default and its default strict wrapper requires a key from an
-    /// <see cref="AgentIsolationKeyProvider"/>. This does not configure authentication or endpoint authorization.
+    /// Register an <see cref="AgentIsolationKeyProvider"/> to keep each caller's sessions separate.
+    /// Missing or blank isolation keys are handled according to <see cref="IsolationKeyScopedAgentSessionStoreOptions.Strict"/>.
+    /// Authentication and endpoint authorization must be configured separately.
     /// </remarks>
-    public static IHostedAgentBuilder WithSessionStore(this IHostedAgentBuilder builder, AgentSessionStore store, bool withIsolation = true)
-        => builder.WithSessionStore((sp, key) => store, ServiceLifetime.Singleton, withIsolation);
+    public static IHostedAgentBuilder WithSessionStore(this IHostedAgentBuilder builder, AgentSessionStore store)
+        => builder.WithSessionStore((sp, key) => store, ServiceLifetime.Singleton);
 
     /// <summary>
     /// Configures the host agent builder to use a custom session store implementation for agent sessions.
@@ -51,16 +49,14 @@ public static class HostedAgentBuilderExtensions
     /// name.</param>
     /// <param name="lifetime">The DI service lifetime for the session store registration. Defaults to <see cref="ServiceLifetime.Singleton"/>
     /// because session stores persist conversation state across requests and are consumed independently of the agent's lifetime.</param>
-    /// <param name="withIsolation">When <see langword="true"/>, wraps the session store with an <see cref="IsolationKeyScopedAgentSessionStore"/>
-    /// that adds a partition from <see cref="AgentIsolationKeyProvider"/>. Defaults to <see langword="true"/>.</param>
     /// <returns>The same host agent builder instance, enabling further configuration.</returns>
     /// <remarks>
-    /// When adding isolation, the default <see cref="IsolationKeyScopedAgentSessionStoreOptions.Strict"/>
-    /// behavior rejects a missing key, including when no <see cref="AgentIsolationKeyProvider"/> is registered.
-    /// Existing isolation decorators retain their configuration. Hosts must resolve identity from a trusted
-    /// source and separately enforce authentication and authorization at their entry points.
+    /// Register an <see cref="AgentIsolationKeyProvider"/> to keep each caller's sessions separate.
+    /// Without a provider, the store is used unchanged. Missing or blank isolation keys are handled according to
+    /// <see cref="IsolationKeyScopedAgentSessionStoreOptions.Strict"/>. Existing isolation decorators retain their configuration.
+    /// Authentication and endpoint authorization must be configured separately.
     /// </remarks>
-    public static IHostedAgentBuilder WithSessionStore(this IHostedAgentBuilder builder, Func<IServiceProvider, string, AgentSessionStore> createAgentSessionStore, ServiceLifetime lifetime = ServiceLifetime.Singleton, bool withIsolation = true)
+    public static IHostedAgentBuilder WithSessionStore(this IHostedAgentBuilder builder, Func<IServiceProvider, string, AgentSessionStore> createAgentSessionStore, ServiceLifetime lifetime = ServiceLifetime.Singleton)
     {
         builder.ServiceCollection.AddKeyedService(builder.Name, (sp, key) =>
         {
@@ -71,10 +67,9 @@ public static class HostedAgentBuilderExtensions
             AgentSessionStore store = createAgentSessionStore(sp, keyString) ??
                 throw new InvalidOperationException($"The agent session store factory did not return a valid {nameof(AgentSessionStore)} instance for key '{keyString}'.");
 
-            if (withIsolation && store.GetService<IsolationKeyScopedAgentSessionStore>() is null)
+            if (store.GetService<IsolationKeyScopedAgentSessionStore>() is null &&
+                sp.GetService<AgentIsolationKeyProvider>() is { } isolationKeyProvider)
             {
-                var isolationKeyProvider = sp.GetService<AgentIsolationKeyProvider>();
-
                 // Best efforts options getting
                 IsolationKeyScopedAgentSessionStoreOptions? options = sp.GetService<IsolationKeyScopedAgentSessionStoreOptions>();
                 if (options is null)

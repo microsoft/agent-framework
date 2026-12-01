@@ -19,7 +19,7 @@ public sealed class IsolationKeyScopedAgentSessionStore : DelegatingAgentSession
     private const string IsolationPartitionName = "isolation";
     private static readonly AsyncLocal<string?> s_capturedIsolationKey = new();
 
-    private readonly AgentIsolationKeyProvider? _keyProvider;
+    private readonly AgentIsolationKeyProvider _keyProvider;
     private readonly bool _strict;
 
     /// <summary>
@@ -31,15 +31,15 @@ public sealed class IsolationKeyScopedAgentSessionStore : DelegatingAgentSession
     /// </param>
     /// <param name="options">The options for configuring the session store. If null, defaults are used.</param>
     /// <exception cref="ArgumentNullException">
-    /// <paramref name="innerStore"/> is <see langword="null"/>.
+    /// <paramref name="innerStore"/> or <paramref name="keyProvider"/> is <see langword="null"/>.
     /// </exception>
     public IsolationKeyScopedAgentSessionStore(
         AgentSessionStore innerStore,
-        AgentIsolationKeyProvider? keyProvider,
+        AgentIsolationKeyProvider keyProvider,
         IsolationKeyScopedAgentSessionStoreOptions? options = null)
         : base(innerStore)
     {
-        this._keyProvider = keyProvider;
+        this._keyProvider = Throw.IfNull(keyProvider);
         options ??= new IsolationKeyScopedAgentSessionStoreOptions();
         this._strict = options.Strict;
     }
@@ -62,9 +62,7 @@ public sealed class IsolationKeyScopedAgentSessionStore : DelegatingAgentSession
         string? key = s_capturedIsolationKey.Value;
         if (key is null)
         {
-            key = this._keyProvider != null
-                ? await this._keyProvider.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false)
-                : null;
+            key = await this._keyProvider.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false);
         }
 
         if (string.IsNullOrWhiteSpace(key))

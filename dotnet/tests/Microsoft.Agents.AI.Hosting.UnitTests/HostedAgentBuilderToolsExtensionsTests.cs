@@ -465,21 +465,46 @@ public sealed class HostedAgentBuilderToolsExtensionsTests
             agent, key.WithPartition("isolation", "tenant-1"), It.IsAny<CancellationToken>()), Times.Once);
     }
 
-    [Fact]
-    public void WithSessionStore_WithoutExistingIsolation_AddsIsolation()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void WithSessionStore_IsolationRequiresRegisteredProvider(bool useFactory, bool registerProvider)
     {
         // Arrange
         var services = new ServiceCollection();
         var builder = services.AddAIAgent("test-agent", (sp, name) => new Mock<AIAgent>().Object);
         var store = new InMemoryAgentSessionStore();
-        builder.WithSessionStore(store);
+        if (registerProvider)
+        {
+            services.AddSingleton(Mock.Of<AgentIsolationKeyProvider>());
+        }
+
+        if (useFactory)
+        {
+            builder.WithSessionStore((sp, name) => store);
+        }
+        else
+        {
+            builder.WithSessionStore(store);
+        }
+
         using var provider = services.BuildServiceProvider();
 
         // Act
         var resolvedStore = provider.GetRequiredKeyedService<AgentSessionStore>("test-agent");
 
         // Assert
-        Assert.IsType<IsolationKeyScopedAgentSessionStore>(resolvedStore);
+        if (registerProvider)
+        {
+            Assert.IsType<IsolationKeyScopedAgentSessionStore>(resolvedStore);
+        }
+        else
+        {
+            Assert.Same(store, resolvedStore);
+        }
+
         Assert.Same(store, resolvedStore.GetService<InMemoryAgentSessionStore>());
     }
 

@@ -20,20 +20,16 @@ public static class AzureBlobHostedAgentBuilderExtensions
     /// <param name="builder">The hosted agent builder to configure.</param>
     /// <param name="containerClient">The Blob container client used to store sessions.</param>
     /// <param name="options">Optional session store configuration.</param>
-    /// <param name="withIsolation">
-    /// Whether to add an isolation partition from the configured <see cref="AgentIsolationKeyProvider"/>.
-    /// </param>
     /// <returns>The supplied <paramref name="builder"/>.</returns>
     /// <remarks>
-    /// The default isolation wrapper requires an <see cref="AgentIsolationKeyProvider"/> that supplies
-    /// a trusted caller key. Blob Storage credentials authorize the host's storage access, not the
-    /// caller's access to a session. The host must separately authenticate and authorize its callers.
+    /// Register an <see cref="AgentIsolationKeyProvider"/> to keep each caller's sessions separate.
+    /// Blob Storage credentials authorize the host's storage access, not the caller's access to a session.
+    /// The host must separately authenticate and authorize its callers.
     /// </remarks>
     public static IHostedAgentBuilder WithAzureBlobSessionStore(
         this IHostedAgentBuilder builder,
         BlobContainerClient containerClient,
-        AzureBlobAgentSessionStoreOptions? options = null,
-        bool withIsolation = true)
+        AzureBlobAgentSessionStoreOptions? options = null)
     {
         Throw.IfNull(builder);
         Throw.IfNull(containerClient);
@@ -41,8 +37,7 @@ public static class AzureBlobHostedAgentBuilderExtensions
         return builder.WithAzureBlobSessionStore(
             (_, _) => containerClient,
             options,
-            ServiceLifetime.Singleton,
-            withIsolation);
+            ServiceLifetime.Singleton);
     }
 
     /// <summary>
@@ -54,21 +49,17 @@ public static class AzureBlobHostedAgentBuilderExtensions
     /// </param>
     /// <param name="options">Optional session store configuration.</param>
     /// <param name="lifetime">The dependency injection lifetime of the registered session store.</param>
-    /// <param name="withIsolation">
-    /// Whether to add an isolation partition from the configured <see cref="AgentIsolationKeyProvider"/>.
-    /// </param>
     /// <returns>The supplied <paramref name="builder"/>.</returns>
     /// <remarks>
-    /// The default isolation wrapper requires an <see cref="AgentIsolationKeyProvider"/> that supplies
-    /// a trusted caller key. Blob Storage credentials authorize the host's storage access, not the
-    /// caller's access to a session. The host must separately authenticate and authorize its callers.
+    /// Register an <see cref="AgentIsolationKeyProvider"/> to keep each caller's sessions separate.
+    /// Blob Storage credentials authorize the host's storage access, not the caller's access to a session.
+    /// The host must separately authenticate and authorize its callers.
     /// </remarks>
     public static IHostedAgentBuilder WithAzureBlobSessionStore(
         this IHostedAgentBuilder builder,
         Func<IServiceProvider, string, BlobContainerClient> createBlobContainerClient,
         AzureBlobAgentSessionStoreOptions? options = null,
-        ServiceLifetime lifetime = ServiceLifetime.Singleton,
-        bool withIsolation = true)
+        ServiceLifetime lifetime = ServiceLifetime.Singleton)
     {
         Throw.IfNull(builder);
         Throw.IfNull(createBlobContainerClient);
@@ -84,7 +75,6 @@ public static class AzureBlobHostedAgentBuilderExtensions
                     options,
                     serviceProvider.GetService<ILoggerFactory>());
             },
-            lifetime,
-            withIsolation);
+            lifetime);
     }
 }

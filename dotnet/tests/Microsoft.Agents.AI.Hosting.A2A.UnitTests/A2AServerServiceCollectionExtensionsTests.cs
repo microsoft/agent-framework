@@ -499,13 +499,21 @@ public sealed class A2AServerServiceCollectionExtensionsTests
     /// and no custom <see cref="IAgentHandler"/> is registered, the default handler uses the custom
     /// session store for session management during request processing.
     /// </summary>
-    [Fact]
-    public async Task AddA2AServer_WithCustomSessionStore_NoHandler_SessionStoreIsUsedOnRequestAsync()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("alice")]
+    public async Task AddA2AServer_WithCustomSessionStore_NoHandler_SessionStoreIsUsedOnRequestAsync(string? isolationKey)
     {
         // Arrange
         const string AgentName = "custom-sessionstore-wiring";
         var services = new ServiceCollection();
         services.AddKeyedSingleton(AgentName, (_, _) => CreateAgentMock(AgentName).Object);
+        if (isolationKey is not null)
+        {
+            var keyProvider = new Mock<AgentIsolationKeyProvider>();
+            keyProvider.Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>())).ReturnsAsync(isolationKey);
+            services.AddSingleton(keyProvider.Object);
+        }
 
         var mockSessionStore = new Mock<AgentSessionStore> { CallBase = true };
         mockSessionStore
@@ -532,15 +540,22 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var response = await server.SendMessageAsync(CreateTestSendMessageRequest(), requestContext: null, cts.Token);
 
-        // Assert - the custom session store was used, not InMemoryAgentSessionStore
+        // Assert
+        Assert.Equal(SendMessageResponseCase.Message, response.PayloadCase);
+        Assert.NotNull(response.Message);
+        Assert.NotNull(response.Message.ContextId);
+        var expectedKey = new AgentSessionStoreKey(response.Message.ContextId);
+        if (isolationKey is not null)
+        {
+            expectedKey = expectedKey.WithPartition("isolation", isolationKey);
+        }
+
         mockSessionStore.Verify(
             x => x.GetSessionAsync(
                 It.IsAny<AIAgent>(),
-                It.IsAny<AgentSessionStoreKey>(),
+                expectedKey,
                 It.IsAny<CancellationToken>()),
             Times.Once);
-        Assert.Equal(SendMessageResponseCase.Message, response.PayloadCase);
-        Assert.NotNull(response.Message);
     }
 
     /// <summary>

@@ -180,13 +180,12 @@ public static class A2AServerServiceCollectionExtensions
         var agentHandler = serviceProvider.GetKeyedService<IAgentHandler>(agent.Name);
         if (agentHandler is null)
         {
-            var agentSessionStore = serviceProvider.GetKeyedService<AgentSessionStore>(agent.Name);
+            var agentSessionStore = serviceProvider.GetKeyedService<AgentSessionStore>(agent.Name) ?? new NoopAgentSessionStore();
 
-            // Ensure that we have an IsolationKeyScopedAgentSessionStore registered.
-            if (agentSessionStore?.GetService<IsolationKeyScopedAgentSessionStore>() is null)
+            if (agentSessionStore.GetService<IsolationKeyScopedAgentSessionStore>() is null &&
+                isolationKeyProvider is not null)
             {
-                agentSessionStore ??= new NoopAgentSessionStore();
-                agentSessionStore = new IsolationKeyScopedAgentSessionStore(agentSessionStore, isolationKeyProvider, new() { Strict = isolationKeyProvider != null });
+                agentSessionStore = new IsolationKeyScopedAgentSessionStore(agentSessionStore, isolationKeyProvider, new() { Strict = true });
             }
 
             var hostAgent = new AIHostAgent(

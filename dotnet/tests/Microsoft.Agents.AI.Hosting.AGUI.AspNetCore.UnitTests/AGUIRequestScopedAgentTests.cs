@@ -48,7 +48,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
                         return agent;
                     },
                     ServiceLifetime.Scoped)
-                    .WithInMemorySessionStore(withIsolation: false);
+                    .WithInMemorySessionStore();
             },
             app => app.MapAGUIServer("assistant", "/ag-ui"));
 
@@ -82,7 +82,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
                         return new TurnCountingAgent(name);
                     },
                     ServiceLifetime.Transient)
-                    .WithInMemorySessionStore(withIsolation: false);
+                    .WithInMemorySessionStore();
             },
             app => app.MapAGUIServer(agentBuilder!, "/ag-ui"));
 
@@ -111,7 +111,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
                         Interlocked.Increment(ref createdAgents);
                         return new TurnCountingAgent(name);
                     })
-                    .WithInMemorySessionStore(withIsolation: false);
+                    .WithInMemorySessionStore();
             },
             app =>
             {
@@ -158,7 +158,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         // Arrange
         TurnCountingAgent agent = new("assistant");
         await this.StartAsync(
-            services => services.AddAIAgent("assistant", (_, _) => agent).WithInMemorySessionStore(withIsolation: false),
+            services => services.AddAIAgent("assistant", (_, _) => agent).WithInMemorySessionStore(),
             app =>
             {
                 app.MapAGUIServer(agentName: "assistant", pattern: "/chat");

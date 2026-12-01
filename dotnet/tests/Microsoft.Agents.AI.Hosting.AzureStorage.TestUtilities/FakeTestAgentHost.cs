@@ -43,7 +43,7 @@ internal sealed class FakeTestAgentHost : IAsyncDisposable
         builder.Services.AddAGUIServer();
         builder.Services
             .AddAIAgent(AgentName, (_, name) => new SessionCountingAgent(name))
-            .WithAzureBlobSessionStore(containerClient, withIsolation: false);
+            .WithAzureBlobSessionStore(containerClient);
 
         WebApplication app = builder.Build();
         app.MapAGUIServer(AgentName, "/agent");
