@@ -738,6 +738,22 @@ async def test_terminal_output_receives_sources_in_either_event_order(
                 if line.startswith("data:") and line[5:].strip() != "[DONE]"
             ]
             result = next(event["response"] for event in events if event["type"] == "response.completed")
+            streamed_final = next(
+                item
+                for item in result["output"]
+                if item["type"] == "message" and item["content"][0]["text"] == "Final answer"
+            )
+            expected_streamed = _expected_source_citations("Final answer")
+            annotations = [event for event in events if event["type"] == "response.output_text.annotation.added"]
+            assert [event["annotation"] for event in annotations] == expected_streamed
+            assert all(event["item_id"] == streamed_final["id"] for event in annotations)
+            part_done = next(
+                event
+                for event in events
+                if event["type"] == "response.content_part.done" and event["item_id"] == streamed_final["id"]
+            )
+            assert part_done["part"]["annotations"] == expected_streamed
+            assert events.index(annotations[-1]) < events.index(part_done)
         else:
             result = response.json()
         if stored:
@@ -754,17 +770,6 @@ async def test_terminal_output_receives_sources_in_either_event_order(
     expected = _expected_source_citations("Final answer")
     assert final["content"][0]["annotations"] == expected
     assert intermediate["content"][0]["annotations"] == []
-    if stream:
-        annotations = [event for event in events if event["type"] == "response.output_text.annotation.added"]
-        assert [event["annotation"] for event in annotations] == expected
-        assert all(event["item_id"] == final["id"] for event in annotations)
-        part_done = next(
-            event
-            for event in events
-            if event["type"] == "response.content_part.done" and event["item_id"] == final["id"]
-        )
-        assert part_done["part"]["annotations"] == expected
-        assert events.index(annotations[-1]) < events.index(part_done)
 
 
 @pytest.mark.parametrize("stream", [False, True])
