@@ -412,8 +412,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             response_store: Backend for caller-facing Responses persistence, not the wire-level `store` flag.
             checkpoint_store_provider: Scoped checkpoint storage. Defaults to `CheckpointStoreProvider`.
                 Native workflow history and pending replies are checkpoint-owned, not agent-session-owned.
-            allowed_oauth_consent_origins: Optional exact HTTPS origins for consent links. Omission retains
-                safe-HTTPS validation; an empty sequence rejects all origins.
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission allows
+                only the known Foundry consent origins in `DEFAULT_OAUTH_CONSENT_ORIGINS`; a provided
+                sequence replaces them, and an empty sequence rejects all origins. Entries are origins
+                such as `"https://auth.example.com"`, or `"https://*.example.com"` for any subdomain.
             sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
                 `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
                 Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.

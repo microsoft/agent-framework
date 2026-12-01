@@ -103,6 +103,7 @@ def test_native_workflow_and_storage_exports_match_runtime_and_typing_namespace(
         "InvocationsWorkflowHostServer",
         "INVOCATIONS_ALLOWED_REQUEST_FIELDS",
         "RESPONSES_ALLOWED_REQUEST_FIELDS",
+        "DEFAULT_OAUTH_CONSENT_ORIGINS",
     ):
         assert name in hosting.__all__
         assert name in dir(hosting)

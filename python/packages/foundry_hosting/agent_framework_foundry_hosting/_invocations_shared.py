@@ -5,12 +5,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
+import sys
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from typing import Any, cast
 
 from agent_framework import AgentResponse, AgentResponseUpdate, ChatResponse, ChatResponseUpdate, WorkflowEvent
+from agent_framework.observability import OBSERVABILITY_SETTINGS
 from anyio import CancelScope
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext, get_request_context
 from azure.ai.agentserver.core.storage import FoundryStorageConflictError, FoundryStoragePreconditionError
@@ -21,6 +24,7 @@ from starlette.types import Receive, Scope, Send
 
 from ._scope import FoundryRequestScope
 from ._shared import WorkflowBlockedError, WorkflowConflictError
+from ._toolbox import _is_allowed_oauth_consent_link  # pyright: ignore[reportPrivateUsage]
 
 
 def invocation_partition_key(
@@ -195,8 +199,24 @@ def _workflow_output(value: Any) -> Any:
         raise _WorkflowOutputError(f"Workflow output type {type(value).__name__} is not JSON-serializable.") from exc
 
 
+def _reject_disallowed_consent_links(value: Any, allowed_origins: frozenset[str] | None) -> None:
+    """Fail a frame that would relay an OAuth consent link outside the host's allowlist."""
+    if isinstance(value, dict):
+        entry = cast(dict[str, Any], value)
+        if entry.get("type") == "oauth_consent_request" and not _is_allowed_oauth_consent_link(
+            entry.get("consent_link"), allowed_origins
+        ):
+            raise _WorkflowOutputError("Workflow output contains an OAuth consent link outside the allowed origins.")
+        for nested in entry.values():
+            _reject_disallowed_consent_links(nested, allowed_origins)
+    elif isinstance(value, list):
+        for nested in cast(list[Any], value):
+            _reject_disallowed_consent_links(nested, allowed_origins)
+
+
 def _workflow_frame(  # pyright: ignore[reportUnusedFunction]
     event: WorkflowEvent[Any],
+    allowed_oauth_consent_origins: frozenset[str] | None = None,
 ) -> dict[str, Any] | None:
     if event.type not in ("output", "request_info"):
         return None
@@ -206,7 +226,9 @@ def _workflow_frame(  # pyright: ignore[reportUnusedFunction]
         frame["source_executor_id"] = event.source_executor_id
     else:
         frame["executor_id"] = event.executor_id
-    return cast(dict[str, Any], _workflow_output(frame))
+    normalized = cast(dict[str, Any], _workflow_output(frame))
+    _reject_disallowed_consent_links(normalized, allowed_oauth_consent_origins)
+    return normalized
 
 
 def _workflow_snapshot_frames(  # pyright: ignore[reportUnusedFunction]
@@ -241,6 +263,18 @@ def _sse(  # pyright: ignore[reportUnusedFunction]
     event: str, data: Mapping[str, Any]
 ) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+def log_invocation_failure(logger: logging.Logger, message: str) -> None:
+    """Log the exception being handled; include its text and traceback only with sensitive data enabled."""
+    exc = sys.exc_info()[1]
+    logger.error(
+        "%s (error_type=%s).",
+        message,
+        type(exc).__name__,
+        exc_info=OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED,
+        stacklevel=2,
+    )
 
 
 def _invocation_failure(exc: Exception) -> tuple[str, int, str]:

@@ -38,6 +38,7 @@ from agent_framework import (
     Workflow,
     WorkflowBuilder,
     WorkflowContext,
+    WorkflowEvent,
     handler,
     response_handler,
     tool,
@@ -60,7 +61,11 @@ from agent_framework_foundry_hosting import (
     WorkflowSource,
     WorkflowTurn,
 )
-from agent_framework_foundry_hosting._invocations_shared import _workflow_output, _WorkflowOutputError
+from agent_framework_foundry_hosting._invocations_shared import (
+    _workflow_frame,
+    _workflow_output,
+    _WorkflowOutputError,
+)
 from agent_framework_foundry_hosting._shared import FoundryCheckpointStore, FoundryWorkflowBindingStore, WorkflowHead
 
 
@@ -1157,6 +1162,8 @@ class TestNativeWorkflowAgentExecutors:
             @tool
             def inspect_runtime(ctx: FunctionInvocationContext) -> str:
                 """Inspect only the explicit trusted function context."""
+                # Platform identity comes from the request context, never from forwardable runtime kwargs.
+                assert not {"session_id", "user_id", "call_id"} & set(ctx.kwargs)
                 tools.append((get_request_context().call_id, ctx.kwargs.get("tenant_id")))
                 return "checked"
 
@@ -1543,3 +1550,22 @@ class TestNativeWorkflowStreamingLifecycle:
             frames = _sse_events(second.text)
             assert frames[0]["data"]["turn"] == 2
             assert frames[-1] == {"event": "done", "session_id": session_id}
+
+
+@pytest.mark.parametrize("event_type", ["output", "request_info"])
+def test_workflow_frames_relay_only_allowed_oauth_consent_links(event_type: str) -> None:
+    def frame(link: str, allowed: frozenset[str] | None = None) -> dict[str, Any] | None:
+        content = Content.from_oauth_consent_request(link)
+        event = (
+            WorkflowEvent("output", executor_id="executor", data=[content])
+            if event_type == "output"
+            else WorkflowEvent.request_info("request-1", "executor", content, str)
+        )
+        return _workflow_frame(event, allowed)
+
+    allowed = frame("https://logic-apis-eastus.consent.azure-apihub.net/login?data=1")
+    assert allowed is not None
+    assert "consent.azure-apihub.net" in json.dumps(allowed)
+    with pytest.raises(_WorkflowOutputError, match="consent link"):
+        frame("https://evil.example/phish")
+    assert frame("https://evil.example/phish", frozenset({"https://evil.example"})) is not None

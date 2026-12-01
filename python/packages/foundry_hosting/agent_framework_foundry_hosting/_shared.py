@@ -136,8 +136,9 @@ class WorkflowTurn(Generic[InputT]):
         responses: Replies keyed by the exact pending workflow request IDs. The host validates
             the batch against its scoped checkpoint before consuming any reply authority.
         client_kwargs: Existing workflow kwargs forwarded to agent clients, not raw workflow run arguments.
-        function_invocation_kwargs: Existing workflow kwargs forwarded to tools. Trusted hosting
-            identity is supplied separately and cannot be overridden.
+        function_invocation_kwargs: Existing workflow kwargs forwarded to tools. Hosting adds no
+            platform identity to them; tools read the trusted user and call IDs from the AgentServer
+            request context (``get_request_context()``).
         stream: Application streaming intent for protocols with a custom request parser.
             Responses continues to use its native request's ``stream`` flag.
     """
@@ -450,11 +451,6 @@ class _NativeAgentOptions(AgentMiddleware):
             if effective.pop("store", None) is True:
                 raise RuntimeError("The native workflow client cannot safely override a storing runtime option.")
         context.options = effective
-        context.client_kwargs["additional_function_arguments"] = {
-            "session_id": self.scope.session_id,
-            "user_id": self.scope.user_id,
-            "call_id": self.scope.call_id,
-        }
 
         def check_result(result: AgentResponse[Any]) -> None:
             if context.session is not None and context.session.service_session_id is not None:
@@ -511,8 +507,8 @@ def prepare_workflow_kwargs(
             if _CLIENT_CONTROLS.intersection(values["options"]):
                 raise ValueError("Workflow model options cannot override hosting, agent, or transport controls.")
 
-    identity = {"session_id": scope.session_id, "user_id": scope.user_id, "call_id": scope.call_id}
-    global_client["additional_function_arguments"] = identity
+    # Platform identity is never passed as tool runtime kwargs: MCP tools forward any runtime kwarg whose
+    # name their server declares. Tools read it from the AgentServer request context instead.
     global_model_options = global_client.pop("options", {})
     agents = list(workflow_agent_targets(workflow))
     for executor_id, agent_value in agents:
@@ -541,7 +537,6 @@ def prepare_workflow_kwargs(
             raise ValueError("store=false cannot disable an external workflow HistoryProvider.")
         values = specific_client.setdefault(executor_id, {})
         effective = {**global_model_options, **values.get("options", {})}
-        values["additional_function_arguments"] = identity
         if isinstance(agent_value, Agent):
             if stores:
                 effective["store"] = False
@@ -1727,8 +1722,8 @@ class HostedWorkflowRun:
         """Restore application kwargs without re-parsing already consumed approval input.
 
         The checkpoint, rather than a new start input or replayed reply, is the
-        recovery action. Host-injected identity and storage controls are replaced
-        by ``prepare_workflow_kwargs`` for the current trusted request.
+        recovery action. Storage controls are replaced by ``prepare_workflow_kwargs`` for the
+        current trusted request, and identity kwargs saved by earlier versions are dropped.
         """
         if not self.recovery or self._checkpoint is None:
             raise RuntimeError("A recovery turn requires an exact restored checkpoint.")

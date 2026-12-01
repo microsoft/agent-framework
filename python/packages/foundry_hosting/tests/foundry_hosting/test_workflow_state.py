@@ -30,7 +30,6 @@ from agent_framework import (
     response_handler,
     tool,
 )
-from agent_framework._workflows._const import RESOLVED_WORKFLOW_RUN_KWARGS_KEY
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext
 from azure.ai.agentserver.core.storage import FoundryStorageConflictError, FoundryStoragePreconditionError
 
@@ -108,15 +107,11 @@ class _Approval(Executor):
 
 
 class _Loop(Executor):
-    def __init__(self, calls: list[str] | None = None) -> None:
+    def __init__(self) -> None:
         super().__init__("loop")
-        self.calls = calls
 
     @handler
     async def step(self, message: int, ctx: WorkflowContext[int, int]) -> None:
-        if self.calls is not None:
-            kwargs = ctx.get_state(RESOLVED_WORKFLOW_RUN_KWARGS_KEY)
-            self.calls.append(kwargs["client_kwargs"]["global_kwargs"]["additional_function_arguments"]["call_id"])
         await ctx.yield_output(message)
         if message:
             await ctx.send_message(message - 1)
@@ -626,22 +621,6 @@ async def test_recovery_uses_exact_output_pair_not_newer_core_checkpoint() -> No
     await recovered.commit()
 
 
-async def test_recovery_refreshes_private_current_call_kwargs() -> None:
-    calls: list[str] = []
-    run = await _prepare("one", workflow=_workflow(_Loop(calls)), scope=_scope(call="old-call"))
-    turn = run.validate_turn(WorkflowTurn(input=1))
-    await run.claim()
-    events = run.events(turn)
-    async for event in events:
-        if event.type == "superstep_completed":
-            await run.stage({"output": [1]})
-            break
-    await events.aclose()
-    recovered = await _prepare("one", workflow=_workflow(_Loop(calls)), scope=_scope(call="new-call"), recovery=True)
-    await _finish(recovered, recovered.recovery_turn())
-    assert calls == ["old-call", "new-call"]
-
-
 async def test_checkpoint_mutation_and_foreign_pairing_fail() -> None:
     run = await _prepare("one")
     await _finish(run, WorkflowTurn(input=1))
@@ -693,11 +672,9 @@ def test_workflow_parser_can_supply_agent_options() -> None:
     )
     assert clients.global_kwargs["instructions"] == "developer"
     assert clients.global_kwargs["tools"] == []
-    assert clients.global_kwargs["additional_function_arguments"] == {
-        "session_id": "sandbox",
-        "user_id": "user",
-        "call_id": "call",
-    }
+    # Platform identity must not become a runtime kwarg: MCP servers receive any kwarg name they declare.
+    assert "additional_function_arguments" not in clients.global_kwargs
+    assert all("additional_function_arguments" not in values for values in clients.executor_kwargs.values())
 
 
 async def test_missing_pair_cannot_replay_original_input() -> None:

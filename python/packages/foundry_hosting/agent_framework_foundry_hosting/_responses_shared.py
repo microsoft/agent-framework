@@ -120,6 +120,8 @@ _MAX_PENDING_URL_CITATIONS = 100
 _MAX_PENDING_URL_CITATION_BYTES = 64 * 1024
 _CONTAINER_FILE_CITATIONS_KEY = "container_file_citations"
 _PUBLIC_STREAM_FAILURE_MESSAGE = "An internal server error occurred."
+# The Responses protocol requires each input file to be under 50 MB.
+_MAX_INPUT_FILE_BYTES = 50 * 1024 * 1024
 
 
 class _PublicResponseFailure(Exception):
@@ -2127,12 +2129,23 @@ def _convert_output_message_content(content: OutputMessageContent) -> Content:
     raise ValueError(f"Unsupported OutputMessageContent type: {content['type']}")
 
 
+def _check_input_file_size(data_uri: str) -> None:
+    """Enforce the protocol's per-file limit on inline file data without decoding it."""
+    _, separator, encoded = data_uri.partition(";base64,")
+    # Four base64 characters carry three bytes, less the padding.
+    size = len(encoded) * 3 // 4 - encoded[-2:].count("=") if separator else len(data_uri)
+    if size >= _MAX_INPUT_FILE_BYTES:
+        raise _PublicResponseFailure(ValueError("Each input file must be under 50 MB."))
+
+
 def _convert_file_data(data_uri: str, filename: str | None = None) -> Content:
     """Convert a file_data data URI to a Content object.
 
     For text/* MIME types, decodes the base64 content and returns it as text.
     For other types, returns a URI-based Content with the filename preserved.
     """
+    # The create route rejects oversized files before they are stored; this covers other callers.
+    _check_input_file_size(data_uri)
     # Parse data URI: data:<media_type>;base64,<data>
     if data_uri.startswith("data:") and ";base64," in data_uri:
         header, encoded = data_uri.split(";base64,", 1)

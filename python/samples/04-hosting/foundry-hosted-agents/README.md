@@ -27,6 +27,7 @@ This directory contains samples that demonstrate how to use hosted [Agent Framew
 | 14 | [Resilient Long-Running Workflow](responses/resilient_long_running_workflow/) | A model-free native background workflow that pairs each outer response snapshot with its exact scoped checkpoint for crash recovery. |
 | 15 | [Long-Running Agent (steering gated)](responses/steerable_long_running_agent/) | A working long-running Responses agent with ordinary background polling; steering currently fails at host construction until a patched AgentServer SDK is published and verified. |
 | 16 | [Using deployed agent](responses/using_deployed_agent.py) | Invoke an agent already deployed to Foundry using either a service-created or user-created hosted session, then delete the session after use. |
+| 17 | [Input parsing](responses/input_parsing/) | Focused `parse_input` callables: accept everything, accept `assistant` but not `system` messages, and reject file IDs and URLs. No deployment files. |
 
 The integration examples use **request-owned factories** and the current
 `history_source="host_managed"` API. Use the current workspace, or a hosting
@@ -40,6 +41,14 @@ PAT/OAuth and Telegram/Key Vault require separate setup; the
 [Hyperlight container example](../container/hyperlight_codeact/) requires a
 hypervisor unavailable in the default Foundry runtime. Offline checks do not
 claim any of those deployments or credential-gated integrations ran.
+
+## Running a sample locally
+
+Run these samples locally only as one developer testing one agent on your own machine. Outside Foundry the
+host has no authentication, accepts the user and session identity as the client sends it, shares stored agent
+sessions between all callers, and listens on all network interfaces (`0.0.0.0:8088`) by default. Do not expose
+a locally run host to other users or to a network you do not control. See the
+[security model](../../../packages/foundry_hosting/README.md#security-model) of the hosting package.
 
 ## Session Identifiers
 

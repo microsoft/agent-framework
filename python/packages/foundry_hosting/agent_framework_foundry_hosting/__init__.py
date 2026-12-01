@@ -27,7 +27,7 @@ if TYPE_CHECKING:
         WorkflowSource,
         WorkflowTurn,
     )
-    from ._toolbox import FoundryToolbox
+    from ._toolbox import DEFAULT_OAUTH_CONSENT_ORIGINS, FoundryToolbox
 
 try:
     __version__ = importlib.metadata.version(__name__)
@@ -35,6 +35,7 @@ except importlib.metadata.PackageNotFoundError:
     __version__ = "0.0.0"
 
 _LAZY_EXPORTS: Final[dict[str, str]] = {
+    "DEFAULT_OAUTH_CONSENT_ORIGINS": "._toolbox",
     "INVOCATIONS_ALLOWED_REQUEST_FIELDS": "._request_fields",
     "RESPONSES_ALLOWED_REQUEST_FIELDS": "._request_fields",
     "AgentSessionStoreProvider": "._shared",
@@ -57,6 +58,7 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
 }
 
 __all__ = [
+    "DEFAULT_OAUTH_CONSENT_ORIGINS",
     "INVOCATIONS_ALLOWED_REQUEST_FIELDS",
     "RESPONSES_ALLOWED_REQUEST_FIELDS",
     "AgentSessionStoreProvider",

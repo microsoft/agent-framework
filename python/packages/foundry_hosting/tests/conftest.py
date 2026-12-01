@@ -23,9 +23,22 @@ if TYPE_CHECKING:
     from agent_framework_foundry_hosting import (
         InvocationsHostServer,
         InvocationsWorkflowHostServer,
+        ParsedHostedAgentRequest,
         ResponsesHostServer,
+        ResponsesRequest,
         ResponsesWorkflowHostServer,
     )
+
+
+@pytest.fixture
+def passthrough_parse_input() -> Callable[[ResponsesRequest], Awaitable[ParsedHostedAgentRequest[Any]]]:
+    """Parser that opts in to every role and item type the standard conversion supports."""
+    from agent_framework_foundry_hosting import ParsedHostedAgentRequest
+
+    async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[Any]:
+        return ParsedHostedAgentRequest(messages=await request.get_input_messages(), options={})
+
+    return parse_input
 
 
 @pytest.fixture
