@@ -21,7 +21,7 @@ public sealed class JevDecisionClientTests
     private static readonly JsonElement s_state = JsonDocument.Parse("""{ "ticket": "I was charged twice." }""").RootElement.Clone();
 
     [Fact]
-    public async Task GetResponseAsync_DecisionQuestions_AreAskedAsJevQuestionsAsync()
+    public async Task GetDecisionAsync_DecisionQuestions_AreAskedAsJevQuestionsAsync()
     {
         // Arrange
         using var handler = new JevTestHttpHandler().Reply(HttpStatusCode.OK, JevResultJson.Result(
@@ -30,14 +30,18 @@ public sealed class JevDecisionClientTests
             JevResultJson.Score("severity", 1.5, 3)));
         using var httpClient = new HttpClient(handler);
         using JevDecisionClient client = CreateClient(httpClient);
-        var request = new DecisionRequest(s_state, [
+        var severityQuestion = new ScoreDecisionQuestion("severity", [new("cosmetic", "Cosmetic"), new("workaround", "Workaround available"), new("blocked", "Fully blocked")]);
+        var request = new DecisionRequest([
             new BinaryDecisionQuestion("refund", "Does the customer ask for a refund?", trueDescription: "A refund or reversal is requested."),
-            new ChoiceDecisionQuestion("department", "Which team should handle it?", [new("billing", "Payments"), new("technical", "Bugs")]),
-            new ScoreDecisionQuestion("severity", null, [new("cosmetic", "Cosmetic"), new("workaround", "Workaround available"), new("blocked", "Fully blocked")]),
-        ]);
+            new ChoiceDecisionQuestion("department", [new("billing", "Payments"), new("technical", "Bugs")], "Which team should handle it?"),
+            severityQuestion,
+        ])
+        {
+            State = s_state,
+        };
 
         // Act
-        DecisionResponse response = await client.GetResponseAsync(request);
+        DecisionResponse response = await client.GetDecisionAsync(request);
 
         // Assert: the request is the Jev wire shape, with the Score rubric in level order.
         JsonNode expected = JsonNode.Parse("""
@@ -63,46 +67,87 @@ public sealed class JevDecisionClientTests
         Assert.IsType<JevChoiceResponse>(department.RawRepresentation);
         ScoreDecisionAnswer severity = Assert.IsType<ScoreDecisionAnswer>(response.Answers[2]);
         Assert.Equal(1.5, severity.Score);
-        Assert.Equal(1.5, severity.ExpectedScore, 6);
+        Assert.Equal(1.5, severity.GetExpectedScore(severityQuestion)!.Value, 6);
         Assert.Equal(["cosmetic", "workaround", "blocked"], severity.Probabilities.Select(probability => probability.Id));
         Assert.Equal([0.0, 0.5, 0.5], severity.Probabilities.Select(probability => probability.Value));
 
-        // Assert: the provenance, usage, and raw result.
-        Assert.Equal(JevDecisionClient.ProviderName, response.Provenance!.ProviderName);
-        Assert.Equal("jev-test", response.Provenance.ModelId);
-        Assert.Equal(DecisionPrecision.TwoDecimalPlaces, response.Provenance.Precision);
-        Assert.All(response.Answers, answer => Assert.Equal(DecisionPrecision.TwoDecimalPlaces, answer.Precision));
+        // Assert: the model ID, usage, and raw result.
+        Assert.Equal("jev-test", response.ModelId);
         Assert.Equal(12, response.Usage!.TotalTokenCount);
         Assert.IsType<JevResult>(response.RawRepresentation);
     }
 
     [Fact]
-    public async Task GetResponseAsync_IncompleteDistribution_ThrowsDecisionProtocolExceptionAsync()
+    public async Task GetDecisionAsync_PartialDistribution_PreservesReportedProbabilitiesAsync()
     {
-        // Arrange: the answer leaves out a label, so its distribution is not complete.
+        // Arrange: the provider reports only one candidate probability; the client preserves it without fabricating entries.
         using var handler = new JevTestHttpHandler().Reply(HttpStatusCode.OK, JevResultJson.Result(
             "\"department\":{\"type\":\"choice\",\"choice\":\"billing\",\"confidence\":0.9,\"probabilities\":{\"billing\":1.0}}"));
         using var httpClient = new HttpClient(handler);
         using JevDecisionClient client = CreateClient(httpClient);
-        var request = new DecisionRequest(s_state, [new ChoiceDecisionQuestion("department", "Which team?", [new("billing", "Payments"), new("technical", "Bugs")])]);
+        var request = new DecisionRequest([new ChoiceDecisionQuestion("department", [new("billing", "Payments"), new("technical", "Bugs")], "Which team?")])
+        {
+            State = s_state,
+        };
 
-        // Act & Assert
-        DecisionProtocolException exception = await Assert.ThrowsAsync<DecisionProtocolException>(() => client.GetResponseAsync(request));
-        Assert.Contains("'technical'", exception.Message, StringComparison.Ordinal);
+        // Act
+        DecisionResponse response = await client.GetDecisionAsync(request);
+
+        // Assert
+        ChoiceDecisionAnswer answer = Assert.IsType<ChoiceDecisionAnswer>(Assert.Single(response.Answers));
+        Assert.Equal("billing", answer.SelectedCandidateId);
+        DecisionProbability reported = Assert.Single(answer.Probabilities);
+        Assert.Equal("billing", reported.Id);
+        Assert.Equal(1.0, reported.Value);
     }
 
     [Fact]
-    public async Task GetResponseAsync_DistributionRoundedToTwoDecimals_IsAcceptedAsync()
+    public async Task GetDecisionAsync_InvalidProviderResponse_ThrowsInvalidOperationExceptionAsync()
+    {
+        // Arrange: the provider chooses a candidate label that was not requested.
+        using var handler = new JevTestHttpHandler().Reply(HttpStatusCode.OK, JevResultJson.Result(
+            "\"department\":{\"type\":\"choice\",\"choice\":\"unknown\",\"confidence\":0.9,\"probabilities\":{\"billing\":1.0}}"));
+        using var httpClient = new HttpClient(handler);
+        using JevDecisionClient client = CreateClient(httpClient);
+        var request = new DecisionRequest([new ChoiceDecisionQuestion("department", [new("billing", "Payments"), new("technical", "Bugs")], "Which team?")])
+        {
+            State = s_state,
+        };
+
+        // Act & Assert
+        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => client.GetDecisionAsync(request));
+        Assert.Contains("'unknown'", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GetDecisionAsync_HttpError_PropagatesClientResultExceptionAsync()
+    {
+        // Arrange
+        using var handler = new JevTestHttpHandler().Reply(HttpStatusCode.UnprocessableEntity, "{\"detail\":\"invalid request\"}");
+        using var httpClient = new HttpClient(handler);
+        using JevDecisionClient client = CreateClient(httpClient);
+        var request = new DecisionRequest([new BinaryDecisionQuestion("refund", "Refund?")]) { State = s_state };
+
+        // Act & Assert
+        ClientResultException exception = await Assert.ThrowsAsync<ClientResultException>(() => client.GetDecisionAsync(request));
+        Assert.Equal(422, exception.Status);
+    }
+
+    [Fact]
+    public async Task GetDecisionAsync_DistributionRoundedToTwoDecimals_IsAcceptedAsync()
     {
         // Arrange: Jev rounds to two decimals, so three even probabilities sum to 0.99 rather than 1.
         using var handler = new JevTestHttpHandler().Reply(HttpStatusCode.OK, JevResultJson.Result(
             "\"department\":{\"type\":\"choice\",\"choice\":\"billing\",\"confidence\":0.01,\"probabilities\":{\"billing\":0.33,\"technical\":0.33,\"sales\":0.33}}"));
         using var httpClient = new HttpClient(handler);
         using JevDecisionClient client = CreateClient(httpClient);
-        var request = new DecisionRequest(s_state, [new ChoiceDecisionQuestion("department", "Which team?", [new("billing", "Payments"), new("technical", "Bugs"), new("sales", "Plans")])]);
+        var request = new DecisionRequest([new ChoiceDecisionQuestion("department", [new("billing", "Payments"), new("technical", "Bugs"), new("sales", "Plans")], "Which team?")])
+        {
+            State = s_state,
+        };
 
         // Act
-        DecisionResponse response = await client.GetResponseAsync(request);
+        DecisionResponse response = await client.GetDecisionAsync(request);
 
         // Assert: the observed values are kept as reported.
         ChoiceDecisionAnswer answer = Assert.IsType<ChoiceDecisionAnswer>(Assert.Single(response.Answers));
@@ -110,44 +155,139 @@ public sealed class JevDecisionClientTests
     }
 
     [Fact]
-    public async Task GetResponseAsync_ValueWithinRoundingErrorOfItsBound_IsMovedOntoTheBoundAsync()
+    public async Task GetDecisionAsync_ValueWithinRoundingErrorOfItsBound_IsMovedOntoTheBoundAsync()
     {
         // Arrange
         using var handler = new JevTestHttpHandler().Reply(HttpStatusCode.OK, JevResultJson.Result(JevResultJson.Noul("refund", 1.0000001)));
         using var httpClient = new HttpClient(handler);
         using JevDecisionClient client = CreateClient(httpClient);
+        var request = new DecisionRequest([new BinaryDecisionQuestion("refund", "Refund?")]) { State = s_state };
 
         // Act
-        DecisionResponse response = await client.GetResponseAsync(new DecisionRequest(s_state, [new BinaryDecisionQuestion("refund", "Refund?")]));
+        DecisionResponse response = await client.GetDecisionAsync(request);
 
         // Assert
         Assert.Equal(1.0, Assert.IsType<BinaryDecisionAnswer>(Assert.Single(response.Answers)).TrueProbability);
     }
 
     [Fact]
-    public async Task GetResponseAsync_StateThatIsNotTextObjectOrArray_ThrowsBeforeSendingAsync()
+    public async Task GetDecisionAsync_MissingStateAndContents_ThrowsArgumentExceptionBeforeSendingAsync()
+    {
+        // Arrange
+        using var handler = new JevTestHttpHandler();
+        using var httpClient = new HttpClient(handler);
+        using JevDecisionClient client = CreateClient(httpClient);
+        var request = new DecisionRequest([new BinaryDecisionQuestion("refund", "Refund?")]);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentException>(() => client.GetDecisionAsync(request));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task GetDecisionAsync_StateThatIsNotTextObjectOrArray_ThrowsNotSupportedBeforeSendingAsync()
     {
         // Arrange
         using var handler = new JevTestHttpHandler();
         using var httpClient = new HttpClient(handler);
         using JevDecisionClient client = CreateClient(httpClient);
         JsonElement number = JsonDocument.Parse("5").RootElement.Clone();
+        var request = new DecisionRequest([new BinaryDecisionQuestion("refund", "Refund?")]) { State = number };
 
         // Act & Assert
-        await Assert.ThrowsAsync<ArgumentException>(() => client.GetResponseAsync(new DecisionRequest(number, [new BinaryDecisionQuestion("refund", "Refund?")])));
+        await Assert.ThrowsAsync<NotSupportedException>(() => client.GetDecisionAsync(request));
         Assert.Empty(handler.Requests);
     }
 
     [Fact]
-    public async Task GetResponseAsync_ModelInOptions_WinsOverTheClientModelAsync()
+    public async Task GetDecisionAsync_TextContentsWithoutState_MapsToJevStateAsync()
+    {
+        // Arrange
+        using var handler = new JevTestHttpHandler()
+            .Reply(HttpStatusCode.OK, JevResultJson.Result(JevResultJson.Noul("refund", 0.9)))
+            .Reply(HttpStatusCode.OK, JevResultJson.Result(JevResultJson.Noul("refund", 0.8)));
+        using var httpClient = new HttpClient(handler);
+        using JevDecisionClient client = CreateClient(httpClient);
+
+        var singleContentRequest = new DecisionRequest([new BinaryDecisionQuestion("refund", "Refund?")])
+        {
+            Contents = [new TextContent("I was charged twice.")],
+        };
+        var multiContentRequest = new DecisionRequest([new BinaryDecisionQuestion("refund", "Refund?")])
+        {
+            Contents = [new TextContent("Policy: refund duplicate charges."), new TextContent("Ticket: I was charged twice.")],
+        };
+
+        // Act
+        await client.GetDecisionAsync(singleContentRequest);
+        await client.GetDecisionAsync(multiContentRequest);
+
+        // Assert
+        Assert.Equal("I was charged twice.", (string?)JsonNode.Parse(handler.Requests[0].Body)!["state"]);
+        JsonArray stateArray = JsonNode.Parse(handler.Requests[1].Body)!["state"]!.AsArray();
+        Assert.Equal(["Policy: refund duplicate charges.", "Ticket: I was charged twice."], stateArray.Select(item => (string?)item));
+    }
+
+    [Fact]
+    public async Task GetDecisionAsync_StateCombinedWithContents_ThrowsNotSupportedBeforeSendingAsync()
+    {
+        // Arrange
+        using var handler = new JevTestHttpHandler();
+        using var httpClient = new HttpClient(handler);
+        using JevDecisionClient client = CreateClient(httpClient);
+        var request = new DecisionRequest([new BinaryDecisionQuestion("refund", "Refund?")])
+        {
+            State = s_state,
+            Contents = [new TextContent("Policy guidance")],
+        };
+
+        // Act & Assert
+        await Assert.ThrowsAsync<NotSupportedException>(() => client.GetDecisionAsync(request));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task GetDecisionAsync_UnsupportedContentInRequestOrQuestion_ThrowsNotSupportedBeforeSendingAsync()
+    {
+        // Arrange
+        using var handler = new JevTestHttpHandler();
+        using var httpClient = new HttpClient(handler);
+        using JevDecisionClient client = CreateClient(httpClient);
+        var imageContent = new DataContent(new byte[] { 1, 2, 3 }, "image/png");
+
+        var requestWithImageContent = new DecisionRequest([new BinaryDecisionQuestion("refund", "Refund?")])
+        {
+            Contents = [imageContent],
+        };
+        var requestWithImageInstruction = new DecisionRequest([new BinaryDecisionQuestion("refund", [imageContent])])
+        {
+            State = s_state,
+        };
+        var requestWithImageCandidate = new DecisionRequest([
+            new ChoiceDecisionQuestion("department", [new("billing", [imageContent])], "Which team?"),
+        ])
+        {
+            State = s_state,
+        };
+
+        // Act & Assert
+        await Assert.ThrowsAsync<NotSupportedException>(() => client.GetDecisionAsync(requestWithImageContent));
+        await Assert.ThrowsAsync<NotSupportedException>(() => client.GetDecisionAsync(requestWithImageInstruction));
+        await Assert.ThrowsAsync<NotSupportedException>(() => client.GetDecisionAsync(requestWithImageCandidate));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task GetDecisionAsync_ModelInOptions_WinsOverTheClientModelAsync()
     {
         // Arrange
         using var handler = new JevTestHttpHandler().Reply(HttpStatusCode.OK, JevResultJson.Result(JevResultJson.Noul("refund", 0.5)));
         using var httpClient = new HttpClient(handler);
         using JevDecisionClient client = CreateClient(httpClient);
+        var request = new DecisionRequest([new BinaryDecisionQuestion("refund", "Refund?")]) { State = s_state };
 
         // Act
-        await client.GetResponseAsync(new DecisionRequest(s_state, [new BinaryDecisionQuestion("refund", "Refund?")]), new DecisionOptions { ModelId = "jev-1.14" });
+        await client.GetDecisionAsync(request, new DecisionOptions { ModelId = "jev-1.14" });
 
         // Assert
         Assert.Equal("jev-1.14", (string?)JsonNode.Parse(Assert.Single(handler.Requests).Body)!["model"]);
@@ -183,15 +323,16 @@ public sealed class JevDecisionClientTests
             Transport = new HttpClientPipelineTransport(httpClient),
             RetryPolicy = new JevRetryPolicy { RecordedWaitsForTests = [] },
         });
+        var request = new DecisionRequest([new BinaryDecisionQuestion("refund", "Refund?")]) { State = s_state };
 
         // Act
-        await client.GetResponseAsync(new DecisionRequest(s_state, [new BinaryDecisionQuestion("refund", "Refund?")]));
+        await client.GetDecisionAsync(request);
 
         // Assert
-        JevTestHttpHandler.CapturedRequest request = Assert.Single(handler.Requests);
-        Assert.Equal(new Uri("https://proxy.contoso.com/jev"), request.Uri);
-        Assert.Equal("test-key", request.Authorization!.Parameter);
-        Assert.Equal("jev-latest", (string?)JsonNode.Parse(request.Body)!["model"]);
+        JevTestHttpHandler.CapturedRequest captured = Assert.Single(handler.Requests);
+        Assert.Equal(new Uri("https://proxy.contoso.com/jev"), captured.Uri);
+        Assert.Equal("test-key", captured.Authorization!.Parameter);
+        Assert.Equal("jev-latest", (string?)JsonNode.Parse(captured.Body)!["model"]);
     }
 
     [Fact]

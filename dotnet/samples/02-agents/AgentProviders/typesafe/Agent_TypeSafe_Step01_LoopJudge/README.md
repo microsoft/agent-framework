@@ -2,8 +2,9 @@
 
 This sample uses Jev, the TypeSafe System One model, as the judge of a `LoopAgent`. A Foundry agent writes the
 answer, and Jev decides whether the answer is complete. The judge uses the decision API proposed for
-Microsoft.Extensions.AI ([dotnet/extensions#7795](https://github.com/dotnet/extensions/pull/7795)), which
-`Microsoft.Agents.AI.Abstractions` carries until it ships: `JevDecisionClient` is an `IDecisionClient`, and the criteria
+Microsoft.Extensions.AI ([dotnet/extensions#7795](https://github.com/dotnet/extensions/pull/7795) and
+[#7796](https://github.com/dotnet/extensions/pull/7796)), which `Microsoft.Agents.AI.Abstractions` (Layer 1) and
+`Microsoft.Agents.AI` (Layer 2) carry until it ships: `JevDecisionClient` is an `IDecisionClient`, and the criteria
 are a typed `DecisionDefinition<Verdict>`. Any other `IDecisionClient` can be the judge without changing the loop.
 
 A generative judge writes a verdict and a gap analysis. A decision model writes no text, so the sample asks one Binary
@@ -39,10 +40,10 @@ DecisionDefinition<Verdict> criteria = DecisionDefinition<Verdict>.Create(builde
 
 The state is a `JudgedAnswer(Request, Answer)` record, so the questions can refer to its fields in backticks. One call
 answers every criterion and returns a `Verdict` with the probabilities, plus the complete decision response as
-`Evidence`:
+`Response`:
 
 ```csharp
-DecisionResponse<Verdict> decision = await judge.GetResponseAsync(new JudgedAnswer(request, answer), criteria);
+DecisionResponse<Verdict> decision = await judge.GetDecisionAsync(new JudgedAnswer(request, answer), criteria);
 ```
 
 The same pattern works with `builder.Score` for a graded rubric, or `builder.Choice` with an enum to classify what kind

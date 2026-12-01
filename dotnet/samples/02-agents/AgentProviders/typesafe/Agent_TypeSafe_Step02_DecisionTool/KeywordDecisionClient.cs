@@ -18,11 +18,34 @@ internal sealed partial class KeywordDecisionClient : IDecisionClient
     private static readonly string[] s_urgentWords = ["asap", "urgent", "immediately", "losing", "down", "blocked"];
     private static readonly string[] s_frustratedWords = ["still", "keeps", "again", "losing", "days", "failing"];
 
-    public Task<DecisionResponse> GetResponseAsync(DecisionRequest request, DecisionOptions? options = null, CancellationToken cancellationToken = default)
+    public Task<DecisionResponse> GetDecisionAsync(DecisionRequest request, DecisionOptions? options = null, CancellationToken cancellationToken = default)
     {
-        HashSet<string> words = Stems(request.State.GetRawText());
+        ArgumentNullException.ThrowIfNull(request);
+
+        if (request.State is null && request.Contents.Count == 0)
+        {
+            throw new ArgumentException("A decision request must provide State, nonempty Contents, or both.", nameof(request));
+        }
+
+        List<string> inputs = [];
+        if (request.State is { } state)
+        {
+            inputs.Add(state.GetRawText());
+        }
+
+        foreach (AIContent content in request.Contents)
+        {
+            if (content is not TextContent text)
+            {
+                throw new NotSupportedException($"The keyword client does not support {content.GetType().Name} content.");
+            }
+
+            inputs.Add(text.Text);
+        }
+
+        HashSet<string> words = Stems(string.Join(" ", inputs));
         List<DecisionAnswer> answers = [.. request.Questions.Select(question => Answer(question, words))];
-        return Task.FromResult(new DecisionResponse(request, answers, new DecisionProvenance(providerName: "local", modelId: "local-keyword-matcher")));
+        return Task.FromResult(new DecisionResponse(answers) { ModelId = "local-keyword-matcher" });
     }
 
     public object? GetService(Type serviceType, object? serviceKey = null) =>
@@ -45,13 +68,29 @@ internal sealed partial class KeywordDecisionClient : IDecisionClient
     // probabilities.
     private static ChoiceDecisionAnswer Choose(ChoiceDecisionQuestion choice, HashSet<string> words)
     {
-        double[] scores = [.. choice.Candidates.Select(candidate => 1.0 + Stems(candidate.Description).Count(words.Contains))];
+        double[] scores = [.. choice.Candidates.Select(candidate => 1.0 + Stems(ExtractText(candidate.Description)).Count(words.Contains))];
         double total = scores.Sum();
         int selected = Array.IndexOf(scores, scores.Max());
         return new ChoiceDecisionAnswer(
             choice.Id,
             choice.Candidates[selected].Id,
             [.. choice.Candidates.Select((candidate, index) => new DecisionProbability(candidate.Id, scores[index] / total))]);
+    }
+
+    private static string ExtractText(IList<AIContent> contents)
+    {
+        List<string> parts = new(contents.Count);
+        foreach (AIContent content in contents)
+        {
+            if (content is not TextContent text)
+            {
+                throw new NotSupportedException($"The keyword client does not support {content.GetType().Name} descriptions.");
+            }
+
+            parts.Add(text.Text);
+        }
+
+        return string.Join(" ", parts);
     }
 
     // The level is the number of frustrated words, at most the top level, with most of the probability on it.

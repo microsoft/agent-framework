@@ -42,7 +42,7 @@ using IDecisionClient jev = new JevDecisionClient(new ApiKeyCredential(typeSafeA
 using RoutingChatClient router = RoutingChatClient.Create(async (context, cancellationToken) =>
 {
     var state = new RoutingState([.. context.Messages.Select(message => new RoutingMessage(message.Role.Value, message.Text))]);
-    DecisionResponse<RouteDecision> decision = await jev.GetResponseAsync(state, routing, cancellationToken: cancellationToken);
+    DecisionResponse<RouteDecision> decision = await jev.GetDecisionAsync(state, routing, cancellationToken: cancellationToken);
     IReadOnlyDictionary<Route, double> distribution = decision.GetDistribution(result => result.Route);
 
     Route route = decision.Result.Route;

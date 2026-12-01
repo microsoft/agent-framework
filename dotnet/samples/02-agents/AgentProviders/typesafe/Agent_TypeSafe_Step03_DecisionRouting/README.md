@@ -3,7 +3,8 @@
 This sample routes each request of an agent to a fast model or a reasoning model, and a decision model chooses the
 route. It combines `RoutingChatClient` from Microsoft.Extensions.AI with the decision API proposed for
 Microsoft.Extensions.AI ([dotnet/extensions#7795](https://github.com/dotnet/extensions/pull/7795) and
-[#7796](https://github.com/dotnet/extensions/pull/7796)), which `Microsoft.Agents.AI.Abstractions` carries until it ships.
+[#7796](https://github.com/dotnet/extensions/pull/7796)), which `Microsoft.Agents.AI.Abstractions` (Layer 1) and
+`Microsoft.Agents.AI` (Layer 2) carry until it ships.
 
 ## How it works
 
@@ -29,7 +30,7 @@ decision client, and returns the chat client of the chosen route:
 RoutingChatClient router = RoutingChatClient.Create(async (context, cancellationToken) =>
 {
     var state = new RoutingState([.. context.Messages.Select(message => new RoutingMessage(message.Role.Value, message.Text))]);
-    DecisionResponse<RouteDecision> decision = await jev.GetResponseAsync(state, routing, cancellationToken: cancellationToken);
+    DecisionResponse<RouteDecision> decision = await jev.GetDecisionAsync(state, routing, cancellationToken: cancellationToken);
     return clients[decision.Result.Route];
 });
 

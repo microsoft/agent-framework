@@ -88,7 +88,7 @@ Console.WriteLine(response.Text);
 // Asks the judge whether the answer meets each criterion, prints the probabilities, and returns the missing criteria.
 async Task<List<string>> JudgeAsync(string request, string answer, CancellationToken cancellationToken)
 {
-    DecisionResponse<Verdict> decision = await judge.GetResponseAsync(new JudgedAnswer(request, answer), criteria, cancellationToken: cancellationToken);
+    DecisionResponse<Verdict> decision = await judge.GetDecisionAsync(new JudgedAnswer(request, answer), criteria, cancellationToken: cancellationToken);
     Verdict verdict = decision.Result;
 
     Console.WriteLine("Judge:");

@@ -40,7 +40,7 @@ public sealed class JevLoopJudgeTests
         var evaluator = new DelegateLoopEvaluator(async (context, cancellationToken) =>
         {
             string request = string.Join("\n", context.InitialMessages.Select(message => message.Text));
-            DecisionResponse<LoopVerdict> decision = await judge.GetResponseAsync(new JudgedAnswer(request, context.LastResponse.Text), s_criteria, cancellationToken: cancellationToken);
+            DecisionResponse<LoopVerdict> decision = await judge.GetDecisionAsync(new JudgedAnswer(request, context.LastResponse.Text), s_criteria, cancellationToken: cancellationToken);
             List<string> missing = [];
             if (decision.Result.BlueSky <= 0.5)
             {

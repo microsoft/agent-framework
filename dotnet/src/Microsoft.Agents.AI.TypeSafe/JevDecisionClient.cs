@@ -20,13 +20,13 @@ namespace Microsoft.Agents.AI.TypeSafe;
 /// <para>
 /// Binary, Choice, and Score questions become Jev Noul, Choice, and Score questions. A request is checked with the
 /// TypeSafe rules before it is sent, such as at most 255 Choice alternatives and 2 to 10 Score levels, and the result is
-/// checked against the request before it is converted. Jev reports probabilities rounded to two decimal places, which
-/// each answer declares as <see cref="DecisionPrecision.TwoDecimalPlaces"/>.
+/// checked against the request before it is converted.
 /// </para>
 /// <para>
-/// The response keeps the <see cref="JevResult"/> as its <see cref="DecisionResponse.RawRepresentation"/>, each answer
-/// keeps its <see cref="JevResponse"/>, and Choice and Score answers carry Jev's confidence in the <c>confidence</c>
-/// entry of <see cref="DecisionAnswer.AdditionalProperties"/>.
+/// The response sets <see cref="DecisionResponse.ModelId"/>, <see cref="DecisionResponse.Usage"/>, and keeps the
+/// <see cref="JevResult"/> as its <see cref="DecisionResponse.RawRepresentation"/>; each answer keeps its
+/// <see cref="JevResponse"/>, and Choice and Score answers carry Jev's confidence in the <c>confidence</c> entry of
+/// <see cref="DecisionAnswer.AdditionalProperties"/>.
 /// </para>
 /// <para>
 /// <see cref="IDecisionClient"/> is the decision API proposed for Microsoft.Extensions.AI. Microsoft.Agents.AI.Abstractions
@@ -62,13 +62,15 @@ public sealed class JevDecisionClient : IDecisionClient
     }
 
     /// <inheritdoc />
-    /// <exception cref="ArgumentException">The request breaks a TypeSafe rule, such as the number of Choice alternatives.</exception>
+    /// <exception cref="ArgumentException">The request provides neither state nor contents, or breaks a TypeSafe rule such as the number of Choice alternatives.</exception>
+    /// <exception cref="NotSupportedException">The request contains a state kind, content item, or question input that Jev cannot represent.</exception>
     /// <exception cref="InvalidOperationException">The Jev result does not answer every question as asked.</exception>
-    /// <exception cref="DecisionProtocolException">An answer is not a complete, correlated decision answer.</exception>
     /// <exception cref="ClientResultException">The TypeSafe API rejected the request.</exception>
-    public async Task<DecisionResponse> GetResponseAsync(DecisionRequest request, DecisionOptions? options = null, CancellationToken cancellationToken = default)
+    public async Task<DecisionResponse> GetDecisionAsync(DecisionRequest request, DecisionOptions? options = null, CancellationToken cancellationToken = default)
     {
         _ = Throw.IfNull(request);
+
+        JevEntry state = JevDecisionMapping.ToStateEntry(request);
 
         var questions = new Dictionary<string, JevQuestion>(request.Questions.Count, StringComparer.Ordinal);
         foreach (DecisionQuestion question in request.Questions)
@@ -76,7 +78,7 @@ public sealed class JevDecisionClient : IDecisionClient
             questions[question.Id] = JevDecisionMapping.ToJevQuestion(question);
         }
 
-        var jevRequest = new JevRequest { State = JevDecisionMapping.ToEntry(request.State), Questions = questions };
+        var jevRequest = new JevRequest { State = state, Questions = questions };
         JevContractValidator.ValidateRequest(jevRequest);
 
         string modelId = string.IsNullOrWhiteSpace(options?.ModelId) ? this._client.ModelId : options!.ModelId!;
@@ -91,12 +93,12 @@ public sealed class JevDecisionClient : IDecisionClient
             answers.Add(JevDecisionMapping.ToDecisionAnswer(question, result.Answers[question.Id]));
         }
 
-        return new DecisionResponse(
-            request,
-            answers,
-            new DecisionProvenance(ProviderName, this._client.Endpoint, result.Model, precision: JevDecisionMapping.Precision),
-            JevDecisionMapping.ToUsage(result.Usage),
-            rawRepresentation: result);
+        return new DecisionResponse(answers)
+        {
+            ModelId = result.Model,
+            Usage = JevDecisionMapping.ToUsage(result.Usage),
+            RawRepresentation = result,
+        };
     }
 
     /// <inheritdoc />

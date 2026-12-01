@@ -16,6 +16,7 @@ namespace Microsoft.Agents.AI.TypeSafe;
 [JsonSerializable(typeof(JevRequest))]
 [JsonSerializable(typeof(JevResult))]
 [JsonSerializable(typeof(JevApiRequest))]
+[JsonSerializable(typeof(JevEntry[]))]
 [JsonSerializable(typeof(Dictionary<string, JevQuestion>))]
 [JsonSerializable(typeof(string))]
 internal sealed partial class JevJsonContext : JsonSerializerContext;
