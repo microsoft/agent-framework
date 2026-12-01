@@ -980,15 +980,14 @@ async def test_persistent_resets_workdir_each_call_by_default(tmp_path: os.PathL
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX persistent workdir reset test")
-async def test_persistent_reset_workdir_each_call_does_not_restrict_file_access(tmp_path: os.PathLike[str]) -> None:
+async def test_persistent_reset_workdir_each_call_does_not_restrict_file_access(tmp_path: Path) -> None:
     """``reset_workdir_each_call`` only sets where a command starts. A single
     command can still leave ``workdir`` and read files outside it; only the
     next call starts back in ``workdir``."""
-    workdir = os.path.join(str(tmp_path), "work")
-    os.mkdir(workdir)
-    outside = os.path.join(str(tmp_path), "outside.txt")
-    with open(outside, "w", encoding="utf-8") as f:
-        f.write("outside-content")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside-content", encoding="utf-8")
     async with LocalShellTool(
         mode="persistent",
         approval_mode="never_require",
@@ -999,7 +998,7 @@ async def test_persistent_reset_workdir_each_call_does_not_restrict_file_access(
         by_path = await tool.run(f"cat '{outside}'")
         pwd = await tool.run("pwd")
 
-    moved_lines = moved.stdout.split()
+    moved_lines = moved.stdout.splitlines()
     assert os.path.realpath(moved_lines[0]) == os.path.realpath(str(tmp_path))
     assert moved_lines[1] == "outside-content"
     assert by_path.stdout.strip() == "outside-content"
@@ -1008,7 +1007,7 @@ async def test_persistent_reset_workdir_each_call_does_not_restrict_file_access(
 
 def test_local_shell_tool_rejects_removed_confine_workdir_argument() -> None:
     with pytest.raises(TypeError):
-        LocalShellTool(confine_workdir=True)  # type: ignore[call-arg]
+        LocalShellTool(**{"confine_workdir": True})
 
 
 @pytest.mark.parametrize(

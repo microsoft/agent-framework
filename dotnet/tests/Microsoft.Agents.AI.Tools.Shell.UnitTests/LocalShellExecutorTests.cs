@@ -419,7 +419,7 @@ public sealed class LocalShellExecutorTests
     public async Task Persistent_ResetWorkingDirectoryEachCall_StartsInWorkingDirectoryAfterCdAwayAsync()
     {
         var rootDir = Path.GetTempPath();
-        var subDir = Path.Combine(rootDir, "af-shell-reset-" + Guid.NewGuid().ToString("N")[..8]);
+        var subDir = Path.Join(rootDir, "af-shell-reset-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(subDir);
         try
         {
@@ -455,10 +455,10 @@ public sealed class LocalShellExecutorTests
     public async Task Persistent_ResetWorkingDirectoryEachCall_DoesNotRestrictFileAccessAsync()
     {
         // Arrange
-        var rootDir = Path.Combine(Path.GetTempPath(), "af-shell-access-" + Guid.NewGuid().ToString("N")[..8]);
-        var workDir = Path.Combine(rootDir, "work");
+        var rootDir = Path.Join(Path.GetTempPath(), "af-shell-access-" + Guid.NewGuid().ToString("N")[..8]);
+        var workDir = Path.Join(rootDir, "work");
         Directory.CreateDirectory(workDir);
-        var outsideFile = Path.Combine(rootDir, "outside.txt");
+        var outsideFile = Path.Join(rootDir, "outside.txt");
         File.WriteAllText(outsideFile, "outside-content");
         try
         {
@@ -488,7 +488,7 @@ public sealed class LocalShellExecutorTests
         }
         finally
         {
-            try { Directory.Delete(rootDir, recursive: true); } catch { }
+            try { Directory.Delete(rootDir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
     }
 
@@ -496,7 +496,7 @@ public sealed class LocalShellExecutorTests
     public async Task Persistent_ResetWorkingDirectoryEachCallDisabled_AllowsCdToLeakAsync()
     {
         var rootDir = Path.GetTempPath();
-        var subDir = Path.Combine(rootDir, "af-shell-noreset-" + Guid.NewGuid().ToString("N")[..8]);
+        var subDir = Path.Join(rootDir, "af-shell-noreset-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(subDir);
         try
         {

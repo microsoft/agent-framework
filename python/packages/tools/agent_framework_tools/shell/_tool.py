@@ -117,9 +117,10 @@ class LocalShellTool:
             ``reset_workdir_each_call=True`` — see that argument.
         reset_workdir_each_call: When ``True`` (default), each command in
             persistent mode is prefixed with a ``cd`` back into ``workdir``,
-            so a ``cd`` in one call does not carry over to the next. It has
-            no effect in stateless mode, where every command already starts
-            in ``workdir``.
+            so a ``cd`` in one call does not carry over to the next. It only
+            has an effect when ``workdir`` is set explicitly. It has no
+            effect in stateless mode, where every command already starts in
+            ``workdir``.
 
             **This does not restrict file access.** It only sets where a
             command starts. A command can still change directory or use

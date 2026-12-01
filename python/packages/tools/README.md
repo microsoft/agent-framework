@@ -84,7 +84,8 @@ Defenses (in priority order):
 `workdir` and `reset_workdir_each_call` are **not** defenses. `workdir` is
 only where commands start. `reset_workdir_each_call=True` (the default) moves
 each persistent-mode command back to `workdir` before it runs, so a `cd` in
-one call does not carry over to the next. Neither restricts file access: a
+one call does not carry over to the next. It only has an effect when `workdir`
+is set explicitly. Neither restricts file access: a
 command can still change directory or use absolute paths to read and write
 anywhere the agent process can.
 
