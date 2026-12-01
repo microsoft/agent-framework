@@ -164,6 +164,49 @@ def _snapshot(stream: ResponseEventStream) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(json.dumps(_wire_value(stream.response), allow_nan=False)))
 
 
+_TEXT_REPLY_FIELDS: dict[str, str] = {
+    "input_text": "text",
+    "output_text": "text",
+    "text": "text",
+    "summary_text": "text",
+    "reasoning_text": "text",
+    "refusal": "refusal",
+}
+_REFERENCE_REPLY_FIELDS: dict[str, tuple[str, ...]] = {
+    "input_image": ("image_url", "file_id"),
+    "input_file": ("file_url", "file_id", "file_data"),
+    "computer_screenshot": ("image_url", "file_id"),
+}
+_OPTIONAL_STRING_REPLY_FIELDS: dict[str, tuple[str, ...]] = {
+    "input_image": ("detail",),
+    "input_file": ("filename",),
+    "computer_screenshot": ("detail",),
+}
+
+
+def _validate_reply_part(part: object) -> MessageContent:
+    """Reject content parts whose field types would fail after the continuation is claimed."""
+    if not isinstance(part, Mapping):
+        raise TypeError("A content part must be an object.")
+    fields = cast(Mapping[str, Any], part)
+    part_type = fields.get("type")
+    if not isinstance(part_type, str):
+        raise TypeError("A content part requires a string type.")
+    if (text_field := _TEXT_REPLY_FIELDS.get(part_type)) is not None:
+        if not isinstance(fields.get(text_field), str):
+            raise TypeError(f"A {part_type} content part requires a string {text_field}.")
+    elif (reference_fields := _REFERENCE_REPLY_FIELDS.get(part_type)) is not None:
+        references = [fields[name] for name in reference_fields if fields.get(name) is not None]
+        if not references or not all(isinstance(value, str) and value for value in references):
+            raise TypeError(f"A {part_type} content part requires a non-empty string reference.")
+        for name in _OPTIONAL_STRING_REPLY_FIELDS[part_type]:
+            if fields.get(name) is not None and not isinstance(fields[name], str):
+                raise TypeError(f"A {part_type} content part requires a string {name}.")
+    else:
+        raise ValueError(f"Unsupported content part type: {part_type}")
+    return cast(MessageContent, fields)
+
+
 async def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str, Any]:
     items = await request.get_input_items()
     if not run.pending_requests or not items:
@@ -219,7 +262,8 @@ async def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> di
                 ) == (Content,)
                 if isinstance(response, list) and (pending.response_type is Content or content_list_response):
                     try:
-                        contents = [_convert_message_content(part) for part in cast(list[MessageContent], response)]
+                        parts = cast(list[object], response)
+                        contents = [_convert_message_content(_validate_reply_part(part)) for part in parts]
                     except (ContentError, KeyError, TypeError, ValueError) as exc:
                         raise _WorkflowRequestError(
                             "A typed content workflow reply must contain supported Responses content parts."

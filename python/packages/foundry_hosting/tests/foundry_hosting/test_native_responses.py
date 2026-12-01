@@ -57,6 +57,7 @@ from agent_framework_foundry_hosting import (
     WorkflowTurn,
 )
 from agent_framework_foundry_hosting._responses_shared import _SignalledIterator
+from agent_framework_foundry_hosting._responses_workflow import _validate_reply_part
 from agent_framework_foundry_hosting._shared import FoundryWorkflowBindingStore, HostedWorkflowRun
 
 from .web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
@@ -463,6 +464,29 @@ async def test_generic_pending_replies_are_complete_and_consumed_once() -> None:
     assert not replay["output"]
 
 
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "input_text", "text": 123},
+        {"type": "output_text"},
+        {"type": "refusal", "refusal": None},
+        {"type": "reasoning_text", "text": ["x"]},
+        {"type": "input_image", "image_url": 42},
+        {"type": "input_image", "file_id": "file-image", "detail": 1},
+        {"type": "input_file", "file_id": ["file-pdf"]},
+        {"type": "input_file", "file_url": "https://example.com/guide.pdf", "filename": 7},
+        {"type": "input_file", "file_id": ""},
+        {"type": "computer_screenshot", "image_url": 5},
+        {"type": "audio"},
+        {"text": "missing type"},
+        "not a part",
+    ],
+)
+def test_validate_reply_part_rejects_malformed_fields(part: object) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        _validate_reply_part(part)
+
+
 @pytest.mark.parametrize("stream", [False, True])
 async def test_content_request_info_replies_convert_responses_parts(stream: bool) -> None:
     observed: list[tuple[str, Any]] = []
@@ -538,6 +562,32 @@ async def test_content_request_info_replies_convert_responses_parts(stream: bool
     assert invalid["status"] == "failed"
     assert "typed content workflow reply" in invalid["error"]["message"]
     assert not observed
+
+    for malformed_part in (
+        {"type": "input_text", "text": 123},
+        {"type": "refusal", "refusal": None},
+        {"type": "input_image", "image_url": 42},
+        {"type": "input_file", "file_id": ["file-pdf"]},
+        {"type": "input_file", "file_url": "https://example.com/guide.pdf", "filename": 7},
+        {"type": "input_file"},
+        {"type": "input_image", "image_url": ""},
+    ):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+            response = await client.post(
+                "/responses",
+                params={"agent_session_id": "sandbox"},
+                headers={"x-agent-user-id": "user", "x-agent-foundry-call-id": "call"},
+                json={
+                    "input": [{**attachment_reply, "output": [malformed_part]}, text_reply, single_reply],
+                    "agent_session_id": "sandbox",
+                    "previous_response_id": first["id"],
+                },
+            )
+        if response.status_code != 400:
+            assert response.status_code == 200, response.text
+            assert response.json()["status"] == "failed", malformed_part
+            assert "typed content workflow reply" in response.json()["error"]["message"]
+        assert not observed
 
     partial = await _post(
         server,
