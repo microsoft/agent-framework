@@ -4,6 +4,7 @@
 
 using A2A;
 using Microsoft.Agents.AI;
+using Microsoft.Agents.AI.A2A;
 using Microsoft.Extensions.Logging;
 
 var a2aAgentHost = Environment.GetEnvironmentVariable("A2A_AGENT_HOST") ?? throw new InvalidOperationException("A2A_AGENT_HOST is not set.");
@@ -15,7 +16,13 @@ using var loggerFactory = LoggerFactory.Create(builder =>
 });
 
 A2ACardResolver agentCardResolver = new(new Uri(a2aAgentHost));
-AIAgent a2aAgent = await agentCardResolver.GetAIAgentAsync(loggerFactory: loggerFactory);
+
+// Agent cards may only point to https addresses by default. Accept plain http only when the configured
+// agent address itself uses it, for example when running a local agent server.
+A2AAgentOptions agentOptions = new() { AllowAgentCardHostsInsecureHttp = a2aAgentHost.StartsWith("http://", StringComparison.OrdinalIgnoreCase) };
+
+// Only allow the agent card to point to the same host we fetched it from.
+AIAgent a2aAgent = await agentCardResolver.GetAIAgentAsync([new Uri(a2aAgentHost).Host], agentOptions, loggerFactory: loggerFactory);
 
 AIAgent agent = a2aAgent
     .AsBuilder()

@@ -134,7 +134,9 @@ jobs:
         run: |
           export SOLUTIONS=$(find ./dotnet/ -type f -name "*.slnx" | tr '\n' ' ')
           for solution in $SOLUTIONS; do
-            dotnet build $solution -c ${{ matrix.configuration }} --warnaserror
+            # Skip Copilot CLI binary downloads in compile-only CI builds (the binary is never executed here,
+            # and MSBuild DownloadFile has zero retries against transient GitHub Releases HTTP 618 errors).
+            dotnet build $solution -c ${{ matrix.configuration }} -p:CopilotSkipCliDownload=true --warnaserror
           done
       - name: Package install check
         shell: bash
@@ -368,7 +370,9 @@ jobs:
 
       - name: Build src and tests
         shell: bash
-        run: dotnet build dotnet/filtered.slnx -c ${{ matrix.configuration }} -f ${{ matrix.targetFramework }} --warnaserror
+        # Unit tests do not launch the Copilot CLI, and dotnet-integration-test in this workflow
+        # does not supply GITHUB_TOKEN (live Copilot integration tests run in dotnet-integration-tests.yml).
+        run: dotnet build dotnet/filtered.slnx -c ${{ matrix.configuration }} -f ${{ matrix.targetFramework }} -p:CopilotSkipCliDownload=true --warnaserror
 
       - name: Generate test-type filtered solutions
         shell: pwsh
@@ -460,7 +464,7 @@ jobs:
       # Generate test reports and check coverage
       - name: Generate test reports
         if: ${{ !matrix.integration-tests && matrix.targetFramework == env.COVERAGE_FRAMEWORK }}
-        uses: danielpalme/ReportGenerator-GitHub-Action@5f3701a41d14548c9b8e575a5c235230e515cbc0 # 5.6.0
+        uses: danielpalme/ReportGenerator-GitHub-Action@70c37c4d588cff5bf9cf190830c6f01dfcfb884b # 5.6.1
         with:
           reports: "./TestResults/Coverage/**/*.cobertura.xml"
           targetdir: "./TestResults/Reports"

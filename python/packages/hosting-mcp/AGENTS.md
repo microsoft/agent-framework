@@ -37,12 +37,23 @@ property names. Schema enforcement does not provide execution isolation.
 
 `WorkflowMCPTool` owns only the schema derived from the start executor. It
 requires exactly one input type. Workflow factories and continuation policy
-remain application-owned. Pending external-input requests raise because the
-adapter does not own a human-in-the-loop continuation contract.
+remain application-owned. Pending external-input requests return an
+`is_error` result because the adapter does not own a human-in-the-loop
+continuation contract.
+
+Both `call_tool(...)` methods return `CallToolResult(is_error=True)` with the
+fixed text `Error executing tool <name>` when target resolution, input
+conversion, the session store, or the run fails, and log the
+exception under the sensitive-data policy. Do not send exception text to MCP
+clients. `MCPError` raised by the run propagates. Validation errors report JSON
+paths and failed schema keywords or Pydantic error types, never input values.
 
 When configured with `AgentState`, the adapter performs session get/run/set.
 Applications still derive and authorize the session identifier and serialize
-concurrent calls for the same session.
+concurrent calls for the same session. `AgentMCPTool.call_tool(...,
+session_owner=...)` scopes the session id with
+`agent_framework_hosting.scoped_session_key` for both read and write. Do not
+mix scoped and raw keys in one store.
 
 MCP tool arguments are JSON-only and have no native multimodal content-block
 union. Do not add a package-owned JSON convention for image or audio input.

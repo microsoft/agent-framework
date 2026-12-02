@@ -2,11 +2,15 @@
 
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
+using Microsoft.Agents.AI.Workflows.Declarative.Kit;
 using Microsoft.Agents.AI.Workflows.Declarative.ObjectModel;
+using Microsoft.Agents.AI.Workflows.Declarative.PowerFx;
 using Microsoft.Agents.ObjectModel;
 using Microsoft.PowerFx.Types;
+using Moq;
 
 namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.ObjectModel;
 
@@ -15,6 +19,86 @@ namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.ObjectModel;
 /// </summary>
 public sealed class EditTableV2ExecutorTest(ITestOutputHelper output) : WorkflowActionExecutorTest(output)
 {
+    [Theory]
+    [InlineData(SensitivityLevel.None)]
+    [InlineData(SensitivityLevel.Sensitive)]
+    public async Task RemoveWithBlankValueDoesNotQueueValueUpdatesAsync(SensitivityLevel sensitivity)
+    {
+        // Arrange
+        FormulaValue table = this.State.Engine.Eval("Table({id: 1})");
+        this.State.Set("MyTable", table);
+        this.State.Set("Setting", FormulaValue.New(false), VariableScopeNames.Environment, sensitivity);
+        this.State.Bind();
+        EditTableV2 model = this.CreateModel(
+            nameof(RemoveWithBlankValueDoesNotQueueValueUpdatesAsync), "MyTable",
+            new RemoveItemOperation.Builder
+            {
+                Value = ValueExpression.Expression("If(Env.Setting, Table({id: 1}))").ToBuilder()
+            }.Build());
+        EditTableV2Executor action = new(model, this.State);
+        Mock<IWorkflowContext> context = new();
+
+        // Act
+        await action.HandleAsync(new ActionExecutorResult(action.Id), context.Object);
+
+        // Assert
+        context.Verify(c => c.QueueStateUpdateAsync(
+            It.IsAny<string>(), It.IsAny<object>(), VariableScopeNames.Local, It.IsAny<CancellationToken>()), Times.Never);
+        Assert.Same(table, this.State.Get("MyTable"));
+        Assert.Equal(sensitivity, this.State.GetSensitivity("MyTable"));
+        if (sensitivity == SensitivityLevel.Sensitive)
+        {
+            context.Verify(c => c.QueueStateUpdateAsync(
+                "MyTable", sensitivity, WorkflowFormulaState.GetSensitivityScopeName(VariableScopeNames.Local),
+                It.IsAny<CancellationToken>()), Times.Once);
+        }
+    }
+
+    [Theory]
+    [InlineData("Table({id: 1})")]
+    [InlineData("Blank()")]
+    [InlineData("\"sample\"")]
+    public async Task EditWithLabeledTargetPreservesSensitivityAsync(string expression)
+    {
+        // Arrange
+        this.State.Set("MyTable", this.State.Engine.Eval(expression), sensitivity: SensitivityLevel.Sensitive);
+        EditTableV2 model = this.CreateModel(
+            nameof(EditWithLabeledTargetPreservesSensitivityAsync), "MyTable", new ClearItemsOperation.Builder().Build());
+        EditTableV2Executor action = new(model, this.State);
+
+        // Act
+        await this.ExecuteAsync(action);
+
+        // Assert
+        Assert.Empty(Assert.IsAssignableFrom<TableValue>(this.State.Get("MyTable")).Rows);
+        Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("MyTable"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RemoveWithConditionalValuePreservesSensitivityAsync(bool setting)
+    {
+        // Arrange
+        this.State.Set("MyTable", this.State.Engine.Eval("Table({id: 1})"));
+        this.State.Set("Setting", FormulaValue.New(setting), VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        EditTableV2 model = this.CreateModel(
+            nameof(RemoveWithConditionalValuePreservesSensitivityAsync),
+            "MyTable",
+            new RemoveItemOperation.Builder
+            {
+                Value = ValueExpression.Expression("If(Env.Setting, Table({id: 1}))").ToBuilder()
+            }.Build());
+
+        // Act
+        await this.ExecuteAsync(new EditTableV2Executor(model, this.State));
+
+        // Assert
+        TableValue result = Assert.IsAssignableFrom<TableValue>(this.State.Get("MyTable"));
+        Assert.Equal(setting ? 0 : 1, result.Rows.Count());
+        Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("MyTable"));
+    }
+
     [Fact]
     public void InvalidModelNullItemsVariable()
     {

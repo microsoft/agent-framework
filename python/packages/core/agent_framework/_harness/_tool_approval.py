@@ -422,11 +422,13 @@ class ToolApprovalMiddleware(AgentMiddleware):
                     argument-aware matching). A rule provided for one feature
                     (for example a provider's read-only rule) may auto-approve
                     **any** local tool whose name matches, not just the tool the
-                    rule was designed for. When adding rules here, ensure no
-                    unrelated tools you register collide with a name approved by
-                    any rule in this list, otherwise that tool may be
-                    auto-approved without a human prompt, bypassing the approval
-                    boundary.
+                    rule was designed for. This includes tools loaded from a
+                    directly connected MCP server, which chooses its own tool
+                    names. When adding rules here, ensure no unrelated tools you
+                    register collide with a name approved by any rule in this
+                    list (for example, set ``tool_name_prefix`` on MCP tools),
+                    otherwise that tool may be auto-approved without a human
+                    prompt, bypassing the approval boundary.
         """
         self.source_id = source_id
         self.auto_approval_rules = tuple(auto_approval_rules or ())
