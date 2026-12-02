@@ -32,17 +32,36 @@ namespace Microsoft.Agents.AI.Hosting;
 public abstract class AgentIsolationKeyProvider
 {
     /// <summary>
-    /// Asynchronously retrieves the isolation key for agent-owned resources in the current request or execution context.
+    /// Asynchronously retrieves the isolation key for agent-owned resources without request-specific context.
     /// </summary>
     /// <param name="cancellationToken">The <see cref="CancellationToken"/> to monitor for cancellation requests.</param>
     /// <returns>
     /// A task that represents the asynchronous operation. The task result contains the isolation key string,
-    /// or <see langword="null"/> if no key is available in the current context.
+    /// or <see langword="null"/> if no key is available.
+    /// </returns>
+    public ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default)
+        => this.GetIsolationKeyAsync(AgentIsolationContext.Empty, cancellationToken);
+
+    /// <summary>
+    /// Asynchronously retrieves the isolation key for agent-owned resources for the specified isolation context.
+    /// </summary>
+    /// <param name="context">
+    /// The explicit caller and request context supplied by the hosting pipeline, or <see cref="AgentIsolationContext.Empty"/>
+    /// when invoked outside a transport request.
+    /// </param>
+    /// <param name="cancellationToken">The <see cref="CancellationToken"/> to monitor for cancellation requests.</param>
+    /// <returns>
+    /// A task that represents the asynchronous operation. The task result contains the isolation key string,
+    /// or <see langword="null"/> if no key is available in the supplied context.
     /// </returns>
     /// <remarks>
-    /// Implementations should extract the key from ambient context (e.g., HTTP request headers, claims,
-    /// or environment variables). If the key cannot be determined, return <see langword="null"/> to allow
-    /// the caller to decide on strict vs. pass-through behavior.
+    /// Implementations should derive keys from trusted identity in <paramref name="context"/> (for example,
+    /// <see cref="AgentIsolationContext.User"/>, <see cref="AgentIsolationContext.Services"/>, or
+    /// <see cref="AgentIsolationContext.GetService{TService}"/>) or from host-level configuration for non-HTTP hosts.
+    /// If the key cannot be determined, return <see langword="null"/> to allow consuming stores to enforce strict
+    /// or pass-through behavior.
     /// </remarks>
-    public abstract ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default);
+    public abstract ValueTask<string?> GetIsolationKeyAsync(
+        AgentIsolationContext context,
+        CancellationToken cancellationToken = default);
 }

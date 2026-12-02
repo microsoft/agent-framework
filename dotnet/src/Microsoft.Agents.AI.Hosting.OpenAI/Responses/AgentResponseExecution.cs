@@ -49,6 +49,7 @@ internal static class AgentResponseExecution
     public static async ValueTask<ResponseError?> ValidatePendingApprovalResponsesAsync(
         AIAgent agent,
         CreateResponse request,
+        ResolvedIsolationKey sessionIsolationKey,
         CancellationToken cancellationToken)
     {
         List<ItemContentFunctionApprovalResponse> approvalResponses = GetFunctionApprovalResponses(request);
@@ -59,6 +60,11 @@ internal static class AgentResponseExecution
 
         // ValidateSessionRequirements ensures approval responses reach this point only through an AIHostAgent.
         var hostAgent = (AIHostAgent)agent;
+        if (sessionIsolationKey.IsResolved)
+        {
+            hostAgent = hostAgent.BindIsolationKey(sessionIsolationKey.Key);
+        }
+
         string? sessionId = request.Conversation?.Id ?? request.PreviousResponseId;
         if (sessionId is null)
         {
@@ -98,11 +104,12 @@ internal static class AgentResponseExecution
         // A response ID identifies an immutable continuation snapshot. A conversation ID identifies the
         // mutable conversation head. A new response without either starts under its generated response ID.
         AIHostAgent? hostAgent = agent as AIHostAgent;
-        if (hostAgent is not null && context.IsolationKey is not null)
+        if (hostAgent is not null && context.SessionIsolationKey.IsResolved)
         {
-            // Background work cannot safely query IHttpContextAccessor after the request has ended. Bind the
-            // session store to the trusted key captured by InMemoryResponsesService before detaching.
-            hostAgent = hostAgent.BindIsolationKey(context.IsolationKey);
+            // Background work detaches from the HTTP request. Bind the session store to the resolved
+            // immutable key captured while the request context was active (including resolved null
+            // so strict stores fail closed without falling back to empty-context lookups).
+            hostAgent = hostAgent.BindIsolationKey(context.SessionIsolationKey.Key);
             agent = hostAgent;
         }
 

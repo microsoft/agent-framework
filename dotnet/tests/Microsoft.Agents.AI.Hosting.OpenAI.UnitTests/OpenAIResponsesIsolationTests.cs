@@ -1,12 +1,16 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
+using System.Security.Claims;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Http;
@@ -14,6 +18,9 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Primitives;
 
 namespace Microsoft.Agents.AI.Hosting.OpenAI.UnitTests;
 
@@ -355,6 +362,168 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, bobGet.StatusCode);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClaimsBasedIsolation_WithoutHttpContextAccessor_IsolatesForegroundBackgroundAndApprovalSessionsAsync(
+        bool mapRegisteredResponseService)
+    {
+        // Arrange - deliberately omit AddHttpContextAccessor() to verify explicit claims propagation.
+        HttpClient client = await this.CreateClaimsBasedApprovalTestServerAsync(mapRegisteredResponseService);
+        string responsesPath = mapRegisteredResponseService ? "/v1/responses" : $"/{AgentName}/v1/responses";
+
+        // Verify IHttpContextAccessor is not registered.
+        Assert.Null(this._app!.Services.GetService<IHttpContextAccessor>());
+
+        // Act - Alice initiates an approval-required turn.
+        string initialBody = JsonSerializer.Serialize(new
+        {
+            metadata = new { entity_id = AgentName },
+            input = "Run protected action",
+            stream = false
+        });
+        using HttpResponseMessage aliceInitial = await SendAsync(client, HttpMethod.Post, Alice, responsesPath, initialBody);
+        aliceInitial.EnsureSuccessStatusCode();
+        using JsonDocument initialDoc = JsonDocument.Parse(await aliceInitial.Content.ReadAsStringAsync());
+        string responseId = initialDoc.RootElement.GetProperty("id").GetString()!;
+
+        // Bob cannot read Alice's response or approve Alice's pending request.
+        using HttpResponseMessage bobGet = await SendAsync(client, HttpMethod.Get, Bob, $"{responsesPath}/{responseId}");
+        Assert.Equal(HttpStatusCode.NotFound, bobGet.StatusCode);
+
+        string approvalBody = JsonSerializer.Serialize(new
+        {
+            metadata = new { entity_id = AgentName },
+            previous_response_id = responseId,
+            stream = false,
+            input = new object[]
+            {
+                new
+                {
+                    type = "message",
+                    role = "user",
+                    content = new object[]
+                    {
+                        new
+                        {
+                            type = "function_approval_response",
+                            request_id = "req-1",
+                            approved = true,
+                            function_call = new
+                            {
+                                id = "call-1",
+                                name = "protected_action",
+                                arguments = new { }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        using HttpResponseMessage bobApproval = await SendAsync(client, HttpMethod.Post, Bob, responsesPath, approvalBody);
+        Assert.Equal(HttpStatusCode.BadRequest, bobApproval.StatusCode);
+
+        // Alice can validate and complete her own pending approval without IHttpContextAccessor.
+        using HttpResponseMessage aliceApproval = await SendAsync(client, HttpMethod.Post, Alice, responsesPath, approvalBody);
+        aliceApproval.EnsureSuccessStatusCode();
+
+        // Background execution with session persistence also succeeds without IHttpContextAccessor.
+        string backgroundBody = JsonSerializer.Serialize(new
+        {
+            metadata = new { entity_id = AgentName },
+            input = "Run background turn",
+            background = true,
+            stream = false
+        });
+        using HttpResponseMessage backgroundCreate = await SendAsync(client, HttpMethod.Post, Alice, responsesPath, backgroundBody);
+        backgroundCreate.EnsureSuccessStatusCode();
+        using JsonDocument backgroundDoc = JsonDocument.Parse(await backgroundCreate.Content.ReadAsStringAsync());
+        string backgroundResponseId = backgroundDoc.RootElement.GetProperty("id").GetString()!;
+        await WaitForResponseCompletionAsync(client, Alice, backgroundResponseId, responsesPath);
+    }
+
+    [Fact]
+    public async Task PerAgentSessionStoreIsolation_WithoutGlobalProvider_IsolatesApprovalSessionsAsync()
+    {
+        // Arrange - agent wraps its session store in IsolationKeyScopedAgentSessionStore directly with no global DI provider.
+        const string TestAuthScheme = "Test";
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services
+            .AddAuthentication(TestAuthScheme)
+            .AddScheme<AuthenticationSchemeOptions, ClaimsTestAuthenticationHandler>(TestAuthScheme, _ => { });
+        builder.Services.AddKeyedSingleton<IChatClient>("chat-client", new ApprovalTestChatClient());
+        builder.AddAIAgent(AgentName, "You are a helpful assistant.", chatClientServiceKey: "chat-client")
+            .WithSessionStore(
+                (_, _) => new IsolationKeyScopedAgentSessionStore(
+                    new InMemoryAgentSessionStore(),
+                    new ClaimsIdentityAgentIsolationKeyProvider()),
+                withIsolation: false);
+        builder.AddOpenAIResponses();
+
+        this._app = builder.Build();
+        this._app.UseAuthentication();
+        this._app.MapOpenAIResponses();
+        await this._app.StartAsync();
+
+        TestServer testServer = this._app.Services.GetRequiredService<IServer>() as TestServer
+            ?? throw new InvalidOperationException("TestServer not found");
+        this._httpClient = testServer.CreateClient();
+
+        Assert.Null(this._app.Services.GetService<AgentIsolationKeyProvider>());
+        Assert.Null(this._app.Services.GetService<IHttpContextAccessor>());
+
+        // Act - Alice triggers an approval-required turn; Bob cannot approve it, Alice can.
+        string initialBody = JsonSerializer.Serialize(new
+        {
+            metadata = new { entity_id = AgentName },
+            input = "Run protected action",
+            stream = false
+        });
+        using HttpResponseMessage aliceInitial = await SendAsync(this._httpClient, HttpMethod.Post, Alice, "/v1/responses", initialBody);
+        aliceInitial.EnsureSuccessStatusCode();
+        using JsonDocument initialDoc = JsonDocument.Parse(await aliceInitial.Content.ReadAsStringAsync());
+        string responseId = initialDoc.RootElement.GetProperty("id").GetString()!;
+
+        string approvalBody = JsonSerializer.Serialize(new
+        {
+            metadata = new { entity_id = AgentName },
+            previous_response_id = responseId,
+            stream = false,
+            input = new object[]
+            {
+                new
+                {
+                    type = "message",
+                    role = "user",
+                    content = new object[]
+                    {
+                        new
+                        {
+                            type = "function_approval_response",
+                            request_id = "req-1",
+                            approved = true,
+                            function_call = new
+                            {
+                                id = "call-1",
+                                name = "protected_action",
+                                arguments = new { }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        using HttpResponseMessage bobApproval = await SendAsync(this._httpClient, HttpMethod.Post, Bob, "/v1/responses", approvalBody);
+        using HttpResponseMessage aliceApproval = await SendAsync(this._httpClient, HttpMethod.Post, Alice, "/v1/responses", approvalBody);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.BadRequest, bobApproval.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, aliceApproval.StatusCode);
+    }
+
     private static async Task<string> CreateConversationAsync(HttpClient client, string principal)
     {
         string body = JsonSerializer.Serialize(new { metadata = new { agent_id = AgentName } });
@@ -525,13 +694,58 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
 
         if (withIsolation)
         {
-            builder.Services.AddHttpContextAccessor();
             builder.Services.AddSingleton<AgentIsolationKeyProvider, HeaderAgentIsolationKeyProvider>();
         }
         builder.AddOpenAIConversations();
         builder.AddOpenAIResponses();
 
         this._app = builder.Build();
+
+        AIAgent agent = this._app.Services.GetRequiredKeyedService<AIAgent>(AgentName);
+        this._app.MapOpenAIConversations();
+        if (mapRegisteredResponseService)
+        {
+            this._app.MapOpenAIResponses();
+        }
+        else
+        {
+            this._app.MapOpenAIResponses(agent);
+        }
+
+        await this._app.StartAsync();
+
+        TestServer testServer = this._app.Services.GetRequiredService<IServer>() as TestServer
+            ?? throw new InvalidOperationException("TestServer not found");
+
+        this._httpClient = testServer.CreateClient();
+        return this._httpClient;
+    }
+
+    private async Task<HttpClient> CreateClaimsBasedApprovalTestServerAsync(bool mapRegisteredResponseService)
+    {
+        const string TestAuthScheme = "Test";
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+
+        builder.Services
+            .AddAuthentication(TestAuthScheme)
+            .AddScheme<AuthenticationSchemeOptions, ClaimsTestAuthenticationHandler>(TestAuthScheme, _ => { });
+        builder.Services.UseClaimsBasedAgentIsolation();
+
+        builder.Services.AddKeyedSingleton<IChatClient>(
+            "chat-client",
+            new ApprovalTestChatClient());
+        builder.AddAIAgent(
+            AgentName,
+            "You are a helpful assistant.",
+            chatClientServiceKey: "chat-client")
+            .WithInMemorySessionStore();
+
+        builder.AddOpenAIConversations();
+        builder.AddOpenAIResponses();
+
+        this._app = builder.Build();
+        this._app.UseAuthentication();
 
         AIAgent agent = this._app.Services.GetRequiredKeyedService<AIAgent>(AgentName);
         this._app.MapOpenAIConversations();
@@ -565,18 +779,87 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
         GC.SuppressFinalize(this);
     }
 
-    private sealed class HeaderAgentIsolationKeyProvider : AgentIsolationKeyProvider
+    private sealed class ClaimsTestAuthenticationHandler(
+        IOptionsMonitor<AuthenticationSchemeOptions> options,
+        ILoggerFactory logger,
+        UrlEncoder encoder)
+        : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
     {
-        private readonly IHttpContextAccessor _httpContextAccessor;
-
-        public HeaderAgentIsolationKeyProvider(IHttpContextAccessor httpContextAccessor)
+        protected override Task<AuthenticateResult> HandleAuthenticateAsync()
         {
-            this._httpContextAccessor = httpContextAccessor;
+            if (this.Request.Headers.TryGetValue(UserHeader, out StringValues userHeader) &&
+                !StringValues.IsNullOrEmpty(userHeader))
+            {
+                Claim[] claims = [new(ClaimTypes.NameIdentifier, userHeader.ToString())];
+                var identity = new ClaimsIdentity(claims, this.Scheme.Name);
+                var principal = new ClaimsPrincipal(identity);
+                var ticket = new AuthenticationTicket(principal, this.Scheme.Name);
+                return Task.FromResult(AuthenticateResult.Success(ticket));
+            }
+
+            return Task.FromResult(AuthenticateResult.NoResult());
+        }
+    }
+
+    private sealed class ApprovalTestChatClient : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
+            => Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, "Approved")));
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            bool hasApprovalResponse = false;
+            bool isProtectedRequest = false;
+            foreach (ChatMessage message in messages)
+            {
+                foreach (AIContent content in message.Contents)
+                {
+#pragma warning disable MEAI001
+                    if (content is ToolApprovalResponseContent)
+                    {
+                        hasApprovalResponse = true;
+                    }
+#pragma warning restore MEAI001
+                    else if (content is TextContent text && text.Text.Contains("protected action", StringComparison.OrdinalIgnoreCase))
+                    {
+                        isProtectedRequest = true;
+                    }
+                }
+            }
+
+            if (isProtectedRequest && !hasApprovalResponse)
+            {
+#pragma warning disable MEAI001
+                var approvalRequest = new ToolApprovalRequestContent("req-1", new FunctionCallContent("call-1", "protected_action"));
+#pragma warning restore MEAI001
+                yield return new ChatResponseUpdate(ChatRole.Assistant, [approvalRequest]);
+                yield break;
+            }
+
+            yield return new ChatResponseUpdate(ChatRole.Assistant, "Done");
         }
 
-        public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default)
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+
+        public void Dispose()
         {
-            string? key = this._httpContextAccessor.HttpContext?.Request.Headers[UserHeader].ToString();
+        }
+    }
+
+    private sealed class HeaderAgentIsolationKeyProvider : AgentIsolationKeyProvider
+    {
+        public override ValueTask<string?> GetIsolationKeyAsync(
+            AgentIsolationContext context,
+            CancellationToken cancellationToken = default)
+        {
+            string? key = context.GetHttpContext()?.Request.Headers[UserHeader].ToString();
             return new ValueTask<string?>(string.IsNullOrEmpty(key) ? null : key);
         }
     }

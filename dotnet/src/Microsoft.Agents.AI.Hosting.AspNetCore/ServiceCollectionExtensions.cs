@@ -1,9 +1,8 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
-using System;
 using System.Security.Claims;
-using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Shared.Diagnostics;
 
 namespace Microsoft.Agents.AI.Hosting;
 
@@ -13,7 +12,7 @@ namespace Microsoft.Agents.AI.Hosting;
 public static class ServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers an <see cref="AgentIsolationKeyProvider"/> that uses claims from the current user's identity
+    /// Registers an <see cref="AgentIsolationKeyProvider"/> that uses claims from the caller's identity
     /// to generate isolation keys for agent-owned resources.
     /// </summary>
     /// <param name="services">The <see cref="IServiceCollection"/> to add services to.</param>
@@ -21,8 +20,8 @@ public static class ServiceCollectionExtensions
     /// <returns>The <see cref="IServiceCollection"/> so that additional calls can be chained.</returns>
     /// <remarks>
     /// <para>
-    /// This method requires <see cref="IHttpContextAccessor"/> to be registered in the service collection.
-    /// Ensure that <c>services.AddHttpContextAccessor()</c> has been called before using this method.
+    /// ASP.NET Core protocol integrations pass the request's authenticated <see cref="ClaimsPrincipal"/>
+    /// explicitly through <see cref="AgentIsolationContext"/>, so <c>AddHttpContextAccessor()</c> is not required.
     /// </para>
     /// <para>
     /// This method does not configure authentication or require authorization on endpoints. Hosts must
@@ -58,17 +57,12 @@ public static class ServiceCollectionExtensions
         this IServiceCollection services,
         ClaimsIdentityAgentIsolationKeyProviderOptions? options = null)
     {
-        options ??= new();
-        ServiceDescriptor descriptor = new(typeof(AgentIsolationKeyProvider), CreateIsolationKeyProvider, ServiceLifetime.Singleton);
-        services.Add(descriptor);
+        _ = Throw.IfNull(services);
+
+        // Snapshot options immediately so later mutations cannot alter the registered provider.
+        var provider = new ClaimsIdentityAgentIsolationKeyProvider(options);
+        services.AddSingleton<AgentIsolationKeyProvider>(provider);
 
         return services;
-
-        object CreateIsolationKeyProvider(IServiceProvider serviceProvider)
-        {
-            IHttpContextAccessor contextAccessor = serviceProvider.GetRequiredService<IHttpContextAccessor>();
-
-            return new ClaimsIdentityAgentIsolationKeyProvider(contextAccessor, options);
-        }
     }
 }

@@ -40,8 +40,9 @@ public static class A2AServerServiceCollectionExtensions
     /// <para>
     /// A <c>contextId</c> is a conversation lookup identifier, not proof of ownership.
     /// Multi-user hosts must derive isolation keys from a trusted caller identity, for example by
-    /// registering <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c>
-    /// from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c> with a claim that uniquely identifies the caller.
+    /// registering <c>UseClaimsBasedAgentIsolation(...)</c>
+    /// from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c> with a claim that uniquely identifies the caller
+    /// and mapping HTTP endpoints through <c>MapA2AHttpJson</c> or <c>MapA2AJsonRpc</c>.
     /// The server uses the <see cref="AgentIsolationKeyProvider"/> to scope the session store for
     /// the default handler or the task store for a custom handler. Custom handlers must isolate
     /// any state they manage themselves.
@@ -189,11 +190,14 @@ public static class A2AServerServiceCollectionExtensions
                 agentSessionStore = new IsolationKeyScopedAgentSessionStore(agentSessionStore, isolationKeyProvider, new() { Strict = isolationKeyProvider != null });
             }
 
+            // Use the session store's actual configured provider so a per-agent IsolationKeyScopedAgentSessionStore
+            // is honored instead of being ignored or overwritten by the global DI provider.
+            AgentIsolationKeyProvider? effectiveSessionProvider = agentSessionStore.GetService<AgentIsolationKeyProvider>();
             var hostAgent = new AIHostAgent(
                 innerAgent: agent,
                 sessionStore: agentSessionStore);
 
-            return new MessageOnlyA2AServer(new A2AAgentHandler(hostAgent, AgentRunMode.ReturnMessage), logger, options?.ServerOptions);
+            return new MessageOnlyA2AServer(new A2AAgentHandler(hostAgent, AgentRunMode.ReturnMessage), logger, options?.ServerOptions, effectiveSessionProvider);
         }
 
         ITaskStore taskStore = serviceProvider.GetKeyedService<ITaskStore>(agent.Name) ?? new InMemoryTaskStore();
@@ -203,11 +207,24 @@ public static class A2AServerServiceCollectionExtensions
             taskStore = new IsolationKeyScopedTaskStore(taskStore, isolationKeyProvider, strict: isolationKeyProvider != null);
         }
 
-        return new A2AServer(
+        AgentIsolationKeyProvider? effectiveTaskProvider = (taskStore as IsolationKeyScopedTaskStore)?.KeyProvider ?? isolationKeyProvider;
+        if (effectiveTaskProvider is null)
+        {
+            return new A2AServer(
+                agentHandler,
+                taskStore,
+                new ChannelEventNotifier(),
+                logger,
+                options?.ServerOptions);
+        }
+
+        // Capture the caller's isolation key before execution can detach from direct non-HTTP calls.
+        return new IsolationKeyCapturingA2AServer(
             agentHandler,
             taskStore,
             new ChannelEventNotifier(),
             logger,
+            effectiveTaskProvider,
             options?.ServerOptions);
     }
 }

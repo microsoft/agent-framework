@@ -28,7 +28,6 @@ namespace Microsoft.Agents.AI.Hosting.A2A;
 internal sealed class IsolationKeyScopedTaskStore : ITaskStore
 {
     private readonly ITaskStore _innerStore;
-    private readonly AgentIsolationKeyProvider? _keyProvider;
     private readonly bool _strict;
 
     /// <summary>
@@ -51,9 +50,11 @@ internal sealed class IsolationKeyScopedTaskStore : ITaskStore
         ArgumentNullException.ThrowIfNull(innerStore);
 
         this._innerStore = innerStore;
-        this._keyProvider = keyProvider;
+        this.KeyProvider = keyProvider;
         this._strict = strict;
     }
+
+    internal AgentIsolationKeyProvider? KeyProvider { get; }
 
     /// <inheritdoc />
     public async Task<AgentTask?> GetTaskAsync(string taskId, CancellationToken cancellationToken = default)
@@ -125,17 +126,27 @@ internal sealed class IsolationKeyScopedTaskStore : ITaskStore
     }
 
     /// <summary>
-    /// Asynchronously retrieves the isolation key from the provider and validates it if in strict mode.
+    /// Asynchronously retrieves the isolation key from the captured scope or provider and validates it if in strict mode.
     /// </summary>
     private async ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken)
     {
-        string? key = this._keyProvider != null
-                    ? await this._keyProvider.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false)
-                    : null;
+        // Prefer the immutable key resolved at the A2A entry boundary so HTTP requests do not rely on
+        // IHttpContextAccessor and detached executions keep the originating caller's key after request teardown.
+        ResolvedIsolationKey captured = A2AIsolationKeyScope.Current;
+        string? key = captured.IsResolved
+            ? captured.Key
+            : this.KeyProvider is not null
+                ? await this.KeyProvider.GetIsolationKeyAsync(AgentIsolationContext.Empty, cancellationToken).ConfigureAwait(false)
+                : null;
 
-        if (this._strict && key == null)
+        if (string.IsNullOrWhiteSpace(key))
         {
-            throw new InvalidOperationException("Agent isolation key is required but was not provided by the configured AgentIsolationKeyProvider.");
+            if (this._strict)
+            {
+                throw new InvalidOperationException("Agent isolation key is required but was not provided by the configured AgentIsolationKeyProvider.");
+            }
+
+            return null;
         }
 
         return key;

@@ -45,6 +45,7 @@ internal sealed class HostedAgentResponseExecutor : IResponseExecutor
     /// <inheritdoc/>
     public async ValueTask<ResponseError?> ValidateRequestAsync(
         CreateResponse request,
+        OpenAIIsolationRequestContext? isolationContext = null,
         CancellationToken cancellationToken = default)
     {
         // Extract agent name from agent.name or model parameter
@@ -109,11 +110,37 @@ internal sealed class HostedAgentResponseExecutor : IResponseExecutor
                 };
             }
 
+            ResolvedIsolationKey sessionIsolationKey = isolationContext is not null
+                ? await isolationContext.ResolveForSessionStoreAsync(sessionStore, cancellationToken).ConfigureAwait(false)
+                : default;
+
             AIAgent executionAgent = sessionStore is null
                 ? agent
                 : new AIHostAgent(agent, sessionStore, sessionStorageIdentity: registrationKey);
             return await AgentResponseExecution.ValidatePendingApprovalResponsesAsync(
-                executionAgent, request, cancellationToken).ConfigureAwait(false);
+                executionAgent, request, sessionIsolationKey, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <inheritdoc/>
+    public async ValueTask<ResolvedIsolationKey> ResolveSessionIsolationKeyAsync(
+        CreateResponse request,
+        OpenAIIsolationRequestContext isolationContext,
+        CancellationToken cancellationToken = default)
+    {
+        string? registrationKey = GetAgentRegistrationKey(request);
+        if (string.IsNullOrEmpty(registrationKey))
+        {
+            return default;
+        }
+
+        AsyncServiceScope scope = this._scopeFactory.CreateAsyncScope();
+        await using (scope.ConfigureAwait(false))
+        {
+#pragma warning disable MAAI001
+            AgentSessionStore? sessionStore = scope.ServiceProvider.GetKeyedService<AgentSessionStore>(registrationKey);
+#pragma warning restore MAAI001
+            return await isolationContext.ResolveForSessionStoreAsync(sessionStore, cancellationToken).ConfigureAwait(false);
         }
     }
 

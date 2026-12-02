@@ -33,7 +33,6 @@ Before `builder.Build()`:
 using Microsoft.Agents.AI.Hosting;
 
 builder.Services.AddAuthorization();
-builder.Services.AddHttpContextAccessor();
 builder.Services.UseClaimsBasedAgentIsolation();
 ```
 
@@ -70,7 +69,7 @@ builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = "sub" });
 
 Use one provider registration, not both examples. Subjects and object IDs may only be unique within one issuer or tenant. A custom `AgentIsolationKeyProvider` may be needed to combine validated issuer/tenant and subject values. Do not derive identity from display names, client-supplied user IDs, or continuation identifiers. A tenant-only key intentionally shares a partition within that tenant; use a per-user key when users must be separated.
 
-Custom providers can resolve trusted identity without ASP.NET Core claims or `IHttpContextAccessor`. The claims-based registration above is one supported approach, not a requirement for every hosting environment.
+Custom providers can resolve trusted identity from explicit `AgentIsolationContext` values or host-level configuration without relying on ASP.NET Core claims or `IHttpContextAccessor`. The claims-based registration above is one supported approach, not a requirement for every hosting environment.
 
 ### Understand store defaults
 

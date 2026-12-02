@@ -259,6 +259,95 @@ public class IsolationKeyScopedAgentSessionStoreTests
             key => key.SessionId == "bob-session" && key.Partitions!["isolation"] == "bob");
     }
 
+    [Fact]
+    public async Task BindIsolationKey_WithSuppressedExecutionContextFlow_StillUsesBoundKeyAsync()
+    {
+        // Arrange - proves bound key propagation does not rely on AsyncLocal / ExecutionContext flow.
+        var recordingStore = new RecordingSessionStore(session: null);
+        var isolationStore = new IsolationKeyScopedAgentSessionStore(
+            recordingStore,
+            new TestAgentIsolationKeyProvider(key: null),
+            new IsolationKeyScopedAgentSessionStoreOptions { Strict = true });
+        var outerStore = new TestDelegatingAgentSessionStore(isolationStore);
+        var hostAgent = new AIHostAgent(this._agentMock.Object, outerStore);
+        AIHostAgent boundAgent = hostAgent.BindIsolationKey("explicit-user");
+        var session = new TestAgentSession();
+
+        // Act
+        Task saveTask;
+        using (ExecutionContext.SuppressFlow())
+        {
+            saveTask = Task.Run(() => boundAgent.SaveSessionAsync("session-1", session).AsTask());
+        }
+
+        await saveTask;
+
+        // Assert
+        AgentSessionStoreKey key = Assert.Single(recordingStore.Keys);
+        Assert.Equal("explicit-user", key.Partitions!["isolation"]);
+    }
+
+    [Fact]
+    public async Task BindIsolationContextAsync_ResolvesOnceAndReusesAcrossOperationsAsync()
+    {
+        // Arrange
+        var recordingStore = new RecordingSessionStore(new TestAgentSession());
+        var countingProvider = new CountingContextIsolationKeyProvider();
+        var isolationStore = new IsolationKeyScopedAgentSessionStore(
+            recordingStore,
+            countingProvider,
+            new IsolationKeyScopedAgentSessionStoreOptions { Strict = true });
+        var outerStore = new TestDelegatingAgentSessionStore(isolationStore);
+        var hostAgent = new AIHostAgent(this._agentMock.Object, outerStore);
+        var principal = new System.Security.Claims.ClaimsPrincipal(
+            new System.Security.Claims.ClaimsIdentity(
+                [new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.NameIdentifier, "alice")],
+                "TestAuth"));
+
+        // Act
+        AIHostAgent boundAgent = await hostAgent.BindIsolationContextAsync(new AgentIsolationContext(principal));
+        AgentSession session = await boundAgent.GetOrCreateSessionAsync("session-1");
+        await boundAgent.SaveSessionAsync("session-1", session);
+
+        // Assert
+        Assert.Equal(1, countingProvider.CallCount);
+        Assert.Equal(2, recordingStore.Keys.Count);
+        Assert.All(recordingStore.Keys, key => Assert.Equal("alice", key.Partitions!["isolation"]));
+    }
+
+    [Fact]
+    public async Task BindIsolationKey_WithNullKey_DoesNotFallBackToProviderEmptyContextAsync()
+    {
+        // Arrange - a hybrid provider that would return a fallback key for Empty context must not be invoked
+        // when the request explicitly resolved no isolation key.
+        var recordingStore = new RecordingSessionStore(session: null);
+        var fallbackProvider = new TestAgentIsolationKeyProvider("non-http-fallback");
+        var isolationStore = new IsolationKeyScopedAgentSessionStore(
+            recordingStore,
+            fallbackProvider,
+            new IsolationKeyScopedAgentSessionStoreOptions { Strict = true });
+        var hostAgent = new AIHostAgent(this._agentMock.Object, isolationStore);
+        AIHostAgent boundAgent = hostAgent.BindIsolationKey(null);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            boundAgent.GetOrCreateSessionAsync("session-1").AsTask());
+        Assert.Empty(recordingStore.Keys);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void BindIsolationKey_WithWhitespaceKeyWithoutIsolationStore_ThrowsArgumentException(string invalidKey)
+    {
+        // Arrange
+        var recordingStore = new RecordingSessionStore(session: null);
+        var hostAgent = new AIHostAgent(this._agentMock.Object, recordingStore);
+
+        // Act & Assert
+        Assert.Throws<ArgumentException>("isolationKey", () => hostAgent.BindIsolationKey(invalidKey));
+    }
+
     private IsolationKeyScopedAgentSessionStore CreateStore(
         string? isolationKey,
         IsolationKeyScopedAgentSessionStoreOptions? options = null)
@@ -269,8 +358,25 @@ public class IsolationKeyScopedAgentSessionStoreTests
 
     private sealed class TestAgentIsolationKeyProvider(string? key) : AgentIsolationKeyProvider
     {
-        public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default)
+        public override ValueTask<string?> GetIsolationKeyAsync(
+            AgentIsolationContext context,
+            CancellationToken cancellationToken = default)
             => new(key);
+    }
+
+    private sealed class CountingContextIsolationKeyProvider : AgentIsolationKeyProvider
+    {
+        private int _callCount;
+
+        public int CallCount => this._callCount;
+
+        public override ValueTask<string?> GetIsolationKeyAsync(
+            AgentIsolationContext context,
+            CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref this._callCount);
+            return new(context.User?.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value);
+        }
     }
 
     private sealed class TestAgentSession : AgentSession;

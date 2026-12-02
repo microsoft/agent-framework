@@ -182,7 +182,7 @@ public static class AGUIEndpointRouteBuilderExtensions
     /// token. Multi-user hosts must register an <see cref="AgentIsolationKeyProvider"/> that
     /// derives a stable, unique caller identity from trusted authentication, not from request
     /// fields such as <c>ThreadId</c>. For ASP.NET Core claims-based isolation, register
-    /// <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c> from
+    /// <c>UseClaimsBasedAgentIsolation(...)</c> from
     /// <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>.
     /// </para>
     /// <para>
@@ -240,6 +240,11 @@ public static class AGUIEndpointRouteBuilderExtensions
             {
                 return Results.NotFound();
             }
+
+            // Resolve and bind the caller's isolation key once from the active HttpContext so both session load
+            // and post-stream persistence avoid ambient context dependencies such as IHttpContextAccessor.
+            AgentIsolationContext isolationContext = new(context.User, context.RequestServices, rawRepresentation: context);
+            hostAgent = await hostAgent.BindIsolationContextAsync(isolationContext, cancellationToken).ConfigureAwait(false);
 
             var jsonSerializerOptions = jsonOptions.Value.SerializerOptions;
             var streamOptions = context.GetEndpoint()?.Metadata.GetMetadata<AGUIStreamOptions>()

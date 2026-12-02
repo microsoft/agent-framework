@@ -25,6 +25,33 @@ public class AgentIsolationKeyProviderTests
 
         // Assert
         Assert.Equal(ExpectedKey, result);
+        Assert.Same(AgentIsolationContext.Empty, provider.LastContext);
+    }
+
+    /// <summary>
+    /// Verify that a concrete provider receives the explicit context when provided.
+    /// </summary>
+    [Fact]
+    public async Task GetIsolationKeyAsyncForwardsExplicitContextAsync()
+    {
+        // Arrange
+        var principal = new System.Security.Claims.ClaimsPrincipal(
+            new System.Security.Claims.ClaimsIdentity([new System.Security.Claims.Claim("sub", "user-1")], "TestAuth"));
+        var raw = new CustomTransportContext();
+        var properties = new System.Collections.Generic.Dictionary<string, object?> { ["tenant"] = "contoso" };
+        var context = new AgentIsolationContext(user: principal, rawRepresentation: raw, additionalProperties: properties);
+        var provider = new TestAgentIsolationKeyProvider("test-key");
+
+        // Act
+        string? result = await provider.GetIsolationKeyAsync(context);
+
+        // Assert
+        Assert.Equal("test-key", result);
+        Assert.Same(context, provider.LastContext);
+        Assert.Same(principal, context.GetService<System.Security.Claims.ClaimsPrincipal>());
+        Assert.Same(raw, context.GetService<CustomTransportContext>());
+        Assert.Same(context, context.GetService<AgentIsolationContext>());
+        Assert.Equal("contoso", context.AdditionalProperties!["tenant"]);
     }
 
     /// <summary>
@@ -73,8 +100,13 @@ public class AgentIsolationKeyProviderTests
             this._key = key;
         }
 
-        public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default)
+        public AgentIsolationContext? LastContext { get; private set; }
+
+        public override ValueTask<string?> GetIsolationKeyAsync(
+            AgentIsolationContext context,
+            CancellationToken cancellationToken = default)
         {
+            this.LastContext = context;
             return new ValueTask<string?>(this._key);
         }
     }
@@ -84,12 +116,16 @@ public class AgentIsolationKeyProviderTests
     /// </summary>
     private sealed class TestCancellableAgentIsolationKeyProvider : AgentIsolationKeyProvider
     {
-        public override async ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default)
+        public override async ValueTask<string?> GetIsolationKeyAsync(
+            AgentIsolationContext context,
+            CancellationToken cancellationToken = default)
         {
             await Task.Delay(1000, cancellationToken);
             return "key";
         }
     }
+
+    private sealed class CustomTransportContext;
 
     #endregion
 }

@@ -422,7 +422,6 @@ public sealed class OpenAIConversationsIsolationTests : IAsyncDisposable
 
         if (withIsolation)
         {
-            builder.Services.AddHttpContextAccessor();
             builder.Services
                 .AddAuthentication(TestAuthenticationScheme)
                 .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>(TestAuthenticationScheme, _ => { });
@@ -506,7 +505,9 @@ public sealed class OpenAIConversationsIsolationTests : IAsyncDisposable
             this._key = key;
         }
 
-        public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default)
+        public override ValueTask<string?> GetIsolationKeyAsync(
+            AgentIsolationContext context,
+            CancellationToken cancellationToken = default)
             => new(this._key);
     }
 }

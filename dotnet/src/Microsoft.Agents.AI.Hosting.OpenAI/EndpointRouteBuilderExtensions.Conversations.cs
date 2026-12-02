@@ -34,7 +34,7 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
     /// </para>
     /// <para>
     /// Configure an authentication scheme separately. Claims-based isolation requires
-    /// <c>AddHttpContextAccessor()</c> and a claim that uniquely identifies the caller.
+    /// a claim that uniquely identifies the caller.
     /// These requirements apply even without an <see cref="Agents.AI.AgentSessionStore"/> because conversations
     /// have their own storage. Protect separately mapped Responses endpoints as well.
     /// </para>
@@ -54,19 +54,7 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
             ?? throw new InvalidOperationException("IConversationStorage is not registered. Call AddOpenAIConversations() in your service configuration.");
         var conversationIndex = endpoints.ServiceProvider.GetService<IAgentConversationIndex>();
 
-        // Wrap conversation storage so each operation is scoped by the caller's isolation key.
-        if (storage is not IsolationKeyScopedConversationStorage)
-        {
-            storage = new IsolationKeyScopedConversationStorage(storage, isolationKeyResolver);
-        }
-
-        // Wrap agent conversation lookup so each operation is scoped by the caller's isolation key.
-        if (conversationIndex is not null and not IsolationKeyScopedAgentConversationIndex)
-        {
-            conversationIndex = new IsolationKeyScopedAgentConversationIndex(conversationIndex, isolationKeyResolver);
-        }
-
-        var handlers = new ConversationsHttpHandler(storage, conversationIndex);
+        var handlers = new ConversationsHttpHandler(storage, conversationIndex, isolationKeyResolver);
 
         var group = endpoints.MapGroup("/v1/conversations")
             .WithTags("Conversations");

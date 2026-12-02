@@ -17,7 +17,6 @@ namespace Microsoft.Agents.AI.Hosting;
 public sealed class IsolationKeyScopedAgentSessionStore : DelegatingAgentSessionStore
 {
     private const string IsolationPartitionName = "isolation";
-    private static readonly AsyncLocal<string?> s_capturedIsolationKey = new();
 
     private readonly AgentIsolationKeyProvider? _keyProvider;
     private readonly bool _strict;
@@ -27,7 +26,7 @@ public sealed class IsolationKeyScopedAgentSessionStore : DelegatingAgentSession
     /// </summary>
     /// <param name="innerStore">The underlying <see cref="AgentSessionStore"/> to delegate to.</param>
     /// <param name="keyProvider">
-    /// The <see cref="AgentIsolationKeyProvider"/> used to retrieve the isolation key for the current context.
+    /// The <see cref="AgentIsolationKeyProvider"/> used to retrieve the isolation key when a bound key is not carried by <see cref="AIHostAgent"/>.
     /// </param>
     /// <param name="options">The options for configuring the session store. If null, defaults are used.</param>
     /// <exception cref="ArgumentNullException">
@@ -44,26 +43,72 @@ public sealed class IsolationKeyScopedAgentSessionStore : DelegatingAgentSession
         this._strict = options.Strict;
     }
 
+    /// <inheritdoc />
+    public override object? GetService(Type serviceType, object? serviceKey = null)
+    {
+        _ = Throw.IfNull(serviceType);
+
+        if (serviceKey is null && serviceType.IsInstanceOfType(this))
+        {
+            return this;
+        }
+
+        if (serviceKey is null && this._keyProvider is not null && serviceType.IsInstanceOfType(this._keyProvider))
+        {
+            return this._keyProvider;
+        }
+
+        return this.InnerStore.GetService(serviceType, serviceKey);
+    }
+
     /// <summary>
-    /// Asynchronously retrieves the isolation key from the provider and validates it if in strict mode.
+    /// Resolves the isolation key for the specified explicit <paramref name="context"/> without applying strict-mode enforcement yet.
     /// </summary>
+    internal ValueTask<string?> ResolveIsolationKeyAsync(
+        AgentIsolationContext context,
+        CancellationToken cancellationToken)
+    {
+        _ = Throw.IfNull(context);
+
+        if (this._keyProvider is null)
+        {
+            return new ValueTask<string?>((string?)null);
+        }
+
+        return NormalizeKeyAsync(this._keyProvider.GetIsolationKeyAsync(context, cancellationToken));
+
+        static async ValueTask<string?> NormalizeKeyAsync(ValueTask<string?> task)
+        {
+            string? key = await task.ConfigureAwait(false);
+            return string.IsNullOrWhiteSpace(key) ? null : key;
+        }
+    }
+
+    /// <summary>
+    /// Asynchronously retrieves the isolation key from the bound host agent or provider and validates it if in strict mode.
+    /// </summary>
+    /// <param name="agent">The agent whose session is being accessed.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>
     /// The isolation key string, or <see langword="null"/> if no key is available and non-strict mode is enabled.
     /// </returns>
     /// <exception cref="InvalidOperationException">
-    /// The provider returned <see langword="null"/> and strict mode is enabled.
+    /// No isolation key was available and strict mode is enabled.
     /// </exception>
-    private async ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken)
+    private async ValueTask<string?> GetIsolationKeyAsync(AIAgent agent, CancellationToken cancellationToken)
     {
-        // Background execution supplies the trusted request-time key through the async call flow.
-        // This takes precedence over ambient providers such as IHttpContextAccessor, whose request
-        // may already have ended by the time a nested isolation decorator is reached.
-        string? key = s_capturedIsolationKey.Value;
-        if (key is null)
+        // Prefer an explicit key bound onto AIHostAgent (resolved from the originating request context)
+        // so both foreground and detached background operations avoid ambient state and work even when
+        // outer DelegatingAgentSessionStore decorators wrap this store.
+        string? key;
+        if (agent?.GetService<AIHostAgent>() is { HasBoundIsolationKey: true } hostAgent)
         {
-            key = this._keyProvider != null
-                ? await this._keyProvider.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false)
+            key = hostAgent.BoundIsolationKey;
+        }
+        else
+        {
+            key = this._keyProvider is not null
+                ? await this._keyProvider.GetIsolationKeyAsync(AgentIsolationContext.Empty, cancellationToken).ConfigureAwait(false)
                 : null;
         }
 
@@ -84,20 +129,15 @@ public sealed class IsolationKeyScopedAgentSessionStore : DelegatingAgentSession
     /// Adds the isolation value from the current hosting context to the session key.
     /// </summary>
     private async ValueTask<AgentSessionStoreKey> GetScopedKeyAsync(
+        AIAgent agent,
         AgentSessionStoreKey key,
         CancellationToken cancellationToken)
     {
         _ = Throw.IfNull(key);
 
-        string? isolationKey = await this.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false);
+        string? isolationKey = await this.GetIsolationKeyAsync(agent, cancellationToken).ConfigureAwait(false);
         return isolationKey is null ? key : key.WithPartition(IsolationPartitionName, isolationKey);
     }
-
-    /// <summary>
-    /// Overrides ambient isolation lookup for the current asynchronous operation.
-    /// </summary>
-    internal static IDisposable UseCapturedIsolationKey(string isolationKey) =>
-        new CapturedIsolationKeyScope(Throw.IfNullOrWhitespace(isolationKey));
 
     /// <inheritdoc />
     public override async ValueTask<AgentSession?> GetSessionAsync(
@@ -105,7 +145,7 @@ public sealed class IsolationKeyScopedAgentSessionStore : DelegatingAgentSession
         AgentSessionStoreKey key,
         CancellationToken cancellationToken = default)
     {
-        AgentSessionStoreKey scopedKey = await this.GetScopedKeyAsync(key, cancellationToken).ConfigureAwait(false);
+        AgentSessionStoreKey scopedKey = await this.GetScopedKeyAsync(agent, key, cancellationToken).ConfigureAwait(false);
         return await this.InnerStore.GetSessionAsync(agent, scopedKey, cancellationToken).ConfigureAwait(false);
     }
 
@@ -115,7 +155,7 @@ public sealed class IsolationKeyScopedAgentSessionStore : DelegatingAgentSession
         AgentSessionStoreKey key,
         CancellationToken cancellationToken = default)
     {
-        AgentSessionStoreKey scopedKey = await this.GetScopedKeyAsync(key, cancellationToken).ConfigureAwait(false);
+        AgentSessionStoreKey scopedKey = await this.GetScopedKeyAsync(agent, key, cancellationToken).ConfigureAwait(false);
         return await this.InnerStore.GetOrCreateSessionAsync(agent, scopedKey, cancellationToken).ConfigureAwait(false);
     }
 
@@ -126,7 +166,7 @@ public sealed class IsolationKeyScopedAgentSessionStore : DelegatingAgentSession
         AgentSession session,
         CancellationToken cancellationToken = default)
     {
-        AgentSessionStoreKey scopedKey = await this.GetScopedKeyAsync(key, cancellationToken).ConfigureAwait(false);
+        AgentSessionStoreKey scopedKey = await this.GetScopedKeyAsync(agent, key, cancellationToken).ConfigureAwait(false);
         await this.InnerStore.SaveSessionAsync(agent, scopedKey, session, cancellationToken).ConfigureAwait(false);
     }
 
@@ -136,28 +176,7 @@ public sealed class IsolationKeyScopedAgentSessionStore : DelegatingAgentSession
         AgentSessionStoreKey key,
         CancellationToken cancellationToken = default)
     {
-        AgentSessionStoreKey scopedKey = await this.GetScopedKeyAsync(key, cancellationToken).ConfigureAwait(false);
+        AgentSessionStoreKey scopedKey = await this.GetScopedKeyAsync(agent, key, cancellationToken).ConfigureAwait(false);
         await this.InnerStore.DeleteSessionAsync(agent, scopedKey, cancellationToken).ConfigureAwait(false);
-    }
-
-    private sealed class CapturedIsolationKeyScope : IDisposable
-    {
-        private readonly string? _previousIsolationKey;
-        private bool _disposed;
-
-        public CapturedIsolationKeyScope(string isolationKey)
-        {
-            this._previousIsolationKey = s_capturedIsolationKey.Value;
-            s_capturedIsolationKey.Value = isolationKey;
-        }
-
-        public void Dispose()
-        {
-            if (!this._disposed)
-            {
-                s_capturedIsolationKey.Value = this._previousIsolationKey;
-                this._disposed = true;
-            }
-        }
     }
 }

@@ -53,18 +53,50 @@ internal sealed class AIAgentResponseExecutor : IResponseExecutor
 
     public async ValueTask<ResponseError?> ValidateRequestAsync(
         CreateResponse request,
+        OpenAIIsolationRequestContext? isolationContext = null,
         CancellationToken cancellationToken = default)
     {
         AsyncServiceScope scope = this._scopeFactory.CreateAsyncScope();
         await using (scope.ConfigureAwait(false))
         {
-            AIAgent executionAgent = this.ResolveExecutionAgent(scope.ServiceProvider);
+#pragma warning disable MAAI001
+            (AIAgent executionAgent, AgentSessionStore? sessionStore) = this.ResolveExecutionAgent(scope.ServiceProvider);
+#pragma warning restore MAAI001
             ResponseError? sessionError =
                 AgentResponseExecution.ValidateSessionRequirements(request, executionAgent is AIHostAgent);
-            return sessionError
-                ?? this.ValidateRunOptions(request)
-                ?? await AgentResponseExecution.ValidatePendingApprovalResponsesAsync(
-                    executionAgent, request, cancellationToken).ConfigureAwait(false);
+            if (sessionError is not null)
+            {
+                return sessionError;
+            }
+
+            ResponseError? optionsError = this.ValidateRunOptions(request);
+            if (optionsError is not null)
+            {
+                return optionsError;
+            }
+
+            ResolvedIsolationKey sessionIsolationKey = isolationContext is not null
+                ? await isolationContext.ResolveForSessionStoreAsync(sessionStore, cancellationToken).ConfigureAwait(false)
+                : default;
+
+            return await AgentResponseExecution.ValidatePendingApprovalResponsesAsync(
+                executionAgent, request, sessionIsolationKey, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async ValueTask<ResolvedIsolationKey> ResolveSessionIsolationKeyAsync(
+        CreateResponse request,
+        OpenAIIsolationRequestContext isolationContext,
+        CancellationToken cancellationToken = default)
+    {
+        AsyncServiceScope scope = this._scopeFactory.CreateAsyncScope();
+        await using (scope.ConfigureAwait(false))
+        {
+#pragma warning disable MAAI001
+            AgentSessionStore? sessionStore =
+                scope.ServiceProvider.GetKeyedService<AgentSessionStore>(this._registrationKey);
+#pragma warning restore MAAI001
+            return await isolationContext.ResolveForSessionStoreAsync(sessionStore, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -98,7 +130,7 @@ internal sealed class AIAgentResponseExecutor : IResponseExecutor
         AsyncServiceScope scope = this._scopeFactory.CreateAsyncScope();
         await using (scope.ConfigureAwait(false))
         {
-            AIAgent executionAgent = this.ResolveExecutionAgent(scope.ServiceProvider);
+            (AIAgent executionAgent, _) = this.ResolveExecutionAgent(scope.ServiceProvider);
 
             // Agent selection is fixed by the endpoint. The remaining response execution behavior is
             // shared with request-routed hosted agents.
@@ -110,20 +142,20 @@ internal sealed class AIAgentResponseExecutor : IResponseExecutor
         }
     }
 
-    private AIAgent ResolveExecutionAgent(IServiceProvider services)
+#pragma warning disable MAAI001
+    private (AIAgent ExecutionAgent, AgentSessionStore? SessionStore) ResolveExecutionAgent(IServiceProvider services)
     {
         AIAgent agent = this._agent ??
             services.GetRequiredKeyedService<AIAgent>(this._registrationKey);
-#pragma warning disable MAAI001
         AgentSessionStore? sessionStore =
             services.GetKeyedService<AgentSessionStore>(this._registrationKey);
-#pragma warning restore MAAI001
         if (sessionStore is null)
         {
-            return agent;
+            return (agent, null);
         }
 
         string? sessionStorageIdentity = this._agent is null ? this._registrationKey : null;
-        return new AIHostAgent(agent, sessionStore, sessionStorageIdentity);
+        return (new AIHostAgent(agent, sessionStore, sessionStorageIdentity), sessionStore);
     }
+#pragma warning restore MAAI001
 }

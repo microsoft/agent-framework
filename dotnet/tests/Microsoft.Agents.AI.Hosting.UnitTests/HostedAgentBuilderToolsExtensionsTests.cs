@@ -434,7 +434,7 @@ public sealed class HostedAgentBuilderToolsExtensionsTests
         var agent = new Mock<AIAgent>().Object;
         var builder = services.AddAIAgent("test-agent", (sp, name) => agent);
         var provider = new Mock<AgentIsolationKeyProvider>();
-        provider.Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>())).ReturnsAsync("tenant-1");
+        provider.Setup(p => p.GetIsolationKeyAsync(It.IsAny<AgentIsolationContext>(), It.IsAny<CancellationToken>())).ReturnsAsync("tenant-1");
         var innerStore = new Mock<AgentSessionStore>();
         var session = new TestAgentSession();
         innerStore.Setup(s => s.GetSessionAsync(agent, It.IsAny<AgentSessionStoreKey>(), It.IsAny<CancellationToken>()))

@@ -50,7 +50,7 @@ public static class MicrosoftAgentAIHostingOpenAIServiceCollectionExtensions
     /// Without a provider, all callers share the same in-memory namespace.
     /// <para>
     /// This method does not configure authentication or endpoint authorization. For claims-based
-    /// isolation, also register <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c>
+    /// isolation, also register <c>UseClaimsBasedAgentIsolation(...)</c>
     /// from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>. Protect each mapped Responses and Conversations
     /// route group. Their storage needs caller isolation even without an <see cref="AgentSessionStore"/>.
     /// A configured agent session store is used as registered; use an isolation-enabled helper such as

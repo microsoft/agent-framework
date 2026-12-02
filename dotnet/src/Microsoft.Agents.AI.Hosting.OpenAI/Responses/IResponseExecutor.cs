@@ -18,11 +18,22 @@ internal interface IResponseExecutor
     /// Validates a create response request before execution.
     /// </summary>
     /// <param name="request">The create response request to validate.</param>
+    /// <param name="isolationContext">Optional request-scoped isolation resolution context.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A <see cref="ResponseError"/> if validation fails, null if validation succeeds.</returns>
     ValueTask<ResponseError?> ValidateRequestAsync(
         CreateResponse request,
+        OpenAIIsolationRequestContext? isolationContext = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Resolves the isolation key for the target agent's session store while the originating request context is active.
+    /// </summary>
+    ValueTask<ResolvedIsolationKey> ResolveSessionIsolationKeyAsync(
+        CreateResponse request,
+        OpenAIIsolationRequestContext isolationContext,
+        CancellationToken cancellationToken = default)
+        => new(default(ResolvedIsolationKey));
 
     /// <summary>
     /// Executes a response generation request and returns streaming events.

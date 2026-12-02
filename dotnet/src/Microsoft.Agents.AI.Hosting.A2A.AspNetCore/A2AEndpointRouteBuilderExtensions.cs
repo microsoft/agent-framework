@@ -6,6 +6,8 @@ using A2A;
 using A2A.AspNetCore;
 using Microsoft.Agents.AI;
 using Microsoft.Agents.AI.Hosting;
+using Microsoft.Agents.AI.Hosting.A2A;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Shared.DiagnosticIds;
@@ -74,7 +76,7 @@ public static class A2AEndpointRouteBuilderExtensions
     /// The default server rejects task operations and requires no task store registration.
     /// Multi-user hosts need an <see cref="AgentIsolationKeyProvider"/> to isolate retained sessions
     /// and any tasks produced by a custom handler. For claims-based isolation, register
-    /// <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c> from
+    /// <c>UseClaimsBasedAgentIsolation(...)</c> from
     /// <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>, using a claim that uniquely identifies the caller.
     /// Protect each enabled protocol binding, not just one of the HTTP+JSON and JSON-RPC endpoints.
     /// </remarks>
@@ -90,6 +92,7 @@ public static class A2AEndpointRouteBuilderExtensions
                 $"Call services.AddA2AServer(\"{agentName}\") or agentBuilder.AddA2AServer() during service registration to register one.");
 
         IEndpointConventionBuilder endpoint = endpoints.MapHttpA2A(a2aServer, path);
+        ConfigureIsolationKeyCapture(endpoint, a2aServer);
         MarkFeatureUsed();
         return endpoint;
     }
@@ -160,8 +163,48 @@ public static class A2AEndpointRouteBuilderExtensions
                 $"Call services.AddA2AServer(\"{agentName}\") or agentBuilder.AddA2AServer() during service registration to register one.");
 
         IEndpointConventionBuilder endpoint = endpoints.MapA2A(a2aServer, path);
+        ConfigureIsolationKeyCapture(endpoint, a2aServer);
         MarkFeatureUsed();
         return endpoint;
+    }
+
+    private static void ConfigureIsolationKeyCapture(IEndpointConventionBuilder endpoint, A2AServer a2aServer)
+    {
+        endpoint.Finally(endpointBuilder =>
+        {
+            RequestDelegate? innerDelegate = endpointBuilder.RequestDelegate;
+            if (innerDelegate is null)
+            {
+                return;
+            }
+
+            endpointBuilder.RequestDelegate = async httpContext =>
+            {
+                // Prefer the provider attached to this A2AServer's session/task store so per-agent
+                // isolation decorators are respected even without (or differing from) a global DI provider.
+                AgentIsolationKeyProvider? provider = a2aServer is IIsolationKeyProviderSource source
+                    ? source.IsolationKeyProvider
+                    : httpContext.RequestServices.GetService<AgentIsolationKeyProvider>();
+                if (provider is null)
+                {
+                    await innerDelegate(httpContext).ConfigureAwait(false);
+                    return;
+                }
+
+                // Resolve the isolation key eagerly from the active HttpContext before A2A.AspNetCore
+                // dispatches into external IA2ARequestHandler / ITaskStore contracts that do not carry a
+                // caller context parameter. Only the immutable resolved key crosses that boundary so
+                // HttpContext is never held in ambient state and detached runs retain the caller's key.
+                string? isolationKey = await provider.GetIsolationKeyAsync(
+                    httpContext.ToAgentIsolationContext(),
+                    httpContext.RequestAborted).ConfigureAwait(false);
+
+                using (A2AIsolationKeyScope.Push(isolationKey))
+                {
+                    await innerDelegate(httpContext).ConfigureAwait(false);
+                }
+            };
+        });
     }
 
     private static void MarkFeatureUsed()

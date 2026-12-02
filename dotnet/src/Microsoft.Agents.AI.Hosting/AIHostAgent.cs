@@ -27,7 +27,6 @@ namespace Microsoft.Agents.AI.Hosting;
 public sealed class AIHostAgent : DelegatingAIAgent
 {
     private readonly AgentSessionStore _sessionStore;
-    private string? _capturedIsolationKey;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AIHostAgent"/> class.
@@ -60,6 +59,18 @@ public sealed class AIHostAgent : DelegatingAIAgent
     internal string? SessionStorageIdentity { get; }
 
     /// <summary>
+    /// Gets a value indicating whether an explicit isolation key (including an explicitly resolved
+    /// <see langword="null"/> key) has been bound onto this host agent instance.
+    /// </summary>
+    internal bool HasBoundIsolationKey { get; private set; }
+
+    /// <summary>
+    /// Gets the isolation key bound onto this host agent instance, or <see langword="null"/> when none is bound
+    /// or resolution produced no key.
+    /// </summary>
+    internal string? BoundIsolationKey { get; private set; }
+
+    /// <summary>
     /// Gets an existing agent session for the specified conversation, or creates a new one if none exists.
     /// </summary>
     /// <param name="conversationId">The unique identifier of the conversation for which to retrieve or create the agent session. Cannot be null,
@@ -83,9 +94,7 @@ public sealed class AIHostAgent : DelegatingAIAgent
         _ = Throw.IfNull(key);
 
         MarkFeatureUsed();
-        return this._capturedIsolationKey is null
-            ? this._sessionStore.GetOrCreateSessionAsync(this, key, cancellationToken)
-            : this.GetOrCreateSessionWithCapturedIsolationKeyAsync(key, cancellationToken);
+        return this._sessionStore.GetOrCreateSessionAsync(this, key, cancellationToken);
     }
 
     /// <summary>
@@ -116,51 +125,69 @@ public sealed class AIHostAgent : DelegatingAIAgent
         _ = Throw.IfNull(session);
 
         MarkFeatureUsed();
-        return this._capturedIsolationKey is null
-            ? this._sessionStore.SaveSessionAsync(this, key, session, cancellationToken)
-            : this.SaveSessionWithCapturedIsolationKeyAsync(key, session, cancellationToken);
+        return this._sessionStore.SaveSessionAsync(this, key, session, cancellationToken);
     }
 
     /// <summary>
-    /// Creates a host agent whose isolation-aware session store uses a key captured from the originating request.
+    /// Creates a host agent whose isolation-aware session store uses a trusted isolation key resolved from the originating request.
     /// </summary>
-    /// <param name="isolationKey">The trusted caller isolation key, or <see langword="null"/> when isolation does not apply.</param>
+    /// <param name="isolationKey">
+    /// The trusted caller isolation key, or <see langword="null"/> when resolution produced no isolation key.
+    /// Passing <see langword="null"/> binds the absence of a key so strict stores fail closed rather than falling back
+    /// to an empty-context provider lookup, while non-strict stores pass keys through unscoped.
+    /// </param>
     /// <returns>
     /// A host agent bound to <paramref name="isolationKey"/>, or this instance when its store does not use
-    /// <see cref="IsolationKeyScopedAgentSessionStore"/> anywhere in its decorator pipeline or no key was supplied.
+    /// <see cref="IsolationKeyScopedAgentSessionStore"/> anywhere in its decorator pipeline.
     /// </returns>
+    /// <exception cref="ArgumentException"><paramref name="isolationKey"/> is empty or consists only of whitespace.</exception>
     public AIHostAgent BindIsolationKey(string? isolationKey)
     {
-        if (isolationKey is null ||
-            this._sessionStore.GetService<IsolationKeyScopedAgentSessionStore>() is null)
+        string? validatedKey = isolationKey is null ? null : Throw.IfNullOrWhitespace(isolationKey);
+
+        if (this._sessionStore.GetService<IsolationKeyScopedAgentSessionStore>() is null)
         {
             return this;
         }
 
-        // Keep the configured decorator pipeline intact. Session operations flow the captured key
-        // to the isolation layer when they reach it, even when other decorators wrap that layer.
-        var boundAgent = new AIHostAgent(this.InnerAgent, this._sessionStore, this.SessionStorageIdentity);
-        boundAgent._capturedIsolationKey = Throw.IfNullOrWhitespace(isolationKey);
-        return boundAgent;
+        // Keep the configured decorator pipeline intact. Session store operations pass this AIHostAgent
+        // instance as the agent parameter, so IsolationKeyScopedAgentSessionStore reads the bound key
+        // explicitly via agent.GetService<AIHostAgent>() without AsyncLocal ambient state.
+        return new AIHostAgent(this.InnerAgent, this._sessionStore, this.SessionStorageIdentity)
+        {
+            HasBoundIsolationKey = true,
+            BoundIsolationKey = validatedKey
+        };
     }
 
-    private async ValueTask<AgentSession> GetOrCreateSessionWithCapturedIsolationKeyAsync(
-        AgentSessionStoreKey key,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// Resolves the caller's isolation key from the configured <see cref="IsolationKeyScopedAgentSessionStore"/>
+    /// using the explicit <paramref name="context"/> and returns a host agent bound to that resolved key.
+    /// </summary>
+    /// <param name="context">The explicit caller and request context to resolve the isolation key from.</param>
+    /// <param name="cancellationToken">The <see cref="CancellationToken"/> to monitor for cancellation requests.</param>
+    /// <returns>
+    /// A host agent bound to the resolved isolation key, or this instance when its store does not use
+    /// <see cref="IsolationKeyScopedAgentSessionStore"/> anywhere in its decorator pipeline.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="context"/> is <see langword="null"/>.</exception>
+    public async ValueTask<AIHostAgent> BindIsolationContextAsync(
+        AgentIsolationContext context,
+        CancellationToken cancellationToken = default)
     {
-        using IDisposable isolationScope =
-            IsolationKeyScopedAgentSessionStore.UseCapturedIsolationKey(this._capturedIsolationKey!);
-        return await this._sessionStore.GetOrCreateSessionAsync(this, key, cancellationToken).ConfigureAwait(false);
-    }
+        _ = Throw.IfNull(context);
 
-    private async ValueTask SaveSessionWithCapturedIsolationKeyAsync(
-        AgentSessionStoreKey key,
-        AgentSession session,
-        CancellationToken cancellationToken)
-    {
-        using IDisposable isolationScope =
-            IsolationKeyScopedAgentSessionStore.UseCapturedIsolationKey(this._capturedIsolationKey!);
-        await this._sessionStore.SaveSessionAsync(this, key, session, cancellationToken).ConfigureAwait(false);
+        if (this._sessionStore.GetService<IsolationKeyScopedAgentSessionStore>() is not { } isolationStore)
+        {
+            return this;
+        }
+
+        string? isolationKey = await isolationStore.ResolveIsolationKeyAsync(context, cancellationToken).ConfigureAwait(false);
+        return new AIHostAgent(this.InnerAgent, this._sessionStore, this.SessionStorageIdentity)
+        {
+            HasBoundIsolationKey = true,
+            BoundIsolationKey = isolationKey
+        };
     }
 
     /// <inheritdoc />

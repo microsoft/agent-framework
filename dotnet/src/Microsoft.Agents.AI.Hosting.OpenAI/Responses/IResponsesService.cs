@@ -23,40 +23,48 @@ internal interface IResponsesService
     /// Validates a create response request before execution.
     /// </summary>
     /// <param name="request">The create response request to validate.</param>
+    /// <param name="isolationContext">Optional request-scoped isolation resolution context.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A ResponseError if validation fails, null if validation succeeds.</returns>
     ValueTask<ResponseError?> ValidateRequestAsync(
         CreateResponse request,
+        OpenAIIsolationRequestContext? isolationContext = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Creates a model response for the given input.
     /// </summary>
     /// <param name="request">The create response request.</param>
+    /// <param name="isolationContext">Optional request-scoped isolation resolution context.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The created response.</returns>
     Task<Response> CreateResponseAsync(
         CreateResponse request,
+        OpenAIIsolationRequestContext? isolationContext = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Creates a streaming model response for the given input.
     /// </summary>
     /// <param name="request">The create response request.</param>
+    /// <param name="isolationContext">Optional request-scoped isolation resolution context.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>An async enumerable of streaming response events.</returns>
     IAsyncEnumerable<StreamingResponseEvent> CreateResponseStreamingAsync(
         CreateResponse request,
+        OpenAIIsolationRequestContext? isolationContext = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Retrieves a response by ID.
     /// </summary>
     /// <param name="responseId">The ID of the response to retrieve.</param>
+    /// <param name="isolationContext">Optional request-scoped isolation resolution context.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The response if found, null otherwise.</returns>
     Task<Response?> GetResponseAsync(
         string responseId,
+        OpenAIIsolationRequestContext? isolationContext = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -64,31 +72,37 @@ internal interface IResponsesService
     /// </summary>
     /// <param name="responseId">The ID of the response to retrieve.</param>
     /// <param name="startingAfter">The sequence number after which to start streaming. If null, starts from the beginning.</param>
+    /// <param name="isolationContext">Optional request-scoped isolation resolution context.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>An async enumerable of streaming updates.</returns>
     IAsyncEnumerable<StreamingResponseEvent> GetResponseStreamingAsync(
         string responseId,
         int? startingAfter = null,
+        OpenAIIsolationRequestContext? isolationContext = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Cancels an in-progress response.
     /// </summary>
     /// <param name="responseId">The ID of the response to cancel.</param>
+    /// <param name="isolationContext">Optional request-scoped isolation resolution context.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The updated response after cancellation.</returns>
     Task<Response> CancelResponseAsync(
         string responseId,
+        OpenAIIsolationRequestContext? isolationContext = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Deletes a response by ID.
     /// </summary>
     /// <param name="responseId">The ID of the response to delete.</param>
+    /// <param name="isolationContext">Optional request-scoped isolation resolution context.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>True if the response was deleted, false if it was not found.</returns>
     Task<bool> DeleteResponseAsync(
         string responseId,
+        OpenAIIsolationRequestContext? isolationContext = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -99,6 +113,7 @@ internal interface IResponsesService
     /// <param name="order">Sort order. Defaults to <see cref="SortOrder.Descending"/> if null.</param>
     /// <param name="after">Return items after this ID.</param>
     /// <param name="before">Return items before this ID.</param>
+    /// <param name="isolationContext">Optional request-scoped isolation resolution context.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A list response with items and pagination info.</returns>
     Task<ListResponse<ItemResource>> ListResponseInputItemsAsync(
@@ -107,5 +122,6 @@ internal interface IResponsesService
         SortOrder? order = null,
         string? after = null,
         string? before = null,
+        OpenAIIsolationRequestContext? isolationContext = null,
         CancellationToken cancellationToken = default);
 }

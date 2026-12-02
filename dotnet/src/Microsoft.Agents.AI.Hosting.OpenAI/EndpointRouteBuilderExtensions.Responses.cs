@@ -193,7 +193,7 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
     /// session store; register it with an isolation-enabled helper such as <c>WithSessionStore(...)</c> or
     /// <c>WithInMemorySessionStore()</c>, or wrap it in <see cref="IsolationKeyScopedAgentSessionStore"/>, so that
     /// session and approval state is also scoped to the caller. For claims-based isolation, register
-    /// <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c> from
+    /// <c>UseClaimsBasedAgentIsolation(...)</c> from
     /// <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>, using a claim that uniquely identifies the caller.
     /// Response and conversation identifiers are not authorization tokens. Clients must authenticate
     /// every operation, including continuations, approval responses, retrieval, cancellation, and deletion.
