@@ -9,10 +9,10 @@
 // delegated Microsoft Graph or a Logic Apps connector), the Foundry toolbox proxy cannot
 // call the tool until the end user has consented. The hosted agent surfaces that as an
 // oauth_consent_request output item carrying a consent link, and marks the response
-// incomplete. This is the platform-canonical consent surface (the same item the Foundry
-// Bot/Teams and A2A heads render as "open link + resume"), distinct from mcp_approval_request,
-// which is the generic approve/deny tool gate. This client:
-//   1. Detects the oauth_consent_request and extracts the consent link.
+// incomplete. FoundryChatClient surfaces that item as a typed
+// FoundryOAuthConsentRequestContent (distinct from mcp_approval_request /
+// ToolApprovalRequestContent, which is the generic approve/deny tool gate). This client:
+//   1. Reads FoundryOAuthConsentRequestContent items directly from the response contents.
 //   2. PRINTS the consent link and waits for the user to press Enter once they have completed
 //      the OAuth flow out of band. It never auto-opens a browser, so it works in headless,
 //      SSH, container, and other non-GUI environments.
@@ -31,7 +31,6 @@
 
 using System.ClientModel;
 using System.ClientModel.Primitives;
-using System.Text.Json;
 using Azure.AI.Extensions.OpenAI;
 using Azure.Core;
 using Azure.Identity;
@@ -107,26 +106,31 @@ while (true)
                 .SelectMany(m => m.Contents)
                 .ToList();
 
-            // An OAuth consent request surfaces as an oauth_consent_request output item carrying a
-            // consent link. It is resumed by RE-SENDING the prompt (no reply item), because the
-            // proxy stores the user's delegated token server-side keyed to the user.
-            List<string> consentUrls = contents
-                .Select(TryExtractConsentUrl)
-                .Where(url => url is not null)
-                .Select(url => url!)
-                .Distinct(StringComparer.Ordinal)
+            // FoundryChatClient surfaces oauth_consent_request items as typed
+            // FoundryOAuthConsentRequestContent instances carrying the validated HTTPS
+            // ConsentLink, ServerLabel, RequestId, and ResponseId. It is resumed by RE-SENDING
+            // the prompt (no reply item), because the proxy stores the user's delegated token
+            // server-side keyed to the user.
+            List<FoundryOAuthConsentRequestContent> consentRequests = contents
+                .OfType<FoundryOAuthConsentRequestContent>()
+                .DistinctBy(c => c.ConsentLink.AbsoluteUri, StringComparer.Ordinal)
                 .ToList();
 
-            if (consentUrls.Count > 0)
+            if (consentRequests.Count > 0)
             {
                 Console.ForegroundColor = ConsoleColor.Magenta;
                 Console.WriteLine();
                 Console.WriteLine("The agent needs your OAuth consent before it can call a tool on your behalf.");
                 Console.WriteLine("Open the link(s) below in any browser and complete the sign-in / consent:");
-                foreach (string url in consentUrls)
+                foreach (FoundryOAuthConsentRequestContent consent in consentRequests)
                 {
                     Console.WriteLine();
-                    Console.WriteLine(url);
+                    if (!string.IsNullOrWhiteSpace(consent.ServerLabel))
+                    {
+                        Console.WriteLine($"[{consent.ServerLabel}]");
+                    }
+
+                    Console.WriteLine(consent.ConsentLink);
                 }
                 Console.WriteLine();
                 Console.ResetColor();
@@ -203,106 +207,6 @@ while (true)
 Console.WriteLine("Goodbye!");
 
 // ── Helpers ─────────────────────────────────────────────────────────────────────
-
-// Extracts an OAuth consent link from a response content, or returns null when the content is
-// not a consent request. The canonical surface is an `oauth_consent_request` output item, which
-// the high-level client exposes through AIContent.RawRepresentation (its `ConsentLink` field
-// carries the URL). For resilience this also handles a consent URL surfaced inside a
-// ToolApprovalRequestContent payload (the older mcp_approval_request shape). Plain
-// human-in-the-loop function approvals carry no URL and return null.
-static string? TryExtractConsentUrl(AIContent content)
-{
-    // 1) Canonical: oauth_consent_request output item via RawRepresentation.
-    if (TryGetConsentLinkFromRaw(content.RawRepresentation) is { } fromRaw)
-    {
-        return fromRaw;
-    }
-
-    // 2) Back-compat: a consent URL carried in an approval request's arguments.
-    if (content is ToolApprovalRequestContent approval)
-    {
-        return TryExtractConsentUrlFromApproval(approval);
-    }
-
-    return null;
-}
-
-// Reads a consent link from a raw oauth_consent_request item. The high-level client surfaces this
-// item as a base AIContent whose RawRepresentation is an SDK response item: in the typed case it
-// exposes a `ConsentLink` member, but the OpenAI Responses client parses the (non-OpenAI)
-// oauth_consent_request as an *unknown* item, so the link only lives in the item's JSON. We try the
-// typed member first, then fall back to serializing the persistable model and reading `consent_link`.
-static string? TryGetConsentLinkFromRaw(object? raw)
-{
-    if (raw is null)
-    {
-        return null;
-    }
-
-    // Fast path: a typed consent item exposes ConsentLink directly (Uri or string).
-    switch (raw.GetType().GetProperty("ConsentLink")?.GetValue(raw))
-    {
-        case Uri uri when LooksLikeUrl(uri.AbsoluteUri):
-            return uri.AbsoluteUri;
-        case string s when LooksLikeUrl(s):
-            return s;
-    }
-
-    // General path: serialize the unknown response item back to JSON and read the wire fields.
-    try
-    {
-        BinaryData json = ModelReaderWriter.Write(raw, new ModelReaderWriterOptions("J"));
-        using JsonDocument doc = JsonDocument.Parse(json);
-        JsonElement root = doc.RootElement;
-        if (root.ValueKind == JsonValueKind.Object
-            && root.TryGetProperty("type", out JsonElement typeProp)
-            && typeProp.GetString() == "oauth_consent_request"
-            && root.TryGetProperty("consent_link", out JsonElement linkProp)
-            && linkProp.GetString() is string link
-            && LooksLikeUrl(link))
-        {
-            return link;
-        }
-    }
-    catch
-    {
-        // Not a persistable model, or no consent_link present — fall through.
-    }
-
-    return null;
-}
-
-// Scans an approval request's tool-call arguments for a consent URL (older wire shape, where a
-// toolbox OAuth consent was surfaced as an mcp_approval_request carrying a consent_url argument).
-static string? TryExtractConsentUrlFromApproval(ToolApprovalRequestContent approval)
-{
-    IDictionary<string, object?>? arguments = approval.ToolCall switch
-    {
-        McpServerToolCallContent mcpCall => mcpCall.Arguments,
-        FunctionCallContent functionCall => functionCall.Arguments,
-        _ => null,
-    };
-
-    // Only the explicit consent_url key counts (the legacy mcp_approval_request consent shape).
-    // We deliberately do NOT scan arbitrary argument values for URLs, so a normal function-tool
-    // approval that happens to carry a URL argument is never misread as an OAuth consent request.
-    if (arguments is null || !arguments.TryGetValue("consent_url", out object? value))
-    {
-        return null;
-    }
-
-    return value switch
-    {
-        string s when LooksLikeUrl(s) => s,
-        JsonElement { ValueKind: JsonValueKind.String } element
-            when element.GetString() is string elementString && LooksLikeUrl(elementString) => elementString,
-        _ => null,
-    };
-}
-
-static bool LooksLikeUrl(string value) =>
-    value.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-    || value.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
 
 /// <summary>
 /// For Local Development Only.
