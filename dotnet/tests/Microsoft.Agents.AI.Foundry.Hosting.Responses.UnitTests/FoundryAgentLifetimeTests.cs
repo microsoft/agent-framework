@@ -865,6 +865,7 @@ public sealed class FoundryAgentLifetimeTests
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
+        TestResponsesProvider.ConfigureIsolatedLocalHost(builder);
         builder.Services.AddFoundryResponses(_ => new TrackingAgent(log, gate), ServiceLifetime.Scoped, LifetimeOnlyOptions());
         builder.Services.AddFoundryAgentSessionStore(_ => new TestAgentSessionStore(), ServiceLifetime.Scoped);
         builder.Services.AddLogging();

@@ -113,7 +113,7 @@ public class ResponsesEndpointRouteBuilderExtensionsTests
         Assert.Contains("2.0.0", body, StringComparison.Ordinal);
     }
 
-    [Fact(Skip = "Flaky in merge_group; see https://github.com/microsoft/agent-framework/issues/10409")]
+    [Fact]
     public async Task MapFoundryResponses_StreamTrue_EmitsAllAnnotationKindsAsync()
     {
         // Arrange and Act
@@ -164,6 +164,7 @@ public class ResponsesEndpointRouteBuilderExtensionsTests
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
+        TestResponsesProvider.ConfigureIsolatedLocalHost(builder);
 
         AIAgent agent = new ChatClientAgent(CreateAnnotationChatClient());
         builder.Services.AddFoundryResponses(agent, new TestAgentSessionStore());

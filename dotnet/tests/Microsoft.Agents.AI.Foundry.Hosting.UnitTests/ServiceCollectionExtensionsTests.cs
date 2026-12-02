@@ -13,6 +13,7 @@ using Moq;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.UnitTests;
 
+[Collection(nameof(FeatureUsageTestGroup))]
 public class ServiceCollectionExtensionsTests
 {
     [Fact]
@@ -54,6 +55,8 @@ public class ServiceCollectionExtensionsTests
             TokenScope = "https://example.test/.default",
             AllowedOAuthConsentOrigins =
                 new HashSet<Uri> { new("https://login.example.test") },
+            MaxResponseBodyBytes = 1024 * 1024,
+            MaxSseEventBytes = 512 * 1024,
         };
 
         // Act
@@ -65,6 +68,8 @@ public class ServiceCollectionExtensionsTests
             "second-toolbox");
         suppliedOptions.AllowedOAuthConsentOrigins.Clear();
         suppliedOptions.AllowedOAuthConsentOrigins.Add(new Uri("https://mutated.example.test"));
+        suppliedOptions.MaxResponseBodyBytes = 128;
+        suppliedOptions.MaxSseEventBytes = 128;
         await using ServiceProvider provider = services.BuildServiceProvider();
         FoundryToolboxService service = provider.GetRequiredService<FoundryToolboxService>();
         FieldInfo optionsField = typeof(FoundryToolboxService).GetField(
@@ -79,6 +84,8 @@ public class ServiceCollectionExtensionsTests
         ISet<Uri> allowedOrigins = Assert.IsAssignableFrom<ISet<Uri>>(registeredOptions.AllowedOAuthConsentOrigins);
         Assert.Contains(new Uri("https://login.example.test"), allowedOrigins);
         Assert.DoesNotContain(new Uri("https://mutated.example.test"), allowedOrigins);
+        Assert.Equal(1024 * 1024, registeredOptions.MaxResponseBodyBytes);
+        Assert.Equal(512 * 1024, registeredOptions.MaxSseEventBytes);
         Assert.Equal(["first-toolbox", "second-toolbox"], registeredOptions.ToolboxNames);
     }
 }
