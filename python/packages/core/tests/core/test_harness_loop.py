@@ -30,6 +30,7 @@ from agent_framework import (
     ResponseStream,
     TodoItem,
     TodoProvider,
+    UsageDetails,
     background_tasks_running,
     background_tasks_running_message,
     set_agent_mode,
@@ -1328,7 +1329,7 @@ class _ReplaceUsageChatClient(RecordingChatClient):
         async def _gen() -> AsyncIterable[ChatResponseUpdate]:
             self.call_count += 1
             yield ChatResponseUpdate(contents=[Content.from_text(self._next_text(messages))], role="assistant")
-            usage = {"input_token_count": 10 * self.call_count, "output_token_count": self.call_count}
+            usage: UsageDetails = {"input_token_count": 10 * self.call_count, "output_token_count": self.call_count}
             yield ChatResponseUpdate(contents=[Content.from_usage(usage, merge_mode="replace")], finish_reason="stop")
 
         return ResponseStream(_gen(), finalizer=ChatResponse.from_updates)
