@@ -1995,10 +1995,19 @@ def tool(
             than providing a custom ``result_parser``.
 
     Note:
-        When approval_mode is set to "always_require", the function will not be executed
-        until explicit approval is given, this only applies to the auto-invocation flow.
-        It is also important to note that if the model returns multiple function calls, some that require approval
-        and others that do not, it will ask approval for all of them.
+        The auto-invocation flow evaluates ``approval_mode`` when it classifies the function-call batch.
+        A call classified as requiring approval waits for an approved response before execution.
+        Direct calls to :meth:`FunctionTool.invoke` do not enforce ``approval_mode``.
+
+        With an authoritative ``AgentSession``, a mixed approval batch defers local execution until its
+        required responses arrive. Known local calls that need no approval at the initial batch
+        classification are stored as implicitly allowed without a prompt. Changing a tool's
+        ``approval_mode`` before resume does not revoke that recorded allowance. The allowance covers
+        only the recorded call in that batch; newly classified calls use the current tool policy.
+
+        Resume uses the recorded name and arguments with the current tool registry. Function and security
+        middleware checks still apply. Local calls deferred only for Host input, without an approval batch,
+        are reclassified against current tool policy on resume.
 
     Example:
 

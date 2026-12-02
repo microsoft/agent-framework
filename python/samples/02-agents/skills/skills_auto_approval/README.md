@@ -20,15 +20,18 @@ prompt for safe operations.
 - **`SkillsProvider.read_only_tools_auto_approval_rule`** — approves only the read-only tools (`load_skill`, `read_skill_resource`), while still prompting for `run_skill_script`.
 - **`SkillsProvider.all_tools_auto_approval_rule`** — approves every skill tool, including `run_skill_script` (no manual approval loop needed).
 
-Both rules reject any call carrying a `server_label`, so they stay scoped to this provider's local tools and never auto-approve a same-named hosted tool.
+Both rules reject hosted tool calls, so they never auto-approve a same-named hosted tool.
 
 > ⚠️ **Security — avoid tool-name collisions:** these rules approve local skill
 > tools by tool name only (`load_skill`, `read_skill_resource`, and — for
 > `all_tools_auto_approval_rule` — `run_skill_script`). Auto-approval rules may
 > match by name, so any other local tool registered under one of these names —
-> for example a tool with a caller-configurable name such as the shell tool — may
-> also be auto-approved, bypassing the human approval boundary. Ensure no other
-> tool collides with these reserved names.
+> for example a tool with a caller-configurable name such as the shell tool, or a
+> tool loaded from a directly connected MCP server, which chooses its own tool
+> names — may also be auto-approved, bypassing the human approval boundary. Ensure
+> no other tool collides with these reserved names: set `tool_name_prefix` or
+> `allowed_tools` on MCP tools, and pass these rules only to agents where the
+> provider registers these tools (a provider with no skills registers none).
 
 > **Note:** To use auto-approval rules, the agent must have `ToolApprovalMiddleware` in its middleware stack.
 
