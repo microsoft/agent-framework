@@ -4204,7 +4204,8 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
     Each inner stream (for example one agent run) restarts its cumulative ``replace`` usage snapshots. Once an
     inner stream completes, later ``replace`` snapshots are rebased onto the usage of the completed inner streams,
     so a consumer that honors ``replace`` keeps that earlier usage. ``append`` usage passes through unchanged, and
-    the first inner stream is never changed.
+    the first inner stream is never changed. Missing totals use each stream's input plus output before combining
+    with explicit totals.
 
     Call ``project`` for every update the outer stream yields and ``complete_inner_stream`` after each inner stream.
     """
@@ -4232,7 +4233,7 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
             if projected_contents is None:
                 projected_contents = list(update.contents)
             projected_content = shallow_copy(content)
-            projected_content.usage_details = add_usage_details(self._completed_usage, content.usage_details)
+            projected_content.usage_details = self._combine_stream_usage(self._completed_usage, content.usage_details)
             projected_contents[index] = projected_content
         if projected_contents is None:
             return update
@@ -4243,8 +4244,21 @@ class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
     def complete_inner_stream(self) -> None:
         """Fold the usage of the current inner stream into the completed usage."""
         if self._inner_usage is not None:
-            self._completed_usage = add_usage_details(self._completed_usage, self._inner_usage)
+            self._completed_usage = self._combine_stream_usage(self._completed_usage, self._inner_usage)
         self._inner_usage = None
+
+    @staticmethod
+    def _combine_stream_usage(first: UsageDetails | None, second: UsageDetails | None) -> UsageDetails:
+        """Sum independent streams without treating omitted totals as zero."""
+        combined = add_usage_details(first, second)
+        if "total_token_count" in combined:
+            combined["total_token_count"] = sum(
+                total
+                if (total := usage.get("total_token_count")) is not None
+                else (usage.get("input_token_count") or 0) + (usage.get("output_token_count") or 0)
+                for usage in (first or UsageDetails(), second or UsageDetails())
+            )
+        return combined
 
 
 # Type variables for ResponseStream

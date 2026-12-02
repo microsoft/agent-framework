@@ -11,7 +11,7 @@ from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypeVar, cast
 
 import pytest
 from pydantic import BaseModel, Field, ValidationError
@@ -54,6 +54,7 @@ from agent_framework._compaction import (
 from agent_framework._types import (
     _MODEL_OUTPUT_KIND_KEY,
     _append_instructions,
+    _CumulativeUsageProjector,
     _get_annotation_text_span_regions,
     _get_data_bytes,
     _get_data_bytes_as_str,
@@ -68,6 +69,8 @@ from agent_framework._types import (
     validate_tool_mode,
 )
 from agent_framework.exceptions import AdditionItemMismatch, ContentError
+
+UsageUpdateT = TypeVar("UsageUpdateT", AgentResponseUpdate, ChatResponseUpdate)
 
 
 @fixture
@@ -92,6 +95,57 @@ def tool_tool() -> FunctionTool:
         return x + y
 
     return simple_function
+
+
+@pytest.mark.parametrize("update_type", [AgentResponseUpdate, ChatResponseUpdate])
+@pytest.mark.parametrize(
+    ("totals", "expected_totals"),
+    [
+        ((275, None, None), (275, 330, 341)),
+        ((None, 55, None), (None, 330, 341)),
+        ((None, None, 11), (None, None, 341)),
+        ((0, None, None), (0, 55, 66)),
+        ((300, None, None), (300, 355, 366)),
+        ((None, None, None), (None, None, None)),
+    ],
+)
+def test_cumulative_usage_projector_combines_mixed_run_totals(
+    update_type: type[UsageUpdateT],
+    totals: tuple[int | None, int | None, int | None],
+    expected_totals: tuple[int | None, int | None, int | None],
+) -> None:
+    projector = _CumulativeUsageProjector()
+    input_total = 0
+    output_total = 0
+    for run_index, (tokens, total, expected_total) in enumerate(
+        zip((250, 50, 10), totals, expected_totals, strict=True), start=1
+    ):
+        append = update_type(contents=[Content.from_usage({"input_token_count": 1}, merge_mode="append")])
+        assert projector.project(append) is append
+        usage: UsageDetails = {
+            "input_token_count": tokens,
+            "output_token_count": tokens // 10,
+            "cache_read_input_token_count": 1,
+        }
+        if total is not None:
+            usage["total_token_count"] = total
+        interim: UsageDetails = {**usage, "input_token_count": tokens + 1}
+        projector.project(update_type(contents=[Content.from_usage(interim, merge_mode="replace")]))
+        update = update_type(contents=[Content.from_usage(usage, merge_mode="replace")])
+        projected = projector.project(update)
+        input_total += tokens
+        output_total += tokens // 10
+        expected: UsageDetails = {
+            "input_token_count": input_total,
+            "output_token_count": output_total,
+            "cache_read_input_token_count": run_index,
+        }
+        if expected_total is not None:
+            expected["total_token_count"] = expected_total
+        assert projected.contents[0].usage_details == expected
+        assert projected.contents[0].merge_mode == "replace"
+        assert update.contents[0].usage_details == usage
+        projector.complete_inner_stream()
 
 
 # region TextContent

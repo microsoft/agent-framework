@@ -2688,6 +2688,13 @@ class _OutputItemTracker:
         usage_details: UsageDetails | None = None
         for stream_usage in self._usage_by_stream.values():
             usage_details = add_usage_details(usage_details, stream_usage)
+        if usage_details is not None and "total_token_count" in usage_details:
+            usage_details["total_token_count"] = sum(
+                total
+                if (total := stream_usage.get("total_token_count")) is not None
+                else (stream_usage.get("input_token_count") or 0) + (stream_usage.get("output_token_count") or 0)
+                for stream_usage in self._usage_by_stream.values()
+            )
         return usage_details
 
     @property

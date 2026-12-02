@@ -1051,6 +1051,54 @@ async def test_output_item_tracker_scopes_replace_usage_to_its_stream() -> None:
     assert tracker.usage_details == {"input_token_count": 1070, "output_token_count": 107}
 
 
+@pytest.mark.parametrize("restored", [False, True])
+@pytest.mark.parametrize("explicit_first", [False, True])
+@pytest.mark.parametrize(
+    ("explicit_total", "other_total_fields", "expected_total"),
+    [(275, {}, 330), (275, {"total_token_count": None}, 330), (0, {}, 55), (300, {}, 355)],
+)
+async def test_output_item_tracker_combines_mixed_token_totals(
+    restored: bool,
+    explicit_first: bool,
+    explicit_total: int,
+    other_total_fields: UsageDetails,
+    expected_total: int,
+) -> None:
+    explicit: UsageDetails = {
+        "input_token_count": 250,
+        "output_token_count": 25,
+        "total_token_count": explicit_total,
+        "cache_read_input_token_count": 7,
+    }
+    implicit: UsageDetails = {"input_token_count": 50, "output_token_count": 5, **other_total_fields}
+    first, second = (explicit, implicit) if explicit_first else (implicit, explicit)
+    original = copy.deepcopy((first, second))
+    stream = ResponseEventStream(response_id="resp_mixed_totals")
+    stream.emit_created()
+    stream.emit_in_progress()
+    if restored:
+        _hosted_internal_metadata(stream)[_HOSTED_PROVIDER_USAGE_KEY] = first
+    tracker = _OutputItemTracker(stream)
+    updates = [(second, ("second",))] if restored else [(first, ("first",)), (second, ("second",))]
+    for usage_details, scope in updates:
+        update = AgentResponseUpdate(contents=[Content.from_usage(usage_details, merge_mode="replace")])
+        async for _ in tracker.handle_update(update, usage_scope=scope):
+            pass
+
+    expected: UsageDetails = {
+        "input_token_count": 300,
+        "output_token_count": 30,
+        "total_token_count": expected_total,
+        "cache_read_input_token_count": 7,
+    }
+    assert tracker.usage_details == expected
+    assert tracker.usage is not None
+    assert tracker.usage["total_tokens"] == expected_total
+    assert (first, second) == original
+    _hosted_internal_metadata(stream)[_HOSTED_PROVIDER_USAGE_KEY] = tracker.usage_details
+    assert _OutputItemTracker(stream).usage_details == expected
+
+
 async def test_item_to_message_marks_refusal_text() -> None:
     message = await _item_to_message(
         cast(
