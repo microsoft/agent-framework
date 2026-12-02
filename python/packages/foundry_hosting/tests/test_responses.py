@@ -77,6 +77,7 @@ from azure.ai.agentserver.responses.aio import ResponseEventStream
 from azure.ai.agentserver.responses.models import (
     CreateResponse,
     Item,
+    MCPApprovalResponse,
     Metadata,
     OutputItem,
     ResponseIncompleteReason,
@@ -2449,6 +2450,7 @@ class TestAgentSessionPersistence:
         else:
             failure = response.json()
         assert failure["status"] == "failed"
+        assert failure["error"]["code"] == "invalid_prompt"
         assert failure["error"]["message"] == "prompt must be a string"
 
     async def test_parser_approval_controls_are_removed_without_losing_metadata(self) -> None:
@@ -11191,6 +11193,48 @@ class TestFunctionApprovalRoundTrip:
         assert len(records) == _MAX_APPROVAL_DECISIONS
         assert records[0]["request_id"] == "old-51" and records[-1]["approval_request_id"] == wire_id
 
+    async def test_approval_decision_survives_snapshot_and_request_id_reuse(
+        self, approval_session: Callable[[Content], AgentSession]
+    ) -> None:
+        from agent_framework._tools import _store_pending_approval_requests
+
+        from agent_framework_foundry_hosting._responses_agent import (
+            _approval_decision_candidates,
+            _record_approval_decisions,
+            _stage_approval_decisions,
+        )
+
+        request = _make_function_approval_request_content(request_id="reused-native-id")
+        request.additional_properties[_NATIVE_APPROVAL_OCCURRENCE_KEY] = "first-occurrence"
+        session = approval_session(request)
+        response_id = "response-with-staged-decision"
+        wire_id = "mcpr_caller_facing_id"
+        decision = MCPApprovalResponse(type="mcp_approval_response", approval_request_id=wire_id, approve=True)
+        candidates = _approval_decision_candidates(
+            session,
+            [decision],
+            {wire_id: "reused-native-id"},
+            response_id=response_id,
+            approver_user_id="approver-1",
+        )
+        assert len(candidates) == 1
+        _stage_approval_decisions(session, candidates, response_id=response_id)
+
+        recovered = AgentSession.from_dict(session.to_dict())
+        replacement = _make_function_approval_request_content(request_id="reused-native-id")
+        replacement.additional_properties[_NATIVE_APPROVAL_OCCURRENCE_KEY] = "second-occurrence"
+        _store_pending_approval_requests(recovered, [replacement])
+        _record_approval_decisions(recovered, response_id=response_id)
+        _record_approval_decisions(recovered, candidates, response_id=response_id)
+
+        records = recovered.state[_APPROVAL_DECISIONS_KEY]
+        assert len(records) == 1
+        assert records[0]["request_id"] == "reused-native-id"
+        assert records[0]["occurrence_id"] == "first-occurrence"
+        assert records[0]["approval_request_id"] == wire_id
+        assert records[0]["approver_user_id"] == "approver-1"
+        assert records[0]["response_id"] == response_id
+
     @pytest.mark.parametrize("stream", [False, True])
     async def test_mcp_call_carries_caller_facing_approval_request_id(
         self, stream: bool, approval_session: Callable[[Content], AgentSession]
@@ -11221,14 +11265,13 @@ class TestFunctionApprovalRoundTrip:
                 contents = list(requests)
             else:
                 _store_pending_approval_requests(session, [])
-                contents = [
-                    content
-                    for call in resumed_calls
-                    for content in (
+                contents = []
+                for call in resumed_calls:
+                    assert call.call_id is not None
+                    contents.extend([
                         call,
                         Content.from_mcp_server_tool_result(call_id=call.call_id, output=[Content.from_text("ok")]),
-                    )
-                ]
+                    ])
 
             async def updates() -> AsyncIterator[AgentResponseUpdate]:
                 for content in contents:
@@ -11269,6 +11312,132 @@ class TestFunctionApprovalRoundTrip:
                     assert item.get("approval_request_id") == expected[item["id"]], item
         stored_calls = {item["id"] for item in snapshots[0]["output"] if item["type"] == "mcp_call"}
         assert stored_calls == set(expected)
+
+    async def test_provider_background_recovery_preserves_mcp_approval_request_id(
+        self,
+        approval_session: Callable[[Content], AgentSession],
+        tmp_path: Path,
+    ) -> None:
+        from agent_framework_foundry_hosting._responses_agent import (
+            _approval_decision_candidates,
+            _PreparedApprovalTurn,
+        )
+
+        native_id = "native-provider-approval"
+        wire_id = "mcpr_provider_background"
+        response_id = "provider-background-approval-response"
+
+        class CrashBeforeProviderOutputStore(SessionStore):
+            crashed = False
+
+            async def set(self, session_id: str, stored_session: AgentSession) -> None:
+                await super().set(session_id, AgentSession.from_dict(stored_session.to_dict()))
+                provider_state = stored_session.state.get("_foundry_provider_background", {})
+                if provider_state.get("outputs") and not self.crashed:
+                    self.crashed = True
+                    raise ResponseExitForRecovery
+
+        request_content = _make_function_approval_request_content(request_id=native_id)
+        request_content.additional_properties[_NATIVE_APPROVAL_OCCURRENCE_KEY] = "approval-occurrence"
+        session = approval_session(request_content)
+        store = CrashBeforeProviderOutputStore()
+        decision = MCPApprovalResponse(type="mcp_approval_response", approval_request_id=wire_id, approve=True)
+        candidates = _approval_decision_candidates(
+            session,
+            [decision],
+            {wire_id: native_id},
+            response_id=response_id,
+            approver_user_id="approver-1",
+        )
+        assert request_content.function_call is not None
+        approval_response = Content.from_function_approval_response(True, native_id, request_content.function_call)
+        prepared_turn = _PreparedApprovalTurn(
+            session=session,
+            session_storage=store,
+            input=([Message(role="user", contents=[approval_response])], [decision], None),
+            decisions=candidates,
+        )
+
+        mcp_call = Content.from_mcp_server_tool_call(
+            call_id="provider-call",
+            tool_name="delete_file",
+            server_name="my_server",
+            arguments='{"path": "/foo"}',
+            raw_representation={"approval_request_id": native_id},
+        )
+        first = AgentResponse(
+            messages=[
+                Message(
+                    role="assistant",
+                    contents=[
+                        mcp_call,
+                        Content.from_function_result("provider-call", result="ok"),
+                    ],
+                )
+            ],
+            continuation_token=OpenAIContinuationToken(response_id="private-provider-token"),
+        )
+        completed = AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("done")])])
+        agent = Agent(client=_ServiceStorageRecordingClient())
+        agent.create_session = MagicMock(return_value=session)
+        agent.run = AsyncMock(side_effect=[first, completed])
+        server = _make_server(
+            agent,
+            session_store=store,
+            history_source="inference_service",
+            background_source="inference_service",
+            resilient_background=True,
+            response_store=FileResponseStore(storage_dir=tmp_path),
+        )
+        with patch.object(
+            server,
+            "_preflight_approval_batch",
+            new=AsyncMock(side_effect=lambda _request, ctx, *_args: None if ctx.is_recovery else prepared_turn),
+        ):
+            request = CreateResponse(
+                input=[decision], previous_response_id="prior-response", store=True, background=True
+            )
+            context = ResponseContext(response_id=response_id, mode_flags=MagicMock())
+            snapshots: list[ResponseObject] = []
+            with (
+                patch.object(ResponseContext, "get_input_items", new=AsyncMock(return_value=[decision])),
+                patch("agent_framework_foundry_hosting._responses_agent.asyncio.sleep", new=AsyncMock()),
+            ):
+                handler = cast(
+                    AsyncGenerator[Any, None],
+                    server._handle_response(request, context, asyncio.Event()),
+                )
+                try:
+                    async for event in handler:
+                        if isinstance(event, ResponseCheckpointEvent):
+                            snapshots.append(cast(ResponseObject, copy.deepcopy(dict(event.response))))
+                except ResponseExitForRecovery:
+                    pass
+                finally:
+                    await handler.aclose()
+
+                recovered_context = ResponseContext(response_id=response_id, mode_flags=MagicMock())
+                recovered_context.is_recovery = True
+                if snapshots:
+                    recovered_context.persisted_response = snapshots[-1]
+                events = [event async for event in server._handle_response(request, recovered_context, asyncio.Event())]
+
+        terminal = events[-1]
+        assert isinstance(terminal, Mapping) and terminal["type"] == "response.completed", terminal
+        mcp_output = next(item for item in terminal["response"]["output"] if item["type"] == "mcp_call")
+        assert mcp_output["approval_request_id"] == wire_id
+        assert agent.run.await_count == 2
+        saved = await store.get(response_id)
+        assert saved is not None
+        serialized_outputs = saved.state["_foundry_provider_background"]["outputs"]
+        restored = AgentResponse.from_dict(serialized_outputs[0])
+        restored_call = next(
+            content
+            for message in restored.messages
+            for content in message.contents
+            if content.type == "mcp_server_tool_call"
+        )
+        assert restored_call.additional_properties["approval_request_id"] == native_id
 
     @pytest.mark.parametrize("stream", [False, True])
     async def test_session_save_failure_does_not_publish_resumable_approval(
@@ -12456,7 +12625,7 @@ class TestResponseFailedSurfacing:
 
 
 def _budget_exceeded_error(headers: Mapping[str, str] | None = None) -> ChatClientException:
-    response = httpx.Response(
+    response = _OPENAI_HTTPX.Response(
         429,
         headers={
             "X-MS-Budget-Cause": "budget_exceeded",
@@ -12467,7 +12636,7 @@ def _budget_exceeded_error(headers: Mapping[str, str] | None = None) -> ChatClie
         }
         if headers is None
         else headers,
-        request=httpx.Request("POST", "https://example.invalid/openai/v1/responses"),
+        request=_OPENAI_HTTPX.Request("POST", "https://example.invalid/openai/v1/responses"),
     )
     provider_error = APIStatusError("Budget exceeded for cost control secret", response=response, body=None)
     try:

@@ -140,6 +140,10 @@ class _PublicResponseFailure(Exception):
         self.public_message = public_message or str(error) or type(error).__name__
 
 
+class _InvalidPromptFailure(_PublicResponseFailure):
+    """Mark a caller-validation failure for the Responses invalid_prompt error code."""
+
+
 _COST_CONTROL_FAILURE_CODE = "budget_exceeded"
 _COST_CONTROL_FAILURE_MESSAGE = "The request was blocked because the budget was exceeded."
 # Only the headers that Foundry documents for a cost control block, excluding the cost control's
@@ -740,6 +744,19 @@ _RESERVED_RESPONSE_METADATA_KEY = "_internal_metadata"
 
 
 # region Active Builder State
+
+
+def _mcp_approval_request_id(content: Content) -> str | None:
+    """Return the explicit native approval reference carried by an MCP call."""
+    raw = content.raw_representation
+    native_id = (
+        cast(Mapping[str, Any], raw).get("approval_request_id")
+        if isinstance(raw, Mapping)
+        else getattr(raw, "approval_request_id", None)
+    )
+    if not isinstance(native_id, str) or not native_id:
+        native_id = content.additional_properties.get("approval_request_id")
+    return native_id if isinstance(native_id, str) and native_id else None
 
 
 class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
@@ -1455,14 +1472,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
 
     def _outbound_mcp_approval_id(self, content: Content) -> str | None:
         """Return the issued approval ID for a provider MCP call, only through its explicit approval reference."""
-        raw = content.raw_representation
-        native_id = (
-            cast(Mapping[str, Any], raw).get("approval_request_id")
-            if isinstance(raw, Mapping)
-            else getattr(raw, "approval_request_id", None)
-        )
-        if not isinstance(native_id, str) or not native_id:
-            native_id = content.additional_properties.get("approval_request_id")
+        native_id = _mcp_approval_request_id(content)
         return self._approval_wire_ids.get(native_id) if isinstance(native_id, str) and native_id else None
 
     def _with_mcp_approval_identity(
@@ -2314,7 +2324,7 @@ def _check_input_file_size(data_uri: str) -> None:
     # Four base64 characters carry three bytes, less the padding.
     size = len(encoded) * 3 // 4 - encoded[-2:].count("=") if separator else len(data_uri)
     if size >= _MAX_INPUT_FILE_BYTES:
-        raise _PublicResponseFailure(ValueError("Each input file must be under 50 MB."))
+        raise _InvalidPromptFailure(ValueError("Each input file must be under 50 MB."))
 
 
 def _convert_file_data(data_uri: str, filename: str | None = None) -> Content:

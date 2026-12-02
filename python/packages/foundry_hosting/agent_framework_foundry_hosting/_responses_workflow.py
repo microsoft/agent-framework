@@ -430,14 +430,10 @@ def _record_buffered_usage(tracker: _OutputItemTracker, buffered: Sequence[Workf
         if event.type not in ("output", "intermediate", "data"):
             continue
         data = event.data
-        if isinstance(data, (AgentResponse, ChatResponse)):
-            contents = [Content.from_usage(data.usage_details)] if data.usage_details else []
-        elif isinstance(data, (AgentResponseUpdate, ChatResponseUpdate)):
-            contents = list(data.contents)
-        elif isinstance(data, Content):
-            contents = [data]
-        else:
-            continue
+        contents = list(_projected_contents(event))
+        if isinstance(data, (AgentResponse, ChatResponse)) and data.usage_details:
+            contents = [content for content in contents if content.type != "usage"]
+            contents.append(Content.from_usage(data.usage_details))
         for content in contents:
             if content.type == "usage":
                 tracker.record_usage(content, usage_source=event.executor_id)
@@ -935,7 +931,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 message = _COST_CONTROL_FAILURE_MESSAGE
             if cost_control is not None:
                 code, metadata = cost_control
-            elif isinstance(exc, _WorkflowRequestError):
+            elif persisted_abort and isinstance(exc, (_WorkflowRequestError, InvalidHostedRequest)):
                 code, metadata = "invalid_prompt", None
             else:
                 code, metadata = "server_error", None

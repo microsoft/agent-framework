@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
 import httpx
+import httpx2
 import pytest
 from agent_framework import (
     Agent,
@@ -33,6 +34,7 @@ from agent_framework import (
     Workflow,
     WorkflowBuilder,
     WorkflowContext,
+    WorkflowEvent,
     handler,
     response_handler,
 )
@@ -47,6 +49,7 @@ from azure.ai.agentserver.responses import (
     ResponseExitForRecovery,
 )
 from azure.ai.agentserver.responses._id_generator import IdGenerator
+from azure.ai.agentserver.responses.aio import ResponseEventStream
 from azure.ai.agentserver.responses.models import CreateResponse
 from openai import APIStatusError
 from pydantic import BaseModel
@@ -54,13 +57,14 @@ from pydantic import BaseModel
 from agent_framework_foundry_hosting import (
     CheckpointStoreProvider,
     FoundryRequestScope,
+    InvalidHostedRequest,
     ResponsesHostServer,
     ResponsesRequest,
     ResponsesWorkflowHostServer,
     WorkflowTurn,
 )
-from agent_framework_foundry_hosting._responses_shared import _SignalledIterator
-from agent_framework_foundry_hosting._responses_workflow import _validate_reply_part
+from agent_framework_foundry_hosting._responses_shared import _OutputItemTracker, _SignalledIterator
+from agent_framework_foundry_hosting._responses_workflow import _record_buffered_usage, _validate_reply_part
 from agent_framework_foundry_hosting._shared import FoundryWorkflowBindingStore, HostedWorkflowRun
 
 from .web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
@@ -517,29 +521,67 @@ async def test_workflow_usage_keeps_each_agent_run_when_snapshots_replace() -> N
 
 
 class _UsageThenFail(Executor):
-    def __init__(self) -> None:
+    def __init__(self, output: Any) -> None:
         super().__init__("usage_then_fail")
+        self.output = output
 
     @handler
-    async def run(self, message: str, ctx: WorkflowContext[str, AgentResponseUpdate]) -> None:
-        await ctx.yield_output(
-            AgentResponseUpdate(
-                contents=[Content.from_usage({"input_token_count": 40, "output_token_count": 4})], role="assistant"
-            )
-        )
+    async def run(self, message: str, ctx: WorkflowContext[str, Any]) -> None:
+        await ctx.yield_output(self.output)
         raise RuntimeError("boom")
 
 
-async def test_workflow_failure_reports_usage_consumed_before_the_failure() -> None:
+@pytest.mark.parametrize(
+    "shape", ["message", "messages", "agent_response", "agent_response_usage", "chat_response_usage"]
+)
+async def test_workflow_failure_reports_usage_consumed_before_the_failure(shape: str) -> None:
+    usage: UsageDetails = {"input_token_count": 40, "output_token_count": 4}
+    usage_content = Content.from_usage(usage)
+    if shape == "message":
+        output: Any = Message(role="assistant", contents=[usage_content])
+    elif shape == "messages":
+        output = [Message(role="assistant", contents=[usage_content])]
+    elif shape == "agent_response":
+        output = AgentResponse(messages=[Message(role="assistant", contents=[usage_content])], usage_details=usage)
+    elif shape == "agent_response_usage":
+        output = AgentResponse(messages=[], usage_details=usage)
+    else:
+        output = ChatResponse(messages=[], usage_details=usage)
+
     response = await _post(
         _server(
-            lambda request: WorkflowBuilder(name="fail", start_executor=_UsageThenFail()).build(), parser=_parse_text
+            lambda request: WorkflowBuilder(name="fail", start_executor=_UsageThenFail(output)).build(),
+            parser=_parse_text,
         ),
         "go",
     )
 
     assert response["status"] == "failed", response
     assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (40, 4)
+
+
+def test_workflow_failure_does_not_count_executor_input_usage() -> None:
+    tracker = _OutputItemTracker(ResponseEventStream(response_id="response"))
+    response = AgentResponse(messages=[], usage_details={"input_token_count": 40})
+    _record_buffered_usage(tracker, [WorkflowEvent("executor_invoked", data=response, executor_id="executor")])
+    assert tracker.usage is None
+
+
+@pytest.mark.parametrize("abort_fails", [False, True])
+async def test_invalid_workflow_request_code_requires_persisted_abort(abort_fails: bool) -> None:
+    def parse_invalid(_request: ResponsesRequest) -> WorkflowTurn[str]:
+        raise InvalidHostedRequest("prompt must be a string")
+
+    server = _server(lambda request: _build(), parser=parse_invalid)
+    if abort_fails:
+        with patch.object(HostedWorkflowRun, "abort", new=AsyncMock(side_effect=RuntimeError("storage unavailable"))):
+            response = await _post(server, "bad")
+    else:
+        response = await _post(server, "bad")
+
+    assert response["status"] == "failed", response
+    expected_code = "server_error" if abort_fails else "invalid_prompt"
+    assert response["error"]["code"] == expected_code, response
 
 
 class _ReplaceUsageClient(BaseChatClient):
@@ -1026,10 +1068,10 @@ async def test_private_executor_error_never_reaches_wire_or_native_logs(caplog: 
 async def test_cost_control_budget_block_surfaces_code_and_metadata() -> None:
     provider_error = APIStatusError(
         "Budget exceeded for cost control private-policy",
-        response=httpx.Response(
+        response=httpx2.Response(
             429,
             headers={"x-ms-budget-cause": "budget_exceeded", "x-ms-applicable-policy-id": "private-policy"},
-            request=httpx.Request("POST", "https://example.invalid"),
+            request=httpx2.Request("POST", "https://example.invalid"),
         ),
         body=None,
     )

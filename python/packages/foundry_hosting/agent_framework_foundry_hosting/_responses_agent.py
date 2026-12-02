@@ -98,8 +98,10 @@ from ._responses_shared import (
     _create_response_event_stream,  # pyright: ignore[reportPrivateUsage]
     _encode_native_approval_id,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
+    _InvalidPromptFailure,  # pyright: ignore[reportPrivateUsage]
     _items_to_messages,  # pyright: ignore[reportPrivateUsage]
     _log_response_failure,  # pyright: ignore[reportPrivateUsage]
+    _mcp_approval_request_id,  # pyright: ignore[reportPrivateUsage]
     _native_approval_id,  # pyright: ignore[reportPrivateUsage]
     _output_items_to_messages,  # pyright: ignore[reportPrivateUsage]
     _OutputItemTracker,  # pyright: ignore[reportPrivateUsage]
@@ -143,6 +145,7 @@ _HOSTED_PARSED_INPUTS_KEY = "_foundry_parsed_responses_inputs"
 _HOSTED_REJECTED_HISTORY_IDS_KEY = "_foundry_rejected_responses_history_ids"
 _HOSTED_HISTORY_BOUNDARY_KEY = "_foundry_responses_history_boundary"
 _NATIVE_APPROVAL_CONTENT_TYPES = frozenset({"function_approval_request", "function_approval_response"})
+_PENDING_APPROVAL_DECISIONS_KEY = "_foundry_pending_approval_decisions"
 # The AgentServer protocol classifies every error response; a rejected request is the caller's error.
 _ERROR_SOURCE_HEADER = "x-platform-error-source"
 # Besides user messages, default input may only answer a request this host issued. Approval controls are
@@ -185,7 +188,7 @@ class _PreparedApprovalTurn:
     session: AgentSession
     session_storage: SessionStore
     input: tuple[list[Message], Sequence[Item], list[Message] | None]
-    # Candidate decision records for the replies in this turn, recorded once the agent consumes them.
+    # Candidate decision records for the replies in this turn.
     decisions: tuple[dict[str, Any], ...] = ()
 
 
@@ -625,26 +628,36 @@ def _store_approval_aliases(session: AgentSession, aliases: Mapping[str, Mapping
 
 
 def _approval_decision_candidates(
-    session: AgentSession, decisions: Sequence[Item], approval_ids: Mapping[str, str]
+    session: AgentSession,
+    decisions: Sequence[Item],
+    approval_ids: Mapping[str, str],
+    *,
+    response_id: str,
+    approver_user_id: str | None,
 ) -> tuple[dict[str, Any], ...]:
     """Describe exactly what each approval reply decides, before the agent consumes it."""
     pending_requests = _load_pending_approval_requests(session)
+    issued = _issued_approval_occurrences(session)
     candidates: list[dict[str, Any]] = []
     for decision in decisions:
         item = cast(Mapping[str, Any], decision)
         wire_id = cast(str, item["approval_request_id"])
         request_id = approval_ids.get(wire_id)
+        occurrence_id = issued.get(request_id) if request_id is not None else None
         pending_request = pending_requests.get(request_id) if request_id is not None else None
         function_call = pending_request.function_call if pending_request is not None else None
-        if request_id is None or function_call is None:
+        if request_id is None or occurrence_id is None or function_call is None:
             continue
         record: dict[str, Any] = {
             "approval_request_id": wire_id,
             "request_id": request_id,
+            "occurrence_id": occurrence_id,
             "call_id": function_call.call_id,
             "name": function_call.name,
             "arguments_sha256": _arguments_sha256(function_call.arguments),
             "approved": item["approve"],
+            "approver_user_id": approver_user_id,
+            "response_id": response_id,
         }
         if function_call.server_name:
             record["server_label"] = function_call.server_name
@@ -655,38 +668,139 @@ def _approval_decision_candidates(
     return tuple(candidates)
 
 
-def _record_approval_decisions(
+def _approval_decision_occurrence(record: Mapping[str, Any]) -> tuple[str, str]:
+    request_id = record.get("request_id")
+    occurrence_id = record.get("occurrence_id")
+    if not isinstance(request_id, str) or not isinstance(occurrence_id, str):
+        raise RuntimeError("The stored pending approval decision record is invalid.")
+    return request_id, occurrence_id
+
+
+def _stage_approval_decisions(
     session: AgentSession, candidates: Sequence[Mapping[str, Any]], *, response_id: str
+) -> None:
+    if not candidates:
+        return
+    raw_staged = session.state.get(_PENDING_APPROVAL_DECISIONS_KEY)
+    if raw_staged is not None and not isinstance(raw_staged, Mapping):
+        raise RuntimeError("The stored pending approval decision state is invalid.")
+    staged: dict[str, Any] = dict(cast(Mapping[str, Any], raw_staged)) if isinstance(raw_staged, Mapping) else {}
+    existing = staged.get(response_id, [])
+    if not isinstance(existing, list):
+        raise RuntimeError("The stored pending approval decision batch is invalid.")
+    existing_items = cast(list[Any], existing)
+    if any(not isinstance(item, Mapping) for item in existing_items):
+        raise RuntimeError("The stored pending approval decision batch is invalid.")
+    existing_candidates = cast(list[Mapping[str, Any]], existing_items)
+    candidates_by_occurrence: dict[str, dict[str, Any]] = {
+        _approval_decision_occurrence(item)[1]: dict(item) for item in existing_candidates
+    }
+    candidates_by_occurrence.update({_approval_decision_occurrence(item)[1]: dict(item) for item in candidates})
+    staged[response_id] = list(candidates_by_occurrence.values())
+    session.state[_PENDING_APPROVAL_DECISIONS_KEY] = staged
+
+
+def _drop_staged_approval_decisions(session: AgentSession, *, response_id: str) -> None:
+    raw_staged = session.state.get(_PENDING_APPROVAL_DECISIONS_KEY)
+    if raw_staged is None:
+        return
+    if not isinstance(raw_staged, Mapping):
+        raise RuntimeError("The stored pending approval decision state is invalid.")
+    staged = dict(cast(Mapping[str, Any], raw_staged))
+    staged.pop(response_id, None)
+    if staged:
+        session.state[_PENDING_APPROVAL_DECISIONS_KEY] = staged
+    else:
+        session.state.pop(_PENDING_APPROVAL_DECISIONS_KEY, None)
+
+
+def _record_approval_decisions(
+    session: AgentSession,
+    candidates: Sequence[Mapping[str, Any]] = (),
+    *,
+    response_id: str,
+    finalize: bool = False,
 ) -> None:
     """Append decision records for consumed approvals to the session's private, bounded decision log.
 
-    The approver identity comes only from the authenticated platform request context, never from run state.
+    Staged records include the authenticated approver identity and survive provider-background recovery.
     """
-    pending_ids = _load_pending_approval_ids(session)
-    consumed = [candidate for candidate in candidates if candidate["request_id"] not in pending_ids]
-    if not consumed:
-        return
-    approver_user_id = get_request_context().user_id
-    decided_at = datetime.now(timezone.utc).isoformat()
+    _stage_approval_decisions(session, candidates, response_id=response_id)
+    raw_staged = session.state.get(_PENDING_APPROVAL_DECISIONS_KEY)
+    staged_by_response: Mapping[str, Any] = (
+        cast(Mapping[str, Any], raw_staged) if isinstance(raw_staged, Mapping) else {}
+    )
+    raw_candidates = staged_by_response.get(response_id, [])
+    if not isinstance(raw_candidates, list):
+        raise RuntimeError("The stored pending approval decision batch is invalid.")
+    staged_items = cast(list[Any], raw_candidates)
+    if any(not isinstance(item, Mapping) for item in staged_items):
+        raise RuntimeError("The stored pending approval decision batch is invalid.")
+    staged = cast(list[Mapping[str, Any]], staged_items)
+    issued = _issued_approval_occurrences(session)
+    consumed: list[Mapping[str, Any]] = []
+    remaining: list[dict[str, Any]] = []
+    for item in staged:
+        request_id, occurrence_id = _approval_decision_occurrence(item)
+        if issued.get(request_id) != occurrence_id:
+            consumed.append(item)
+        elif not finalize:
+            remaining.append(dict(item))
     raw_records = session.state.get(_APPROVAL_DECISIONS_KEY)
     records = list(cast(list[Any], raw_records)) if isinstance(raw_records, list) else []
-    records.extend(
-        {**candidate, "approver_user_id": approver_user_id, "response_id": response_id, "decided_at": decided_at}
-        for candidate in consumed
-    )
-    session.state[_APPROVAL_DECISIONS_KEY] = records[-_MAX_APPROVAL_DECISIONS:]
+    existing_keys: set[tuple[Any, Any, Any]] = set()
+    for raw_record in records:
+        if isinstance(raw_record, Mapping):
+            record = cast(Mapping[str, Any], raw_record)
+            existing_keys.add((record.get("response_id"), record.get("request_id"), record.get("occurrence_id")))
+    decided_at = datetime.now(timezone.utc).isoformat()
+    for candidate in consumed:
+        record_key = (response_id, candidate.get("request_id"), candidate.get("occurrence_id"))
+        if record_key in existing_keys:
+            continue
+        records.append({**candidate, "decided_at": decided_at})
+        existing_keys.add(record_key)
+    if records:
+        session.state[_APPROVAL_DECISIONS_KEY] = records[-_MAX_APPROVAL_DECISIONS:]
+    if remaining:
+        staged = dict(cast(Mapping[str, Any], raw_staged))
+        staged[response_id] = remaining
+        session.state[_PENDING_APPROVAL_DECISIONS_KEY] = staged
+    else:
+        _drop_staged_approval_decisions(session, response_id=response_id)
 
 
-def _outbound_approval_ids(session: AgentSession, candidates: Sequence[Mapping[str, Any]]) -> dict[str, str]:
-    """Map native approval request IDs to the caller-facing approval IDs that the caller answered."""
+def _outbound_approval_ids(
+    session: AgentSession, candidates: Sequence[Mapping[str, Any]], *, response_id: str
+) -> dict[str, str]:
+    """Map this response's approval references, including decisions restored from session state."""
     outbound: dict[str, str] = {}
     raw_records = session.state.get(_APPROVAL_DECISIONS_KEY)
-    for record in [*(cast(list[Any], raw_records) if isinstance(raw_records, list) else []), *candidates]:
-        if isinstance(record, Mapping):
-            request_id = cast(Mapping[str, Any], record).get("request_id")
-            wire_id = cast(Mapping[str, Any], record).get("approval_request_id")
-            if isinstance(request_id, str) and isinstance(wire_id, str):
-                outbound[request_id] = wire_id
+    records: list[Mapping[str, Any]] = (
+        [cast(Mapping[str, Any], record) for record in cast(list[Any], raw_records) if isinstance(record, Mapping)]
+        if isinstance(raw_records, list)
+        else []
+    )
+    raw_staged = session.state.get(_PENDING_APPROVAL_DECISIONS_KEY)
+    if raw_staged is not None and not isinstance(raw_staged, Mapping):
+        raise RuntimeError("The stored pending approval decision state is invalid.")
+    staged_by_response: Mapping[str, Any] = (
+        cast(Mapping[str, Any], raw_staged) if isinstance(raw_staged, Mapping) else {}
+    )
+    raw_staged_candidates = staged_by_response.get(response_id, [])
+    if not isinstance(raw_staged_candidates, list):
+        raise RuntimeError("The stored pending approval decision batch is invalid.")
+    raw_staged_items = cast(list[Any], raw_staged_candidates)
+    if any(not isinstance(record, Mapping) for record in raw_staged_items):
+        raise RuntimeError("The stored pending approval decision batch is invalid.")
+    staged_candidates = cast(list[Mapping[str, Any]], raw_staged_items)
+    for record in (*records, *staged_candidates, *candidates):
+        if record.get("response_id") != response_id:
+            continue
+        request_id = record.get("request_id")
+        wire_id = record.get("approval_request_id")
+        if isinstance(request_id, str) and isinstance(wire_id, str):
+            outbound[request_id] = wire_id
     return outbound
 
 
@@ -1150,7 +1264,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             try:
                 apply_extra_fields_policy(self._extra_fields, response_extra_fields(request), protocol="Responses")
             except (TypeError, ValueError) as exc:
-                raise _PublicResponseFailure(exc) from None
+                raise _InvalidPromptFailure(exc) from None
             return None
 
         if hosted_request is None:
@@ -1158,11 +1272,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         try:
             turn = await parse_agent_turn(self._parse_input, hosted_request)
         except InvalidHostedRequest as exc:
-            raise _PublicResponseFailure(exc) from None
+            raise _InvalidPromptFailure(exc) from None
         except _InputParserFailure:
             raise
         except (TypeError, ValueError) as exc:
-            raise _PublicResponseFailure(exc) from None
+            raise _InvalidPromptFailure(exc) from None
         try:
             for name in ("stream", "background"):
                 requested = request.get(name) is True
@@ -1244,7 +1358,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                         raise RuntimeError("An agent factory requires a prepared ResponsesRequest.")
                     agent = await resolve_agent(self._agent_source, hosted_request)
             except InvalidHostedRequest as exc:
-                raise _PublicResponseFailure(exc) from None
+                raise _InvalidPromptFailure(exc) from None
             try:
                 configuration = self._configuration or _validate_agent_configuration(
                     agent, self._history_source, self._host_options, background_source=self._background_source
@@ -1520,11 +1634,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         if any(not isinstance(wire_id, str) or not wire_id for wire_id in wire_ids) or any(
             type(item["approve"]) is not bool for item in decisions
         ):
-            raise _PublicResponseFailure(ValueError("An approval reply requires its exact ID and a boolean decision."))
+            raise _InvalidPromptFailure(ValueError("An approval reply requires its exact ID and a boolean decision."))
         if len(set(wire_ids)) != len(wire_ids):
-            raise _PublicResponseFailure(ValueError("Duplicate approval replies are not allowed."))
+            raise _InvalidPromptFailure(ValueError("Duplicate approval replies are not allowed."))
         if any(item["type"] == "message" and item.get("role") == "user" for item in input_items):
-            raise _PublicResponseFailure(ValueError("Pending approval replies cannot be mixed with new input."))
+            raise _InvalidPromptFailure(ValueError("Pending approval replies cannot be mixed with new input."))
 
         parsed_messages = None if turn is None else normalize_messages(turn.messages)
         if parsed_messages is not None and any(
@@ -1535,9 +1649,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             )
             for message in parsed_messages
         ):
-            raise _PublicResponseFailure(ValueError("Pending approval replies cannot be mixed with new input."))
+            raise _InvalidPromptFailure(ValueError("Pending approval replies cannot be mixed with new input."))
         if request.get("store") is False:
-            raise _PublicResponseFailure(ValueError("Approval continuation requires store=true."))
+            raise _InvalidPromptFailure(ValueError("Approval continuation requires store=true."))
 
         session_storage = self._session_storage_provider.get_store(
             config=self.config, platform_context=get_request_context()
@@ -1545,7 +1659,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         session_id = context.conversation_id or request.get("previous_response_id")
         session = await session_storage.get(session_id) if session_id is not None else None
         if session is None:
-            raise _PublicResponseFailure(ValueError(f"No native pending approval matches {wire_ids[0]!r}."))
+            raise _InvalidPromptFailure(ValueError(f"No native pending approval matches {wire_ids[0]!r}."))
         if context.conversation_id is not None:
             _reject_busy_conversation(session)
 
@@ -1565,16 +1679,22 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             if content.type == "function_approval_response"
         ]
         if len(set(reply_ids)) != len(reply_ids):
-            raise _PublicResponseFailure(ValueError("Duplicate approval replies are not allowed."))
+            raise _InvalidPromptFailure(ValueError("Duplicate approval replies are not allowed."))
         if set(reply_ids) != set(_issued_approval_occurrences(session)):
-            raise _PublicResponseFailure(
+            raise _InvalidPromptFailure(
                 ValueError("Answer exactly the complete pending approval request batch that was issued.")
             )
         return _PreparedApprovalTurn(
             session=session,
             session_storage=session_storage,
             input=loaded_input,
-            decisions=_approval_decision_candidates(session, decisions, approval_ids),
+            decisions=_approval_decision_candidates(
+                session,
+                decisions,
+                approval_ids,
+                response_id=context.response_id,
+                approver_user_id=get_request_context().user_id,
+            ),
         )
 
     async def _load_request_input(
@@ -1598,7 +1718,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             try:
                 _validate_default_input_items(input_items)
             except ValueError as exc:
-                raise _PublicResponseFailure(exc) from None
+                raise _InvalidPromptFailure(exc) from None
         resolved_session = await session if inspect.isawaitable(session) else session
         uses_agent_server_history = (
             configuration.agent_server_history if configuration is not None else self._uses_agent_server_history
@@ -1615,12 +1735,15 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             # Use the SDK's scoped exact-item lookup rather than capped model history.
             provider = context._provider  # pyright: ignore[reportPrivateUsage]
             if provider is None or resolved_session is None:
-                raise _PublicResponseFailure(ValueError("Approval continuation requires a stored native session."))
+                raise _InvalidPromptFailure(ValueError("Approval continuation requires a stored native session."))
             stored_items = await provider.get_items(wire_ids, context=context.platform_context)
             for wire_id, item in zip(wire_ids, stored_items, strict=True):
                 if item is None or item["type"] != "mcp_approval_request" or item["id"] != wire_id:
-                    raise _PublicResponseFailure(ValueError(f"No native pending approval matches {wire_id!r}."))
-                approval_ids[wire_id] = _native_approval_id(cast(Mapping[str, Any], item), session=resolved_session)
+                    raise _InvalidPromptFailure(ValueError(f"No native pending approval matches {wire_id!r}."))
+                try:
+                    approval_ids[wire_id] = _native_approval_id(cast(Mapping[str, Any], item), session=resolved_session)
+                except _PublicResponseFailure as exc:
+                    raise _InvalidPromptFailure(exc.error, exc.public_message) from None
         original_messages = _items_to_messages(
             input_items
             if input_messages is None
@@ -1777,6 +1900,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             raise RuntimeError("A non-resumable agent cannot be replayed after a process crash.")
 
         stored = request.get("store") is not False
+        approval_decisions = () if approval_turn is None else approval_turn.decisions
 
         request_messages_task: asyncio.Task[list[Message]] | None = None
         conversation_already_committed = False
@@ -1900,7 +2024,10 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 )
             session_ready.set_result(session)
             approval_decisions = () if approval_turn is None else approval_turn.decisions
-            tracker.set_approval_wire_ids(_outbound_approval_ids(session, approval_decisions))
+            _stage_approval_decisions(session, approval_decisions, response_id=context.response_id)
+            tracker.set_approval_wire_ids(
+                _outbound_approval_ids(session, approval_decisions, response_id=context.response_id)
+            )
             provider_state = session.state.get(_HOSTED_PROVIDER_STATE_KEY)
             if context.conversation_id is not None:
                 if context.is_recovery and provider_background:
@@ -2296,8 +2423,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 if stored and session_storage is not None and not stored_output_violation and final_provider_state:
                     if context.conversation_id is not None:
                         session.state[_HOSTED_SOURCE_CONVERSATION_KEY] = context.conversation_id
-                    if approval_turn is not None:
-                        _record_approval_decisions(session, approval_turn.decisions, response_id=context.response_id)
+                    _record_approval_decisions(
+                        session,
+                        approval_decisions,
+                        response_id=context.response_id,
+                        finalize=True,
+                    )
                     aliases = _approval_aliases(session)
                     if aliases is not None:
                         _store_approval_aliases(session, aliases)
@@ -2378,10 +2509,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             options: ChatOptions[Any], *, input_messages: list[Message] | None, phase: Literal["submit", "poll"]
         ) -> AgentResponse[Any]:
             try:
-                return await agent.run(input_messages, session=session, options=options)
+                response = await agent.run(input_messages, session=session, options=options)
             except Exception as exc:
                 logger.warning("Inner provider background %s failed (%s).", phase, type(exc).__name__)
-            raise RuntimeError(f"Inner provider background {phase} failed; inspect the host logs.")
+                raise RuntimeError(f"Inner provider background {phase} failed; inspect the host logs.") from exc
+            _record_approval_decisions(session, response_id=context.response_id)
+            return response
 
         async def save_private_state() -> None:
             try:
@@ -2414,9 +2547,34 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                         break
                 else:
                     return
+            serialized_messages: list[Message] = []
+            for message in messages:
+                contents: list[Content] = []
+                changed = False
+                for content in message.contents:
+                    native_approval_id = (
+                        _mcp_approval_request_id(content) if content.type == "mcp_server_tool_call" else None
+                    )
+                    if (
+                        native_approval_id is not None
+                        and content.additional_properties.get("approval_request_id") != native_approval_id
+                    ):
+                        content = copy(content)
+                        content.additional_properties = {
+                            **content.additional_properties,
+                            "approval_request_id": native_approval_id,
+                        }
+                        changed = True
+                    contents.append(content)
+                if changed:
+                    message = copy(message)
+                    message.contents = contents
+                    if isinstance(message, LabeledMessage):
+                        message.content = contents
+                serialized_messages.append(message)
             outputs.append(
                 AgentResponse(
-                    messages=messages,
+                    messages=serialized_messages,
                     usage_details=response.usage_details,
                     finish_reason=FinishReason(response.finish_reason) if response.finish_reason is not None else None,
                 ).to_dict()
@@ -2586,7 +2744,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         cost_control = _cost_control_failure(ex)
         if cost_control is not None:
             code, metadata = cost_control
-        elif isinstance(ex, _PublicResponseFailure):
+        elif isinstance(ex, _InvalidPromptFailure):
             code, metadata = "invalid_prompt", None
         else:
             code, metadata = "server_error", None
