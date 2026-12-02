@@ -134,7 +134,9 @@ jobs:
         run: |
           export SOLUTIONS=$(find ./dotnet/ -type f -name "*.slnx" | tr '\n' ' ')
           for solution in $SOLUTIONS; do
-            dotnet build $solution -c ${{ matrix.configuration }} --warnaserror
+            # Skip Copilot CLI binary downloads in compile-only CI builds (the binary is never executed here,
+            # and MSBuild DownloadFile has zero retries against transient GitHub Releases HTTP 618 errors).
+            dotnet build $solution -c ${{ matrix.configuration }} -p:CopilotSkipCliDownload=true --warnaserror
           done
       - name: Package install check
         shell: bash
@@ -368,7 +370,9 @@ jobs:
 
       - name: Build src and tests
         shell: bash
-        run: dotnet build dotnet/filtered.slnx -c ${{ matrix.configuration }} -f ${{ matrix.targetFramework }} --warnaserror
+        # Unit tests do not launch the Copilot CLI, and dotnet-integration-test in this workflow
+        # does not supply GITHUB_TOKEN (live Copilot integration tests run in dotnet-integration-tests.yml).
+        run: dotnet build dotnet/filtered.slnx -c ${{ matrix.configuration }} -f ${{ matrix.targetFramework }} -p:CopilotSkipCliDownload=true --warnaserror
 
       - name: Generate test-type filtered solutions
         shell: pwsh

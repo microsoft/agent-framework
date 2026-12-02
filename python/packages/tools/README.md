@@ -81,6 +81,15 @@ Defenses (in priority order):
   neither approval nor command filters isolate the shell. See
   `tests/test_security.py` for the documented residual risk surface.
 
+`workdir` and the per-call working-directory reset are **not** defenses.
+`workdir` is only where commands start. By default, each persistent-mode
+command is moved back to `workdir` before it runs, so a `cd` in one call does
+not carry over to the next; pass `disable_workdir_reset_on_each_call=True` to
+turn this off. The reset only happens when `workdir` is set explicitly.
+Neither restricts file access: a
+command can still change directory or use absolute paths to read and write
+anywhere the agent process can.
+
 Command-text filtering with `ShellPolicy` and required human approval:
 
 > [!WARNING]

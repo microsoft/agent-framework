@@ -249,11 +249,15 @@ def _build_research_agent(client: FoundryChatClient) -> Any:
 
 # <shell>
 def _build_shell() -> LocalShellTool:
-    """Build a sandboxed shell confined to the trade-confirmation vault."""
+    """Build a local shell that starts each command in the trade-confirmation vault.
+
+    The shell is not sandboxed: a command can still reach files outside the vault (for example
+    with ``cd ..`` or an absolute path). Each command needs approval, which is the actual check.
+    For hard isolation use DockerShellTool.
+    """
     return LocalShellTool(
         mode="persistent",
         workdir=str(_VAULT_DIR),
-        confine_workdir=True,
         policy=ShellPolicy(
             denylist=[
                 r"\brm\s+-rf\b",
@@ -359,7 +363,7 @@ async def build_claw_agent(
         # outside the deployed package on a hosted container, where shell is off.
         _VAULT_DIR.mkdir(parents=True, exist_ok=True)
         shell = _build_shell()
-        logger.info("Shell enabled (confined to the confirmations vault).")
+        logger.info("Shell enabled (commands start in the confirmations vault and require approval).")
     else:
         shell = None
         logger.info("Shell disabled.")

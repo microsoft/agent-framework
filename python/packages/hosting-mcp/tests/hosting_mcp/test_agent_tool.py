@@ -20,8 +20,7 @@ from agent_framework import (
     Message,
     ResponseStream,
 )
-from agent_framework_hosting import AgentState
-from jsonschema import SchemaError
+from agent_framework_hosting import AgentState, scoped_session_key
 from mcp import Client, MCPError, types
 from mcp.server import Server, ServerRequestContext
 from pytest import raises
@@ -244,13 +243,88 @@ async def test_agent_tool_rejects_invalid_runtime_session_id(arguments: dict[str
     assert not client.calls
 
 
-async def test_agent_tool_propagates_agent_execution_failure() -> None:
+async def test_agent_tool_scopes_sessions_by_owner() -> None:
+    client = RecordingClient()
+    agent = Agent(client=client, name="agent", context_providers=[InMemoryHistoryProvider()])
+    state = AgentState(agent)
+    tool: AgentMCPTool[Any] = AgentMCPTool(
+        state, parameters={"session_id": {"type": "string"}}, session_id_parameter="session_id"
+    )
+
+    await tool.call_tool("agent", {"task": "a-first", "session_id": "shared"}, session_owner="user-a")
+    await tool.call_tool("agent", {"task": "b-first", "session_id": "shared"}, session_owner="user-b")
+    await tool.call_tool("agent", {"task": "a-second", "session_id": "shared"}, session_owner="user-a")
+
+    assert client.calls == [
+        ["a-first"],
+        ["b-first"],
+        ["a-first", "response: a-first", "a-second"],
+    ]
+    assert await state.session_store.get("shared") is None
+    assert await state.session_store.get(scoped_session_key("user-a", "shared")) is not None
+
+
+async def test_agent_tool_rejects_empty_session_owner() -> None:
+    tool: AgentMCPTool[Any] = AgentMCPTool(Agent(client=RecordingClient(), name="agent"))
+
+    with raises(ValueError, match="session_owner"):
+        await tool.call_tool("agent", {"task": "hello"}, session_owner="")
+
+
+async def test_agent_tool_reports_invalid_arguments_without_input_values() -> None:
+    tool: AgentMCPTool[Any] = AgentMCPTool(
+        Agent(client=RecordingClient(), name="agent"), chat_option_parameters=_CHAT_OPTION_PARAMETERS
+    )
+
+    with raises(MCPError) as exc_info:
+        await tool.call_tool("agent", {"task": "hello", "max_tokens": 9999})
+
+    assert exc_info.value.code == types.INVALID_PARAMS
+    assert "$.max_tokens" in str(exc_info.value)
+    assert "maximum" in str(exc_info.value)
+    assert "9999" not in str(exc_info.value)
+
+
+async def test_agent_tool_returns_generic_error_result_on_execution_failure(caplog: pytest.LogCaptureFixture) -> None:
+    agent = Agent(client=RecordingClient(), name="agent")
+    tool: AgentMCPTool[Any] = AgentMCPTool(agent)
+
+    with patch.object(agent, "run", AsyncMock(side_effect=RuntimeError("secret endpoint https://internal"))):
+        result = await tool.call_tool("agent", {"task": "hello"})
+
+    assert result.is_error
+    assert result.content == [types.TextContent(type="text", text="Error executing tool agent")]
+    assert "error_type=RuntimeError" in caplog.text
+    assert "secret endpoint" not in caplog.text
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_agent_tool_returns_generic_error_result_when_target_factory_fails(
+    is_async: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    def failing_factory() -> Agent:
+        raise RuntimeError("secret endpoint https://internal")
+
+    async def failing_async_factory() -> Agent:
+        raise RuntimeError("secret endpoint https://internal")
+
+    state: AgentState[Agent] = AgentState(failing_async_factory if is_async else failing_factory)
+    tool: AgentMCPTool[Any] = AgentMCPTool(state, name="agent")
+
+    result = await tool.call_tool("agent", {"task": "hello"})
+
+    assert result.is_error
+    assert result.content == [types.TextContent(type="text", text="Error executing tool agent")]
+    assert "secret endpoint" not in caplog.text
+
+
+async def test_agent_tool_propagates_mcp_errors_from_execution() -> None:
     agent = Agent(client=RecordingClient(), name="agent")
     tool: AgentMCPTool[Any] = AgentMCPTool(agent)
 
     with (
-        patch.object(agent, "run", AsyncMock(side_effect=RuntimeError("agent execution failed"))),
-        raises(RuntimeError, match="agent execution failed"),
+        patch.object(agent, "run", AsyncMock(side_effect=MCPError(types.INTERNAL_ERROR, "app-defined error"))),
+        raises(MCPError, match="app-defined error"),
     ):
         await tool.call_tool("agent", {"task": "hello"})
 
@@ -444,7 +518,9 @@ async def test_agent_tool_accepts_mapping_arguments(argument_name: str) -> None:
     assert client.calls == [["hello"]]
 
 
-async def test_agent_tool_propagates_invalid_schema_configuration() -> None:
+async def test_agent_tool_reports_invalid_schema_configuration_as_error_result(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     client = RecordingClient()
     agent = Agent(client=client, name="agent")
     tool: AgentMCPTool[Any] = AgentMCPTool(
@@ -452,7 +528,8 @@ async def test_agent_tool_propagates_invalid_schema_configuration() -> None:
         chat_option_parameters={"max_tokens": {"type": "unsupported"}},
     )
 
-    with raises(SchemaError):
-        await tool.call_tool("agent", {"task": "hello", "max_tokens": 1})
+    result = await tool.call_tool("agent", {"task": "hello", "max_tokens": 1})
 
+    assert result.is_error
+    assert "error_type=SchemaError" in caplog.text
     assert not client.calls

@@ -5,6 +5,7 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
 using Microsoft.Agents.AI.Workflows.Declarative.PowerFx;
 using Microsoft.Agents.ObjectModel;
@@ -83,6 +84,106 @@ public class WorkflowExpressionEngineTests : RecalcEngineTest
         // Assert
         Assert.Contains(Value, exception.Message, StringComparison.Ordinal);
     }
+
+    #region Expression Length Tests
+
+    [Fact]
+    public void ValueExpressionGetValueForExpressionOverMaximumLengthThrows()
+    {
+        // Arrange
+        const string Expression = "1 + 1 + 1 + 1 + 1 + 1";
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: Expression.Length - 1));
+
+        // Act & Assert
+        Assert.Throws<DeclarativeActionException>(() => state.Evaluator.GetValue(ValueExpression.Expression(Expression)));
+    }
+
+    [Fact]
+    public void TemplateFormatForExpressionOverMaximumLengthThrows()
+    {
+        // Arrange
+        const string Expression = "1 + 1 + 1 + 1 + 1 + 1";
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: Expression.Length - 1));
+
+        // Act & Assert
+        Assert.Throws<DeclarativeActionException>(() => state.Evaluator.Format(TemplateLine.Parse($"{{{Expression}}}")));
+    }
+
+    [Fact]
+    public void ValueExpressionGetValueForExpressionAtMaximumLengthEvaluates()
+    {
+        // Arrange
+        const string Expression = "1 + 1 + 1 + 1 + 1 + 1";
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: Expression.Length));
+
+        // Act
+        EvaluationResult<DataValue> result = state.Evaluator.GetValue(ValueExpression.Expression(Expression));
+
+        // Assert
+        Assert.Equal(NumberDataValue.Create(6), result.Value);
+    }
+
+    [Fact]
+    public void ValueExpressionGetValueForExpressionOverMaximumDepthThrows()
+    {
+        // Arrange
+        string expression = string.Join("+", Enumerable.Repeat("1", 501));
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: 10000));
+
+        // Act & Assert
+        Assert.Throws<DeclarativeActionException>(() => state.Evaluator.GetValue(ValueExpression.Expression(expression)));
+    }
+
+    [Fact]
+    public void ValueExpressionGetValueForExpressionAtMaximumDepthEvaluates()
+    {
+        // Arrange
+        string expression = string.Join("+", Enumerable.Repeat("1", 500));
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: 10000));
+
+        // Act
+        EvaluationResult<DataValue> result = state.Evaluator.GetValue(ValueExpression.Expression(expression));
+
+        // Assert
+        Assert.Equal(NumberDataValue.Create(500), result.Value);
+    }
+
+    [Fact]
+    public void ValidateForVariableReferenceOverMaximumLengthThrows()
+    {
+        // Arrange
+        ValueExpression expression = ValueExpression.Variable(PropertyPath.TopicVariable(Variables.StringValue));
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: Variables.StringValue.Length));
+
+        // Act & Assert
+        Assert.Throws<DeclarativeActionException>(() => state.Evaluator.Validate(expression));
+    }
+
+    [Fact]
+    public void ValueExpressionGetValueForNestedGroupsOverParserLimitThrows()
+    {
+        // Arrange
+        string expression = $"{new string('(', 60)}1{new string(')', 60)}";
+
+        // Act & Assert
+        Assert.Throws<InvalidOperationException>(() => this.State.Evaluator.GetValue(ValueExpression.Expression(expression)));
+    }
+
+    [Fact]
+    public void ValueExpressionGetValueForWideExpressionEvaluates()
+    {
+        // Arrange
+        string expression = $"Max({string.Join(",", Enumerable.Repeat("1", 1000))})";
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: 10000));
+
+        // Act
+        EvaluationResult<DataValue> result = state.Evaluator.GetValue(ValueExpression.Expression(expression));
+
+        // Assert
+        Assert.Equal(NumberDataValue.Create(1), result.Value);
+    }
+
+    #endregion
 
     #region BoolExpression Tests
 
