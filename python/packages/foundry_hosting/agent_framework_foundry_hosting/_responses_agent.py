@@ -79,7 +79,6 @@ from starlette.routing import Route
 from ._feature_usage import FeatureIndex
 from ._responses_shared import (
     _APPROVAL_DECISIONS_KEY,  # pyright: ignore[reportPrivateUsage]
-    _COST_CONTROL_FAILURE_MESSAGE,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_CONVERSATION_CLAIM_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_CONVERSATION_COMMITTED_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_PROVIDER_OUTPUT_COUNT_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -94,7 +93,6 @@ from ._responses_shared import (
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _await_before_signal,  # pyright: ignore[reportPrivateUsage]
     _check_input_file_size,  # pyright: ignore[reportPrivateUsage]
-    _cost_control_failure,  # pyright: ignore[reportPrivateUsage]
     _create_response_event_stream,  # pyright: ignore[reportPrivateUsage]
     _encode_native_approval_id,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
@@ -2728,9 +2726,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         Drains any in-progress streaming output item first so the resulting
         SSE stream stays well-formed, then emits ``response.failed`` carrying a
         stable public message unless the caller explicitly supplies a safe
-        validation message. A Foundry cost control block is reported with the
-        ``budget_exceeded`` code, a fixed message, and allowlisted cost control
-        metadata. Any error raised while draining the tracker is
+        validation message. Any error raised while draining the tracker is
         logged and otherwise ignored so that the original failure remains the
         terminal failure.
         """
@@ -2741,17 +2737,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             except Exception as close_error:
                 _log_response_failure("failed tracker cleanup", response_id, close_error)
             tracker.discard_pending_citations()
-        cost_control = _cost_control_failure(ex)
-        if cost_control is not None:
-            code, metadata = cost_control
-        elif isinstance(ex, _InvalidPromptFailure):
-            code, metadata = "invalid_prompt", None
-        else:
-            code, metadata = "server_error", None
+        code = "invalid_prompt" if isinstance(ex, _InvalidPromptFailure) else "server_error"
         if public_message is not None:
             message = public_message
-        elif cost_control is not None:
-            message = _COST_CONTROL_FAILURE_MESSAGE
         elif isinstance(ex, _PublicResponseFailure):
             message = ex.public_message
         else:
@@ -2759,6 +2747,5 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         yield response_event_stream.emit_failed(
             code=code,
             message=message,
-            metadata=metadata,
             usage=tracker.usage if tracker is not None else None,
         )

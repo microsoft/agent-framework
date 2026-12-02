@@ -60,7 +60,6 @@ from agent_framework import (
 )
 from agent_framework._mcp import _MCP_TOOL_RESULT_HOST_PAYLOAD_KEY  # pyright: ignore[reportPrivateUsage]
 from agent_framework.ag_ui import AgentFrameworkAgent, InMemoryAGUIThreadSnapshotStore
-from agent_framework.exceptions import ChatClientException
 from agent_framework.observability import OBSERVABILITY_SETTINGS
 from agent_framework.openai import OpenAIChatClient, OpenAIChatOptions, OpenAIContinuationToken
 from agent_framework.security import ContentLabel, IntegrityLabel, LabeledMessage
@@ -85,7 +84,7 @@ from azure.ai.agentserver.responses.models import (
 )
 from azure.ai.agentserver.responses.streaming._checkpoint import ResponseCheckpointEvent
 from mcp import MCPError
-from openai import APIStatusError, AsyncOpenAI, DefaultAsyncHttpxClient
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 from openai.types.responses import ResponseTextDeltaEvent, ResponseTextDoneEvent
 from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from openai.types.responses.response_usage import ResponseUsage as OpenAIResponseUsage
@@ -12622,87 +12621,6 @@ class TestResponseFailedSurfacing:
 # endregion
 
 # region Parallel pre-model reads (_load_request_messages)
-
-
-def _budget_exceeded_error(headers: Mapping[str, str] | None = None) -> ChatClientException:
-    response = _OPENAI_HTTPX.Response(
-        429,
-        headers={
-            "X-MS-Budget-Cause": "budget_exceeded",
-            "x-ms-budget-window-reset": "2026-01-01T00:00:00Z",
-            "x-ms-cost-control-type": "Cost",
-            "x-ms-applicable-policy-id": "/subscriptions/secret/costControls/limit",
-            "x-request-secret": "do-not-expose",
-        }
-        if headers is None
-        else headers,
-        request=_OPENAI_HTTPX.Request("POST", "https://example.invalid/openai/v1/responses"),
-    )
-    provider_error = APIStatusError("Budget exceeded for cost control secret", response=response, body=None)
-    try:
-        raise ChatClientException("provider call failed", inner_exception=provider_error) from provider_error
-    except ChatClientException as exc:
-        return exc
-
-
-async def _updates_raising(error: Exception) -> AsyncIterator[AgentResponseUpdate]:
-    if False:
-        yield AgentResponseUpdate()
-    raise error
-
-
-class TestCostControlFailure:
-    """CostControl budget blocks surface a stable code and allowlisted metadata."""
-
-    def _server(self, error: Exception) -> ResponsesHostServer:
-        agent = _make_agent()
-        agent.run = MagicMock(
-            side_effect=lambda *a, **k: ResponseStream(_updates_raising(error), finalizer=AgentResponse.from_updates)
-        )
-        return _make_server(agent)
-
-    @staticmethod
-    def _assert_budget_failure(response: dict[str, Any], text: str) -> None:
-        assert response["status"] == "failed"
-        assert response["error"]["code"] == "budget_exceeded"
-        assert response["error"]["message"] == "The request was blocked because the budget was exceeded."
-        metadata = response.get("metadata") or {}
-        assert {key: value for key, value in metadata.items() if key.startswith("cost_control_")} == {
-            "cost_control_budget_cause": "budget_exceeded",
-            "cost_control_budget_window_reset": "2026-01-01T00:00:00Z",
-            "cost_control_type": "Cost",
-        }
-        assert "secret" not in text
-        assert "do-not-expose" not in text
-
-    async def test_non_streaming_budget_block(self) -> None:
-        resp = await _post(self._server(_budget_exceeded_error()), input_text="hello", stream=False)
-
-        assert resp.status_code == 200
-        self._assert_budget_failure(resp.json(), resp.text)
-
-    async def test_streaming_budget_block(self) -> None:
-        resp = await _post(self._server(_budget_exceeded_error()), input_text="hello", stream=True)
-
-        events = _parse_sse_events(resp.text)
-        assert events[-1]["event"] == "response.failed"
-        self._assert_budget_failure(events[-1]["data"]["response"], resp.text)
-
-    @pytest.mark.parametrize(
-        "error",
-        [
-            _budget_exceeded_error({"x-ms-cost-control-type": "Cost"}),
-            _budget_exceeded_error({"x-ms-budget-cause": "something_else"}),
-            RuntimeError("plain failure"),
-        ],
-    )
-    async def test_other_failures_stay_internal(self, error: Exception) -> None:
-        resp = await _post(self._server(error), input_text="hello", stream=False)
-
-        body = resp.json()
-        assert body["error"]["code"] == "server_error"
-        assert body["error"]["message"] == "An internal server error occurred."
-        assert not any(key.startswith("cost_control_") for key in body.get("metadata") or {})
 
 
 class TestShutdownHandlers:

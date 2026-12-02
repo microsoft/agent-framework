@@ -766,7 +766,7 @@ requires-dist = [
     { name = "agent-framework-core", editable = "packages/core" },
     { name = "azure-ai-agentserver-core", specifier = ">=2.1.0,<3" },
     { name = "azure-ai-agentserver-invocations", specifier = ">=1.1.0,<2" },
-    { name = "azure-ai-agentserver-responses", specifier = ">=2.2.0b2,<3" },
+    { name = "azure-ai-agentserver-responses", specifier = ">=2.2.0b1,<3" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "httpx2", specifier = ">=2.0.0,<3" },
     { name = "mcp", specifier = ">=2.2.0,<3" },

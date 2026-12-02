@@ -48,13 +48,11 @@ from starlette.types import Send
 
 from ._feature_usage import FeatureIndex
 from ._responses_shared import (
-    _COST_CONTROL_FAILURE_MESSAGE,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_PROVIDER_USAGE_KEY,  # pyright: ignore[reportPrivateUsage]
     _PENDING_CONTAINER_FILE_CITATIONS_KEY,  # pyright: ignore[reportPrivateUsage]
     _PENDING_URL_CITATIONS_KEY,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _convert_message_content,  # pyright: ignore[reportPrivateUsage]
-    _cost_control_failure,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
     _is_refusal_text_content,  # pyright: ignore[reportPrivateUsage]
     _item_to_message,  # pyright: ignore[reportPrivateUsage]
@@ -926,15 +924,11 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             )
             if not persisted_abort:
                 message = "Workflow persistence failed; start a fresh workflow lineage and inspect the host logs."
-            cost_control = _cost_control_failure(exc) if persisted_abort else None
-            if cost_control is not None:
-                message = _COST_CONTROL_FAILURE_MESSAGE
-            if cost_control is not None:
-                code, metadata = cost_control
-            elif persisted_abort and isinstance(exc, (_WorkflowRequestError, InvalidHostedRequest)):
-                code, metadata = "invalid_prompt", None
-            else:
-                code, metadata = "server_error", None
+            code = (
+                "invalid_prompt"
+                if persisted_abort and isinstance(exc, (_WorkflowRequestError, InvalidHostedRequest))
+                else "server_error"
+            )
             if sequence == 0:
                 yield wire(stream.emit_created())
                 yield wire(stream.emit_in_progress())
@@ -945,7 +939,6 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 stream.emit_failed(
                     message=message,
                     code=code,
-                    metadata=metadata,
                     usage=tracker.usage if tracker is not None else None,
                 )
             )

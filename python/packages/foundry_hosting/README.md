@@ -597,16 +597,6 @@ sovereign cloud, add that origin.
 Consent links can carry per-user state. The host logs only their origin unless Agent Framework sensitive-data
 logging is enabled.
 
-## CostControl budget failures
-
-When a Foundry cost control blocks a model call (the provider error carries the response header
-`x-ms-budget-cause: budget_exceeded`), both Responses hosts fail the response with error code `budget_exceeded`
-and the fixed message "The request was blocked because the budget was exceeded." Response metadata adds only
-these documented [cost control headers](https://learn.microsoft.com/azure/foundry/how-to/create-cost-controls#respond-when-requests-are-blocked),
-when present: `cost_control_budget_cause`, `cost_control_budget_state`, `cost_control_budget_window_reset`, and
-`cost_control_type`. Other headers, the policy ID, and the provider message are never exposed. A block reported
-inside an already-started provider stream carries no HTTP headers, so it remains a generic `server_error`.
-
 ## Computer use
 
 The Responses host emits native `computer_call` and `computer_call_output` items, including ordered `actions`,

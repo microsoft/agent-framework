@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
 import httpx
-import httpx2
 import pytest
 from agent_framework import (
     Agent,
@@ -40,7 +39,6 @@ from agent_framework import (
 )
 from agent_framework._workflows._agent_utils import prepare_executor_run_kwargs
 from agent_framework._workflows._const import RESOLVED_WORKFLOW_RUN_KWARGS_KEY, WORKFLOW_RUN_KWARGS_KEY
-from agent_framework.exceptions import ChatClientException
 from azure.ai.agentserver.core import FoundryAgentRequestContext, reset_request_context, set_request_context
 from azure.ai.agentserver.responses import (
     FileResponseStore,
@@ -51,7 +49,6 @@ from azure.ai.agentserver.responses import (
 from azure.ai.agentserver.responses._id_generator import IdGenerator
 from azure.ai.agentserver.responses.aio import ResponseEventStream
 from azure.ai.agentserver.responses.models import CreateResponse
-from openai import APIStatusError
 from pydantic import BaseModel
 
 from agent_framework_foundry_hosting import (
@@ -1063,33 +1060,6 @@ async def test_private_executor_error_never_reaches_wire_or_native_logs(caplog: 
         for record in caplog.records
         if record.name.startswith("agent_framework_foundry_hosting")
     )
-
-
-async def test_cost_control_budget_block_surfaces_code_and_metadata() -> None:
-    provider_error = APIStatusError(
-        "Budget exceeded for cost control private-policy",
-        response=httpx2.Response(
-            429,
-            headers={"x-ms-budget-cause": "budget_exceeded", "x-ms-applicable-policy-id": "private-policy"},
-            request=httpx2.Request("POST", "https://example.invalid"),
-        ),
-        body=None,
-    )
-
-    class _Blocked(Executor):
-        def __init__(self) -> None:
-            super().__init__("blocked")
-
-        @handler
-        async def start(self, message: str, ctx: WorkflowContext[str, str]) -> None:
-            raise ChatClientException("provider call failed", inner_exception=provider_error) from provider_error
-
-    response = await _post(_server(lambda request: _build(_Blocked()), parser=_parse_text), "go")
-    assert response["status"] == "failed"
-    assert response["error"]["code"] == "budget_exceeded"
-    assert response["error"]["message"] == "The request was blocked because the budget was exceeded."
-    assert response["metadata"]["cost_control_budget_cause"] == "budget_exceeded"
-    assert "private-policy" not in json.dumps(response)
 
 
 async def test_shutdown_hooks_chain_with_sdk_drain() -> None:
