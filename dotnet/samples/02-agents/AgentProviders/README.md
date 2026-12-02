@@ -56,12 +56,12 @@ See the README.md for each sample for the prerequisites for that sample.
 See [foundry/README.md](./foundry/README.md) for the full list of Foundry agent samples,
 covering basics, function tools, structured output, middleware, MCP, code interpreter, and more.
 
-### [GitHub Copilot](./github-copilot/)
+### [Microsoft Copilot](./microsoft-copilot/)
 
 | Sample | Description |
 | --- | --- |
-| [GitHub Copilot](./github-copilot/Agent_With_GitHubCopilot/) | Create an AIAgent using GitHub Copilot SDK |
-| [GitHub Copilot BYOK](./github-copilot/Agent_With_GitHubCopilot_BYOK/) | Route GitHub Copilot agent requests through your own endpoint (Bring Your Own Key) |
+| [Microsoft Copilot](./microsoft-copilot/Agent_With_MicrosoftCopilot/) | Create an AIAgent using Microsoft Copilot SDK |
+| [Microsoft Copilot BYOK](./microsoft-copilot/Agent_With_MicrosoftCopilot_BYOK/) | Route Microsoft Copilot agent requests through your own endpoint (Bring Your Own Key) |
 
 ### [Google Gemini](./google-gemini/)
 

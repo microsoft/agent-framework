@@ -284,6 +284,36 @@ public sealed class DeclarativeWorkflowOptionsTest : IDisposable
         Assert.Equal(BigInteger.Zero, GetFeatureMask());
     }
 
+    [Theory]
+    [InlineData(11, 20)]
+    [InlineData(501, null)]
+    public void BuildWorkflow_WhenExpressionExceedsLimits_Throws(int termCount, int? maximumExpressionLength)
+    {
+        // Arrange
+        string workflowYaml = $"""
+            kind: Workflow
+            trigger:
+              kind: OnConversationStart
+              id: test_workflow
+              actions:
+                - kind: SetVariable
+                  id: set_result
+                  variable: Local.Result
+                  value: ={string.Join("+", Enumerable.Repeat("1", termCount))}
+            """;
+        DeclarativeWorkflowOptions options = new(CreateMockProvider().Object)
+        {
+            MaximumExpressionLength = maximumExpressionLength,
+        };
+
+        // Act
+        using StringReader reader = new(workflowYaml);
+        void build() => DeclarativeWorkflowBuilder.Build<string>(reader, options);
+
+        // Assert
+        Assert.Throws<DeclarativeActionException>(build);
+    }
+
     private static BigInteger GetFeatureMask()
     {
 #pragma warning disable MAAI001
