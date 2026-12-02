@@ -35,6 +35,8 @@ logger = logging.getLogger("agent_framework.hosting.a2a")
 _BINARY_MODE = "application/octet-stream"
 _JSON_MODE = "application/json"
 _TEXT_MODE = "text"
+_TEXT_PLAIN_MODE = "text/plain"
+_GENERIC_TEXT_MODES = frozenset((_TEXT_MODE, _TEXT_PLAIN_MODE, "text/*"))
 _MODE_ORDER = (_TEXT_MODE, _BINARY_MODE, _JSON_MODE)
 _JSON_SCHEMA_TYPES = {"array", "boolean", "integer", "null", "number", "object"}
 
@@ -49,7 +51,11 @@ def _normalized_modes(allowed_modes: Collection[str]) -> set[str]:
 
 
 def _mode_allowed(mode: str, normalized_modes: Collection[str]) -> bool:
-    normalized_mode = mode.lower()
+    normalized_mode = mode.strip().lower()
+    if (normalized_mode == _TEXT_MODE or normalized_mode.startswith("text/")) and not _GENERIC_TEXT_MODES.isdisjoint(
+        normalized_modes
+    ):
+        return True
     if normalized_mode in normalized_modes:
         return True
     return any(
@@ -61,7 +67,7 @@ def _mode_allowed(mode: str, normalized_modes: Collection[str]) -> bool:
 def _part_mode(part: Part) -> str | None:
     match part.WhichOneof("content"):
         case "text":
-            return _TEXT_MODE
+            return part.media_type or _TEXT_PLAIN_MODE
         case "data":
             return _JSON_MODE
         case "raw":
