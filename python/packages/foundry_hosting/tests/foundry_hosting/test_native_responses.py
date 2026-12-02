@@ -58,6 +58,7 @@ from agent_framework_foundry_hosting import (
     WorkflowTurn,
 )
 from agent_framework_foundry_hosting._responses_shared import _SignalledIterator
+from agent_framework_foundry_hosting._responses_workflow import _validate_reply_part
 from agent_framework_foundry_hosting._shared import FoundryWorkflowBindingStore, HostedWorkflowRun
 
 from .web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
@@ -157,6 +158,35 @@ class _Review(Executor):
     @response_handler
     async def decide(self, request: str, response: bool, ctx: WorkflowContext[str, str]) -> None:
         await ctx.yield_output(f"{request}:{response}")
+
+
+class _ContentReplies(Executor):
+    def __init__(self, observed: list[tuple[str, Any]]) -> None:
+        super().__init__("content_replies")
+        self.observed = observed
+
+    @handler
+    async def start(self, message: str, ctx: WorkflowContext[str, Any]) -> None:
+        await ctx.request_info("attachments", list[Content], request_id="attachments")
+        await ctx.request_info("text", str, request_id="text")
+        await ctx.request_info("single", Content, request_id="single")
+
+    @response_handler
+    async def resume_attachments(
+        self, request: str, response: list[Content], ctx: WorkflowContext[Message, str]
+    ) -> None:
+        self.observed.append((request, response))
+        await ctx.send_message(Message("user", contents=response))
+
+    @response_handler
+    async def resume_text(self, request: str, response: str, ctx: WorkflowContext[str, str]) -> None:
+        self.observed.append((request, response))
+        await ctx.yield_output(f"received {request}")
+
+    @response_handler
+    async def resume_single(self, request: str, response: Content, ctx: WorkflowContext[str, str]) -> None:
+        self.observed.append((request, response))
+        await ctx.yield_output(f"received {request}")
 
 
 class _Approvals(Executor):
@@ -531,6 +561,200 @@ async def test_generic_pending_replies_are_complete_and_consumed_once() -> None:
     replay = await _post(server, full, previous_response_id=first["id"])
     assert replay["status"] == "failed"
     assert not replay["output"]
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "input_text", "text": 123},
+        {"type": "output_text"},
+        {"type": "refusal", "refusal": None},
+        {"type": "reasoning_text", "text": ["x"]},
+        {"type": "input_image", "image_url": 42},
+        {"type": "input_image", "file_id": "file-image", "detail": 1},
+        {"type": "input_file", "file_id": ["file-pdf"]},
+        {"type": "input_file", "file_url": "https://example.com/guide.pdf", "filename": 7},
+        {"type": "input_file", "file_id": ""},
+        {"type": "computer_screenshot", "image_url": 5},
+        {"type": "audio"},
+        {"text": "missing type"},
+        "not a part",
+    ],
+)
+def test_validate_reply_part_rejects_malformed_fields(part: object) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        _validate_reply_part(part)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_content_request_info_replies_convert_responses_parts(stream: bool) -> None:
+    observed: list[tuple[str, Any]] = []
+    calls: list[dict[str, Any]] = []
+    lifecycle: list[str] = []
+
+    def build(request: ResponsesRequest) -> Workflow:
+        content_replies = _ContentReplies(observed)
+        recipient = AgentExecutor(
+            Agent(client=_RecordingClient(calls, lifecycle), name="recipient"),
+            id="recipient",
+        )
+        return (
+            WorkflowBuilder(name="content-replies", start_executor=content_replies)
+            .add_edge(content_replies, recipient)
+            .build()
+        )
+
+    server = _server(build, parser=_parse_text)
+    first = await _post(server, "review")
+    assert first["status"] == "completed", first
+    call_ids = {json.loads(item["arguments"])["request"]: item["call_id"] for item in first["output"]}
+    assert set(call_ids) == {"attachments", "text", "single"}
+
+    attachment_reply = {
+        "type": "function_call_output",
+        "call_id": call_ids["attachments"],
+        "output": [
+            {"type": "input_text", "text": "Read the attached files."},
+            {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,JVBERi0xLjQK",
+                "filename": "guide.pdf",
+            },
+            {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="},
+            {"type": "input_file", "file_id": "file-pdf", "filename": "hosted.pdf"},
+            {"type": "input_image", "file_id": "file-image"},
+        ],
+    }
+    text_reply = {"type": "function_call_output", "call_id": call_ids["text"], "output": "plain text"}
+    single_reply = {
+        "type": "function_call_output",
+        "call_id": call_ids["single"],
+        "output": [{"type": "input_file", "file_url": "https://example.com/guide.pdf", "filename": "guide.pdf"}],
+    }
+    replies = [attachment_reply, text_reply, single_reply]
+
+    invalid_single = {
+        **single_reply,
+        "output": [
+            {"type": "input_text", "text": "first"},
+            {"type": "input_text", "text": "second"},
+        ],
+    }
+    invalid = await _post(
+        server,
+        [attachment_reply, text_reply, invalid_single],
+        previous_response_id=first["id"],
+    )
+    assert invalid["status"] == "failed"
+    assert not invalid["output"]
+    assert not observed
+
+    invalid_attachment = {
+        **attachment_reply,
+        "output": [{"type": "input_image", "image_url": "data:image/png;base64"}],
+    }
+    invalid = await _post(
+        server,
+        [invalid_attachment, text_reply, single_reply],
+        previous_response_id=first["id"],
+    )
+    assert invalid["status"] == "failed"
+    assert "typed content workflow reply" in invalid["error"]["message"]
+    assert not observed
+
+    for malformed_part in (
+        {"type": "input_text", "text": 123},
+        {"type": "refusal", "refusal": None},
+        {"type": "input_image", "image_url": 42},
+        {"type": "input_file", "file_id": ["file-pdf"]},
+        {"type": "input_file", "file_url": "https://example.com/guide.pdf", "filename": 7},
+        {"type": "input_file"},
+        {"type": "input_image", "image_url": ""},
+    ):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+            response = await client.post(
+                "/responses",
+                params={"agent_session_id": "sandbox"},
+                headers={"x-agent-user-id": "user", "x-agent-foundry-call-id": "call"},
+                json={
+                    "input": [{**attachment_reply, "output": [malformed_part]}, text_reply, single_reply],
+                    "agent_session_id": "sandbox",
+                    "previous_response_id": first["id"],
+                },
+            )
+        if response.status_code != 400:
+            assert response.status_code == 200, response.text
+            assert response.json()["status"] == "failed", malformed_part
+            assert "typed content workflow reply" in response.json()["error"]["message"]
+        assert not observed
+
+    partial = await _post(
+        server,
+        [attachment_reply],
+        previous_response_id=first["id"],
+    )
+    assert partial["status"] == "failed"
+    assert not partial["output"]
+
+    mixed = await _post(
+        server,
+        [
+            *replies,
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "new input"}]},
+        ],
+        previous_response_id=first["id"],
+    )
+    assert mixed["status"] == "failed"
+    assert not mixed["output"]
+
+    if stream:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+            response = await client.post(
+                "/responses",
+                params={"agent_session_id": "sandbox"},
+                headers={"x-agent-user-id": "user", "x-agent-foundry-call-id": "call"},
+                json={
+                    "input": replies,
+                    "agent_session_id": "sandbox",
+                    "previous_response_id": first["id"],
+                    "stream": True,
+                },
+            )
+        assert response.status_code == 200, response.text
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        completed = next(event["response"] for event in events if event["type"] == "response.completed")
+    else:
+        completed = await _post(server, replies, previous_response_id=first["id"])
+
+    assert completed["status"] == "completed", completed
+    assert {"received text", "received single", "safe"} <= set(_texts(completed))
+    content_replies = dict(observed)
+    attachments = content_replies["attachments"]
+    assert isinstance(attachments, list)
+    assert [content.type for content in attachments] == ["text", "data", "data", "hosted_file", "hosted_file"]
+    assert attachments[0].text == "Read the attached files."
+    assert attachments[1].uri == "data:application/pdf;base64,JVBERi0xLjQK"
+    assert attachments[1].name == "guide.pdf"
+    assert attachments[2].uri == "data:image/png;base64,aGVsbG8="
+    assert attachments[3].file_id == "file-pdf"
+    assert attachments[3].name == "hosted.pdf"
+    assert attachments[4].file_id == "file-image"
+    assert content_replies["text"] == "plain text"
+    single = content_replies["single"]
+    assert isinstance(single, Content)
+    assert single.type == "uri"
+    assert single.uri == "https://example.com/guide.pdf"
+    assert single.name == "guide.pdf"
+    assert len(calls) == 1
+    agent_message = next(message for message in calls[0]["messages"] if message.role == "user")
+    assert [content.uri for content in agent_message.contents if content.type in ("uri", "data")] == [
+        "data:application/pdf;base64,JVBERi0xLjQK",
+        "data:image/png;base64,aGVsbG8=",
+    ]
+    assert [content.file_id for content in agent_message.contents if content.type == "hosted_file"] == [
+        "file-pdf",
+        "file-image",
+    ]
 
 
 async def test_named_conversation_rejects_old_wire_replies_when_core_request_ids_repeat() -> None:

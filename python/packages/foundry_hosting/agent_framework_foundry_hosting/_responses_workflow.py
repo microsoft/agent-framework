@@ -14,7 +14,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import date, datetime
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args, get_origin
 
 from agent_framework import (
     AgentResponse,
@@ -30,6 +30,7 @@ from agent_framework import (
     WorkflowEvent,
 )
 from agent_framework._telemetry import mark_feature_used
+from agent_framework.exceptions import ContentError
 from anyio import CancelScope
 from anyio.lowlevel import checkpoint_if_cancelled
 from azure.ai.agentserver.core import get_request_context
@@ -37,7 +38,7 @@ from azure.ai.agentserver.responses import ResponseContext, ResponseProviderProt
 from azure.ai.agentserver.responses._id_generator import IdGenerator
 from azure.ai.agentserver.responses.aio import ResponseEventStream
 from azure.ai.agentserver.responses.hosting import ResponsesAgentServerHost
-from azure.ai.agentserver.responses.models import CreateResponse, ResponseObject, ResponseStreamEvent
+from azure.ai.agentserver.responses.models import CreateResponse, MessageContent, ResponseObject, ResponseStreamEvent
 from azure.ai.agentserver.responses.streaming._checkpoint import ResponseCheckpointEvent
 from pydantic import BaseModel
 from starlette.requests import Request
@@ -51,6 +52,7 @@ from ._responses_shared import (
     _PENDING_CONTAINER_FILE_CITATIONS_KEY,  # pyright: ignore[reportPrivateUsage]
     _PENDING_URL_CITATIONS_KEY,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
+    _convert_message_content,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
     _is_refusal_text_content,  # pyright: ignore[reportPrivateUsage]
     _item_to_message,  # pyright: ignore[reportPrivateUsage]
@@ -163,6 +165,49 @@ def _snapshot(stream: ResponseEventStream) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(json.dumps(_wire_value(stream.response), allow_nan=False)))
 
 
+_TEXT_REPLY_FIELDS: dict[str, str] = {
+    "input_text": "text",
+    "output_text": "text",
+    "text": "text",
+    "summary_text": "text",
+    "reasoning_text": "text",
+    "refusal": "refusal",
+}
+_REFERENCE_REPLY_FIELDS: dict[str, tuple[str, ...]] = {
+    "input_image": ("image_url", "file_id"),
+    "input_file": ("file_url", "file_id", "file_data"),
+    "computer_screenshot": ("image_url", "file_id"),
+}
+_OPTIONAL_STRING_REPLY_FIELDS: dict[str, tuple[str, ...]] = {
+    "input_image": ("detail",),
+    "input_file": ("filename",),
+    "computer_screenshot": ("detail",),
+}
+
+
+def _validate_reply_part(part: object) -> MessageContent:
+    """Reject content parts whose field types would fail after the continuation is claimed."""
+    if not isinstance(part, Mapping):
+        raise TypeError("A content part must be an object.")
+    fields = cast(Mapping[str, Any], part)
+    part_type = fields.get("type")
+    if not isinstance(part_type, str):
+        raise TypeError("A content part requires a string type.")
+    if (text_field := _TEXT_REPLY_FIELDS.get(part_type)) is not None:
+        if not isinstance(fields.get(text_field), str):
+            raise TypeError(f"A {part_type} content part requires a string {text_field}.")
+    elif (reference_fields := _REFERENCE_REPLY_FIELDS.get(part_type)) is not None:
+        references = [fields[name] for name in reference_fields if fields.get(name) is not None]
+        if not references or not all(isinstance(value, str) and value for value in references):
+            raise TypeError(f"A {part_type} content part requires a non-empty string reference.")
+        for name in _OPTIONAL_STRING_REPLY_FIELDS[part_type]:
+            if fields.get(name) is not None and not isinstance(fields[name], str):
+                raise TypeError(f"A {part_type} content part requires a string {name}.")
+    else:
+        raise ValueError(f"Unsupported content part type: {part_type}")
+    return cast(MessageContent, fields)
+
+
 def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str, Any]:
     items = request.get_input_items()
     if not run.pending_requests or not items:
@@ -213,7 +258,24 @@ def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str
                 response = Content.from_function_result(pending.data.call_id, result=item.get("output"))
             else:
                 response = item.get("output")
-                if isinstance(response, str) and pending.response_type not in (str, Content):
+                content_list_response = get_origin(pending.response_type) is list and get_args(
+                    pending.response_type
+                ) == (Content,)
+                if isinstance(response, list) and (pending.response_type is Content or content_list_response):
+                    try:
+                        parts = cast(list[object], response)
+                        contents = [_convert_message_content(_validate_reply_part(part)) for part in parts]
+                    except (ContentError, KeyError, TypeError, ValueError) as exc:
+                        raise _WorkflowRequestError(
+                            "A typed content workflow reply must contain supported Responses content parts."
+                        ) from exc
+                    if pending.response_type is Content:
+                        if len(contents) != 1:
+                            raise _WorkflowRequestError("A Content workflow reply requires exactly one content part.")
+                        response = contents[0]
+                    else:
+                        response = contents
+                elif isinstance(response, str) and pending.response_type not in (str, Content):
                     try:
                         response = json.loads(response)
                     except json.JSONDecodeError as exc:
