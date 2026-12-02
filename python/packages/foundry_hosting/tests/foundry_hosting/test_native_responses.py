@@ -29,6 +29,7 @@ from agent_framework import (
     Message,
     RawAgent,
     ResponseStream,
+    UsageDetails,
     Workflow,
     WorkflowBuilder,
     WorkflowContext,
@@ -265,7 +266,7 @@ def _progress_factory(
 
 
 async def _parse_count(request: ResponsesRequest) -> WorkflowTurn[int]:
-    return WorkflowTurn(input=int(await request.get_input_text() or ""))
+    return WorkflowTurn(input=int(request.get_input_text() or ""))
 
 
 async def _poll(client: httpx.AsyncClient, response_id: str) -> dict[str, Any]:
@@ -282,17 +283,17 @@ def _build(executor: Executor | None = None, *, name: str = "native-responses") 
 
 
 async def _parse(request: ResponsesRequest) -> WorkflowTurn[Any]:
-    items = await request.get_input_items()
+    items = request.get_input_items()
     if any(item.get("type") in ("function_call_output", "mcp_approval_response") for item in items):
-        return WorkflowTurn(responses=await request.get_workflow_responses())
-    return WorkflowTurn(input=_Ticket.model_validate_json(await request.get_input_text() or ""))
+        return WorkflowTurn(responses=request.get_workflow_responses())
+    return WorkflowTurn(input=_Ticket.model_validate_json(request.get_input_text() or ""))
 
 
 async def _parse_text(request: ResponsesRequest) -> WorkflowTurn[Any]:
-    items = await request.get_input_items()
+    items = request.get_input_items()
     if any(item.get("type") in ("function_call_output", "mcp_approval_response") for item in items):
-        return WorkflowTurn(responses=await request.get_workflow_responses())
-    return WorkflowTurn(input=await request.get_input_text())
+        return WorkflowTurn(responses=request.get_workflow_responses())
+    return WorkflowTurn(input=request.get_input_text())
 
 
 def _server(
@@ -434,6 +435,104 @@ async def test_graph_change_cannot_choose_a_new_unrelated_checkpoint() -> None:
     second = await _post(incompatible, '{"text":"two"}', previous_response_id=first["id"])
     assert second["status"] == "failed"
     assert "graph" in second["error"]["message"]
+
+
+class _UsageFanout(Executor):
+    def __init__(self) -> None:
+        super().__init__("fanout")
+
+    @handler
+    async def start(self, message: str, ctx: WorkflowContext[str]) -> None:
+        await ctx.send_message(message, target_id="a")
+        await ctx.send_message(message, target_id="a")
+        await ctx.send_message(message, target_id="b")
+
+
+class _UsageAgent(Executor):
+    """Streams usage like the function-invocation loop: an increment, then a cumulative run snapshot."""
+
+    def __init__(self, executor_id: str, usage: Sequence[tuple[int, Literal["append", "replace"]]]) -> None:
+        super().__init__(executor_id)
+        self.usage = usage
+
+    @handler
+    async def run(self, message: str, ctx: WorkflowContext[str, AgentResponseUpdate]) -> None:
+        for input_tokens, merge_mode in self.usage:
+            await ctx.yield_output(
+                AgentResponseUpdate(
+                    contents=[
+                        Content.from_usage(
+                            {"input_token_count": input_tokens, "output_token_count": input_tokens // 10},
+                            merge_mode=merge_mode,
+                        )
+                    ],
+                    role="assistant",
+                )
+            )
+            await asyncio.sleep(0)
+        if self.id == "b":
+            await ctx.send_message(message, target_id="a")
+
+
+async def test_workflow_usage_keeps_each_agent_run_when_snapshots_replace() -> None:
+    def build(request: ResponsesRequest) -> Workflow:
+        fanout = _UsageFanout()
+        agent_a = _UsageAgent("a", [(100, "append"), (250, "replace")])
+        agent_b = _UsageAgent("b", [(30, "replace"), (70, "replace")])
+        return (
+            WorkflowBuilder(name="usage", start_executor=fanout)
+            .add_edge(fanout, agent_a)
+            .add_edge(fanout, agent_b)
+            .add_edge(agent_b, agent_a)
+            .build()
+        )
+
+    response = await _post(_server(build, parser=_parse_text), "go")
+
+    assert response["status"] == "completed", response
+    # Agent a runs twice in the fan-out superstep and once more in the next superstep.
+    assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (3 * 250 + 70, 3 * 25 + 7)
+
+
+class _ReplaceUsageClient(BaseChatClient):
+    """Streams each call's usage as one native ``replace`` snapshot, as Bedrock, Gemini or Ollama do."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.call_count = 0
+
+    def _inner_get_response(
+        self, *, messages: Sequence[Message], stream: bool, options: Mapping[str, Any], **kwargs: Any
+    ) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+        self.call_count += 1
+        usage: UsageDetails = {"input_token_count": 10 * self.call_count, "output_token_count": self.call_count}
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            yield ChatResponseUpdate(role="assistant", contents=[Content.from_text(f"run {self.call_count}")])
+            yield ChatResponseUpdate(contents=[Content.from_usage(usage, merge_mode="replace")], finish_reason="stop")
+
+        return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
+
+
+class _AutonomousAgentExecutor(AgentExecutor):
+    """Runs its agent twice in one invocation, like handoff autonomous mode."""
+
+    async def _run_agent_streaming(
+        self, ctx: WorkflowContext[Any, AgentResponseUpdate], *, messages: list[Message] | None = None
+    ) -> AgentResponse | None:
+        await super()._run_agent_streaming(ctx, messages=messages)
+        return await super()._run_agent_streaming(ctx, messages=messages)
+
+
+async def test_workflow_usage_keeps_each_agent_run_within_one_executor_invocation() -> None:
+    def build(request: ResponsesRequest) -> Workflow:
+        agent = Agent(client=_ReplaceUsageClient(), name="usage")
+        return WorkflowBuilder(name="usage", start_executor=_AutonomousAgentExecutor(agent, id="agent")).build()
+
+    response = await _post(_server(build, parser=_parse_text), "go")
+
+    assert response["status"] == "completed", response
+    assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (10 + 20, 1 + 2)
 
 
 async def test_generic_pending_replies_are_complete_and_consumed_once() -> None:
@@ -1275,7 +1374,15 @@ async def test_shutdown_at_pending_request_preserves_sources_through_recovery_an
     token = set_request_context(FoundryAgentRequestContext(session_id="sandbox", user_id="user", call_id="call"))
     try:
         with (
-            patch.object(context, "get_input_text", new=AsyncMock(return_value="cited")),
+            patch.object(
+                context,
+                "get_input_items",
+                new=AsyncMock(
+                    return_value=[
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "cited"}]}
+                    ]
+                ),
+            ),
             patch.object(_SignalledIterator, "__anext__", new=_interrupt_after_workflow_event(signal=context.shutdown)),
             patch.object(ResponseContext, "exit_for_recovery", new=AsyncMock(side_effect=ResponseExitForRecovery())),
             pytest.raises(ResponseExitForRecovery),
@@ -1479,12 +1586,10 @@ async def test_native_agent_executor_applies_options_without_mutating_defaults_o
         return _build(AgentExecutor(agent, id="model"))
 
     async def parse(request: ResponsesRequest) -> WorkflowTurn[Any]:
-        options = {"temperature": request.request["temperature"]}
-        if request.request.get("max_output_tokens") is not None:
-            options["max_tokens"] = request.request["max_output_tokens"]
-        return WorkflowTurn(
-            input=[Message("user", await request.get_input_text() or "")], client_kwargs={"options": options}
-        )
+        options = {"temperature": request.options["temperature"]}
+        if request.options.get("max_tokens") is not None:
+            options["max_tokens"] = request.options["max_tokens"]
+        return WorkflowTurn(input=[Message("user", request.get_input_text() or "")], client_kwargs={"options": options})
 
     server = _server(create, parser=parse)
     first = await _post(server, "one", temperature=0.7, max_output_tokens=12, store=True)
@@ -1516,8 +1621,8 @@ async def test_registry_backed_executor_gets_native_options_and_resource_lifecyc
 
     async def parse(request: ResponsesRequest) -> WorkflowTurn[Any]:
         return WorkflowTurn(
-            input=await request.get_input_text(),
-            client_kwargs={"options": {"temperature": request.request["temperature"]}},
+            input=request.get_input_text(),
+            client_kwargs={"options": {"temperature": request.options["temperature"]}},
         )
 
     response = await _post(_server(create, parser=parse), "hello", temperature=0.7)
@@ -1595,8 +1700,8 @@ async def test_raw_agent_fresh_factory_matches_explicit_defaults(stored: bool, s
             default_options=cast(
                 ChatOptions[Any],
                 {
-                    "temperature": request.request["temperature"],
-                    "max_tokens": request.request["max_output_tokens"],
+                    "temperature": request.options["temperature"],
+                    "max_tokens": request.options["max_tokens"],
                     "store": False,
                 },
             ),
@@ -1604,7 +1709,7 @@ async def test_raw_agent_fresh_factory_matches_explicit_defaults(stored: bool, s
         return _build(AgentExecutor(agent, id="raw"))
 
     async def parse(request: ResponsesRequest) -> WorkflowTurn[Any]:
-        return WorkflowTurn(input=[Message("user", await request.get_input_text() or "")])
+        return WorkflowTurn(input=[Message("user", request.get_input_text() or "")])
 
     server = _server(create, parser=parse)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:

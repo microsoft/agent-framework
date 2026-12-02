@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from agent_framework import Executor, Workflow, WorkflowBuilder, WorkflowContext, handler, response_handler
-from agent_framework_foundry_hosting import CheckpointStoreProvider, InvocationsWorkflowHostServer, WorkflowTurn
+from agent_framework.foundry import CheckpointStoreProvider, InvocationsWorkflowHostServer, WorkflowTurn
 from starlette.requests import Request
 
 """Host typed tickets and durable review replies as a native Invocations workflow.

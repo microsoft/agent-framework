@@ -107,6 +107,8 @@ _MODEL_OUTPUT_KIND_KEY = "model_output_kind"
 _MODEL_OUTPUT_REFUSAL = "refusal"
 _NATIVE_APPROVAL_ID_KEY = "agent_framework_approval_id"
 _NATIVE_APPROVAL_SESSION_KEY = "agent_framework_approval_session_id"
+_NATIVE_APPROVAL_CORRELATION_PREFIX = "agent-framework-approval-v1:"
+_NATIVE_APPROVAL_OCCURRENCE_KEY = "_foundry_approval_occurrence"
 _HOSTED_PROVIDER_STATE_KEY = "_foundry_provider_background"
 _HOSTED_SOURCE_CONVERSATION_KEY = "_foundry_source_conversation"
 _HOSTED_SERVICE_CHILD_KEY = "_foundry_service_child"
@@ -120,6 +122,8 @@ _MAX_PENDING_URL_CITATIONS = 100
 _MAX_PENDING_URL_CITATION_BYTES = 64 * 1024
 _CONTAINER_FILE_CITATIONS_KEY = "container_file_citations"
 _PUBLIC_STREAM_FAILURE_MESSAGE = "An internal server error occurred."
+# The Responses protocol requires each input file to be under 50 MB.
+_MAX_INPUT_FILE_BYTES = 50 * 1024 * 1024
 
 
 class _PublicResponseFailure(Exception):
@@ -681,7 +685,11 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
     ) -> None:
         self._stream = stream
         self._allowed_oauth_consent_origins = allowed_oauth_consent_origins
-        self._usage_details: UsageDetails | None = None
+        # Usage that later replace snapshots must not overwrite: usage restored from a checkpoint
+        # plus usage from closed sources. Open sources hold the usage of one producer each, so
+        # a replace snapshot from one agent replaces only that agent's cumulative usage.
+        self._closed_usage: UsageDetails | None = None
+        self._source_usage: dict[str | None, UsageDetails] = {}
         persisted_usage = _hosted_internal_metadata(stream).get(_HOSTED_PROVIDER_USAGE_KEY)
         if persisted_usage is not None:
             if not isinstance(persisted_usage, Mapping) or any(
@@ -689,7 +697,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 for key, value in cast(Mapping[object, object], persisted_usage).items()
             ):
                 raise RuntimeError("The persisted provider usage is invalid.")
-            self._usage_details = cast(UsageDetails, dict(cast(Mapping[str, int | None], persisted_usage)))
+            self._closed_usage = cast(UsageDetails, dict(cast(Mapping[str, int | None], persisted_usage)))
         self._active_type: str | None = None
         self._active_id: str | None = None
         # message_id of the update that opened the active text item, used to detect a new
@@ -794,29 +802,39 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
     @property
     def usage_details(self) -> UsageDetails | None:
         """Return usage retained with the provider output checkpoint."""
-        return self._usage_details
+        usage = self._closed_usage
+        for source_usage in self._source_usage.values():
+            usage = add_usage_details(usage, source_usage)
+        return usage
 
     @property
     def usage(self) -> ResponseUsage | None:
         """Return accumulated usage in the Responses API schema."""
-        if self._usage_details is None:
+        usage_details = self.usage_details
+        if usage_details is None:
             return None
 
-        input_tokens = int(self._usage_details.get("input_token_count") or 0)
-        output_tokens = int(self._usage_details.get("output_token_count") or 0)
-        total_tokens = self._usage_details.get("total_token_count")
+        input_tokens = int(usage_details.get("input_token_count") or 0)
+        output_tokens = int(usage_details.get("output_token_count") or 0)
+        total_tokens = usage_details.get("total_token_count")
         return ResponseUsage(
             input_tokens=input_tokens,
             input_tokens_details=ResponseUsageInputTokensDetails(
-                cached_tokens=int(self._usage_details.get("cache_read_input_token_count") or 0),
-                cache_write_tokens=int(self._usage_details.get("cache_creation_input_token_count") or 0),
+                cached_tokens=int(usage_details.get("cache_read_input_token_count") or 0),
+                cache_write_tokens=int(usage_details.get("cache_creation_input_token_count") or 0),
             ),
             output_tokens=output_tokens,
             output_tokens_details=ResponseUsageOutputTokensDetails(
-                reasoning_tokens=int(self._usage_details.get("reasoning_output_token_count") or 0)
+                reasoning_tokens=int(usage_details.get("reasoning_output_token_count") or 0)
             ),
             total_tokens=int(total_tokens) if total_tokens is not None else input_tokens + output_tokens,
         )
+
+    def close_usage_source(self, usage_source: str | None) -> None:
+        """Retain a finished producer's usage so its next run's snapshots add to it."""
+        usage = self._source_usage.pop(usage_source, None)
+        if usage is not None:
+            self._closed_usage = add_usage_details(self._closed_usage, usage)
 
     @property
     def oauth_consent_requested(self) -> bool:
@@ -868,6 +886,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         *,
         complete_message: bool = False,
         approval_session_id: str | None = None,
+        usage_source: str | None = None,
         final_answer_content_index: int | None = None,
     ) -> AsyncGenerator[ResponseStreamEvent]:
         """Process one agent update: note its finish reason, then handle each of its contents.
@@ -876,6 +895,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         finish reason cannot be forgotten on one of them. Set ``complete_message`` when the
         update contains a completed message's independent content parts rather than streaming
         deltas; text and refusal parts then retain their original boundaries and citation offsets.
+        ``usage_source`` identifies the producer whose usage a ``replace`` snapshot replaces.
         Set ``final_answer_content_index`` to attach sources when that final text part closes.
         """
         self.record_finish_reason(update.finish_reason)
@@ -885,6 +905,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 message_id=update.message_id,
                 start_new_content_part=complete_message,
                 approval_session_id=approval_session_id,
+                usage_source=usage_source,
             ):
                 yield event
             if index == final_answer_content_index:
@@ -897,6 +918,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         *,
         start_new_content_part: bool = False,
         approval_session_id: str | None = None,
+        usage_source: str | None = None,
     ) -> AsyncGenerator[ResponseStreamEvent]:
         """Process a content item, yielding its events.
 
@@ -909,6 +931,8 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             start_new_content_part: Whether text and refusal content start a new independent
                 content part instead of continuing the current streaming occurrence.
             approval_session_id: Native session identity used only to scope stored wire correlation.
+            usage_source: The producer of ``content``. A ``replace`` usage snapshot replaces only
+                the open usage of the same producer, never restored or other producers' usage.
         """
         if _is_refusal_text_content(content) and content.text is not None:
             for event in self._ensure_message_content("refusal", message_id, start_new_part=start_new_content_part):
@@ -1205,8 +1229,9 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             yield builder.emit_done(oauth_item)
 
         elif content.type == "usage":
-            self._usage_details = add_usage_details(
-                None if content.merge_mode == "replace" else self._usage_details, content.usage_details
+            self._source_usage[usage_source] = add_usage_details(
+                None if content.merge_mode == "replace" else self._source_usage.get(usage_source),
+                content.usage_details,
             )
 
         else:
@@ -1537,7 +1562,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
 # region Input Message Conversion
 
 
-async def _items_to_messages(  # pyright: ignore[reportUnusedFunction]
+def _items_to_messages(  # pyright: ignore[reportUnusedFunction]
     input_items: Sequence[Item],
     *,
     session: AgentSession | None = None,
@@ -1571,7 +1596,7 @@ async def _items_to_messages(  # pyright: ignore[reportUnusedFunction]
             # pairs; hosted snapshots belong only in the host-managed stateless transcript.
             messages.append(Message(role="assistant", contents=requests))
     for item in input_items:
-        messages.append(await _item_to_message(item, session=session, approval_ids=approval_ids))
+        messages.append(_item_to_message(item, session=session, approval_ids=approval_ids))
     return messages
 
 
@@ -1663,7 +1688,7 @@ def _shell_command_output_to_content(output: Mapping[str, Any]) -> Content:
     )
 
 
-async def _item_to_message(  # ruff: ignore[unused-async] -- Keep the shared async conversion contract.
+def _item_to_message(
     item: Item,
     *,
     session: AgentSession | None = None,
@@ -1773,10 +1798,12 @@ async def _item_to_message(  # ruff: ignore[unused-async] -- Keep the shared asy
         request_id = (
             approval_ids.get(item["approval_request_id"]) if approval_ids is not None else item["approval_request_id"]
         )
+        pending = _load_pending_approval_requests(session).get(request_id) if request_id is not None else None
         response = Content(
             "function_approval_response",
             id=request_id,
             approved=item["approve"] is True,
+            function_call=pending.function_call if pending is not None else None,
         )
         bound = (
             _bind_approval_response_to_pending_request(response, session, consume=False)
@@ -1975,7 +2002,7 @@ async def _item_to_message(  # ruff: ignore[unused-async] -- Keep the shared asy
     raise ValueError(f"Unsupported {_item_type_name} type: {item['type']}")
 
 
-async def _output_items_to_messages(  # pyright: ignore[reportUnusedFunction]
+def _output_items_to_messages(  # pyright: ignore[reportUnusedFunction]
     history: Sequence[OutputItem],
 ) -> list[Message]:
     """Converts a sequence of OutputItem objects to a list of Message objects.
@@ -1993,7 +2020,7 @@ async def _output_items_to_messages(  # pyright: ignore[reportUnusedFunction]
     for item in history:
         if item["type"] in ("mcp_approval_request", "mcp_approval_response"):
             continue
-        messages.append(await _output_item_to_message(item))
+        messages.append(_output_item_to_message(item))
     return messages
 
 
@@ -2030,24 +2057,53 @@ def _approval_arguments_match(stored: Any, current: Any) -> bool:
     return matches(stored_value, current_value)
 
 
+def _encode_native_approval_id(request_id: str, occurrence_id: str) -> str:  # pyright: ignore[reportUnusedFunction]
+    """Keep the native occurrence in the existing private wire correlation."""
+    return _NATIVE_APPROVAL_CORRELATION_PREFIX + json.dumps([request_id, occurrence_id], separators=(",", ":"))
+
+
 def _native_approval_id(  # pyright: ignore[reportUnusedFunction]
     item: Mapping[str, Any], *, session: AgentSession | None = None
 ) -> str:
     """Resolve stored wire correlation without allowing it to redirect native authority."""
     raw_metadata = item.get("internal_metadata")
     metadata: Mapping[str, Any] = cast(Mapping[str, Any], raw_metadata) if isinstance(raw_metadata, Mapping) else {}
-    request_id = metadata.get(_NATIVE_APPROVAL_ID_KEY)
-    if not isinstance(request_id, str) or not request_id:
+    correlation = metadata.get(_NATIVE_APPROVAL_ID_KEY)
+    if not isinstance(correlation, str) or not correlation:
         raise _PublicResponseFailure(
             ValueError("The approval uses an unsupported stored format; start a new conversation.")
         )
+    request_id = correlation
     if session is not None:
         if metadata.get(_NATIVE_APPROVAL_SESSION_KEY) != session.session_id:
             raise _PublicResponseFailure(ValueError("The approval does not belong to this native session."))
+        if not correlation.startswith(_NATIVE_APPROVAL_CORRELATION_PREFIX):
+            raise _PublicResponseFailure(
+                ValueError("The approval uses an unsupported stored format; start a new conversation.")
+            )
+        try:
+            raw_parts: object = json.loads(correlation.removeprefix(_NATIVE_APPROVAL_CORRELATION_PREFIX))
+        except json.JSONDecodeError:
+            raise _PublicResponseFailure(
+                ValueError("The approval uses an unsupported stored format; start a new conversation.")
+            ) from None
+        parts = cast(list[object], raw_parts) if isinstance(raw_parts, list) else []
+        if len(parts) != 2:
+            raise _PublicResponseFailure(
+                ValueError("The approval uses an unsupported stored format; start a new conversation.")
+            )
+        native_id, occurrence_id = parts
+        if not isinstance(native_id, str) or not native_id or not isinstance(occurrence_id, str) or not occurrence_id:
+            raise _PublicResponseFailure(
+                ValueError("The approval uses an unsupported stored format; start a new conversation.")
+            )
+        request_id = native_id
         request = _load_pending_approval_requests(session).get(request_id)
         function_call = request.function_call if request is not None else None
         if (
-            function_call is None
+            request is None
+            or function_call is None
+            or request.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY) != occurrence_id
             or item.get("server_label") != (function_call.server_name or "agent_framework")
             or item.get("name") != function_call.name
             or not _approval_arguments_match(item.get("arguments"), function_call.arguments)
@@ -2058,7 +2114,7 @@ def _native_approval_id(  # pyright: ignore[reportUnusedFunction]
     return request_id
 
 
-async def _output_item_to_message(item: OutputItem, *, session: AgentSession | None = None) -> Message:
+def _output_item_to_message(item: OutputItem, *, session: AgentSession | None = None) -> Message:
     """Converts an OutputItem to a Message.
 
     Args:
@@ -2095,7 +2151,7 @@ async def _output_item_to_message(item: OutputItem, *, session: AgentSession | N
     if item["type"] == "structured_outputs":
         return Message(role="assistant", contents=[Content.from_text(_json_safe_to_str(item["output"]))])
 
-    return await _item_to_message(
+    return _item_to_message(
         cast(Item, item),
         session=session,
         _item_type_name="OutputItem",
@@ -2127,12 +2183,23 @@ def _convert_output_message_content(content: OutputMessageContent) -> Content:
     raise ValueError(f"Unsupported OutputMessageContent type: {content['type']}")
 
 
+def _check_input_file_size(data_uri: str) -> None:
+    """Enforce the protocol's per-file limit on inline file data without decoding it."""
+    _, separator, encoded = data_uri.partition(";base64,")
+    # Four base64 characters carry three bytes, less the padding.
+    size = len(encoded) * 3 // 4 - encoded[-2:].count("=") if separator else len(data_uri)
+    if size >= _MAX_INPUT_FILE_BYTES:
+        raise _PublicResponseFailure(ValueError("Each input file must be under 50 MB."))
+
+
 def _convert_file_data(data_uri: str, filename: str | None = None) -> Content:
     """Convert a file_data data URI to a Content object.
 
     For text/* MIME types, decodes the base64 content and returns it as text.
     For other types, returns a URI-based Content with the filename preserved.
     """
+    # The create route rejects oversized files before they are stored; this covers other callers.
+    _check_input_file_size(data_uri)
     # Parse data URI: data:<media_type>;base64,<data>
     if data_uri.startswith("data:") and ";base64," in data_uri:
         header, encoded = data_uri.split(";base64,", 1)

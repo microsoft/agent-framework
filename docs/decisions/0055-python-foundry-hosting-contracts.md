@@ -21,6 +21,7 @@ stronger persistence and execution guarantees than the underlying systems provid
 
 - Make required inputs and state ownership visible in public signatures.
 - Resolve identity-dependent resources from trusted request context.
+- Treat caller-supplied transcript content, links, and endpoints as untrusted unless the developer opts in.
 - Isolate workflow execution state without cloning graphs or redesigning Core.
 - Use consistent terminology while preserving protocol-specific request contracts.
 - Expose supported configuration rather than the upstream SDK's entire options surface.
@@ -65,7 +66,25 @@ Default agent parsers consume only the input and host-owned protocol fields; oth
 forwarded implicitly as run options. An `extra_fields` policy (`warn` by default, `ignore`, or `error`)
 reports them. Explicit run options come only from a custom parser's `ParsedHostedAgentRequest.options` (agents) or
 `WorkflowTurn.client_kwargs` (workflows); there is no separate option hook.
+Default agent parsers accept only input a user may author. The Responses default accepts user-role messages and
+replies to requests the host issued (approval responses, and outputs for pending user-input or computer-use calls);
+the Invocations default accepts user-role text. Other roles and item types (`system`, `developer`, `assistant`,
+tool calls, reasoning, item references) are rejected with HTTP 400 before a response is created or stored. The SDK
+also stores the input of a turn that the host fails later, so host-managed history replays stored caller input only
+when the selected parser accepted it, and keeps a call output only when it answers an unanswered host-issued call.
+For named conversations, failed turns are excluded using the last committed session head, including after a later
+successful retry or a continuation from that response ID; the history limit applies after this exclusion.
+Host output is identified by the `response_id` the SDK records on output items. There is no host switch that widens this policy: a developer who wants more converts
+the input in `parse_input`, where `ResponsesRequest.get_input_messages()` remains the unfiltered standard conversion.
+File IDs and URLs inside user messages pass to the model provider unchanged; filtering them is also a parser concern.
 Use `ResponsesRequest` for the Responses wrapper, including factory inputs.
+Resolve SDK input references asynchronously before invoking a factory or parser. The wrapper's current-turn
+input and workflow-reply helpers then perform no I/O and are synchronous. Preserve a copied wire payload in
+`raw_request` and expose normalized `ChatOptions` through `options`, excluding only input and outer host controls.
+Retain other caller settings, including model, instructions, tools, metadata, and provider-specific fields.
+This view does not grant permission to forward them: parsers must select or validate the fields they permit.
+Do not automatically collect unknown fields into `extra_body`; the OpenAI SDK has already flattened inbound
+`extra_body` into the wire payload, and an outbound `extra_body` can override host storage controls.
 Do not retain aliases for the former parser keywords or request-type name.
 
 Agent hosts accept an instance or a sync/async factory implementing a named-request callable protocol.
@@ -93,6 +112,34 @@ for captured or externally shared state. Fresh wrappers do not clone that state 
 Close factory-owned context-managed agents for the request, including failure and cancellation cleanup.
 Applications own cleanup of other resources they create; caller-owned shared resources must not be closed.
 State needed across requests belongs in supported stores, not request-owned instance fields.
+
+### Trust boundaries
+
+Trusted request context exists only behind the Foundry platform, which authenticates callers, supplies the user,
+call, and sandbox identity, and removes client copies of the identity headers. Hosted requests without that
+identity fail closed, and default state is namespaced by user and sandbox.
+
+Running a host outside Foundry is a single-developer, single-agent test mode on the developer's own machine.
+It has no authentication, trusts client-supplied identity, does not partition agent sessions by user, and binds all
+interfaces by default. Do not add code that makes this mode appear multi-user safe; document it as unsupported for
+anything else.
+
+Platform identity is not passed to tools as runtime kwargs. Core MCP tools forward every runtime kwarg whose name
+the server declares, so tools read identity from the AgentServer request context instead.
+
+`FoundryToolbox` sends the agent's Entra token and platform headers to its endpoint, so it requires an HTTPS
+Foundry host unless the developer passes `allow_non_foundry_endpoint=True`. OAuth consent links are relayed only
+by the Responses hosts and the Invocations workflow host
+for origins on an allowlist that defaults to the known Foundry consent origins; a supplied list replaces the
+default, and the default is exported so that it can be extended.
+
+A caller-supplied response ID is reserved by the SDK only while its execution or replay is retained. The agent
+host therefore checks its session store for an existing snapshot before running the agent, so a reused ID fails
+before any tool side effect rather than at the final create-if-absent write. The SDK may still record the failed
+duplicate in the response store; preventing that needs an SDK pre-creation hook.
+
+Neither Foundry hosted agents nor the AgentServer SDK define a request-body limit, and hosting does not invent
+one. Hosting enforces the Responses protocol's 50 MB per-file limit on inline file data.
 
 ### Persistence and history ownership
 
@@ -160,18 +207,31 @@ second approval store or a Foundry-specific approval dictionary in session state
 Native workflow pending authority remains checkpoint-owned.
 
 AgentServer's wire IDs differ from native approval IDs. Retain only transport correlation in the
-response item's internal metadata; it is not executable authority. The native session must still
-contain the matching pending request. Save that session before publishing a resumable approval.
-Remove the separate approval-store configuration and exports without silently migrating old pending work.
+response item's internal metadata; it is not executable authority. Correlate each wire item to the
+session and to an occurrence token on the native pending request snapshot, even if a provider reuses
+an identical call ID. The native session must still contain the matching pending request. Save that
+session before publishing a resumable approval. Remove the separate approval-store configuration and
+exports without silently migrating old pending work or wire records without occurrence correlation.
 
 This migration preserves Core's existing session-level guarantees. Durable single-consumption across
 workers and independently restored old snapshots requires separate native session-store coordination.
 Do not implement that guarantee in a hosting-specific approval manager.
 
-The intended HTTP contract rejects incomplete hosted MCP approval sets before streaming, response headers,
-`response.created`, or protected dispatch, without consuming pending authority. A complete batch may mix
-approvals and rejections. Exact pre-header HTTP 400 behavior remains blocked on a suitable public SDK
-validation hook under #9537; the native approval migration does not claim to implement that requirement.
+For #9530, both Responses hosts require complete MCP approval batches. The agent host validates all
+unanswered approvals already issued to the client before agent initialization or dispatch and rejects
+missing, duplicate, unknown, stale, or mismatched replies without changing pending approval state. A
+complete batch may mix approvals and rejections but not new user messages. Approvals queued by
+`ToolApprovalMiddleware` are issued one at a time; each response can reveal the next approval. Existing
+agent-host partial `function_call_output` continuations remain supported. Native workflows require a
+complete batch of all pending replies.
+
+Clients must submit every decision in the currently issued MCP batch together, then check the next
+response for additional approvals. Retry an invalid batch against the original continuation.
+
+The interim transport emits a terminal failed response with HTTP 200 after `response.created`. The
+intended HTTP contract rejects incomplete hosted MCP approval sets before streaming, response headers,
+or `response.created`, without consuming pending authority. Exact pre-header HTTP 400 behavior remains
+blocked on a suitable public SDK validation hook under #9537; do not move `response.created` to simulate it.
 
 Represent invocation-time OAuth consent as structured consent with incomplete response status.
 Pair each OAuth-interrupted invocation with one terminal result and preserve every authorized batch result.

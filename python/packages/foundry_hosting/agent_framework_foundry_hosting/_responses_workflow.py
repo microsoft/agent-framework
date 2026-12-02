@@ -61,11 +61,12 @@ from ._responses_shared import (
     _request_without_reserved_metadata,  # pyright: ignore[reportPrivateUsage]
     _SignalledIterator,  # pyright: ignore[reportPrivateUsage]
 )
-from ._scope import FoundryRequestScope
 from ._shared import (
     CheckpointStoreProvider,
     ContextScopedStoreProvider,
+    FoundryRequestScope,
     HostedWorkflowRun,
+    InvalidHostedRequest,
     ResponsesRequest,
     WorkflowConflictError,
     WorkflowResolver,
@@ -207,8 +208,8 @@ def _validate_reply_part(part: object) -> MessageContent:
     return cast(MessageContent, fields)
 
 
-async def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str, Any]:
-    items = await request.get_input_items()
+def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str, Any]:
+    items = request.get_input_items()
     if not run.pending_requests or not items:
         raise _WorkflowRequestError("Workflow replies require an exact pending stored checkpoint.")
     replies: dict[str, Any] = {}
@@ -238,7 +239,7 @@ async def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> di
             if isinstance(pending.data, Content) and pending.data.type == "function_approval_request":
                 raise _WorkflowRequestError("An approval cannot be replaced by a function result.")
             if item.get("type") == "computer_call_output":
-                message = await _item_to_message(input_item)
+                message = _item_to_message(input_item)
                 if len(message.contents) != 1:
                     raise _WorkflowRequestError(
                         "A computer reply requires a typed screenshot and safety acknowledgement."
@@ -301,6 +302,10 @@ async def _project(
 ) -> list[ResponseStreamEvent]:
     updates: list[AgentResponseUpdate] = []
     complete_message = False
+    if event.type in ("executor_completed", "executor_failed"):
+        # A later invocation of the same executor is a new run whose usage snapshots restart.
+        tracker.close_usage_source(event.executor_id)
+        return []
     if event.type == "request_info":
         wire_id = IdGenerator.new_id("call", str(stream.response["id"]))
         if isinstance(event.data, Content) and event.data.type == "function_approval_request":
@@ -379,6 +384,7 @@ async def _project(
             async for item in tracker.handle_update(
                 update,
                 complete_message=complete_message,
+                usage_source=event.executor_id,
                 final_answer_content_index=final_content_index,
             )
         ]
@@ -474,8 +480,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             response_store: Backend for caller-facing Responses persistence, not the wire-level `store` flag.
             checkpoint_store_provider: Scoped checkpoint storage. Defaults to `CheckpointStoreProvider`.
                 Native workflow history and pending replies are checkpoint-owned, not agent-session-owned.
-            allowed_oauth_consent_origins: Optional exact HTTPS origins for consent links. Omission retains
-                safe-HTTPS validation; an empty sequence rejects all origins.
+            allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission allows
+                only the known Foundry consent origins in `DEFAULT_OAUTH_CONSENT_ORIGINS`; a provided
+                sequence replaces them, and an empty sequence rejects all origins. Entries are origins
+                such as `"https://auth.example.com"`, or `"https://*.example.com"` for any subdomain.
             sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
                 `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
                 Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
@@ -610,7 +618,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             scope = FoundryRequestScope.from_context(
                 self.config, platform_context, local_session_id=context.response_id
             )
-            hosted = ResponsesRequest(request, context, scope)
+            hosted = await ResponsesRequest.from_context(request, context, scope)
             workflow = await self._resolver.resolve(hosted)
             resources = AsyncExitStack()
             await resources.__aenter__()
@@ -805,8 +813,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                                 if resilient:
                                     yield stream.checkpoint()
                             if (
-                                event.type == "request_info" and event.request_id not in represented_pending
-                            ) or event.type in ("output", "intermediate", "data"):
+                                (event.type == "request_info" and event.request_id not in represented_pending)
+                                or event.type in ("output", "intermediate", "data")
+                                or (event.type in ("executor_completed", "executor_failed") and buffered)
+                            ):
                                 buffered.append(event)
                             elif event.type == "superstep_started" and run.stored and run.snapshot is None:
                                 await run.stage(_snapshot(stream), checkpoint_id=iterator.stamp)
@@ -869,7 +879,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             persisted_abort = await abort()
             message = (
                 str(exc)
-                if isinstance(exc, (_WorkflowRequestError, WorkflowConflictError))
+                if isinstance(exc, (_WorkflowRequestError, WorkflowConflictError, InvalidHostedRequest))
                 else f"Native workflow {phase} failed. Validate the typed input and current scoped continuation, "
                 "or start a fresh workflow lineage."
             )

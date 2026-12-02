@@ -609,6 +609,126 @@ def test_loading_pending_approval_requests_does_not_create_state() -> None:
     assert "tool_approval" not in session.state
 
 
+def test_loading_pending_approval_ids_excludes_staged_decisions() -> None:
+    from agent_framework._tools import _load_pending_approval_ids
+
+    requests = [
+        Content.from_function_approval_request(
+            id=request_id,
+            function_call=Content.from_function_call(request_id, "tool", arguments={}, hosted=True),
+        )
+        for request_id in ("pending", "group-staged", "mixed-pending", "mixed-staged")
+    ]
+    session = AgentSession(session_id="approval-pending-ids")
+    session.state["tool_approval"] = {
+        "pending_approval_requests": [request.to_dict() for request in requests[:2]],
+        "already_approved_approval_request_groups": [
+            {
+                "approval_request_ids": ["group-staged"],
+                "approval_responses": [
+                    Content(
+                        "function_approval_response",
+                        id="group-staged",
+                        approved=True,
+                        additional_properties={"_approval_request_id": "group-staged"},
+                    ).to_dict()
+                ],
+            }
+        ],
+        "pending_mixed_pause_batch": {
+            "items": [
+                {"kind": "approval", "request": requests[2].to_dict()},
+                {
+                    "kind": "approval",
+                    "request": requests[3].to_dict(),
+                    "response": Content("function_approval_response", id="mixed-staged", approved=False).to_dict(),
+                },
+                {"kind": "host", "request": Content.from_function_call("host-call", "tool").to_dict()},
+            ]
+        },
+    }
+    original_state = copy.deepcopy(session.state)
+
+    assert _load_pending_approval_ids(session) == {"pending", "mixed-pending"}
+    assert session.state == original_state
+
+
+def test_loading_pending_approval_ids_does_not_convert_typed_state() -> None:
+    from agent_framework._harness._tool_approval import ToolApprovalState
+    from agent_framework._tools import _load_pending_approval_ids
+
+    session = AgentSession(session_id="typed-approval-read-only")
+    state = ToolApprovalState()
+    session.state["tool_approval"] = state
+
+    assert _load_pending_approval_ids(session) == set()
+    assert session.state["tool_approval"] is state
+
+
+def test_loading_mixed_pause_host_calls_reads_pending_and_answered_without_mutation() -> None:
+    from agent_framework._tools import _load_mixed_pause_host_calls
+
+    session = AgentSession(session_id="mixed-pause-read-only")
+    first = Content.from_function_call("host-a", "tool", id="occurrence-a")
+    second = Content.from_function_call("host-b", "tool", id="occurrence-b")
+    computer = Content.from_computer_tool_call(id="computer-item", call_id="computer", actions=[{"type": "screenshot"}])
+    session.state["tool_approval"] = {
+        "pending_mixed_pause_batch": {
+            "items": [
+                {"kind": "host", "request": first.to_dict()},
+                {
+                    "kind": "host",
+                    "request": second.to_dict(),
+                    "response": Content.from_function_result("host-b", result="done").to_dict(),
+                },
+                {"kind": "host", "request": computer.to_dict()},
+                {"kind": "approval", "request": first.to_dict()},
+            ]
+        }
+    }
+    original_state = copy.deepcopy(session.state)
+
+    assert _load_mixed_pause_host_calls(None) == {}
+    assert _load_mixed_pause_host_calls(session) == {
+        ("function_call", "host-a"): True,
+        ("function_call", "host-b"): False,
+        ("computer_tool_call", "computer"): True,
+    }
+    assert session.state == original_state
+
+
+def test_loading_queued_approval_ids_reads_all_middleware_states_without_mutating() -> None:
+    from agent_framework._harness._tool_approval import ToolApprovalState
+    from agent_framework._tools import _load_collected_approval_response_ids, _load_queued_approval_ids
+
+    default_request = Content.from_function_approval_request(
+        id="queued-default",
+        function_call=Content.from_function_call("queued-default", "tool", arguments={}, hosted=True),
+    )
+    custom_request = Content.from_function_approval_request(
+        id="queued-custom",
+        function_call=Content.from_function_call("queued-custom", "tool", arguments={}, hosted=True),
+    )
+    collected_response = default_request.to_function_approval_response(approved=False)
+    collected_response.additional_properties["_approval_request_id"] = "queued-default"
+    session = AgentSession(session_id="queued-approval-read-only")
+    session.state["tool_approval"] = {
+        "queued_approval_requests": [default_request.to_dict()],
+        "collected_approval_responses": [collected_response.to_dict()],
+    }
+    custom_state = ToolApprovalState(
+        queued_approval_requests=[custom_request],
+        collected_approval_responses=[collected_response],
+    )
+    session.state["custom_approval"] = custom_state
+    original_default_state = copy.deepcopy(session.state["tool_approval"])
+
+    assert _load_queued_approval_ids(session) == {"queued-default", "queued-custom"}
+    assert _load_collected_approval_response_ids(session) == {"queued-default"}
+    assert session.state["tool_approval"] == original_default_state
+    assert session.state["custom_approval"] is custom_state
+
+
 def test_occurrence_aware_approval_rejects_stale_reused_call_id_response(caplog: pytest.LogCaptureFixture) -> None:
     from agent_framework._tools import (
         _bind_approval_responses_to_pending_requests,

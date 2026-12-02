@@ -18,9 +18,9 @@ from agent_framework import (
     WorkflowContext,
     handler,
 )
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_foundry_hosting import (
+from agent_framework.foundry import (
     CheckpointStoreProvider,
+    FoundryChatClient,
     ResponsesRequest,
     ResponsesWorkflowHostServer,
     WorkflowTurn,
@@ -99,9 +99,9 @@ def build_workflow(request: ResponsesRequest) -> Workflow:
     )
 
 
-async def parse_input(request: ResponsesRequest) -> WorkflowTurn[SloganRequest]:
+def parse_input(request: ResponsesRequest) -> WorkflowTurn[SloganRequest]:
     """Parse only this turn's Responses text; history and checkpoint selection belong to the host."""
-    return WorkflowTurn(input=SloganRequest.model_validate_json(await request.get_input_text() or ""))
+    return WorkflowTurn(input=SloganRequest.model_validate_json(request.get_input_text() or ""))
 
 
 def main() -> None:

@@ -22,8 +22,7 @@ from contextlib import AsyncExitStack
 from types import TracebackType
 
 from agent_framework import Agent, tool
-from agent_framework.foundry import FoundryChatClient, FoundryToolbox
-from agent_framework_foundry_hosting import ResponsesHostServer, ResponsesRequest
+from agent_framework.foundry import FoundryChatClient, FoundryToolbox, ResponsesHostServer, ResponsesRequest
 from azure.ai.agentserver.core import AgentConfig, get_request_context
 from azure.identity.aio import AzureCliCredential, ManagedIdentityCredential
 from dotenv import load_dotenv
