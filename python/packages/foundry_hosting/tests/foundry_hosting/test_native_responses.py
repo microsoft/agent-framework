@@ -28,6 +28,7 @@ from agent_framework import (
     Message,
     RawAgent,
     ResponseStream,
+    UsageDetails,
     Workflow,
     WorkflowBuilder,
     WorkflowContext,
@@ -711,7 +712,7 @@ class _ReplaceUsageClient(BaseChatClient):
         self, *, messages: Sequence[Message], stream: bool, options: Mapping[str, Any], **kwargs: Any
     ) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
         self.call_count += 1
-        usage = {"input_token_count": 10 * self.call_count, "output_token_count": self.call_count}
+        usage: UsageDetails = {"input_token_count": 10 * self.call_count, "output_token_count": self.call_count}
 
         async def updates() -> AsyncIterator[ChatResponseUpdate]:
             yield ChatResponseUpdate(role="assistant", contents=[Content.from_text(f"run {self.call_count}")])
