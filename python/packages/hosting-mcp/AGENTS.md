@@ -37,12 +37,23 @@ property names. Schema enforcement does not provide execution isolation.
 
 `WorkflowMCPTool` owns only the schema derived from the start executor. It
 requires exactly one input type. Workflow factories and continuation policy
-remain application-owned. Pending external-input requests raise because the
-adapter does not own a human-in-the-loop continuation contract.
+remain application-owned. Pending external-input requests return an
+`is_error` result because the adapter does not own a human-in-the-loop
+continuation contract.
+
+Both `call_tool(...)` methods return `CallToolResult(is_error=True)` with the
+fixed text `Error executing tool <name>` when target resolution, input
+conversion, the session store, or the run fails, and log the
+exception under the sensitive-data policy. Do not send exception text to MCP
+clients. `MCPError` raised by the run propagates. Validation errors report JSON
+paths and failed schema keywords or Pydantic error types, never input values.
 
 When configured with `AgentState`, the adapter performs session get/run/set.
 Applications still derive and authorize the session identifier and serialize
-concurrent calls for the same session.
+concurrent calls for the same session. `AgentMCPTool.call_tool(...,
+session_owner=...)` scopes the session id with
+`agent_framework_hosting.scoped_session_key` for both read and write. Do not
+mix scoped and raw keys in one store.
 
 MCP tool arguments are JSON-only and have no native multimodal content-block
 union. Do not add a package-owned JSON convention for image or audio input.
@@ -55,10 +66,12 @@ The helper targets `CallToolResult.content`. Do not add sampling-only
 `ToolUseContent` to its output; MCP sampling has a separate response content
 union.
 
-Content marked with `user_input_request` raises `ValueError` before conversion,
-including mixed text/control output. Conversion expects current-run output,
-not replayed history. Applications own continuation and protocol error
-translation; the adapter still persists configured sessions before conversion.
+Content marked with `user_input_request` makes `mcp_from_run(...)` raise
+`ValueError` before conversion, including mixed text/control output.
+`AgentMCPTool.call_tool(...)` translates that failure into an `is_error` result.
+Conversion expects current-run output, not replayed history. Applications own
+continuation and protocol error translation; the adapter still persists
+configured sessions before conversion.
 
 `CallToolResult` is a single final result. Streamable HTTP transports MCP
 messages rather than partial result content; progress notifications and

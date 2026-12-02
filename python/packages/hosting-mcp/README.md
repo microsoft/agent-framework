@@ -109,18 +109,20 @@ copies their values into Agent Framework chat options.
 
 `call_tool(...)` validates the complete generated input schema, including
 nested constraints, before conversion, agent execution, or session-store
-access. Invalid arguments raise `MCPError` with `INVALID_PARAMS`. Valid exposed
-chat options still override the agent's defaults. The adapter's
+access. Invalid arguments raise `MCPError` with `INVALID_PARAMS`. The error
+names the failing JSON path and schema keyword, not the submitted value. Valid
+exposed chat options still override the agent's defaults. The adapter's
 `mcp_to_run(...)` method remains a conversion helper, not a schema validator.
 
 If the agent output contains content marked as requiring user input,
-`mcp_from_run(...)` and `AgentMCPTool.call_tool(...)` raise `ValueError` instead
-of returning a successful MCP result. This includes function approvals,
+`mcp_from_run(...)` raises `ValueError`, and `AgentMCPTool.call_tool(...)`
+returns an error result (`is_error=True`) instead of a successful MCP result.
+This includes function approvals,
 caller-executed function calls, and consent requests, even when the output also
 contains text. Applications own the continuation contract and protocol error
 translation. Conversion expects current-run output, not replayed conversation
 history. With a configured session parameter, the adapter stores the updated
-session before conversion raises; the error does not roll back the run or any
+session before conversion fails; the error does not roll back the run or any
 side effects that preceded the input request.
 
 Treat `parameters` and `chat_option_parameters` as trusted application
@@ -152,10 +154,25 @@ validates MCP arguments against that derived type before calling
 
 Workflow instances preserve execution state, so applications that need
 independent calls should supply a `WorkflowState` factory with
-`cache_target=False`, as above. Checkpoint restoration, human-in-the-loop
+`cache_target=False`, as above. See
+[When caching a workflow is safe](../hosting/README.md#when-caching-a-workflow-is-safe).
+`AgentMCPTool` does not accept `workflow.as_agent()` targets; use
+`WorkflowMCPTool` for workflows. Checkpoint restoration, human-in-the-loop
 responses, and continuation identifiers remain application-owned contracts.
-If a workflow requests external input, the adapter raises instead of returning
-an empty successful tool result.
+If a workflow requests external input, `call_tool(...)` returns an error result
+(`is_error=True`) instead of an empty successful tool result.
+
+When target resolution (for example a state factory), input conversion, the
+session store, or the agent or workflow run fails, `call_tool(...)` returns a
+`CallToolResult` with `is_error=True` and the text `Error executing tool <name>`.
+This matches the high-level `MCPServer`. The exception text can contain provider
+error bodies, endpoints, deployment names, or file paths, so the adapter does
+not send it to the client. It logs the failure on the `agent_framework.hosting.mcp`
+logger: the error type always, and the exception with its traceback only when
+sensitive-data logging is enabled. An `MCPError` raised by the run still
+propagates, so your app can send a specific protocol error. To handle raw
+exceptions yourself, call `mcp_to_run(...)`, run the target, and call
+`mcp_from_run(...)` in your own handler.
 
 Pass an existing `AgentState` plus `session_id_parameter` to persist an
 `AgentSession`:
@@ -174,6 +191,21 @@ The application must authenticate or authorize that session identifier and
 serialize concurrent calls for the same session. The adapter only performs the
 `AgentState` session-store get/run/set sequence. A configured session parameter
 is always marked required in the generated MCP schema.
+
+The session id is a tool argument, so the client chooses it. Two clients that
+send the same id share one conversation. When more than one user reaches the
+server, pass the authenticated principal as `session_owner`:
+
+```python
+result = await agent_tool.call_tool(name, arguments, session_owner=authenticated_user_id)
+```
+
+The adapter then stores the session under
+`scoped_session_key(session_owner, session_id)` (from `agent-framework-hosting`),
+so the same id under another owner is a different conversation. Derive the
+owner from your server's authentication, not from tool arguments. Pass
+`session_owner` on every call that uses this `AgentState`; a call without it
+uses the raw id and could address a scoped session by its key.
 
 The session identifier is an opaque, application-defined key. Neither MCP nor
 Agent Framework prescribes its format. `AgentMCPTool` treats it as the key for

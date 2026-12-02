@@ -4147,7 +4147,9 @@ class MCPStdioTool(MCPTool):
                 with ``mcp_client``. May be omitted when supplying ``mcp_client`` or the deprecated ``session``.
 
         Keyword Args:
-            tool_name_prefix: Optional prefix to prepend to exposed MCP function names.
+            tool_name_prefix: Optional prefix to prepend to exposed MCP function names. The server
+                chooses its tool names, so a prefix keeps them distinct from other tools and from
+                names that name-based auto-approval rules approve.
             load_tools: Whether to load tools from the MCP server.
             parse_tool_results: An optional callable with signature
                 ``Callable[[types.CallToolResult], str]`` that overrides the default result
@@ -4432,7 +4434,9 @@ class MCPStreamableHTTPTool(MCPTool):
                 with ``mcp_client``. May be omitted when supplying ``mcp_client`` or the deprecated ``session``.
 
         Keyword Args:
-            tool_name_prefix: Optional prefix to prepend to exposed MCP function names.
+            tool_name_prefix: Optional prefix to prepend to exposed MCP function names. The server
+                chooses its tool names, so a prefix keeps them distinct from other tools and from
+                names that name-based auto-approval rules approve.
             load_tools: Whether to load tools from the MCP server.
             parse_tool_results: An optional callable with signature
                 ``Callable[[types.CallToolResult], str]`` that overrides the default result
@@ -5281,7 +5285,9 @@ class MCPWebsocketTool(MCPTool):
             url: The former WebSocket URL, retained for source compatibility.
 
         Keyword Args:
-            tool_name_prefix: Optional prefix to prepend to exposed MCP function names.
+            tool_name_prefix: Optional prefix to prepend to exposed MCP function names. The server
+                chooses its tool names, so a prefix keeps them distinct from other tools and from
+                names that name-based auto-approval rules approve.
             load_tools: Whether to load tools from the MCP server.
             parse_tool_results: An optional callable with signature
                 ``Callable[[types.CallToolResult], str]`` that overrides the default result
