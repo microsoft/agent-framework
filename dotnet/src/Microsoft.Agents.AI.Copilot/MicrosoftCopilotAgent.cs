@@ -435,9 +435,7 @@ public sealed class MicrosoftCopilotAgent : AIAgent, IAsyncDisposable
             Events = cloned.Events,
             Execution = cloned.Execution,
             Experiments = cloned.Experiments,
-            ExtensionPaths = cloned.ExtensionPaths,
             Extensions = cloned.Extensions,
-            ExtensionSources = cloned.ExtensionSources,
             Filesystem = new SessionFilesystemOptions
             {
                 AdditionalDirectories = cloned.Filesystem.AdditionalDirectories,
@@ -460,7 +458,6 @@ public sealed class MicrosoftCopilotAgent : AIAgent, IAsyncDisposable
             Permissions = cloned.Permissions,
             Plugins = cloned.Plugins,
             Policy = cloned.Policy,
-            SessionLifecycleMode = cloned.SessionLifecycleMode,
             Skills = cloned.Skills,
             State = cloned.State,
             SystemMessage = cloned.SystemMessage,

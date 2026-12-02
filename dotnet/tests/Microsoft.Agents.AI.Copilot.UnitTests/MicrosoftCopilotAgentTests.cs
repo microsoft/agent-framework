@@ -1104,7 +1104,7 @@ public sealed class MicrosoftCopilotAgentTests
             return objectProperty.GetValue(mock)!;
         }
 
-        if (type == typeof(ExtensionSources) || type == typeof(GitHubMcpToolConfig))
+        if (type == typeof(GitHubMcpToolConfig))
         {
             object dto = Activator.CreateInstance(type)!;
             int dtoIndex = index;
@@ -1163,8 +1163,7 @@ public sealed class MicrosoftCopilotAgentTests
             return expectedSeq.Cast<object?>().SequenceEqual(actualSeq.Cast<object?>());
         }
 
-        if (expected.GetType() == actual.GetType() &&
-            (expected is ExtensionSources || expected is GitHubMcpToolConfig))
+        if (expected is GitHubMcpToolConfig && actual is GitHubMcpToolConfig)
         {
             PropertyInfo[] dtoProperties = expected.GetType()
                 .GetProperties(BindingFlags.Instance | BindingFlags.Public)
