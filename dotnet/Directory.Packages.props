@@ -27,7 +27,11 @@
     <PackageVersion Include="CommunityToolkit.Aspire.OllamaSharp" Version="17.0.0" />
     <PackageVersion Include="MessagePack" Version="3.1.12" /> <!-- Transitive dependency of Aspire pinned to newer version due to vulnerability in 2.5.192 -->
     <!-- Azure.* -->
-    <PackageVersion Include="Azure.AI.AgentServer.Core" Version="1.0.0-beta.31" />
+    <!-- Keep Azure.AI.AgentServer.Core aligned with Azure.AI.AgentServer.Responses 1.0.0-beta.9.
+         Core 1.0.0-beta.31 requires protocol-scoped resilient task execution that Responses 1.0.0-beta.9 does not enter,
+         causing ResilientBackground responses to fail with "Resilient tasks are disabled for this host".
+         Update both together once Responses 1.0.0-beta.10 or newer is published. -->
+    <PackageVersion Include="Azure.AI.AgentServer.Core" Version="1.0.0-beta.30" />
     <PackageVersion Include="Azure.AI.AgentServer.Invocations" Version="1.0.0-beta.8" />
     <PackageVersion Include="Azure.AI.AgentServer.Responses" Version="1.0.0-beta.9" />
     <PackageVersion Include="Azure.Search.Documents" Version="12.1.0" />
@@ -45,6 +49,7 @@
     <!-- Microsoft.Azure.* -->
     <PackageVersion Include="Microsoft.Azure.Cosmos" Version="3.64.0" />
     <PackageVersion Include="Microsoft.Data.Sqlite" Version="$(BCLVersion)" />
+    <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.15" />
     <!-- Newtonsoft.Json -->
     <PackageVersion Include="Newtonsoft.Json" Version="13.0.4" />
     <!-- System.* -->
@@ -151,7 +156,6 @@
     <!-- AWS -->
     <PackageVersion Include="AWS.Bedrock.MEAI" Version="1.0.0" />
     <!-- Test -->
-    <PackageVersion Include="Microsoft.AspNetCore.TestHost" Condition="'$(TargetFramework)' == 'net10.0'" Version="10.0.15" />
     <PackageVersion Include="Microsoft.AspNetCore.TestHost" Condition="'$(TargetFramework)' == 'net11.0'" Version="$(BCLVersion)" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
     <PackageVersion Include="Moq" Version="[4.18.4]" />
