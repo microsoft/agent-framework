@@ -95,6 +95,7 @@ from agent_framework_foundry_hosting import (
     ResponsesRequest,
 )
 from agent_framework_foundry_hosting._responses_shared import (
+    _HOSTED_PROVIDER_USAGE_KEY,  # pyright: ignore[reportPrivateUsage]
     _INCOMPLETE_REASON_KEY,  # pyright: ignore[reportPrivateUsage]
     _NATIVE_APPROVAL_ID_KEY,  # pyright: ignore[reportPrivateUsage]
     _NATIVE_APPROVAL_OCCURRENCE_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -962,6 +963,31 @@ async def test_output_item_tracker_keeps_mixed_text_and_refusal_in_one_message()
         (0, "output_text"),
         (1, "refusal"),
     ]
+
+
+async def test_output_item_tracker_scopes_replace_usage_to_its_source() -> None:
+    stream = ResponseEventStream(response_id="resp_usage")
+    stream.emit_created()
+    stream.emit_in_progress()
+    _hosted_internal_metadata(stream)[_HOSTED_PROVIDER_USAGE_KEY] = {"input_token_count": 7, "output_token_count": 1}
+    tracker = _OutputItemTracker(stream)
+
+    async def record(source: str | None, input_tokens: int, merge_mode: Literal["append", "replace"]) -> None:
+        usage = Content.from_usage(
+            {"input_token_count": input_tokens, "output_token_count": input_tokens // 10}, merge_mode=merge_mode
+        )
+        async for _ in tracker.handle(usage, usage_source=source):
+            pass
+
+    await record("a", 100, "append")
+    await record("b", 30, "replace")
+    await record("a", 250, "replace")
+    await record("b", 70, "replace")
+    tracker.close_usage_source("a")
+    await record("a", 40, "replace")
+
+    # Restored usage (7/1), a's closed run (250/25), b's latest snapshot (70/7), and a's new run (40/4).
+    assert tracker.usage_details == {"input_token_count": 367, "output_token_count": 37}
 
 
 async def test_item_to_message_marks_refusal_text() -> None:
@@ -6399,6 +6425,45 @@ class TestStreaming:
             "total_tokens": 21,
         }
         assert "Content type 'usage' is not supported yet" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("merge_modes", "expected"),
+        [
+            pytest.param(("replace", "replace"), (250, 25), id="replace-snapshots"),
+            pytest.param(("append", "append"), (350, 35), id="append-increments"),
+            pytest.param(("append", "replace"), (250, 25), id="replace-after-append"),
+        ],
+    )
+    async def test_usage_honors_merge_mode(
+        self,
+        merge_modes: tuple[Literal["append", "replace"], Literal["append", "replace"]],
+        expected: tuple[int, int],
+    ) -> None:
+        agent = _make_agent(
+            stream_updates=[
+                AgentResponseUpdate(contents=[Content.from_text("Hello")], role="assistant"),
+                *(
+                    AgentResponseUpdate(
+                        contents=[
+                            Content.from_usage(
+                                {"input_token_count": input_tokens, "output_token_count": input_tokens // 10},
+                                merge_mode=merge_mode,
+                            )
+                        ],
+                        role="assistant",
+                        # Provider turns in one run can report different response IDs.
+                        response_id=f"provider-turn-{index}",
+                    )
+                    for index, (input_tokens, merge_mode) in enumerate(zip((100, 250), merge_modes, strict=True))
+                ),
+            ]
+        )
+
+        resp = await _post(_make_server(agent), stream=True)
+
+        assert resp.status_code == 200
+        usage = _parse_sse_events(resp.text)[-1]["data"]["response"]["usage"]
+        assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (*expected, sum(expected))
 
     async def test_function_call_streaming(self) -> None:
         agent = _make_agent(

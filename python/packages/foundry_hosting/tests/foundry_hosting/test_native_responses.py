@@ -29,6 +29,7 @@ from agent_framework import (
     Message,
     RawAgent,
     ResponseStream,
+    UsageDetails,
     Workflow,
     WorkflowBuilder,
     WorkflowContext,
@@ -404,6 +405,104 @@ async def test_graph_change_cannot_choose_a_new_unrelated_checkpoint() -> None:
     second = await _post(incompatible, '{"text":"two"}', previous_response_id=first["id"])
     assert second["status"] == "failed"
     assert "graph" in second["error"]["message"]
+
+
+class _UsageFanout(Executor):
+    def __init__(self) -> None:
+        super().__init__("fanout")
+
+    @handler
+    async def start(self, message: str, ctx: WorkflowContext[str]) -> None:
+        await ctx.send_message(message, target_id="a")
+        await ctx.send_message(message, target_id="a")
+        await ctx.send_message(message, target_id="b")
+
+
+class _UsageAgent(Executor):
+    """Streams usage like the function-invocation loop: an increment, then a cumulative run snapshot."""
+
+    def __init__(self, executor_id: str, usage: Sequence[tuple[int, Literal["append", "replace"]]]) -> None:
+        super().__init__(executor_id)
+        self.usage = usage
+
+    @handler
+    async def run(self, message: str, ctx: WorkflowContext[str, AgentResponseUpdate]) -> None:
+        for input_tokens, merge_mode in self.usage:
+            await ctx.yield_output(
+                AgentResponseUpdate(
+                    contents=[
+                        Content.from_usage(
+                            {"input_token_count": input_tokens, "output_token_count": input_tokens // 10},
+                            merge_mode=merge_mode,
+                        )
+                    ],
+                    role="assistant",
+                )
+            )
+            await asyncio.sleep(0)
+        if self.id == "b":
+            await ctx.send_message(message, target_id="a")
+
+
+async def test_workflow_usage_keeps_each_agent_run_when_snapshots_replace() -> None:
+    def build(request: ResponsesRequest) -> Workflow:
+        fanout = _UsageFanout()
+        agent_a = _UsageAgent("a", [(100, "append"), (250, "replace")])
+        agent_b = _UsageAgent("b", [(30, "replace"), (70, "replace")])
+        return (
+            WorkflowBuilder(name="usage", start_executor=fanout)
+            .add_edge(fanout, agent_a)
+            .add_edge(fanout, agent_b)
+            .add_edge(agent_b, agent_a)
+            .build()
+        )
+
+    response = await _post(_server(build, parser=_parse_text), "go")
+
+    assert response["status"] == "completed", response
+    # Agent a runs twice in the fan-out superstep and once more in the next superstep.
+    assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (3 * 250 + 70, 3 * 25 + 7)
+
+
+class _ReplaceUsageClient(BaseChatClient):
+    """Streams each call's usage as one native ``replace`` snapshot, as Bedrock, Gemini or Ollama do."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.call_count = 0
+
+    def _inner_get_response(
+        self, *, messages: Sequence[Message], stream: bool, options: Mapping[str, Any], **kwargs: Any
+    ) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+        self.call_count += 1
+        usage: UsageDetails = {"input_token_count": 10 * self.call_count, "output_token_count": self.call_count}
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            yield ChatResponseUpdate(role="assistant", contents=[Content.from_text(f"run {self.call_count}")])
+            yield ChatResponseUpdate(contents=[Content.from_usage(usage, merge_mode="replace")], finish_reason="stop")
+
+        return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
+
+
+class _AutonomousAgentExecutor(AgentExecutor):
+    """Runs its agent twice in one invocation, like handoff autonomous mode."""
+
+    async def _run_agent_streaming(
+        self, ctx: WorkflowContext[Any, AgentResponseUpdate], *, messages: list[Message] | None = None
+    ) -> AgentResponse | None:
+        await super()._run_agent_streaming(ctx, messages=messages)
+        return await super()._run_agent_streaming(ctx, messages=messages)
+
+
+async def test_workflow_usage_keeps_each_agent_run_within_one_executor_invocation() -> None:
+    def build(request: ResponsesRequest) -> Workflow:
+        agent = Agent(client=_ReplaceUsageClient(), name="usage")
+        return WorkflowBuilder(name="usage", start_executor=_AutonomousAgentExecutor(agent, id="agent")).build()
+
+    response = await _post(_server(build, parser=_parse_text), "go")
+
+    assert response["status"] == "completed", response
+    assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (10 + 20, 1 + 2)
 
 
 async def test_generic_pending_replies_are_complete_and_consumed_once() -> None:

@@ -240,6 +240,10 @@ async def _project(
 ) -> list[ResponseStreamEvent]:
     updates: list[AgentResponseUpdate] = []
     complete_message = False
+    if event.type in ("executor_completed", "executor_failed"):
+        # A later invocation of the same executor is a new run whose usage snapshots restart.
+        tracker.close_usage_source(event.executor_id)
+        return []
     if event.type == "request_info":
         wire_id = IdGenerator.new_id("call", str(stream.response["id"]))
         if isinstance(event.data, Content) and event.data.type == "function_approval_request":
@@ -318,6 +322,7 @@ async def _project(
             async for item in tracker.handle_update(
                 update,
                 complete_message=complete_message,
+                usage_source=event.executor_id,
                 final_answer_content_index=final_content_index,
             )
         ]
@@ -746,8 +751,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                                 if resilient:
                                     yield stream.checkpoint()
                             if (
-                                event.type == "request_info" and event.request_id not in represented_pending
-                            ) or event.type in ("output", "intermediate", "data"):
+                                (event.type == "request_info" and event.request_id not in represented_pending)
+                                or event.type in ("output", "intermediate", "data")
+                                or (event.type in ("executor_completed", "executor_failed") and buffered)
+                            ):
                                 buffered.append(event)
                             elif event.type == "superstep_started" and run.stored and run.snapshot is None:
                                 await run.stage(_snapshot(stream), checkpoint_id=iterator.stamp)
