@@ -36,7 +36,7 @@
     <PackageVersion Include="Azure.AI.Agents.Persistent" Version="1.2.0-beta.10" />
     <PackageVersion Include="Azure.Core" Version="1.65.0" />
     <PackageVersion Include="Azure.Identity" Version="1.21.0" />
-    <PackageVersion Include="Azure.Storage.Blobs" Version="12.29.2" />
+    <PackageVersion Include="Azure.Storage.Blobs" Version="12.30.2" />
     <PackageVersion Include="DotNetEnv" Version="3.2.0" />
     <PackageVersion Include="Azure.Monitor.OpenTelemetry.Exporter" Version="1.10.0" />
     <!-- Google Gemini  -->
@@ -115,22 +115,22 @@
     <!-- Agent SDKs -->
     <PackageVersion Include="Microsoft.Copilot.SDK" Version="2.0.2" />
     <PackageVersion Include="ResponsibleAI.AgentHooks" Version="0.1.0-alpha.5" />
-    <PackageVersion Include="Microsoft.Agents.CopilotStudio.Client" Version="1.9.35-beta" />
+    <PackageVersion Include="Microsoft.Agents.CopilotStudio.Client" Version="1.10.66-beta" />
     <!-- M365 Agents SDK -->
     <PackageVersion Include="AdaptiveCards" Version="3.1.0" />
-    <PackageVersion Include="Microsoft.Agents.Authentication.Msal" Version="1.9.35-beta" />
-    <PackageVersion Include="Microsoft.Agents.Hosting.AspNetCore" Version="1.9.35-beta" />
+    <PackageVersion Include="Microsoft.Agents.Authentication.Msal" Version="1.10.66-beta" />
+    <PackageVersion Include="Microsoft.Agents.Hosting.AspNetCore" Version="1.10.66-beta" />
     <!-- A2A -->
     <PackageVersion Include="A2A" Version="1.0.0-preview4" />
     <PackageVersion Include="A2A.AspNetCore" Version="1.0.0-preview4" />
     <PackageVersion Include="A2A.Grpc" Version="1.0.0-preview4" />
     <!-- MCP -->
-    <PackageVersion Include="ModelContextProtocol" Version="2.2.0" />
-    <PackageVersion Include="ModelContextProtocol.Extensions.Tasks" Version="2.2.0" />
+    <PackageVersion Include="ModelContextProtocol" Version="2.4.0" />
+    <PackageVersion Include="ModelContextProtocol.Extensions.Tasks" Version="2.4.0" />
     <PackageVersion Include="YamlDotNet" Version="18.1.0" />
     <!-- Hyperlight -->
-    <PackageVersion Include="Hyperlight.HyperlightSandbox.Api" Version="0.9.0" />
-    <PackageVersion Include="Hyperlight.HyperlightSandbox.Guest.Python" Version="0.9.0" />
+    <PackageVersion Include="Hyperlight.HyperlightSandbox.Api" Version="0.10.0" />
+    <PackageVersion Include="Hyperlight.HyperlightSandbox.Guest.Python" Version="0.10.0" />
     <!-- Inference SDKs -->
     <PackageVersion Include="Dapr.AI.Microsoft.Extensions" Version="1.18.5" />
     <PackageVersion Include="Microsoft.ML.OnnxRuntimeGenAI" Version="0.15.2" />
@@ -145,7 +145,7 @@
     <PackageVersion Include="Microsoft.Agents.ObjectModel.PowerFx" Version="2026.5.5" />
     <PackageVersion Include="Microsoft.PowerFx.Interpreter" Version="1.8.1" />
     <!-- Valkey -->
-    <PackageVersion Include="Valkey.Glide" Version="1.1.0" />
+    <PackageVersion Include="Valkey.Glide" Version="1.2.0" />
     <!-- Console UX -->
     <PackageVersion Include="Spectre.Console" Version="0.49.1" />
     <!-- AWS -->
