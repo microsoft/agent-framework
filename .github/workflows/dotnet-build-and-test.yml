@@ -132,10 +132,9 @@ jobs:
 
       - name: Restore dotnet solutions
         shell: bash
-        env:
-          # A job-local cache captures all packages downloaded for this restore, and only those packages.
-          NUGET_PACKAGES: ${{ runner.temp }}/dotnet-build-packages
         run: |
+          # Keep the isolated cache under /mnt/nuget on Linux, as set by the disk-space action.
+          export NUGET_PACKAGES="${NUGET_PACKAGES:-$RUNNER_TEMP}/dotnet-build-packages"
           echo "NUGET_PACKAGES=$NUGET_PACKAGES" >> "$GITHUB_ENV"
           while IFS= read -r -d '' solution; do
             dotnet restore "$solution" -p:Configuration=${{ matrix.configuration }} -p:CopilotSkipCliDownload=true --warnaserror
