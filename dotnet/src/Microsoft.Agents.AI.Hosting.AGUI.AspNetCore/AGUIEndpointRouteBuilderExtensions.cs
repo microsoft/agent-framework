@@ -24,8 +24,8 @@ namespace Microsoft.Agents.AI.Hosting.AGUI.AspNetCore;
 /// <remarks>
 /// The pipeline that converts <see cref="ChatResponseUpdate"/> streams into AG-UI events is provided by
 /// the public AG-UI .NET SDK (<c>ChatResponseUpdateAGUIExtensions.AsAGUIEventStreamAsync</c>).
-/// This class layers Agent Framework concerns (<see cref="AIHostAgent"/>, <see cref="AgentSessionStore"/>,
-/// <see cref="IsolationKeyScopedAgentSessionStore"/>) on top of that pipeline.
+/// This class layers Agent Framework concerns (<see cref="AgentSessionStore"/> persistence and caller-scoped
+/// session isolation) on top of that pipeline.
 /// </remarks>
 public static class AGUIEndpointRouteBuilderExtensions
 {
@@ -63,8 +63,8 @@ public static class AGUIEndpointRouteBuilderExtensions
 
         string agentName = agentBuilder.Name;
         var agent = endpoints.ServiceProvider.GetRequiredKeyedService<AIAgent>(agentName);
-        return MapAGUIServerCore(endpoints, pattern, context =>
-            CreateHostAgent(context.RequestServices, agent, agentName, sessionStorageIdentity: agentName));
+        var isolationFactory = IsolationKeyScopedAgentSessionStoreFactory.Create(endpoints.ServiceProvider, agentName);
+        return MapAGUIServerCore(endpoints, pattern, _ => (agent, agentName, isolationFactory));
     }
 
     /// <summary>
@@ -96,11 +96,12 @@ public static class AGUIEndpointRouteBuilderExtensions
         ArgumentNullException.ThrowIfNull(agentName);
 
         HostedAgentResolution.EnsureAgentRegistered(endpoints.ServiceProvider, agentName);
+        var isolationFactory = IsolationKeyScopedAgentSessionStoreFactory.Create(endpoints.ServiceProvider, agentName);
 
         return MapAGUIServerCore(endpoints, pattern, context =>
         {
             var agent = context.RequestServices.GetRequiredKeyedService<AIAgent>(agentName);
-            return CreateHostAgent(context.RequestServices, agent, agentName, sessionStorageIdentity: agentName);
+            return (agent, agentName, isolationFactory);
         });
     }
 
@@ -149,8 +150,9 @@ public static class AGUIEndpointRouteBuilderExtensions
                 return null;
             }
 
+            // The agent is only known per request, so its isolation settings are read per request too.
             string agentName = HostedAgentResolution.GetSelectedAgentName(agent);
-            return CreateHostAgent(context.RequestServices, agent, agentName, sessionStorageIdentity: agentName);
+            return (agent, agentName, IsolationKeyScopedAgentSessionStoreFactory.Create(context.RequestServices, agentName));
         });
     }
 
@@ -186,14 +188,12 @@ public static class AGUIEndpointRouteBuilderExtensions
     /// <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>.
     /// </para>
     /// <para>
-    /// This method automatically wraps the keyed session store in
-    /// <see cref="IsolationKeyScopedAgentSessionStore"/> unless that decorator is already present.
-    /// The wrapper adds the caller's isolation partition to both session lookups and saves.
-    /// When a provider is registered, the automatically added wrapper rejects missing or blank
-    /// isolation keys instead of falling back to shared storage. Without a provider, that wrapper
-    /// leaves keys unchanged: any caller who knows a thread ID can access that persisted session.
-    /// This shared mode is unsafe for multi-user hosts. An existing isolation decorator retains
-    /// its configured strictness.
+    /// Session keys contain the thread ID and the agent's identity, and session lookups and saves add the
+    /// caller's isolation key from the provider. When a provider is registered, missing or blank isolation keys are rejected
+    /// instead of falling back to shared storage. Without a provider, keys carry no isolation partition:
+    /// any caller who knows a thread ID can access that persisted session. This shared mode is unsafe for
+    /// multi-user hosts. A session store registered with <c>WithSessionStore(...)</c> uses the isolation
+    /// settings it was registered with.
     /// </para>
     /// <para>
     /// Isolation does not authenticate callers or authorize access to the agent or its tools.
@@ -214,15 +214,15 @@ public static class AGUIEndpointRouteBuilderExtensions
 
         // A named agent is identified by its name, like the named, hosted, and selector mappings, so the same agent
         // exposed through several mappings continues the same conversations. Unnamed agents keep their instance identity.
-        string? sessionStorageIdentity = string.IsNullOrWhiteSpace(aiAgent.Name) ? null : aiAgent.Name;
-        return MapAGUIServerCore(endpoints, pattern, context =>
-            CreateHostAgent(context.RequestServices, aiAgent, aiAgent.Name, sessionStorageIdentity));
+        string? agentName = string.IsNullOrWhiteSpace(aiAgent.Name) ? null : aiAgent.Name;
+        var isolationFactory = IsolationKeyScopedAgentSessionStoreFactory.Create(endpoints.ServiceProvider, agentName);
+        return MapAGUIServerCore(endpoints, pattern, _ => (aiAgent, agentName, isolationFactory));
     }
 
     private static IEndpointConventionBuilder MapAGUIServerCore(
         IEndpointRouteBuilder endpoints,
         string pattern,
-        Func<HttpContext, AIHostAgent?> hostAgentFactory)
+        Func<HttpContext, (AIAgent Agent, string? AgentName, IsolationKeyScopedAgentSessionStoreFactory IsolationFactory)?> agentResolver)
     {
         IEndpointConventionBuilder endpoint = endpoints.MapPost(pattern, async (
             [FromBody] RunAgentInput? input,
@@ -236,10 +236,14 @@ public static class AGUIEndpointRouteBuilderExtensions
             }
 
             // Resolve the agent before any session state is loaded so an unmatched selection never touches storage.
-            if (hostAgentFactory(context) is not { } hostAgent)
+            if (agentResolver(context) is not { } resolved)
             {
                 return Results.NotFound();
             }
+
+#pragma warning disable MAAI001
+            FeatureUsage.MarkUsed((int)FeatureIndex.HostingAgent);
+#pragma warning restore MAAI001
 
             var jsonSerializerOptions = jsonOptions.Value.SerializerOptions;
             var streamOptions = context.GetEndpoint()?.Metadata.GetMetadata<AGUIStreamOptions>()
@@ -253,9 +257,21 @@ public static class AGUIEndpointRouteBuilderExtensions
             var threadId = string.IsNullOrWhiteSpace(ctx.Input.ThreadId) ? Guid.NewGuid().ToString("N") : ctx.Input.ThreadId;
             ctx.Input.ThreadId = threadId;
 
-            var session = await hostAgent.GetOrCreateSessionAsync(threadId, cancellationToken).ConfigureAwait(false);
+            (AIAgent agent, string? agentName, IsolationKeyScopedAgentSessionStoreFactory isolationFactory) = resolved;
+            AgentSessionStoreKey sessionKey = new AgentSessionStoreKey(threadId).WithPartition(
+                AgentSessionStoreKey.AgentIdPartitionName,
+                agentName ?? agent.Name ?? agent.Id);
 
-            var events = hostAgent
+            // Without a registered store, sessions are ephemeral, but isolation rules still apply.
+            AgentSessionStore registeredStore =
+                context.RequestServices.GetKeyedService<AgentSessionStore>(agentName) ?? new NoopAgentSessionStore();
+
+            // The caller's isolation key is read once and used for both the load and the save.
+            AgentSessionStore sessionStore = await isolationFactory
+                .CreateStoreAsync(registeredStore, cancellationToken).ConfigureAwait(false);
+            var session = await sessionStore.GetOrCreateSessionAsync(agent, sessionKey, cancellationToken).ConfigureAwait(false);
+
+            var events = agent
                 .RunStreamingAsync(
                     ctx.Messages,
                     session: session,
@@ -265,7 +281,7 @@ public static class AGUIEndpointRouteBuilderExtensions
                 .AsAGUIEventStreamAsync(ctx, cancellationToken);
 
             // Wrap the event stream to save the session after streaming completes.
-            var eventsWithSessionSave = SaveSessionAfterStreamingAsync(events, hostAgent, threadId, session, cancellationToken);
+            var eventsWithSessionSave = SaveSessionAfterStreamingAsync(events, sessionStore, agent, sessionKey, session, cancellationToken);
 
             // The framework provides a first-class SSE result that flows through the
             // configured ASP.NET Core JsonSerializerOptions (which AddAGUIServer() augments with
@@ -277,25 +293,6 @@ public static class AGUIEndpointRouteBuilderExtensions
         return endpoint;
     }
 
-    private static AIHostAgent CreateHostAgent(
-        IServiceProvider services,
-        AIAgent agent,
-        string? sessionStoreKey,
-        string? sessionStorageIdentity)
-    {
-        var agentSessionStore = services.GetKeyedService<AgentSessionStore>(sessionStoreKey);
-
-        // Ensure that we have an IsolationKeyScopedAgentSessionStore registered.
-        var isolationKeyProvider = services.GetService<AgentIsolationKeyProvider>();
-        if (agentSessionStore?.GetService<IsolationKeyScopedAgentSessionStore>() is null)
-        {
-            agentSessionStore ??= new NoopAgentSessionStore();
-            agentSessionStore = new IsolationKeyScopedAgentSessionStore(agentSessionStore, isolationKeyProvider, new() { Strict = isolationKeyProvider != null });
-        }
-
-        return new AIHostAgent(agent, agentSessionStore, sessionStorageIdentity);
-    }
-
     private static void MarkFeatureUsed()
     {
 #pragma warning disable MAAI001
@@ -305,8 +302,9 @@ public static class AGUIEndpointRouteBuilderExtensions
 
     private static async IAsyncEnumerable<BaseEvent> SaveSessionAfterStreamingAsync(
         IAsyncEnumerable<BaseEvent> events,
-        AIHostAgent hostAgent,
-        string threadId,
+        AgentSessionStore sessionStore,
+        AIAgent agent,
+        AgentSessionStoreKey sessionKey,
         AgentSession session,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
@@ -315,6 +313,6 @@ public static class AGUIEndpointRouteBuilderExtensions
             yield return evt;
         }
 
-        await hostAgent.SaveSessionAsync(threadId, session, cancellationToken).ConfigureAwait(false);
+        await sessionStore.SaveSessionAsync(agent, sessionKey, session, cancellationToken).ConfigureAwait(false);
     }
 }

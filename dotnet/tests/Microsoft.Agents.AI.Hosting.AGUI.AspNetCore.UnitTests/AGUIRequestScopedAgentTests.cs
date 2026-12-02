@@ -48,7 +48,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
                         return agent;
                     },
                     ServiceLifetime.Scoped)
-                    .WithInMemorySessionStore(withIsolation: false);
+                    .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
             },
             app => app.MapAGUIServer("assistant", "/ag-ui"));
 
@@ -82,7 +82,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
                         return new TurnCountingAgent(name);
                     },
                     ServiceLifetime.Transient)
-                    .WithInMemorySessionStore(withIsolation: false);
+                    .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
             },
             app => app.MapAGUIServer(agentBuilder!, "/ag-ui"));
 
@@ -111,7 +111,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
                         Interlocked.Increment(ref createdAgents);
                         return new TurnCountingAgent(name);
                     })
-                    .WithInMemorySessionStore(withIsolation: false);
+                    .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
             },
             app =>
             {
@@ -158,7 +158,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         // Arrange
         TurnCountingAgent agent = new("assistant");
         await this.StartAsync(
-            services => services.AddAIAgent("assistant", (_, _) => agent).WithInMemorySessionStore(withIsolation: false),
+            services => services.AddAIAgent("assistant", (_, _) => agent).WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true),
             app =>
             {
                 app.MapAGUIServer(agentName: "assistant", pattern: "/chat");
@@ -306,6 +306,19 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         // Act & Assert
         InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(() => this.SendRunAsync("/ag-ui", "thread-1"));
         Assert.Contains("stable name", exception.Message);
+    }
+
+    [Fact]
+    public async Task MapAGUIServer_Run_MarksHostedAgentFeatureUsedAsync()
+    {
+        // Arrange
+        await this.StartAsync(_ => { }, app => app.MapAGUIServer("/ag-ui", new TurnCountingAgent("assistant")));
+
+        // Act
+        _ = await this.PostRunAsync("/ag-ui", "thread-1");
+
+        // Assert
+        AGUIEndpointRouteBuilderExtensionsTests.AssertFeatureUsed(71);
     }
 
     public async ValueTask DisposeAsync()

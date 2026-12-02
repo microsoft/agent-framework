@@ -139,10 +139,9 @@ public class HostedUserIdTests
         // when it has a conversation id; here we plant it directly so we can drive a resume request).
         // The session is scoped to the same user ("alice") that will resume it.
         const string ConversationId = "resume-chat-id";
-        AIAgent storageAgent = new FoundryHostingAgent(capturingAgent, "default");
         await sessionStore.SaveSessionAsync(
-            storageAgent,
-            new AgentSessionStoreKey(ConversationId).WithPartition("user", TestUserId),
+            capturingAgent,
+            new AgentSessionStoreKey(ConversationId).WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "default").WithPartition("user", TestUserId),
             capturingAgent.LastSession,
             CancellationToken.None);
 
@@ -169,15 +168,14 @@ public class HostedUserIdTests
         var (freshRequest, freshContext) = BuildFreshRequest();
         await DrainAsync(aliceHandler.CreateAsync(freshRequest, freshContext.Object, CancellationToken.None));
         const string ConversationId = "resume-chat-id";
-        AIAgent storageAgent = new FoundryHostingAgent(capturingAgent, "default");
 
         // Plant Alice's stamped session UNDER BOB'S partition to simulate a session that reached Bob's
         // key despite the per-user path partitioning (e.g. a non-partitioning custom store, or in-process
         // tampering). The 403 identity check is the defense-in-depth layer that must still reject it even
         // when the physical partition was bypassed.
         await sessionStore.SaveSessionAsync(
-            storageAgent,
-            new AgentSessionStoreKey(ConversationId).WithPartition("user", "bob"),
+            capturingAgent,
+            new AgentSessionStoreKey(ConversationId).WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "default").WithPartition("user", "bob"),
             capturingAgent.LastSession!,
             CancellationToken.None);
 
@@ -203,10 +201,9 @@ public class HostedUserIdTests
         var sessionStore = new TestAgentSessionStore();
         const string ConversationId = "untagged-chat-id";
         var untagged = await capturingAgent.CreateSessionAsync(CancellationToken.None);
-        AIAgent storageAgent = new FoundryHostingAgent(capturingAgent, "default");
         await sessionStore.SaveSessionAsync(
-            storageAgent,
-            new AgentSessionStoreKey(ConversationId).WithPartition("user", "alice"),
+            capturingAgent,
+            new AgentSessionStoreKey(ConversationId).WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "default").WithPartition("user", "alice"),
             untagged,
             CancellationToken.None);
 

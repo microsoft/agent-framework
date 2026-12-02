@@ -887,13 +887,11 @@ public class AgentFrameworkResponseHandlerTests
             firstEvents.Add(evt);
         }
 
-        var storageAgent = new FoundryHostingAgent(
-            agent,
-            FoundryHostingAgent.ResolveSessionStorageIdentity(agent));
         var storageKey = new AgentSessionStoreKey("conv-harness-local")
+            .WithPartition(AgentSessionStoreKey.AgentIdPartitionName, FoundrySessionIdentity.Resolve(agent))
             .WithPartition("user", "alice");
         var savedSession = Assert.IsType<ChatClientAgentSession>(
-            await store.GetSessionAsync(storageAgent, storageKey, CancellationToken.None));
+            await store.GetSessionAsync(agent, storageKey, CancellationToken.None));
 
         var secondEvents = new List<ResponseStreamEvent>();
         await foreach (var evt in handler.CreateAsync(
@@ -1295,12 +1293,10 @@ public class AgentFrameworkResponseHandlerTests
     private static async Task<string> SerializedSessionOfAsync(AIAgent agent, TestAgentSessionStore store, string responseId)
     {
         var sessionKey = HostedConversationKey.Resolve(conversationId: null, previousResponseId: null, responseId);
-        AIAgent storageAgent = new FoundryHostingAgent(
-            agent,
-            FoundryHostingAgent.ResolveSessionStorageIdentity(agent));
         var storageKey = new AgentSessionStoreKey(sessionKey!)
+            .WithPartition(AgentSessionStoreKey.AgentIdPartitionName, FoundrySessionIdentity.Resolve(agent))
             .WithPartition("user", "alice");
-        var session = await store.GetSessionAsync(storageAgent, storageKey, CancellationToken.None);
+        var session = await store.GetSessionAsync(agent, storageKey, CancellationToken.None);
 
         // The handler persists the session at the end of every turn, so a missing one means the turn did
         // not get that far and the assertions below would otherwise pass without proving anything.

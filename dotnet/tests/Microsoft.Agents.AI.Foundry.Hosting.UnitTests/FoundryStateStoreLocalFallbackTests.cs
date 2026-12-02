@@ -38,7 +38,9 @@ public sealed class FoundryStateStoreLocalFallbackTests
             var checkpointStore = new FoundryJsonCheckpointStore();
 
             // Act
-            var key = new AgentSessionStoreKey("conversation-1").WithPartition("user", "user-1");
+            var key = new AgentSessionStoreKey("conversation-1")
+                .WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "name:local-fallback-agent")
+                .WithPartition("user", "user-1");
             await sessionStore.SaveSessionAsync(agent, key, new TestSession());
             AgentSession? session = await sessionStore.GetSessionAsync(agent, key);
 
