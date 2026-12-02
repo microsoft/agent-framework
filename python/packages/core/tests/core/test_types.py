@@ -5893,6 +5893,54 @@ class _FailingCloseIterator:
 class TestResponseStreamCleanupHooks:
     """Tests for cleanup hooks (after stream consumption, before finalizer)."""
 
+    @pytest.mark.parametrize("wrapped", [False, True])
+    @pytest.mark.parametrize("finalize_while_pulling", [False, True])
+    async def test_failed_concurrent_close_allows_finalization(
+        self, wrapped: bool, finalize_while_pulling: bool
+    ) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        events: list[str] = []
+
+        async def updates() -> AsyncIterable[str]:
+            try:
+                started.set()
+                await release.wait()
+                yield "first"
+                yield "second"
+            finally:
+                events.append("iterator")
+
+        stream: ResponseStream[str, str] = ResponseStream(
+            updates(), finalizer="".join, cleanup_hooks=[lambda: events.append("inner")]
+        )
+        if wrapped:
+            stream = stream.map(str.upper, "".join).with_cleanup_hook(lambda: events.append("outer"))
+        pull = asyncio.create_task(anext(stream))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            with pytest.raises(RuntimeError, match="already running"):
+                await stream.close()
+            assert events == (["inner", "outer"] if wrapped else ["inner"])
+
+            if finalize_while_pulling:
+                with pytest.raises(RuntimeError, match="already running"):
+                    await stream.get_final_response()
+                assert not pull.done()
+
+            release.set()
+            assert await asyncio.wait_for(pull, timeout=5) == ("FIRST" if wrapped else "first")
+            expected = "FIRSTSECOND" if wrapped else "firstsecond"
+            assert await stream.get_final_response() == expected
+            assert await stream.get_final_response() == expected
+            assert events == (["inner", "outer", "iterator"] if wrapped else ["inner", "iterator"])
+        finally:
+            release.set()
+            if not pull.done():
+                pull.cancel()
+            await asyncio.gather(pull, return_exceptions=True)
+            await stream.close()
+
     async def test_close_closes_iterator_and_runs_cleanup_once(self) -> None:
         """Closing a partially consumed stream releases its iterator and cleanup hooks."""
         events: list[str] = []
