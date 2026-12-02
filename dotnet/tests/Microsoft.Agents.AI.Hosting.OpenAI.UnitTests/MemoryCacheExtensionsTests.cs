@@ -26,10 +26,10 @@ public sealed class MemoryCacheExtensionsTests
         var cache = new MemoryCache(new MemoryCacheOptions());
         object key = new();
         var ownerFactoryEntered = NewSignal();
-        var releaseOwnerFactory = NewSignal();
+        using var releaseOwnerFactory = new ManualResetEventSlim();
         var queuedWaiterFactoryEntered = NewSignal();
         var newCallerFactoryEntered = NewSignal();
-        var releaseRetryFactory = NewSignal();
+        using var releaseRetryFactory = new ManualResetEventSlim();
         var ownerFailure = new InvalidOperationException("The first factory attempt failed.");
         int factoryCallCount = 0;
         int activeFactoryCount = 0;
@@ -47,11 +47,11 @@ public sealed class MemoryCacheExtensionsTests
                 {
                     case 1:
                         ownerFactoryEntered.TrySetResult(true);
-                        releaseOwnerFactory.Task.WaitAsync(s_gateTimeout).GetAwaiter().GetResult();
+                        Assert.True(releaseOwnerFactory.Wait(s_gateTimeout), "Timed out waiting to release the owner factory.");
                         throw ownerFailure;
                     case 2:
                         queuedWaiterFactoryEntered.TrySetResult(true);
-                        releaseRetryFactory.Task.WaitAsync(s_gateTimeout).GetAwaiter().GetResult();
+                        Assert.True(releaseRetryFactory.Wait(s_gateTimeout), "Timed out waiting to release the retry factory.");
                         return new object();
                     case 3:
                         newCallerFactoryEntered.TrySetResult(true);
@@ -81,7 +81,7 @@ public sealed class MemoryCacheExtensionsTests
             Assert.False(queuedWaiter.IsCompleted);
 
             // Fail the first owner only after the waiter has queued on its semaphore.
-            releaseOwnerFactory.TrySetResult(true);
+            releaseOwnerFactory.Set();
             InvalidOperationException observedFailure = await Assert.ThrowsAsync<InvalidOperationException>(
                 async () => await owner.WaitAsync(s_gateTimeout));
             Assert.Same(ownerFailure, observedFailure);
@@ -99,8 +99,8 @@ public sealed class MemoryCacheExtensionsTests
         }
         finally
         {
-            releaseOwnerFactory.TrySetResult(true);
-            releaseRetryFactory.TrySetResult(true);
+            releaseOwnerFactory.Set();
+            releaseRetryFactory.Set();
             if (owner is not null)
             {
                 try
@@ -145,7 +145,7 @@ public sealed class MemoryCacheExtensionsTests
         object key = new();
         object expectedValue = new();
         var ownerFactoryEntered = NewSignal();
-        var releaseOwnerFactory = NewSignal();
+        using var releaseOwnerFactory = new ManualResetEventSlim();
         int factoryCallCount = 0;
         Task<object>? owner = null;
         Task<object>? healthyWaiter = null;
@@ -154,7 +154,7 @@ public sealed class MemoryCacheExtensionsTests
         {
             Interlocked.Increment(ref factoryCallCount);
             ownerFactoryEntered.TrySetResult(true);
-            releaseOwnerFactory.Task.WaitAsync(s_gateTimeout).GetAwaiter().GetResult();
+            Assert.True(releaseOwnerFactory.Wait(s_gateTimeout), "Timed out waiting to release the owner factory.");
             return expectedValue;
         }
 
@@ -178,7 +178,7 @@ public sealed class MemoryCacheExtensionsTests
         }
         finally
         {
-            releaseOwnerFactory.TrySetResult(true);
+            releaseOwnerFactory.Set();
             if (owner is not null)
             {
                 await owner.WaitAsync(s_gateTimeout);
