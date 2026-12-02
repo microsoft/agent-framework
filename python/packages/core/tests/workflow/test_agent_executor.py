@@ -15,6 +15,7 @@ from agent_framework import (
     Content,
     Message,
     ResponseStream,
+    UsageDetails,
     WorkflowBuilder,
     WorkflowEvent,
     WorkflowRunState,
@@ -168,7 +169,7 @@ class _ReplaceUsageAgent(BaseAgent):
         **kwargs: Any,
     ) -> ResponseStream[AgentResponseUpdate, AgentResponse[Any]]:
         self.call_count += 1
-        usage = {"input_token_count": 10 * self.call_count, "output_token_count": self.call_count}
+        usage: UsageDetails = {"input_token_count": 10 * self.call_count, "output_token_count": self.call_count}
 
         async def _stream() -> AsyncIterable[AgentResponseUpdate]:
             yield AgentResponseUpdate(contents=[Content.from_text(text=f"run {self.call_count}")], role="assistant")
@@ -180,7 +181,7 @@ class _ReplaceUsageAgent(BaseAgent):
 class _RunsAgentTwiceExecutor(AgentExecutor):
     """Runs its agent twice per invocation, like handoff autonomous mode."""
 
-    def __init__(self, agent: BaseAgent, **kwargs: Any) -> None:
+    def __init__(self, agent: _ReplaceUsageAgent, **kwargs: Any) -> None:
         super().__init__(agent, **kwargs)
         self.response_usage: list[Any] = []
 
