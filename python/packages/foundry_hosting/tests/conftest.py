@@ -130,7 +130,9 @@ def native_approval_agent(request: pytest.FixtureRequest) -> tuple[Agent, list[s
 
     executions: list[str] = []
     calls: list[list[Message]] = []
-    paths: tuple[str, ...] = getattr(request, "param", ("/safe",))
+    fixture_param: Any = getattr(request, "param", ("/safe",))
+    with_middleware = isinstance(fixture_param, Mapping)
+    paths: tuple[str, ...] = tuple(fixture_param["paths"]) if with_middleware else fixture_param
 
     @tool(approval_mode="always_require")
     def delete_file(path: str) -> str:
@@ -162,7 +164,62 @@ def native_approval_agent(request: pytest.FixtureRequest) -> tuple[Agent, list[s
 
             return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
 
-    return Agent[ChatOptions](client=ApprovalClient(), tools=[delete_file]), executions, calls
+    middleware = None
+    if with_middleware:
+        from agent_framework import ToolApprovalMiddleware
+
+        middleware = [ToolApprovalMiddleware()]
+    return Agent[ChatOptions](client=ApprovalClient(), tools=[delete_file], middleware=middleware), executions, calls
+
+
+@pytest.fixture
+def native_mixed_approval_agent() -> tuple[Agent, list[str], list[list[Message]]]:
+    from agent_framework import (
+        Agent,
+        BaseChatClient,
+        ChatOptions,
+        ChatResponse,
+        ChatResponseUpdate,
+        Content,
+        FunctionInvocationLayer,
+        FunctionTool,
+        ResponseStream,
+        tool,
+    )
+
+    executions: list[str] = []
+    calls: list[list[Message]] = []
+
+    @tool(approval_mode="always_require")
+    def delete_file(path: str) -> str:
+        """Record a protected operation without accessing the filesystem."""
+        executions.append(path)
+        return "deleted"
+
+    class MixedClient(FunctionInvocationLayer[ChatOptions], BaseChatClient[ChatOptions]):
+        def _inner_get_response(
+            self, *, messages: Sequence[Message], stream: bool, options: Mapping[str, Any], **kwargs: Any
+        ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+            calls.append(list(messages))
+            contents = (
+                [
+                    Content.from_function_call(
+                        "approval-call", "delete_file", arguments={"path": "/safe"}, id="approval-occurrence"
+                    ),
+                    Content.from_function_call("host-a", "host_tool", arguments={}, id="host-occurrence-a"),
+                    Content.from_function_call("host-b", "host_tool", arguments={}, id="host-occurrence-b"),
+                ]
+                if len(calls) == 1
+                else [Content.from_text("done")]
+            )
+
+            async def updates() -> AsyncIterator[ChatResponseUpdate]:
+                yield ChatResponseUpdate(role="assistant", contents=contents)
+
+            return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
+
+    host_tool = FunctionTool(name="host_tool", func=None, description="Executed by the caller")
+    return Agent[ChatOptions](client=MixedClient(), tools=[delete_file, host_tool]), executions, calls
 
 
 @pytest.fixture

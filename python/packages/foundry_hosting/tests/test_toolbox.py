@@ -2205,15 +2205,8 @@ async def test_toolbox_oauth_consent_preserves_a_mixed_pending_batch(
                 host,
                 {
                     "input": [
-                        {
-                            "type": "message",
-                            "role": "user",
-                            "content": [{"type": "input_text", "text": "Keep this instruction until input arrives."}],
-                        },
-                        *[
-                            {"type": "mcp_approval_response", "approval_request_id": approval["id"], "approve": True}
-                            for approval in approvals
-                        ],
+                        {"type": "mcp_approval_response", "approval_request_id": approval["id"], "approve": True}
+                        for approval in approvals
                     ],
                     "previous_response_id": first["id"],
                     "stream": stream,
@@ -2259,8 +2252,6 @@ async def test_toolbox_oauth_consent_preserves_a_mixed_pending_batch(
             pending_call_id: "pending-result" if pending_kind == "approval" else "provided-input",
         }
         assert not model.history_errors
-        if approval_resume:
-            assert "Keep this instruction until input arrives." in json.dumps(model.requests[1]["input"])
         assert pending.executions == 1
         assert not any(item["type"] == "oauth_consent_request" for item in second["output"])
 
@@ -2462,7 +2453,14 @@ async def test_toolbox_oauth_consent_remains_distinct_from_native_policy_approva
         assert len(approvals) == 3
         assert not mcp.calls
         assert not any(item["type"] == "oauth_consent_request" for item in first["output"])
-        second, _ = await post_consent_response(
+        decisions = [
+            {"type": "mcp_approval_response", "approval_request_id": approval["id"], "approve": True}
+            for approval in approvals
+        ]
+        session = await sessions.store.get(first["id"])
+        assert session is not None
+        before = session.to_dict()
+        rejected, _ = await post_consent_response(
             host,
             {
                 "input": [
@@ -2471,11 +2469,21 @@ async def test_toolbox_oauth_consent_remains_distinct_from_native_policy_approva
                         "role": "user",
                         "content": [{"type": "input_text", "text": "Keep this instruction."}],
                     },
-                    *[
-                        {"type": "mcp_approval_response", "approval_request_id": approval["id"], "approve": True}
-                        for approval in approvals
-                    ],
+                    *decisions,
                 ],
+                "previous_response_id": first["id"],
+                "stream": stream,
+            },
+        )
+        assert rejected["status"] == "failed"
+        assert "cannot be mixed with new input" in rejected["error"]["message"]
+        unchanged = await sessions.store.get(first["id"])
+        assert unchanged is not None and unchanged.to_dict() == before
+        assert not mcp.calls
+        second, _ = await post_consent_response(
+            host,
+            {
+                "input": decisions,
                 "previous_response_id": first["id"],
                 "stream": stream,
             },
@@ -2498,7 +2506,6 @@ async def test_toolbox_oauth_consent_remains_distinct_from_native_policy_approva
             provider_input = model.requests[1]["input"]
             assert sum(item["type"] == "function_call_output" for item in provider_input) == 3
             assert not any(item["type"] in ("function_call", "mcp_approval_response") for item in provider_input)
-            assert any("Keep this instruction." in json.dumps(item) for item in provider_input)
 
 
 async def test_generic_mcp_does_not_translate_toolbox_consent() -> None:

@@ -107,6 +107,8 @@ _MODEL_OUTPUT_KIND_KEY = "model_output_kind"
 _MODEL_OUTPUT_REFUSAL = "refusal"
 _NATIVE_APPROVAL_ID_KEY = "agent_framework_approval_id"
 _NATIVE_APPROVAL_SESSION_KEY = "agent_framework_approval_session_id"
+_NATIVE_APPROVAL_CORRELATION_PREFIX = "agent-framework-approval-v1:"
+_NATIVE_APPROVAL_OCCURRENCE_KEY = "_foundry_approval_occurrence"
 _HOSTED_PROVIDER_STATE_KEY = "_foundry_provider_background"
 _HOSTED_SOURCE_CONVERSATION_KEY = "_foundry_source_conversation"
 _HOSTED_SERVICE_CHILD_KEY = "_foundry_service_child"
@@ -1775,10 +1777,12 @@ def _item_to_message(
         request_id = (
             approval_ids.get(item["approval_request_id"]) if approval_ids is not None else item["approval_request_id"]
         )
+        pending = _load_pending_approval_requests(session).get(request_id) if request_id is not None else None
         response = Content(
             "function_approval_response",
             id=request_id,
             approved=item["approve"] is True,
+            function_call=pending.function_call if pending is not None else None,
         )
         bound = (
             _bind_approval_response_to_pending_request(response, session, consume=False)
@@ -2032,24 +2036,53 @@ def _approval_arguments_match(stored: Any, current: Any) -> bool:
     return matches(stored_value, current_value)
 
 
+def _encode_native_approval_id(request_id: str, occurrence_id: str) -> str:  # pyright: ignore[reportUnusedFunction]
+    """Keep the native occurrence in the existing private wire correlation."""
+    return _NATIVE_APPROVAL_CORRELATION_PREFIX + json.dumps([request_id, occurrence_id], separators=(",", ":"))
+
+
 def _native_approval_id(  # pyright: ignore[reportUnusedFunction]
     item: Mapping[str, Any], *, session: AgentSession | None = None
 ) -> str:
     """Resolve stored wire correlation without allowing it to redirect native authority."""
     raw_metadata = item.get("internal_metadata")
     metadata: Mapping[str, Any] = cast(Mapping[str, Any], raw_metadata) if isinstance(raw_metadata, Mapping) else {}
-    request_id = metadata.get(_NATIVE_APPROVAL_ID_KEY)
-    if not isinstance(request_id, str) or not request_id:
+    correlation = metadata.get(_NATIVE_APPROVAL_ID_KEY)
+    if not isinstance(correlation, str) or not correlation:
         raise _PublicResponseFailure(
             ValueError("The approval uses an unsupported stored format; start a new conversation.")
         )
+    request_id = correlation
     if session is not None:
         if metadata.get(_NATIVE_APPROVAL_SESSION_KEY) != session.session_id:
             raise _PublicResponseFailure(ValueError("The approval does not belong to this native session."))
+        if not correlation.startswith(_NATIVE_APPROVAL_CORRELATION_PREFIX):
+            raise _PublicResponseFailure(
+                ValueError("The approval uses an unsupported stored format; start a new conversation.")
+            )
+        try:
+            raw_parts: object = json.loads(correlation.removeprefix(_NATIVE_APPROVAL_CORRELATION_PREFIX))
+        except json.JSONDecodeError:
+            raise _PublicResponseFailure(
+                ValueError("The approval uses an unsupported stored format; start a new conversation.")
+            ) from None
+        parts = cast(list[object], raw_parts) if isinstance(raw_parts, list) else []
+        if len(parts) != 2:
+            raise _PublicResponseFailure(
+                ValueError("The approval uses an unsupported stored format; start a new conversation.")
+            )
+        native_id, occurrence_id = parts
+        if not isinstance(native_id, str) or not native_id or not isinstance(occurrence_id, str) or not occurrence_id:
+            raise _PublicResponseFailure(
+                ValueError("The approval uses an unsupported stored format; start a new conversation.")
+            )
+        request_id = native_id
         request = _load_pending_approval_requests(session).get(request_id)
         function_call = request.function_call if request is not None else None
         if (
-            function_call is None
+            request is None
+            or function_call is None
+            or request.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY) != occurrence_id
             or item.get("server_label") != (function_call.server_name or "agent_framework")
             or item.get("name") != function_call.name
             or not _approval_arguments_match(item.get("arguments"), function_call.arguments)

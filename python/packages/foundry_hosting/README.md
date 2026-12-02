@@ -368,7 +368,8 @@ The backend selector does not set the caller's per-request `store` flag.
 `store=False` returns a one-shot response without **writing** host-managed session, conversation, or approval state;
 it also disables downstream service storage regardless of the developer's defaults. Unsafe custom agents, external
 history providers that store messages, and fixed downstream continuation defaults fail with an actionable error
-instead of silently persisting. An unstored service-mode request cannot resume a private service thread.
+instead of silently persisting. A host-managed `previous_response_id` continuation still requires the matching saved
+session. An unstored service-mode request cannot resume a private service thread.
 `history_source="agent_managed"` also rejects an unstored continuation if its restored session uses downstream storage. Application-owned
 tools and external services may still have their own side effects. `background=True` requires outer `store=True`.
 
@@ -749,19 +750,44 @@ An approval reply must continue the issuing session through `previous_response_i
 or a named conversation. The wire approval ID alone does not establish authority.
 
 Custom agents must establish matching native pending state by the end of a run
-that emits an approval request. Hosting rejects unmatched or unrecorded requests
-before publishing an approval item; it does not register approvals on an agent's behalf.
+that emits an approval request and emit every newly pending, unqueued approval in
+the batch. Hosting rejects unmatched, unrecorded, or omitted approvals before
+publishing any approval item; it does not register approvals on an agent's behalf.
+When `ToolApprovalMiddleware` queues approvals, the agent host issues the visible
+approval first and issues each queued approval in a later response after the
+previous decision.
 
-AgentServer requires its own wire-ID format. The adapter stores only native-ID
-and session-ID correlation in the response item's internal metadata, which the SDK
-removes from client-facing responses. It resolves that metadata through the scoped
-response provider, independently of model-history limits, then delegates binding
-and consumption to Core. Native workflow authority remains in its exact checkpoint.
+AgentServer requires its own wire-ID format. The adapter stores native-ID, session-ID,
+and occurrence correlation in the response item's internal metadata, which the SDK
+removes from client-facing responses. The occurrence is recorded in the existing
+native pending request snapshot. Hosting resolves the wire metadata through the
+scoped response provider, independently of model-history limits, then delegates
+binding and consumption to Core. Native workflow authority remains in its exact checkpoint.
+
+**Continuation batches (#9530):** `ResponsesHostServer` requires one decision for
+every unanswered MCP approval already issued to the client. A complete batch may
+mix approvals and rejections. Middleware-queued approvals are issued one at a time,
+so clients answer the current issued batch before continuing with the next
+approval. Missing, duplicate, unknown, stale, or mismatched decisions fail before
+the agent runs, without changing the pending session. Do not combine an approval
+reply with a new user message. A batch may include
+`function_call_output` items; partial function-output continuations without approval
+replies retain their existing agent-host behavior. `ResponsesWorkflowHostServer`
+requires the complete pending workflow batch, including MCP approvals and function
+outputs. Native Invocations workflows also require their complete pending reply batch.
+
+Clients must send all decisions in the currently issued MCP batch together. After
+each response, they must check for another approval request before continuing.
+On rejection, retry using the original `previous_response_id` or named conversation,
+not the failed response ID. Until the SDK provides the pre-header
+validation hook tracked by #9537, invalid batches return HTTP 200 with a terminal
+failed response after `response.created`. Pre-execution approval gating is unchanged;
+eager execution is separate vNext work tracked by #10334.
 
 Remove `function_approval_store_provider` and imports of `FunctionApprovalStore`,
 `FoundryFunctionApprovalStore`, and `FunctionApprovalStoreProvider` when upgrading.
-Old approval-store records are not migrated. Start a fresh conversation rather
-than resuming approvals emitted before this migration.
+Old approval-store records and wire approvals emitted before occurrence correlation
+are not migrated. Start a fresh conversation rather than resuming those approvals.
 
 Each response keeps its own immutable session snapshot. With host-managed history, a caller can continue twice
 from the same `previous_response_id`; if both requests carry the same approval, the approved call can run twice,
@@ -772,9 +798,7 @@ Approval output waits for native finalization, and the session is saved before
 an approval request is published. This preserves Core's existing session-level
 guarantees, not durable single-consumption across
 concurrent workers or independently restored old snapshots. Stronger session-store
-coordination is separate work. Incomplete hosted MCP batches still need the SDK
-preflight support tracked by #9537 to return HTTP 400 before streaming starts;
-this migration does not claim that behavior.
+coordination is separate work.
 
 ## Native Invocations workflows
 

@@ -42,7 +42,14 @@ from agent_framework import (
     normalize_messages,
 )
 from agent_framework._telemetry import mark_feature_used
-from agent_framework._tools import _load_pending_approval_requests  # pyright: ignore[reportPrivateUsage]
+from agent_framework._tools import (
+    _load_collected_approval_response_ids,  # pyright: ignore[reportPrivateUsage]
+    _load_mixed_pause_host_calls,  # pyright: ignore[reportPrivateUsage]
+    _load_pending_approval_ids,  # pyright: ignore[reportPrivateUsage]
+    _load_pending_approval_requests,  # pyright: ignore[reportPrivateUsage]
+    _load_queued_approval_ids,  # pyright: ignore[reportPrivateUsage]
+    _store_pending_approval_requests,  # pyright: ignore[reportPrivateUsage]
+)
 from agent_framework.exceptions import AgentFrameworkException
 from agent_framework.observability import OBSERVABILITY_SETTINGS
 from agent_framework.security import LabeledMessage
@@ -57,6 +64,7 @@ from azure.ai.agentserver.responses.aio import ResponseEventStream
 from azure.ai.agentserver.responses.hosting import ResponsesAgentServerHost
 from azure.ai.agentserver.responses.models import (
     CreateResponse,
+    Item,
     OAuthConsentRequestOutputItem,
     OutputItem,
     ResponseStreamEvent,
@@ -75,11 +83,13 @@ from ._responses_shared import (
     _HOSTED_PROVIDER_USAGE_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_SERVICE_CHILD_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_SOURCE_CONVERSATION_KEY,  # pyright: ignore[reportPrivateUsage]
+    _NATIVE_APPROVAL_OCCURRENCE_KEY,  # pyright: ignore[reportPrivateUsage]
     _PUBLIC_STREAM_FAILURE_MESSAGE,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _await_before_signal,  # pyright: ignore[reportPrivateUsage]
     _check_input_file_size,  # pyright: ignore[reportPrivateUsage]
     _create_response_event_stream,  # pyright: ignore[reportPrivateUsage]
+    _encode_native_approval_id,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
     _items_to_messages,  # pyright: ignore[reportPrivateUsage]
     _log_response_failure,  # pyright: ignore[reportPrivateUsage]
@@ -122,6 +132,8 @@ logger = logging.getLogger(__name__)
 
 _HOSTED_RESPONSES_HISTORY_SOURCE_ID = "_foundry_responses_history"
 _HOSTED_PARSED_INPUTS_KEY = "_foundry_parsed_responses_inputs"
+_HOSTED_REJECTED_HISTORY_IDS_KEY = "_foundry_rejected_responses_history_ids"
+_HOSTED_HISTORY_BOUNDARY_KEY = "_foundry_responses_history_boundary"
 _NATIVE_APPROVAL_CONTENT_TYPES = frozenset({"function_approval_request", "function_approval_response"})
 # The AgentServer protocol classifies every error response; a rejected request is the caller's error.
 _ERROR_SOURCE_HEADER = "x-platform-error-source"
@@ -158,6 +170,13 @@ class _AgentConfiguration:
     agent_server_history: bool
     client_stores_by_default: bool
     hosted_history: bool
+
+
+@dataclass(frozen=True)
+class _PreparedApprovalTurn:
+    session: AgentSession
+    session_storage: SessionStore
+    input: tuple[list[Message], Sequence[Item], list[Message] | None]
 
 
 def _validate_agent_configuration(
@@ -334,6 +353,90 @@ async def _load_persisted_response_input_items(
         if not isinstance(next_after, str) or not next_after or next_after == after:
             raise _PublicResponseFailure(ValueError("Stored Responses input-item pagination is invalid."))
         after = next_after
+
+
+async def _exclude_uncommitted_history(
+    context: ResponseContext,
+    history: Sequence[OutputItem],
+    *,
+    session: AgentSession | None,
+    current_input_count: int,
+    stored: bool,
+) -> tuple[Sequence[OutputItem], set[str] | None, str | None]:
+    """Keep failed turns out of continuation history without shrinking its history limit.
+
+    A named response stores only its own items, not the whole conversation. Its last item
+    marks the committed prefix. A saved boundary preserves that prefix for empty turns.
+    """
+    state = session.state if session is not None else {}
+    raw_rejected: object = state.get(_HOSTED_REJECTED_HISTORY_IDS_KEY, [])
+    if not isinstance(raw_rejected, list) or any(
+        not isinstance(item_id, str) for item_id in cast(list[object], raw_rejected)
+    ):
+        raise _PublicResponseFailure(ValueError("Stored rejected Responses history state is invalid."))
+    rejected_ids = set(cast(list[str], raw_rejected))
+    if not isinstance(context.conversation_id, str):
+        if not rejected_ids:
+            return history, None, None
+        previous_id = context.request.get("previous_response_id") if context.request else None
+        provider = context._provider  # pyright: ignore[reportPrivateUsage]
+        if not isinstance(previous_id, str) or provider is None:
+            raise _PublicResponseFailure(ValueError("Filtered Responses history requires a response storage provider."))
+        prior_ids = await provider.get_history_item_ids(previous_id, None, -1, context=context.platform_context)
+        accepted_ids = [item_id for item_id in prior_ids if item_id not in rejected_ids]
+        visible_ids = accepted_ids[-len(history) :] if history else []
+        visible_items = await provider.get_items(visible_ids, context=context.platform_context)
+        return [item for item in visible_items if item is not None], None, None
+    committed_id = state.get(_HOSTED_CONVERSATION_COMMITTED_KEY)
+    if committed_id is None and not history:
+        return history, None, None
+    if committed_id is not None and (not isinstance(committed_id, str) or not committed_id):
+        raise _PublicResponseFailure(ValueError("Stored Responses conversation head is invalid."))
+    boundary = state.get(_HOSTED_HISTORY_BOUNDARY_KEY)
+    if boundary is not None and (not isinstance(boundary, str) or not boundary):
+        raise _PublicResponseFailure(ValueError("Stored Responses history boundary is invalid."))
+    provider = context._provider  # pyright: ignore[reportPrivateUsage]
+    if provider is None:
+        raise _PublicResponseFailure(ValueError("Conversation history requires a response storage provider."))
+
+    current_items = (
+        await _load_persisted_response_input_items(context, current_input_count)
+        if stored and current_input_count
+        else []
+    )
+    current_ids = [item_id for item in current_items if isinstance(item_id := item.get("id"), str)]
+    if committed_id is None:
+        conversation_ids = await provider.get_history_item_ids(
+            None, context.conversation_id, -1, context=context.platform_context
+        )
+        boundary_index = -1
+    else:
+        committed_ids, conversation_ids = await asyncio.gather(
+            provider.get_history_item_ids(committed_id, None, -1, context=context.platform_context),
+            provider.get_history_item_ids(None, context.conversation_id, -1, context=context.platform_context),
+        )
+        committed_id_set = set(committed_ids)
+        boundary_index = next(
+            (
+                index
+                for index in range(len(conversation_ids) - 1, -1, -1)
+                if conversation_ids[index] in committed_id_set or conversation_ids[index] == boundary
+            ),
+            -1,
+        )
+        if boundary_index == -1 and (committed_ids or boundary is not None):
+            raise _PublicResponseFailure(ValueError("Cannot determine the committed Responses history boundary."))
+    rejected_ids.update(set(conversation_ids[boundary_index + 1 :]) - set(current_ids))
+    next_boundary = current_ids[-1] if current_ids else None
+    if next_boundary is None and boundary_index >= 0:
+        next_boundary = conversation_ids[boundary_index]
+    if not rejected_ids:
+        return history, None, next_boundary
+
+    trusted_ids = [item_id for item_id in conversation_ids[: boundary_index + 1] if item_id not in rejected_ids]
+    visible_ids = trusted_ids[-len(history) :] if history else []
+    visible_items = await provider.get_items(visible_ids, context=context.platform_context)
+    return [item for item in visible_items if item is not None], rejected_ids, next_boundary
 
 
 def _history_items_to_messages(
@@ -942,6 +1045,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 else None
             )
             turn = await self._parse_turn(request, hosted_request)
+            approval_turn = await self._preflight_approval_batch(request, context, self._configuration, turn)
             try:
                 if self._agent is not None:
                     agent = self._agent
@@ -980,6 +1084,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 configuration,
                 resources,
                 turn,
+                approval_turn,
             )
             try:
                 async for event in inner:
@@ -1006,6 +1111,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         configuration: _AgentConfiguration,
         resources: AsyncExitStack,
         turn: ParsedHostedAgentRequest[Any] | None,
+        approval_turn: _PreparedApprovalTurn | None,
     ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
         # Lazy-enter the agent (and any MCP tools it owns). The MCP client wraps gateway
         # consent failures (and other connection-time errors) in AgentFrameworkException; if
@@ -1142,6 +1248,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 agent,
                 configuration,
                 turn,
+                approval_turn,
             )
 
             try:
@@ -1194,6 +1301,150 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             ):
                 yield event
 
+    async def _preflight_approval_batch(
+        self,
+        request: CreateResponse,
+        context: ResponseContext,
+        configuration: _AgentConfiguration | None,
+        turn: ParsedHostedAgentRequest[Any] | None,
+    ) -> _PreparedApprovalTurn | None:
+        """Validate an approval turn before agent initialization or session mutation."""
+        if context.is_recovery:
+            return None
+        raw_input = request.get("input")
+        if isinstance(raw_input, str) or (
+            isinstance(raw_input, list)
+            and all(
+                isinstance(item, Mapping) and item.get("type") not in {"mcp_approval_response", "item_reference"}
+                for item in raw_input
+            )
+        ):
+            return None
+        input_items = await context.get_input_items()
+        decisions = [item for item in input_items if item["type"] == "mcp_approval_response"]
+        if not decisions:
+            return None
+
+        wire_ids = [item["approval_request_id"] for item in decisions]
+        if any(not isinstance(wire_id, str) or not wire_id for wire_id in wire_ids) or any(
+            type(item["approve"]) is not bool for item in decisions
+        ):
+            raise _PublicResponseFailure(ValueError("An approval reply requires its exact ID and a boolean decision."))
+        if len(set(wire_ids)) != len(wire_ids):
+            raise _PublicResponseFailure(ValueError("Duplicate approval replies are not allowed."))
+        if any(item["type"] == "message" and item.get("role") == "user" for item in input_items):
+            raise _PublicResponseFailure(ValueError("Pending approval replies cannot be mixed with new input."))
+
+        parsed_messages = None if turn is None else normalize_messages(turn.messages)
+        if parsed_messages is not None and any(
+            message.role == "user"
+            and any(
+                content.type not in _NATIVE_APPROVAL_CONTENT_TYPES and content.type != "function_result"
+                for content in message.contents
+            )
+            for message in parsed_messages
+        ):
+            raise _PublicResponseFailure(ValueError("Pending approval replies cannot be mixed with new input."))
+        if request.get("store") is False:
+            raise _PublicResponseFailure(ValueError("Approval continuation requires store=true."))
+
+        session_storage = self._session_storage_provider.get_store(
+            config=self.config, platform_context=get_request_context()
+        )
+        session_id = context.conversation_id or request.get("previous_response_id")
+        session = await session_storage.get(session_id) if session_id is not None else None
+        if session is None:
+            raise _PublicResponseFailure(ValueError(f"No native pending approval matches {wire_ids[0]!r}."))
+        if context.conversation_id is not None:
+            _reject_busy_conversation(session)
+
+        loaded_input = await self._load_request_input(
+            context,
+            session=session,
+            configuration=configuration,
+            input_messages=parsed_messages,
+            input_items=input_items,
+        )
+        reply_ids = [
+            content.id
+            for message in loaded_input[0]
+            for content in message.contents
+            if content.type == "function_approval_response"
+        ]
+        if len(set(reply_ids)) != len(reply_ids):
+            raise _PublicResponseFailure(ValueError("Duplicate approval replies are not allowed."))
+        pending_requests = _load_pending_approval_requests(session)
+        issued_ids: set[str] = set()
+        for request_id in _load_pending_approval_ids(session):
+            pending_request = pending_requests.get(request_id)
+            occurrence_id = (
+                None
+                if pending_request is None
+                else pending_request.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
+            )
+            if isinstance(occurrence_id, str) and occurrence_id:
+                issued_ids.add(request_id)
+        issued_ids.difference_update(_load_collected_approval_response_ids(session))
+        if set(reply_ids) != issued_ids:
+            raise _PublicResponseFailure(
+                ValueError("Answer exactly the complete pending approval request batch that was issued.")
+            )
+        return _PreparedApprovalTurn(session=session, session_storage=session_storage, input=loaded_input)
+
+    async def _load_request_input(
+        self,
+        context: ResponseContext,
+        *,
+        session: AgentSession | Awaitable[AgentSession] | None,
+        configuration: _AgentConfiguration | None,
+        input_messages: list[Message] | None,
+        input_items: Sequence[Item] | None = None,
+    ) -> tuple[list[Message], Sequence[Item], list[Message] | None]:
+        """Bind current wire approvals once and combine them with parsed input."""
+        if input_items is None:
+            input_items = await context.get_input_items()
+        if input_messages is None:
+            # Recovered requests and SDK-resolved input bypass the HTTP preflight.
+            try:
+                _validate_default_input_items(input_items)
+            except ValueError as exc:
+                raise _PublicResponseFailure(exc) from None
+        resolved_session = await session if inspect.isawaitable(session) else session
+        uses_agent_server_history = (
+            configuration.agent_server_history if configuration is not None else self._uses_agent_server_history
+        )
+        wire_ids: list[str] = []
+        for input_item in input_items:
+            if input_item["type"] == "mcp_approval_response":
+                wire_ids.append(input_item["approval_request_id"])
+            elif input_item["type"] == "mcp_approval_request":
+                wire_ids.append(input_item["id"])
+        approval_ids: dict[str, str] = {}
+        if wire_ids:
+            # Use the SDK's scoped exact-item lookup rather than capped model history.
+            provider = context._provider  # pyright: ignore[reportPrivateUsage]
+            if provider is None or resolved_session is None:
+                raise _PublicResponseFailure(ValueError("Approval continuation requires a stored native session."))
+            stored_items = await provider.get_items(wire_ids, context=context.platform_context)
+            for wire_id, item in zip(wire_ids, stored_items, strict=True):
+                if item is None or item["type"] != "mcp_approval_request" or item["id"] != wire_id:
+                    raise _PublicResponseFailure(ValueError(f"No native pending approval matches {wire_id!r}."))
+                approval_ids[wire_id] = _native_approval_id(cast(Mapping[str, Any], item), session=resolved_session)
+        original_messages = _items_to_messages(
+            input_items
+            if input_messages is None
+            else [item for item in input_items if item["type"] in ("mcp_approval_request", "mcp_approval_response")],
+            session=resolved_session,
+            approval_ids=approval_ids,
+            include_hosted_approval_requests=uses_agent_server_history,
+        )
+        if input_messages is None:
+            return original_messages, input_items, None
+
+        native_controls = _native_approval_controls(original_messages)
+        parsed_application_messages = _without_native_approval_controls(input_messages)
+        return [*native_controls, *parsed_application_messages], input_items, parsed_application_messages
+
     async def _load_request_messages(
         self,
         context: ResponseContext,
@@ -1201,6 +1452,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         session: AgentSession | Awaitable[AgentSession] | None = None,
         configuration: _AgentConfiguration | None = None,
         input_messages: list[Message] | None = None,
+        prepared_input: tuple[list[Message], Sequence[Item], list[Message] | None] | None = None,
         stored: bool = True,
     ) -> list[Message]:
         """Load the request's input and prior history concurrently, assembled for the run.
@@ -1222,52 +1474,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             configuration.agent_server_history if configuration is not None else self._uses_agent_server_history
         )
 
-        current_input_items: list[Any] = []
-
-        async def _load_input() -> tuple[list[Message], int, list[Message] | None]:
-            input_items = await context.get_input_items()
-            current_input_items.extend(input_items)
-            if input_messages is None:
-                # Recovered requests and SDK-resolved input bypass the HTTP preflight.
-                try:
-                    _validate_default_input_items(input_items)
-                except ValueError as exc:
-                    raise _PublicResponseFailure(exc) from None
-            resolved_session = await session if inspect.isawaitable(session) else session
-            wire_ids: list[str] = []
-            for input_item in input_items:
-                if input_item["type"] == "mcp_approval_response":
-                    wire_ids.append(input_item["approval_request_id"])
-                elif input_item["type"] == "mcp_approval_request":
-                    wire_ids.append(input_item["id"])
-            approval_ids: dict[str, str] = {}
-            if wire_ids:
-                # The SDK context has no public exact-item lookup. Use its already selected provider,
-                # not capped model history or a second approval store, preserving the platform scope.
-                provider = context._provider  # pyright: ignore[reportPrivateUsage]
-                if provider is None or resolved_session is None:
-                    raise _PublicResponseFailure(ValueError("Approval continuation requires a stored native session."))
-                stored_items = await provider.get_items(wire_ids, context=context.platform_context)
-                for wire_id, item in zip(wire_ids, stored_items, strict=True):
-                    if item is None or item["type"] != "mcp_approval_request" or item["id"] != wire_id:
-                        raise _PublicResponseFailure(ValueError(f"No native pending approval matches {wire_id!r}."))
-                    approval_ids[wire_id] = _native_approval_id(cast(Mapping[str, Any], item), session=resolved_session)
-            original_messages = _items_to_messages(
-                input_items
-                if input_messages is None
-                else [
-                    item for item in input_items if item["type"] in ("mcp_approval_request", "mcp_approval_response")
-                ],
-                session=resolved_session,
-                approval_ids=approval_ids,
-                include_hosted_approval_requests=uses_agent_server_history,
+        async def _load_input() -> tuple[list[Message], Sequence[Item], list[Message] | None]:
+            if prepared_input is not None:
+                return prepared_input
+            return await self._load_request_input(
+                context, session=session, configuration=configuration, input_messages=input_messages
             )
-            if input_messages is None:
-                return original_messages, len(input_items), None
-
-            native_controls = _native_approval_controls(original_messages)
-            parsed_application_messages = _without_native_approval_controls(input_messages)
-            return [*native_controls, *parsed_application_messages], len(input_items), parsed_application_messages
 
         async def _load_history() -> Sequence[OutputItem]:
             if not uses_agent_server_history:
@@ -1277,7 +1489,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         input_task = asyncio.ensure_future(_load_input())
         history_task = asyncio.ensure_future(_load_history())
         try:
-            (loaded_input, current_input_item_count, parsed_application_messages), history_items = await asyncio.gather(
+            (loaded_input, current_input_items, parsed_application_messages), history_items = await asyncio.gather(
                 input_task, history_task
             )
         except BaseException:
@@ -1290,7 +1502,34 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             raise
         resolved_session = await session if inspect.isawaitable(session) else session
         state = resolved_session.state if resolved_session is not None else {}
-        raw_parsed_history = cast(Mapping[str, Any], state.get(_HOSTED_PARSED_INPUTS_KEY, {}))
+        history_state = state
+        rejected_ids: set[str] | None = None
+        history_boundary: str | None = None
+        if uses_agent_server_history:
+            history_session = resolved_session
+            if not stored:
+                previous_id = context.request.get("previous_response_id") if context.request else None
+                history_session_id = context.conversation_id or previous_id
+                if isinstance(history_session_id, str):
+                    session_store = self._session_storage_provider.get_store(
+                        config=self.config, platform_context=get_request_context()
+                    )
+                    history_session = await session_store.get(history_session_id)
+                    if history_session is None and isinstance(previous_id, str) and context.conversation_id is None:
+                        raise _PublicResponseFailure(
+                            RuntimeError(
+                                f"Cannot find an existing agent session for previous_response_id={previous_id}."
+                            )
+                        )
+            history_state = history_session.state if history_session is not None else {}
+            history_items, rejected_ids, history_boundary = await _exclude_uncommitted_history(
+                context,
+                history_items,
+                session=history_session,
+                current_input_count=len(current_input_items),
+                stored=stored,
+            )
+        raw_parsed_history = cast(Mapping[str, Any], history_state.get(_HOSTED_PARSED_INPUTS_KEY, {}))
         if not isinstance(raw_parsed_history, Mapping) or any(not isinstance(key, str) for key in raw_parsed_history):
             raise _PublicResponseFailure(ValueError("Stored parsed Responses history state is invalid."))
         parsed_history = dict(raw_parsed_history)
@@ -1298,10 +1537,20 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             history_items, parsed_history, custom_parser_enabled=self._parse_input is not None
         )
         if self._parse_input is None and uses_agent_server_history:
+            for (call_type, call_id), pending in _load_mixed_pause_host_calls(resolved_session).items():
+                wire_call_type = "computer_call" if call_type == "computer_tool_call" else call_type
+                call = (wire_call_type, call_id)
+                open_calls.discard(call)
+                if pending:
+                    open_calls.add(call)
             _bind_call_outputs(current_input_items, open_calls)
         history_messages = _history_items_to_messages(
             history_items, parsed_history, custom_parser_enabled=self._parse_input is not None
         )
+        if rejected_ids is not None and stored:
+            state[_HOSTED_REJECTED_HISTORY_IDS_KEY] = sorted(rejected_ids)
+        if history_boundary is not None and stored:
+            state[_HOSTED_HISTORY_BOUNDARY_KEY] = history_boundary
         history_item_ids = {item_id for item in history_items if isinstance(item_id := item.get("id"), str)}
         parsed_history = {item_id: marker for item_id, marker in parsed_history.items() if item_id in history_item_ids}
         if parsed_history or _HOSTED_PARSED_INPUTS_KEY in state:
@@ -1309,7 +1558,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         if parsed_application_messages is not None and uses_agent_server_history and stored:
             if resolved_session is None:
                 raise _PublicResponseFailure(ValueError("Parsed host-managed history requires a stored session."))
-            persisted_input_items = await _load_persisted_response_input_items(context, current_input_item_count)
+            persisted_input_items = await _load_persisted_response_input_items(context, len(current_input_items))
             _record_parsed_input_history(persisted_input_items, context.response_id, parsed_application_messages, state)
         return [*history_messages, *loaded_input]
 
@@ -1323,6 +1572,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         agent: SupportsAgentRun,
         configuration: _AgentConfiguration,
         turn: ParsedHostedAgentRequest[Any] | None,
+        approval_turn: _PreparedApprovalTurn | None,
     ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
         """Handle a regular (non-workflow) agent.
 
@@ -1403,25 +1653,35 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     "or use history_source='host_managed' or 'agent_managed'."
                 )
             session_storage = (
-                self._session_storage_provider.get_store(config=self.config, platform_context=request_context)
-                if stored or (session_load_id is not None and self._history_source == "agent_managed")
-                else None
+                approval_turn.session_storage
+                if approval_turn is not None
+                else (
+                    self._session_storage_provider.get_store(config=self.config, platform_context=request_context)
+                    if stored or (session_load_id is not None and self._history_source == "agent_managed")
+                    else None
+                )
             )
 
             session_ready: asyncio.Future[AgentSession] = asyncio.get_running_loop().create_future()
-            request_messages_task = asyncio.ensure_future(
-                self._load_request_messages(
-                    context,
-                    session=session_ready,
-                    configuration=configuration,
-                    input_messages=None if turn is None else normalize_messages(turn.messages),
-                    stored=stored,
+            if not (context.is_recovery and provider_background):
+                request_messages_task = asyncio.ensure_future(
+                    self._load_request_messages(
+                        context,
+                        session=session_ready,
+                        configuration=configuration,
+                        input_messages=None if turn is None else normalize_messages(turn.messages),
+                        prepared_input=None if approval_turn is None else approval_turn.input,
+                        stored=stored,
+                    )
                 )
-            )
             session = (
-                await session_storage.get(session_load_id)
-                if session_storage is not None and session_load_id is not None
-                else None
+                approval_turn.session
+                if approval_turn is not None
+                else (
+                    await session_storage.get(session_load_id)
+                    if session_storage is not None and session_load_id is not None
+                    else None
+                )
             )
             if session is None:
                 if context.is_recovery and provider_background:
@@ -1526,7 +1786,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 # prior turn, so AgentServer-history mode always starts the model call statelessly.
                 session.service_session_id = None
 
-            messages = await request_messages_task
+            messages = await request_messages_task if request_messages_task is not None else []
             run_kwargs: dict[str, Any] = {
                 "messages": messages,
                 "session": session,
@@ -1598,31 +1858,97 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             deferred_updates: list[AgentResponseUpdate] = []
             deferred_bytes = 0
 
-            async def publish_update(
-                update: AgentResponseUpdate, *, complete_message: bool = False
+            async def publish_updates(
+                update_batch: Sequence[AgentResponseUpdate], *, complete_message: bool = False
             ) -> AsyncGenerator[ResponseStreamEvent]:
-                approval_requests = [
-                    content for content in update.contents if content.type == "function_approval_request"
+                projected_updates = list(update_batch)
+                approval_locations = [
+                    (update_index, content_index, content)
+                    for update_index, update in enumerate(update_batch)
+                    for content_index, content in enumerate(update.contents)
+                    if content.type == "function_approval_request"
                 ]
-                if approval_requests:
+                if approval_locations:
                     if not stored or session_storage is None:
                         raise ValueError("Approval and user-input continuation requires store=true.")
                     pending = _load_pending_approval_requests(session)
-                    for request in approval_requests:
-                        recorded = pending.get(request.id) if request.id is not None else None
-                        if recorded is None or recorded.to_dict() != request.to_dict():
+                    pending_ids = _load_pending_approval_ids(session)
+                    eligible_ids = pending_ids - _load_queued_approval_ids(session)
+                    emitted_ids = [request.id for _, _, request in approval_locations]
+                    if len(set(emitted_ids)) != len(emitted_ids):
+                        raise _PublicResponseFailure(ValueError("The agent emitted duplicate approval requests."))
+                    projected_requests: dict[tuple[int, int], Content] = {}
+                    assigned_occurrence = False
+                    for update_index, content_index, request in approval_locations:
+                        if request.id in pending_ids and request.id not in eligible_ids:
+                            raise _PublicResponseFailure(
+                                ValueError("The agent emitted an approval request that is not currently pending.")
+                            )
+                        recorded = pending.get(request.id) if request.id in pending_ids else None
+                        comparable = Content.from_dict(recorded.to_dict()) if recorded is not None else None
+                        emitted = Content.from_dict(request.to_dict())
+                        if comparable is not None:
+                            comparable.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY, None)
+                        emitted.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY, None)
+                        if (
+                            request.id is None
+                            or recorded is None
+                            or recorded.function_call is None
+                            or comparable is None
+                            or comparable.to_dict() != emitted.to_dict()
+                        ):
                             raise _PublicResponseFailure(
                                 ValueError(
                                     "The agent emitted an approval request without matching native pending state. "
                                     "Use native agent/session approval handling before the run completes."
                                 )
                             )
+                        occurrence_id = recorded.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
+                        if not isinstance(occurrence_id, str) or not occurrence_id:
+                            occurrence_id = secrets.token_hex(16)
+                            recorded.additional_properties[_NATIVE_APPROVAL_OCCURRENCE_KEY] = occurrence_id
+                            assigned_occurrence = True
+                        projection = copy(request)
+                        projection.id = _encode_native_approval_id(request.id, occurrence_id)
+                        projected_requests[update_index, content_index] = projection
+
+                    if any(
+                        (recorded := pending.get(request_id)) is None
+                        or not isinstance(recorded.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY), str)
+                        or not recorded.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
+                        for request_id in eligible_ids
+                    ):
+                        raise _PublicResponseFailure(
+                            ValueError("The agent must emit every unqueued pending approval request in the batch.")
+                        )
+
+                    for update_index in {location[0] for location in approval_locations}:
+                        projected_update = copy(update_batch[update_index])
+                        projected_update.contents = [
+                            projected_requests.get((update_index, content_index), content)
+                            for content_index, content in enumerate(update_batch[update_index].contents)
+                        ]
+                        projected_updates[update_index] = projected_update
+                    if assigned_occurrence:
+                        _store_pending_approval_requests(session, list(pending.values()))
                     await _set_agent_session(session_storage, context.response_id, session)
-                    if context.conversation_id is not None:
-                        await _set_agent_session(session_storage, context.conversation_id, session)
-                async for event in tracker.handle_update(
-                    update, complete_message=complete_message, approval_session_id=session.session_id
-                ):
+                    if context.conversation_id is not None and not conversation_already_committed:
+                        if not configuration.agent_server_history:
+                            session.state[_HOSTED_CONVERSATION_CLAIM_KEY] = context.response_id
+                        try:
+                            await _set_agent_session(session_storage, context.conversation_id, session)
+                        finally:
+                            session.state.pop(_HOSTED_CONVERSATION_CLAIM_KEY, None)
+                for projected_update in projected_updates:
+                    async for event in tracker.handle_update(
+                        projected_update, complete_message=complete_message, approval_session_id=session.session_id
+                    ):
+                        yield event
+
+            async def publish_update(
+                update: AgentResponseUpdate, *, complete_message: bool = False
+            ) -> AsyncGenerator[ResponseStreamEvent]:
+                async for event in publish_updates([update], complete_message=complete_message):
                     yield event
 
             if provider_background:
@@ -1645,11 +1971,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 )
                 async with aclosing(responses):
                     async for response, output_count in responses:
-                        for update in _agent_response_updates(response, context.response_id):
-                            if context.shutdown.is_set() or cancellation_signal.is_set():
-                                break
-                            async for event in publish_update(update, complete_message=True):
-                                yield event
+                        response_updates = list(_agent_response_updates(response, context.response_id))
+                        if context.shutdown.is_set() or cancellation_signal.is_set():
+                            continue
+                        async for event in publish_updates(response_updates, complete_message=True):
+                            yield event
                         if context.shutdown.is_set() or cancellation_signal.is_set():
                             continue
                         # Unfinished provider outputs end at a function result, so text is still
@@ -1707,9 +2033,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                         "configure background_source='inference_service' with history_source='inference_service' "
                         "to resume it."
                     )
-                for update in deferred_updates:
-                    async for event in publish_update(update):
-                        yield event
+                async for event in publish_updates(deferred_updates):
+                    yield event
         except (asyncio.CancelledError, GeneratorExit):
             request_interrupted = True
             raise

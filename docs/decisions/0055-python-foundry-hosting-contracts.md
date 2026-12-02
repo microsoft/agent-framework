@@ -72,6 +72,8 @@ the Invocations default accepts user-role text. Other roles and item types (`sys
 tool calls, reasoning, item references) are rejected with HTTP 400 before a response is created or stored. The SDK
 also stores the input of a turn that the host fails later, so host-managed history replays stored caller input only
 when the selected parser accepted it, and keeps a call output only when it answers an unanswered host-issued call.
+For named conversations, failed turns are excluded using the last committed session head, including after a later
+successful retry or a continuation from that response ID; the history limit applies after this exclusion.
 Host output is identified by the `response_id` the SDK records on output items. There is no host switch that widens this policy: a developer who wants more converts
 the input in `parse_input`, where `ResponsesRequest.get_input_messages()` remains the unfiltered standard conversion.
 File IDs and URLs inside user messages pass to the model provider unchanged; filtering them is also a parser concern.
@@ -205,18 +207,31 @@ second approval store or a Foundry-specific approval dictionary in session state
 Native workflow pending authority remains checkpoint-owned.
 
 AgentServer's wire IDs differ from native approval IDs. Retain only transport correlation in the
-response item's internal metadata; it is not executable authority. The native session must still
-contain the matching pending request. Save that session before publishing a resumable approval.
-Remove the separate approval-store configuration and exports without silently migrating old pending work.
+response item's internal metadata; it is not executable authority. Correlate each wire item to the
+session and to an occurrence token on the native pending request snapshot, even if a provider reuses
+an identical call ID. The native session must still contain the matching pending request. Save that
+session before publishing a resumable approval. Remove the separate approval-store configuration and
+exports without silently migrating old pending work or wire records without occurrence correlation.
 
 This migration preserves Core's existing session-level guarantees. Durable single-consumption across
 workers and independently restored old snapshots requires separate native session-store coordination.
 Do not implement that guarantee in a hosting-specific approval manager.
 
-The intended HTTP contract rejects incomplete hosted MCP approval sets before streaming, response headers,
-`response.created`, or protected dispatch, without consuming pending authority. A complete batch may mix
-approvals and rejections. Exact pre-header HTTP 400 behavior remains blocked on a suitable public SDK
-validation hook under #9537; the native approval migration does not claim to implement that requirement.
+For #9530, both Responses hosts require complete MCP approval batches. The agent host validates all
+unanswered approvals already issued to the client before agent initialization or dispatch and rejects
+missing, duplicate, unknown, stale, or mismatched replies without changing pending approval state. A
+complete batch may mix approvals and rejections but not new user messages. Approvals queued by
+`ToolApprovalMiddleware` are issued one at a time; each response can reveal the next approval. Existing
+agent-host partial `function_call_output` continuations remain supported. Native workflows require a
+complete batch of all pending replies.
+
+Clients must submit every decision in the currently issued MCP batch together, then check the next
+response for additional approvals. Retry an invalid batch against the original continuation.
+
+The interim transport emits a terminal failed response with HTTP 200 after `response.created`. The
+intended HTTP contract rejects incomplete hosted MCP approval sets before streaming, response headers,
+or `response.created`, without consuming pending authority. Exact pre-header HTTP 400 behavior remains
+blocked on a suitable public SDK validation hook under #9537; do not move `response.created` to simulate it.
 
 Represent invocation-time OAuth consent as structured consent with incomplete response status.
 Pair each OAuth-interrupted invocation with one terminal result and preserve every authorized batch result.
