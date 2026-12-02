@@ -1,7 +1,9 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 import json
+from typing import Literal
 
+import pytest
 from agent_framework import AgentResponse, Content, Message
 from mcp import types
 from mcp.shared.exceptions import MCPError
@@ -135,6 +137,38 @@ def test_mcp_from_run_omits_content_not_supported_in_tool_results() -> None:
 
 def test_mcp_from_run_omits_user_messages() -> None:
     assert mcp_from_run(AgentResponse(messages=[Message("user", ["omit me"])])) == []
+
+
+@pytest.mark.parametrize(
+    "request_type", ["function_approval_request", "function_call", "oauth_consent_request", "text"]
+)
+@pytest.mark.parametrize("include_text", [False, True])
+@pytest.mark.parametrize("as_response", [False, True])
+def test_mcp_from_run_rejects_user_input_requests(
+    request_type: Literal["function_approval_request", "function_call", "oauth_consent_request", "text"],
+    include_text: bool,
+    as_response: bool,
+) -> None:
+    request = Content(request_type, user_input_request=True, text="Input required" if request_type == "text" else None)
+    if request_type == "function_approval_request":
+        function_call = Content.from_function_call(call_id="call-1", id="call-1", name="gated", arguments="{}")
+        request = Content.from_function_approval_request(id="call-1", function_call=function_call)
+    elif request_type == "oauth_consent_request":
+        request = Content.from_oauth_consent_request("https://example.com/consent")
+    contents = [Content.from_text("Waiting for input"), request] if include_text else [request]
+    message = Message("assistant", contents)
+    result = AgentResponse(messages=[message]) if as_response else message
+
+    with raises(ValueError, match="requires external input"):
+        mcp_from_run(result)
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+def test_mcp_from_run_rejects_user_input_requests_before_role_filtering(role: str) -> None:
+    message = Message(role, [Content.from_oauth_consent_request("https://example.com/consent")])
+
+    with raises(ValueError, match="requires external input"):
+        mcp_from_run(message)
 
 
 def test_mcp_from_run_rejects_invalid_data_uri() -> None:
