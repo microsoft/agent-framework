@@ -152,6 +152,10 @@ def create_agent() -> Agent:
 app = FastAPI()
 state = AgentState(create_agent)
 
+# App-specific policy: forward only the request options this route is willing
+# to honor. `responses_to_run` drops tools, model, instructions, storage fields,
+# and all other caller-supplied options that are not in this set. Your app
+# decides which options are allowed, altered, or denied.
 ALLOWED_REQUEST_OPTIONS = frozenset({"max_tokens", "reasoning"})
 
 
@@ -159,19 +163,14 @@ ALLOWED_REQUEST_OPTIONS = frozenset({"max_tokens", "reasoning"})
 async def responses(body: dict[str, Any] = Body(...)) -> JSONResponse | StreamingResponse:  # noqa: B008
     """Handle one OpenAI Responses-shaped request."""
     try:
-        run = responses_to_run(body)
+        run = responses_to_run(body, allowed_options=ALLOWED_REQUEST_OPTIONS)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     session_id, is_conversation_id = responses_session_id(body)
     conversation_id = session_id if is_conversation_id else None
     response_id = create_response_id()
 
-    # App-specific policy: allow only the request options this route is willing
-    # to honor. This denies tools, tool_choice, deployment/persistence fields,
-    # and all other caller-supplied options by default. Your app decides which
-    # options are allowed, altered, or denied.
-    options = {key: value for key, value in run["options"].items() if key in ALLOWED_REQUEST_OPTIONS}
-    options_for_run = cast(Any, options)
+    options_for_run = cast(Any, run["options"])
 
     target = await state.get_target()
     lookup_id = session_id or response_id
