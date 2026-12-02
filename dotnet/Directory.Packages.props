@@ -110,7 +110,7 @@
     <PackageVersion Include="CommunityToolkit.VectorData.InMemory" Version="1.0.1" />
     <PackageVersion Include="CommunityToolkit.VectorData.Qdrant" Version="1.0.0" />
     <!-- Agent SDKs -->
-    <PackageVersion Include="Microsoft.Copilot.SDK" Version="2.0.4" />
+    <PackageVersion Include="Microsoft.Copilot.SDK" Version="2.0.2" />
     <PackageVersion Include="ResponsibleAI.AgentHooks" Version="0.1.0-alpha.5" />
     <PackageVersion Include="Microsoft.Agents.CopilotStudio.Client" Version="1.9.35-beta" />
     <!-- M365 Agents SDK -->
