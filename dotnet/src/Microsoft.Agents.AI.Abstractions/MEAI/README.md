@@ -58,4 +58,4 @@ types, which their `MEAI001` diagnostic allows.
    `Microsoft.Extensions.AI`), so applications compiled against these packages keep loading the types from MEAI. Suppress
    any package validation difference between these copies and the shipped shapes in `CompatibilitySuppressions.xml`.
 4. Fix any difference between this copy and the shipped API in the packages that use it, such as
-   `Microsoft.Agents.AI.TypeSafe` and the samples.
+   `Microsoft.Agents.AI.OpenAI`, `Microsoft.Agents.AI.Foundry`, and the samples.

@@ -1,11 +1,15 @@
-# Jev as the judge of a loop
+# System One as the judge of a loop
 
-This sample uses Jev, the TypeSafe System One model, as the judge of a `LoopAgent`. A Foundry agent writes the
-answer, and Jev decides whether the answer is complete. The judge uses the decision API proposed for
-Microsoft.Extensions.AI ([dotnet/extensions#7795](https://github.com/dotnet/extensions/pull/7795) and
+This sample uses a System One decision model (`Microsoft-Decision-1.1` on Microsoft Foundry by default) as the judge of
+a `LoopAgent`. A Foundry agent writes the answer, and the decision model decides whether the answer is complete. The
+judge uses the decision API proposed for Microsoft.Extensions.AI
+([dotnet/extensions#7795](https://github.com/dotnet/extensions/pull/7795) and
 [#7796](https://github.com/dotnet/extensions/pull/7796)), which `Microsoft.Agents.AI.Abstractions` (Layer 1) and
-`Microsoft.Agents.AI` (Layer 2) carry until it ships: `JevDecisionClient` is an `IDecisionClient`, and the criteria
-are a typed `DecisionDefinition<Verdict>`. Any other `IDecisionClient` can be the judge without changing the loop.
+`Microsoft.Agents.AI` (Layer 2) carry until it ships: the shared sample-local
+[`SystemOneDecisionClient`](../SystemOneDecisionClient.cs) adapts the community `TypeSafe.AI.Sdk` NuGet package to
+`IDecisionClient`, and the criteria are a typed `DecisionDefinition<Verdict>`. Any other `IDecisionClient` (such as
+OpenAI or Foundry Decisions via `AsIDecisionClient(...)`, or TypeSafe via `new TypeSafeClient(apiKey).AsIDecisionClient()`)
+can be the judge without changing the loop.
 
 A generative judge writes a verdict and a gap analysis. A decision model writes no text, so the sample asks one Binary
 question per criterion instead. Each answer is the probability, from 0 to 1, that the answer meets that criterion, so
@@ -88,17 +92,20 @@ var evaluator = new DelegateLoopEvaluator(async (context, cancellationToken) =>
 ## Prerequisites
 
 - .NET 10 SDK or later
-- A Microsoft Foundry project with a deployed chat model
+- A Microsoft Foundry project with a deployed chat model and a `Microsoft-Decision-1.1` deployment (note: Azure reserves
+  the word `microsoft` in deployment names, so deploy `Microsoft-Decision-1.1` under a name such as `decision-1.1`)
 - Azure CLI installed and authenticated (`az login`)
-- A TypeSafe API key
 
 Set the environment variables:
 
 ```powershell
 $env:FOUNDRY_PROJECT_ENDPOINT="https://your-foundry-service.services.ai.azure.com/api/projects/your-foundry-project"
-$env:FOUNDRY_MODEL="gpt-5.4-mini"   # Optional, defaults to gpt-5.4-mini
-$env:TYPESAFE_API_KEY="your-typesafe-api-key"
+$env:FOUNDRY_MODEL="gpt-5.4-mini"        # Optional, defaults to gpt-5.4-mini
+$env:FOUNDRY_SYSTEMONE_MODEL="decision-1.1"
 ```
+
+To target another System One provider (such as TypeSafe at `https://api.typesafe.ai`), construct a `TypeSafeClient`
+with your API key and call `AsIDecisionClient()` instead of `SystemOneDecisionClient.CreateForFoundry(...)`.
 
 ## Running the sample
 

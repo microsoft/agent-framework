@@ -1,23 +1,21 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 // This sample gives a Foundry agent a decision as a tool, with the decision API proposed for Microsoft.Extensions.AI.
-// The application fixes the questions in a typed DecisionDefinition, and the agent only passes the ticket: Jev, the
-// TypeSafe System One model, answers the questions, and the agent replies from the typed result. The same tool is then
-// answered by a local IDecisionClient, without changing the agent.
+// The application fixes the questions in a typed DecisionDefinition, and the agent only passes the ticket: a System One
+// decision model (Microsoft-Decision-1.1 on Microsoft Foundry by default) answers the questions, and the agent replies
+// from the typed result. The same tool is then answered by a local IDecisionClient, without changing the agent.
 
 #pragma warning disable MEAI001 // The decision API is experimental.
 
-using System.ClientModel;
 using System.ComponentModel;
 using Azure.AI.Projects;
 using Azure.Identity;
 using Microsoft.Agents.AI;
-using Microsoft.Agents.AI.TypeSafe;
 using Microsoft.Extensions.AI;
 
 var endpoint = Environment.GetEnvironmentVariable("FOUNDRY_PROJECT_ENDPOINT") ?? throw new InvalidOperationException("FOUNDRY_PROJECT_ENDPOINT is not set.");
 var deploymentName = Environment.GetEnvironmentVariable("FOUNDRY_MODEL") ?? "gpt-5.4-mini";
-var typeSafeApiKey = Environment.GetEnvironmentVariable("TYPESAFE_API_KEY") ?? throw new InvalidOperationException("TYPESAFE_API_KEY is not set.");
+var systemOneModel = Environment.GetEnvironmentVariable("FOUNDRY_SYSTEMONE_MODEL") ?? throw new InvalidOperationException("FOUNDRY_SYSTEMONE_MODEL is not set.");
 
 // <definition>
 // 1. The questions, as a typed result. The enum property is a Choice among its values, the probability is a Binary
@@ -40,8 +38,13 @@ var toolOptions = new AIFunctionFactoryOptions
     Description = "Classifies a support ticket: the department that should handle it, the probability that it is urgent, and how frustrated the customer is.",
 };
 
-using IDecisionClient jev = new JevDecisionClient(new ApiKeyCredential(typeSafeApiKey));
-AIFunction analyzeTicket = analysis.AsAIFunction<SupportTicket>(jev, toolOptions);
+// WARNING: DefaultAzureCredential is convenient for development but requires careful consideration in production.
+// In production, consider using a specific credential (e.g., ManagedIdentityCredential) to avoid
+// latency issues, unintended credential probing, and potential security risks from fallback mechanisms.
+var endpointUri = new Uri(endpoint);
+var credential = new DefaultAzureCredential();
+using IDecisionClient decisionClient = SystemOneDecisionClient.CreateForFoundry(endpointUri, credential, systemOneModel);
+AIFunction analyzeTicket = analysis.AsAIFunction<SupportTicket>(decisionClient, toolOptions);
 // </tool>
 
 const string Instructions = """
@@ -50,10 +53,7 @@ const string Instructions = """
     frustration level (0 is calm, 1 annoyed, 2 angry).
     """;
 
-// WARNING: DefaultAzureCredential is convenient for development but requires careful consideration in production.
-// In production, consider using a specific credential (e.g., ManagedIdentityCredential) to avoid
-// latency issues, unintended credential probing, and potential security risks from fallback mechanisms.
-var projectClient = new AIProjectClient(new Uri(endpoint), new DefaultAzureCredential());
+var projectClient = new AIProjectClient(endpointUri, credential);
 AIAgent agent = projectClient.AsAIAgent(model: deploymentName, instructions: Instructions, name: "TicketTriage", tools: [analyzeTicket]);
 
 string[] tickets =

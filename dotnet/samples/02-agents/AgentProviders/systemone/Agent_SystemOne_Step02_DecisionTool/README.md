@@ -1,10 +1,13 @@
-# A decision as an agent tool
+# A System One decision as an agent tool
 
 This sample gives a Foundry agent a decision as a tool, with the decision API proposed for Microsoft.Extensions.AI
 ([dotnet/extensions#7795](https://github.com/dotnet/extensions/pull/7795) and
 [#7796](https://github.com/dotnet/extensions/pull/7796)), which `Microsoft.Agents.AI.Abstractions` (Layer 1) and
-`Microsoft.Agents.AI` (Layer 2) carry until it ships.
-The agent triages support tickets: it calls the tool with the ticket, and replies from the typed result.
+`Microsoft.Agents.AI` (Layer 2) carry until it ships. It targets Microsoft Foundry's `Microsoft-Decision-1.1` System One
+endpoint (`/providers/microsoft/v1/systemone`) with `DefaultAzureCredential` by default, adapting the community
+`TypeSafe.AI.Sdk` NuGet package to MEAI's `IDecisionClient` via the shared sample-local
+[`SystemOneDecisionClient`](../SystemOneDecisionClient.cs). The agent triages support tickets: it calls the tool with the
+ticket, and replies from the typed result.
 
 ## How it works
 
@@ -26,35 +29,35 @@ question.
 `AsAIFunction` turns the definition into the agent's tool:
 
 ```csharp
-using IDecisionClient jev = new JevDecisionClient(new ApiKeyCredential(typeSafeApiKey));
-AIFunction analyzeTicket = analysis.AsAIFunction<SupportTicket>(jev, new AIFunctionFactoryOptions { Name = "analyze_ticket", ... });
+using IDecisionClient decisionClient = SystemOneDecisionClient.CreateForFoundry(endpointUri, credential, systemOneModel);
+AIFunction analyzeTicket = analysis.AsAIFunction<SupportTicket>(decisionClient, new AIFunctionFactoryOptions { Name = "analyze_ticket", ... });
 ```
 
 The tool's only argument is the `SupportTicket`. The questions and the decision client belong to the application, so
 the model cannot change what is asked or which labels exist, and the result is a `TicketAnalysis` rather than raw
-answers. Jev, the TypeSafe System One model, answers all three questions in one call.
+answers. The System One model answers all three questions in one call.
 
 The last part answers the same tool with `KeywordDecisionClient`, a local `IDecisionClient` that matches words. The
-agent and the definition do not change, which is how another decision model, such as Azure OpenAI Decisions, would be
-used.
-
-Compare with [Agent_Step25_ClassificationWithJev](../../../Agents/Agent_Step25_ClassificationWithJev/), where the
-agent's model writes the questions on every call through `JevAIToolBuilder`.
+agent and the definition do not change, which is how another decision provider (such as OpenAI Decisions or another
+System One provider like TypeSafe via `new TypeSafeClient(apiKey).AsIDecisionClient()`) can be plugged in.
 
 ## Prerequisites
 
 - .NET 10 SDK or later
-- A Microsoft Foundry project with a deployed chat model
+- A Microsoft Foundry project with a deployed chat model and a `Microsoft-Decision-1.1` deployment (note: Azure reserves
+  the word `microsoft` in deployment names, so deploy `Microsoft-Decision-1.1` under a name such as `decision-1.1`)
 - Azure CLI installed and authenticated (`az login`)
-- A TypeSafe API key
 
 Set the environment variables:
 
 ```powershell
 $env:FOUNDRY_PROJECT_ENDPOINT="https://your-foundry-service.services.ai.azure.com/api/projects/your-foundry-project"
-$env:FOUNDRY_MODEL="gpt-5.4-mini"   # Optional, defaults to gpt-5.4-mini
-$env:TYPESAFE_API_KEY="your-typesafe-api-key"
+$env:FOUNDRY_MODEL="gpt-5.4-mini"        # Optional, defaults to gpt-5.4-mini
+$env:FOUNDRY_SYSTEMONE_MODEL="decision-1.1"
 ```
+
+To target another System One provider (such as TypeSafe at `https://api.typesafe.ai`), construct a `TypeSafeClient`
+with your API key and call `AsIDecisionClient()` instead of `SystemOneDecisionClient.CreateForFoundry(...)`.
 
 ## Running the sample
 

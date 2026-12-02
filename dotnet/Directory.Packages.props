@@ -143,6 +143,7 @@
     <PackageVersion Include="Microsoft.ML.Tokenizers" Version="2.0.0" />
     <PackageVersion Include="OllamaSharp" Version="5.5.2" />
     <PackageVersion Include="OpenAI" Version="2.15.0" />
+    <PackageVersion Include="TypeSafe.AI.Sdk" Version="0.7.2" />
     <!-- Identity -->
     <PackageVersion Include="Microsoft.Identity.Client.Extensions.Msal" Version="4.92.0" />
     <!-- Workflows -->

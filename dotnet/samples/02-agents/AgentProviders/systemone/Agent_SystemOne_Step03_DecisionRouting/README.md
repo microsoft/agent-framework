@@ -1,10 +1,12 @@
-# Routing an agent's requests with a decision model
+# Routing an agent's requests with a System One decision model
 
-This sample routes each request of an agent to a fast model or a reasoning model, and a decision model chooses the
-route. It combines `RoutingChatClient` from Microsoft.Extensions.AI with the decision API proposed for
-Microsoft.Extensions.AI ([dotnet/extensions#7795](https://github.com/dotnet/extensions/pull/7795) and
+This sample routes each request of an agent to a fast model or a reasoning model, and a System One decision model
+(`Microsoft-Decision-1.1` on Microsoft Foundry by default) chooses the route. It combines `RoutingChatClient` from
+Microsoft.Extensions.AI with the decision API proposed for Microsoft.Extensions.AI
+([dotnet/extensions#7795](https://github.com/dotnet/extensions/pull/7795) and
 [#7796](https://github.com/dotnet/extensions/pull/7796)), which `Microsoft.Agents.AI.Abstractions` (Layer 1) and
-`Microsoft.Agents.AI` (Layer 2) carry until it ships.
+`Microsoft.Agents.AI` (Layer 2) carry until it ships. It adapts the community `TypeSafe.AI.Sdk` NuGet package to
+`IDecisionClient` via the shared sample-local [`SystemOneDecisionClient`](../SystemOneDecisionClient.cs).
 
 ## How it works
 
@@ -27,10 +29,11 @@ DecisionDefinition<RouteDecision> routing = DecisionDefinition<RouteDecision>.Cr
 decision client, and returns the chat client of the chosen route:
 
 ```csharp
+using IDecisionClient decisionClient = SystemOneDecisionClient.CreateForFoundry(endpointUri, credential, systemOneModel);
 RoutingChatClient router = RoutingChatClient.Create(async (context, cancellationToken) =>
 {
     var state = new RoutingState([.. context.Messages.Select(message => new RoutingMessage(message.Role.Value, message.Text))]);
-    DecisionResponse<RouteDecision> decision = await jev.GetDecisionAsync(state, routing, cancellationToken: cancellationToken);
+    DecisionResponse<RouteDecision> decision = await decisionClient.GetDecisionAsync(state, routing, cancellationToken: cancellationToken);
     return clients[decision.Result.Route];
 });
 
@@ -47,9 +50,10 @@ agent sets `ChatOptions.ModelId`, make each routed client ignore or reject a mod
 ## Prerequisites
 
 - .NET 10 SDK or later
-- A Microsoft Foundry project with two deployed chat models: a fast one and a reasoning one
+- A Microsoft Foundry project with two deployed chat models (a fast one and a reasoning one) and a
+  `Microsoft-Decision-1.1` deployment (note: Azure reserves the word `microsoft` in deployment names, so deploy
+  `Microsoft-Decision-1.1` under a name such as `decision-1.1`)
 - Azure CLI installed and authenticated (`az login`)
-- A TypeSafe API key
 
 Set the environment variables:
 
@@ -57,8 +61,11 @@ Set the environment variables:
 $env:FOUNDRY_PROJECT_ENDPOINT="https://your-foundry-service.services.ai.azure.com/api/projects/your-foundry-project"
 $env:FOUNDRY_MODEL="gpt-5.4-mini"              # Optional fast model, defaults to gpt-5.4-mini
 $env:FOUNDRY_REASONING_MODEL="your-reasoning-model"  # Optional, defaults to FOUNDRY_MODEL
-$env:TYPESAFE_API_KEY="your-typesafe-api-key"
+$env:FOUNDRY_SYSTEMONE_MODEL="decision-1.1"
 ```
+
+To target another System One provider (such as TypeSafe at `https://api.typesafe.ai`), construct a `TypeSafeClient`
+with your API key and call `AsIDecisionClient()` instead of `SystemOneDecisionClient.CreateForFoundry(...)`.
 
 ## Running the sample
 

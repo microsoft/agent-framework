@@ -1,23 +1,22 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
-// This sample uses Jev, the TypeSafe System One model, as the judge of a LoopAgent. A Foundry agent writes the
-// answer. After each answer, Jev checks every criterion with its own yes or no question, and the loop sends the agent
-// the criteria that are still missing, until the answer meets all of them. The judge uses the decision API proposed
-// for Microsoft.Extensions.AI: an IDecisionClient and a typed DecisionDefinition.
+// This sample uses a System One decision model (Microsoft-Decision-1.1 on Microsoft Foundry by default) as the judge of
+// a LoopAgent. A Foundry agent writes the answer. After each answer, the decision model checks every criterion with its
+// own yes or no question, and the loop sends the agent the criteria that are still missing, until the answer meets all
+// of them. The judge uses the decision API proposed for Microsoft.Extensions.AI: an IDecisionClient and a typed
+// DecisionDefinition.
 
 #pragma warning disable MAAI001 // LoopAgent and DelegateLoopEvaluator are experimental.
 #pragma warning disable MEAI001 // The decision API is experimental.
 
-using System.ClientModel;
 using Azure.AI.Projects;
 using Azure.Identity;
 using Microsoft.Agents.AI;
-using Microsoft.Agents.AI.TypeSafe;
 using Microsoft.Extensions.AI;
 
 var endpoint = Environment.GetEnvironmentVariable("FOUNDRY_PROJECT_ENDPOINT") ?? throw new InvalidOperationException("FOUNDRY_PROJECT_ENDPOINT is not set.");
 var deploymentName = Environment.GetEnvironmentVariable("FOUNDRY_MODEL") ?? "gpt-5.4-mini";
-var typeSafeApiKey = Environment.GetEnvironmentVariable("TYPESAFE_API_KEY") ?? throw new InvalidOperationException("TYPESAFE_API_KEY is not set.");
+var systemOneModel = Environment.GetEnvironmentVariable("FOUNDRY_SYSTEMONE_MODEL") ?? throw new InvalidOperationException("FOUNDRY_SYSTEMONE_MODEL is not set.");
 
 // 1. The criteria, as a typed verdict. Each property is a Binary question, whose answer is the probability that the
 // answer meets the criterion, so the judge reports exactly which criteria are missing instead of a single verdict. The
@@ -40,7 +39,9 @@ const double CriterionThreshold = 0.5;
 // WARNING: DefaultAzureCredential is convenient for development but requires careful consideration in production.
 // In production, consider using a specific credential (e.g., ManagedIdentityCredential) to avoid
 // latency issues, unintended credential probing, and potential security risks from fallback mechanisms.
-AIAgent answerer = new AIProjectClient(new Uri(endpoint), new DefaultAzureCredential()).AsAIAgent(
+var endpointUri = new Uri(endpoint);
+var credential = new DefaultAzureCredential();
+AIAgent answerer = new AIProjectClient(endpointUri, credential).AsAIAgent(
     model: deploymentName,
     name: "Answerer",
     instructions: """
@@ -53,7 +54,7 @@ AIAgent answerer = new AIProjectClient(new Uri(endpoint), new DefaultAzureCreden
 // 3. The judge. AIJudgeLoopEvaluator asks a chat client for JSON structured output, which a decision model does not
 // write, so a DelegateLoopEvaluator asks the decision client the criteria questions instead. The state is the request
 // and the latest answer.
-using IDecisionClient judge = new JevDecisionClient(new ApiKeyCredential(typeSafeApiKey));
+using IDecisionClient judge = SystemOneDecisionClient.CreateForFoundry(endpointUri, credential, systemOneModel);
 bool accepted = false;
 var evaluator = new DelegateLoopEvaluator(async (context, cancellationToken) =>
 {
