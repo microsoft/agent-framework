@@ -48,11 +48,13 @@ from starlette.types import Send
 
 from ._feature_usage import FeatureIndex
 from ._responses_shared import (
+    _COST_CONTROL_FAILURE_MESSAGE,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_PROVIDER_USAGE_KEY,  # pyright: ignore[reportPrivateUsage]
     _PENDING_CONTAINER_FILE_CITATIONS_KEY,  # pyright: ignore[reportPrivateUsage]
     _PENDING_URL_CITATIONS_KEY,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _convert_message_content,  # pyright: ignore[reportPrivateUsage]
+    _cost_control_failure,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
     _is_refusal_text_content,  # pyright: ignore[reportPrivateUsage]
     _item_to_message,  # pyright: ignore[reportPrivateUsage]
@@ -73,6 +75,7 @@ from ._shared import (
     WorkflowSource,
     WorkflowTurn,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
+    _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     prepare_workflow_kwargs,
     validate_workflow_source,
     workflow_agents,
@@ -419,6 +422,27 @@ async def _project(
     return events
 
 
+def _record_buffered_usage(tracker: _OutputItemTracker, buffered: Sequence[WorkflowEvent[Any]]) -> None:
+    for event in buffered:
+        if event.type in ("executor_completed", "executor_failed"):
+            tracker.close_usage_source(event.executor_id)
+            continue
+        if event.type not in ("output", "intermediate", "data"):
+            continue
+        data = event.data
+        if isinstance(data, (AgentResponse, ChatResponse)):
+            contents = [Content.from_usage(data.usage_details)] if data.usage_details else []
+        elif isinstance(data, (AgentResponseUpdate, ChatResponseUpdate)):
+            contents = list(data.contents)
+        elif isinstance(data, Content):
+            contents = [data]
+        else:
+            continue
+        for content in contents:
+            if content.type == "usage":
+                tracker.record_usage(content, usage_source=event.executor_id)
+
+
 def _projected_contents(event: WorkflowEvent[Any]) -> Iterator[Content]:
     if event.type not in ("output", "intermediate", "data"):
         return
@@ -447,6 +471,9 @@ def _projected_contents(event: WorkflowEvent[Any]) -> Iterator[Content]:
 class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
     """Host a native, checkpoint-owned workflow through the Responses protocol."""
 
+    _shutdown_chain: _ShutdownChain | None = None
+    _sdk_shutdown_handler: Callable[[], Awaitable[None]] | None = None
+
     def __init__(
         self,
         workflow: WorkflowSource[ResponsesRequest],
@@ -458,6 +485,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         allowed_oauth_consent_origins: Sequence[str] | None = None,
         sse_keep_alive_interval_seconds: int | None = None,
         shutdown_grace_period_seconds: int = 10,
+        on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
         resilient_background: bool = False,
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
         agent_server_kwargs: Mapping[str, Any] | None = None,
@@ -490,6 +518,9 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 Zero and negative explicit values are invalid. This is not a request or inference timeout.
             shutdown_grace_period_seconds: Positive shutdown wait in seconds, defaulting to 10.
                 The SDK also uses it when DELETE waits for response persistence. Not a request timeout.
+            on_shutdown: Optional sync or async callable run during graceful shutdown, after the SDK
+                drains in-flight responses. Handlers registered later with `shutdown_handler` run after it.
+                A failing handler is logged and does not prevent later handlers.
             resilient_background: Permit checkpoint-backed outer workflow recovery, defaulting to
                 `False`. This does not enable inner provider background or guarantee exactly-once effects.
                 Framework-generated SDK options keep steering disabled.
@@ -505,6 +536,8 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         validate_workflow_source(workflow)
         if not callable(parse_input):
             raise TypeError("parse_input must be a callable.")
+        if on_shutdown is not None and not callable(on_shutdown):
+            raise TypeError("on_shutdown must be a callable.")
         allowed_origins = _normalize_allowed_oauth_consent_origins(allowed_oauth_consent_origins)
         options = _build_response_server_options(
             sse_keep_alive_interval_seconds=sse_keep_alive_interval_seconds,
@@ -529,8 +562,19 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             prefix=prefix,
             keep_alive=(sse_keep_alive_interval_seconds or self.config.sse_keepalive_interval) > 0,
         )
+        self._shutdown_chain = _ShutdownChain(sdk_handler=self._sdk_shutdown_handler, on_shutdown=on_shutdown)
+        super().shutdown_handler(self._shutdown_chain.run)
         self.response_handler(self._handle_response)
         mark_feature_used(FeatureIndex.FOUNDRY_HOSTING)
+
+    def shutdown_handler(self, fn: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
+        """Add a graceful shutdown handler without replacing the SDK's response drain."""
+        if self._shutdown_chain is None:
+            # The SDK base registers its response drain during construction.
+            self._sdk_shutdown_handler = fn
+            return super().shutdown_handler(fn)
+        self._shutdown_chain.add(fn)
+        return fn
 
     def _bind_streaming_route(self, *, prefix: str, keep_alive: bool) -> None:
         """Adapt only the native POST route's public StreamingResponse cleanup lifetime."""
@@ -594,6 +638,8 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         completed = False
         preserve_for_recovery = False
         resources: AsyncExitStack | None = None
+        tracker: _OutputItemTracker | None = None
+        buffered: list[WorkflowEvent[Any]] = []
         sequence = 0
 
         def wire(event: ResponseStreamEvent) -> ResponseStreamEvent:
@@ -691,7 +737,6 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                         _hosted_internal_metadata(stream)[key] = previous_metadata[key]
             aliases = dict(run.approvals) if context.is_recovery else {}
             represented_pending: set[str] = set(run.pending_requests) if context.is_recovery else set()
-            buffered: list[WorkflowEvent[Any]] = []
             tracker = _OutputItemTracker(stream, self._allowed_origins)
 
             async def flush(
@@ -885,10 +930,29 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             )
             if not persisted_abort:
                 message = "Workflow persistence failed; start a fresh workflow lineage and inspect the host logs."
+            cost_control = _cost_control_failure(exc) if persisted_abort else None
+            if cost_control is not None:
+                message = _COST_CONTROL_FAILURE_MESSAGE
+            if cost_control is not None:
+                code, metadata = cost_control
+            elif isinstance(exc, _WorkflowRequestError):
+                code, metadata = "invalid_prompt", None
+            else:
+                code, metadata = "server_error", None
             if sequence == 0:
                 yield wire(stream.emit_created())
                 yield wire(stream.emit_in_progress())
-            yield wire(stream.emit_failed(message=message))
+            if tracker is not None:
+                # The failed superstep's outputs are withheld, but their tokens were consumed.
+                _record_buffered_usage(tracker, buffered)
+            yield wire(
+                stream.emit_failed(
+                    message=message,
+                    code=code,
+                    metadata=metadata,
+                    usage=tracker.usage if tracker is not None else None,
+                )
+            )
         finally:
             try:
                 if not completed and not preserve_for_recovery:

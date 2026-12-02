@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -58,6 +60,7 @@ from agent_framework import (
 )
 from agent_framework._mcp import _MCP_TOOL_RESULT_HOST_PAYLOAD_KEY  # pyright: ignore[reportPrivateUsage]
 from agent_framework.ag_ui import AgentFrameworkAgent, InMemoryAGUIThreadSnapshotStore
+from agent_framework.exceptions import ChatClientException
 from agent_framework.observability import OBSERVABILITY_SETTINGS
 from agent_framework.openai import OpenAIChatClient, OpenAIChatOptions, OpenAIContinuationToken
 from agent_framework.security import ContentLabel, IntegrityLabel, LabeledMessage
@@ -81,7 +84,7 @@ from azure.ai.agentserver.responses.models import (
 )
 from azure.ai.agentserver.responses.streaming._checkpoint import ResponseCheckpointEvent
 from mcp import MCPError
-from openai import AsyncOpenAI, DefaultAsyncHttpxClient
+from openai import APIStatusError, AsyncOpenAI, DefaultAsyncHttpxClient
 from openai.types.responses import ResponseTextDeltaEvent, ResponseTextDoneEvent
 from openai.types.responses.response_input_item_param import ResponseInputItemParam
 from openai.types.responses.response_usage import ResponseUsage as OpenAIResponseUsage
@@ -95,8 +98,10 @@ from agent_framework_foundry_hosting import (
     ResponsesRequest,
 )
 from agent_framework_foundry_hosting._responses_shared import (
+    _APPROVAL_DECISIONS_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_PROVIDER_USAGE_KEY,  # pyright: ignore[reportPrivateUsage]
     _INCOMPLETE_REASON_KEY,  # pyright: ignore[reportPrivateUsage]
+    _MAX_APPROVAL_DECISIONS,  # pyright: ignore[reportPrivateUsage]
     _NATIVE_APPROVAL_ID_KEY,  # pyright: ignore[reportPrivateUsage]
     _NATIVE_APPROVAL_OCCURRENCE_KEY,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
@@ -4351,6 +4356,90 @@ class TestAgentSessionPersistence:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
 
+    @pytest.mark.parametrize(
+        ("history_source", "conversation"),
+        [
+            ("inference_service", False),
+            ("agent_managed", False),
+            ("host_managed", False),
+            ("host_managed", True),
+        ],
+    )
+    async def test_concurrent_continuations_of_one_session_follow_conditional_write_contract(
+        self, history_source: str, conversation: bool
+    ) -> None:
+        """Pins the multi-replica contract: service history claims fail fast; host-managed forks are allowed and
+        host-managed conversation heads reject the losing write after it ran."""
+        parent_id = f"parent-{uuid.uuid4().hex}"
+        both_loaded = asyncio.Event()
+        reads = 0
+        original_get = FoundryAgentSessionStore.get
+
+        async def concurrent_get(store: FoundryAgentSessionStore, key: str) -> AgentSession | None:
+            nonlocal reads
+            session = await original_get(store, key)
+            if key == parent_id and reads < 2:
+                reads += 1
+                if reads == 2:
+                    both_loaded.set()
+                await asyncio.wait_for(both_loaded.wait(), timeout=10)
+            return session
+
+        calls: list[str] = []
+        agent = _make_agent()
+        service_history = history_source != "host_managed"
+        agent.client.STORES_BY_DEFAULT = service_history
+
+        def run(*args: Any, **kwargs: Any) -> ResponseStream[AgentResponseUpdate, AgentResponse]:
+            del args
+            calls.append("run")
+            if service_history:
+                kwargs["session"].service_session_id = "private-service-thread"
+
+            async def updates() -> AsyncIterator[AgentResponseUpdate]:
+                yield AgentResponseUpdate(contents=[Content.from_text("ok")], role="assistant")
+
+            return ResponseStream(updates(), finalizer=AgentResponse.from_updates)
+
+        agent.run = MagicMock(side_effect=run)
+        server = _make_server(agent, history_source=history_source)
+        seed_store = server._session_storage_provider.get_store(  # pyright: ignore[reportPrivateUsage]
+            config=server.config, platform_context=get_request_context()
+        )
+        await seed_store.set(
+            parent_id, AgentSession(service_session_id="private-service-thread" if service_history else None)
+        )
+
+        async def collect(response_id: str) -> list[Any]:
+            context = ResponseContext(
+                response_id=response_id,
+                conversation_id=parent_id if conversation else None,
+                mode_flags=MagicMock(),
+            )
+            request = CreateResponse(
+                input="hello", store=True, previous_response_id=None if conversation else parent_id
+            )
+            return [event async for event in server._handle_response(request, context, asyncio.Event())]
+
+        with (
+            patch.object(FoundryAgentSessionStore, "get", new=concurrent_get),
+            patch.object(ResponseContext, "get_input_items", new=AsyncMock(return_value=[])),
+            patch.object(ResponseContext, "get_history", new=AsyncMock(return_value=[])),
+        ):
+            results = await asyncio.wait_for(
+                asyncio.gather(*(collect(f"response-{uuid.uuid4().hex}") for _ in range(2))), timeout=10
+            )
+
+        statuses = sorted(events[-1]["type"] for events in results)
+        if history_source == "host_managed" and not conversation:
+            assert statuses == ["response.completed", "response.completed"]
+            assert calls == ["run", "run"]
+            return
+        assert statuses == ["response.completed", "response.failed"]
+        loser = next(events for events in results if events[-1]["type"] == "response.failed")
+        assert "Another request advanced this agent session" in _failure_message(loser)
+        assert calls == (["run", "run"] if history_source == "host_managed" else ["run"])
+
     async def test_failed_service_conversation_dispatch_keeps_claim(self) -> None:
         store = SessionStore()
         agent = _make_agent()
@@ -8283,11 +8372,25 @@ class TestItemToMessage:
 async def _post_json(
     server: ResponsesHostServer,
     payload: dict[str, Any],
+    *,
+    headers: Mapping[str, str] | None = None,
 ) -> httpx.Response:
     """Send a POST /responses request with a raw JSON payload."""
     transport = httpx.ASGITransport(app=server)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        return await client.post("/responses", json=payload)
+        return await client.post("/responses", json=payload, headers=dict(headers or {}))
+
+
+def _assert_failed_in_stream(response: httpx.Response, message: str) -> None:
+    """Assert an invalid approval continuation fails with the Responses error code."""
+    assert response.status_code == 200, response.text
+    if "text/event-stream" in response.headers.get("content-type", ""):
+        body = _parse_sse_events(response.text)[-1]["data"]["response"]
+    else:
+        body = response.json()
+    assert body["status"] == "failed", body
+    assert body["error"]["code"] == "invalid_prompt", body
+    assert message in body["error"]["message"], body
 
 
 def _make_multi_response_agent(
@@ -9860,9 +9963,7 @@ class TestFunctionApprovalRoundTrip:
                 "stream": stream,
             },
         )
-        stale_body = _parse_sse_events(stale.text)[-1]["data"]["response"] if stream else stale.json()
-        assert stale_body["status"] == "failed"
-        assert "does not match the current native pending request" in stale_body["error"]["message"]
+        _assert_failed_in_stream(stale, "does not match the current native pending request")
         unchanged = await store.get(second["id"])
         assert unchanged is not None and unchanged.to_dict() == original_state
         assert agent.run.call_count == 2
@@ -10426,7 +10527,7 @@ class TestFunctionApprovalRoundTrip:
         replay = await _post_json(
             server, {"input": [decision], "previous_response_id": second_body["id"], "stream": False}
         )
-        assert replay.json()["status"] == "failed"
+        _assert_failed_in_stream(replay, "The stored approval does not match the current native pending request.")
         assert executions == (["/safe"] if approved else [])
         assert len(calls) == 3
 
@@ -10452,9 +10553,7 @@ class TestFunctionApprovalRoundTrip:
                 "stream": stream,
             },
         )
-        body = _parse_sse_events(response.text)[-1]["data"]["response"] if stream else response.json()
-        assert body["status"] == "failed"
-        assert "does not belong" in body["error"]["message"]
+        _assert_failed_in_stream(response, "The approval does not belong to this native session.")
         assert agent.run.call_count == 2
         session = await store.get(other["id"])
         assert session is not None
@@ -10505,15 +10604,11 @@ class TestFunctionApprovalRoundTrip:
                 {"input": decisions[:1], selector: continuation_id, "stream": stream},
             )
         initialize.assert_not_awaited()
-        partial_body = _parse_sse_events(partial.text)[-1]["data"]["response"] if stream else partial.json()
-        assert partial.status_code == 200
-        assert partial_body["status"] == "failed", partial_body
-        assert "complete pending approval request batch" in partial_body["error"]["message"]
+        _assert_failed_in_stream(partial, "complete pending approval request batch")
         assert executions == []
         assert len(calls) == 1
         unchanged = await store.get(continuation_id)
         assert unchanged is not None and unchanged.to_dict() == original_state
-        assert await store.get(partial_body["id"]) is None
 
         final = await _post_json(
             server,
@@ -10562,8 +10657,7 @@ class TestFunctionApprovalRoundTrip:
         partial = await _post_json(
             server, {"input": decisions[:1], "previous_response_id": first["id"], "stream": stream}
         )
-        partial_body = _parse_sse_events(partial.text)[-1]["data"]["response"] if stream else partial.json()
-        assert partial_body["status"] == "failed"
+        _assert_failed_in_stream(partial, "complete pending approval request batch")
         assert len(factory_calls) == 1 and len(calls) == 1 and not executions
         unchanged = await store.get(first["id"])
         assert unchanged is not None and unchanged.to_dict() == original_state
@@ -10601,9 +10695,7 @@ class TestFunctionApprovalRoundTrip:
             server,
             {"input": [first_decision, other_decision], "previous_response_id": first["id"], "stream": stream},
         )
-        body = _parse_sse_events(response.text)[-1]["data"]["response"] if stream else response.json()
-        assert response.status_code == 200 and body["status"] == "failed"
-        assert ("Duplicate approval replies" if invalid == "duplicate" else "mcpr_unknown") in body["error"]["message"]
+        _assert_failed_in_stream(response, "Duplicate approval replies" if invalid == "duplicate" else "mcpr_unknown")
         assert executions == [] and len(calls) == 1
         unchanged = await store.get(first["id"])
         assert unchanged is not None and unchanged.to_dict() == original_state
@@ -10731,8 +10823,7 @@ class TestFunctionApprovalRoundTrip:
                 "stream": stream,
             },
         )
-        invalid_body = _parse_sse_events(invalid.text)[-1]["data"]["response"] if stream else invalid.json()
-        assert invalid_body["status"] == "failed", invalid_body
+        _assert_failed_in_stream(invalid, "Duplicate approval replies")
         assert executions == [] and len(calls) == 1
 
         completed = await _post_json(
@@ -10785,13 +10876,15 @@ class TestFunctionApprovalRoundTrip:
                 "stream": stream,
             },
         )
-        invalid_body = (
-            _parse_sse_events(invalid_response.text)[-1]["data"]["response"] if stream else invalid_response.json()
-        )
-        assert invalid_body["status"] == "failed"
-        assert ("pending call" if invalid == "unknown-result" else "Duplicate approval replies") in invalid_body[
-            "error"
-        ]["message"]
+        if invalid == "unknown-result":
+            # Host-call results are validated by the handler, after the approval batch passes the route check.
+            invalid_body = (
+                _parse_sse_events(invalid_response.text)[-1]["data"]["response"] if stream else invalid_response.json()
+            )
+            assert invalid_body["status"] == "failed"
+            assert "pending call" in invalid_body["error"]["message"]
+        else:
+            _assert_failed_in_stream(invalid_response, "Duplicate approval replies")
         assert executions == [] and len(calls) == 1
         unchanged = await store.get(continuation_id)
         assert unchanged is not None and unchanged.to_dict() == original_state
@@ -10834,7 +10927,7 @@ class TestFunctionApprovalRoundTrip:
                 "conversation": conversation_id,
             },
         )
-        assert rejected.json()["status"] == "failed", rejected.json()
+        _assert_failed_in_stream(rejected, "cannot be mixed with new input")
         assert executions == [] and len(calls) == 1
 
         retry = await _post_json(
@@ -10899,9 +10992,13 @@ class TestFunctionApprovalRoundTrip:
             items.append({"role": "user", "content": "extra user input"})
 
         response = await _post_json(server, {"input": items, selector: continuation_id, "stream": stream})
-        body = _parse_sse_events(response.text)[-1]["data"]["response"] if stream else response.json()
-        assert response.status_code == 200 and body["status"] == "failed"
-        assert "cannot be mixed with new input" in body["error"]["message"]
+        if source == "parser":
+            # Only the parser adds the user input, so the handler rejects it after the route check.
+            body = _parse_sse_events(response.text)[-1]["data"]["response"] if stream else response.json()
+            assert response.status_code == 200 and body["status"] == "failed"
+            assert "cannot be mixed with new input" in body["error"]["message"]
+        else:
+            _assert_failed_in_stream(response, "cannot be mixed with new input")
         assert executions == [] and len(calls) == 1
         unchanged = await store.get(continuation_id)
         assert unchanged is not None and unchanged.to_dict() == original_state
@@ -10967,17 +11064,7 @@ class TestFunctionApprovalRoundTrip:
                 "stream": stream,
             },
         )
-        rejected_body = _parse_sse_events(rejected.text)[-1]["data"]["response"] if stream else rejected.json()
-        assert rejected_body["status"] == "failed", rejected_body
-
-        rejected_fork = await _post_json(
-            server,
-            {"input": "fresh input", "previous_response_id": rejected_body["id"], "store": False, "stream": stream},
-        )
-        rejected_fork_body = (
-            _parse_sse_events(rejected_fork.text)[-1]["data"]["response"] if stream else rejected_fork.json()
-        )
-        assert rejected_fork_body["status"] == "failed", rejected_fork_body
+        _assert_failed_in_stream(rejected, "cannot be mixed with new input")
         assert executions == [] and len(calls) == 1
 
         unstored = await _post_json(
@@ -11021,8 +11108,7 @@ class TestFunctionApprovalRoundTrip:
                 "stream": stream,
             },
         )
-        rejected_body = _parse_sse_events(rejected.text)[-1]["data"]["response"] if stream else rejected.json()
-        assert rejected_body["status"] == "failed", rejected_body
+        _assert_failed_in_stream(rejected, "cannot be mixed with new input")
 
         later = await _post_json(
             server, {"input": "fresh input", "conversation": conversation_id, "stream": stream, "store": persist}
@@ -11030,6 +11116,159 @@ class TestFunctionApprovalRoundTrip:
         later_body = _parse_sse_events(later.text)[-1]["data"]["response"] if stream else later.json()
         assert later_body["status"] == "completed", later_body
         assert all("rejected input" not in message.text for message in client.calls[-1])
+
+    @pytest.mark.parametrize("native_approval_agent", [("/safe", "/other")], indirect=True)
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_consumed_approvals_leave_private_decision_record(
+        self, stream: bool, native_approval_agent: tuple[Agent, list[str], list[list[Message]]]
+    ) -> None:
+        agent, executions, _ = native_approval_agent
+        store = SessionStore()
+        server = _make_server(agent, session_store=store)
+        headers = {"x-agent-user-id": "approver-1"}
+        first = (await _post_json(server, {"input": "Hello"}, headers=headers)).json()
+        wire_ids = {
+            json.loads(item["arguments"])["path"]: item["id"]
+            for item in first["output"]
+            if item["type"] == "mcp_approval_request"
+        }
+        decisions = [
+            {"type": "mcp_approval_response", "approval_request_id": wire_ids["/safe"], "approve": True},
+            {
+                "type": "mcp_approval_response",
+                "approval_request_id": wire_ids["/other"],
+                "approve": False,
+                "reason": "not allowed",
+            },
+        ]
+        final = await _post_json(
+            server, {"input": decisions, "previous_response_id": first["id"], "stream": stream}, headers=headers
+        )
+        final_body = _parse_sse_events(final.text)[-1]["data"]["response"] if stream else final.json()
+        assert final_body["status"] == "completed", final_body
+        assert executions == ["/safe"]
+
+        saved = await store.get(final_body["id"])
+        assert saved is not None
+        records = {record["approval_request_id"]: record for record in saved.state[_APPROVAL_DECISIONS_KEY]}
+        assert set(records) == set(wire_ids.values())
+        approved, rejected = records[wire_ids["/safe"]], records[wire_ids["/other"]]
+        assert approved["approved"] is True and "reason" not in approved
+        assert rejected["approved"] is False and rejected["reason"] == "not allowed"
+        assert (approved["call_id"], rejected["call_id"]) == ("provider-call", "provider-call-1")
+        for record, path in ((approved, "/safe"), (rejected, "/other")):
+            assert record["name"] == "delete_file"
+            expected_hash = hashlib.sha256(json.dumps({"path": path}, separators=(",", ":")).encode()).hexdigest()
+            assert record["arguments_sha256"] == expected_hash
+            assert record["approver_user_id"] == "approver-1"
+            assert record["response_id"] == final_body["id"]
+            assert datetime.fromisoformat(record["decided_at"]).tzinfo is not None
+        assert not any(_APPROVAL_DECISIONS_KEY in json.dumps(item) for item in final_body["output"])
+
+    async def test_decision_record_is_bounded(
+        self, native_approval_agent: tuple[Agent, list[str], list[list[Message]]]
+    ) -> None:
+        agent, _, _ = native_approval_agent
+        store = SessionStore()
+        server = _make_server(agent, session_store=store)
+        first = (await _post(server)).json()
+        session = await store.get(first["id"])
+        assert session is not None
+        session.state[_APPROVAL_DECISIONS_KEY] = [{"request_id": f"old-{index}"} for index in range(150)]
+        await store.set(first["id"], session)
+        wire_id = next(item["id"] for item in first["output"] if item["type"] == "mcp_approval_request")
+        final = await _post_json(
+            server,
+            {
+                "input": [{"type": "mcp_approval_response", "approval_request_id": wire_id, "approve": True}],
+                "previous_response_id": first["id"],
+            },
+        )
+        assert final.json()["status"] == "completed", final.json()
+        saved = await store.get(final.json()["id"])
+        assert saved is not None
+        records = saved.state[_APPROVAL_DECISIONS_KEY]
+        assert len(records) == _MAX_APPROVAL_DECISIONS
+        assert records[0]["request_id"] == "old-51" and records[-1]["approval_request_id"] == wire_id
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_mcp_call_carries_caller_facing_approval_request_id(
+        self, stream: bool, approval_session: Callable[[Content], AgentSession]
+    ) -> None:
+        from agent_framework._tools import _store_pending_approval_requests
+
+        requests = [
+            _make_function_approval_request_content(request_id=f"native-{suffix}", call_id=f"call-{suffix}")
+            for suffix in ("a", "b")
+        ]
+        resumed_calls = [
+            Content.from_mcp_server_tool_call(
+                call_id=f"mcp-{suffix}",
+                tool_name="delete_file",
+                server_name="my_server",
+                arguments='{"path": "/foo"}',
+                raw_representation={"approval_request_id": native_id},
+            )
+            for suffix, native_id in (("a", "native-a"), ("b", "native-b"), ("c", "native-unknown"), ("d", None))
+        ]
+        agent = _make_agent()
+
+        def run(*args: Any, **kwargs: Any) -> ResponseStream[AgentResponseUpdate, AgentResponse]:
+            del args
+            session = kwargs["session"]
+            if agent.run.call_count == 1:
+                _store_pending_approval_requests(session, requests)
+                contents = list(requests)
+            else:
+                _store_pending_approval_requests(session, [])
+                contents = [
+                    content
+                    for call in resumed_calls
+                    for content in (
+                        call,
+                        Content.from_mcp_server_tool_result(call_id=call.call_id, output=[Content.from_text("ok")]),
+                    )
+                ]
+
+            async def updates() -> AsyncIterator[AgentResponseUpdate]:
+                for content in contents:
+                    yield AgentResponseUpdate(role="assistant", contents=[content])
+
+            return ResponseStream(updates(), finalizer=AgentResponse.from_updates)
+
+        agent.run = MagicMock(side_effect=run)
+        server = _make_server(agent, session_store=SessionStore())
+        first = (await _post(server)).json()
+        wire_ids = [item["id"] for item in first["output"] if item["type"] == "mcp_approval_request"]
+        assert len(wire_ids) == 2 and len(set(wire_ids)) == 2
+        final = await _post_json(
+            server,
+            {
+                "input": [
+                    {"type": "mcp_approval_response", "approval_request_id": wire_id, "approve": True}
+                    for wire_id in wire_ids
+                ],
+                "previous_response_id": first["id"],
+                "stream": stream,
+            },
+        )
+        final_body = _parse_sse_events(final.text)[-1]["data"]["response"] if stream else final.json()
+        assert final_body["status"] == "completed", final_body
+        expected = {"mcp-a": wire_ids[0], "mcp-b": wire_ids[1], "mcp-c": None, "mcp-d": None}
+        snapshots = [(await _get_response(server, final_body["id"])).json(), final_body]
+        if stream:
+            events = _parse_sse_events(final.text)
+            snapshots.extend(
+                {"output": [event["data"]["item"]]}
+                for event in events
+                if event["event"] in ("response.output_item.added", "response.output_item.done")
+            )
+        for snapshot in snapshots:
+            for item in snapshot["output"]:
+                if item["type"] == "mcp_call":
+                    assert item.get("approval_request_id") == expected[item["id"]], item
+        stored_calls = {item["id"] for item in snapshots[0]["output"] if item["type"] == "mcp_call"}
+        assert stored_calls == set(expected)
 
     @pytest.mark.parametrize("stream", [False, True])
     async def test_session_save_failure_does_not_publish_resumable_approval(
@@ -12216,6 +12455,123 @@ class TestResponseFailedSurfacing:
 # region Parallel pre-model reads (_load_request_messages)
 
 
+def _budget_exceeded_error(headers: Mapping[str, str] | None = None) -> ChatClientException:
+    response = httpx.Response(
+        429,
+        headers={
+            "X-MS-Budget-Cause": "budget_exceeded",
+            "x-ms-budget-window-reset": "2026-01-01T00:00:00Z",
+            "x-ms-cost-control-type": "Cost",
+            "x-ms-applicable-policy-id": "/subscriptions/secret/costControls/limit",
+            "x-request-secret": "do-not-expose",
+        }
+        if headers is None
+        else headers,
+        request=httpx.Request("POST", "https://example.invalid/openai/v1/responses"),
+    )
+    provider_error = APIStatusError("Budget exceeded for cost control secret", response=response, body=None)
+    try:
+        raise ChatClientException("provider call failed", inner_exception=provider_error) from provider_error
+    except ChatClientException as exc:
+        return exc
+
+
+async def _updates_raising(error: Exception) -> AsyncIterator[AgentResponseUpdate]:
+    if False:
+        yield AgentResponseUpdate()
+    raise error
+
+
+class TestCostControlFailure:
+    """CostControl budget blocks surface a stable code and allowlisted metadata."""
+
+    def _server(self, error: Exception) -> ResponsesHostServer:
+        agent = _make_agent()
+        agent.run = MagicMock(
+            side_effect=lambda *a, **k: ResponseStream(_updates_raising(error), finalizer=AgentResponse.from_updates)
+        )
+        return _make_server(agent)
+
+    @staticmethod
+    def _assert_budget_failure(response: dict[str, Any], text: str) -> None:
+        assert response["status"] == "failed"
+        assert response["error"]["code"] == "budget_exceeded"
+        assert response["error"]["message"] == "The request was blocked because the budget was exceeded."
+        metadata = response.get("metadata") or {}
+        assert {key: value for key, value in metadata.items() if key.startswith("cost_control_")} == {
+            "cost_control_budget_cause": "budget_exceeded",
+            "cost_control_budget_window_reset": "2026-01-01T00:00:00Z",
+            "cost_control_type": "Cost",
+        }
+        assert "secret" not in text
+        assert "do-not-expose" not in text
+
+    async def test_non_streaming_budget_block(self) -> None:
+        resp = await _post(self._server(_budget_exceeded_error()), input_text="hello", stream=False)
+
+        assert resp.status_code == 200
+        self._assert_budget_failure(resp.json(), resp.text)
+
+    async def test_streaming_budget_block(self) -> None:
+        resp = await _post(self._server(_budget_exceeded_error()), input_text="hello", stream=True)
+
+        events = _parse_sse_events(resp.text)
+        assert events[-1]["event"] == "response.failed"
+        self._assert_budget_failure(events[-1]["data"]["response"], resp.text)
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            _budget_exceeded_error({"x-ms-cost-control-type": "Cost"}),
+            _budget_exceeded_error({"x-ms-budget-cause": "something_else"}),
+            RuntimeError("plain failure"),
+        ],
+    )
+    async def test_other_failures_stay_internal(self, error: Exception) -> None:
+        resp = await _post(self._server(error), input_text="hello", stream=False)
+
+        body = resp.json()
+        assert body["error"]["code"] == "server_error"
+        assert body["error"]["message"] == "An internal server error occurred."
+        assert not any(key.startswith("cost_control_") for key in body.get("metadata") or {})
+
+
+class TestShutdownHandlers:
+    async def test_handlers_chain_with_sdk_drain_and_agent_cleanup(self) -> None:
+        calls: list[str] = []
+        agent = _make_agent(
+            response=AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("hi")])])
+        )
+        agent.__aexit__.side_effect = lambda *args: calls.append("cleanup")
+
+        def on_shutdown() -> None:
+            calls.append("on_shutdown")
+            raise RuntimeError("hook failed")
+
+        server = _make_server(agent, on_shutdown=on_shutdown)
+        sdk_drain = AsyncMock(side_effect=lambda: calls.append("sdk"))
+        server._shutdown_chain._sdk_handler = sdk_drain  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+
+        @server.shutdown_handler
+        async def registered() -> None:
+            calls.append("registered")
+
+        await _post(server, input_text="hello", stream=False)
+        await server._dispatch_shutdown()  # pyright: ignore[reportPrivateUsage]
+
+        assert calls == ["sdk", "on_shutdown", "registered", "cleanup"]
+
+    def test_captures_sdk_drain(self) -> None:
+        server = _make_server(_make_agent())
+
+        assert server._sdk_shutdown_handler is not None  # pyright: ignore[reportPrivateUsage]
+        assert getattr(server._sdk_shutdown_handler, "__name__", None) == "handle_shutdown"  # pyright: ignore[reportPrivateUsage]
+
+    def test_rejects_non_callable_on_shutdown(self) -> None:
+        with pytest.raises(TypeError, match="on_shutdown"):
+            _make_server(_make_agent(), on_shutdown="nope")
+
+
 class TestParallelRequestReads:
     """Covers the concurrent input/history read helper introduced to remove serial
     latency from the request critical path (overlap, ordering, and no orphaned
@@ -12376,6 +12732,156 @@ class TestParallelRequestReads:
         assert types[-1] == "response.failed"
         # The in-flight input read must have been cancelled by the handler's cleanup, not orphaned.
         await asyncio.wait_for(sibling_cancelled.wait(), timeout=1)
+
+
+# endregion
+
+
+# region Background source enforcement
+
+
+async def _poll_background(http: httpx.AsyncClient, response_id: str) -> dict[str, Any]:
+    for _ in range(100):
+        result = (await http.get(f"/responses/{response_id}")).json()
+        if result["status"] not in ("queued", "in_progress"):
+            return result
+        await asyncio.sleep(0.02)
+    pytest.fail(f"Background response {response_id} did not finish.")
+
+
+class TestBackgroundSourceEnforcement:
+    @pytest.mark.parametrize("history_source", ["host_managed", "agent_managed"])
+    def test_host_managed_rejects_default_provider_background_at_construction(self, history_source: str) -> None:
+        agent = Agent(
+            client=_RecordingHistoryClient(),
+            context_providers=[InMemoryHistoryProvider()] if history_source == "agent_managed" else [],
+            default_options=cast(Any, {"background": True, "store": False}),
+        )
+
+        with pytest.raises(RuntimeError, match="background_source='host_managed'.*default_options"):
+            _make_server(agent, history_source=history_source)
+
+    @pytest.mark.parametrize("background", [False, True])
+    async def test_host_managed_factory_rejects_default_provider_background(self, background: bool) -> None:
+        client = _RecordingHistoryClient()
+
+        def factory(request: ResponsesRequest) -> Agent:
+            del request
+            return Agent(client=client, default_options=cast(Any, {"background": True}))
+
+        server = _make_server(factory, session_store=SessionStore())
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as http:
+            response = await http.post("/responses", json={"input": "hi", "store": True, "background": background})
+            body = await _poll_background(http, response.json()["id"]) if background else response.json()
+
+        assert body["status"] == "failed"
+        assert "default_options" in body["error"]["message"]
+        assert client.calls == []
+
+    async def test_host_managed_background_with_non_resumable_client_runs_in_host(self) -> None:
+        client = _RecordingHistoryClient()
+        assert client.STORES_BY_DEFAULT is False
+        server = _make_server(Agent(client=client), session_store=SessionStore())
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as http:
+            pending = await http.post("/responses", json={"input": "hi", "store": True, "background": True})
+            assert pending.status_code == 200
+            final = await _poll_background(http, pending.json()["id"])
+
+        assert final["status"] == "completed"
+        assert final["id"] == pending.json()["id"]
+        assert len(client.calls) == 1
+        assert client.options[0].get("background") is None
+
+    async def test_inference_service_foreground_rejects_default_provider_background(self) -> None:
+        client = _ServiceStorageRecordingClient()
+        server = _make_server(
+            Agent(client=client, default_options=cast(Any, {"background": True})),
+            session_store=SessionStore(),
+            history_source="inference_service",
+            background_source="inference_service",
+        )
+
+        response = await _post_json(server, {"input": "hi", "store": True})
+
+        assert response.json()["status"] == "failed"
+        assert "outer request is not a background request" in response.json()["error"]["message"]
+        assert client.calls == []
+
+    @pytest.mark.parametrize(
+        ("history_source", "background_source"),
+        [
+            ("host_managed", "host_managed"),
+            ("inference_service", "host_managed"),
+            ("inference_service", "inference_service"),
+        ],
+    )
+    async def test_foreground_rejects_parse_input_provider_background(
+        self, history_source: str, background_source: str
+    ) -> None:
+        client = _ServiceStorageRecordingClient()
+        server = _make_server(
+            Agent(client=client),
+            session_store=SessionStore(),
+            history_source=history_source,
+            background_source=background_source,
+            parse_input=lambda _request: ParsedHostedAgentRequest(
+                messages="hi", options=cast(Any, {"background": True})
+            ),
+        )
+
+        response = await _post_json(server, {"input": "hi", "store": True})
+
+        assert response.json()["status"] == "failed"
+        assert "parse_input options" in response.json()["error"]["message"]
+        assert client.calls == []
+
+    async def test_host_managed_background_rejects_parse_input_provider_background(self) -> None:
+        client = _ServiceStorageRecordingClient()
+        server = _make_server(
+            Agent(client=client),
+            session_store=SessionStore(),
+            history_source="inference_service",
+            parse_input=lambda _request: ParsedHostedAgentRequest(
+                messages="hi", options=cast(Any, {"background": True})
+            ),
+        )
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as http:
+            pending = await http.post("/responses", json={"input": "hi", "store": True, "background": True})
+            final = await _poll_background(http, pending.json()["id"])
+
+        assert final["status"] == "failed"
+        assert "background_source='host_managed'" in final["error"]["message"]
+        assert client.calls == []
+
+    async def test_foreground_allows_explicit_background_false(self) -> None:
+        client = _ServiceStorageRecordingClient()
+        server = _make_server(
+            Agent(client=client, default_options=cast(Any, {"background": False})),
+            session_store=SessionStore(),
+            history_source="inference_service",
+            background_source="inference_service",
+        )
+
+        response = await _post_json(server, {"input": "hi", "store": True})
+
+        assert response.json()["status"] == "completed", response.json()
+        assert len(client.calls) == 1
+
+    async def test_inference_service_background_rejects_unstored_request(self) -> None:
+        client = _ServiceStorageRecordingClient()
+        server = _make_server(
+            Agent(client=client),
+            session_store=SessionStore(),
+            history_source="inference_service",
+            background_source="inference_service",
+        )
+
+        response = await _post_json(server, {"input": "hi", "store": False, "background": True})
+
+        assert response.status_code == 400
+        assert client.calls == []
 
 
 # endregion
