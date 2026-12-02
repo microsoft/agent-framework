@@ -7,15 +7,46 @@ using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Shared.Diagnostics;
 
-namespace Microsoft.Agents.AI.Workflows.Declarative.Mcp;
+namespace Microsoft.Agents.AI;
 
 /// <summary>
 /// Bounds decoded response data before the MCP transport buffers or parses it.
 /// </summary>
-internal sealed class McpResponseLimitHandler(HttpMessageHandler innerHandler, int maxResponseBodyBytes, int maxSseEventBytes) : HttpMessageHandler
+internal sealed class McpResponseLimitHandler : HttpMessageHandler
 {
-    private readonly HttpMessageInvoker _inner = new(innerHandler, disposeHandler: false);
+    internal const int DefaultMaxResponseBodyBytes = 4 * 1024 * 1024;
+    internal const int DefaultMaxSseEventBytes = 4 * 1024 * 1024;
+
+    private readonly HttpMessageInvoker _inner;
+    private readonly int _maxResponseBodyBytes;
+    private readonly int _maxSseEventBytes;
+
+    public McpResponseLimitHandler(
+        HttpMessageHandler innerHandler,
+        int maxResponseBodyBytes,
+        int maxSseEventBytes,
+        bool disposeInnerHandler = false)
+    {
+        _ = Throw.IfNull(innerHandler);
+        if (maxResponseBodyBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxResponseBodyBytes));
+        }
+
+        if (maxSseEventBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxSseEventBytes));
+        }
+
+        // Factory-owned pipelines (such as DefaultMcpToolHandler) must not be disposed with the
+        // per-invocation HttpClient, while per-connection pipelines (such as FoundryToolboxService)
+        // own their delegating handlers and pass disposeInnerHandler: true so disposal chains cleanly.
+        this._inner = new(innerHandler, disposeHandler: disposeInnerHandler);
+        this._maxResponseBodyBytes = maxResponseBodyBytes;
+        this._maxSseEventBytes = maxSseEventBytes;
+    }
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
@@ -30,7 +61,7 @@ internal sealed class McpResponseLimitHandler(HttpMessageHandler innerHandler, i
 
             bool isEventStream = response.IsSuccessStatusCode && string.Equals(
                 content.Headers.ContentType?.MediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase);
-            int limit = isEventStream ? maxSseEventBytes : maxResponseBodyBytes;
+            int limit = isEventStream ? this._maxSseEventBytes : this._maxResponseBodyBytes;
             if (!isEventStream && content.Headers.ContentLength > limit)
             {
                 throw new HttpRequestException("The MCP response body exceeds the configured byte limit.");
@@ -171,8 +202,13 @@ internal sealed class McpResponseLimitHandler(HttpMessageHandler innerHandler, i
         }
 #endif
 
-        private int GetReadCount(int count) =>
-            (int)Math.Min(count, Math.Min(81920L, limit - this._bytesRead + 1));
+        private int GetReadCount(int count)
+        {
+            // Prevent a subsequent read on a stream that already exceeded its limit from computing
+            // a zero or negative remaining budget instead of re-throwing.
+            this.ThrowIfLimitExceeded();
+            return (int)Math.Min(count, Math.Min(81920L, limit - this._bytesRead + 1));
+        }
 
         private void ValidateBytes(ReadOnlySpan<byte> buffer)
         {

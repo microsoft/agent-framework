@@ -529,8 +529,10 @@ public static class ServiceCollectionExtensions
     /// <param name="credential">The <see cref="TokenCredential"/> used to authenticate with the Foundry Toolboxes MCP proxy.</param>
     /// <param name="options">
     /// Optional <see cref="FoundryToolboxServiceOptions"/>, such as
-    /// <see cref="FoundryToolboxServiceOptions.TokenScope"/>, or
-    /// <see cref="FoundryToolboxServiceOptions.AllowedOAuthConsentOrigins"/>.
+    /// <see cref="FoundryToolboxServiceOptions.TokenScope"/>,
+    /// <see cref="FoundryToolboxServiceOptions.AllowedOAuthConsentOrigins"/>,
+    /// <see cref="FoundryToolboxServiceOptions.MaxResponseBodyBytes"/>, or
+    /// <see cref="FoundryToolboxServiceOptions.MaxSseEventBytes"/>.
     /// </param>
     /// <param name="toolboxNames">Names of the Foundry toolboxes to open for each response.</param>
     /// <returns>The service collection for chaining.</returns>
@@ -574,6 +576,8 @@ public static class ServiceCollectionExtensions
             copy.AllowedOAuthConsentOrigins = source.AllowedOAuthConsentOrigins is null
                 ? null
                 : new HashSet<Uri>(source.AllowedOAuthConsentOrigins);
+            copy.MaxResponseBodyBytes = source.MaxResponseBodyBytes;
+            copy.MaxSseEventBytes = source.MaxSseEventBytes;
         }
 
         foreach (string name in toolboxNames)
