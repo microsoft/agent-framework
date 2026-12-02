@@ -37,7 +37,7 @@ other I/O.
 | [passthrough.py](passthrough.py) | Accept everything. Only for callers you trust to write the whole transcript. |
 | [allow_assistant_messages.py](allow_assistant_messages.py) | Accept plain-text `user` and `assistant` messages for clients that resend the conversation; reject `system` and `developer` messages and all tool items. |
 | [filter_file_references.py](filter_file_references.py) | Accept `user` messages with text and inline data; reject `file_id` and URL content. |
-| [options_handling.py](options_handling.py) | Select a supplied `temperature` and cap the normalized `max_tokens`, while leaving absent defaults unchanged. |
+| [options_handling.py](options_handling.py) | Select a supplied `temperature` and cap the normalized `max_tokens`; drop `model` and every other caller setting so the agent defaults apply. |
 
 `request.options` already uses `ChatOptions` names: for example, the caller's `max_output_tokens` becomes
 `max_tokens`. It retains caller settings such as `model`, `instructions`, and `tools`, plus provider-specific

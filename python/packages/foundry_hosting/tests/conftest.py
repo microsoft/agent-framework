@@ -39,6 +39,8 @@ def response_request_context() -> MagicMock:
     context = MagicMock(spec=ResponseContext)
     context.response_id = "response"
     context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
     context.get_input_items = AsyncMock(return_value=[])
     return context
 

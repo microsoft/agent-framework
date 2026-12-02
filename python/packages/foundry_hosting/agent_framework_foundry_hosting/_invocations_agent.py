@@ -139,7 +139,10 @@ class InvocationsHostServer(InvocationAgentServerHost):
                 user message or text content object, or a list of them) and optional boolean `stream` and
                 `background` (which must be false). Run options
                 are never read from the request by default; return them in `ParsedHostedAgentRequest.options` from a
-                custom parser. Background execution is not supported by the Invocations protocol.
+                custom parser; they override the agent's `default_options` key by key. The parser runs before
+                the agent for each request. `InvalidHostedRequest` returns HTTP 400 with its message; other
+                parser exceptions return HTTP 500 with a generic message. Background execution is not
+                supported by the Invocations protocol.
             extra_fields: Policy for request fields the default parser does not consume: `"warn"` logs and
                 ignores them, `"ignore"` drops them silently, and `"error"` rejects the request with 400.
                 It has no effect when `parse_input` is supplied.

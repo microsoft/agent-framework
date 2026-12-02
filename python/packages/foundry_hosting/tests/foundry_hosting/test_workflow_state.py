@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, cast
@@ -25,6 +26,7 @@ from agent_framework import (
     Workflow,
     WorkflowBuilder,
     WorkflowContext,
+    WorkflowExecutor,
     WorkflowInvocationKwargs,
     handler,
     response_handler,
@@ -213,6 +215,26 @@ async def test_resolver_requires_fresh_built_graphs_and_resources() -> None:
     )
     with pytest.raises(RuntimeError, match="without a store"):
         await stored_resolver.resolve(object())
+
+
+async def test_resolver_rejects_executors_shared_through_fresh_subworkflow_wrappers() -> None:
+    shared_inner = _Counter("inner")
+
+    def create(request: object) -> Workflow:
+        return _workflow(WorkflowExecutor(_workflow(shared_inner, name="inner"), id="sub"))
+
+    resolver: WorkflowResolver[object] = WorkflowResolver(create)
+    await resolver.resolve(object())
+    with pytest.raises(RuntimeError, match="cannot share"):
+        await resolver.resolve(object())
+
+
+async def test_resolver_accepts_fresh_graphs_after_previous_graphs_are_released() -> None:
+    resolver: WorkflowResolver[object] = WorkflowResolver(lambda request: _workflow())
+    for _ in range(5):
+        await resolver.resolve(object())
+        gc.collect()
+    assert not resolver._owned  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize("wrapped_workflow", [False, True])
