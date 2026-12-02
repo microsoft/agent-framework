@@ -58,11 +58,11 @@
     <PackageVersion Include="System.Linq.AsyncEnumerable" Version="10.0.15" />
     <PackageVersion Include="System.Net.Http.Json" Version="10.0.15" />
     <!-- AG-UI .NET SDK packages (published by the AG-UI team). -->
-    <PackageVersion Include="AGUI.Abstractions" Version="1.0.0" />
-    <PackageVersion Include="AGUI.Formatting" Version="1.0.0" />
-    <PackageVersion Include="AGUI.Protobuf" Version="1.0.0" />
-    <PackageVersion Include="AGUI.Client" Version="1.0.0" />
-    <PackageVersion Include="AGUI.Server" Version="1.0.0" />
+    <PackageVersion Include="AGUI.Abstractions" Version="1.0.1" />
+    <PackageVersion Include="AGUI.Formatting" Version="1.0.1" />
+    <PackageVersion Include="AGUI.Protobuf" Version="1.0.1" />
+    <PackageVersion Include="AGUI.Client" Version="1.0.1" />
+    <PackageVersion Include="AGUI.Server" Version="1.0.1" />
     <PackageVersion Include="System.Text.Json" Version="11.0.0" />
     <PackageVersion Include="System.Threading.Channels" Version="11.0.0" />
     <PackageVersion Include="System.Threading.Tasks.Extensions" Version="4.6.3" />
