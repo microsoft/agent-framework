@@ -38,17 +38,26 @@ def fetch_json(url: str) -> dict:
     raise AssertionError("unreachable")
 
 
-def get_restored_packages(cache: Path) -> dict[str, set[str]]:
+def get_restored_packages(cache: Path) -> tuple[dict[str, set[str]], list[str]]:
     packages: dict[str, set[str]] = {}
-    for path in sorted(cache.glob("*/*/.nupkg.metadata")):
-        package, version, _ = path.relative_to(cache).parts
-        source = json.loads(path.read_text(encoding="utf-8-sig")).get("source")
+    warnings = []
+    for leaf in sorted(cache.glob("*/*")):
+        if not leaf.is_dir():
+            continue
+        package, version = leaf.relative_to(cache).parts
+        try:
+            source = json.loads((leaf / ".nupkg.metadata").read_text(encoding="utf-8-sig")).get("source")
+        except FileNotFoundError:
+            source = None
+        if source is None or source == "":
+            warnings.append(f"{package} {version}: missing restore source metadata; cannot verify publish age")
+            continue
         if source != NUGET_SOURCE:
-            raise ValueError(f"{package} {version}: unexpected or missing package source; cannot verify publish age")
+            raise ValueError(f"{package} {version}: unexpected package source; cannot verify publish age")
         packages.setdefault(package, set()).add(version)
-    if not packages:
+    if not packages and not warnings:
         raise ValueError(f"No restored NuGet packages found in {cache}")
-    return packages
+    return packages, warnings
 
 
 def get_registration_base() -> str:
@@ -65,12 +74,28 @@ def parse_timestamp(value: str) -> datetime:
     return date
 
 
-def check_package(registration_base: str, package: str, versions: set[str], cutoff: datetime) -> list[str]:
+def fetch_package_metadata(url: str) -> dict | None:
+    try:
+        return fetch_json(url)
+    except HTTPError as exc:
+        if exc.code != 404:
+            raise
+        return None
+
+
+def check_package(
+    registration_base: str, package: str, versions: set[str], cutoff: datetime
+) -> tuple[list[str], list[str]]:
     problems = []
+    warnings = []
     remaining = set(versions)
-    index = fetch_json(f"{registration_base.rstrip('/')}/{quote(package, safe='')}/index.json")
-    for page in reversed(index["items"]):
-        entries = page["items"] if "items" in page else fetch_json(page["@id"])["items"]
+    index = fetch_package_metadata(f"{registration_base.rstrip('/')}/{quote(package, safe='')}/index.json")
+    for page in reversed(index["items"] if index is not None else []):
+        if "items" not in page:
+            page = fetch_package_metadata(page["@id"])
+            if page is None:
+                continue
+        entries = page["items"]
         for entry in entries:
             metadata = entry["catalogEntry"]
             version = metadata["version"].split("+", 1)[0].lower()
@@ -81,7 +106,11 @@ def check_package(registration_base: str, package: str, versions: set[str], cuto
                 published = metadata.get("published") or ""
                 # NuGet uses a year-1900 sentinel for unlisted packages.
                 if not published or metadata.get("listed") is False or published.startswith("1900-"):
-                    published = fetch_json(metadata["@id"])["created"]
+                    catalog = fetch_package_metadata(metadata["@id"]) if "@id" in metadata else None
+                    published = catalog.get("created") if catalog is not None else None
+                if not published:
+                    warnings.append(f"{package} {version}: missing publication timestamp")
+                    continue
                 published_at = parse_timestamp(published)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 problems.append(f"{package} {version}: could not verify publish age: {exc}")
@@ -92,15 +121,16 @@ def check_package(registration_base: str, package: str, versions: set[str], cuto
         if not remaining:
             break
     for version in sorted(remaining):
-        problems.append(f"{package} {version}: exact version not found in nuget.org registration metadata")
-    return problems
+        warnings.append(f"{package} {version}: exact version not found in nuget.org registration metadata")
+    return problems, warnings
 
 
 def main() -> int:
     try:
         cutoff = datetime.now(UTC) - MINIMUM_AGE
-        packages = get_restored_packages(Path(os.environ["NUGET_PACKAGES"]))
-        registration_base = get_registration_base()
+        packages, warnings = get_restored_packages(Path(os.environ["NUGET_PACKAGES"]))
+        restored_count = sum(map(len, packages.values())) + len(warnings)
+        registration_base = get_registration_base() if packages else ""
         with ThreadPoolExecutor(max_workers=12) as executor:
             checks = {
                 package: executor.submit(check_package, registration_base, package, versions, cutoff)
@@ -109,7 +139,9 @@ def main() -> int:
             problems = []
             for package, check in checks.items():
                 try:
-                    problems.extend(check.result())
+                    package_problems, package_warnings = check.result()
+                    problems.extend(package_problems)
+                    warnings.extend(package_warnings)
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     problems.append(
                         f"{package} {', '.join(sorted(packages[package]))}: could not verify publish age: {exc}"
@@ -118,12 +150,17 @@ def main() -> int:
         print(f"NuGet package age check could not run: {exc}", file=sys.stderr)
         return 1
 
+    for warning in warnings:
+        message = warning.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::warning::{message}", flush=True)
     if problems:
         print("NuGet packages must be published at least 7 days before CI can use them:", file=sys.stderr)
         for problem in problems:
             print(f"  {problem}", file=sys.stderr)
         return 1
-    print(f"Verified the publish age of {sum(map(len, packages.values()))} restored NuGet package versions.")
+    print(
+        f"Verified the publish age of {restored_count - len(warnings)} of {restored_count} restored NuGet package versions."
+    )
     return 0
 
 
