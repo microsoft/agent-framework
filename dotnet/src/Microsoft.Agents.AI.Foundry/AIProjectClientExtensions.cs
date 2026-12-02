@@ -2,7 +2,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -12,7 +11,6 @@ using Microsoft.Agents.AI;
 using Microsoft.Agents.AI.Foundry;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
-using Microsoft.Shared.DiagnosticIds;
 using Microsoft.Shared.Diagnostics;
 using OpenAI.Responses;
 using OpenAIAgentReference = Azure.AI.Extensions.OpenAI.AgentReference;
@@ -234,23 +232,6 @@ public static partial class AIProjectClientExtensions
 
         return CreateResponsesChatClientAgent(aiProjectClient, options ?? new(), clientFactory, loggerFactory, services);
     }
-
-    /// <summary>
-    /// Gets an <see cref="IDecisionClient"/> for use with this <see cref="AIProjectClient"/> via its OpenAI decisions client.
-    /// </summary>
-    /// <param name="aiProjectClient">The <see cref="AIProjectClient"/> to create the <see cref="IDecisionClient"/> from. Cannot be <see langword="null"/>.</param>
-    /// <param name="defaultModelId">The optional default model (deployment) ID to use when <see cref="DecisionOptions.ModelId"/> is not specified.</param>
-    /// <returns>An <see cref="IDecisionClient"/> backed by the project's OpenAI decisions client.</returns>
-    /// <exception cref="ArgumentNullException">Thrown when <paramref name="aiProjectClient"/> is <see langword="null"/>.</exception>
-#pragma warning disable MEAI001 // The MEAI decision API is experimental.
-    [Experimental(DiagnosticIds.Experiments.AIDecisions, UrlFormat = DiagnosticIds.UrlFormat)]
-    public static IDecisionClient AsIDecisionClient(this AIProjectClient aiProjectClient, string? defaultModelId = null)
-    {
-        Throw.IfNull(aiProjectClient);
-
-        return new OpenAIDecisionClient(aiProjectClient.GetProjectOpenAIClient().GetDecisionsClient(), defaultModelId);
-    }
-#pragma warning restore MEAI001
 
     #region Private
 

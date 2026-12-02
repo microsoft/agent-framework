@@ -1,8 +1,8 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 // This sample routes each request of a Microsoft Foundry agent between a fast model and a reasoning model using
-// AIProjectClient.AsIDecisionClient(...) (backed by the project's OpenAI DecisionsClient), DecisionDefinition<TResult>,
-// and RoutingChatClient.
+// ProjectOpenAIClient.GetDecisionsClient().AsIDecisionClient(...), DecisionDefinition<TResult>, and
+// RoutingChatClient.
 
 #pragma warning disable MEAI001 // RoutingChatClient and the decision API are experimental.
 #pragma warning disable OPENAI001 // The OpenAI Decisions API is experimental.
@@ -33,7 +33,7 @@ using IChatClient fast = openAIClient.GetResponsesClient().AsIChatClientWithStor
 using IChatClient reasoning = openAIClient.GetResponsesClient().AsIChatClientWithStoredOutputDisabled(reasoningModel);
 Dictionary<Route, IChatClient> clients = new() { [Route.Fast] = fast, [Route.Reasoning] = reasoning };
 
-using IDecisionClient decisionClient = projectClient.AsIDecisionClient(decisionModel);
+using IDecisionClient decisionClient = openAIClient.GetDecisionsClient().AsIDecisionClient(decisionModel);
 
 // 3. Route each agent call by asking the decision client which model should handle the conversation.
 using RoutingChatClient router = RoutingChatClient.Create(async (context, cancellationToken) =>

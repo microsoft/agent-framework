@@ -17,9 +17,10 @@ Injected as internal source into both `Microsoft.Agents.AI.OpenAI` and `Microsof
 `Microsoft.Agents.AI.Foundry` independent of `Microsoft.Agents.AI.OpenAI` while sharing one adapter implementation:
 
 - `Microsoft.Agents.AI.OpenAI` exposes `Microsoft.Extensions.AI.OpenAIDecisionClientExtensions.AsIDecisionClient(this DecisionsClient, string? = null)`.
-- `Microsoft.Agents.AI.Foundry` exposes `Azure.AI.Projects.AIProjectClientExtensions.AsIDecisionClient(this AIProjectClient, string? = null)` and
-  `Azure.AI.Extensions.OpenAI.ProjectDecisionsClientExtensions.AsIDecisionClient(...)` (using a generic `TDecisionsClient` constraint for
-  `DecisionsClient` so overload resolution unambiguously prefers the non-generic OpenAI extension when both packages are referenced).
+- `Microsoft.Agents.AI.Foundry` exposes `Azure.AI.Extensions.OpenAI.ProjectDecisionsClientExtensions.AsIDecisionClient<TDecisionsClient>(this TDecisionsClient, string? = null) where TDecisionsClient : DecisionsClient`
+  so `projectClient.GetProjectOpenAIClient().GetDecisionsClient().AsIDecisionClient(...)` works with Foundry alone (normalizing Foundry's
+  `/api/projects/<project>/openai/v1` endpoint to `/openai/v1` while Foundry does not route project-scoped `/decisions`), while overload
+  resolution unambiguously prefers the non-generic OpenAI extension when both packages are referenced.
 
 ## When Microsoft.Extensions.AI.OpenAI ships the adapter
 
@@ -28,5 +29,5 @@ Injected as internal source into both `Microsoft.Agents.AI.OpenAI` and `Microsof
 2. Remove `dotnet/src/Shared/OpenAIDecisions/`, remove `InjectSharedOpenAIDecisions` from `dotnet/eng/MSBuild/Shared.props`,
    `Microsoft.Agents.AI.OpenAI.csproj`, and `Microsoft.Agents.AI.Foundry.csproj`.
 3. Remove `OpenAIDecisionClientExtensions` from `Microsoft.Agents.AI.OpenAI` (and its entries in `PublicAPI/*/PublicAPI.Unshipped.txt`),
-   and delegate `Microsoft.Agents.AI.Foundry`'s `AIProjectClient` and `ProjectOpenAIClient` helpers to `Microsoft.Extensions.AI.OpenAI`'s
-   `DecisionsClient.AsIDecisionClient(...)`.
+   and remove `ProjectDecisionsClientExtensions` from `Microsoft.Agents.AI.Foundry` once Foundry routes
+   `/api/projects/<project>/openai/v1/decisions` or `Azure.AI.Extensions.OpenAI` overrides `GetDecisionsClient()`.
