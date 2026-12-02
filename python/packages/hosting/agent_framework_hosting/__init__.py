@@ -4,6 +4,7 @@
 
 import importlib.metadata
 
+from ._scope import scoped_session_key
 from ._state import (
     AgentRunArgs,
     AgentState,
@@ -24,4 +25,5 @@ __all__ = [
     "WorkflowRunArgs",
     "WorkflowState",
     "__version__",
+    "scoped_session_key",
 ]

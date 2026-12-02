@@ -27,7 +27,9 @@ copy from the source, and store the updated session under the destination.
 
 This local sample uses the caller-provided ID directly for clarity. Production
 servers must derive or authorize the session key from authenticated outer-server
-context rather than trusting an arbitrary caller-provided identifier.
+context rather than trusting an arbitrary caller-provided identifier. Pass the
+authenticated principal as ``agent_tool.call_tool(..., session_owner=...)`` so
+the same ID under another principal is a separate conversation.
 """
 
 from __future__ import annotations

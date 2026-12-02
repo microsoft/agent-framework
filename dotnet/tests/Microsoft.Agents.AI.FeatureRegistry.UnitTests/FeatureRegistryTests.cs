@@ -22,6 +22,8 @@ public sealed class FeatureRegistryTests
     private static readonly Dictionary<int, string> s_externalRegistryEntries =
         new()
         {
+            // Legacy Microsoft.Agents.AI.GitHub.Copilot shipped bit 57 before being replaced by Microsoft.Agents.AI.Copilot (bit 75).
+            [57] = "github_copilot",
             [67] = "durabletask",
             [68] = "azurefunctions",
         };
@@ -63,7 +65,7 @@ public sealed class FeatureRegistryTests
             ["openai"] = "Microsoft.Agents.AI.OpenAI",
             ["anthropic"] = "Microsoft.Agents.AI.Anthropic",
             ["copilotstudio"] = "Microsoft.Agents.AI.CopilotStudio",
-            ["github_copilot"] = "Microsoft.Agents.AI.GitHub.Copilot",
+            ["microsoft_copilot"] = "Microsoft.Agents.AI.Copilot",
             ["azure_cosmos"] = "Microsoft.Agents.AI.CosmosNoSql",
             ["valkey"] = "Microsoft.Agents.AI.Valkey",
             ["mem0"] = "Microsoft.Agents.AI.Mem0",

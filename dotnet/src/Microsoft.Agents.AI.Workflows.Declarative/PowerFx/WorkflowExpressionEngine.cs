@@ -19,6 +19,8 @@ namespace Microsoft.Agents.AI.Workflows.Declarative.PowerFx;
 
 internal sealed class WorkflowExpressionEngine
 {
+    private const int MaximumExpressionDepth = 500;
+
     private readonly WorkflowFormulaState _state;
     private readonly ParserOptions? _parserOptions;
 
@@ -336,11 +338,9 @@ internal sealed class WorkflowExpressionEngine
 
     private EvaluationResult<FormulaValue> EvaluateScope(ExpressionBase expression)
     {
-        string? expressionText =
-            expression.IsVariableReference ?
-            expression.VariableReference?.ToString() :
-            expression.ExpressionText;
+        string? expressionText = GetExpressionText(expression);
 
+        this.ValidateExpression(expressionText);
         ImmutableArray<string> sensitiveReferences = this.GetSensitiveReferences(expression);
         SensitivityLevel sensitivity = sensitiveReferences.IsEmpty ? SensitivityLevel.None : SensitivityLevel.Sensitive;
         FormulaValue result = this._state.Engine.Eval(expressionText, options: this._parserOptions);
@@ -359,6 +359,83 @@ internal sealed class WorkflowExpressionEngine
         }
 
         return new(result, sensitivity);
+    }
+
+    public void Validate(BotElement element)
+    {
+        foreach (ExpressionBase expression in element.DescendantsAndSelf().OfType<ExpressionBase>().Where(expression => expression.IsExpressionOrVariableReference))
+        {
+            this.ValidateExpression(GetExpressionText(expression));
+        }
+    }
+
+    private static string? GetExpressionText(ExpressionBase expression) =>
+        expression.IsVariableReference ?
+        expression.VariableReference?.ToString() :
+        expression.ExpressionText;
+
+
+    private void ValidateExpression(string? expressionText)
+    {
+        if (string.IsNullOrEmpty(expressionText))
+        {
+            return;
+        }
+
+        int maximumLength = this._state.Engine.Config.MaximumExpressionLength;
+        if (expressionText.Length > maximumLength)
+        {
+            throw new DeclarativeActionException($"Expression can't be more than {maximumLength} characters.");
+        }
+
+        ValidateExpressionDepth(this._state.Engine.Parse(expressionText, this._parserOptions).Root);
+    }
+
+    // Walk iteratively to avoid recursion on an unvalidated tree.
+    private static void ValidateExpressionDepth(TexlNode root)
+    {
+        Stack<(TexlNode Node, int Depth)> pending = new();
+        pending.Push((root, 1));
+
+        while (pending.Count > 0)
+        {
+            (TexlNode node, int depth) = pending.Pop();
+            if (depth > MaximumExpressionDepth)
+            {
+                throw new DeclarativeActionException($"Expression can't be nested more than {MaximumExpressionDepth} levels.");
+            }
+
+            switch (node)
+            {
+                case BinaryOpNode binaryOpNode:
+                    pending.Push((binaryOpNode.Left, depth + 1));
+                    pending.Push((binaryOpNode.Right, depth + 1));
+                    break;
+
+                case UnaryOpNode unaryOpNode:
+                    pending.Push((unaryOpNode.Child, depth + 1));
+                    break;
+
+                case DottedNameNode dottedNameNode:
+                    pending.Push((dottedNameNode.Left, depth + 1));
+                    break;
+
+                case AsNode asNode:
+                    pending.Push((asNode.Left, depth + 1));
+                    break;
+
+                case CallNode callNode:
+                    pending.Push((callNode.Args, depth + 1));
+                    break;
+
+                case VariadicBase variadicBase:
+                    foreach (TexlNode childNode in variadicBase.ChildNodes)
+                    {
+                        pending.Push((childNode, depth + 1));
+                    }
+                    break;
+            }
+        }
     }
 
     private static bool ContainsError(FormulaValue value) =>
