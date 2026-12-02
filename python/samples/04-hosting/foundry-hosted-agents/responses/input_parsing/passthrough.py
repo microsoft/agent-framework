@@ -30,7 +30,7 @@ load_dotenv()
 
 def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[ChatOptions]:
     """Convert the whole turn without filtering roles, item types, or content."""
-    return ParsedHostedAgentRequest(messages=request.get_input_messages(), options={})
+    return ParsedHostedAgentRequest[ChatOptions](messages=request.get_input_messages(), options={})
 
 
 def main() -> None:

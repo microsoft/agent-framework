@@ -165,7 +165,7 @@ def test_input_message_filters_validate_policy_without_input() -> None:
         input_items=[],
     )
     with pytest.raises(ValueError, match="on_disallowed"):
-        request.get_input_messages(on_disallowed="ignore")  # type: ignore[arg-type]
+        request.get_input_messages(on_disallowed=cast(Any, "ignore"))
 
 
 def test_response_options_normalize_names_and_keep_unconsumed_settings(response_request_context: MagicMock) -> None:
@@ -322,7 +322,9 @@ async def test_prepared_input_resolves_references_once_and_keeps_sdk_items_uncha
     response_request_context: MagicMock,
 ) -> None:
     context = response_request_context
-    items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "resolved"}]}]
+    items: list[dict[str, Any]] = [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "resolved"}]}
+    ]
     context.get_input_items = AsyncMock(return_value=items)
     request = await ResponsesRequest.from_context(
         cast(CreateResponse, {"input": [{"type": "item_reference", "id": "stored"}]}),

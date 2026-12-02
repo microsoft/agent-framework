@@ -49,7 +49,7 @@ def passthrough_parse_input() -> Callable[[ResponsesRequest], Awaitable[ParsedHo
     from agent_framework_foundry_hosting import ParsedHostedAgentRequest
 
     async def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[Any]:
-        return ParsedHostedAgentRequest(messages=request.get_input_messages(), options={})
+        return ParsedHostedAgentRequest[Any](messages=request.get_input_messages(), options={})
 
     return parse_input
 

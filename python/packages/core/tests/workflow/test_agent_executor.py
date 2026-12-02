@@ -187,7 +187,9 @@ class _RunsAgentTwiceExecutor(AgentExecutor):
         self.response_usage: list[Any] = []
 
     async def _run_agent_streaming(self, ctx: Any, *, messages: list[Message] | None = None) -> AgentResponse | None:
-        responses = [await super()._run_agent_streaming(ctx, messages=messages) for _ in range(2)]
+        responses: list[AgentResponse | None] = []
+        for _ in range(2):
+            responses.append(await super()._run_agent_streaming(ctx, messages=messages))
         self.response_usage.extend(response.usage_details for response in responses if response is not None)
         return responses[-1]
 

@@ -33,7 +33,7 @@ def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[ChatOptio
         allowed_roles=ALLOWED_ROLES,
         allowed_content_types=ALLOWED_CONTENT_TYPES,
     )
-    return ParsedHostedAgentRequest(messages=messages, options={})
+    return ParsedHostedAgentRequest[ChatOptions](messages=messages, options={})
 
 
 def main() -> None:

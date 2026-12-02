@@ -2351,7 +2351,7 @@ class TestAgentSessionPersistence:
             assert request.raw_request["tool_choice"] == choice
             if read_options:
                 _ = request.options
-            return ParsedHostedAgentRequest(messages=request.get_input_messages(), options={})
+            return ParsedHostedAgentRequest[ChatOptions](messages=request.get_input_messages(), options={})
 
         server = _make_server(create_agent if factory else agent, parse_input=None if factory else parse_input)
         response = await _post_json(server, {"input": "hello", "tool_choice": choice})
@@ -2810,7 +2810,7 @@ class TestAgentSessionPersistence:
             messages = request.get_input_messages()
             if any(message.role != "user" for message in messages):
                 raise InvalidHostedRequest("Only user messages are accepted.")
-            return ParsedHostedAgentRequest(messages=messages, options={})
+            return ParsedHostedAgentRequest[Any](messages=messages, options={})
 
         agent = _make_multi_response_agent([
             AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("first answer")])]),
