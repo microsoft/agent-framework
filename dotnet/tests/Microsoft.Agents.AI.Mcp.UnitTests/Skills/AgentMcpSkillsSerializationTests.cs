@@ -559,6 +559,22 @@ public sealed class AgentMcpSkillsSerializationTests
             McpSkillResourceEntry resource = Assert.IsType<McpSkillResourceEntry>(Assert.Single(manifest.Entries));
             Assert.Equal("skill://unit-converter/SKILL.md", resource.Uri);
         }
+
+        JsonNode? serialized = JsonSerializer.SerializeToNode(deserialized, McpSkillsJsonContext.Default.McpSkillEntry);
+        Assert.True(JsonNode.DeepEquals(expected, serialized?["resources"]));
+    }
+
+    [Theory]
+    [InlineData("\"DYNAMIC\"")]
+    [InlineData("{}")]
+    public void Deserialize_ResourcesWithUnsupportedShape_ThrowsJsonException(string resources)
+    {
+        // Arrange
+        JsonObject entry = CreateEntry();
+        entry["resources"] = JsonNode.Parse(resources);
+
+        // Act / Assert
+        Assert.Throws<JsonException>(() => entry.Deserialize(McpSkillsJsonContext.Default.McpSkillEntry));
     }
 
     [Fact]
