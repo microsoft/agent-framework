@@ -67,10 +67,13 @@ internal static class AgentResponseExecution
 
         // ValidateSessionRequirements ensures approval responses reach this point only with session storage.
         string? sessionId = request.Conversation?.Id ?? request.PreviousResponseId;
-        ResponseSessionStorage? sessionStorage = sessionId is null
-            ? null
-            : await createSessionStorage(cancellationToken).ConfigureAwait(false);
-        if (sessionStorage is null || sessionId is null)
+        if (sessionId is null)
+        {
+            return InvalidApprovalRequest(approvalResponses[0].RequestId);
+        }
+
+        ResponseSessionStorage? sessionStorage = await createSessionStorage(cancellationToken).ConfigureAwait(false);
+        if (sessionStorage is null)
         {
             return InvalidApprovalRequest(approvalResponses[0].RequestId);
         }

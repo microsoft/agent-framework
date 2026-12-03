@@ -65,8 +65,10 @@ Stores do not discover the agent identity or the caller from hosting wrappers. T
 request builds the complete key, and stores only read it:
 
 - The agent identity is a partition named by the `AgentSessionStoreKey.AgentIdPartitionName` constant
-  (`agentId`). Hosting endpoints set it to the hosted registration name, else `AIAgent.Name`, else
-  `AIAgent.Id`. Callers that share one store between agents outside hosting add it themselves. Stores may
+  (`agentId`). A2A, AG-UI, and OpenAI hosting set it to the hosted registration name, else `AIAgent.Name`, and
+  reject agents without a name, because `AIAgent.Id` is not stable across restarts. Foundry hosting, which
+  hosts one agent per container, uses `name:{AIAgent.Name}`, else `default`. Callers that share one store
+  between agents outside hosting add it themselves. Stores may
   treat it specially; Azure Blob Storage and Foundry State Store map it to the agent component they already
   used, so existing data keeps its physical key.
 - Conventional Hosting adds the value from `AgentIsolationKeyProvider` under the `isolation` partition.

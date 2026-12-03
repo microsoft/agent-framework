@@ -63,8 +63,7 @@ public static class AGUIEndpointRouteBuilderExtensions
 
         string agentName = agentBuilder.Name;
         var agent = endpoints.ServiceProvider.GetRequiredKeyedService<AIAgent>(agentName);
-        var isolationFactory = IsolationKeyScopedAgentSessionStoreFactory.Create(endpoints.ServiceProvider, agentName);
-        return MapAGUIServerCore(endpoints, pattern, _ => (agent, agentName, isolationFactory));
+        return MapAGUIServerCore(endpoints, pattern, _ => (agent, agentName));
     }
 
     /// <summary>
@@ -96,12 +95,11 @@ public static class AGUIEndpointRouteBuilderExtensions
         ArgumentNullException.ThrowIfNull(agentName);
 
         HostedAgentResolution.EnsureAgentRegistered(endpoints.ServiceProvider, agentName);
-        var isolationFactory = IsolationKeyScopedAgentSessionStoreFactory.Create(endpoints.ServiceProvider, agentName);
 
         return MapAGUIServerCore(endpoints, pattern, context =>
         {
             var agent = context.RequestServices.GetRequiredKeyedService<AIAgent>(agentName);
-            return (agent, agentName, isolationFactory);
+            return (agent, agentName);
         });
     }
 
@@ -150,9 +148,7 @@ public static class AGUIEndpointRouteBuilderExtensions
                 return null;
             }
 
-            // The agent is only known per request, so its isolation settings are read per request too.
-            string agentName = HostedAgentResolution.GetSelectedAgentName(agent);
-            return (agent, agentName, IsolationKeyScopedAgentSessionStoreFactory.Create(context.RequestServices, agentName));
+            return (agent, HostedAgentResolution.GetSelectedAgentName(agent));
         });
     }
 
@@ -163,6 +159,8 @@ public static class AGUIEndpointRouteBuilderExtensions
     /// <param name="pattern">The URL pattern for the endpoint.</param>
     /// <param name="aiAgent">The agent instance.</param>
     /// <returns>An <see cref="IEndpointConventionBuilder"/> for the mapped endpoint.</returns>
+    /// <exception cref="ArgumentException">The <see cref="AIAgent.Name"/> of <paramref name="aiAgent"/> is empty or consists only of whitespace.</exception>
+    /// <exception cref="ArgumentNullException">The <see cref="AIAgent.Name"/> of <paramref name="aiAgent"/> is <see langword="null"/>.</exception>
     /// <remarks>
     /// <para>
     /// If an <see cref="AgentSessionStore"/> is registered in dependency injection keyed by the agent's name,
@@ -176,7 +174,7 @@ public static class AGUIEndpointRouteBuilderExtensions
     /// persisted sessions, as it does for the named, hosted, and selector mappings. The same agent exposed through
     /// several mappings therefore continues the same conversations for a given thread ID, and so does any agent
     /// instance with the same name that uses the same session store. Agents that must not share persisted sessions must
-    /// have different names. Sessions of an agent without a name are partitioned by its instance identity.
+    /// have different names.
     /// </para>
     /// <para>
     /// <strong>Trust model.</strong> The AG-UI <c>RunAgentInput.ThreadId</c> arrives
@@ -212,17 +210,17 @@ public static class AGUIEndpointRouteBuilderExtensions
         ArgumentNullException.ThrowIfNull(endpoints);
         ArgumentNullException.ThrowIfNull(aiAgent);
 
-        // A named agent is identified by its name, like the named, hosted, and selector mappings, so the same agent
-        // exposed through several mappings continues the same conversations. Unnamed agents keep their instance identity.
-        string? agentName = string.IsNullOrWhiteSpace(aiAgent.Name) ? null : aiAgent.Name;
-        var isolationFactory = IsolationKeyScopedAgentSessionStoreFactory.Create(endpoints.ServiceProvider, agentName);
-        return MapAGUIServerCore(endpoints, pattern, _ => (aiAgent, agentName, isolationFactory));
+        // The agent is identified by its name, like the named, hosted, and selector mappings, so the same agent
+        // exposed through several mappings continues the same conversations, also after the application restarts.
+        ArgumentException.ThrowIfNullOrWhiteSpace(aiAgent.Name, nameof(aiAgent) + "." + nameof(aiAgent.Name));
+        string agentName = aiAgent.Name;
+        return MapAGUIServerCore(endpoints, pattern, _ => (aiAgent, agentName));
     }
 
     private static IEndpointConventionBuilder MapAGUIServerCore(
         IEndpointRouteBuilder endpoints,
         string pattern,
-        Func<HttpContext, (AIAgent Agent, string? AgentName, IsolationKeyScopedAgentSessionStoreFactory IsolationFactory)?> agentResolver)
+        Func<HttpContext, (AIAgent Agent, string AgentName)?> agentResolver)
     {
         IEndpointConventionBuilder endpoint = endpoints.MapPost(pattern, async (
             [FromBody] RunAgentInput? input,
@@ -257,10 +255,14 @@ public static class AGUIEndpointRouteBuilderExtensions
             var threadId = string.IsNullOrWhiteSpace(ctx.Input.ThreadId) ? Guid.NewGuid().ToString("N") : ctx.Input.ThreadId;
             ctx.Input.ThreadId = threadId;
 
-            (AIAgent agent, string? agentName, IsolationKeyScopedAgentSessionStoreFactory isolationFactory) = resolved;
+            (AIAgent agent, string agentName) = resolved;
             AgentSessionStoreKey sessionKey = new AgentSessionStoreKey(threadId).WithPartition(
                 AgentSessionStoreKey.AgentIdPartitionName,
-                agentName ?? agent.Name ?? agent.Id);
+                agentName);
+
+            // The isolation settings and key provider are read from the request's services, so a key provider
+            // registered with a per-request lifetime gets the current caller.
+            var isolationFactory = IsolationKeyScopedAgentSessionStoreFactory.Create(context.RequestServices, agentName);
 
             // Without a registered store, sessions are ephemeral, but isolation rules still apply.
             AgentSessionStore registeredStore =

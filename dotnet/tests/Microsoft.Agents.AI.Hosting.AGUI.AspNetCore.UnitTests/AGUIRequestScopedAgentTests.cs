@@ -27,6 +27,8 @@ namespace Microsoft.Agents.AI.Hosting.AGUI.AspNetCore.UnitTests;
 /// </summary>
 public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
 {
+    private const string IsolationKeyHeader = "x-test-isolation-key";
+
     private WebApplication? _app;
     private HttpClient? _client;
 
@@ -153,6 +155,30 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task MapAGUIServer_WithScopedIsolationKeyProvider_ResolvesProviderFromRequestScopeAsync()
+    {
+        // Arrange
+        TurnCountingAgent agent = new("assistant");
+        await this.StartAsync(
+            services =>
+            {
+                services.AddHttpContextAccessor();
+                services.AddScoped<AgentIsolationKeyProvider, HeaderIsolationKeyProvider>();
+                services.AddKeyedSingleton<AgentSessionStore>("assistant", new InMemoryAgentSessionStore());
+            },
+            app => app.MapAGUIServer("/ag-ui", agent));
+
+        // Act
+        await this.PostRunAsync("/ag-ui", "thread-1", isolationKey: "alice");
+        string aliceResponse = await this.PostRunAsync("/ag-ui", "thread-1", isolationKey: "alice");
+        string bobResponse = await this.PostRunAsync("/ag-ui", "thread-1", isolationKey: "bob");
+
+        // Assert
+        Assert.Contains("assistant turn 2", aliceResponse);
+        Assert.Contains("assistant turn 1", bobResponse);
+    }
+
+    [Fact]
     public async Task MapAGUIServer_WithSameAgentMappedByNameAndInstance_SharesConversationAsync()
     {
         // Arrange
@@ -200,27 +226,18 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         Assert.Contains("other turn 1", otherNameResponse);
     }
 
-    [Fact]
-    public async Task MapAGUIServer_WithUnnamedAgentInstances_PartitionsSessionsByInstanceAsync()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task MapAGUIServer_WithUnnamedAgentInstance_ThrowsAtMapTimeAsync(string? name)
     {
         // Arrange
-        TurnCountingAgent agent = new(name: null);
-        await this.StartAsync(
-            services => services.AddSingleton<AgentSessionStore>(new InMemoryAgentSessionStore()),
-            app =>
-            {
-                app.MapAGUIServer("/first", agent);
-                app.MapAGUIServer("/second", new TurnCountingAgent(name: null));
-            });
+        await using WebApplication app = CreateBuilder().Build();
+        TurnCountingAgent agent = new(name);
 
-        // Act
-        await this.PostRunAsync("/first", "thread-1");
-        string sameInstanceResponse = await this.PostRunAsync("/first", "thread-1");
-        string otherInstanceResponse = await this.PostRunAsync("/second", "thread-1");
-
-        // Assert
-        Assert.Contains(" turn 2", sameInstanceResponse);
-        Assert.Contains(" turn 1", otherInstanceResponse);
+        // Act & Assert
+        Assert.ThrowsAny<ArgumentException>(() => app.MapAGUIServer("/ag-ui", agent));
     }
 
     [Fact]
@@ -360,20 +377,35 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
         this._client = this._app.GetTestClient();
     }
 
-    private async Task<string> PostRunAsync(string path, string threadId)
+    private async Task<string> PostRunAsync(string path, string threadId, string? isolationKey = null)
     {
-        using HttpResponseMessage response = await this.SendRunAsync(path, threadId);
+        using HttpResponseMessage response = await this.SendRunAsync(path, threadId, isolationKey);
         response.EnsureSuccessStatusCode();
         return await response.Content.ReadAsStringAsync();
     }
 
-    private async Task<HttpResponseMessage> SendRunAsync(string path, string threadId)
+    private async Task<HttpResponseMessage> SendRunAsync(string path, string threadId, string? isolationKey = null)
     {
         string json = $$$"""
             {"threadId":"{{{threadId}}}","runId":"{{{Guid.NewGuid():N}}}","messages":[{"id":"m1","role":"user","content":"hi"}],"tools":[],"context":[],"state":{}}
             """;
-        using StringContent content = new(json, Encoding.UTF8, "application/json");
-        return await this._client!.PostAsync(new Uri(path, UriKind.Relative), content);
+        using HttpRequestMessage request = new(HttpMethod.Post, new Uri(path, UriKind.Relative))
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json"),
+        };
+        if (isolationKey is not null)
+        {
+            request.Headers.Add(IsolationKeyHeader, isolationKey);
+        }
+
+        return await this._client!.SendAsync(request);
+    }
+
+    [SuppressMessage("Performance", "CA1812:Avoid uninstantiated internal classes", Justification = "Instantiated via dependency injection")]
+    private sealed class HeaderIsolationKeyProvider(IHttpContextAccessor httpContextAccessor) : AgentIsolationKeyProvider
+    {
+        public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default) =>
+            new(httpContextAccessor.HttpContext?.Request.Headers[IsolationKeyHeader].ToString() is { Length: > 0 } key ? key : null);
     }
 
     [SuppressMessage("Performance", "CA1812:Avoid uninstantiated internal classes", Justification = "Instantiated via dependency injection")]
