@@ -198,6 +198,7 @@ public sealed class PortableValueExtensionsTests
         Assert.Equal("notebook", Assert.IsType<StringValue>(restored.GetField("Label")).Value);
         RecordValue details = Assert.IsAssignableFrom<RecordValue>(restored.GetField("Details"));
         Assert.Equal(3m, Assert.IsType<DecimalValue>(details.GetField("Count")).Value);
+        Assert.Contains("Optional", details.Fields.Select(field => field.Name));
         Assert.IsType<BlankValue>(details.GetField("Optional"));
     }
 
