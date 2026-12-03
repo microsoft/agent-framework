@@ -426,6 +426,58 @@ public class AspireDashboardTracingTests
         Assert.Equal("draft", attributes["labels"]?["arrayValue"]?["values"]?[0]?["stringValue"]?.GetValue<string>());
     }
 
+    /// <summary>
+    /// Verifies that trace data without a resource-span array emits no frontend events.
+    /// </summary>
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"resourceSpans":null}""")]
+    public void ConvertToTraceEvents_WithoutResourceSpanArray_ReturnsNoEvents(string payload)
+    {
+        // Arrange
+        using var document = JsonDocument.Parse(payload);
+
+        // Act
+        var events = AspireDashboardTraceClient.ConvertToTraceEvents(document.RootElement, "resp_123", "writer");
+
+        // Assert
+        Assert.Empty(events);
+    }
+
+    /// <summary>
+    /// Verifies that an unparseable timestamp does not discard an otherwise valid span.
+    /// </summary>
+    [Fact]
+    public void ConvertToTraceEvents_UnparseableTimestamp_PreservesSpanWithoutDuration()
+    {
+        // Arrange
+        using var document = JsonDocument.Parse("""
+            {
+              "resourceSpans": [{
+                "scopeSpans": [{
+                  "spans": [{
+                    "traceId": "trace",
+                    "spanId": "span",
+                    "name": "invoke_agent",
+                    "startTimeUnixNano": "not-a-timestamp",
+                    "endTimeUnixNano": 1250000000
+                  }]
+                }]
+              }]
+            }
+            """);
+
+        // Act
+        var events = AspireDashboardTraceClient.ConvertToTraceEvents(document.RootElement, "resp_123", "writer");
+
+        // Assert
+        var data = Assert.Single(events)["data"]!.AsObject();
+        Assert.Equal("span", data["span_id"]?.GetValue<string>());
+        Assert.Null(data["start_time"]);
+        Assert.Equal(1.25, data["end_time"]?.GetValue<double>());
+        Assert.Null(data["duration_ms"]);
+    }
+
     [Fact]
     public async Task GetTraceEventsAsync_UsesTraceByIdEndpointAndKeepsDashboardKeyServerSideAsync()
     {
