@@ -53,6 +53,68 @@ public sealed class DefaultMcpToolHandlerLifetimeTests
 #endif
     }
 
+    /// <summary>
+    /// Normal consumers can buffer the complete response without losing its headers or payload.
+    /// </summary>
+    [Fact]
+    public async Task ResponseLimits_CopyToAsyncPreservesResponseBodyAndHeadersAsync()
+    {
+        // Arrange
+        const string Payload = """{"label":"café"}""";
+        using HttpRequestMessage request = new(HttpMethod.Post, "https://mcp.example/api");
+        using HttpResponseMessage response = new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(Payload, Encoding.UTF8, "application/json")
+        };
+        response.Content.Headers.Add("X-Example", "value");
+        Mock<HttpMessageHandler> inner = new() { CallBase = true };
+        inner.Protected()
+            .Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(response);
+        using McpResponseLimitHandler handler = new(inner.Object, Encoding.UTF8.GetByteCount(Payload), 1024);
+        using HttpMessageInvoker client = new(handler);
+        using MemoryStream buffer = new();
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
+
+        // Act
+        HttpResponseMessage result = await client.SendAsync(request, timeout.Token);
+#if NET
+        await result.Content.CopyToAsync(buffer, timeout.Token);
+#else
+        await result.Content.CopyToAsync(buffer);
+#endif
+
+        // Assert
+        Assert.Equal("application/json", result.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("value", Assert.Single(result.Content.Headers.GetValues("X-Example")));
+        Assert.Equal(Payload, Encoding.UTF8.GetString(buffer.ToArray()));
+    }
+
+#if NET
+    /// <summary>
+    /// Span-based reads honor the caller's slice and report EOF at the exact body size.
+    /// </summary>
+    [Fact]
+    public void ResponseLimits_SpanReadWritesOnlyWithinRequestedSlice()
+    {
+        // Arrange
+        using Stream stream = new McpResponseLimitHandler.LimitedReadStream(
+            new MemoryStream(Encoding.UTF8.GetBytes("abc")), limit: 3, isEventStream: false);
+        byte[] buffer = Encoding.UTF8.GetBytes(".....");
+
+        // Act
+        int first = stream.Read(buffer.AsSpan(1, 2));
+        int second = stream.Read(buffer.AsSpan(3, 1));
+        int eof = stream.Read(buffer.AsSpan(4, 1));
+
+        // Assert
+        Assert.Equal(2, first);
+        Assert.Equal(1, second);
+        Assert.Equal(0, eof);
+        Assert.Equal(".abc.", Encoding.UTF8.GetString(buffer));
+    }
+#endif
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
@@ -684,6 +746,45 @@ public sealed class DefaultMcpToolHandlerLifetimeTests
         Assert.Equal("search", tool.GetProperty("name").GetString());
         Assert.Equal("Searches the catalog.", tool.GetProperty("description").GetString());
         Assert.Equal("object", tool.GetProperty("inputSchema").GetProperty("type").GetString());
+        Assert.Equal(1, stub.Terminations);
+    }
+
+    /// <summary>
+    /// Listing tools follows the continuation cursor and returns every page before ending the session.
+    /// </summary>
+    [Fact]
+    public async Task ListTools_PaginatedResultsPreserveOrderAndCloseSessionAsync()
+    {
+        // Arrange
+        int calls = 0;
+        using ProtocolStub stub = new()
+        {
+            CreateOperationResult = message =>
+            {
+                Assert.Equal("tools/list", message.GetProperty("method").GetString());
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    return """{"tools":[{"name":"search","inputSchema":{"type":"object"}}],"nextCursor":"page-2"}""";
+                }
+
+                Assert.Equal("page-2", message.GetProperty("params").GetProperty("cursor").GetString());
+                return """{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}""";
+            }
+        };
+        DefaultMcpToolHandler handler = CreateHandler(stub, "2025-11-25");
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
+
+        // Act
+        McpServerToolResultContent result = await handler.InvokeToolAsync(
+            "https://mcp.example/api", null, DefaultMcpToolHandler.ListToolsToolName, null, null, null, timeout.Token);
+
+        // Assert
+        Assert.NotNull(result.Outputs);
+        using JsonDocument document = JsonDocument.Parse(Assert.IsType<TextContent>(Assert.Single(result.Outputs)).Text);
+        Assert.Collection(document.RootElement.GetProperty("tools").EnumerateArray(),
+            tool => Assert.Equal("search", tool.GetProperty("name").GetString()),
+            tool => Assert.Equal("lookup", tool.GetProperty("name").GetString()));
+        Assert.Equal(2, calls);
         Assert.Equal(1, stub.Terminations);
     }
 
