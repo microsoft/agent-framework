@@ -1,7 +1,13 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using Azure;
 using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
 using Microsoft.Extensions.DependencyInjection;
+using Moq;
 
 namespace Microsoft.Agents.AI.Hosting.AzureStorage.UnitTests;
 
@@ -67,5 +73,42 @@ public sealed class AzureBlobHostedAgentBuilderExtensionsTests
         Assert.Equal("assistant", receivedAgentName);
         Assert.Equal(ServiceLifetime.Scoped, descriptor.Lifetime);
         Assert.IsType<AzureBlobAgentSessionStore>(store);
+    }
+
+    [Fact]
+    public async Task WithAzureBlobSessionStore_ConfiguredPrefixQualifiesBlobNameAsync()
+    {
+        // Arrange
+        List<string> blobNames = [];
+        var blobClient = new Mock<BlobClient>(MockBehavior.Strict);
+        blobClient
+            .Setup(client => client.DeleteIfExistsAsync(DeleteSnapshotsOption.IncludeSnapshots, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Response.FromValue(true, Mock.Of<Response>()));
+        var containerClient = new Mock<BlobContainerClient>(MockBehavior.Strict);
+        containerClient
+            .Setup(client => client.GetBlobClient(It.IsAny<string>()))
+            .Callback((string blobName) => blobNames.Add(blobName))
+            .Returns(blobClient.Object);
+
+        const string AgentName = "assistant";
+        AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: AgentName);
+        var key = new AgentSessionStoreKey("session-1");
+        var unprefixedStore = new AzureBlobAgentSessionStore(containerClient.Object, AgentName);
+        var services = new ServiceCollection();
+        services.AddAIAgent(AgentName, (_, _) => agent)
+            .WithAzureBlobSessionStore(
+                containerClient.Object,
+                new AzureBlobAgentSessionStoreOptions { BlobNamePrefix = "/tenant/sessions/" },
+                withIsolation: false);
+        using ServiceProvider serviceProvider = services.BuildServiceProvider();
+        AgentSessionStore prefixedStore = serviceProvider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
+
+        // Act
+        await unprefixedStore.DeleteSessionAsync(agent, key);
+        await prefixedStore.DeleteSessionAsync(agent, key);
+
+        // Assert
+        Assert.Equal(2, blobNames.Count);
+        Assert.Equal($"tenant/sessions/{blobNames[0]}", blobNames[1]);
     }
 }
