@@ -791,6 +791,29 @@ public sealed class Mem0ProviderTests : IDisposable
         Assert.Equal("Hello", messages[0].Text);
     }
 
+    /// <summary>
+    /// Verifies that multiple messages build an ordered search query without blank separators.
+    /// </summary>
+    [Fact]
+    public async Task MessageInvokingAsync_WithBlankMessages_SearchesOnlyNonBlankTextInOrderAsync()
+    {
+        // Arrange
+        this._handler.EnqueueJsonResponse("[]");
+        var scope = new Mem0ProviderScope { UserId = "user" };
+        var provider = new Mem0Provider(this._httpClient, _ => new Mem0Provider.State(scope));
+        ChatMessage[] input = [new(ChatRole.User, "First topic"), new(ChatRole.User, " "), new(ChatRole.User, "Second topic")];
+        var context = new MessageAIContextProvider.InvokingContext(s_mockAgent, new TestAgentSession(), input);
+
+        // Act
+        var messages = await provider.InvokingAsync(context, TestContext.Current.CancellationToken);
+
+        // Assert
+        var request = Assert.Single(this._handler.Requests);
+        using var body = JsonDocument.Parse(request.RequestBody);
+        Assert.Equal($"First topic{Environment.NewLine}Second topic", body.RootElement.GetProperty("query").GetString());
+        Assert.Equal(input, messages);
+    }
+
     [Fact]
     public async Task MessageInvokingAsync_DefaultFilter_ExcludesNonExternalMessagesAsync()
     {
