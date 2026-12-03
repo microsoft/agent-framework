@@ -358,6 +358,54 @@ public sealed class WorkflowEvaluationTests
         Assert.Equal("Ofrece 41 planes", item.ExpectedOutput);
     }
 
+    /// <summary>
+    /// Terminal executor output can be evaluated without agent response events.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BuildOverallItem_UsesLastEligibleCompletionAndLastUserMessage(bool useChatMessage)
+    {
+        // Arrange
+        var answer = new ChatMessage(ChatRole.Assistant, "Use the blue entrance.");
+        var events = new List<WorkflowEvent>
+        {
+            new ExecutorInvokedEvent("router", new ChatMessage[]
+            {
+                new(ChatRole.User, "Where is the venue?"),
+                new(ChatRole.Assistant, "On Main Street."),
+                new(ChatRole.User, "Which entrance should I use?"),
+                new(ChatRole.Assistant, "Let me check."),
+            }),
+            new ExecutorCompletedEvent("router", "Draft response"),
+            new ExecutorCompletedEvent("answer", useChatMessage ? answer : answer.Text),
+            new ExecutorCompletedEvent("metrics", 42),
+            new ExecutorCompletedEvent("_internal", "Internal bookkeeping"),
+        };
+        var splitter = ConversationSplitters.LastTurn;
+
+        // Act
+        var item = WorkflowEvaluationExtensions.BuildOverallItem(events, splitter, "The blue entrance.");
+
+        // Assert
+        Assert.NotNull(item);
+        Assert.Equal("Which entrance should I use?", item.Query);
+        Assert.Equal("Use the blue entrance.", item.Response);
+        Assert.Equal("The blue entrance.", item.ExpectedOutput);
+        Assert.Same(splitter, item.Splitter);
+        Assert.Collection(item.Conversation,
+            message =>
+            {
+                Assert.Equal(ChatRole.User, message.Role);
+                Assert.Equal("Which entrance should I use?", message.Text);
+            },
+            message =>
+            {
+                Assert.Equal(ChatRole.Assistant, message.Role);
+                Assert.Equal("Use the blue entrance.", message.Text);
+            });
+    }
+
     [Fact]
     public void BuildOverallItem_WithFinalResponseAndNoExpectedOutput_LeavesExpectedOutputNull()
     {
