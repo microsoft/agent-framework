@@ -264,6 +264,86 @@ public class ExecutorRouteGeneratorTests
         Assert.DoesNotContain(outputCompilation.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error);
     }
 
+    /// <summary>
+    /// Moving an invalid handler updates its diagnostic location without dropping valid routes.
+    /// </summary>
+    [Fact]
+    public void IncrementalRun_MovedHandlerDiagnosticTracksNewLocation()
+    {
+        // Arrange
+        const string Source = """
+            using Microsoft.Agents.AI.Workflows;
+
+            public partial class TestExecutor : Executor
+            {
+                public TestExecutor() : base("test") { }
+
+                [System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage]
+                [MessageHandler(Send = new[] { typeof(int) })]
+                private void Valid(string message, IWorkflowContext context) { }
+
+                [MessageHandler]
+                private static void Invalid(bool message, IWorkflowContext context) { }
+            }
+            """;
+        var tree = CSharpSyntaxTree.ParseText(Source, path: "Original.cs");
+        var compilation = GeneratorTestHelper.CreateCompilation(tree);
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(new ExecutorRouteGenerator()).RunGenerators(compilation);
+        var initial = driver.GetRunResult();
+        var originalSpan = Assert.Single(initial.Diagnostics).Location.GetLineSpan();
+
+        // Act
+        var movedTree = CSharpSyntaxTree.ParseText("\n\n" + Source, path: "Moved.cs");
+        driver = driver.RunGeneratorsAndUpdateCompilation(
+            compilation.ReplaceSyntaxTree(tree, movedTree), out var outputCompilation, out var diagnostics);
+
+        // Assert
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal("MAFGENWF007", diagnostic.Id);
+        Assert.Contains("Invalid", diagnostic.GetMessage(), StringComparison.Ordinal);
+        var movedSpan = diagnostic.Location.GetLineSpan();
+        Assert.Equal("Original.cs", originalSpan.Path);
+        Assert.Equal("Moved.cs", movedSpan.Path);
+        Assert.Equal(originalSpan.StartLinePosition.Line + 2, movedSpan.StartLinePosition.Line);
+        Assert.Equal(originalSpan.StartLinePosition.Character, movedSpan.StartLinePosition.Character);
+        var generated = Assert.Single(driver.GetRunResult().GeneratedTrees).ToString();
+        Assert.Equal(Assert.Single(initial.GeneratedTrees).ToString(), generated);
+        Assert.Contains(".AddHandler<string>(this.Valid)", generated, StringComparison.Ordinal);
+        Assert.Contains(".SendsMessage<int>()", generated, StringComparison.Ordinal);
+        Assert.DoesNotContain("this.Invalid", generated, StringComparison.Ordinal);
+        Assert.DoesNotContain(outputCompilation.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error);
+    }
+
+    /// <summary>
+    /// An incomplete attribute edit must not cause the generator to omit the executor's message route.
+    /// </summary>
+    [Fact]
+    public void InvalidSendAttributeArgumentDoesNotSuppressMessageRoute()
+    {
+        // Arrange
+        const string Source = """
+            using Microsoft.Agents.AI.Workflows;
+
+            public partial class TestExecutor : Executor
+            {
+                public TestExecutor() : base("test") { }
+
+                [MessageHandler(Send = typeof(int))]
+                private void Handle(string message, IWorkflowContext context) { }
+            }
+            """;
+
+        // Act
+        var result = GeneratorTestHelper.RunGenerator(Source);
+
+        // Assert
+        Assert.Empty(result.Diagnostics);
+        Assert.Contains(result.OutputCompilation.GetDiagnostics(), diagnostic => diagnostic.Id == "CS0029");
+        var generated = Assert.Single(result.RunResult.GeneratedTrees).ToString();
+        Assert.Contains(".AddHandler<string>(this.Handle)", generated, StringComparison.Ordinal);
+        Assert.DoesNotContain(".SendsMessage<", generated, StringComparison.Ordinal);
+    }
+
     #region Multiple Handler Tests
 
     [Fact]
