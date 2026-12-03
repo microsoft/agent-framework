@@ -40,7 +40,7 @@ public class AgentHostingServiceCollectionExtensionsTests
     public void AddChatClientAgent_NullInstructions_AllowsNull()
     {
         var services = new ServiceCollection();
-        var result = services.AddChatClientAgent("agentName", (string)null!);
+        var result = services.AddChatClientAgent("agentName", null!);
         Assert.NotNull(result);
     }
 
@@ -92,7 +92,7 @@ public class AgentHostingServiceCollectionExtensionsTests
     public void AddAIAgentWithFactory_NullFactory_ThrowsArgumentNullException()
     {
         var services = new ServiceCollection();
-        var exception = Assert.Throws<ArgumentNullException>(() => services.AddAIAgent("agentName", (Func<IServiceProvider, string, AIAgent>)null!));
+        var exception = Assert.Throws<ArgumentNullException>(() => services.AddAIAgent("agentName", null!));
         Assert.Equal("createAgentDelegate", exception.ParamName);
     }
 

@@ -45,7 +45,7 @@ public class HostApplicationBuilderAgentExtensionsTests
     public void AddChatClientAgent_NullInstructions_AllowsNull()
     {
         var builder = new HostApplicationBuilder();
-        var result = builder.AddChatClientAgent("agentName", (string)null!);
+        var result = builder.AddChatClientAgent("agentName", null!);
         Assert.NotNull(result);
     }
 
@@ -113,7 +113,7 @@ public class HostApplicationBuilderAgentExtensionsTests
 
         // Act & Assert
         var exception = Assert.Throws<ArgumentNullException>(() =>
-            builder.AddAIAgent("agentName", (Func<IServiceProvider, string, AIAgent>)null!));
+            builder.AddAIAgent("agentName", null!));
         Assert.Equal("createAgentDelegate", exception.ParamName);
     }
 
