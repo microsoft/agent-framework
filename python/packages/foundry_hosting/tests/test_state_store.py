@@ -1,4 +1,5 @@
 # Copyright (c) Microsoft. All rights reserved.
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from agent_framework_foundry_hosting._shared import (
     CheckpointStoreProvider,
     FoundryAgentSessionStore,
     FoundryCheckpointStore,
+    _FoundryStateStoreCache,  # pyright: ignore[reportPrivateUsage]
 )
 
 
@@ -583,6 +585,290 @@ def test_agent_session_storage_provider_creates_request_scoped_storage() -> None
 
     assert storage_type.call_args_list[0].args == (first_context,)
     assert storage_type.call_args_list[1].args == (second_context,)
+
+
+async def test_agent_session_provider_reuses_hosted_store_client_across_requests(
+    hosted_store_resources: tuple[MagicMock, MagicMock],
+) -> None:
+    store = _store()
+    store.get_item = AsyncMock(return_value=None)
+    store.aclose = AsyncMock()
+    provider = AgentSessionStoreProvider()
+    config = _config(is_hosted=False)
+    with patch(
+        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        new=AsyncMock(return_value=store),
+    ) as get_or_create:
+        for call_id in ("call-1", "call-2"):
+            storage = provider.get_store(config=config, platform_context=_platform_context(call_id))
+            assert await storage.get("session") is None
+            await storage.set("session", AgentSession(session_id="session"))
+
+        get_or_create.assert_awaited_once()
+        assert get_or_create.await_args.args[0] == "agent_sessions"
+        assert [call.kwargs["call_id"] for call in store.get_item.call_args_list] == ["call-1", "call-2"]
+        store.__aenter__.assert_not_awaited()
+        store.aclose.assert_not_awaited()
+
+        await provider.aclose()
+        store.aclose.assert_awaited_once()
+
+        # After close, operations open and close their own store instead of recreating shared clients.
+        storage = provider.get_store(config=config, platform_context=_platform_context("call-3"))
+        assert await storage.get("session") is None
+
+    assert get_or_create.await_count == 2
+    assert get_or_create.await_args.args == ("agent_sessions",)
+    store.__aenter__.assert_awaited_once()
+    credential, session = hosted_store_resources
+    credential.close.assert_awaited_once()
+    session.close.assert_awaited_once()
+
+
+async def test_agent_session_provider_opens_local_store_per_operation() -> None:
+    store = _store()
+    store.get_item = AsyncMock(return_value=None)
+    provider = AgentSessionStoreProvider()
+    with patch(
+        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        new=AsyncMock(return_value=store),
+    ) as get_or_create:
+        storage = provider.get_store(config=_config(is_hosted=False), platform_context=_platform_context("call"))
+        assert await storage.get("session") is None
+        await storage.set("session", AgentSession(session_id="session"))
+
+    assert get_or_create.await_count == 2
+    assert store.__aenter__.await_count == 2
+
+
+@pytest.mark.usefixtures("hosted_store_resources")
+async def test_store_cache_resolves_concurrent_requests_once() -> None:
+    store = _store()
+    release = asyncio.Event()
+
+    async def resolve(name: str, *args: Any, **kwargs: Any) -> Any:
+        await release.wait()
+        return store
+
+    cache = _FoundryStateStoreCache()
+    with patch(
+        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create", new=AsyncMock(side_effect=resolve)
+    ) as get_or_create:
+
+        async def open_store() -> Any:
+            async with cache.open_store("sessions") as opened:
+                return opened
+
+        waiters = [asyncio.create_task(open_store()) for _ in range(3)]
+        await asyncio.sleep(0)
+        release.set()
+        assert await asyncio.gather(*waiters) == [store, store, store]
+
+    get_or_create.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("hosted_store_resources")
+async def test_store_cache_retries_after_failed_resolution() -> None:
+    store = _store()
+    cache = _FoundryStateStoreCache()
+    with patch(
+        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        new=AsyncMock(side_effect=[RuntimeError("metadata unavailable"), store]),
+    ) as get_or_create:
+
+        async def open_store() -> Any:
+            async with cache.open_store("sessions") as opened:
+                return opened
+
+        with pytest.raises(RuntimeError, match="metadata unavailable"):
+            await open_store()
+        assert await open_store() is store
+        assert await open_store() is store
+
+    assert get_or_create.await_count == 2
+
+
+@pytest.mark.usefixtures("hosted_store_resources")
+async def test_store_cache_waiter_cancellation_keeps_shared_resolution() -> None:
+    store = _store()
+    release = asyncio.Event()
+
+    async def resolve(name: str, *args: Any, **kwargs: Any) -> Any:
+        await release.wait()
+        return store
+
+    cache = _FoundryStateStoreCache()
+    with patch(
+        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create", new=AsyncMock(side_effect=resolve)
+    ) as get_or_create:
+
+        async def open_store() -> Any:
+            async with cache.open_store("sessions") as opened:
+                return opened
+
+        cancelled = asyncio.create_task(open_store())
+        survivor = asyncio.create_task(open_store())
+        await asyncio.sleep(0)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        release.set()
+        assert await survivor is store
+        assert await open_store() is store
+
+    get_or_create.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("hosted_store_resources")
+async def test_store_cache_uses_operation_scoped_store_after_capacity() -> None:
+    cache = _FoundryStateStoreCache(max_entries=2)
+    stores = {name: _store() for name in ("a", "b", "c")}
+    for store in stores.values():
+        store.aclose = AsyncMock()
+
+    with patch(
+        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        new=AsyncMock(side_effect=lambda name, *args, **kwargs: stores[name]),
+    ) as get_or_create:
+        for name in ("a", "b", "a", "c", "b", "c"):
+            async with cache.open_store(name):
+                pass
+        await cache.aclose()
+
+    assert [call.args[0] for call in get_or_create.await_args_list] == ["a", "b", "c", "c"]
+    assert stores["a"].aclose.await_count == 1
+    assert stores["b"].aclose.await_count == 1
+    assert stores["c"].__aenter__.await_count == 2
+    assert stores["c"].__aexit__.await_count == 2
+
+
+async def test_hosted_store_cache_shares_credential_and_connection_pool(
+    hosted_store_resources: tuple[MagicMock, MagicMock],
+) -> None:
+    credential, session = hosted_store_resources
+    stores = {"a": _store(), "b": _store()}
+    for store in stores.values():
+        store.aclose = AsyncMock()
+    cache = _FoundryStateStoreCache()
+    with patch(
+        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        new=AsyncMock(side_effect=lambda name, *args, **kwargs: stores[name]),
+    ) as get_or_create:
+        for name in ("a", "b"):
+            async with cache.open_store(name):
+                pass
+        await cache.aclose()
+        await cache.aclose()
+
+    for call in get_or_create.await_args_list:
+        assert call.args[1] is credential
+        assert call.kwargs["user_isolation"] is True
+        transport = call.kwargs["transport"]
+        assert transport.session is session
+        assert transport._session_owner is False  # pyright: ignore[reportPrivateUsage]
+    for store in stores.values():
+        store.aclose.assert_awaited_once()
+    session.close.assert_awaited_once()
+    credential.close.assert_awaited_once()
+    assert not cache.active
+
+
+@pytest.mark.usefixtures("hosted_store_resources")
+async def test_store_cache_waits_for_active_store_operations_before_closing() -> None:
+    store = _store()
+    store.aclose = AsyncMock()
+    cache = _FoundryStateStoreCache()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def use_store() -> None:
+        async with cache.open_store("sessions") as opened:
+            assert opened is store
+            started.set()
+            await release.wait()
+
+    with patch(
+        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        new=AsyncMock(return_value=store),
+    ):
+        operation = asyncio.create_task(use_store())
+        await started.wait()
+        closing = asyncio.create_task(cache.aclose())
+        await asyncio.sleep(0)
+        store.aclose.assert_not_awaited()
+
+        release.set()
+        await operation
+        await closing
+
+    store.aclose.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("hosted_store_resources")
+async def test_store_cache_shutdown_cancels_pending_resolution() -> None:
+    cache = _FoundryStateStoreCache()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def resolve(name: str, *args: Any, **kwargs: Any) -> Any:
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def use_store() -> None:
+        async with cache.open_store("sessions"):
+            pass
+
+    with patch(
+        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create", new=AsyncMock(side_effect=resolve)
+    ):
+        operation = asyncio.create_task(use_store())
+        await started.wait()
+        await cache.aclose()
+        with pytest.raises(asyncio.CancelledError):
+            await operation
+
+    assert cancelled.is_set()
+
+
+def test_store_cache_rejects_cross_loop_use_and_close(
+    hosted_store_resources: tuple[MagicMock, MagicMock],
+) -> None:
+    credential, session = hosted_store_resources
+    store = _store()
+    store.aclose = AsyncMock()
+    cache = _FoundryStateStoreCache()
+    first_loop = asyncio.new_event_loop()
+    second_loop = asyncio.new_event_loop()
+
+    async def use_store() -> Any:
+        async with cache.open_store("sessions") as opened:
+            return opened
+
+    try:
+        with patch(
+            "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+            new=AsyncMock(return_value=store),
+        ):
+            assert first_loop.run_until_complete(use_store()) is store
+            with pytest.raises(RuntimeError, match="event loop"):
+                second_loop.run_until_complete(use_store())
+            with pytest.raises(RuntimeError, match="event loop"):
+                second_loop.run_until_complete(cache.aclose())
+
+            assert not cache._closed  # pyright: ignore[reportPrivateUsage]
+            assert len(cache._entries) == 1  # pyright: ignore[reportPrivateUsage]
+            first_loop.run_until_complete(cache.aclose())
+
+        store.aclose.assert_awaited_once()
+        credential.close.assert_awaited_once()
+        session.close.assert_awaited_once()
+    finally:
+        first_loop.close()
+        second_loop.close()
 
 
 @pytest.mark.parametrize("provider", ["agent", "checkpoint"])

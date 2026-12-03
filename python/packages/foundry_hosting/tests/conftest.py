@@ -331,6 +331,21 @@ def disable_agentserver_external_telemetry(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr("azure.ai.agentserver.core._tracing._configure_tracing", lambda **kwargs: None)
 
 
+@pytest.fixture
+def hosted_store_resources(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[MagicMock, MagicMock]]:
+    """Select the hosted state-store backend with a fake credential and HTTP session."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    monkeypatch.setenv("FOUNDRY_HOSTING_ENVIRONMENT", "1")
+    credential = MagicMock(close=AsyncMock())
+    session = MagicMock(close=AsyncMock())
+    with (
+        patch("azure.identity.aio.DefaultAzureCredential", return_value=credential),
+        patch("aiohttp.ClientSession", return_value=session),
+    ):
+        yield credential, session
+
+
 @pytest.fixture(autouse=True)
 def isolate_local_agentserver_state_root(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Give each test attempt an independent local AgentServer state root."""

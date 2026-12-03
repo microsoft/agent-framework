@@ -28,9 +28,8 @@ sample checks the complete compact, escaped-JSON snapshot against a conservative
 **2,000,000-byte budget**, leaving room for service metadata. Oversized state
 fails explicitly before a backend write; a service 413 also becomes an
 actionable size error. Reduce the state or start a new conversation instead of
-retrying an oversized snapshot. This per-item check is not a retention policy
-or aggregate storage quota; those remain tracked in
-microsoft/agent-framework#8901.
+retrying an oversized snapshot. This per-item check is not an aggregate storage
+quota; see [Retention and limits](#retention-and-limits).
 
 **Existing unscoped data is not migrated.** The old `/user_id` container layout
 and connection-string configuration are intentionally replaced. Use a new
@@ -67,6 +66,23 @@ COSMOS_DATABASE_NAME=<database>
 COSMOS_CONTAINER_NAME=<container-with-partition-key-/scope_key>
 ```
 
+The container must have a **positive default time to live** (`defaultTtl`, in
+seconds), for example 30 days:
+
+```bash
+az cosmosdb sql container create \
+  --account-name <account> --resource-group <resource-group> \
+  --database-name <database> --name <container> \
+  --partition-key-path /scope_key --ttl 2592000
+```
+
+Before the first session read or write, the hosted provider reads the container
+settings once. The Responses host loads session state before dispatching the
+agent, so invalid container settings fail before model or tool execution. It
+fails closed if the partition key is not `/scope_key`, or if `defaultTtl` is
+missing, `null`, or `-1` (no default expiry). The sample does not change
+container settings; the operator owns them.
+
 The hosted provider uses `azure.identity.aio.ManagedIdentityCredential`, with
 the platform-provided `FOUNDRY_AGENT_INSTANCE_CLIENT_ID` when present. Grant that
 managed identity **Cosmos DB Built-in Data Contributor** at the narrowest
@@ -76,6 +92,38 @@ credential is deployed. The container is not provisioned by `main.py`.
 
 The model also requires access to the configured Foundry project. Local model
 calls use `AzureCliCredential` (`az login`); they do not require Cosmos.
+
+## Retention and limits
+
+This sample sets up **expiry only**. It is not a complete retention or quota
+design. Know these limits before you use it as a starting point:
+
+- **TTL counts from the last write.** Snapshot items do not set their own `ttl`,
+  so every save restarts the container's default expiry. TTL is inactivity
+  retention, not a maximum age.
+- **Expiry is not deletion on time.** Cosmos DB hides expired items from reads at
+  once, but deletes them in the background with spare request units. Storage
+  can stay in use for a while. TTL is not a quota.
+- **Turning on or shortening TTL applies to existing data.** Items older than the
+  new value expire immediately. Items that already set their own `ttl` (for
+  example `-1`) keep it; audit old data before you rely on the default.
+- **Expired snapshots break continuations.** A `previous_response_id` whose
+  snapshot expired can no longer continue. Each snapshot expires on its own,
+  so a conversation head can expire while some response snapshots remain, or
+  the reverse. An absent head is not a full reset of that user's data.
+- **There are no quotas.** Nothing limits the number of snapshots or the total
+  bytes per user or sandbox, and nothing rejects new conversations when a user
+  is over a limit.
+
+To make this robust for production, you would also need, among other things:
+
+- Per-user and per-sandbox quotas with admission control before the agent runs.
+- Atomic usage accounting (for example, a counter document updated in the same
+  partition with a transactional batch).
+- Transactional writes of the conversation head and its response snapshot, so
+  that one cannot exist without the other.
+- A clear client experience for expired history, and monitoring of storage,
+  request units, and expired-item cleanup.
 
 ## Run
 

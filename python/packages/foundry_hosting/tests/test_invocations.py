@@ -69,7 +69,7 @@ from agent_framework_foundry_hosting import (
     StoreProvider,
 )
 from agent_framework_foundry_hosting._invocations_shared import invocation_partition_key
-from agent_framework_foundry_hosting._shared import FoundryAgentSessionStore
+from agent_framework_foundry_hosting._shared import AgentSessionStoreProvider, FoundryAgentSessionStore
 
 pytestmark = pytest.mark.filterwarnings("ignore:.*SessionStore is experimental.*")
 
@@ -664,6 +664,27 @@ class TestInit:
     def test_accepts_supports_agent_run(self) -> None:
         server = InvocationsHostServer(_make_agent(response_text="hi"))
         assert server._agent is not None  # pyright: ignore[reportPrivateUsage]
+
+    async def test_shutdown_closes_only_the_default_session_store_provider(self) -> None:
+        calls: list[str] = []
+        with patch.object(
+            AgentSessionStoreProvider, "aclose", new=AsyncMock(side_effect=lambda: calls.append("close"))
+        ):
+            server = InvocationsHostServer(_make_agent(response_text="hi"))
+
+            @server.shutdown_handler
+            async def registered() -> None:
+                calls.append("registered")
+
+            await server._dispatch_shutdown()  # pyright: ignore[reportPrivateUsage]
+            assert calls == ["registered", "close"]
+
+            calls.clear()
+            supplied = InvocationsHostServer(
+                _make_agent(response_text="hi"), agent_session_store_provider=AgentSessionStoreProvider()
+            )
+            await supplied._dispatch_shutdown()  # pyright: ignore[reportPrivateUsage]
+            assert calls == []
 
     def test_rejects_background_enabled_agent_defaults(self) -> None:
         agent = Agent[OpenAIChatOptions](client=_UnusedChatClient(), default_options={"background": True})

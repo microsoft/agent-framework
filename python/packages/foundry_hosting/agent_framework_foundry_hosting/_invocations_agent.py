@@ -45,6 +45,7 @@ from ._shared import (
     ParsedHostedAgentRequest,
     StoreProvider,
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
+    _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     apply_extra_fields_policy,
     is_agent,
     parse_agent_turn,
@@ -104,6 +105,9 @@ def _default_messages(value: object) -> str | list[str | Message | Content]:
 
 class InvocationsHostServer(InvocationAgentServerHost):
     """Host an agent with application-defined Invocations turns."""
+
+    _shutdown_chain: _ShutdownChain | None = None
+    _sdk_shutdown_handler: Callable[[], Awaitable[None]] | None = None
 
     def __init__(
         self,
@@ -181,11 +185,31 @@ class InvocationsHostServer(InvocationAgentServerHost):
             if agent_session_store_provider is None
             else agent_session_store_provider
         )
+        self._owned_session_store_provider = (
+            self._session_store_provider if agent_session_store_provider is None else None
+        )
         self._session_locks: weakref.WeakValueDictionary[str | tuple[str, str], asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
+        self._shutdown_chain = _ShutdownChain(
+            sdk_handler=self._sdk_shutdown_handler, on_shutdown=None, cleanup=self._close_session_store_provider
+        )
+        super().shutdown_handler(self._shutdown_chain.run)
         self.invoke_handler(self._handle_invoke)
         mark_feature_used(FeatureIndex.FOUNDRY_HOSTING)
+
+    def shutdown_handler(self, fn: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
+        """Add a graceful shutdown handler without replacing hosting cleanup."""
+        if self._shutdown_chain is None:
+            self._sdk_shutdown_handler = fn
+            return super().shutdown_handler(fn)
+        self._shutdown_chain.add(fn)
+        return fn
+
+    async def _close_session_store_provider(self) -> None:
+        provider = self._owned_session_store_provider
+        if isinstance(provider, AgentSessionStoreProvider):
+            await provider.aclose()
 
     @asynccontextmanager
     async def _request_agent(self, request: Request) -> AsyncGenerator[SupportsAgentRun]:
