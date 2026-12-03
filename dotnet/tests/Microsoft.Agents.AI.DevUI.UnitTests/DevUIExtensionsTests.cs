@@ -27,11 +27,11 @@ public class DevUIExtensionsTests
     {
         // Arrange
         var builder = Host.CreateApplicationBuilder();
-        Action<IEndpointConventionBuilder> configureEndpoints = _ => { };
+        static void ConfigureEndpoints(IEndpointConventionBuilder _) { }
 
         // Act
         var result = configure
-            ? builder.AddDevUI(options => options.ConfigureEndpoints = configureEndpoints)
+            ? builder.AddDevUI(options => options.ConfigureEndpoints = ConfigureEndpoints)
             : builder.AddDevUI();
         using var host = builder.Build();
 
@@ -39,7 +39,7 @@ public class DevUIExtensionsTests
         Assert.Same(builder, result);
         Assert.Contains(builder.Services, descriptor => descriptor.ServiceType == typeof(DevUIRequestValidator));
         var options = host.Services.GetRequiredService<IOptions<DevUIOptions>>().Value;
-        Assert.Same(configure ? configureEndpoints : null, options.ConfigureEndpoints);
+        Assert.Equal<Action<IEndpointConventionBuilder>?>(configure ? ConfigureEndpoints : null, options.ConfigureEndpoints);
     }
 
     /// <summary>
