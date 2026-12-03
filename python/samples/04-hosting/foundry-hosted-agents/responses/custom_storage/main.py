@@ -16,8 +16,8 @@
 
 """Trusted user-and-sandbox session snapshots with optimistic concurrency.
 
-Hosted runs use an existing Cosmos DB container partitioned by /scope_key and
-authenticate with managed identity. Local runs use process-local snapshots with
+Hosted runs use an existing Cosmos DB container partitioned by /scope_key, with
+a positive default time to live, and authenticate with managed identity. Local runs use process-local snapshots with
 the same create-only/conditional-write behavior; they are not a multi-user
 authentication boundary.
 """
@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from types import TracebackType
@@ -54,12 +55,30 @@ _MAX_COSMOS_ITEM_BYTES = 2_000_000
 _SESSION_TOO_LARGE = (
     "Agent session exceeds the 2,000,000-byte Cosmos snapshot budget; reduce session state or start a new conversation."
 )
+_MAX_COSMOS_TTL_SECONDS = 2_147_483_647
+
+
+def _validate_container_properties(properties: dict[str, Any]) -> None:
+    """Fail closed unless the operator-owned container expires snapshots and uses the scoped partition key."""
+    if properties.get("partitionKey", {}).get("paths") != ["/scope_key"]:
+        raise RuntimeError("The Cosmos session container must be partitioned by /scope_key.")
+    ttl = properties.get("defaultTtl")
+    if isinstance(ttl, bool) or not isinstance(ttl, int) or not 1 <= ttl <= _MAX_COSMOS_TTL_SECONDS:
+        raise RuntimeError(
+            "The Cosmos session container must set a positive default time to live (defaultTtl) in seconds."
+        )
 
 
 class CosmosSessionStore(SessionStore):
     """Keep a request's ETags separate from every other request's working copy."""
 
-    def __init__(self, *, container: ContainerProxy, scope: FoundryRequestScope) -> None:
+    def __init__(
+        self,
+        *,
+        container: ContainerProxy,
+        scope: FoundryRequestScope,
+        ensure_container_policy: Callable[[], Awaitable[None]],
+    ) -> None:
         super().__init__()
         if (
             not scope.is_hosted
@@ -70,6 +89,7 @@ class CosmosSessionStore(SessionStore):
         ):
             raise RuntimeError("Cosmos session storage requires a trusted hosted user and call ID.")
         self._container = container
+        self._ensure_container_policy = ensure_container_policy
         self._scope_key = scope.storage_key
         self._etags: dict[str, str | None] = {}
 
@@ -95,7 +115,11 @@ class CosmosSessionStore(SessionStore):
         return session
 
     async def set(self, session_id: str, session: AgentSession) -> None:
-        """Create a new key, or replace only the version this request loaded."""
+        """Create a new key, or replace only the version this request loaded.
+
+        Items do not set their own ``ttl``, so each write restarts the container's default expiry.
+        """
+        await self._ensure_container_policy()
         item: dict[str, Any] = {
             "id": self._item_id(session_id),
             "scope_key": self._scope_key,
@@ -194,6 +218,8 @@ class CustomSessionStoreProvider(StoreProvider[SessionStore]):
         self._cosmos_client: CosmosClient | None = None
         self._cosmos_container: ContainerProxy | None = None
         self._cosmos_credential: ManagedIdentityCredential | None = None
+        self._container_policy_lock = asyncio.Lock()
+        self._container_policy_verified = False
 
     def get_store(self, *, config: AgentConfig, platform_context: FoundryAgentRequestContext) -> SessionStore:
         scope = FoundryRequestScope.from_context(config, platform_context, local_session_id="local-development")
@@ -212,12 +238,29 @@ class CustomSessionStoreProvider(StoreProvider[SessionStore]):
             self._cosmos_client = CosmosClient(url=endpoint, credential=self._cosmos_credential)
             database = self._cosmos_client.get_database_client(database_name)
             self._cosmos_container = database.get_container_client(container_name)
-        return CosmosSessionStore(container=self._cosmos_container, scope=scope)
+        return CosmosSessionStore(
+            container=self._cosmos_container,
+            scope=scope,
+            ensure_container_policy=self._ensure_container_policy,
+        )
+
+    async def _ensure_container_policy(self) -> None:
+        """Check the container's partition key and expiry once, before the first write."""
+        if self._container_policy_verified:
+            return
+        async with self._container_policy_lock:
+            if self._container_policy_verified:
+                return
+            if self._cosmos_container is None:
+                raise RuntimeError("The Cosmos session container is not open.")
+            _validate_container_properties(await self._cosmos_container.read())
+            self._container_policy_verified = True
 
     async def close(self) -> None:
         """Close only the backend client and credential created by this provider."""
         client, credential = self._cosmos_client, self._cosmos_credential
         self._cosmos_client = self._cosmos_container = self._cosmos_credential = None
+        self._container_policy_verified = False
         async with AsyncExitStack() as cleanup:
             if credential is not None:
                 cleanup.push_async_callback(credential.close)

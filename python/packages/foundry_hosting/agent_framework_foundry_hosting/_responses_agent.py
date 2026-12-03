@@ -1130,6 +1130,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         self._session_storage_provider = (
             AgentSessionStoreProvider() if agent_session_store_provider is None else agent_session_store_provider
         )
+        self._owned_session_storage_provider = (
+            self._session_storage_provider if agent_session_store_provider is None else None
+        )
 
         # Lazy agent lifecycle: the agent (and any MCP tools it owns) is entered on
         # the first request rather than at server startup, so that authentication
@@ -1248,11 +1251,16 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         return fn
 
     async def _cleanup_agent(self) -> None:
-        """Close the agent's async context. Registered as the server shutdown handler."""
-        stack = self._agent_stack
-        if stack is not None:
-            self._agent_stack = None
-            await stack.aclose()
+        """Close the agent's async context and the default session store provider."""
+        try:
+            stack = self._agent_stack
+            if stack is not None:
+                self._agent_stack = None
+                await stack.aclose()
+        finally:
+            provider = self._owned_session_storage_provider
+            if isinstance(provider, AgentSessionStoreProvider):
+                await provider.aclose()
 
     async def _parse_turn(
         self, request: CreateResponse, hosted_request: ResponsesRequest | None

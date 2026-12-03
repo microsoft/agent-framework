@@ -4,15 +4,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
 import logging
+import os
 import secrets
 import weakref
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -197,16 +209,24 @@ class _ShutdownChain:  # pyright: ignore[reportUnusedClass]
         self._handlers.append(handler)
 
     async def run(self) -> None:
-        for handler in (self._sdk_handler, *self._handlers, self._cleanup):
-            if handler is None:
-                continue
-            try:
-                result = handler()
-                if inspect.isawaitable(result):
-                    await result
-            except Exception:
-                # One failed handler must not prevent later handlers or host cleanup.
-                logger.exception("A shutdown handler failed.")
+        try:
+            for handler in (self._sdk_handler, *self._handlers):
+                await self._call(handler)
+        finally:
+            # Host cleanup also runs when a shutdown timeout cancels the earlier handlers.
+            await self._call(self._cleanup)
+
+    @staticmethod
+    async def _call(handler: Callable[[], Awaitable[None] | None] | None) -> None:
+        if handler is None:
+            return
+        try:
+            result = handler()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            # One failed handler must not prevent later handlers or host cleanup.
+            logger.exception("A shutdown handler failed.")
 
 
 InputT = TypeVar("InputT", default=Any)
@@ -1320,6 +1340,112 @@ class CheckpointStoreProvider(ContextScopedStoreProvider[CheckpointStorage]):
 
 # region Agent session persistence
 
+# Matches the AgentServer SDK switch between Foundry storage and the local file backend.
+_FOUNDRY_HOSTING_ENVIRONMENT = "FOUNDRY_HOSTING_ENVIRONMENT"
+
+
+class _FoundryStateStoreCache:
+    """Reuse resolved hosted Foundry state-store clients across requests.
+
+    Resolving a hosted store costs a client, a credential, and a store-metadata round trip. Cached
+    clients share one credential and one HTTP connection pool owned by this cache. Request
+    identity stays per call because the SDK reads platform headers from the active request
+    context on every operation. The local file backend is cheap to open and is not cached, so a
+    deleted local store is recreated on the next operation.
+    """
+
+    def __init__(self, max_entries: int = 256) -> None:
+        self._max_entries = max_entries
+        self._entries: OrderedDict[str, asyncio.Task[FoundryStateStore]] = OrderedDict()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._credential: Any = None
+        self._session: Any = None
+        self._closed = False
+
+    @property
+    def active(self) -> bool:
+        """Whether operations should use cached clients instead of opening a store per operation."""
+        return not self._closed and bool(os.environ.get(_FOUNDRY_HOSTING_ENVIRONMENT))
+
+    async def get(self, name: str) -> FoundryStateStore:
+        if self._closed:
+            raise RuntimeError("The Foundry state-store cache is closed.")
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            if self._session is not None:
+                logger.warning("Foundry state-store clients were created on another event loop and are not closed.")
+            # Clients and connection pools are bound to the loop that created them.
+            self._entries.clear()
+            self._credential = None
+            self._session = None
+            self._loop = loop
+        task = self._entries.get(name)
+        if task is None:
+            task = loop.create_task(self._resolve(name))
+            task.add_done_callback(lambda done: self._discard_failed(name, done))
+            self._entries[name] = task
+            while len(self._entries) > self._max_entries:
+                # Evicted clients hold no owned resources, so in-flight users can keep them.
+                self._entries.popitem(last=False)
+        else:
+            self._entries.move_to_end(name)
+        # A cancelled waiter must not cancel resolution shared with other waiters.
+        return await asyncio.shield(task)
+
+    def _discard_failed(self, name: str, task: asyncio.Task[FoundryStateStore]) -> None:
+        if not task.cancelled() and task.exception() is None:
+            return
+        if self._entries.get(name) is task:
+            del self._entries[name]
+
+    async def _resolve(self, name: str) -> FoundryStateStore:
+        from aiohttp import ClientSession, DummyCookieJar
+        from azure.core.pipeline.transport import AioHttpTransport
+        from azure.identity.aio import DefaultAzureCredential
+
+        if self._credential is None:
+            self._credential = DefaultAzureCredential()
+        if self._session is None:
+            # Match azure-core's default aiohttp session settings.
+            self._session = ClientSession(trust_env=True, cookie_jar=DummyCookieJar(), auto_decompress=False)
+        # A non-owning transport lets each client close without closing the shared pool.
+        return await FoundryStateStore.get_or_create(
+            name,
+            self._credential,
+            user_isolation=True,
+            transport=AioHttpTransport(session=self._session, session_owner=False),
+        )
+
+    async def aclose(self) -> None:
+        """Close cached clients and shared resources; later operations open a store per operation.
+
+        Resolutions still in flight are cancelled.
+        """
+        self._closed = True
+        tasks = list(self._entries.values())
+        credential, session, loop = self._credential, self._session, self._loop
+        self._entries.clear()
+        self._credential = None
+        self._session = None
+        self._loop = None
+        if loop is not asyncio.get_running_loop():
+            return
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            for result in results:
+                if not isinstance(result, BaseException):
+                    await result.aclose()
+        finally:
+            try:
+                if session is not None:
+                    await session.close()
+            finally:
+                if credential is not None:
+                    await credential.close()
+
 
 class FoundryAgentSessionStore(SessionStore):
     """Agent session store backed by the `FoundryStateStore`."""
@@ -1346,16 +1472,20 @@ class FoundryAgentSessionStore(SessionStore):
         self._store_name = self.DEFAULT_ROOT_SCOPE if store_name is None else store_name
         self._scope = scope
         self._etags: dict[str, str | None] = {}
+        self._store_cache: _FoundryStateStoreCache | None = None
 
-    async def _get_store(self) -> FoundryStateStore:
-        return await FoundryStateStore.get_or_create(
-            _store_name(self._store_name, self._scope),
-            user_isolation=True,
-        )
+    @asynccontextmanager
+    async def _open_store(self) -> AsyncGenerator[FoundryStateStore, None]:
+        name = _store_name(self._store_name, self._scope)
+        if self._store_cache is not None and self._store_cache.active:
+            yield await self._store_cache.get(name)
+            return
+        store = await FoundryStateStore.get_or_create(name, user_isolation=True)
+        async with store:
+            yield store
 
     async def get(self, session_id: str) -> AgentSession | None:
-        store = await self._get_store()
-        async with store:
+        async with self._open_store() as store:
             item = await store.get_item(session_id, call_id=self.platform_context.call_id)
         if item is None:
             self._etags[session_id] = None
@@ -1366,8 +1496,7 @@ class FoundryAgentSessionStore(SessionStore):
         return AgentSession.from_dict(item.value)
 
     async def set(self, session_id: str, session: AgentSession) -> None:
-        store = await self._get_store()
-        async with store:
+        async with self._open_store() as store:
             try:
                 etag = self._etags.get(session_id)
                 if etag is not None:
@@ -1387,8 +1516,7 @@ class FoundryAgentSessionStore(SessionStore):
         self._etags[session_id] = result.etag
 
     async def delete(self, session_id: str) -> None:
-        store = await self._get_store()
-        async with store:
+        async with self._open_store() as store:
             await store.delete_item(session_id, call_id=self.platform_context.call_id)
         self._etags.pop(session_id, None)
 
@@ -1396,7 +1524,9 @@ class FoundryAgentSessionStore(SessionStore):
 class AgentSessionStoreProvider(StoreProvider[SessionStore]):
     """Provide agent session store for the active hosting environment.
 
-    This defaults to using the `FoundryAgentSessionStore` in all environments.
+    This defaults to using the `FoundryAgentSessionStore` in all environments. The provider reuses
+    resolved Foundry state-store clients across requests and owns their shared credential and
+    connection pool; call `aclose` to release them. Hosts close the default provider they create.
     """
 
     def __init__(self, *, store_name: str | None = None) -> None:
@@ -1408,15 +1538,25 @@ class AgentSessionStoreProvider(StoreProvider[SessionStore]):
         if store_name is not None and (not isinstance(store_name, str) or not store_name.strip()):
             raise ValueError("store_name must be a non-empty string")
         self._store_name = store_name
+        self._store_cache = _FoundryStateStoreCache()
 
     def _get_scoped_store(
         self, platform_context: FoundryAgentRequestContext, scope: FoundryRequestScope | None
     ) -> SessionStore:
-        return FoundryAgentSessionStore(
+        store = FoundryAgentSessionStore(
             platform_context,
             store_name=self._store_name,
             scope=scope,
         )
+        store._store_cache = self._store_cache  # pyright: ignore[reportPrivateUsage]
+        return store
+
+    async def aclose(self) -> None:
+        """Release cached store clients, their credential, and their connection pool.
+
+        Closing is idempotent. A later request lazily creates new resources.
+        """
+        await self._store_cache.aclose()
 
     def get_store(self, *, config: AgentConfig, platform_context: FoundryAgentRequestContext) -> SessionStore:
         """Get agent session store for the requested hosting environment."""

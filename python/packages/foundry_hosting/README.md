@@ -775,6 +775,21 @@ stores must return the existing snapshot from `get` for this check to work. The 
 read per stored request. It cannot stop the SDK from recording the failed duplicate in the response store under
 the same ID, so do not reuse response IDs.
 
+#### Branching and failed turns
+
+In the default `"host_managed"` history mode, every stored response keeps its own session snapshot. To branch a
+conversation, send a new turn with only `previous_response_id` set to an earlier response. The branch sees the
+history up to that response and nothing after it. It does not change the named conversation: later turns that use
+`conversation` continue from the conversation head and do not see the branch. Each branch is a separate response
+chain; there is no API to list, rename, or merge branches. Services that keep their own thread
+(`"inference_service"`) still allow only one child per response and reject forks of a named conversation.
+
+The AgentServer SDK currently stores the input of a failed turn in the conversation history
+([Azure/azure-sdk-for-python#48929](https://github.com/Azure/azure-sdk-for-python/issues/48929)). The host does not
+replay those items: it tracks the committed history boundary in the session snapshot, skips items written after it
+by failed turns, and applies `max_history_items` to the committed items only. The failed items still exist in the
+response store, so clients that read conversation items directly can see them until the SDK fix ships.
+
 See the [custom storage provider sample](../../samples/04-hosting/foundry-hosted-agents/responses/custom_storage/)
 for an example that uses an in-memory session store locally and Azure Cosmos DB when hosted.
 
@@ -821,6 +836,13 @@ state, not Python object identity. New default stores expire saved sessions 30 d
 their last write; an invocation after expiry starts a fresh session.
 Existing stores retain their creation-time settings, and custom providers own their retention
 policies.
+
+When hosted, `AgentSessionStoreProvider` reuses resolved Foundry storage clients across requests instead of resolving
+the store on every read and write. These clients share one credential and one HTTP connection pool owned by the
+provider. Request identity is still read from each request. Local stores are opened per operation. Hosts close the
+default provider at shutdown; if you pass your own `AgentSessionStoreProvider`, call `await provider.aclose()` when
+you no longer need it. Closing cancels store resolutions that are still in flight, and later operations open and
+close a store per operation.
 
 Default hosted stores reject stale ETag and duplicate-create writes for
 overlapping turns instead of overwriting a newer MAF session. This does not

@@ -121,6 +121,7 @@ from agent_framework_foundry_hosting._responses_shared import (
 from agent_framework_foundry_hosting._shared import (
     AgentSessionStoreProvider,
     FoundryAgentSessionStore,
+    _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
 )
 from agent_framework_foundry_hosting._toolbox import (
     CONSENT_ERROR_CODE,
@@ -2849,6 +2850,69 @@ class TestAgentSessionPersistence:
             ("assistant", "first answer"),
             ("user", "do it"),
         ]
+
+    @staticmethod
+    def _scripted_agent(replies: list[str | Exception]) -> tuple[Any, list[list[tuple[str, str]]]]:
+        """Return an agent that answers each turn from `replies` and records the messages it received."""
+        seen: list[list[tuple[str, str]]] = []
+        agent = _make_agent()
+
+        def run(*args: Any, **kwargs: Any) -> ResponseStream[AgentResponseUpdate, AgentResponse]:
+            del args
+            seen.append([(str(message.role), message.text) for message in kwargs["messages"]])
+            reply = replies[len(seen) - 1]
+            if isinstance(reply, Exception):
+                return ResponseStream(_raising_updates(str(reply)), finalizer=AgentResponse.from_updates)
+
+            async def updates() -> AsyncIterator[AgentResponseUpdate]:
+                yield AgentResponseUpdate(contents=[Content.from_text(reply)], role="assistant")
+
+            return ResponseStream(updates(), finalizer=AgentResponse.from_updates)
+
+        agent.run = MagicMock(side_effect=run)
+        return agent, seen
+
+    @staticmethod
+    async def _turn(server: ResponsesHostServer, payload: dict[str, Any], *, stream: bool) -> dict[str, Any]:
+        response = await _post_json(server, {**payload, "stream": stream})
+        return _parse_sse_events(response.text)[-1]["data"]["response"] if stream else response.json()
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_previous_response_id_forks_a_conversation_without_changing_it(self, stream: bool) -> None:
+        """A fork from an earlier conversation response sees only that prefix and leaves the conversation intact."""
+        agent, seen = self._scripted_agent(["reply a", "reply b", "reply c", "reply d"])
+        server = _make_server(agent, session_store=SessionStore())
+        conversation = f"conv_{uuid.uuid4().hex}"
+
+        first = await self._turn(server, {"input": "a", "conversation": conversation}, stream=stream)
+        await self._turn(server, {"input": "b", "conversation": conversation}, stream=stream)
+        fork = await self._turn(server, {"input": "c", "previous_response_id": first["id"]}, stream=stream)
+        later = await self._turn(server, {"input": "d", "conversation": conversation}, stream=stream)
+
+        assert fork["status"] == "completed" and later["status"] == "completed"
+        assert seen[2] == [("user", "a"), ("assistant", "reply a"), ("user", "c")]
+        assert seen[3] == [
+            ("user", "a"),
+            ("assistant", "reply a"),
+            ("user", "b"),
+            ("assistant", "reply b"),
+            ("user", "d"),
+        ]
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_failed_agent_turn_is_not_replayed_or_counted_against_history_limit(self, stream: bool) -> None:
+        """The SDK stores a failed turn's input; the history limit applies to committed items only."""
+        agent, seen = self._scripted_agent(["first answer", RuntimeError("model unavailable"), "second answer"])
+        server = _make_server(agent, session_store=SessionStore(), max_history_items=2)
+        conversation = f"conv_{uuid.uuid4().hex}"
+
+        await self._turn(server, {"input": "hello", "conversation": conversation}, stream=stream)
+        failed = await self._turn(server, {"input": "failed input", "conversation": conversation}, stream=stream)
+        later = await self._turn(server, {"input": "next", "conversation": conversation}, stream=stream)
+
+        assert failed["status"] == "failed"
+        assert later["status"] == "completed"
+        assert seen[2] == [("user", "hello"), ("assistant", "first answer"), ("user", "next")]
 
     @pytest.mark.parametrize("call_id", ["call_unknown", "call_answered"])
     async def test_default_input_rejects_a_call_output_that_answers_no_pending_call(self, call_id: str) -> None:
@@ -12648,6 +12712,23 @@ class TestShutdownHandlers:
 
         assert calls == ["sdk", "on_shutdown", "registered", "cleanup"]
 
+    async def test_cleanup_runs_when_shutdown_is_cancelled(self) -> None:
+        started = asyncio.Event()
+        cleanup = AsyncMock()
+
+        async def slow_drain() -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        chain = _ShutdownChain(sdk_handler=slow_drain, on_shutdown=None, cleanup=cleanup)
+        task = asyncio.create_task(chain.run())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        cleanup.assert_awaited_once()
+
     def test_captures_sdk_drain(self) -> None:
         server = _make_server(_make_agent())
 
@@ -12657,6 +12738,17 @@ class TestShutdownHandlers:
     def test_rejects_non_callable_on_shutdown(self) -> None:
         with pytest.raises(TypeError, match="on_shutdown"):
             _make_server(_make_agent(), on_shutdown="nope")
+
+    async def test_closes_only_the_default_session_store_provider(self) -> None:
+        with patch.object(AgentSessionStoreProvider, "aclose", new_callable=AsyncMock) as aclose:
+            await _make_server(_make_agent())._dispatch_shutdown()  # pyright: ignore[reportPrivateUsage]
+            aclose.assert_awaited_once()
+
+            aclose.reset_mock()
+            supplied = AgentSessionStoreProvider()
+            server = _make_server(_make_agent(), agent_session_store_provider=supplied)
+            await server._dispatch_shutdown()  # pyright: ignore[reportPrivateUsage]
+            aclose.assert_not_awaited()
 
 
 class TestParallelRequestReads:
