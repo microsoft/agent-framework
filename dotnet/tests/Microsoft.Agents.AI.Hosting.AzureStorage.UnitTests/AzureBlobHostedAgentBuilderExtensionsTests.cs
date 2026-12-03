@@ -1,5 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,6 +17,59 @@ namespace Microsoft.Agents.AI.Hosting.AzureStorage.UnitTests;
 /// </summary>
 public sealed class AzureBlobHostedAgentBuilderExtensionsTests
 {
+    /// <summary>
+    /// Verifies that cancelling one read does not cancel shared container creation for another read.
+    /// </summary>
+    [Fact]
+    public async Task WithAzureBlobSessionStore_CancelledReadDoesNotInterruptSharedInitializationAsync()
+    {
+        // Arrange
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cancelledRead = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+        var initialization = new TaskCompletionSource<Response<BlobContainerInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blobClient = new Mock<BlobClient>(MockBehavior.Strict);
+        blobClient.Setup(client => client.DownloadContentAsync(timeout.Token))
+            .ThrowsAsync(new RequestFailedException(404, "Session not found", "BlobNotFound", null));
+        var containerClient = new Mock<BlobContainerClient>(MockBehavior.Strict);
+        containerClient.Setup(client => client.CreateIfNotExistsAsync(PublicAccessType.None, null, null, CancellationToken.None))
+            .Returns(initialization.Task);
+        containerClient.Setup(client => client.GetBlobClient(It.IsAny<string>())).Returns(blobClient.Object);
+        const string AgentName = "assistant";
+        AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: AgentName);
+        var key = new AgentSessionStoreKey("missing-session");
+        var services = new ServiceCollection();
+        services.AddAIAgent(AgentName, (_, _) => agent)
+            .WithAzureBlobSessionStore(
+                containerClient.Object,
+                new AzureBlobAgentSessionStoreOptions { CreateContainerIfNotExists = true },
+                withIsolation: false);
+        using var provider = services.BuildServiceProvider();
+        var store = provider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
+
+        // Act
+        var firstRead = store.GetSessionAsync(agent, key, cancelledRead.Token).AsTask();
+        var secondRead = store.GetSessionAsync(agent, key, timeout.Token).AsTask();
+        cancelledRead.Cancel();
+
+        // Assert
+        try
+        {
+            Assert.Same(firstRead, await Task.WhenAny(firstRead, Task.Delay(Timeout.Infinite, timeout.Token)));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => firstRead);
+            Assert.False(timeout.IsCancellationRequested);
+            Assert.False(secondRead.IsCompleted);
+        }
+        finally
+        {
+            initialization.SetResult(Mock.Of<Response<BlobContainerInfo>>());
+        }
+
+        Assert.Null(await secondRead);
+        containerClient.Verify(client => client.CreateIfNotExistsAsync(PublicAccessType.None, null, null, CancellationToken.None), Times.Once);
+        blobClient.Verify(client => client.DownloadContentAsync(timeout.Token), Times.Once);
+        timeout.Cancel();
+    }
+
     [Fact]
     public void WithAzureBlobSessionStore_RegistersSingletonWithIsolation()
     {
