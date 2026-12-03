@@ -327,11 +327,11 @@ public class AgentHostingServiceCollectionExtensionsTests
     public void AddAIAgent_OnHostBuilder_ResolvesWithinEachScope()
     {
         // Arrange
-        const string scopedAgentName = "scoped-agent";
+        const string ScopedAgentName = "scoped-agent";
         var builder = Host.CreateApplicationBuilder();
         builder.Services.AddScoped(_ => new ScopeMarker());
         var createdFor = new List<ScopeMarker>();
-        builder.AddAIAgent(scopedAgentName, (services, key) =>
+        builder.AddAIAgent(ScopedAgentName, (services, key) =>
         {
             createdFor.Add(services.GetRequiredService<ScopeMarker>());
             return new ChatClientAgent(Mock.Of<IChatClient>(), name: key);
@@ -341,15 +341,15 @@ public class AgentHostingServiceCollectionExtensionsTests
         using var secondScope = host.Services.CreateScope();
 
         // Act
-        var first = firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(scopedAgentName);
-        var again = firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(scopedAgentName);
-        var second = secondScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(scopedAgentName);
+        var first = firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(ScopedAgentName);
+        var again = firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(ScopedAgentName);
+        var second = secondScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(ScopedAgentName);
 
         // Assert
         Assert.Same(first, again);
         Assert.NotSame(first, second);
-        Assert.Equal(scopedAgentName, first.Name);
-        Assert.Equal(scopedAgentName, second.Name);
+        Assert.Equal(ScopedAgentName, first.Name);
+        Assert.Equal(ScopedAgentName, second.Name);
         Assert.Collection(createdFor,
             marker => Assert.Same(firstScope.ServiceProvider.GetRequiredService<ScopeMarker>(), marker),
             marker => Assert.Same(secondScope.ServiceProvider.GetRequiredService<ScopeMarker>(), marker));
