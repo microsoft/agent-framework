@@ -255,14 +255,16 @@ public sealed class ChatClientAgentFactoryTests
         Assert.Contains("Name isn't valid. 'Temperature' isn't recognized.", exception.Message);
     }
 
-    [Fact]
-    public async Task TryCreateAsync_OnlyLoadsAllowedReferencedConfigurationAsync()
+    [Theory]
+    [InlineData("0.9", "0.9")]
+    [InlineData(null, "")]
+    public async Task TryCreateAsync_OnlyLoadsAllowedReferencedConfigurationAsync(string? configuredTemperature, string expectedTemperature)
     {
         // Arrange
         IConfiguration configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["Temperature"] = "0.9",
+                ["Temperature"] = configuredTemperature,
                 ["TopP"] = "0.8",
             })
             .Build();
@@ -274,7 +276,7 @@ public sealed class ChatClientAgentFactoryTests
 
         // Assert
         StringValue temperature = Assert.IsType<StringValue>(await factory.EvaluateAsync("Temperature"));
-        Assert.Equal("0.9", temperature.Value);
+        Assert.Equal(expectedTemperature, temperature.Value);
         Assert.False(factory.CanEvaluate("TopP"));
     }
 
