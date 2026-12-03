@@ -570,6 +570,33 @@ public class CopilotStudioAgentTests
     }
 
     /// <summary>
+    /// Verifies that a cleanup error cannot mask the original read error and still surfaces on its own.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CreateAgentResponseUpdates_WhenSourceDisposalFails_PropagatesPrimaryFailureAsync(bool readFails)
+    {
+        // Arrange
+        var readFailure = new InvalidOperationException("reading the stream failed");
+        var disposalFailure = new InvalidOperationException("closing the stream failed");
+        var enumerator = new Mock<IAsyncEnumerator<ChatMessage>>(MockBehavior.Strict);
+        enumerator.Setup(e => e.MoveNextAsync())
+            .Returns(() => readFails ? new ValueTask<bool>(Task.FromException<bool>(readFailure)) : new ValueTask<bool>(false));
+        enumerator.Setup(e => e.DisposeAsync()).Returns(new ValueTask(Task.FromException(disposalFailure)));
+        var source = new Mock<IAsyncEnumerable<ChatMessage>>(MockBehavior.Strict);
+        source.Setup(s => s.GetAsyncEnumerator(It.IsAny<CancellationToken>())).Returns(enumerator.Object);
+
+        // Act
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => CollectAsync(CopilotStudioAgent.CreateAgentResponseUpdatesAsync(source.Object, "agent-1")));
+
+        // Assert
+        Assert.Same(readFails ? readFailure : disposalFailure, thrown);
+        enumerator.Verify(e => e.DisposeAsync(), Times.Once);
+    }
+
+    /// <summary>
     /// Verify that a single streaming update is treated as the terminal update.
     /// </summary>
     [Fact]
