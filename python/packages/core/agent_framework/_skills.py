@@ -5503,7 +5503,8 @@ class MCPSkillsSource(SkillsSource):
     Connection ownership:
         Caller-created Clients must register ``mcp.client.extensions.skills.Skills()``
         at construction to opt into the Skills extension; this source never modifies
-        their extension registration. Framework-created Clients register it automatically.
+        their extension registration. MCP tools register it when created with
+        ``extensions=[MCPSkillsExtension()]``.
         Caller-owned ``ClientSession`` connections remain legacy-only
         (``skill://index.json``). Discovery in this source currently uses that legacy
         resource for all connections; extension-based discovery is not yet implemented.
