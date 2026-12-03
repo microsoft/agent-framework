@@ -614,17 +614,14 @@ public sealed class MicrosoftCopilotAgentTests
                 Duration = TimeSpan.FromMilliseconds(125),
             },
         };
-        var convertDelta = GetResponseProjector<AssistantMessageDeltaEvent>(agent);
-        var convertUsage = GetResponseProjector<AssistantUsageEvent>(agent);
-
         // Act
-        AgentResponseUpdate first = convertDelta(new AssistantMessageDeltaEvent
+        AgentResponseUpdate first = agent.ConvertToAgentResponseUpdate(new AssistantMessageDeltaEvent
         {
             Data = new AssistantMessageDeltaData { MessageId = MessageId, DeltaContent = "Good" },
         });
-        AgentResponseUpdate second = convertDelta(secondDelta);
+        AgentResponseUpdate second = agent.ConvertToAgentResponseUpdate(secondDelta);
         AgentResponseUpdate final = agent.ConvertToAgentResponseUpdate(finalMessage, isStreaming: true);
-        AgentResponseUpdate usage = convertUsage(usageEvent);
+        AgentResponseUpdate usage = agent.ConvertToAgentResponseUpdate(usageEvent);
         AgentResponse response = await new[] { first, second, final, usage }.ToAsyncEnumerable().ToAgentResponseAsync();
 
         // Assert
@@ -740,7 +737,7 @@ public sealed class MicrosoftCopilotAgentTests
             } : null!
         };
         // Act
-        var result = GetResponseProjector<AssistantUsageEvent>(agent)(usageEvent);
+        var result = agent.ConvertToAgentResponseUpdate(usageEvent);
 
         // Assert
         UsageContent usage = Assert.IsType<UsageContent>(Assert.Single(result.Contents));
@@ -771,7 +768,7 @@ public sealed class MicrosoftCopilotAgentTests
         };
 
         // Act
-        var result = GetResponseProjector<AssistantUsageEvent>(agent)(usageEvent);
+        var result = agent.ConvertToAgentResponseUpdate(usageEvent);
 
         // Assert
         var usage = Assert.IsType<UsageContent>(Assert.Single(result.Contents));
@@ -782,12 +779,6 @@ public sealed class MicrosoftCopilotAgentTests
         Assert.Equal(1250L, counts[nameof(AssistantUsageData.Duration)]);
         Assert.Same(usageEvent, usage.RawRepresentation);
     }
-
-    private static Func<TEvent, AgentResponseUpdate> GetResponseProjector<TEvent>(MicrosoftCopilotAgent agent)
-        where TEvent : SessionEvent =>
-        typeof(MicrosoftCopilotAgent)
-            .GetMethod("ConvertToAgentResponseUpdate", BindingFlags.Instance | BindingFlags.NonPublic, [typeof(TEvent)])!
-            .CreateDelegate<Func<TEvent, AgentResponseUpdate>>(agent);
 
     [Fact]
     public async Task Constructor_WithApprovalRequiredTool_InstallsAskPreToolUseHookAsync()

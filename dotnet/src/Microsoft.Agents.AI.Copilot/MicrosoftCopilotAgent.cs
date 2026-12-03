@@ -468,7 +468,7 @@ public sealed class MicrosoftCopilotAgent : AIAgent, IAsyncDisposable
         };
     }
 
-    private AgentResponseUpdate ConvertToAgentResponseUpdate(AssistantMessageDeltaEvent deltaEvent)
+    internal AgentResponseUpdate ConvertToAgentResponseUpdate(AssistantMessageDeltaEvent deltaEvent)
     {
         TextContent textContent = new(deltaEvent.Data?.DeltaContent ?? string.Empty)
         {
@@ -578,7 +578,7 @@ public sealed class MicrosoftCopilotAgent : AIAgent, IAsyncDisposable
         return new Dictionary<string, object?> { ["value"] = arguments.ToString() };
     }
 
-    private AgentResponseUpdate ConvertToAgentResponseUpdate(AssistantUsageEvent usageEvent)
+    internal AgentResponseUpdate ConvertToAgentResponseUpdate(AssistantUsageEvent usageEvent)
     {
         UsageDetails usageDetails = new()
         {
