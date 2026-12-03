@@ -321,6 +321,41 @@ public class AgentHostingServiceCollectionExtensionsTests
     }
 
     /// <summary>
+    /// Verifies that a host-registered agent is created once per scope with the correct registration key.
+    /// </summary>
+    [Fact]
+    public void AddAIAgent_OnHostBuilder_ResolvesWithinEachScope()
+    {
+        // Arrange
+        const string AgentName = "scoped-agent";
+        var builder = Host.CreateApplicationBuilder();
+        builder.Services.AddScoped(_ => new ScopeMarker());
+        var createdFor = new List<ScopeMarker>();
+        builder.AddAIAgent(AgentName, (services, key) =>
+        {
+            createdFor.Add(services.GetRequiredService<ScopeMarker>());
+            return new ChatClientAgent(Mock.Of<IChatClient>(), name: key);
+        }, ServiceLifetime.Scoped);
+        using var host = builder.Build();
+        using var firstScope = host.Services.CreateScope();
+        using var secondScope = host.Services.CreateScope();
+
+        // Act
+        var first = firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName);
+        var again = firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName);
+        var second = secondScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName);
+
+        // Assert
+        Assert.Same(first, again);
+        Assert.NotSame(first, second);
+        Assert.Equal(AgentName, first.Name);
+        Assert.Equal(AgentName, second.Name);
+        Assert.Collection(createdFor,
+            marker => Assert.Same(firstScope.ServiceProvider.GetRequiredService<ScopeMarker>(), marker),
+            marker => Assert.Same(secondScope.ServiceProvider.GetRequiredService<ScopeMarker>(), marker));
+    }
+
+    /// <summary>
     /// Verifies that AddAIAgent registers with the specified transient lifetime.
     /// </summary>
     [Fact]
@@ -437,6 +472,8 @@ public class AgentHostingServiceCollectionExtensionsTests
         /// <summary>The overload taking a description and a chat client service key.</summary>
         DescriptionAndChatClientServiceKey,
     }
+
+    private sealed class ScopeMarker;
 
     private static IHostedAgentBuilder RegisterAgent(IServiceCollection services, AddAIAgentOverload overload)
     {
