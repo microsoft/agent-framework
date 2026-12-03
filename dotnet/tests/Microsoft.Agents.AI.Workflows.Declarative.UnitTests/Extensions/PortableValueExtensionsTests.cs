@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
@@ -175,6 +176,60 @@ public sealed class PortableValueExtensionsTests
         FormulaType expectedType = includeTime ? FormulaType.DateTime : FormulaType.Date;
         Assert.Equal(expectedType, restored.Type.GetFieldType("Value"));
         Assert.Equal(expectedType, Assert.Single(restored.Rows).Value.GetField("Value").Type);
+    }
+
+    /// <summary>
+    /// Verifies that nested records and blank fields survive a portable round trip.
+    /// </summary>
+    [Fact]
+    public void NestedRecordRoundTripPreservesFields()
+    {
+        // Arrange
+        RecordValue source = FormulaValue.NewRecordFromFields(
+            new NamedValue("Label", FormulaValue.New("notebook")),
+            new NamedValue("Details", FormulaValue.NewRecordFromFields(
+                new NamedValue("Count", FormulaValue.New(3)),
+                new NamedValue("Optional", FormulaValue.NewBlank()))));
+
+        // Act
+        RecordValue restored = Assert.IsAssignableFrom<RecordValue>(new PortableValue(source.AsPortable()).ToFormula());
+
+        // Assert
+        Assert.Equal("notebook", Assert.IsType<StringValue>(restored.GetField("Label")).Value);
+        RecordValue details = Assert.IsAssignableFrom<RecordValue>(restored.GetField("Details"));
+        Assert.Equal(3m, Assert.IsType<DecimalValue>(details.GetField("Count")).Value);
+        Assert.IsType<BlankValue>(details.GetField("Optional"));
+    }
+
+    /// <summary>
+    /// Verifies that normalization unwraps portable arguments and materializes nested JSON arguments.
+    /// </summary>
+    [Fact]
+    public void NormalizePortableValuesMaterializesNestedArguments()
+    {
+        // Arrange
+        using JsonDocument document = JsonDocument.Parse("""{"flags":[true,false,null],"label":"paper","count":3,"weight":1.5}""");
+        Dictionary<string, object?> inputs = new()
+        {
+            ["details"] = document.RootElement,
+            ["item"] = new PortableValue("notebook"),
+            ["quantity"] = new PortableValue(2),
+            ["unit"] = "box",
+        };
+
+        // Act
+        IDictionary<string, object?>? normalized = inputs.NormalizePortableValues();
+
+        // Assert
+        Assert.NotNull(normalized);
+        IDictionary<string, object?> details = Assert.IsAssignableFrom<IDictionary<string, object?>>(normalized["details"]);
+        Assert.Equal(new object?[] { true, false, null }, Assert.IsType<object?[]>(details["flags"]));
+        Assert.Equal("paper", details["label"]);
+        Assert.Equal(3d, Assert.IsType<double>(details["count"]));
+        Assert.Equal(1.5d, Assert.IsType<double>(details["weight"]));
+        Assert.Equal("notebook", normalized["item"]);
+        Assert.Equal(2, normalized["quantity"]);
+        Assert.Equal("box", normalized["unit"]);
     }
 
     [Fact]
