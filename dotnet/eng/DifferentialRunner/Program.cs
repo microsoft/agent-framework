@@ -4,6 +4,7 @@ using System;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using DifferentialRunner;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 
@@ -13,7 +14,21 @@ Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false
 JsonSerializerOptions jsonOptions = new(JsonSerializerDefaults.Web);
 while (Console.ReadLine() is { } line)
 {
-    var input = JsonSerializer.Deserialize<Scenario>(line, jsonOptions) ?? throw new JsonException();
+    using JsonDocument document = JsonDocument.Parse(line);
+    JsonElement scenario = document.RootElement.GetProperty("scenario");
+    object result = document.RootElement.GetProperty("operation").GetString() switch
+    {
+        "agent_response" => AggregateResponse(scenario.Deserialize<Scenario>(jsonOptions) ?? throw new JsonException()),
+        "declarative_workflow" => await WorkflowRunner.RunAsync(
+            scenario.GetProperty("yaml").GetString() ?? throw new JsonException(),
+            scenario.GetProperty("input").GetString() ?? throw new JsonException()).ConfigureAwait(false),
+        _ => throw new JsonException("Unknown differential operation."),
+    };
+    Console.WriteLine(JsonSerializer.Serialize(result, jsonOptions));
+}
+
+static object AggregateResponse(Scenario input)
+{
     AgentResponse response = input.Messages
         .SelectMany((message, index) => message.Chunks.Select(chunk =>
             new AgentResponseUpdate(new ChatRole(message.Role), chunk)
@@ -24,7 +39,7 @@ while (Console.ReadLine() is { } line)
             }))
         .ToAgentResponse();
 
-    Console.WriteLine(JsonSerializer.Serialize(new
+    return new
     {
         response.AgentId,
         response.ResponseId,
@@ -34,7 +49,7 @@ while (Console.ReadLine() is { } line)
             Role = message.Role.Value,
             message.Text,
         }),
-    }, jsonOptions));
+    };
 }
 
 #pragma warning disable CA1812 // These protocol types are instantiated by JsonSerializer.

@@ -9,8 +9,6 @@ import pytest
 from hypothesis import settings
 from hypothesis.database import DirectoryBasedExampleDatabase
 
-from scenarios import Scenario
-
 ROOT = Path(__file__).resolve().parents[2]
 DOTNET = ROOT / "dotnet"
 RUNNER = DOTNET / "eng" / "DifferentialRunner"
@@ -21,7 +19,7 @@ settings.register_profile(
 
 
 @pytest.fixture(scope="session")
-def dotnet_response() -> Iterator[Callable[[Scenario], object]]:
+def dotnet_exchange() -> Iterator[Callable[[str, object], object]]:
     """Build the checkout's .NET adapter and reuse it across examples."""
     build = subprocess.run(
         ["dotnet", "build", str(RUNNER), "--configuration", "Release", "--tl:off"],
@@ -45,8 +43,8 @@ def dotnet_response() -> Iterator[Callable[[Scenario], object]]:
         assert process.stdout is not None
         stdin, stdout = process.stdin, process.stdout
 
-        def run(scenario: Scenario) -> object:
-            stdin.write(json.dumps(scenario) + "\n")
+        def run(operation: str, scenario: object) -> object:
+            stdin.write(json.dumps({"operation": operation, "scenario": scenario}) + "\n")
             stdin.flush()
             line = stdout.readline()
             if not line:

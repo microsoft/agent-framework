@@ -13,11 +13,11 @@ SEEDS = [json.loads(line) for line in Path(__file__).with_name("seeds.jsonl").re
 
 
 @pytest.mark.parametrize("scenario", SEEDS)
-def test_seeded_agent_response(dotnet_response: Callable[[Scenario], object], scenario: Scenario) -> None:
-    assert python_response(scenario) == dotnet_response(scenario)
+def test_seeded_agent_response(dotnet_exchange: Callable[[str, object], object], scenario: Scenario) -> None:
+    assert python_response(scenario) == dotnet_exchange("agent_response", scenario)
 
 
 @settings(max_examples=200, deadline=None)
 @given(scenario=scenarios)
-def test_generated_agent_response(dotnet_response: Callable[[Scenario], object], scenario: Scenario) -> None:
-    assert python_response(scenario) == dotnet_response(scenario)
+def test_generated_agent_response(dotnet_exchange: Callable[[str, object], object], scenario: Scenario) -> None:
+    assert python_response(scenario) == dotnet_exchange("agent_response", scenario)
