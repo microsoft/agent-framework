@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Dynamic;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
@@ -589,6 +590,103 @@ public sealed class DefaultMcpToolHandlerLifetimeTests
         Assert.Equal(1, stub.Terminations);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ToolCall_ForwardsArgumentsFromEitherDictionaryShapeAsync(bool useMutableOnlyDictionary)
+    {
+        // Arrange
+        IDictionary<string, object?> arguments = useMutableOnlyDictionary
+            ? new ExpandoObject()
+            : new Dictionary<string, object?>();
+        arguments["query"] = "gardening";
+        arguments["limit"] = 2;
+        using ProtocolStub stub = new()
+        {
+            CreateOperationResult = message =>
+            {
+                Assert.Equal("tools/call", message.GetProperty("method").GetString());
+                JsonElement parameters = message.GetProperty("params");
+                Assert.Equal("search", parameters.GetProperty("name").GetString());
+                JsonElement sentArguments = parameters.GetProperty("arguments");
+                Assert.Equal("gardening", sentArguments.GetProperty("query").GetString());
+                Assert.Equal(2, sentArguments.GetProperty("limit").GetInt32());
+                return """{"content":[{"type":"text","text":"Garden guide"}]}""";
+            }
+        };
+        DefaultMcpToolHandler handler = CreateHandler(stub, "2025-11-25");
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
+
+        // Act
+        McpServerToolResultContent result = await handler.InvokeToolAsync(
+            "https://mcp.example/api", "Search", "search", arguments, null, null, timeout.Token);
+
+        // Assert
+        Assert.NotNull(result.Outputs);
+        Assert.Equal("Garden guide", Assert.IsType<TextContent>(Assert.Single(result.Outputs)).Text);
+        Assert.Equal(1, stub.Terminations);
+    }
+
+    [Theory]
+    [InlineData("""{"isError":true,"content":[{"type":"text","text":"Search unavailable"},{"type":"resource_link","name":"Help","uri":"https://mcp.example/help"},{"type":"text","text":"Please retry."}]}""",
+        "Error: Search unavailable\nPlease retry.")]
+    [InlineData("""{"isError":true,"content":[{"type":"resource_link","name":"Help","uri":"https://mcp.example/help"}]}""",
+        "Error: Unknown error from MCP Server call")]
+    [InlineData("""{"isError":false,"content":[]}""", null)]
+    public async Task ToolCall_FormatsErrorTextOrReturnsEmptySuccessAsync(string resultJson, string? expectedText)
+    {
+        // Arrange
+        using ProtocolStub stub = new() { CreateOperationResult = _ => resultJson };
+        DefaultMcpToolHandler handler = CreateHandler(stub, "2025-11-25");
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
+
+        // Act
+        McpServerToolResultContent result = await InvokeAsync(handler, "search", timeout.Token);
+
+        // Assert
+        Assert.NotNull(result.Outputs);
+        if (expectedText is null)
+        {
+            Assert.Empty(result.Outputs);
+        }
+        else
+        {
+            Assert.Equal(expectedText, Assert.IsType<TextContent>(Assert.Single(result.Outputs)).Text);
+        }
+
+        Assert.Equal(1, stub.Terminations);
+    }
+
+    [Fact]
+    public async Task ListTools_WithEmptyArguments_ReturnsToolDefinitionsAndClosesSessionAsync()
+    {
+        // Arrange
+        using ProtocolStub stub = new()
+        {
+            CreateOperationResult = message =>
+            {
+                Assert.Equal("tools/list", message.GetProperty("method").GetString());
+                return """{"tools":[{"name":"search","description":"Searches the catalog.","inputSchema":{"type":"object"}}]}""";
+            }
+        };
+        DefaultMcpToolHandler handler = CreateHandler(stub, "2025-11-25");
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
+
+        // Act
+        McpServerToolResultContent result = await handler.InvokeToolAsync(
+            "https://mcp.example/api", null, DefaultMcpToolHandler.ListToolsToolName,
+            new Dictionary<string, object?>(), null, null, timeout.Token);
+
+        // Assert
+        Assert.NotNull(result.Outputs);
+        using JsonDocument document = JsonDocument.Parse(Assert.IsType<TextContent>(Assert.Single(result.Outputs)).Text);
+        JsonElement tool = Assert.Single(document.RootElement.GetProperty("tools").EnumerateArray());
+        Assert.Equal("search", tool.GetProperty("name").GetString());
+        Assert.Equal("Searches the catalog.", tool.GetProperty("description").GetString());
+        Assert.Equal("object", tool.GetProperty("inputSchema").GetProperty("type").GetString());
+        Assert.Equal(1, stub.Terminations);
+    }
+
     [Fact]
     public async Task SequentialInvocations_UseSeparateSessionsAsync()
     {
@@ -1085,6 +1183,7 @@ public sealed class DefaultMcpToolHandlerLifetimeTests
         public Func<CancellationToken, Task>? BeforeInitializationAsync { get; set; }
         public Func<CancellationToken, Task>? BeforeOperationAsync { get; set; }
         public Action<HttpRequestMessage>? OnOperation { get; set; }
+        public Func<JsonElement, string>? CreateOperationResult { get; set; }
         public bool FailInitialization { get; set; }
         public bool FailOperation { get; set; }
         public bool UseEventStreamResult { get; set; }
@@ -1202,14 +1301,14 @@ public sealed class DefaultMcpToolHandlerLifetimeTests
                     return EmptyResponse(HttpStatusCode.BadRequest, request);
                 }
 
-                result = method switch
+                result = this.CreateOperationResult?.Invoke(message) ?? (method switch
                 {
                     "tools/list" => """{"tools":[]}""",
                     "tools/call" when message.GetProperty("params").GetProperty("name").GetString() == "session" =>
                         $$$"""{"content":[{"type":"text","text":"{{{Assert.Single(request.Headers.GetValues("Mcp-Session-Id"))}}}"}]}""",
                     "tools/call" => $$$"""{"content":[{"type":"text","text":{{{JsonSerializer.Serialize(this.ToolResultText)}}}}]}""",
                     _ => throw new InvalidOperationException($"Unexpected MCP method: {method}")
-                };
+                });
             }
 
             string responseBody = $$$"""{"jsonrpc":"2.0","id":{{{id.GetRawText()}}},"result":{{{result}}}}""";
