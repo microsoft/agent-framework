@@ -701,7 +701,7 @@ public sealed class FoundryAgentSessionStoreTests
     public void BuildItemKey_UnicodeIdentityAndSessionId_PreservePersistedKeyFormat()
     {
         // Arrange
-        string logicalKey = FoundryAgentSessionKeyEncoder.BuildLogicalKey("agent-\U0001F9EA", Key("café-14"));
+        string logicalKey = FoundryAgentSessionKeyEncoder.BuildLogicalKey(Key("café-14", agentId: "agent-\U0001F9EA"));
 
         // Act
         string itemKey = FoundryAgentSessionKeyEncoder.BuildStorageKey(logicalKey);
@@ -714,7 +714,7 @@ public sealed class FoundryAgentSessionStoreTests
     public void BuildItemKey_IncompleteUnicodeCharacter_IsRejected()
     {
         // Arrange
-        string logicalKey = FoundryAgentSessionKeyEncoder.BuildLogicalKey("default", Key("session-\uD83D"));
+        string logicalKey = FoundryAgentSessionKeyEncoder.BuildLogicalKey(Key("session-\uD83D", agentId: "default"));
 
         // Act and assert
         Assert.Throws<ArgumentException>("logicalKey", () => FoundryAgentSessionKeyEncoder.BuildStorageKey(logicalKey));
