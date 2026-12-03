@@ -207,6 +207,11 @@ public sealed class FileAgentSkillLoaderTests : IDisposable
         string refsDir = Path.Combine(skillDir, "references");
         Directory.CreateDirectory(refsDir);
         string safeSkippedFile = Path.GetFileName(skippedFile);
+        if (Path.IsPathRooted(safeSkippedFile))
+        {
+            throw new ArgumentException("Expected a file name, not a rooted path.", nameof(skippedFile));
+        }
+
         string skippedPath = Path.Combine(refsDir, safeSkippedFile);
         File.WriteAllText(skippedPath, "not a resource");
         File.WriteAllText(Path.Combine(refsDir, "data.json"), "{}");
