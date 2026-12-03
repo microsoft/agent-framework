@@ -4,14 +4,54 @@ using System;
 using System.Collections.Generic;
 using System.Dynamic;
 using System.Linq;
+using System.Text.Json.Nodes;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
 using Microsoft.Agents.ObjectModel;
+using Microsoft.Extensions.AI;
 using Microsoft.PowerFx.Types;
 
 namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.Extensions;
 
 public class FormulaValueExtensionsTests
 {
+    /// <summary>Workflow records and tables restore chat message identifiers and content in order.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ChatStateRoundTripRestoresMessageIdentifiersAndContent(bool asTable)
+    {
+        // Arrange
+        var question = new ChatMessage(ChatRole.User, "What should I bring?") { MessageId = "q1" };
+        var followUp = new ChatMessage(ChatRole.User, "When should I arrive?") { MessageId = "q2" };
+        object storedValue = asTable ? new[] { question, followUp } : question;
+
+        // Act
+        var restored = storedValue.ToFormula().ToDataValue().ToObject();
+
+        // Assert
+        ChatMessage[] messages = asTable ? Assert.IsType<ChatMessage[]>(restored) : [Assert.IsType<ChatMessage>(restored)];
+        (string?, string)[] expected = asTable ? [("q1", "What should I bring?"), ("q2", "When should I arrive?")] : [("q1", "What should I bring?")];
+        Assert.Equal(expected, messages.Select(message => (message.MessageId, message.Text)));
+    }
+
+    /// <summary>Workflow display text and JSON preserve a GUID in their respective formats.</summary>
+    [Fact]
+    public void GuidValueFormattingPreservesIdentity()
+    {
+        // Arrange
+        Guid id = new("836725e1-27f0-4461-8009-b3175fb55234");
+        var value = FormulaValue.New(id);
+
+        // Act
+        string display = value.Format();
+        var json = value.ToJson();
+
+        // Assert
+        Assert.Equal("836725e127f044618009b3175fb55234", display);
+        Assert.Equal(id, json.GetValue<Guid>());
+        Assert.Equal(DataType.Guid, value.GetDataType());
+    }
+
     /// <summary>
     /// Primitive lists retain row order and values when materialized as formula JSON.
     /// </summary>
@@ -28,6 +68,76 @@ public class FormulaValueExtensionsTests
         Assert.Collection(json,
             row => Assert.Equal(2147483648L, row!["Value"]!.GetValue<decimal>()),
             row => Assert.Equal(-2147483649L, row!["Value"]!.GetValue<decimal>()));
+    }
+
+    /// <summary>Typed arrays retain their values and order when emitted as workflow JSON.</summary>
+    [Theory]
+    [InlineData(new[] { "red", "blue" }, """[{"Value":"red"},{"Value":"blue"}]""")]
+    [InlineData(new[] { false, true }, """[{"Value":false},{"Value":true}]""")]
+    [InlineData(new[] { -5, 23 }, """[{"Value":-5},{"Value":23}]""")]
+    [InlineData(new[] { 1.5f, -2.25f }, """[{"Value":1.5},{"Value":-2.25}]""")]
+    public void TypedArraysSerializeAsOrderedSingleColumnRows(object values, string expectedJson)
+    {
+        // Arrange
+        var expected = JsonNode.Parse(expectedJson);
+
+        // Act
+        var table = Assert.IsType<TableValue>(values.ToFormula(), exactMatch: false);
+        var actual = table.ToJson();
+
+        // Assert
+        Assert.True(JsonNode.DeepEquals(expected, actual), $"Unexpected table JSON: {actual}");
+    }
+
+    /// <summary>Nested workflow state retains scalar and table values after an object-model round trip.</summary>
+    [Fact]
+    public void NestedWorkflowStateRoundTripPreservesDatesAndDurations()
+    {
+        // Arrange
+        var source = new Dictionary<string, object?>
+        {
+            ["schedule"] = new Dictionary<string, object?>
+            {
+                ["date"] = new DateTime(2026, 6, 15, 0, 0, 0, DateTimeKind.Utc),
+                ["updated"] = new DateTime(2026, 6, 15, 9, 30, 0, DateTimeKind.Utc),
+                ["durations"] = new[] { TimeSpan.FromMinutes(15), TimeSpan.FromHours(2) },
+            },
+        };
+
+        // Act
+        var restored = Assert.IsType<RecordValue>(source.ToFormula().ToDataValue().ToFormula(), exactMatch: false);
+
+        // Assert
+        var schedule = Assert.IsType<RecordValue>(restored.GetField("schedule"), exactMatch: false);
+        var date = Assert.IsType<DateValue>(schedule.GetField("date"));
+        Assert.Equal(new DateTime(2026, 6, 15), date.GetConvertedValue(TimeZoneInfo.Utc));
+        var updated = Assert.IsType<DateTimeValue>(schedule.GetField("updated"));
+        Assert.Equal(new DateTime(2026, 6, 15, 9, 30, 0, DateTimeKind.Utc), updated.GetConvertedValue(TimeZoneInfo.Utc));
+        var durations = Assert.IsType<TableValue>(schedule.GetField("durations"), exactMatch: false);
+        Assert.Equal([TimeSpan.FromMinutes(15), TimeSpan.FromHours(2)],
+            durations.Rows.Select(row => Assert.IsType<TimeValue>(row.Value.GetField("Value")).Value));
+    }
+
+    /// <summary>Temporal values are rendered in JSON with a date, a timestamp, and a time span.</summary>
+    [Fact]
+    public void TemporalRecordSerializesAsJsonStrings()
+    {
+        // Arrange
+        DateTime date = new(2026, 6, 15, 0, 0, 0, DateTimeKind.Utc);
+        DateTime updated = date.AddHours(9);
+        TimeSpan duration = TimeSpan.FromMinutes(15);
+        var value = FormulaValue.NewRecordFromFields(
+            new NamedValue("date", FormulaValue.NewDateOnly(date)),
+            new NamedValue("updated", FormulaValue.New(updated)),
+            new NamedValue("duration", FormulaValue.New(duration)));
+
+        // Act
+        var json = value.ToJson().AsObject();
+
+        // Assert
+        Assert.Equal(date, Assert.IsType<JsonValue>(json["date"], exactMatch: false).GetValue<DateTime>());
+        Assert.Equal(updated, Assert.IsType<JsonValue>(json["updated"], exactMatch: false).GetValue<DateTime>());
+        Assert.Equal("00:15:00", Assert.IsType<JsonValue>(json["duration"], exactMatch: false).GetValue<string>());
     }
 
     /// <summary>

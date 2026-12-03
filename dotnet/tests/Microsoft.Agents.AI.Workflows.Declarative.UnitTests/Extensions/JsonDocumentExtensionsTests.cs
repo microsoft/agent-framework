@@ -10,6 +10,41 @@ namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.Extensions;
 
 public sealed class JsonDocumentExtensionsTests
 {
+    /// <summary>An empty nested table is retained as a list, not confused with an absent value.</summary>
+    [Fact]
+    public void ParseRecord_PreservesAnExplicitlyEmptyNestedTable()
+    {
+        // Arrange
+        using var document = JsonDocument.Parse("""{"items":[],"label":"inventory"}""");
+        var schema = VariableType.Record([("items", VariableType.ListType), ("label", typeof(string))]);
+
+        // Act
+        var record = document.ParseRecord(schema);
+
+        // Assert
+        Assert.Empty(Assert.IsType<List<object?>>(record["items"]));
+        Assert.Equal("inventory", record["label"]);
+    }
+
+    /// <summary>Invalid input values are reported with the name of the workflow field that failed conversion.</summary>
+    [Theory]
+    [InlineData("""{"scheduled":"not-a-date"}""", "scheduled", typeof(DateTime))]
+    [InlineData("""{"quantity":null}""", "quantity", typeof(int))]
+    [InlineData("""{"items":[{"name":"pen"},42]}""", "items", typeof(object[]))]
+    public void ParseRecord_ReportsInvalidTypedField(string json, string field, Type fieldType)
+    {
+        // Arrange
+        using var document = JsonDocument.Parse(json);
+        VariableType valueType = fieldType == typeof(object[]) ? VariableType.ListType : fieldType;
+        var schema = VariableType.Record([(field, valueType)]);
+
+        // Act
+        var exception = Assert.Throws<DeclarativeActionException>(() => document.ParseRecord(schema));
+
+        // Assert
+        Assert.Contains($"for property '{field}'", exception.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ParseRecord_Object_PrimitiveFields_Succeeds()
     {
