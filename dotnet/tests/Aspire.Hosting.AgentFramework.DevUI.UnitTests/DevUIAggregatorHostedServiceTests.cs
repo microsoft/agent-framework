@@ -541,7 +541,10 @@ public class DevUIAggregatorHostedServiceTests
         Assert.Equal(HttpStatusCode.OK, health.StatusCode);
         Assert.Equal(HttpStatusCode.OK, meta.StatusCode);
         using var document = JsonDocument.Parse(await meta.Content.ReadAsStreamAsync());
-        Assert.False(document.RootElement.GetProperty("capabilities").GetProperty("trace_retrieval").GetBoolean());
+        var capabilities = document.RootElement.GetProperty("capabilities");
+        Assert.False(capabilities.GetProperty("instrumentation").GetBoolean());
+        Assert.False(capabilities.GetProperty("tracing").GetBoolean());
+        Assert.False(capabilities.GetProperty("trace_retrieval").GetBoolean());
     }
 
     [Fact]

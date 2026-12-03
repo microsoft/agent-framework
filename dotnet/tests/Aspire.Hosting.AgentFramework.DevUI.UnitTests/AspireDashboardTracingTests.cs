@@ -242,10 +242,11 @@ public class AspireDashboardTracingTests
             : keep-alive
             data: {"type":"response.output_item.added","id":"item_1","item":{"id":"resp_not_top_level"}}
 
+
             """u8);
         Assert.Null(capture.ResponseId);
-        capture.Append("data:{\"type\":\"response.completed\",\"id\":\"resp_first\"}\ndata: {\"response\":{\"id\":\"resp_second\"}}\n"u8);
-        capture.Append("data: {\"response\":{\"id\":\"resp_third\"}}\n"u8);
+        capture.Append("data:{\"type\":\"response.completed\",\"id\":\"resp_first\"}\n\ndata: {\"response\":{\"id\":\"resp_second\"}}\n\n"u8);
+        capture.Append("data: {\"response\":{\"id\":\"resp_third\"}}\n\n"u8);
 
         // Assert
         Assert.Equal("resp_first", capture.ResponseId);
@@ -267,7 +268,7 @@ public class AspireDashboardTracingTests
     [Theory]
     [InlineData("\",\"id\":\"resp_too_late\"}}")] // Completes a valid but oversized response event.
     [InlineData("data: {\"response\":{\"id\":\"resp_in_tail\"}}")] // Looks like an event but is still part of the oversized line.
-    public void SseResponseIdCapture_FragmentedOversizedEvent_ResumesOnNextLine(string oversizedTail)
+    public void SseResponseIdCapture_FragmentedOversizedEvent_ResumesOnNextEvent(string oversizedTail)
     {
         // Arrange
         var capture = new SseResponseIdCapture();
@@ -275,7 +276,7 @@ public class AspireDashboardTracingTests
 
         // Act
         capture.Append(Encoding.UTF8.GetBytes($"data: {{\"response\":{{\"instructions\":\"{instructions}"));
-        capture.Append(Encoding.UTF8.GetBytes(oversizedTail + "\ndata: {\"response\":{\"id\":\"resp_completed\"}}\n"));
+        capture.Append(Encoding.UTF8.GetBytes(oversizedTail + "\n\ndata: {\"response\":{\"id\":\"resp_completed\"}}\n\n"));
 
         // Assert
         Assert.Equal("resp_completed", capture.ResponseId);
@@ -756,6 +757,10 @@ public class AspireDashboardTracingTests
         using var ready = JsonDocument.Parse(await readyResponse.Content.ReadAsStreamAsync());
         var traceEvent = Assert.Single(ready.RootElement.GetProperty("data").EnumerateArray());
         Assert.Equal("resp_indexing", traceEvent.GetProperty("data").GetProperty("response_id").GetString());
+        string traceId = context.AgentTraceParents["resp_indexing"][3..35];
+        Assert.Collection(context.DashboardTraceIds,
+            actual => Assert.Equal(traceId, actual),
+            actual => Assert.Equal(traceId, actual));
     }
 
     [Fact]
@@ -1041,6 +1046,8 @@ public class AspireDashboardTracingTests
 
         public string? DashboardTraceId { get; private set; }
 
+        public ConcurrentQueue<string> DashboardTraceIds { get; } = new();
+
         public int DashboardResourceProbeCount => Volatile.Read(ref this._dashboardResourceProbeCount);
 
         public bool DashboardTracePending
@@ -1150,6 +1157,7 @@ public class AspireDashboardTracingTests
             {
                 testContext!.DashboardApiKey = context.Request.Headers["x-api-key"].FirstOrDefault();
                 testContext.DashboardTraceId = traceId;
+                testContext.DashboardTraceIds.Enqueue(traceId);
 
                 if (testContext.DashboardTracePending)
                 {
