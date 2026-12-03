@@ -13,13 +13,13 @@ namespace Microsoft.Agents.AI.Skills.Mcp.UnitTests;
 public sealed class AgentMcpSkillsSerializationTests
 {
     [Theory]
-    [InlineData(null, null)]
-    [InlineData("null", null)]
-    [InlineData("\"public\"", CacheScope.Public)]
-    [InlineData("\"PUBLIC\"", CacheScope.Public)]
-    [InlineData("\"private\"", CacheScope.Private)]
-    [InlineData("\"PRIVATE\"", CacheScope.Private)]
-    public void Deserialize_CacheScope_MatchesResourceSdkAndRoundTripsKnownScopes(string? json, CacheScope? expected)
+    [InlineData(null, null, null)]
+    [InlineData("null", null, null)]
+    [InlineData("\"public\"", CacheScope.Public, "public")]
+    [InlineData("\"PUBLIC\"", CacheScope.Public, "public")]
+    [InlineData("\"private\"", CacheScope.Private, "private")]
+    [InlineData("\"PRIVATE\"", CacheScope.Private, "private")]
+    public void Deserialize_CacheScope_MatchesResourceSdkAndRoundTripsKnownScopes(string? json, CacheScope? expected, string? canonicalScope)
     {
         // Arrange
         JsonObject listing = new()
@@ -50,10 +50,30 @@ public sealed class AgentMcpSkillsSerializationTests
         Assert.Equal(expected, listResult.CacheScope);
         Assert.Equal(expected, getResult.CacheScope);
         Assert.Equal(expected, resourceResult.CacheScope);
-        Assert.Equal(expected, JsonSerializer.SerializeToNode(listResult, McpSkillsJsonContext.Default.McpSkillsListResult)!
-            .Deserialize(McpSkillsJsonContext.Default.McpSkillsListResult)!.CacheScope);
-        Assert.Equal(expected, JsonSerializer.SerializeToNode(getResult, McpSkillsJsonContext.Default.McpSkillsGetResult)!
-            .Deserialize(McpSkillsJsonContext.Default.McpSkillsGetResult)!.CacheScope);
+        var serializedList = JsonSerializer.SerializeToNode(listResult, McpSkillsJsonContext.Default.McpSkillsListResult)!;
+        var serializedGet = JsonSerializer.SerializeToNode(getResult, McpSkillsJsonContext.Default.McpSkillsGetResult)!;
+        Assert.Equal(canonicalScope, serializedList["cacheScope"]?.GetValue<string>());
+        Assert.Equal(canonicalScope, serializedGet["cacheScope"]?.GetValue<string>());
+        Assert.Equal(expected, serializedList.Deserialize(McpSkillsJsonContext.Default.McpSkillsListResult)!.CacheScope);
+        Assert.Equal(expected, serializedGet.Deserialize(McpSkillsJsonContext.Default.McpSkillsGetResult)!.CacheScope);
+    }
+
+    [Fact]
+    public void Serialize_UndefinedCacheScope_Throws()
+    {
+        // Arrange
+        const CacheScope UndefinedScope = (CacheScope)int.MaxValue;
+        var listResult = new McpSkillsListResult { ResultType = "complete", Skills = [], CacheScope = UndefinedScope };
+        var getResult = new McpSkillsGetResult
+        {
+            ResultType = "complete",
+            Skill = CreateEntry().Deserialize(McpSkillsJsonContext.Default.McpSkillEntry)!,
+            CacheScope = UndefinedScope,
+        };
+
+        // Act & Assert
+        Assert.Throws<JsonException>(() => JsonSerializer.Serialize(listResult, McpSkillsJsonContext.Default.McpSkillsListResult));
+        Assert.Throws<JsonException>(() => JsonSerializer.Serialize(getResult, McpSkillsJsonContext.Default.McpSkillsGetResult));
     }
 
     [Theory]
