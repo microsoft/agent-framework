@@ -12878,7 +12878,8 @@ class TestParallelRequestReads:
                 await input_started.wait()
                 raise RuntimeError("session prep boom")
 
-        server = _make_server(_make_agent(), session_store=_GetFailsOnceReadStarted())
+        agent = _make_agent()
+        server = _make_server(agent, session_store=_GetFailsOnceReadStarted())
         request = CreateResponse(model="m", input="hi", stream=True)
         # A previous_response_id makes session_load_id non-None so the failing get() is reached.
         request["previous_response_id"] = "resp-x"
@@ -12909,6 +12910,7 @@ class TestParallelRequestReads:
 
         types = [event.get("type") for event in events if isinstance(event, Mapping)]
         assert types[-1] == "response.failed"
+        agent.run.assert_not_called()
         # The in-flight input read must have been cancelled by the handler's cleanup, not orphaned.
         await asyncio.wait_for(sibling_cancelled.wait(), timeout=1)
 

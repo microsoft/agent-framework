@@ -1350,47 +1350,63 @@ class _FoundryStateStoreCache:
     Resolving a hosted store costs a client, a credential, and a store-metadata round trip. Cached
     clients share one credential and one HTTP connection pool owned by this cache. Request
     identity stays per call because the SDK reads platform headers from the active request
-    context on every operation. The local file backend is cheap to open and is not cached, so a
-    deleted local store is recreated on the next operation.
+    context on every operation. The local file backend and scopes beyond the cache limit are
+    opened and closed per operation.
     """
 
     def __init__(self, max_entries: int = 256) -> None:
         self._max_entries = max_entries
-        self._entries: OrderedDict[str, asyncio.Task[FoundryStateStore]] = OrderedDict()
+        self._entries: dict[str, asyncio.Task[FoundryStateStore]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._credential: Any = None
         self._session: Any = None
         self._closed = False
+        self._active_operations = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
 
     @property
     def active(self) -> bool:
         """Whether operations should use cached clients instead of opening a store per operation."""
         return not self._closed and bool(os.environ.get(_FOUNDRY_HOSTING_ENVIRONMENT))
 
-    async def get(self, name: str) -> FoundryStateStore:
+    def _bind_loop(self) -> asyncio.AbstractEventLoop:
+        loop = asyncio.get_running_loop()
+        if self._loop is None:
+            self._loop = loop
+        elif self._loop is not loop:
+            raise RuntimeError(
+                "Foundry state-store providers must be used on the event loop where their cache was initialized."
+            )
+        return loop
+
+    @asynccontextmanager
+    async def open_store(self, name: str) -> AsyncGenerator[FoundryStateStore, None]:
+        """Yield a cached store under a lease, or an operation-scoped store when the cache is full."""
+        loop = self._bind_loop()
         if self._closed:
             raise RuntimeError("The Foundry state-store cache is closed.")
-        loop = asyncio.get_running_loop()
-        if self._loop is not loop:
-            if self._session is not None:
-                logger.warning("Foundry state-store clients were created on another event loop and are not closed.")
-            # Clients and connection pools are bound to the loop that created them.
-            self._entries.clear()
-            self._credential = None
-            self._session = None
-            self._loop = loop
         task = self._entries.get(name)
+        if task is None and len(self._entries) >= self._max_entries:
+            store = await FoundryStateStore.get_or_create(name, user_isolation=True)
+            async with store:
+                yield store
+            return
+
+        self._active_operations += 1
+        self._idle.clear()
         if task is None:
             task = loop.create_task(self._resolve(name))
             task.add_done_callback(lambda done: self._discard_failed(name, done))
             self._entries[name] = task
-            while len(self._entries) > self._max_entries:
-                # Evicted clients hold no owned resources, so in-flight users can keep them.
-                self._entries.popitem(last=False)
-        else:
-            self._entries.move_to_end(name)
-        # A cancelled waiter must not cancel resolution shared with other waiters.
-        return await asyncio.shield(task)
+        try:
+            # A cancelled waiter must not cancel resolution shared with other waiters.
+            store = await asyncio.shield(task)
+            yield store
+        finally:
+            self._active_operations -= 1
+            if self._active_operations == 0:
+                self._idle.set()
 
     def _discard_failed(self, name: str, task: asyncio.Task[FoundryStateStore]) -> None:
         if not task.cancelled() and task.exception() is None:
@@ -1417,24 +1433,26 @@ class _FoundryStateStoreCache:
         )
 
     async def aclose(self) -> None:
-        """Close cached clients and shared resources; later operations open a store per operation.
-
-        Resolutions still in flight are cancelled.
-        """
+        """Close cached clients and shared resources after active operations release their leases."""
+        if self._closed:
+            return
+        loop = asyncio.get_running_loop()
+        if self._loop is not None and self._loop is not loop:
+            raise RuntimeError(
+                "Foundry state-store providers must be closed on the event loop where their cache was initialized."
+            )
         self._closed = True
         tasks = list(self._entries.values())
-        credential, session, loop = self._credential, self._session, self._loop
+        credential, session = self._credential, self._session
         self._entries.clear()
         self._credential = None
         self._session = None
-        self._loop = None
-        if loop is not asyncio.get_running_loop():
-            return
         for task in tasks:
             if not task.done():
                 task.cancel()
         results = await asyncio.gather(*tasks, return_exceptions=True)
         try:
+            await self._idle.wait()
             for result in results:
                 if not isinstance(result, BaseException):
                     await result.aclose()
@@ -1478,7 +1496,8 @@ class FoundryAgentSessionStore(SessionStore):
     async def _open_store(self) -> AsyncGenerator[FoundryStateStore, None]:
         name = _store_name(self._store_name, self._scope)
         if self._store_cache is not None and self._store_cache.active:
-            yield await self._store_cache.get(name)
+            async with self._store_cache.open_store(name) as store:
+                yield store
             return
         store = await FoundryStateStore.get_or_create(name, user_isolation=True)
         async with store:
@@ -1554,7 +1573,8 @@ class AgentSessionStoreProvider(StoreProvider[SessionStore]):
     async def aclose(self) -> None:
         """Release cached store clients, their credential, and their connection pool.
 
-        Closing is idempotent. A later request lazily creates new resources.
+        Call this on the event loop where the provider cache was first used. Closing waits for
+        active cached operations; later requests open and close stores per operation.
         """
         await self._store_cache.aclose()
 

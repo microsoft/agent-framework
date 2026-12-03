@@ -100,6 +100,7 @@ class CosmosSessionStore(SessionStore):
     async def get(self, session_id: str) -> AgentSession | None:
         """Load by the host's response/conversation key, not the inner MAF ID."""
         item_id = self._item_id(session_id)
+        await self._ensure_container_policy()
         try:
             item = await self._container.read_item(item=item_id, partition_key=self._scope_key)
         except CosmosResourceNotFoundError:

@@ -76,8 +76,10 @@ az cosmosdb sql container create \
   --partition-key-path /scope_key --ttl 2592000
 ```
 
-Before its first write, the hosted provider reads the container settings once.
-It fails closed if the partition key is not `/scope_key`, or if `defaultTtl` is
+Before the first session read or write, the hosted provider reads the container
+settings once. The Responses host loads session state before dispatching the
+agent, so invalid container settings fail before model or tool execution. It
+fails closed if the partition key is not `/scope_key`, or if `defaultTtl` is
 missing, `null`, or `-1` (no default expiry). The sample does not change
 container settings; the operator owns them.
 

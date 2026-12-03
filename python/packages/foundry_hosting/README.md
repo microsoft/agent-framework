@@ -837,12 +837,14 @@ their last write; an invocation after expiry starts a fresh session.
 Existing stores retain their creation-time settings, and custom providers own their retention
 policies.
 
-When hosted, `AgentSessionStoreProvider` reuses resolved Foundry storage clients across requests instead of resolving
-the store on every read and write. These clients share one credential and one HTTP connection pool owned by the
-provider. Request identity is still read from each request. Local stores are opened per operation. Hosts close the
-default provider at shutdown; if you pass your own `AgentSessionStoreProvider`, call `await provider.aclose()` when
-you no longer need it. Closing cancels store resolutions that are still in flight, and later operations open and
-close a store per operation.
+When hosted, `AgentSessionStoreProvider` reuses up to 256 resolved Foundry storage clients across requests instead
+of resolving the store on every read and write. These clients share one credential and one HTTP connection pool
+owned by the provider. Request identity is still read from each request. Additional scopes beyond the retained
+cache limit and local stores use a store per operation. This bounds retained cache entries, not total concurrent
+operations. The provider cache is bound to the event loop where it is first used; close a caller-owned provider
+on that same loop. Hosts close their default provider at shutdown; if you pass your own `AgentSessionStoreProvider`,
+call `await provider.aclose()` when you no longer need it. Closing cancels pending store resolutions, waits for
+active cached operations to finish, and later operations open and close a store per operation.
 
 Default hosted stores reject stale ETag and duplicate-create writes for
 overlapping turns instead of overwriting a newer MAF session. This does not
