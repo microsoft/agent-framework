@@ -206,7 +206,8 @@ public sealed class FileAgentSkillLoaderTests : IDisposable
         string skillDir = Path.Combine(this._testRoot, "ext-skill");
         string refsDir = Path.Combine(skillDir, "references");
         Directory.CreateDirectory(refsDir);
-        string skippedPath = Path.Combine(refsDir, skippedFile);
+        string safeSkippedFile = Path.GetFileName(skippedFile);
+        string skippedPath = Path.Combine(refsDir, safeSkippedFile);
         File.WriteAllText(skippedPath, "not a resource");
         File.WriteAllText(Path.Combine(refsDir, "data.json"), "{}");
         File.WriteAllText(
