@@ -308,7 +308,8 @@ public class ChatClientAgent_ChatOptionsMergingTests
     [InlineData("MockAgentSetting", "MockRequestSetting", "MockRequestSetting")]
     [InlineData("MockAgentSetting", null, "MockAgentSetting")]
     [InlineData(null, "MockRequestSetting", "MockRequestSetting")]
-    public async Task ChatOptionsMergingUsesRawRepresentationFactoryWithFallbackAsync(string? agentSetting, string? requestSetting, string expectedSetting)
+    [InlineData("MockAgentSetting", null, "MockAgentSetting", false)]
+    public async Task ChatOptionsMergingUsesRawRepresentationFactoryWithFallbackAsync(string? agentSetting, string? requestSetting, string expectedSetting, bool hasRequestFactory = true)
     {
         // Arrange
         var agentChatOptions = new ChatOptions
@@ -318,7 +319,7 @@ public class ChatClientAgent_ChatOptionsMergingTests
         };
         var requestChatOptions = new ChatOptions
         {
-            RawRepresentationFactory = _ => requestSetting
+            RawRepresentationFactory = hasRequestFactory ? _ => requestSetting : null
         };
 
         Mock<IChatClient> mockService = new();

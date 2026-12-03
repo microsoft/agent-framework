@@ -143,19 +143,31 @@ public sealed class FileAgentSkillLoaderTests : IDisposable
     }
 
     [Fact]
-    public async Task GetSkillsAsync_NameMismatchesDirectory_ExcludesSkillAsync()
+    public async Task GetSkillsAsync_NameMismatchesDirectory_LogsErrorAndExcludesSkillAsync()
     {
         // Arrange — directory name differs from the frontmatter name
         _ = this.CreateSkillDirectoryWithRawContent(
             "wrong-dir-name",
             "---\nname: actual-skill-name\ndescription: A skill\n---\nBody.");
-        var source = new AgentFileSkillsSource(this._testRoot, s_noOpExecutor);
+        var logger = new Mock<ILogger>();
+        logger.Setup(l => l.IsEnabled(LogLevel.Error)).Returns(true);
+        var loggerFactory = new Mock<ILoggerFactory>();
+        loggerFactory.Setup(f => f.CreateLogger(It.IsAny<string>())).Returns(logger.Object);
+        var source = new AgentFileSkillsSource(this._testRoot, s_noOpExecutor, loggerFactory: loggerFactory.Object);
 
         // Act
         var skills = await source.GetSkillsAsync(TestAgentSkillsSourceContextFactory.Create());
 
         // Assert
         Assert.Empty(skills);
+        logger.Verify(l => l.Log(
+            LogLevel.Error,
+            It.IsAny<EventId>(),
+            It.Is<It.IsAnyType>((state, _) => state.ToString()!.Contains(
+                "skill name 'actual-skill-name' does not match parent directory name 'wrong-dir-name'")),
+            It.IsAny<Exception?>(),
+            It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+            Times.Once());
     }
 
     [Fact]
@@ -185,19 +197,26 @@ public sealed class FileAgentSkillLoaderTests : IDisposable
         Assert.Contains(skill.GetTestResources()!, r => r.Name.Equals("assets/data.json", StringComparison.OrdinalIgnoreCase));
     }
 
-    [Fact]
-    public async Task GetSkillsAsync_FilesWithNonMatchingExtensions_NotDiscoveredAsync()
+    [Theory]
+    [InlineData("image.png", ".png")]
+    [InlineData("README", "(none)")]
+    public async Task GetSkillsAsync_FilesWithNonMatchingExtensions_LogAndNotDiscoveredAsync(string skippedFile, string loggedExtension)
     {
         // Arrange — create a file with an extension not in the default list inside a spec directory
         string skillDir = Path.Combine(this._testRoot, "ext-skill");
         string refsDir = Path.Combine(skillDir, "references");
         Directory.CreateDirectory(refsDir);
-        File.WriteAllText(Path.Combine(refsDir, "image.png"), "fake image");
+        string skippedPath = Path.Combine(refsDir, skippedFile);
+        File.WriteAllText(skippedPath, "not a resource");
         File.WriteAllText(Path.Combine(refsDir, "data.json"), "{}");
         File.WriteAllText(
             Path.Combine(skillDir, "SKILL.md"),
             "---\nname: ext-skill\ndescription: Extension test\n---\nBody.");
-        var source = new AgentFileSkillsSource(this._testRoot, s_noOpExecutor);
+        var logger = new Mock<ILogger>();
+        logger.Setup(l => l.IsEnabled(LogLevel.Debug)).Returns(true);
+        var loggerFactory = new Mock<ILoggerFactory>();
+        loggerFactory.Setup(f => f.CreateLogger(It.IsAny<string>())).Returns(logger.Object);
+        var source = new AgentFileSkillsSource(this._testRoot, s_noOpExecutor, loggerFactory: loggerFactory.Object);
 
         // Act
         var skills = await source.GetSkillsAsync(TestAgentSkillsSourceContextFactory.Create());
@@ -207,6 +226,14 @@ public sealed class FileAgentSkillLoaderTests : IDisposable
         var skill = skills[0];
         Assert.Single(skill.GetTestResources()!);
         Assert.Equal("references/data.json", skill.GetTestResources()![0].Name);
+        logger.Verify(l => l.Log(
+            LogLevel.Debug,
+            It.IsAny<EventId>(),
+            It.Is<It.IsAnyType>((state, _) => state.ToString()!.Contains(
+                $"Skipping file '{skippedPath}' in skill 'ext-skill': extension '{loggedExtension}'")),
+            It.IsAny<Exception?>(),
+            It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+            Times.Once());
     }
 
     [Fact]
