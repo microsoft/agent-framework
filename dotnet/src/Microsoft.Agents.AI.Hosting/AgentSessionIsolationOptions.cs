@@ -1,5 +1,8 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
+using Microsoft.Extensions.DependencyInjection;
+
 namespace Microsoft.Agents.AI.Hosting;
 
 /// <summary>
@@ -21,7 +24,7 @@ namespace Microsoft.Agents.AI.Hosting;
 /// </para>
 /// <para>
 /// Configure these options per session store with the <c>configureIsolation</c> callback of
-/// <see cref="HostedAgentBuilderExtensions.WithSessionStore(IHostedAgentBuilder, System.Func{System.IServiceProvider, string, AgentSessionStore}, Microsoft.Extensions.DependencyInjection.ServiceLifetime, System.Action{AgentSessionIsolationOptions})"/>
+/// <see cref="HostedAgentBuilderExtensions.WithSessionStore(IHostedAgentBuilder, Func{IServiceProvider, string, AgentSessionStore}, ServiceLifetime, Action{AgentSessionIsolationOptions})"/>
 /// or the related <c>With...SessionStore</c> methods. They apply only to the agent sessions of that store. They do not
 /// apply to Foundry hosting, or to the response, conversation, and task storage of the hosting protocols.
 /// </para>
@@ -59,7 +62,7 @@ public sealed class AgentSessionIsolationOptions
     /// </list>
     /// <para>
     /// If <see langword="false"/> (default), creating a session key for such a request throws an
-    /// <see cref="System.InvalidOperationException"/>. To fix this, register a provider (see
+    /// <see cref="InvalidOperationException"/>. To fix this, register a provider (see
     /// <see cref="AgentSessionIsolationOptions"/>) and make sure every caller is authenticated.
     /// </para>
     /// <para>
