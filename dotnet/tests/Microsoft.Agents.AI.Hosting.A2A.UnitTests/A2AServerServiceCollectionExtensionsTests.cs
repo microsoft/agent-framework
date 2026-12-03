@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using A2A;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Moq;
 using Moq.Protected;
 
@@ -58,6 +59,47 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         await using var provider = services.BuildServiceProvider();
         var server = provider.GetKeyedService<A2AServer>(AgentName);
         Assert.NotNull(server);
+    }
+
+    /// <summary>
+    /// Verifies that an agent registered through the host builder replies in the requested conversation
+    /// when the request contains an empty list of task references.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AddA2AServer_WithHostBuilder_UsesRequestedContextWithoutTaskAsync(bool registerByName)
+    {
+        // Arrange
+        const string AgentName = "host-builder-agent";
+        const string ContextId = "test-conversation";
+        HostApplicationBuilder builder = Host.CreateApplicationBuilder();
+        AIAgent agent = CreateAgentMockForRequests(AgentName).Object;
+        if (registerByName)
+        {
+            builder.Services.AddKeyedSingleton(AgentName, agent);
+            builder.AddA2AServer(AgentName);
+        }
+        else
+        {
+            builder.AddA2AServer(agent);
+        }
+
+        await using var provider = builder.Services.BuildServiceProvider();
+        var server = provider.GetRequiredKeyedService<A2AServer>(AgentName);
+        SendMessageRequest request = CreateTestSendMessageRequest();
+        request.Message.ContextId = ContextId;
+        request.Message.ReferenceTaskIds = [];
+
+        // Act
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        SendMessageResponse response = await server.SendMessageAsync(request, requestContext: null, cts.Token);
+
+        // Assert
+        Assert.Equal(SendMessageResponseCase.Message, response.PayloadCase);
+        Message message = Assert.IsType<Message>(response.Message);
+        Assert.Equal(ContextId, message.ContextId);
+        Assert.Equal("Test response", Assert.Single(message.Parts).Text);
     }
 
     /// <summary>

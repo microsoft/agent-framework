@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading;
@@ -449,6 +450,57 @@ public sealed class A2AAgentHandlerTests
         Assert.True(events.ArtifactUpdates.Count > 0);
         Assert.True(events.StatusUpdates.Count > 0);
         Assert.Empty(events.Messages);
+    }
+
+    /// <summary>
+    /// Verifies that a continuation without prior messages can report progress and remain in progress.
+    /// </summary>
+    [Theory]
+    [InlineData(true, "Still working")]
+    [InlineData(false, null)]
+    public async Task ExecuteAsync_OnContinuation_WithoutHistory_EmitsWorkingStatusAsync(bool nullHistory, string? progress)
+    {
+        // Arrange
+        const string TaskId = "task-1";
+        const string ContextId = "context-1";
+        AgentResponse response = new(progress is null ? [] : [new ChatMessage(ChatRole.Assistant, progress)])
+        {
+            ContinuationToken = CreateTestContinuationToken(),
+            ResponseId = "progress-response"
+        };
+        Mock<AIAgent> agent = CreateAgentMockWithResponse(response);
+        A2AAgentHandler handler = CreateHandler(agent, runMode: AgentRunMode.ReturnTask);
+
+        // Act
+        EventCollector events = await CollectEventsAsync(handler, new RequestContext
+        {
+            Message = new Message { MessageId = "continue", Role = Role.User, Parts = [] },
+            StreamingResponse = false,
+            TaskId = TaskId,
+            ContextId = ContextId,
+            Task = new AgentTask { Id = TaskId, ContextId = ContextId, History = nullHistory ? null : [] }
+        });
+
+        // Assert
+        agent.Protected().Verify("RunCoreAsync", Times.Once(),
+            ItExpr.Is<IEnumerable<ChatMessage>>(messages => !messages.Any()),
+            ItExpr.IsAny<AgentSession?>(), ItExpr.IsAny<AgentRunOptions?>(), ItExpr.IsAny<CancellationToken>());
+        Assert.Empty(events.Messages);
+        Assert.Empty(events.ArtifactUpdates);
+        TaskStatusUpdateEvent update = Assert.Single(events.StatusUpdates);
+        Assert.Equal(TaskState.Working, update.Status.State);
+        Assert.Equal(TaskId, update.TaskId);
+        Assert.Equal(ContextId, update.ContextId);
+        if (progress is null)
+        {
+            Assert.Null(update.Status.Message);
+        }
+        else
+        {
+            Message message = Assert.IsType<Message>(update.Status.Message);
+            Assert.Equal("progress-response", message.MessageId);
+            Assert.Equal(progress, Assert.Single(message.Parts).Text);
+        }
     }
 
     /// <summary>
