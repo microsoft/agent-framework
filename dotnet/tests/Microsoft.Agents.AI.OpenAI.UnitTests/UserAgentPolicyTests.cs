@@ -149,6 +149,42 @@ public sealed class UserAgentPolicyTests : IDisposable
     }
 
     /// <summary>
+    /// Reprocessing a header that already contains the framework identifier does not append another copy.
+    /// </summary>
+    [Fact]
+    public async Task AzureOpenAIBasePolicy_PreservesExistingFrameworkIdentifierAsync()
+    {
+        // Arrange
+        using var handler = new RecordingHandler();
+#pragma warning disable CA5399
+        using var httpClient = new HttpClient(handler, disposeHandler: false);
+#pragma warning restore CA5399
+        var pipeline = ClientPipeline.Create(
+            new ClientPipelineOptions { Transport = new HttpClientPipelineTransport(httpClient) },
+            perCallPolicies: [OpenAIUserAgentPolicies.Registration.BaseUserAgentPolicy],
+            perTryPolicies: default,
+            beforeTransportPolicies: default);
+        var endpoint = new Uri("https://resource.openai.azure.com/openai/v1/");
+        using PipelineMessage first = pipeline.CreateMessage();
+        first.Request.Method = "GET";
+        first.Request.Uri = endpoint;
+        await pipeline.SendAsync(first);
+        string generated = Assert.IsType<string>(Assert.Single(handler.UserAgents));
+        Assert.StartsWith("agent-framework-dotnet/", generated);
+        string original = $"sample-app/1.0 {generated}";
+        using PipelineMessage second = pipeline.CreateMessage();
+        second.Request.Method = "GET";
+        second.Request.Uri = endpoint;
+        second.Request.Headers.Set("User-Agent", original);
+
+        // Act
+        await pipeline.SendAsync(second);
+
+        // Assert
+        Assert.Equal(new[] { generated, original }, handler.UserAgents);
+    }
+
+    /// <summary>
     /// A stale feature-only header is removed when no current feature token exists.
     /// </summary>
     [Fact]
