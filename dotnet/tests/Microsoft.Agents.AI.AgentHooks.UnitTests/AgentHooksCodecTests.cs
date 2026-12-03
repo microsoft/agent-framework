@@ -430,6 +430,41 @@ public class AgentHooksCodecTests
     }
 
     [Fact]
+    public void ToolResultCodecProjectsMultipleContentsInOrder()
+    {
+        // Arrange
+        List<AIContent> original =
+        [
+            new TextContent("first"),
+            new FunctionResultContent("call-1", JsonNode.Parse("""{"count":2}""")),
+            new TextContent("last"),
+        ];
+
+        // Act
+        var projected = ToolResultCodec.ToWire(original);
+
+        // Assert
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""["first",{"count":2},"last"]"""), projected));
+    }
+
+    [Fact]
+    public void ToolResultCodecWritesBackTextWithoutChangingTheNativeShape()
+    {
+        // Arrange
+        var originalContent = new TextContent("raw");
+        var after = JsonValue.Create("updated");
+
+        // Act
+        var stringResult = ToolResultCodec.WriteBack("raw", ToolResultCodec.ToWire("raw"), after);
+        var contentResult = ToolResultCodec.WriteBack(originalContent, ToolResultCodec.ToWire(originalContent), after);
+
+        // Assert
+        Assert.Equal("updated", Assert.IsType<string>(stringResult));
+        Assert.Equal("updated", Assert.IsType<TextContent>(contentResult).Text);
+        Assert.Equal("raw", originalContent.Text);
+    }
+
+    [Fact]
     public void OutputCodecUntouchedTargetIsANoOp()
     {
         // Arrange

@@ -8,6 +8,7 @@
     <InterceptorsNamespaces>$(InterceptorsNamespaces);Microsoft.AspNetCore.Http.Generated</InterceptorsNamespaces>
     <EnableRequestDelegateGenerator>true</EnableRequestDelegateGenerator>
     <InjectSharedHostedAgents>true</InjectSharedHostedAgents>
+    <InjectSharedSessionIsolation>true</InjectSharedSessionIsolation>
   </PropertyGroup>
 
   <Import Project="$(RepoRoot)/dotnet/nuget/nuget-package.props" />
