@@ -380,6 +380,36 @@ public sealed class Mem0ProviderTests : IDisposable
     }
 
     [Fact]
+    public async Task SearchAndClear_UseSeparateScopesWhenSearchScopeIsClonedAsync()
+    {
+        // Arrange
+        this._handler.EnqueueJsonResponse("[]");
+        this._handler.EnqueueEmptyOk();
+        var storageScope = new Mem0ProviderScope { ApplicationId = "app", AgentId = "agent", ThreadId = "current-thread", UserId = "user" };
+        var searchScope = new Mem0ProviderScope(storageScope) { ThreadId = "other-thread" };
+        var session = new TestAgentSession();
+        var provider = new Mem0Provider(this._httpClient, _ => new Mem0Provider.State(storageScope, searchScope));
+        var context = new AIContextProvider.InvokingContext(s_mockAgent, session, new AIContext { Messages = [new(ChatRole.User, "Find earlier notes")] });
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        // Act
+        await provider.InvokingAsync(context, cancellationToken);
+        await provider.ClearStoredMemoriesAsync(session, cancellationToken);
+
+        // Assert
+        var search = Assert.Single(this._handler.Requests, request => request.RequestMessage.Method == HttpMethod.Post);
+        using var searchBody = JsonDocument.Parse(search.RequestBody);
+        Assert.Equal("app", searchBody.RootElement.GetProperty("app_id").GetString());
+        Assert.Equal("agent", searchBody.RootElement.GetProperty("agent_id").GetString());
+        Assert.Equal("other-thread", searchBody.RootElement.GetProperty("run_id").GetString());
+        Assert.Equal("user", searchBody.RootElement.GetProperty("user_id").GetString());
+
+        var delete = Assert.Single(this._handler.Requests, request => request.RequestMessage.Method == HttpMethod.Delete);
+        Assert.NotNull(delete.RequestMessage.RequestUri);
+        Assert.Equal("?app_id=app&agent_id=agent&run_id=current-thread&user_id=user", delete.RequestMessage.RequestUri.Query);
+    }
+
+    [Fact]
     public async Task InvokingAsync_ShouldNotThrow_WhenSearchFailsAsync()
     {
         // Arrange
