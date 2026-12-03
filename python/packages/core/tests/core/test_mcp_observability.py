@@ -620,6 +620,7 @@ async def test_discovered_mcp_function_emits_server_identity_on_execute_tool_spa
     tool.load_prompts_flag = False
     tool.session.list_tools = AsyncMock(return_value=_make_tool_list_result())  # type: ignore[method-assign, union-attr]  # ty: ignore[invalid-assignment]
     tool.session.call_tool = AsyncMock(return_value=_make_call_tool_result("ok"))  # type: ignore[method-assign, union-attr]  # ty: ignore[invalid-assignment]
+    tool._bind_session_headers({})
 
     await tool.load_tools()
     function = next(func for func in tool.functions if func.name == "get-weather")
