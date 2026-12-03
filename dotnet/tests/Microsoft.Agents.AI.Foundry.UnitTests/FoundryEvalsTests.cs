@@ -457,6 +457,36 @@ public sealed class FoundryEvalsTests
     }
 
     [Fact]
+    public void ParseRubricScores_UnusableNestedScores_FallsBackToTopLevelScores()
+    {
+        // Arrange
+        using var sample = JsonDocument.Parse("""
+            {
+                "properties": {
+                    "dimension_scores": {"id":"not-an-array"},
+                    "rubric_scores": [{"id":false,"applicable":true,"weight":1}]
+                },
+                "dimension_scores": [
+                    {"id": 17, "score": 3.75, "applicable": true, "weight": 2, "reason": "Good answer"},
+                    {"id": "", "score": 5, "applicable": true, "weight": 1}
+                ]
+            }
+            """);
+
+        // Act
+        var result = FoundryEvals.ParseRubricScores(sample.RootElement);
+
+        // Assert
+        Assert.NotNull(result);
+        var score = Assert.Single(result);
+        Assert.Equal("17", score.Id);
+        Assert.Equal(3, score.Score);
+        Assert.Equal(2, score.Weight);
+        Assert.True(score.Applicable);
+        Assert.Equal("Good answer", score.Reason);
+    }
+
+    [Fact]
     public void ParseRubricScores_NonApplicableDimension_KeepsNullScoreWhenMissing()
     {
         // Non-applicable dimensions can legitimately omit score (or set it to null).
