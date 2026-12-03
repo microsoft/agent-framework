@@ -751,6 +751,38 @@ public sealed class MicrosoftCopilotAgentTests
         Assert.Equal(hasUsageData ? 150L : 0L, usage.Details.TotalTokenCount);
     }
 
+    /// <summary>
+    /// Verifies that optional cost and timing data are carried alongside cache usage.
+    /// </summary>
+    [Fact]
+    public void ConvertToAgentResponseUpdate_AssistantUsageEvent_PreservesAdditionalUsageCounts()
+    {
+        // Arrange
+        var agent = new MicrosoftCopilotAgent(CreateCopilotClient(), ownsClient: false, tools: null);
+        var usageEvent = new AssistantUsageEvent
+        {
+            Data = new AssistantUsageData
+            {
+                Model = "test-model",
+                CacheWriteTokens = 8,
+                Cost = 3,
+                Duration = TimeSpan.FromMilliseconds(1250),
+            },
+        };
+
+        // Act
+        var result = GetResponseProjector<AssistantUsageEvent>(agent)(usageEvent);
+
+        // Assert
+        var usage = Assert.IsType<UsageContent>(Assert.Single(result.Contents));
+        var counts = usage.Details.AdditionalCounts;
+        Assert.NotNull(counts);
+        Assert.Equal(8L, counts[nameof(AssistantUsageData.CacheWriteTokens)]);
+        Assert.Equal(3L, counts[nameof(AssistantUsageData.Cost)]);
+        Assert.Equal(1250L, counts[nameof(AssistantUsageData.Duration)]);
+        Assert.Same(usageEvent, usage.RawRepresentation);
+    }
+
     private static Func<TEvent, AgentResponseUpdate> GetResponseProjector<TEvent>(MicrosoftCopilotAgent agent)
         where TEvent : SessionEvent =>
         typeof(MicrosoftCopilotAgent)
