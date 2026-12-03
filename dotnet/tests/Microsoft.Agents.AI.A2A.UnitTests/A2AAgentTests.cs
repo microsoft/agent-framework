@@ -2305,6 +2305,62 @@ public sealed class A2AAgentTests : IDisposable
         await Assert.ThrowsAsync<InvalidOperationException>(async () => await this._agent.RunStreamingAsync(inputMessages, invalidSession).ToListAsync());
     }
 
+    /// <summary>
+    /// Verifies that an unrelated session type cannot be persisted as an A2A session.
+    /// </summary>
+    [Fact]
+    public async Task SerializeSessionAsync_WithIncompatibleSession_ThrowsAsync()
+    {
+        // Arrange
+        var session = new CustomAgentSession();
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            async () => await this._agent.SerializeSessionAsync(session));
+
+        // Assert
+        Assert.Contains(nameof(CustomAgentSession), exception.Message, StringComparison.Ordinal);
+        Assert.Contains(nameof(A2AAgentSession), exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Verifies that a missing stream payload does not mark a partially received conversation as complete.
+    /// </summary>
+    [Fact]
+    public async Task RunStreamingAsync_WithMissingPayloadAfterUpdate_ThrowsWithoutUpdatingSessionAsync()
+    {
+        // Arrange
+        var client = new Mock<IA2AClient>(MockBehavior.Strict);
+        var message = new Message
+        {
+            MessageId = "message-1",
+            ContextId = "conversation-1",
+            Role = Role.Agent,
+            Parts = [Part.FromText("first update")],
+        };
+        client.Setup(c => c.SendStreamingMessageAsync(It.IsAny<SendMessageRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(new StreamResponse[] { new() { Message = message }, new() }.ToAsyncEnumerable());
+        var agent = new A2AAgent(client.Object);
+        var session = Assert.IsType<A2AAgentSession>(await agent.CreateSessionAsync());
+        var updates = new List<AgentResponseUpdate>();
+
+        // Act
+        var exception = await Assert.ThrowsAsync<NotSupportedException>(async () =>
+        {
+            await foreach (var update in agent.RunStreamingAsync("Hello", session))
+            {
+                updates.Add(update);
+            }
+        });
+
+        // Assert
+        Assert.Contains("missing payload", exception.Message, StringComparison.Ordinal);
+        var partialUpdate = Assert.Single(updates);
+        Assert.Equal("message-1", partialUpdate.MessageId);
+        Assert.Equal("first update", partialUpdate.Text);
+        Assert.Null(session.ContextId);
+    }
+
     #region GetService Method Tests
 
     /// <summary>
