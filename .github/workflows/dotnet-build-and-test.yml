@@ -512,7 +512,8 @@ jobs:
   # Advisory only; do not add this job to the required dotnet-build-and-test-check.
   dotnet-change-coverage:
     needs: [paths-filter, dotnet-test]
-    if: github.event_name == 'pull_request' && needs.paths-filter.outputs.dotnetChanges == 'true'
+    # dotnet-test can fail its coverage gate after uploading a usable report.
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.paths-filter.outputs.dotnetChanges == 'true' }}
     runs-on: ubuntu-latest
     continue-on-error: true
     permissions:
