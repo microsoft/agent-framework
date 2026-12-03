@@ -73,6 +73,57 @@ public sealed class OpenAIChatCompletionsSerializationTests : ConformanceTestBas
             });
     }
 
+    /// <summary>Image URLs keep their original address and convey a media type to the receiving agent.</summary>
+    [Theory]
+    [InlineData("map.PNG", "image/png")]
+    [InlineData("map.JPG", "image/jpeg")]
+    [InlineData("map.JPEG", "image/jpeg")]
+    [InlineData("map.GIF", "image/gif")]
+    [InlineData("map.BMP", "image/bmp")]
+    [InlineData("map", "image/*")]
+    public void MultipartImage_MapsMediaTypeFromUrl(string file, string expectedMediaType)
+    {
+        // Arrange
+        string url = $"https://example.com/{file}";
+        string json = $$$"""{"role":"user","content":[{"type":"image_url","image_url":{"url":"{{{url}}}"}}]}""";
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.ChatCompletionRequestMessage;
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+
+        // Act
+        var message = request.ToChatMessage();
+
+        // Assert
+        var image = Assert.IsType<UriContent>(Assert.Single(message.Contents));
+        Assert.Equal(new Uri(url), image.Uri);
+        Assert.Equal(expectedMediaType, image.MediaType);
+    }
+
+    /// <summary>Audio format hints are normalized without changing the original bytes.</summary>
+    [Theory]
+    [InlineData("MP3", "audio/mpeg")]
+    [InlineData("OPUS", "audio/opus")]
+    [InlineData("AAC", "audio/aac")]
+    [InlineData("FLAC", "audio/flac")]
+    [InlineData("PCM16", "audio/pcm")]
+    [InlineData("other", "audio/*")]
+    public void MultipartAudio_NormalizesFormatWithoutChangingData(string format, string expectedMediaType)
+    {
+        // Arrange
+        string json = $$$"""{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"data:;base64,AQI=","format":"{{{format}}}"}}]}""";
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.ChatCompletionRequestMessage;
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+
+        // Act
+        var message = request.ToChatMessage();
+
+        // Assert
+        var audio = Assert.IsType<DataContent>(Assert.Single(message.Contents));
+        Assert.Equal(expectedMediaType, audio.MediaType);
+        Assert.Equal(new byte[] { 1, 2 }, audio.Data.ToArray());
+    }
+
     /// <summary>Verifies output choices preserve media and citations while omitting internal tool results.</summary>
     [Fact]
     public void ToChatCompletion_MapsAttachmentsAndExpandsCitationRegions()
@@ -199,6 +250,62 @@ public sealed class OpenAIChatCompletionsSerializationTests : ConformanceTestBas
     }
 
     #region Request Deserialization Tests
+
+    /// <summary>Request mapping preserves function schemas and custom tool format data in tool order.</summary>
+    [Fact]
+    public void ToRequestInfo_ProjectsFunctionAndCustomToolDeclarations()
+    {
+        // Arrange
+        const string Tools = """
+            [
+              {"type":"function","function":{"name":"lookup_weather","description":"Look up a forecast",
+                "parameters":{"type":"object","properties":{"city":{"type":"string"}}}}},
+              {"type":"function","function":{"name":"current_temperature"}},
+              {"type":"custom","custom":{"name":"draw_chart","description":"Draw a plot",
+                "format":{"type":"grammar","syntax":"lark","definition":"start: \"bar\""}}},
+              {"type":"custom","custom":{"name":"add_note"}}
+            ]
+            """;
+        string json = CreateRequestJson("tools", Tools);
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion;
+
+        // Act
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+        var mapped = request.ToRequestInfo();
+
+        // Assert
+        Assert.NotNull(mapped.Tools);
+        Assert.Collection(mapped.Tools,
+            tool =>
+            {
+                var function = Assert.IsType<AIFunctionDeclaration>(tool, exactMatch: false);
+                Assert.Equal("lookup_weather", function.Name);
+                Assert.Equal("Look up a forecast", function.Description);
+                Assert.Equal("string", function.JsonSchema.GetProperty("properties").GetProperty("city").GetProperty("type").GetString());
+            },
+            tool =>
+            {
+                var function = Assert.IsType<AIFunctionDeclaration>(tool, exactMatch: false);
+                Assert.Equal("current_temperature", function.Name);
+                Assert.False(function.JsonSchema.TryGetProperty("properties", out _));
+            },
+            tool =>
+            {
+                var custom = Assert.IsType<CustomAITool>(tool);
+                Assert.Equal("draw_chart", custom.Name);
+                Assert.Equal("Draw a plot", custom.Description);
+                Assert.Equal("lark", Assert.IsType<JsonElement>(custom.AdditionalProperties["syntax"]).GetString());
+                Assert.Equal("start: \"bar\"", Assert.IsType<JsonElement>(custom.AdditionalProperties["definition"]).GetString());
+            },
+            tool =>
+            {
+                var custom = Assert.IsType<CustomAITool>(tool);
+                Assert.Equal("add_note", custom.Name);
+                Assert.Empty(custom.Description);
+                Assert.Empty(custom.AdditionalProperties);
+            });
+    }
 
     /// <summary>Verifies tool selections retain their wire shape and reach the request mapping callback.</summary>
     [Theory]
