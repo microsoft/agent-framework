@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Dynamic;
 using System.Linq;
+using System.Text.Json.Nodes;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
 using Microsoft.Agents.ObjectModel;
 using Microsoft.PowerFx.Types;
@@ -28,6 +29,54 @@ public class FormulaValueExtensionsTests
         Assert.Collection(json,
             row => Assert.Equal(2147483648L, row!["Value"]!.GetValue<decimal>()),
             row => Assert.Equal(-2147483649L, row!["Value"]!.GetValue<decimal>()));
+    }
+
+    /// <summary>Typed arrays retain their values and order when emitted as workflow JSON.</summary>
+    [Theory]
+    [InlineData(new[] { "red", "blue" }, """[{"Value":"red"},{"Value":"blue"}]""")]
+    [InlineData(new[] { false, true }, """[{"Value":false},{"Value":true}]""")]
+    [InlineData(new[] { -5, 23 }, """[{"Value":-5},{"Value":23}]""")]
+    [InlineData(new[] { 1.5f, -2.25f }, """[{"Value":1.5},{"Value":-2.25}]""")]
+    public void TypedArraysSerializeAsOrderedSingleColumnRows(object values, string expectedJson)
+    {
+        // Arrange
+        var expected = JsonNode.Parse(expectedJson);
+
+        // Act
+        var table = Assert.IsType<TableValue>(values.ToFormula(), exactMatch: false);
+        var actual = table.ToJson();
+
+        // Assert
+        Assert.True(JsonNode.DeepEquals(expected, actual), $"Unexpected table JSON: {actual}");
+    }
+
+    /// <summary>Nested workflow state retains scalar and table values after an object-model round trip.</summary>
+    [Fact]
+    public void NestedWorkflowStateRoundTripPreservesDatesAndDurations()
+    {
+        // Arrange
+        var source = new Dictionary<string, object?>
+        {
+            ["schedule"] = new Dictionary<string, object?>
+            {
+                ["date"] = new DateTime(2026, 6, 15, 0, 0, 0, DateTimeKind.Utc),
+                ["updated"] = new DateTime(2026, 6, 15, 9, 30, 0, DateTimeKind.Utc),
+                ["durations"] = new[] { TimeSpan.FromMinutes(15), TimeSpan.FromHours(2) },
+            },
+        };
+
+        // Act
+        var restored = Assert.IsType<RecordValue>(source.ToFormula().ToDataValue().ToFormula(), exactMatch: false);
+
+        // Assert
+        var schedule = Assert.IsType<RecordValue>(restored.GetField("schedule"), exactMatch: false);
+        var date = Assert.IsType<DateValue>(schedule.GetField("date"));
+        Assert.Equal(new DateTime(2026, 6, 15), date.GetConvertedValue(TimeZoneInfo.Utc));
+        var updated = Assert.IsType<DateTimeValue>(schedule.GetField("updated"));
+        Assert.Equal(new DateTime(2026, 6, 15, 9, 30, 0, DateTimeKind.Utc), updated.GetConvertedValue(TimeZoneInfo.Utc));
+        var durations = Assert.IsType<TableValue>(schedule.GetField("durations"), exactMatch: false);
+        Assert.Equal([TimeSpan.FromMinutes(15), TimeSpan.FromHours(2)],
+            durations.Rows.Select(row => Assert.IsType<TimeValue>(row.Value.GetField("Value")).Value));
     }
 
     /// <summary>
