@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using Microsoft.Agents.AI.Hosting.OpenAI.ChatCompletions.Converters;
 using Microsoft.Agents.AI.Hosting.OpenAI.ChatCompletions.Models;
 using Microsoft.Agents.AI.Hosting.OpenAI.Tests;
 using Microsoft.Extensions.AI;
@@ -18,7 +19,293 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI.UnitTests;
 /// </summary>
 public sealed class OpenAIChatCompletionsSerializationTests : ConformanceTestBase
 {
+    /// <summary>Verifies multipart requests retain their wire representation and map each supported attachment.</summary>
+    [Fact]
+    public void MultipartMessage_RoundTrip_PreservesAttachmentKindsAndOrder()
+    {
+        // Arrange
+        const string Json = """
+            {"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"https://example.com/diagram.WEBP"}},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AQI="}},
+                {"type":"input_audio","input_audio":{"data":"data:;base64,AQI=","format":"WAV"}},
+                {"type":"file","file":{"file_id":"file_notes"}},
+                {"type":"file","file":{"file_data":"data:;base64,AQI=","filename":"notes.txt"}}
+            ]}
+            """;
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.ChatCompletionRequestMessage;
+        using var expected = JsonDocument.Parse(Json);
+
+        // Act
+        var request = JsonSerializer.Deserialize(Json, typeInfo);
+        Assert.NotNull(request);
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(request, typeInfo));
+        ChatMessage message = request.ToChatMessage();
+
+        // Assert
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, serialized.RootElement));
+        Assert.Collection(message.Contents,
+            content =>
+            {
+                var image = Assert.IsType<UriContent>(content);
+                Assert.Equal(new Uri("https://example.com/diagram.WEBP"), image.Uri);
+                Assert.Equal("image/webp", image.MediaType);
+            },
+            content =>
+            {
+                var image = Assert.IsType<DataContent>(content);
+                Assert.Equal("image/*", image.MediaType);
+                Assert.Equal("AQI=", image.Base64Data.ToString());
+            },
+            content =>
+            {
+                var audio = Assert.IsType<DataContent>(content);
+                Assert.Equal("audio/wav", audio.MediaType);
+                Assert.Equal("AQI=", audio.Base64Data.ToString());
+            },
+            content => Assert.Equal("file_notes", Assert.IsType<HostedFileContent>(content).FileId),
+            content =>
+            {
+                var file = Assert.IsType<DataContent>(content);
+                Assert.Equal("application/octet-stream", file.MediaType);
+                Assert.Equal("notes.txt", file.Name);
+                Assert.Equal("AQI=", file.Base64Data.ToString());
+            });
+    }
+
+    /// <summary>Verifies output choices preserve media and citations while omitting internal tool results.</summary>
+    [Fact]
+    public void ToChatCompletion_MapsAttachmentsAndExpandsCitationRegions()
+    {
+        // Arrange
+        var source = new Uri("https://example.com/source");
+        var text = new TextContent("One and two")
+        {
+            Annotations =
+            [
+                new CitationAnnotation
+                {
+                    Title = "Source",
+                    Url = source,
+                    AnnotatedRegions =
+                    [
+                        new TextSpanAnnotatedRegion { StartIndex = 0, EndIndex = 3 },
+                        new TextSpanAnnotatedRegion { StartIndex = 8, EndIndex = 11 },
+                        new TextSpanAnnotatedRegion { StartIndex = 4 }
+                    ]
+                },
+                new CitationAnnotation { Title = "General reference", Url = source }
+            ]
+        };
+        var response = new AgentResponse(new ChatMessage(ChatRole.Assistant,
+        [
+            text,
+            new FunctionResultContent("call_notes", "internal result"),
+            new DataContent(new byte[] { 1, 2 }, "image/png"),
+            new UriContent(source, "image/png"),
+            new DataContent(new byte[] { 1, 2 }, "audio/wav") { Name = "audio_intro" },
+            new DataContent(new byte[] { 1, 2 }, "application/octet-stream"),
+            new HostedFileContent("file_notes")
+        ]))
+        {
+            CreatedAt = DateTimeOffset.FromUnixTimeSeconds(1700000000),
+            FinishReason = ChatFinishReason.Length,
+            Usage = new UsageDetails
+            {
+                InputTokenCount = 8,
+                OutputTokenCount = 4,
+                TotalTokenCount = 12,
+                AdditionalCounts = new() { ["InputTokenDetails.CachedTokenCount"] = 2 }
+            }
+        };
+        var request = new CreateChatCompletion { Model = "test-model", Messages = [], ServiceTier = "flex" };
+
+        // Act
+        var completion = ChatCompletionsAgentResponseExtensions.ToChatCompletion(response, request);
+
+        // Assert
+        Assert.Equal(1700000000, completion.Created);
+        Assert.Equal("test-model", completion.Model);
+        Assert.Equal("flex", completion.ServiceTier);
+        Assert.NotNull(completion.Usage);
+        Assert.Equal(8, completion.Usage.PromptTokens);
+        Assert.Equal(4, completion.Usage.CompletionTokens);
+        Assert.Equal(12, completion.Usage.TotalTokens);
+        Assert.Equal(2, completion.Usage.PromptTokensDetails.CachedTokens);
+        Assert.Equal(0, completion.Usage.CompletionTokensDetails.ReasoningTokens);
+        Assert.Equal([0, 1, 2, 3, 4, 5], completion.Choices.Select(choice => choice.Index));
+        Assert.All(completion.Choices, choice =>
+        {
+            Assert.Equal("assistant", choice.Message.Role);
+            Assert.Equal("length", choice.FinishReason);
+        });
+        Assert.Collection(completion.Choices.Select(choice => choice.Message),
+            message =>
+            {
+                Assert.Equal("One and two", message.Content);
+                Assert.NotNull(message.Annotations);
+                Assert.Equal(
+                    [("Source", source.AbsoluteUri, 0, 3),
+                     ("Source", source.AbsoluteUri, 8, 11),
+                     ("General reference", source.AbsoluteUri, null, null)],
+                    message.Annotations.Select(annotation =>
+                    {
+                        var citation = Assert.IsType<AnnotationUrlCitation>(annotation.AnnotationUrlCitation);
+                        return (citation.Title, citation.Url, citation.StartIndex, citation.EndIndex);
+                    }));
+            },
+            message => Assert.Equal("AQI=", message.Content),
+            message => Assert.Equal(source.AbsoluteUri, message.Content),
+            message =>
+            {
+                Assert.NotNull(message.Audio);
+                Assert.Equal("audio_intro", message.Audio.Id);
+                Assert.Equal("AQI=", message.Audio.Data);
+            },
+            message => Assert.Equal("AQI=", message.Content),
+            message => Assert.Equal("file_notes", message.Content));
+    }
+
     #region Request Deserialization Tests
+
+    /// <summary>Verifies tool selections retain their wire shape and reach the request mapping callback.</summary>
+    [Theory]
+    [InlineData("\"auto\"", "auto")]
+    [InlineData("\"none\"", "none")]
+    [InlineData("\"required\"", "required")]
+    [InlineData("""{"type":"function","function":{"name":"lookup_weather"}}""", "required", "lookup_weather")]
+    [InlineData("""{"type":"custom","custom":{"name":"draw_chart"}}""", "required", "draw_chart")]
+    [InlineData("""{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"lookup_weather"}}]}}""", "auto")]
+    [InlineData("""{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"function","function":{"name":"lookup_weather"}}]}}""", "required")]
+    public void ToolChoice_RoundTrip_PreservesSelection(string toolChoiceJson, string mode, string? toolName = null)
+    {
+        // Arrange
+        string json = CreateRequestJson("tool_choice", toolChoiceJson);
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion;
+        using var expected = JsonDocument.Parse(toolChoiceJson);
+        ChatToolMode expectedMode = mode switch
+        {
+            "auto" => ChatToolMode.Auto,
+            "none" => ChatToolMode.None,
+            _ when toolName is not null => ChatToolMode.RequireSpecific(toolName),
+            _ => ChatToolMode.RequireAny,
+        };
+
+        // Act
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(request, typeInfo));
+
+        // Assert
+        Assert.Equal(expectedMode, request.ToRequestInfo().ToolChoice);
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, serialized.RootElement.GetProperty("tool_choice")));
+    }
+
+    /// <summary>Verifies unsupported or incomplete tool choices fail at the request boundary.</summary>
+    [Theory]
+    [InlineData("""{"function":{"name":"lookup_weather"}}""", "'type' property")]
+    [InlineData("""{"type":"unknown"}""", "Unknown tool choice type")]
+    [InlineData("[]", "Unexpected token type")]
+    public void ToolChoice_Deserialize_RejectsInvalidShape(string toolChoiceJson, string expectedMessage)
+    {
+        // Arrange
+        string json = CreateRequestJson("tool_choice", toolChoiceJson);
+
+        // Act
+        var exception = Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(json, ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion));
+
+        // Assert
+        Assert.Contains(expectedMessage, exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Verifies stop sequences are forwarded in order and null leaves the default unset.</summary>
+    [Theory]
+    [InlineData("null", null)]
+    [InlineData("\"END\"", new[] { "END" })]
+    [InlineData("""["END","[DONE]","\n\n","---"]""", new[] { "END", "[DONE]", "\n\n", "---" })]
+    public void StopSequences_Deserialize_PreservesOrder(string stopJson, string[]? expectedStops)
+    {
+        // Arrange
+        string json = CreateRequestJson("stop", stopJson);
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion;
+
+        // Act
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+        var actualStops = request.ToRequestInfo().StopSequences;
+
+        // Assert
+        Assert.Equal(expectedStops, actualStops);
+    }
+
+    /// <summary>Verifies the single-stop form remains a JSON string when serialized.</summary>
+    [Fact]
+    public void StopSequences_RoundTrip_PreservesStringShape()
+    {
+        // Arrange
+        string json = CreateRequestJson("stop", "\"END\"");
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion;
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+
+        // Act
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(request, typeInfo));
+
+        // Assert
+        Assert.Equal("END", serialized.RootElement.GetProperty("stop").GetString());
+    }
+
+    /// <summary>Verifies malformed stop sequence shapes are rejected.</summary>
+    [Theory]
+    [InlineData("42")]
+    [InlineData("""["END",42]""")]
+    public void StopSequences_Deserialize_RejectsNonStringValues(string stopJson)
+    {
+        // Arrange
+        string json = CreateRequestJson("stop", stopJson);
+
+        // Act and assert
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(json, ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion));
+    }
+
+    /// <summary>Verifies the API limit of four stop sequences is enforced.</summary>
+    [Fact]
+    public void StopSequences_Deserialize_RejectsMoreThanFourStops()
+    {
+        // Arrange
+        string json = CreateRequestJson("stop", """["A","B","C","D","E"]""");
+
+        // Act and assert
+        Assert.Throws<ArgumentException>(() => JsonSerializer.Deserialize(json, ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion));
+    }
+
+    /// <summary>Verifies structured-output options retain their selected wire format.</summary>
+    [Theory]
+    [InlineData("""{"type":"text"}""", typeof(ChatResponseFormatText))]
+    [InlineData("""{"type":"json_object"}""", typeof(ChatResponseFormatJson))]
+    [InlineData("""{"type":"json_schema","json_schema":{"name":"forecast","description":"The weather forecast","strict":true,"schema":{"type":"object","properties":{"forecast":{"type":"string"}},"required":["forecast"],"additionalProperties":false}}}""", typeof(ChatResponseFormatJson), "forecast")]
+    public void ResponseFormat_RoundTrip_PreservesSelectedFormat(string formatJson, Type expectedFormatType, string? schemaName = null)
+    {
+        // Arrange
+        string json = CreateRequestJson("response_format", formatJson);
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion;
+        using var expected = JsonDocument.Parse(formatJson);
+
+        // Act
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(request, typeInfo));
+
+        // Assert
+        var format = request.ToRequestInfo().ResponseFormat;
+        Assert.IsType(expectedFormatType, format);
+        if (format is ChatResponseFormatJson jsonFormat)
+        {
+            Assert.Equal(schemaName, jsonFormat.SchemaName);
+        }
+
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, serialized.RootElement.GetProperty("response_format")));
+    }
 
     [Fact]
     public void Deserialize_BasicRequest_Success()
@@ -591,6 +878,9 @@ public sealed class OpenAIChatCompletionsSerializationTests : ConformanceTestBas
 
         return chunks;
     }
+
+    private static string CreateRequestJson(string property, string valueJson) =>
+        $$"""{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Show the forecast"}],"{{property}}":{{valueJson}}}""";
 
     #endregion
 }

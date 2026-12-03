@@ -196,6 +196,40 @@ public class InputConverterTests
     }
 
     [Fact]
+    public void ConvertOutputItemsToMessages_DeveloperMessageWithAttachments_PreservesRoleAndContentOrder()
+    {
+        // Arrange
+        var imageUri = new Uri("https://example.com/chart.png");
+        const string FileData = "data:application/pdf;base64,JVBERg==";
+        var outputMessage = new OutputItemMessage(
+            id: "out_attachments",
+            role: MessageRole.Developer,
+            content:
+            [
+                new MessageContentInputTextContent("Review these attachments."),
+                new MessageContentInputImageContent(ImageDetail.Auto) { ImageUrl = imageUri },
+                new MessageContentInputFileContent { FileData = FileData, Filename = "report.pdf" },
+            ],
+            status: MessageStatus.Completed);
+
+        // Act
+        var message = Assert.Single(InputConverter.ConvertOutputItemsToMessages([outputMessage]));
+
+        // Assert
+        Assert.Equal(new ChatRole("developer"), message.Role);
+        Assert.Collection(
+            message.Contents,
+            content => Assert.Equal("Review these attachments.", Assert.IsType<MeaiTextContent>(content).Text),
+            content => Assert.Equal(imageUri, Assert.IsType<UriContent>(content).Uri),
+            content =>
+            {
+                var file = Assert.IsType<DataContent>(content);
+                Assert.Equal("%PDF"u8.ToArray(), file.Data.ToArray());
+                Assert.Equal("report.pdf", file.AdditionalProperties!["filename"]);
+            });
+    }
+
+    [Fact]
     public void ConvertOutputItemsToMessages_FunctionToolCall_ReturnsAssistantMessage()
     {
         var funcCall = new OutputItemFunctionToolCall(
@@ -249,6 +283,26 @@ public class InputConverterTests
         Assert.Equal("[{\"id\":1}]", result.Result as string);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("First line\nSecond line")]
+    public void ConvertOutputItemsToMessages_FunctionToolCallOutput_PreservesLegacyLiteralText(string payload)
+    {
+        // Arrange
+        var output = new OutputItemFunctionToolCallOutput(
+            callId: "call_legacy",
+            output: BinaryData.FromString(payload));
+
+        // Act
+        var message = Assert.Single(InputConverter.ConvertOutputItemsToMessages([output]));
+
+        // Assert
+        Assert.Equal(ChatRole.Tool, message.Role);
+        var result = Assert.IsType<FunctionResultContent>(Assert.Single(message.Contents));
+        Assert.Equal("call_legacy", result.CallId);
+        Assert.Equal(payload, Assert.IsType<string>(result.Result));
+    }
+
     [Fact]
     public void ConvertOutputItemsToMessages_LocalToolboxMcpCall_RestoresFunctionTranscript()
     {
@@ -285,8 +339,10 @@ public class InputConverterTests
         Assert.Equal("sunny", functionResult.Result);
     }
 
-    [Fact]
-    public void ConvertOutputItemsToMessages_ProviderMcpCall_RestoresMcpTranscript()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ConvertOutputItemsToMessages_ProviderMcpCall_RestoresResultOnlyWhenComplete(bool completed)
     {
         // Arrange
         var mcpCall = new OutputItemMcpToolCall(
@@ -295,22 +351,27 @@ public class InputConverterTests
             "search",
             "{\"q\":\"weather\"}")
         {
-            Output = "sunny",
-            Status = MCPToolCallStatus.Completed,
+            Output = completed ? "sunny" : string.Empty,
+            Status = completed ? MCPToolCallStatus.Completed : MCPToolCallStatus.InProgress,
         };
 
         // Act
         var messages = InputConverter.ConvertOutputItemsToMessages([mcpCall]);
 
         // Assert
-        Assert.Equal(2, messages.Count);
+        Assert.Equal(completed ? 2 : 1, messages.Count);
+        Assert.Equal(ChatRole.Assistant, messages[0].Role);
         var call = Assert.IsType<McpServerToolCallContent>(Assert.Single(messages[0].Contents));
         Assert.Equal("mcp_wire_2", call.CallId);
         Assert.Equal("remote-server", call.ServerName);
         Assert.Equal("search", call.Name);
-        var result = Assert.IsType<McpServerToolResultContent>(Assert.Single(messages[1].Contents));
-        Assert.Equal("mcp_wire_2", result.CallId);
-        Assert.Equal("sunny", Assert.IsType<MeaiTextContent>(Assert.Single(result.Outputs!)).Text);
+        if (completed)
+        {
+            Assert.Equal(ChatRole.Tool, messages[1].Role);
+            var result = Assert.IsType<McpServerToolResultContent>(Assert.Single(messages[1].Contents));
+            Assert.Equal("mcp_wire_2", result.CallId);
+            Assert.Equal("sunny", Assert.IsType<MeaiTextContent>(Assert.Single(result.Outputs!)).Text);
+        }
     }
 
     [Theory]

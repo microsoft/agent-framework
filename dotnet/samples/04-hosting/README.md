@@ -74,11 +74,11 @@ Custom providers can resolve trusted identity without ASP.NET Core claims or `IH
 
 ### Understand store defaults
 
-The built-in AG-UI and A2A handlers add session store isolation decorators where absent. With a provider registered, the added decorators require an isolation key. Without a provider, they allow unscoped access; that shared mode is not appropriate for retained data belonging to different callers. For a custom A2A handler, the server applies the same isolation to the task store; the handler is responsible for any other state it manages.
+The built-in AG-UI, A2A, and OpenAI Responses handlers add the caller's isolation partition to every agent session key. With a provider registered, they require an isolation key. Without a provider, they allow unscoped access; that shared mode is not appropriate for retained data belonging to different callers. For a custom A2A handler, the server applies the same isolation to the task store; the handler is responsible for any other state it manages.
 
-OpenAI Responses/Conversations use the registered provider to scope their own storage and lookup operations. This protection is needed even if no agent session store is configured. Unlike the AG-UI and A2A wiring, the Responses mapping does not add an isolation decorator to a configured agent session store. Register that store with one of the isolation-enabled helpers below, or wrap it in `IsolationKeyScopedAgentSessionStore`, so session and approval state is also scoped to the caller; a store registered directly as a keyed `AgentSessionStore` is used as-is.
+OpenAI Responses/Conversations also use the registered provider to scope their own storage and lookup operations. This protection is needed even if no agent session store is configured.
 
-The generic `WithSessionStore(...)`, `WithInMemorySessionStore(...)`, and `WithAzureBlobSessionStore(...)` helpers enable isolation by default. Their default strict wrapper requires a key, including when no provider is registered. Existing decorators retain their configured behavior. Do not disable strict isolation merely to make an authenticated multi-user application accept requests with missing identity claims.
+The generic `WithSessionStore(...)`, `WithInMemorySessionStore(...)`, and `WithAzureBlobSessionStore(...)` helpers enable isolation by default. By default they require a key, including when no provider is registered. Registering a store with `configureIsolation: o => o.DisableIsolationKeyProvider = true` turns caller isolation off for that agent on every endpoint, and `o => o.AllowMissingIsolationKey = true` lets requests without a key share unisolated sessions. Do not set `AllowMissingIsolationKey` merely to make an authenticated multi-user application accept requests with missing identity claims.
 
 ### Authenticate every client request
 

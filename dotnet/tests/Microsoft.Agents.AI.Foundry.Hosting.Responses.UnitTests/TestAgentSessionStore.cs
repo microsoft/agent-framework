@@ -9,7 +9,7 @@ namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
 
 internal sealed class TestAgentSessionStore : AgentSessionStore
 {
-    private readonly ConcurrentDictionary<(string AgentIdentity, AgentSessionStoreKey Key), JsonElement> _sessions = new();
+    private readonly ConcurrentDictionary<AgentSessionStoreKey, JsonElement> _sessions = new();
     private int _saveCount;
 
     /// <summary>Gets how many times a session was saved.</summary>
@@ -22,7 +22,7 @@ internal sealed class TestAgentSessionStore : AgentSessionStore
         CancellationToken cancellationToken = default)
     {
         Interlocked.Increment(ref this._saveCount);
-        this._sessions[GetKey(agent, key)] =
+        this._sessions[key] =
             await agent.SerializeSessionAsync(session, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
@@ -30,7 +30,7 @@ internal sealed class TestAgentSessionStore : AgentSessionStore
         AIAgent agent,
         AgentSessionStoreKey key,
         CancellationToken cancellationToken = default)
-        => this._sessions.TryGetValue(GetKey(agent, key), out JsonElement serializedSession)
+        => this._sessions.TryGetValue(key, out JsonElement serializedSession)
             ? await agent.DeserializeSessionAsync(serializedSession, cancellationToken: cancellationToken).ConfigureAwait(false)
             : null;
 
@@ -39,12 +39,7 @@ internal sealed class TestAgentSessionStore : AgentSessionStore
         AgentSessionStoreKey key,
         CancellationToken cancellationToken = default)
     {
-        this._sessions.TryRemove(GetKey(agent, key), out _);
+        this._sessions.TryRemove(key, out _);
         return default;
     }
-
-    private static (string AgentIdentity, AgentSessionStoreKey Key) GetKey(
-        AIAgent agent,
-        AgentSessionStoreKey key)
-        => (FoundryHostingAgent.GetSessionStorageIdentity(agent, allowInstanceId: true), key);
 }

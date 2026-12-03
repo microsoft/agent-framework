@@ -28,20 +28,22 @@ namespace Microsoft.Agents.AI.Hosting;
 /// such as Redis, SQL Server, or Azure Cosmos DB.
 /// </para>
 /// <para>
-/// <strong>Multi-user warning.</strong> This store partitions sessions by the <c>userId</c> supplied
-/// to <see cref="AgentSessionStore.GetSessionAsync"/> and <see cref="AgentSessionStore.SaveSessionAsync"/>.
-/// Multi-user hosts must supply a trusted user identifier, either directly or by wrapping this store in
-/// <see cref="IsolationKeyScopedAgentSessionStore"/> (typically by calling
-/// <c>UseClaimsBasedAgentIsolation(...)</c> from
-/// <c>Microsoft.Agents.AI.Hosting.AspNetCore</c> or by registering a custom
-/// <see cref="AgentIsolationKeyProvider"/>). Passing <see langword="null"/> uses a shared, unscoped
-/// partition that is only appropriate for single-user applications and local development.
+/// Sessions are identified only by the supplied <see cref="AgentSessionStoreKey"/>, including all of its partitions.
+/// Callers that share one store between several agents must add the
+/// <see cref="AgentSessionStoreKey.AgentIdPartitionName"/> partition. Hosting endpoints add it automatically.
+/// </para>
+/// <para>
+/// <strong>Multi-user warning.</strong> Multi-user hosts must add a trusted caller partition to every key.
+/// Hosting endpoints add the key from the registered <see cref="AgentIsolationKeyProvider"/> (typically
+/// registered by calling <c>UseClaimsBasedAgentIsolation(...)</c> from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>).
+/// Keys without such a partition are shared by every caller, which is only appropriate for single-user
+/// applications and local development.
 /// </para>
 /// </remarks>
 [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
 public sealed class InMemoryAgentSessionStore : AgentSessionStore
 {
-    private readonly ConcurrentDictionary<(string AgentIdentity, AgentSessionStoreKey Key), JsonElement> _sessions = new();
+    private readonly ConcurrentDictionary<AgentSessionStoreKey, JsonElement> _sessions = new();
 
     /// <inheritdoc/>
     public override async ValueTask SaveSessionAsync(
@@ -54,8 +56,7 @@ public sealed class InMemoryAgentSessionStore : AgentSessionStore
         _ = Throw.IfNull(key);
         _ = Throw.IfNull(session);
 
-        var storageKey = (GetStorageIdentity(agent), key);
-        this._sessions[storageKey] = await agent.SerializeSessionAsync(session, cancellationToken: cancellationToken).ConfigureAwait(false);
+        this._sessions[key] = await agent.SerializeSessionAsync(session, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -67,7 +68,7 @@ public sealed class InMemoryAgentSessionStore : AgentSessionStore
         _ = Throw.IfNull(agent);
         _ = Throw.IfNull(key);
 
-        return this._sessions.TryGetValue((GetStorageIdentity(agent), key), out JsonElement existingSession)
+        return this._sessions.TryGetValue(key, out JsonElement existingSession)
             ? await agent.DeserializeSessionAsync(existingSession, cancellationToken: cancellationToken).ConfigureAwait(false)
             : null;
     }
@@ -81,17 +82,7 @@ public sealed class InMemoryAgentSessionStore : AgentSessionStore
         _ = Throw.IfNull(agent);
         _ = Throw.IfNull(key);
 
-        this._sessions.TryRemove((GetStorageIdentity(agent), key), out _);
+        this._sessions.TryRemove(key, out _);
         return default;
-    }
-
-    private static string GetStorageIdentity(AIAgent agent)
-    {
-        // Hosted execution can supply a logical storage identity that survives transient agent instances.
-        // Direct agents retain process-local instance isolation through their generated ID.
-        string? sessionStorageIdentity = agent.GetService<AIHostAgent>()?.SessionStorageIdentity;
-        return sessionStorageIdentity is null
-            ? $"id:{agent.Id}"
-            : $"host:{sessionStorageIdentity}";
     }
 }

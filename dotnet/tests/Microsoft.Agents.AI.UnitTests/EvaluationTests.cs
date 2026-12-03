@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
@@ -462,6 +463,33 @@ public sealed class EvaluationTests
 
         // Act & Assert (no exception)
         results.AssertAllPassed();
+    }
+
+    [Fact]
+    public void AssertAllPassed_WithReportAndSubResults_IdentifiesOnlyFailingAgents()
+    {
+        // Arrange
+        var passing = new AgentEvaluationResults("test", [new EvaluationResult(new BooleanMetric("check", true))]);
+        var failing = new AgentEvaluationResults("test", [new EvaluationResult(new BooleanMetric("check", false))]);
+        var reportUrl = new Uri("https://example.com/evaluations/weather");
+        var results = new AgentEvaluationResults("workflow", [])
+        {
+            ReportUrl = reportUrl,
+            SubResults = new Dictionary<string, AgentEvaluationResults>
+            {
+                ["forecast"] = passing,
+                ["summary"] = failing,
+            },
+        };
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => results.AssertAllPassed("Weather evaluation failed."));
+
+        // Assert
+        Assert.StartsWith("Weather evaluation failed.", exception.Message);
+        Assert.Contains(reportUrl.AbsoluteUri, exception.Message);
+        Assert.Contains("Failed agents: summary.", exception.Message);
+        Assert.DoesNotContain("forecast", exception.Message);
     }
 
     [Fact]
@@ -1374,8 +1402,91 @@ public sealed class EvaluationTests
     }
 
     // ---------------------------------------------------------------
-    // BuildItemsFromResponses validation tests
+    // Agent evaluation orchestration tests
     // ---------------------------------------------------------------
+
+    [Fact]
+    public async Task EvaluateAsync_WithRepetitions_SharesRunsAcrossEvaluatorsAsync()
+    {
+        // Arrange
+        var queries = new[] { "Seattle weather?", "Portland weather?" };
+        var outputs = new[] { "Sunny", "Rainy" };
+        var tool = AIFunctionFactory.Create(() => "forecast", "get_forecast");
+        var agent = new TestAIAgent
+        {
+            GetServiceFunc = (type, _) => type == typeof(ChatOptions) ? new ChatOptions { Tools = [tool] } : null,
+        };
+        var requests = new List<string>();
+        agent.RunAsyncFunc = (messages, _, _, _) =>
+        {
+            var message = Assert.Single(messages);
+            Assert.Equal(ChatRole.User, message.Role);
+            requests.Add(message.Text);
+            var output = Array.IndexOf(queries, message.Text);
+            return Task.FromResult(new AgentResponse(
+            [
+                new(ChatRole.Assistant, [new FunctionCallContent("call-1", "get_forecast")]),
+                new(ChatRole.Tool, [new FunctionResultContent("call-1", outputs[output])]),
+                new(ChatRole.Assistant, outputs[output]),
+            ]));
+        };
+        IAgentEvaluator[] evaluators =
+        [
+            new LocalEvaluator(EvalChecks.ContainsExpected()),
+            new LocalEvaluator(EvalChecks.ToolCallArgsMatch()),
+        ];
+        var expectedCall = new ExpectedToolCall("get_forecast");
+
+        // Act
+        var results = await agent.EvaluateAsync(queries, evaluators,
+            expectedOutput: outputs,
+            expectedToolCalls: [[expectedCall], [expectedCall]],
+            splitter: ConversationSplitters.Full,
+            numRepetitions: 2);
+
+        // Assert
+        Assert.Equal([queries[0], queries[1], queries[0], queries[1]], requests);
+        Assert.Equal(2, results.Count);
+        Assert.All(results, result =>
+        {
+            Assert.True(result.AllPassed);
+            Assert.Equal(4, result.Total);
+            Assert.NotNull(result.InputItems);
+            Assert.Equal(requests, result.InputItems.Select(item => item.Query));
+            Assert.All(result.InputItems, item =>
+            {
+                Assert.Same(tool, Assert.Single(item.Tools!));
+                Assert.Same(ConversationSplitters.Full, item.Splitter);
+            });
+        });
+    }
+
+    [Fact]
+    public async Task EvaluateAsync_WithExistingResponse_PassesItToMeaiWithoutRunningAgentAsync()
+    {
+        // Arrange
+        var agent = new TestAIAgent();
+        using var chatClient = new StubChatClient();
+        var configuration = new ChatConfiguration(chatClient);
+        var evaluator = new StubEvaluator();
+        var reply = new ChatMessage(ChatRole.Assistant, "Sunny");
+        var expectedCall = new ExpectedToolCall("get_forecast");
+
+        // Act
+        var results = await agent.EvaluateAsync([new AgentResponse(reply)], ["Seattle weather?"], evaluator, configuration,
+            expectedOutput: ["Sunny"], expectedToolCalls: [[expectedCall]]);
+
+        // Assert
+        var (messages, response, receivedConfiguration) = Assert.Single(evaluator.Calls);
+        var query = Assert.Single(messages);
+        Assert.Equal(ChatRole.User, query.Role);
+        Assert.Equal("Seattle weather?", query.Text);
+        Assert.Same(reply, Assert.Single(response.Messages));
+        Assert.Same(configuration, receivedConfiguration);
+        var item = Assert.Single(results.InputItems!);
+        Assert.Equal("Sunny", item.ExpectedOutput);
+        Assert.Equal(expectedCall, Assert.Single(item.ExpectedToolCalls!));
+    }
 
     [Fact]
     public void BuildEvalItem_SetsPropertiesCorrectly()
@@ -1667,6 +1778,42 @@ public sealed class EvaluationTests
         };
         var result = check(item);
         Assert.False(result.Passed);
+    }
+
+    [Fact]
+    public void ToolCallArgsMatch_MatchesTypedExpectationsAgainstJsonArguments()
+    {
+        // Arrange
+        using var json = JsonDocument.Parse("""{"city":"Seattle","scale":1.5,"includeWind":true,"includeRain":false,"hours":[9,12]}""");
+        var arguments = json.RootElement.EnumerateObject()
+            .ToDictionary(property => property.Name, property => (object?)property.Value);
+        var item = CreateItem(conversation:
+        [
+            new(ChatRole.User, "Forecast for Seattle"),
+            new(ChatRole.Assistant, [new FunctionCallContent("call-1", "get_forecast", arguments)]),
+            new(ChatRole.Tool, [new FunctionResultContent("call-1", "Sunny")]),
+            new(ChatRole.Assistant, "Sunny"),
+        ]);
+        var expected = new Dictionary<string, object>
+        {
+            ["city"] = "Seattle",
+            ["scale"] = 1.5,
+            ["includeWind"] = true,
+            ["includeRain"] = false,
+            ["hours"] = "[9,12]",
+        };
+        item.ExpectedToolCalls = [new ExpectedToolCall("get_forecast", expected)];
+        var check = EvalChecks.ToolCallArgsMatch();
+
+        // Act
+        var match = check(item);
+        expected["includeRain"] = true;
+        var mismatch = check(item);
+
+        // Assert
+        Assert.True(match.Passed, match.Reason);
+        Assert.False(mismatch.Passed);
+        Assert.Contains("get_forecast: args mismatch", mismatch.Reason);
     }
 
     [Fact]

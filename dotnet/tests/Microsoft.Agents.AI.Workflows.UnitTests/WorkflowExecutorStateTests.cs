@@ -161,6 +161,90 @@ public sealed class WorkflowExecutorStateTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FunctionBinding_AdaptsPartialHandlerSignaturesAsync(bool synchronous)
+    {
+        // Arrange
+        using CancellationTokenSource cancellation = new();
+        List<string> received = [];
+        ExecutorBinding[] bindings = synchronous
+            ?
+            [
+                ((Func<string, IWorkflowContext, string>)AddContext).BindAsExecutor("context"),
+                ((Func<string, CancellationToken, string>)AddToken).BindAsExecutor("token"),
+                ((Action<string, IWorkflowContext>)CaptureContext).BindAsExecutor("captureContext"),
+                ((Action<string, CancellationToken>)CaptureToken).BindAsExecutor("captureToken"),
+            ]
+            :
+            [
+                ((Func<string, ValueTask<string>>)(input => new(input + ":async"))).BindAsExecutor("async"),
+                ((Func<string, IWorkflowContext, ValueTask<string>>)((input, context) => new(AddContext(input, context)))).BindAsExecutor("context"),
+                ((Func<string, CancellationToken, ValueTask<string>>)((input, token) => new(AddToken(input, token)))).BindAsExecutor("token"),
+                ((Func<string, IWorkflowContext, ValueTask>)CaptureContextAsync).BindAsExecutor("captureContext"),
+                ((Func<string, CancellationToken, ValueTask>)CaptureTokenAsync).BindAsExecutor("captureToken"),
+            ];
+        WorkflowBuilder builder = new(bindings[0]);
+        for (int i = 1; i < bindings.Length - 1; i++)
+        {
+            builder.AddEdge(bindings[i - 1], bindings[i]);
+        }
+
+        builder.AddEdge(bindings[^3], bindings[^1]);
+        Workflow workflow = builder.Build();
+
+        // Act
+        await using Run run = await InProcessExecution.RunAsync(workflow, "input", cancellationToken: cancellation.Token);
+
+        // Assert
+        Assert.Empty(run.OutgoingEvents.OfType<WorkflowErrorEvent>());
+        string expected = synchronous ? "input:context:token" : "input:async:context:token";
+        Assert.Equal([expected + ":contextSink", expected + ":tokenSink"], received.OrderBy(input => input, StringComparer.Ordinal));
+
+        string AddContext(string input, IWorkflowContext context)
+        {
+            Assert.NotNull(context);
+            return input + ":context";
+        }
+
+        string AddToken(string input, CancellationToken token)
+        {
+            Assert.True(token.CanBeCanceled);
+            return input + ":token";
+        }
+
+        void CaptureContext(string input, IWorkflowContext context)
+        {
+            Assert.NotNull(context);
+            lock (received)
+            {
+                received.Add(input + ":contextSink");
+            }
+        }
+
+        void CaptureToken(string input, CancellationToken token)
+        {
+            Assert.True(token.CanBeCanceled);
+            lock (received)
+            {
+                received.Add(input + ":tokenSink");
+            }
+        }
+
+        async ValueTask CaptureContextAsync(string input, IWorkflowContext context)
+        {
+            await Task.Yield();
+            CaptureContext(input, context);
+        }
+
+        async ValueTask CaptureTokenAsync(string input, CancellationToken token)
+        {
+            await Task.Yield();
+            CaptureToken(input, token);
+        }
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]

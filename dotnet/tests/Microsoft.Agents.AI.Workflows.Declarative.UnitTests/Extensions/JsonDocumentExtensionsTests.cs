@@ -289,6 +289,45 @@ public sealed class JsonDocumentExtensionsTests
         Assert.Null(element["required"]);
     }
 
+    /// <summary>
+    /// A single object can populate a record list and keeps only fields declared in the schema.
+    /// </summary>
+    [Fact]
+    public void ParseList_ObjectUsesRecordSchema()
+    {
+        // Arrange
+        using JsonDocument document = JsonDocument.Parse("""{"count":2147483648,"label":null,"ignored":true}""");
+        VariableType target = VariableType.List([("count", typeof(long)), ("label", typeof(string))]);
+
+        // Act
+        List<object?> result = document.ParseList(target);
+
+        // Assert
+        var row = Assert.IsType<Dictionary<string, object?>>(Assert.Single(result));
+        Assert.Equal(2147483648L, Assert.IsType<long>(row["count"]));
+        Assert.Null(row["label"]);
+        Assert.DoesNotContain("ignored", row.Keys);
+    }
+
+    /// <summary>
+    /// A required numeric field cannot be null or exceed its requested integer range.
+    /// </summary>
+    [Theory]
+    [InlineData("""{"count":null}""")]
+    [InlineData("""{"count":2147483648}""")]
+    public void ParseRecord_RejectsIncompatibleRequiredNumericField(string json)
+    {
+        // Arrange
+        using JsonDocument document = JsonDocument.Parse(json);
+        VariableType target = VariableType.Record([("count", typeof(int))]);
+
+        // Act
+        var exception = Assert.Throws<DeclarativeActionException>(() => document.ParseRecord(target));
+
+        // Assert
+        Assert.Contains("'count'", exception.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ParseList_NullRoot_ReturnsEmpty()
     {

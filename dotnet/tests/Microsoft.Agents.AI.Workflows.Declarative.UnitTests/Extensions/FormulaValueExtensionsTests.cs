@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Dynamic;
 using System.Linq;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
 using Microsoft.Agents.ObjectModel;
@@ -11,6 +12,76 @@ namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.Extensions;
 
 public class FormulaValueExtensionsTests
 {
+    /// <summary>
+    /// Primitive lists retain row order and values when materialized as formula JSON.
+    /// </summary>
+    [Fact]
+    public void PrimitiveListsSerializeAsOrderedSingleColumnRows()
+    {
+        // Arrange
+        object values = new List<long> { 2147483648L, -2147483649L };
+
+        // Act
+        var json = values.ToFormula().ToJson().AsArray();
+
+        // Assert
+        Assert.Collection(json,
+            row => Assert.Equal(2147483648L, row!["Value"]!.GetValue<decimal>()),
+            row => Assert.Equal(-2147483649L, row!["Value"]!.GetValue<decimal>()));
+    }
+
+    /// <summary>
+    /// Dictionary rows preserve named fields and field types through conversion.
+    /// </summary>
+    [Fact]
+    public void DictionaryRowsRetainFieldNamesAndTypes()
+    {
+        // Arrange
+        object rows = new[]
+        {
+            new Dictionary<string, object?> { ["enabled"] = true, ["label"] = "primary" },
+            new Dictionary<string, object?> { ["enabled"] = false, ["label"] = "secondary" }
+        };
+
+        // Act
+        TableValue table = Assert.IsAssignableFrom<TableValue>(rows.ToFormula());
+        var json = table.ToJson().AsArray();
+
+        // Assert
+        Assert.Equal(FormulaType.Boolean, table.Type.GetFieldType("enabled"));
+        Assert.Equal(FormulaType.String, table.Type.GetFieldType("label"));
+        Assert.Collection(json,
+            row =>
+            {
+                Assert.True(row!["enabled"]!.GetValue<bool>());
+                Assert.Equal("primary", row["label"]!.GetValue<string>());
+            },
+            row =>
+            {
+                Assert.False(row!["enabled"]!.GetValue<bool>());
+                Assert.Equal("secondary", row["label"]!.GetValue<string>());
+            });
+    }
+
+    /// <summary>
+    /// Untyped empty lists have no rows, whereas unsupported element types are rejected.
+    /// </summary>
+    [Fact]
+    public void TableConversionDistinguishesEmptyListsFromUnsupportedElements()
+    {
+        // Arrange
+        object empty = new List<object>();
+        object unsupported = new[] { Guid.Empty };
+
+        // Act
+        TableValue table = Assert.IsAssignableFrom<TableValue>(empty.ToFormula());
+        var exception = Assert.Throws<DeclarativeModelException>(() => unsupported.ToFormula());
+
+        // Assert
+        Assert.Empty(table.Rows);
+        Assert.Contains(nameof(Guid), exception.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void BooleanValue()
     {
@@ -211,5 +282,32 @@ public class FormulaValueExtensionsTests
             ]
             """,
             formulaValue.Format().Replace(Environment.NewLine, "\n"));
+    }
+
+    /// <summary>
+    /// Verifies that dynamic rows retain their fields and types through object-model conversion.
+    /// </summary>
+    [Fact]
+    public void DynamicTableRoundTripPreservesFields()
+    {
+        // Arrange
+        ExpandoObject firstRow = new();
+        ((IDictionary<string, object?>)firstRow).Add("Item", "notebook");
+        ((IDictionary<string, object?>)firstRow).Add("Available", true);
+        ExpandoObject secondRow = new();
+        ((IDictionary<string, object?>)secondRow).Add("Item", "pencil");
+        ((IDictionary<string, object?>)secondRow).Add("Available", false);
+        object source = new[] { firstRow, secondRow };
+
+        // Act
+        TableType inferredType = Assert.IsAssignableFrom<TableType>(source.GetFormulaType());
+        TableValue formula = Assert.IsAssignableFrom<TableValue>(source.ToFormula());
+        TableValue restored = Assert.IsAssignableFrom<TableValue>(formula.ToDataValue().ToFormula());
+
+        // Assert
+        Assert.Equal(FormulaType.String, inferredType.GetFieldType("Item"));
+        Assert.Equal(FormulaType.Boolean, inferredType.GetFieldType("Available"));
+        Assert.Equal(["notebook", "pencil"], restored.Rows.Select(row => Assert.IsType<StringValue>(row.Value.GetField("Item")).Value));
+        Assert.Equal([true, false], restored.Rows.Select(row => Assert.IsType<BooleanValue>(row.Value.GetField("Available")).Value));
     }
 }

@@ -856,17 +856,19 @@ public sealed class PersistentAgentsClientExtensionsTests
     }
 
     /// <summary>
-    /// Verify that CreateAIAgentAsync with HostedWebSearchTool with connectionId properly creates agent.
+    /// Verify that CreateAIAgentAsync sends the configured web search connection to the server.
     /// </summary>
     [Fact]
     public async Task CreateAIAgentAsync_WithHostedWebSearchToolAndConnectionId_CreatesAgentWithToolAsync()
     {
         // Arrange
-        PersistentAgentsClient client = CreateFakePersistentAgentsClient();
+        var administrationClient = new FakePersistentAgentsAdministrationClient();
+        PersistentAgentsClient client = CreateFakePersistentAgentsClient(administrationClient);
         const string Model = "test-model";
+        const string ConnectionId = "test-connection-id";
         var webSearchTool = new HostedWebSearchTool(new Dictionary<string, object?>
         {
-            { "connectionId", "test-connection-id" }
+            { "connectionId", ConnectionId }
         });
         var options = new ChatClientAgentOptions
         {
@@ -884,18 +886,26 @@ public sealed class PersistentAgentsClientExtensionsTests
         // Assert
         Assert.NotNull(agent);
         Assert.Equal("Test Agent", agent.Name);
+        Assert.NotNull(administrationClient.CreatedAgentTools);
+        var groundingTool = Assert.IsType<BingGroundingToolDefinition>(Assert.Single(administrationClient.CreatedAgentTools));
+        Assert.Equal(ConnectionId, Assert.Single(groundingTool.BingGrounding.SearchConfigurations).ConnectionId);
     }
 
     /// <summary>
-    /// Verify that CreateAIAgentAsync with HostedWebSearchTool without connectionId falls to default case.
+    /// Verify that CreateAIAgentAsync does not configure server-side web search without a connection ID.
     /// </summary>
-    [Fact]
-    public async Task CreateAIAgentAsync_WithHostedWebSearchToolWithoutConnectionId_FallsToDefaultCaseAsync()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CreateAIAgentAsync_WithHostedWebSearchToolWithoutConnectionId_OmitsServerToolAsync(bool hasUnrelatedProperties)
     {
         // Arrange
-        PersistentAgentsClient client = CreateFakePersistentAgentsClient();
+        var administrationClient = new FakePersistentAgentsAdministrationClient();
+        PersistentAgentsClient client = CreateFakePersistentAgentsClient(administrationClient);
         const string Model = "test-model";
-        var webSearchTool = new HostedWebSearchTool();
+        var webSearchTool = hasUnrelatedProperties
+            ? new HostedWebSearchTool(new Dictionary<string, object?> { { "market", "en-US" } })
+            : new HostedWebSearchTool();
         var options = new ChatClientAgentOptions
         {
             Name = "Test Agent",
@@ -912,6 +922,7 @@ public sealed class PersistentAgentsClientExtensionsTests
         // Assert
         Assert.NotNull(agent);
         Assert.Equal("Test Agent", agent.Name);
+        Assert.Null(administrationClient.CreatedAgentTools);
     }
 
     /// <summary>
@@ -1193,8 +1204,16 @@ public sealed class PersistentAgentsClientExtensionsTests
         {
         }
 
+        /// <summary>
+        /// Gets the server tool definitions from the last async agent creation request.
+        /// </summary>
+        public IEnumerable<ToolDefinition>? CreatedAgentTools { get; private set; }
+
         public override async Task<Response<PersistentAgent>> CreateAgentAsync(string model, string? name = null, string? description = null, string? instructions = null, IEnumerable<ToolDefinition>? tools = null, ToolResources? toolResources = null, float? temperature = null, float? topP = null, BinaryData? responseFormat = null, IReadOnlyDictionary<string, string>? metadata = null, CancellationToken cancellationToken = default)
-            => await Task.FromResult(this.FakeResponse);
+        {
+            this.CreatedAgentTools = tools;
+            return await Task.FromResult(this.FakeResponse);
+        }
 
         public override Response<PersistentAgent> CreateAgent(string model, string? name = null, string? description = null, string? instructions = null, IEnumerable<ToolDefinition>? tools = null, ToolResources? toolResources = null, float? temperature = null, float? topP = null, BinaryData? responseFormat = null, IReadOnlyDictionary<string, string>? metadata = null, CancellationToken cancellationToken = default)
             => this.FakeResponse;
@@ -1208,12 +1227,12 @@ public sealed class PersistentAgentsClientExtensionsTests
         private Response<PersistentAgent> FakeResponse => Response.FromValue(ModelReaderWriter.Read<PersistentAgent>(BinaryData.FromString("""{"id": "agent_abc123"}""")), new FakeResponse())!;
     }
 
-    private static PersistentAgentsClient CreateFakePersistentAgentsClient()
+    private static PersistentAgentsClient CreateFakePersistentAgentsClient(FakePersistentAgentsAdministrationClient? administrationClient = null)
     {
         var client = new PersistentAgentsClient("https://any.com", DelegatedTokenCredential.Create((_, _) => new AccessToken()));
 
         ((TypeInfo)typeof(PersistentAgentsClient)).DeclaredFields.First(f => f.Name == "_client")
-            .SetValue(client, new FakePersistentAgentsAdministrationClient());
+            .SetValue(client, administrationClient ?? new FakePersistentAgentsAdministrationClient());
         return client;
     }
 

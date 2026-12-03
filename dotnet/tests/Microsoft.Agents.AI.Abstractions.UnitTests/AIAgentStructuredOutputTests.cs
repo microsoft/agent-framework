@@ -1,7 +1,9 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.Collections.Generic;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Abstractions.UnitTests.Models;
@@ -138,6 +140,48 @@ public class AIAgentStructuredOutputTests
         Assert.True(result.IsWrappedInObject);
     }
 
+    /// <summary>
+    /// Verifies that a JSON response format without a schema cannot be used for schema wrapping.
+    /// </summary>
+    [Fact]
+    public void WrapNonObjectSchema_WithoutSchema_ThrowsInvalidOperationException()
+    {
+        // Arrange
+        var format = Assert.IsType<ChatResponseFormatJson>(ChatResponseFormat.Json);
+
+        // Act and Assert
+        Assert.Throws<InvalidOperationException>(() => StructuredOutputSchemaUtilities.WrapNonObjectSchema(format));
+    }
+
+    /// <summary>
+    /// Verifies that schemas without a single object root are preserved under the required data property.
+    /// </summary>
+    [Theory]
+    [InlineData("""{"anyOf":[{"type":"string"},{"type":"integer"}]}""")]
+    [InlineData("""{"type":["object","null"]}""")]
+    [InlineData("true")]
+    public void WrapNonObjectSchema_WithAlternateRoot_PreservesSchemaAndMetadata(string schemaJson)
+    {
+        // Arrange
+        using var schemaDocument = JsonDocument.Parse(schemaJson);
+        var format = ChatResponseFormat.ForJsonSchema(schemaDocument.RootElement, "answer", "The requested answer.");
+
+        // Act
+        var (wrappedFormat, isWrapped) = StructuredOutputSchemaUtilities.WrapNonObjectSchema(format);
+
+        // Assert
+        Assert.True(isWrapped);
+        Assert.Equal(format.SchemaName, wrappedFormat.SchemaName);
+        Assert.Equal(format.SchemaDescription, wrappedFormat.SchemaDescription);
+        var schema = Assert.IsType<JsonElement>(wrappedFormat.Schema);
+        Assert.Equal("object", schema.GetProperty("type").GetString());
+        Assert.False(schema.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal("data", Assert.Single(schema.GetProperty("required").EnumerateArray()).GetString());
+        Assert.True(JsonNode.DeepEquals(
+            JsonNode.Parse(schemaJson),
+            JsonNode.Parse(schema.GetProperty("properties").GetProperty("data").GetRawText())));
+    }
+
     #endregion
 
     #region AgentResponse<T>.Result Unwrapping Tests
@@ -246,7 +290,7 @@ public class AIAgentStructuredOutputTests
         AgentResponse<int> typedResponse = new(response, TestJsonSerializerContext.Default.Options);
 
         // Act and Assert
-        Assert.Throws<System.InvalidOperationException>(() => typedResponse.Result);
+        Assert.Throws<InvalidOperationException>(() => typedResponse.Result);
     }
 
     /// <summary>
@@ -261,7 +305,7 @@ public class AIAgentStructuredOutputTests
         AgentResponse<Animal> typedResponse = new(response, TestJsonSerializerContext.Default.Options);
 
         // Act and Assert
-        Assert.Throws<System.InvalidOperationException>(() => typedResponse.Result);
+        Assert.Throws<InvalidOperationException>(() => typedResponse.Result);
     }
 
     #endregion
