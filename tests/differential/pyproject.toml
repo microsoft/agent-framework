@@ -1,0 +1,19 @@
+[project]
+name = "agent-framework-differential"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "hypothesis>=6,<7",
+    "pytest>=9,<10",
+]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "packagefeedproxy"
+url = "https://packagefeedproxy.microsoft.io/pypi/simple/"
+default = true
+
+[tool.ruff]
+line-length = 120
