@@ -103,6 +103,7 @@ from ._types import SKILL_CONTEXT_NAME_KEY
 
 if TYPE_CHECKING:
     from mcp import Client, ClientSession
+    from mcp.shared.skills import Skill as MCPListedSkill
     from mcp.types import ReadResourceResult
 
     from ._agents import SupportsAgentRun
@@ -4979,6 +4980,80 @@ class MCPSkill(Skill):
         if skill_md_uri.endswith("/"):
             return skill_md_uri
         return skill_md_uri + "/"
+
+
+class _ListedMCPSkill(MCPSkill):  # pyright: ignore[reportUnusedClass]
+    """Retain a static Skills-extension descriptor and borrow its originating Client.
+
+    Construction performs no I/O and does not discover or enable extensions. The
+    discovery owner supplies an already-listed descriptor and an already-entered
+    high-level Client. Unlike legacy MCPSkill instances, this object never follows
+    a connection provider to a replacement connection. Its content cache and
+    manifest belong only to this descriptor on this connection.
+
+    Advertised fields other than name and description remain opaque, including
+    allowed-tools: server metadata never grants tool permissions.
+    """
+
+    def __init__(
+        self,
+        advertised_skill: MCPListedSkill,
+        *,
+        server_name: str,
+        client: Client,
+        _result_adapter_factory: _SkillResultAdapterFactory | None = None,
+    ) -> None:
+        self._advertised_skill = advertised_skill.model_copy(deep=True)
+        resources = self._advertised_skill.resources
+        if resources == "dynamic":
+            raise ValueError("Listed MCP skills require a static resource manifest.")
+
+        self._server_name = server_name
+        self._resource_uris = frozenset(resource.uri for resource in resources)
+        super().__init__(
+            frontmatter=SkillFrontmatter(
+                name=self._advertised_skill.frontmatter["name"],
+                description=self._advertised_skill.frontmatter["description"],
+            ),
+            skill_md_uri=self._advertised_skill.uri,
+            client=client,
+            _result_adapter_factory=_result_adapter_factory,
+        )
+
+    @property
+    def advertised_skill(self) -> MCPListedSkill:
+        """Return a detached copy of the raw frontmatter, metadata, URI, and manifest."""
+        return self._advertised_skill.model_copy(deep=True)
+
+    @property
+    def server_name(self) -> str:
+        """Return the originating server's identity, independent of the skill name."""
+        return self._server_name
+
+    @property
+    def skill_uri(self) -> str:
+        """Return the advertised SKILL.md URI on the originating connection."""
+        return self._skill_md_uri
+
+    async def get_content(self) -> str:
+        """Fetch SKILL.md only when its exact URI is in the static manifest.
+
+        Raises:
+            ValueError: If the advertised SKILL.md URI is absent from the static manifest.
+        """
+        if self._skill_md_uri not in self._resource_uris:
+            raise ValueError(f"MCP skill URI '{self._skill_md_uri}' is not present in its static resource manifest.")
+        return await super().get_content()
+
+    async def get_resource(self, name: str) -> SkillResource | None:
+        """Fetch a relative resource only when its exact URI is in the static manifest."""
+        normalized = self._validate_resource_name(name)
+        if normalized is None:
+            return None
+        if self._skill_root_uri + normalized not in self._resource_uris:
+            logger.debug("Rejecting MCP skill resource absent from its static manifest: %r", name)
+            return None
+        return await super().get_resource(name)
 
 
 _DEFAULT_ARCHIVE_MAX_FILE_COUNT: Final[int] = 20
