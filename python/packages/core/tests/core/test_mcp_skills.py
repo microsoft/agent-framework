@@ -1305,7 +1305,10 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert reads == ["skill://index.json"]
 
     @pytest.mark.parametrize("failure", ["error", "invalid"])
-    async def test_failed_extension_never_falls_back_to_index(self, failure: str) -> None:
+    @pytest.mark.parametrize("enable_sensitive_data", [True, False], indirect=True)
+    async def test_failed_extension_never_falls_back_to_index(
+        self, failure: str, span_exporter: Any, enable_sensitive_data: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
         from mcp.client.extensions.skills import Skills
         from mcp.shared.skills import ListSkillsResult
 
@@ -1318,12 +1321,19 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         server, reads = self._server(list_skills=failing_list_skills)
         async with Client(server, extensions=[Skills()]) as client:
-            with pytest.raises(MCPError):
+            with caplog.at_level("WARNING"), pytest.raises(MCPError) as exc_info:
                 await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
 
         assert reads == []
+        assert (str(exc_info.value) in caplog.text) is enable_sensitive_data
+        if not enable_sensitive_data:
+            assert "skills/list failed on an MCP server that advertises the Skills extension (MCPError)." in caplog.text
+            assert not any(record.exc_info for record in caplog.records)
 
-    async def test_non_conformant_listed_skill_propagates_without_partial_catalog(self) -> None:
+    @pytest.mark.parametrize("enable_sensitive_data", [True, False], indirect=True)
+    async def test_non_conformant_listed_skill_propagates_without_partial_catalog(
+        self, span_exporter: Any, enable_sensitive_data: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
         from mcp.client.extensions.skills import Skills, SkillsClient
 
         malformed = MCPListedSkill.model_construct(
@@ -1335,11 +1345,27 @@ class TestMCPSkillsSourceExtensionDiscovery:
         list_skills = AsyncMock(return_value=[self._listed_skill(), malformed])
         async with Client(server, extensions=[Skills()]) as client:
             source = MCPSkillsSource(client=client)
-            with patch.object(SkillsClient, "list_skills", list_skills), pytest.raises(ValueError, match="Bad_Name"):
+            with (
+                patch.object(SkillsClient, "list_skills", list_skills),
+                caplog.at_level("WARNING"),
+                pytest.raises(ValueError, match="Bad_Name"),
+            ):
                 await source.get_skills(_SOURCE_CTX)
 
         list_skills.assert_awaited_once()
         assert reads == []
+        assert ("Bad_Name" in caplog.text) is enable_sensitive_data
+        if not enable_sensitive_data:
+            assert "skills/list returned a non-conformant skill (ValueError)." in caplog.text
+
+    async def test_sdk_without_skills_extension_uses_index(self) -> None:
+        server, reads = self._server()
+        async with Client(server) as client:
+            with patch.dict("sys.modules", {"mcp.client.extensions.skills": None}):
+                skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+
+        assert [type(skill) for skill in skills] == [MCPSkill]
+        assert reads == ["skill://index.json"]
 
     async def test_dynamic_manifest_is_skipped(self) -> None:
         from mcp.client.extensions.skills import Skills
