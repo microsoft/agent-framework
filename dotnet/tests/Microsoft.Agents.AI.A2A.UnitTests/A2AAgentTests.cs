@@ -1606,8 +1606,10 @@ public sealed class A2AAgentTests : IDisposable
         Assert.Equal("task-456", a2aSession.TaskId);
     }
 
-    [Fact]
-    public async Task RunStreamingAsync_WithAgentMessage_YieldsResponseUpdateAsync()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunStreamingAsync_WithAgentMessage_YieldsResponseUpdateAsync(bool includeMetadata)
     {
         // Arrange
         const string MessageId = "msg-123";
@@ -1621,6 +1623,7 @@ public sealed class A2AAgentTests : IDisposable
                 MessageId = MessageId,
                 Role = Role.Agent,
                 ContextId = ContextId,
+                Metadata = includeMetadata ? new() { ["source"] = JsonSerializer.SerializeToElement("support") } : null,
                 Parts =
                 [
                     new Part { Text = MessageText }
@@ -1645,6 +1648,16 @@ public sealed class A2AAgentTests : IDisposable
         Assert.Equal(this._agent.Id, update0.AgentId);
         Assert.Equal(MessageText, update0.Text);
         Assert.Equal(ChatFinishReason.Stop, update0.FinishReason);
+        if (includeMetadata)
+        {
+            Assert.NotNull(update0.AdditionalProperties);
+            Assert.Equal("support", Assert.IsType<JsonElement>(update0.AdditionalProperties["source"]).GetString());
+        }
+        else
+        {
+            Assert.Null(update0.AdditionalProperties);
+        }
+
         Assert.IsType<Message>(update0.RawRepresentation);
         Assert.Equal(MessageId, ((Message)update0.RawRepresentation!).MessageId);
     }
@@ -1853,8 +1866,10 @@ public sealed class A2AAgentTests : IDisposable
         Assert.Equal("Where would you like to fly?", textContent.Text);
     }
 
-    [Fact]
-    public async Task RunStreamingAsync_WithTaskArtifactUpdateEvent_YieldsResponseUpdateAsync()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunStreamingAsync_WithTaskArtifactUpdateEvent_YieldsResponseUpdateAsync(bool includeMetadata)
     {
         // Arrange
         const string TaskId = "task-artifact-123";
@@ -1867,6 +1882,7 @@ public sealed class A2AAgentTests : IDisposable
             {
                 TaskId = TaskId,
                 ContextId = ContextId,
+                Metadata = includeMetadata ? new() { ["source"] = JsonSerializer.SerializeToElement("catalog") } : null,
                 Artifact = new()
                 {
                     ArtifactId = "artifact-789",
@@ -1897,6 +1913,15 @@ public sealed class A2AAgentTests : IDisposable
         // Assert - artifact content should be in the update
         Assert.NotEmpty(update0.Contents);
         Assert.Equal(ArtifactContent, update0.Text);
+        Assert.NotNull(update0.AdditionalProperties);
+        if (includeMetadata)
+        {
+            Assert.Equal("catalog", Assert.IsType<JsonElement>(update0.AdditionalProperties["source"]).GetString());
+        }
+        else
+        {
+            Assert.Empty(update0.AdditionalProperties);
+        }
 
         // Assert - session should be updated with context and task IDs
         var a2aSession = (A2AAgentSession)session;
