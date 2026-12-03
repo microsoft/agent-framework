@@ -70,5 +70,6 @@ mismatch as a defect. Add confirmed regression cases to the relevant
 excluding them from the comparison.
 
 The GitHub workflow runs nightly and on demand, not on pushes or pull requests.
-It restores the example database from a prior run and saves it when the suite
-finds a failure.
+It runs the agent abstractions and declarative workflows pairs as independent
+matrix jobs. Each job has its own report and Hypothesis cache, and a failure in
+one doesn't cancel the other.
