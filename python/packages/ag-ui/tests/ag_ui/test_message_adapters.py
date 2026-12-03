@@ -1515,9 +1515,13 @@ def test_snapshot_media_round_trips_through_installed_protocol():
         "role": "user",
         "id": "m1",
         "content": [{"type": "binary", "mimeType": "image/png", "url": "https://example.com/image.png"}],
+        "extension": None,
     }
     event = MessagesSnapshotEvent.model_validate({"messages": _project_host_payload_history([message])})
-    assert _event_messages_to_snapshot_dicts(list(event.messages)) == [message]
+    restored = _event_messages_to_snapshot_dicts(list(event.messages))
+    assert len(restored) == 1
+    # Older protocol versions include additional optional fields with None defaults.
+    assert {key: restored[0][key] for key in message} == message
 
 
 @pytest.mark.parametrize(

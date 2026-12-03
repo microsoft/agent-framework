@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using A2A;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.DependencyInjection;
 using Moq;
 using Moq.Protected;
 
@@ -43,6 +44,25 @@ public sealed class A2AAgentHandlerTests
         Assert.NotNull(capturedOptions);
         Assert.Null(capturedOptions.AllowBackgroundResponses);
         Assert.Null(capturedOptions.AdditionalProperties);
+    }
+
+    /// <summary>
+    /// Verifies that running an agent through the handler marks the hosted agent feature as used.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteAsync_MarksHostedAgentFeatureUsedAsync()
+    {
+        // Arrange
+        A2AAgentHandler handler = CreateHandler(CreateAgentMock(_ => { }));
+
+        // Act
+        await InvokeExecuteAsync(handler, new RequestContext
+        {
+            TaskId = "", ContextId = "ctx", StreamingResponse = false, Message = new Message { MessageId = "test-id", Role = Role.User, Parts = [new Part { Text = "Hello" }] }
+        });
+
+        // Assert
+        A2AEndpointRouteBuilderExtensionsTests.AssertFeatureUsed(71);
     }
 
     /// <summary>
@@ -385,8 +405,10 @@ public sealed class A2AAgentHandlerTests
     {
         // Arrange
         var agentMock = new Mock<AIAgent>(MockBehavior.Strict);
+        agentMock.SetupGet(x => x.Name).Returns("TestAgent");
         var sessionStore = new Mock<AgentSessionStore>(MockBehavior.Strict);
         A2AAgentHandler handler = CreateHandler(agentMock, agentSessionStore: sessionStore.Object);
+        agentMock.Invocations.Clear();
         var context = new RequestContext
         {
             StreamingResponse = streaming,
@@ -2579,6 +2601,56 @@ public sealed class A2AAgentHandlerTests
     }
 
     /// <summary>
+    /// Verifies that session loads and saves use the agent identity and the caller's isolation key.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteAsync_WithIsolationKeyProvider_ScopesSessionKeyToAgentAndCallerAsync()
+    {
+        // Arrange
+        var mockSessionStore = new Mock<AgentSessionStore> { CallBase = true };
+        mockSessionStore
+            .Setup(x => x.GetSessionAsync(It.IsAny<AIAgent>(), It.IsAny<AgentSessionStoreKey>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new TestAgentSession());
+        mockSessionStore
+            .Setup(x => x.SaveSessionAsync(It.IsAny<AIAgent>(), It.IsAny<AgentSessionStoreKey>(), It.IsAny<AgentSession>(), It.IsAny<CancellationToken>()))
+            .Returns(ValueTask.CompletedTask);
+        var keyProvider = new Mock<AgentIsolationKeyProvider>();
+        keyProvider.Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>())).ReturnsAsync("alice");
+        using ServiceProvider services = new ServiceCollection().AddSingleton(keyProvider.Object).BuildServiceProvider();
+
+        AgentResponse response = new([new ChatMessage(ChatRole.Assistant, "Done!")]);
+        A2AAgentHandler handler = CreateHandler(
+            CreateAgentMockWithResponse(response),
+            agentSessionStore: mockSessionStore.Object,
+            isolationFactory: IsolationKeyScopedAgentSessionStoreFactory.Create(services, "TestAgent"));
+        var expectedKey = new AgentSessionStoreKey("ctx-iso")
+            .WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "TestAgent")
+            .WithPartition(IsolationKeyScopedAgentSessionStore.IsolationPartitionName, "alice");
+
+        // Act
+        var eventQueue = new AgentEventQueue();
+        var events = new EventCollector();
+        var readerTask = ReadEventsAsync(eventQueue, events);
+        await handler.ExecuteAsync(
+            new RequestContext
+            {
+                StreamingResponse = false,
+                TaskId = "task-1", ContextId = "ctx-iso",
+                Message = new Message { MessageId = "m1", Role = Role.User, Parts = [new Part { Text = "Hello" }] },
+            },
+            eventQueue,
+            CancellationToken.None);
+        eventQueue.Complete(null);
+        await readerTask;
+
+        // Assert
+        mockSessionStore.Verify(x => x.GetSessionAsync(It.IsAny<AIAgent>(), expectedKey, It.IsAny<CancellationToken>()), Times.Once);
+        mockSessionStore.Verify(
+            x => x.SaveSessionAsync(It.IsAny<AIAgent>(), expectedKey, It.IsAny<AgentSession>(), It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    /// <summary>
     /// Verifies that on the continuation path, SaveSessionAsync is called with
     /// CancellationToken.None rather than the caller's cancellation token.
     /// </summary>
@@ -2636,15 +2708,16 @@ public sealed class A2AAgentHandlerTests
     private static A2AAgentHandler CreateHandler(
         Mock<AIAgent> agentMock,
         AgentRunMode? runMode = null,
-        AgentSessionStore? agentSessionStore = null)
+        AgentSessionStore? agentSessionStore = null,
+        IsolationKeyScopedAgentSessionStoreFactory? isolationFactory = null)
     {
         runMode ??= AgentRunMode.ReturnMessage;
 
-        var hostAgent = new AIHostAgent(
-            innerAgent: agentMock.Object,
-            sessionStore: agentSessionStore ?? new InMemoryAgentSessionStore());
-
-        return new A2AAgentHandler(hostAgent, runMode);
+        return new A2AAgentHandler(
+            agentMock.Object,
+            agentSessionStore ?? new InMemoryAgentSessionStore(),
+            isolationFactory ?? IsolationKeyScopedAgentSessionStoreFactory.Create(new ServiceCollection().BuildServiceProvider(), "TestAgent"),
+            runMode);
     }
 
     private static Mock<AIAgent> CreateAgentMock(Action<AgentRunOptions?> optionsCallback)

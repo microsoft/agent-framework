@@ -39,6 +39,7 @@ SMOKE_IMPORTS: dict[str, tuple[str, ...]] = {
     "agent-framework-bedrock": ("agent_framework.amazon:BedrockChatClient",),
     "agent-framework-chatkit": ("agent_framework.chatkit:stream_agent_response",),
     "agent-framework-claude": ("agent_framework.anthropic:ClaudeAgent",),
+    "agent-framework-cohere": ("agent_framework_cohere:CohereEmbeddingClient",),
     "agent-framework-copilotstudio": ("agent_framework.microsoft:CopilotStudioAgent",),
     "agent-framework-declarative": ("agent_framework.declarative:AgentFactory",),
     "agent-framework-devui": ("agent_framework.devui:serve",),

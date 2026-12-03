@@ -1074,7 +1074,7 @@ public sealed class FoundryAgentLifetimeTests
             AgentSessionStoreKey key,
             CancellationToken cancellationToken = default)
         {
-            this.Identities.Enqueue(FoundryHostingAgent.GetSessionStorageIdentity(agent, allowInstanceId: true));
+            this.Identities.Enqueue(FoundryAgentSessionKeyEncoder.GetAgentIdentity(key));
             return new((AgentSession?)null);
         }
 
@@ -1084,7 +1084,7 @@ public sealed class FoundryAgentLifetimeTests
             AgentSession session,
             CancellationToken cancellationToken = default)
         {
-            this.Identities.Enqueue(FoundryHostingAgent.GetSessionStorageIdentity(agent, allowInstanceId: true));
+            this.Identities.Enqueue(FoundryAgentSessionKeyEncoder.GetAgentIdentity(key));
             return default;
         }
 

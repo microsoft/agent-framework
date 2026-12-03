@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -29,6 +30,7 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
 
     private WebApplication? _app;
     private HttpClient? _httpClient;
+    private readonly ConcurrentQueue<AgentSessionStoreKey> _recordedSaveKeys = new();
 
     [Fact]
     public async Task ResponseState_IsAccessibleOnlyToItsOwnerAsync()
@@ -274,14 +276,14 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task BackgroundResponse_WithNestedIsolationStore_PreservesCallerIsolationAsync(
+    public async Task BackgroundResponse_SavesSessionWithAgentAndCallerPartitionsAsync(
         bool mapRegisteredResponseService)
     {
         // Arrange
         HttpClient client = await this.CreateTestServerAsync(
             mapRegisteredResponseService,
             withSessionStore: true,
-            nestIsolationStore: true);
+            recordSessionKeys: true);
         string requestBody = JsonSerializer.Serialize(new
         {
             metadata = new { entity_id = AgentName },
@@ -308,6 +310,12 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
             Alice,
             responseId,
             mapRegisteredResponseService ? "/v1/responses" : $"/{AgentName}/v1/responses");
+        Assert.NotEmpty(this._recordedSaveKeys);
+        Assert.All(this._recordedSaveKeys, key =>
+        {
+            Assert.Equal(AgentName, key.Partitions![AgentSessionStoreKey.AgentIdPartitionName]);
+            Assert.Equal(Alice, key.Partitions![IsolationKeyScopedAgentSessionStore.IsolationPartitionName]);
+        });
     }
 
     [Theory]
@@ -495,7 +503,7 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
         bool mapRegisteredResponseService = false,
         bool withIsolation = true,
         bool withSessionStore = false,
-        bool nestIsolationStore = false)
+        bool recordSessionKeys = false)
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -509,13 +517,10 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
             chatClientServiceKey: "chat-client");
         if (withSessionStore)
         {
-            if (nestIsolationStore)
+            if (recordSessionKeys)
             {
                 agentBuilder.WithSessionStore(
-                    (services, _) => new TestDelegatingAgentSessionStore(
-                        new IsolationKeyScopedAgentSessionStore(
-                            new InMemoryAgentSessionStore(),
-                            services.GetRequiredService<AgentIsolationKeyProvider>())));
+                    (_, _) => new RecordingAgentSessionStore(new InMemoryAgentSessionStore(), this._recordedSaveKeys));
             }
             else
             {
@@ -581,6 +586,13 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
         }
     }
 
-    private sealed class TestDelegatingAgentSessionStore(AgentSessionStore innerStore)
-        : DelegatingAgentSessionStore(innerStore);
+    private sealed class RecordingAgentSessionStore(AgentSessionStore innerStore, ConcurrentQueue<AgentSessionStoreKey> saveKeys)
+        : DelegatingAgentSessionStore(innerStore)
+    {
+        public override ValueTask SaveSessionAsync(AIAgent agent, AgentSessionStoreKey key, AgentSession session, CancellationToken cancellationToken = default)
+        {
+            saveKeys.Enqueue(key);
+            return base.SaveSessionAsync(agent, key, session, cancellationToken);
+        }
+    }
 }
