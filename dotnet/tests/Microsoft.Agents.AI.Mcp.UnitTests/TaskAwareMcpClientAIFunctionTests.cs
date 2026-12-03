@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
@@ -250,6 +251,42 @@ public class TaskAwareMcpClientAIFunctionTests
     }
 
     [Fact]
+    public async Task InvokeAsync_LocalCancellationDuringInput_CancelsRemoteTaskAsync()
+    {
+        // Arrange
+        var handlerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        McpServerPrimitiveCollection<McpServerTool> tools = [
+            TestTools.Create("confirmation-tool", async (McpServer server, CancellationToken token) =>
+            {
+                var input = await server.ElicitAsync(
+                    new ElicitRequestParams { Message = "Confirm the operation.", RequestedSchema = new() }, token);
+                return input.Action;
+            }),
+        ];
+        var clientOptions = new McpClientOptions();
+        clientOptions.Handlers.ElicitationHandler = async (_, token) =>
+        {
+            handlerStarted.SetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return new ElicitResult { Action = "decline" };
+        };
+        await using var fixture = await InMemoryMcpServerFixture.CreateAsync(tools, clientOptions: clientOptions);
+        var wrapped = (await fixture.Client.ListAgentToolsWithTasksAsync()).Single();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task<object?> invocation = wrapped.InvokeAsync(arguments: null, cts.Token).AsTask();
+        await handlerStarted.Task.WaitAsync(cts.Token);
+
+        // Act
+        cts.Cancel();
+
+        // Assert
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => invocation);
+        Assert.Equal(1, fixture.InputRequestCount);
+        Assert.Equal(1, fixture.CancellationRequestCount);
+        Assert.Equal(1, fixture.SuccessfulCancellationTransitionCount);
+    }
+
+    [Fact]
     public async Task InvokeAsync_ForwardsNullPrimitiveAndComplexArgumentsAsync()
     {
         // Arrange
@@ -269,11 +306,13 @@ public class TaskAwareMcpClientAIFunctionTests
         ];
         await using InMemoryMcpServerFixture fixture = await InMemoryMcpServerFixture.CreateAsync(tools);
         AIFunction wrapped = (await fixture.Client.ListAgentToolsWithTasksAsync()).Single();
+        using var document = JsonDocument.Parse("""[1.20e+2,null,{"caseSensitive":true}]""");
         var arguments = new AIFunctionArguments
         {
             ["optional"] = null,
             ["count"] = 3,
             ["payload"] = new Dictionary<string, object?> { ["label"] = "nested" },
+            ["alreadyJson"] = document.RootElement,
         };
 
         // Act
@@ -284,6 +323,7 @@ public class TaskAwareMcpClientAIFunctionTests
         Assert.Equal(JsonValueKind.Null, observedArguments!["optional"].ValueKind);
         Assert.Equal(3, observedArguments["count"].GetInt32());
         Assert.Equal("nested", observedArguments["payload"].GetProperty("label").GetString());
+        Assert.Equal(document.RootElement.GetRawText(), observedArguments["alreadyJson"].GetRawText());
     }
 
     [Fact]
@@ -303,6 +343,45 @@ public class TaskAwareMcpClientAIFunctionTests
 
         // Assert
         Assert.Equivalent(innerResult, wrappedResult);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InvokeAsync_MultipleContentBlocks_PreservesOrderAndApplicationMetadataAsync(bool includeApplicationMetadata)
+    {
+        // Arrange
+        var metadata = new JsonObject { [MetaKeys.ServerInfo] = new JsonObject { ["name"] = "test-server", ["version"] = "1.0.0" } };
+        if (includeApplicationMetadata)
+        {
+            metadata["example.com/report"] = new JsonObject { ["revision"] = 2 };
+        }
+
+        McpServerPrimitiveCollection<McpServerTool> tools = [
+            TestTools.Create("report-tool", () => new CallToolResult
+            {
+                Meta = metadata,
+                Content = [new TextContentBlock { Text = "summary" }, new TextContentBlock { Text = "details" }],
+            }),
+        ];
+        await using var fixture = await InMemoryMcpServerFixture.CreateAsync(tools);
+        var wrapped = (await fixture.Client.ListAgentToolsWithTasksAsync()).Single();
+
+        // Act
+        object? result = await wrapped.InvokeAsync(arguments: null, CancellationToken.None);
+
+        // Assert
+        if (includeApplicationMetadata)
+        {
+            var envelope = Assert.IsType<JsonElement>(result);
+            Assert.Equal(2, envelope.GetProperty("_meta").GetProperty("example.com/report").GetProperty("revision").GetInt32());
+            Assert.Equal(["summary", "details"], envelope.GetProperty("content").EnumerateArray().Select(c => c.GetProperty("text").GetString()));
+        }
+        else
+        {
+            var content = Assert.IsAssignableFrom<IEnumerable<AIContent>>(result);
+            Assert.Equal(["summary", "details"], content.Select(c => Assert.IsType<TextContent>(c).Text));
+        }
     }
 
     [Fact]
