@@ -83,6 +83,9 @@ members = [ "packages/*" ]
 exclude = [ "packages/lab" ]
 
 [tool.uv.sources]
+# Development-only Skills SDK pin. Replace both sources with a released version floor before merging this layer.
+mcp = { git = "https://github.com/modelcontextprotocol/python-sdk", rev = "77001c96f9507be0f4d009b83210a384a5e08bda" }
+mcp-types = { git = "https://github.com/modelcontextprotocol/python-sdk", rev = "77001c96f9507be0f4d009b83210a384a5e08bda", subdirectory = "src/mcp-types" }
 agent-framework = { workspace = true }
 agent-framework-core = { workspace = true }
 agent-framework-a2a = { workspace = true }
