@@ -44,6 +44,24 @@ IChatClient chatClient = new OpenAIClient(
 // and builder.Services.UseClaimsBasedAgentIsolation(), using a claim that uniquely identifies each caller.
 // See the AG-UI samples README's "Security considerations" for configuration and client requirements.
 
+// Server tools that the agent can execute.
+[Description("Get the current UTC time.")]
+static DateTimeOffset GetCurrentTime()
+{
+    return DateTimeOffset.UtcNow;
+}
+
+[Description("Gets the forecast for a specific location and date")]
+static ServerWeatherForecastResponse GetServerWeatherForecast(ServerWeatherForecastRequest request)
+{
+    return new ServerWeatherForecastResponse
+    {
+        Summary = "Sunny",
+        TemperatureC = 25,
+        Date = request.Date,
+    };
+}
+
 // Register the agent with the host and configure it to use an in-memory session store
 // so that conversation state is maintained across requests. In production, you may want to use a persistent session store.
 builder
@@ -64,28 +82,14 @@ builder
         ChatOptions = new ChatOptions
         {
             Instructions = "You are a helpful assistant.",
-            Tools = services.GetKeyedServices<AITool>(name).ToList(),
+            Tools =
+            [
+                new HostedWebSearchTool(),
+                AIFunctionFactory.Create(GetCurrentTime, name: "get_current_time"),
+                AIFunctionFactory.Create(GetServerWeatherForecast, name: "get_server_weather_forecast", serializerOptions: AGUIServerSerializerContext.Default.Options),
+            ],
         },
     }, services: services))
-    .WithAITools(
-        new HostedWebSearchTool(),
-        AIFunctionFactory.Create(
-            () => DateTimeOffset.UtcNow,
-            name: "get_current_time",
-            description: "Get the current UTC time."),
-        AIFunctionFactory.Create(
-            ([Description("The weather forecast request")] ServerWeatherForecastRequest request) =>
-            {
-                return new ServerWeatherForecastResponse()
-                {
-                    Summary = "Sunny",
-                    TemperatureC = 25,
-                    Date = request.Date
-                };
-            },
-            name: "get_server_weather_forecast",
-            description: "Gets the forecast for a specific location and date",
-            AGUIServerSerializerContext.Default.Options))
     // By default, the session store requires an isolation key and rejects every request without one. This sample is a
     // single-user local demo with no AgentIsolationKeyProvider, so it allows requests without a key. Once a provider is
     // registered (see the warning above), its keys still keep each caller's sessions separate. For multi-user hosting,

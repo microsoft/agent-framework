@@ -25,7 +25,7 @@ using Microsoft.Agents.AI.Hosting.OpenAI;
 var builder = WebApplication.CreateBuilder(args);
 
 // Register your agents
-builder.AddAIAgent("assistant", "You are a helpful assistant.");
+builder.AddChatClientAgent("assistant", "You are a helpful assistant.");
 
 // Register DevUI services
 if (builder.Environment.IsDevelopment())
@@ -63,7 +63,7 @@ Configure a session store on every agent that exposes an
 `ApprovalRequiredAIFunction`:
 
 ```csharp
-builder.AddAIAgent("assistant", "You are a helpful assistant.")
+builder.AddChatClientAgent("assistant", "You are a helpful assistant.")
     .WithInMemorySessionStore();
 ```
 

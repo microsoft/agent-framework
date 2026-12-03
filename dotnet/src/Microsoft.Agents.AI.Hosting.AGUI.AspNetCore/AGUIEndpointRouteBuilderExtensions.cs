@@ -30,18 +30,17 @@ namespace Microsoft.Agents.AI.Hosting.AGUI.AspNetCore;
 public static class AGUIEndpointRouteBuilderExtensions
 {
     /// <summary>
-    /// Maps an AG-UI agent endpoint using an agent registered in dependency injection via <see cref="IHostedAgentBuilder"/>.
+    /// Maps an AG-UI agent endpoint using an agent registered in dependency injection via <see cref="IAgentHostBuilder"/>.
     /// </summary>
     /// <param name="endpoints">The endpoint route builder.</param>
-    /// <param name="agentBuilder">The hosted agent builder that identifies the agent registration.</param>
+    /// <param name="agentBuilder">The agent host builder that identifies the agent registration.</param>
     /// <param name="pattern">The URL pattern for the endpoint.</param>
     /// <returns>An <see cref="IEndpointConventionBuilder"/> for the mapped endpoint.</returns>
     /// <remarks>
     /// <para>
-    /// Singleton registrations are resolved once when the endpoint is mapped. Scoped and transient registrations are
-    /// resolved for each request as described in <see cref="MapAGUIServer(IEndpointRouteBuilder, string, string)"/>.
-    /// In both cases, the session store is resolved for each request and persisted sessions are partitioned by the
-    /// registration name.
+    /// The agent and its session store are resolved for each request as described in
+    /// <see cref="MapAGUIServer(IEndpointRouteBuilder, string, string)"/>, so the registered lifetime of the agent is
+    /// honored. Persisted sessions are partitioned by the registration name.
     /// </para>
     /// <para>
     /// See <see cref="MapAGUIServer(IEndpointRouteBuilder, string, AIAgent)"/> for authentication,
@@ -50,20 +49,13 @@ public static class AGUIEndpointRouteBuilderExtensions
     /// </remarks>
     public static IEndpointConventionBuilder MapAGUIServer(
         this IEndpointRouteBuilder endpoints,
-        IHostedAgentBuilder agentBuilder,
+        IAgentHostBuilder agentBuilder,
         [StringSyntax("route")] string pattern)
     {
         ArgumentNullException.ThrowIfNull(endpoints);
         ArgumentNullException.ThrowIfNull(agentBuilder);
 
-        if (agentBuilder.Lifetime != ServiceLifetime.Singleton)
-        {
-            return endpoints.MapAGUIServer(agentBuilder.Name, pattern);
-        }
-
-        string agentName = agentBuilder.Name;
-        var agent = endpoints.ServiceProvider.GetRequiredKeyedService<AIAgent>(agentName);
-        return MapAGUIServerCore(endpoints, pattern, _ => (agent, agentName));
+        return endpoints.MapAGUIServer(agentBuilder.Name, pattern);
     }
 
     /// <summary>

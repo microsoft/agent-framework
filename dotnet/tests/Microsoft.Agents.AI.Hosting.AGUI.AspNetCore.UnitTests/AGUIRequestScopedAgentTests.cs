@@ -68,11 +68,11 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task MapAGUIServer_WithHostedAgentBuilder_ResolvesTransientAgentPerRequestAsync()
+    public async Task MapAGUIServer_WithAgentHostBuilder_ResolvesTransientAgentPerRequestAsync()
     {
         // Arrange
         int createdAgents = 0;
-        IHostedAgentBuilder? agentBuilder = null;
+        IAgentHostBuilder? agentBuilder = null;
         await this.StartAsync(
             services =>
             {
@@ -98,11 +98,11 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task MapAGUIServer_WithSingletonHostedAgentBuilder_ResolvesAgentOnceAtMapTimeAsync()
+    public async Task MapAGUIServer_WithSingletonAgentHostBuilder_ReusesAgentAcrossRequestsAsync()
     {
         // Arrange
         int createdAgents = 0;
-        IHostedAgentBuilder? agentBuilder = null;
+        IAgentHostBuilder? agentBuilder = null;
         await this.StartAsync(
             services =>
             {
@@ -115,11 +115,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
                     })
                     .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
             },
-            app =>
-            {
-                app.MapAGUIServer(agentBuilder!, "/ag-ui");
-                Assert.Equal(1, createdAgents);
-            });
+            app => app.MapAGUIServer(agentBuilder!, "/ag-ui"));
 
         // Act
         await this.PostRunAsync("/ag-ui", "thread-1");

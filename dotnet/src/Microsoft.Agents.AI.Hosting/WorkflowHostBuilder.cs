@@ -4,12 +4,12 @@ using Microsoft.Extensions.Hosting;
 
 namespace Microsoft.Agents.AI.Hosting;
 
-internal sealed class HostedWorkflowBuilder : IHostedWorkflowBuilder
+internal sealed class WorkflowHostBuilder : IWorkflowHostBuilder
 {
     public string Name { get; }
     public IHostApplicationBuilder HostApplicationBuilder { get; }
 
-    public HostedWorkflowBuilder(string name, IHostApplicationBuilder hostApplicationBuilder)
+    public WorkflowHostBuilder(string name, IHostApplicationBuilder hostApplicationBuilder)
     {
         this.Name = name;
         this.HostApplicationBuilder = hostApplicationBuilder;

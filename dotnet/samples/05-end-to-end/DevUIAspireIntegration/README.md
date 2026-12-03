@@ -60,14 +60,14 @@ You still need to fill in the `Azure` section of `appsettings.json` (subscriptio
 
 ## Agent name matching with `WithAgentService`
 
-When connecting agent services to DevUI in the AppHost, you must pass the correct agent name via the `agents:` parameter. **This name must match the name used in `AddAIAgent(...)` inside each agent service's `Program.cs` — not the Aspire resource name.**
+When connecting agent services to DevUI in the AppHost, you must pass the correct agent name via the `agents:` parameter. **This name must match the name used in `AddChatClientAgent(...)` or `AddAIAgent(...)` inside each agent service's `Program.cs` — not the Aspire resource name.**
 
 For example, the WriterAgent Aspire resource is named `"writer-agent"`, but the agent is registered as `"writer"`:
 
 ```csharp
 // WriterAgent/Program.cs
-builder.AddAIAgent("writer", "You write short stories ...");
-//                  ^^^^^^^^ this is the agent name
+builder.AddChatClientAgent("writer", "You write short stories ...");
+//                         ^^^^^^^^ this is the agent name
 ```
 
 ```csharp
@@ -81,7 +81,7 @@ The AppHost must use these exact names:
 ```csharp
 // DevUIIntegration.AppHost/Program.cs
 builder.AddDevUI("devui")
-    .WithAgentService(writerAgent, agents: [new("writer")])   // ✅ matches AddAIAgent("writer", ...)
+    .WithAgentService(writerAgent, agents: [new("writer")])   // ✅ matches AddChatClientAgent("writer", ...)
     .WithAgentService(editorAgent, agents: [new("editor")])   // ✅ matches AddAIAgent("editor", ...)
     .WaitFor(writerAgent)
     .WaitFor(editorAgent);
@@ -89,7 +89,7 @@ builder.AddDevUI("devui")
 
 Using the wrong name (e.g., `new("writer-agent")` instead of `new("writer")`) will cause the aggregator to send an entity ID the backend doesn't recognize, resulting in 404 errors when interacting with the agent.
 
-If you omit the `agents:` parameter entirely, the aggregator defaults to a single agent named after the Aspire resource (e.g., `"writer-agent"`). Since agent services don't expose a `/v1/entities` discovery endpoint, **the Aspire resource name must exactly match the agent name registered via `AddAIAgent(...)` in the service's `Program.cs`**.
+If you omit the `agents:` parameter entirely, the aggregator defaults to a single agent named after the Aspire resource (e.g., `"writer-agent"`). Since agent services don't expose a `/v1/entities` discovery endpoint, **the Aspire resource name must exactly match the agent name registered via `AddChatClientAgent(...)` or `AddAIAgent(...)` in the service's `Program.cs`**.
 
 ## Running the sample
 

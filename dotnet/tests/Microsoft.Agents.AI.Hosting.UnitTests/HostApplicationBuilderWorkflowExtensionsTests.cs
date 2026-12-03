@@ -61,7 +61,7 @@ public class HostApplicationBuilderWorkflowExtensionsTests
         var result = builder.AddWorkflow("workflowName", (sp, key) => CreateTestWorkflow(key));
 
         Assert.NotNull(result);
-        Assert.IsType<IHostedWorkflowBuilder>(result, exactMatch: false);
+        Assert.IsType<IWorkflowHostBuilder>(result, exactMatch: false);
     }
 
     /// <summary>
@@ -289,10 +289,10 @@ public class HostApplicationBuilderWorkflowExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that AddAsAIAgent returns IHostedAgentBuilder with correct name.
+    /// Verifies that AddAsAIAgent returns IAgentHostBuilder with correct name.
     /// </summary>
     [Fact]
-    public void AddAsAIAgent_ReturnsHostedAgentBuilder()
+    public void AddAsAIAgent_ReturnsAgentHostBuilder()
     {
         var builder = new HostApplicationBuilder();
         const string WorkflowName = "testWorkflow";
@@ -302,15 +302,15 @@ public class HostApplicationBuilderWorkflowExtensionsTests
         var agentBuilder = workflowBuilder.AddAsAIAgent(AgentName);
 
         Assert.NotNull(agentBuilder);
-        Assert.IsType<IHostedAgentBuilder>(agentBuilder, exactMatch: false);
+        Assert.IsType<IAgentHostBuilder>(agentBuilder, exactMatch: false);
         Assert.Equal(AgentName, agentBuilder.Name);
     }
 
     /// <summary>
-    /// Verifies that AddAsAIAgent without name returns IHostedAgentBuilder with workflow name.
+    /// Verifies that AddAsAIAgent without name returns IAgentHostBuilder with workflow name.
     /// </summary>
     [Fact]
-    public void AddAsAIAgent_WithoutName_ReturnsHostedAgentBuilderWithWorkflowName()
+    public void AddAsAIAgent_WithoutName_ReturnsAgentHostBuilderWithWorkflowName()
     {
         var builder = new HostApplicationBuilder();
         const string WorkflowName = "testWorkflow";
@@ -319,7 +319,7 @@ public class HostApplicationBuilderWorkflowExtensionsTests
         var agentBuilder = workflowBuilder.AddAsAIAgent();
 
         Assert.NotNull(agentBuilder);
-        Assert.IsType<IHostedAgentBuilder>(agentBuilder, exactMatch: false);
+        Assert.IsType<IAgentHostBuilder>(agentBuilder, exactMatch: false);
         Assert.Equal(WorkflowName, agentBuilder.Name);
     }
 
@@ -455,7 +455,7 @@ public class HostApplicationBuilderWorkflowExtensionsTests
         var workflowBuilder = builder.AddWorkflow(WorkflowName, (sp, key) => CreateTestWorkflow(key));
 
         // Act
-        var agentBuilder = workflowBuilder.AddAsAIAgent("agent", lifetime);
+        workflowBuilder.AddAsAIAgent("agent", lifetime);
 
         // Assert
         var descriptor = builder.Services.FirstOrDefault(
@@ -464,7 +464,6 @@ public class HostApplicationBuilderWorkflowExtensionsTests
 
         Assert.NotNull(descriptor);
         Assert.Equal(lifetime, descriptor.Lifetime);
-        Assert.Equal(lifetime, agentBuilder.Lifetime);
     }
 
     /// <summary>

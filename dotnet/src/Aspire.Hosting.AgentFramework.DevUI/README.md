@@ -52,7 +52,7 @@ Each agent service only needs to map the standard OpenAI API endpoints — no cu
 
 ```csharp
 // In the agent service's Program.cs
-builder.AddAIAgent("writer", "You write short stories.");
+builder.AddChatClientAgent("writer", "You write short stories.");
 builder.Services.AddOpenAIResponses();
 builder.Services.AddOpenAIConversations();
 
