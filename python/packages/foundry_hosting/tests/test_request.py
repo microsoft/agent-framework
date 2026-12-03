@@ -58,6 +58,8 @@ def test_response_request_copies_the_payload() -> None:
     context = MagicMock(spec=ResponseContext)
     context.response_id = "outer-id"
     context.conversation_id = None
+    context.client_headers = {"x-client-tenant": "contoso"}
+    context.is_recovery = True
     scope = FoundryRequestScope(session_id="sandbox", user_id="user", call_id="call", is_hosted=True)
     request = ResponsesRequest(payload, context, scope, input_items=[])
 
@@ -66,6 +68,11 @@ def test_response_request_copies_the_payload() -> None:
     assert request.raw_request["metadata"] == {"source": "caller"}
     assert request.scope is scope
     assert request.response_id == "outer-id"
+    assert request.is_recovery is True
+    context.client_headers["x-client-tenant"] = "changed"
+    assert request.client_headers == {"x-client-tenant": "contoso"}
+    with pytest.raises(TypeError):
+        request.client_headers["x-client-tenant"] = "forged"  # type: ignore[index]
     assert not hasattr(request, "request")
     assert not hasattr(request, "parameters")
 
@@ -74,6 +81,8 @@ async def test_explicit_message_migration_helper_converts_only_current_turn() ->
     context = MagicMock(spec=ResponseContext)
     context.response_id = "outer-id"
     context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
     items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "current"}]}]
     approval = {"type": "mcp_approval_response", "approval_request_id": "pending", "approve": True}
     context.get_input_items = AsyncMock(return_value=[*items, approval])
@@ -98,6 +107,8 @@ def test_input_message_filters_raise_for_disallowed_role_or_content() -> None:
     context = MagicMock(spec=ResponseContext)
     context.response_id = "outer-id"
     context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
     request = ResponsesRequest(
         cast(CreateResponse, {"input": "current"}),
         context,
@@ -123,6 +134,8 @@ def test_input_message_filters_warn_and_remove_disallowed_input(caplog: pytest.L
     context = MagicMock(spec=ResponseContext)
     context.response_id = "outer-id"
     context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
     request = ResponsesRequest(
         cast(CreateResponse, {"input": "current"}),
         context,
@@ -158,6 +171,8 @@ def test_input_message_filters_validate_policy_without_input() -> None:
     context = MagicMock(spec=ResponseContext)
     context.response_id = "outer-id"
     context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
     request = ResponsesRequest(
         cast(CreateResponse, {"input": "current"}),
         context,

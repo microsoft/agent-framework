@@ -111,6 +111,18 @@ and old parser/storage aliases, raise Python `TypeError` before construction, ev
 Use the first-class parameters above for framework-supported configuration. Runtime model options,
 `client_kwargs`, and `function_invocation_kwargs` keep their existing meanings and validation.
 
+### Request context and shutdown hooks
+
+`parse_input` and request-aware factories receive a `ResponsesRequest` with `response_id`, `conversation_id`,
+forwarded `x-client-*` headers in `client_headers`, and `is_recovery`. Use them for per-request setup before the
+agent runs.
+
+Both Responses hosts accept `on_shutdown`, a sync or async callable run during graceful shutdown. Handlers
+registered later with `server.shutdown_handler(...)` are added after it instead of replacing host behavior. The
+SDK first drains in-flight responses, then the handlers run in order, then the agent host closes its agent. A
+failing handler is logged and does not prevent later handlers or host cleanup. The hosts do not provide a hook to
+wrap the response event stream.
+
 ## Toolbox tool approvals
 
 `FoundryToolbox` uses each discovered tool's `_meta.tool_configuration.require_approval` when
@@ -269,6 +281,11 @@ class AttachmentReview(Executor):
         await ctx.yield_output(f"Received {len(attachments)} attachments for: {prompt}")
 ```
 
+Continuations must answer every pending request in the exact checkpoint together; approvals and
+rejections may be mixed. Incomplete, duplicate, unknown, or mixed-input MCP approval batches fail
+after `response.created` with `error.code="invalid_prompt"`, leaving the checkpoint unchanged.
+HTTP 400 preflight for these batches requires a public preflight/request-context API from the SDK.
+
 Every native workflow host requires a request-aware sync or async factory,
 including local one-shot execution, continuation, approval/user-input pauses, and background recovery.
 The factory must return a freshly built graph and freshly owned executors,
@@ -409,7 +426,8 @@ Outer output checkpoints record which saved batches have been emitted, so recove
 replays only uncheckpointed output. Once the final output is saved, recovery can finish from that snapshot without
 calling the provider again; a later turn drops it from its working session. Shutdown during initial submission
 fails rather than replaying a job whose acceptance is unknown. Cancelling an in-flight submission does not prove
-the remote provider stopped it.
+the remote provider stopped it. Cancelling the outer response stops polling but does not cancel an accepted
+provider job; the chat-client abstraction has no provider cancel operation.
 Each poll retains the caller's generation options and `background=True`, so a tool-loop follow-up requests
 another background response and saves its next token. A crash after a local tool side effect but before that
 next token is saved can still repeat the tool on recovery; use idempotent tools or avoid provider background
@@ -424,6 +442,17 @@ official `azure-ai-agentserver-core` wheel containing
 [Azure/azure-sdk-for-python#49233](https://github.com/Azure/azure-sdk-for-python/pull/49233), updated minimum
 dependencies and `uv.lock`, and a concurrent queue-overflow regression proving rejected turns leave no pending futures. No future SDK
 version is assumed. Non-steerable agent background polling is unchanged.
+
+| Request | `background_source="host_managed"` (default) | `background_source="inference_service"` |
+| --- | --- | --- |
+| Foreground (`background` absent or `false`) | Foreground run. | Foreground run. |
+| `background=true`, `store=true` | The host runs the agent in the background; any client. | Passes `background=True` to the storing, resumable client and polls its private token. |
+| `background=true`, `store=false` | Rejected with HTTP 400. | Rejected with HTTP 400. |
+| Agent `default_options` or `parse_input` options set `background=True` | Rejected: a fixed agent at construction, a factory agent or parsed options with a failed response. | Rejected with a failed response unless the request is `background=true`. |
+
+`background_source="inference_service"` requires `history_source="inference_service"`. Native workflow hosts run
+outer background in the host, reject `background` in constituent agent defaults and options, and recover only stored
+background responses with `resilient_background=True`.
 
 ### Responses input policy
 
@@ -474,17 +503,54 @@ By default the Responses host consumes only the request input and host-owned pro
 unchanged `default_options` apply. The `extra_fields` policy reports unconsumed fields: `"warn"` (default) logs and
 ignores them, `"ignore"` drops them silently and `"error"` fails the response.
 
-To accept caller settings, supply a sync or async `parse_input(request: ResponsesRequest)` that returns
-`ParsedHostedAgentRequest(messages, options, stream=None, background=None)`. `messages` replace the current-turn
-input (stored history is still prepended), and a copy of `options` is passed as this turn's run options without
-changing the agent's `default_options`. `stream` and `background`, when set, must match the request flags. The parser
-owns the options it returns: the host checks only that they are a string-keyed mapping and does not inspect their keys
-or `extra_body` contents. The host still applies its own `store` decision for the selected history mode. Agents whose
-`run` does not accept an `options` keyword fail when the parser returns any options. The host does not inspect
-developer-provided `extra_body`; a nested transport override can supersede the host's storage setting. The developer
-is responsible for maintaining the selected history and storage contract. Raise `InvalidHostedRequest` for a
-client-visible parser error; other parser exceptions are treated as internal failures. See the
-[agent history and options samples](../../samples/04-hosting/foundry-hosted-agents/responses/basic/).
+To accept caller settings, supply a sync or async `parse_input(request: ResponsesRequest)`. `parse_input` replaces
+the removed `prepare_options` hook. It runs once per request, before an agent factory and before the agent, and
+returns `ParsedHostedAgentRequest(messages, options, stream=None, background=None)`. `messages` replace the
+current-turn input (stored history is still prepended). A copy of `options` is passed as this turn's run options
+without changing the agent's `default_options`. Run options override `default_options` key by key; `None` values
+are skipped, `tools` are appended (duplicate names fail), `metadata` and `logit_bias` are merged, and `instructions`
+are appended. Agents whose `run` does not accept an `options` keyword fail when the parser returns any options.
+
+Besides the input, `ResponsesRequest` exposes the trusted `scope`, `response_id`, `conversation_id`, the
+read-only forwarded `x-client-*` headers in `client_headers` (lowercase names, caller-supplied and untrusted), and
+`is_recovery`, which is `True` when the SDK re-enters a crash-recovered background response.
+
+The parser owns the options it returns. The host checks only that they are a string-keyed mapping, then applies:
+
+- `store`: replaced by the host with `history_source="host_managed"` (forced `False`, or removed for clients
+  that do not store) and `"inference_service"` (the request's `store`). With `"agent_managed"`, the host forces
+  `store=False` only for a `store=false` request; otherwise a parser-returned `store` is used.
+- `stream` and `background` are request flags, not run options. When the parser sets
+  `ParsedHostedAgentRequest.stream` or `.background`, a mismatch with the request fails the response.
+- Continuation keys (`conversation_id`, `previous_response_id`, `continuation_token`) and `extra_body` are
+  **not** removed or inspected. A returned continuation key or a nested `extra_body` transport override (such as
+  `store`) can supersede the host's history and storage setting. Do not return them; the developer is
+  responsible for the selected history and storage contract.
+
+Return only the options your application permits, so callers cannot replace the model or other developer defaults:
+
+```python
+ALLOWED_OPTIONS = {"temperature", "max_tokens"}
+
+
+def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+    # `model`, `instructions`, `tools`, and other unlisted caller settings are dropped,
+    # so the agent's default_options still apply to them.
+    options = {key: value for key, value in request.options.items() if key in ALLOWED_OPTIONS}
+    return ParsedHostedAgentRequest(messages=request.get_input_messages(allowed_roles={"user"}), options=options)
+```
+
+Raise `InvalidHostedRequest` for a client-visible parser error; its message is returned to the caller as a failed
+response (Responses) or HTTP 400 (Invocations). Any other exception raised by the parser, including `TypeError`
+and `ValueError`, is an internal failure with a generic message (HTTP 500 for Invocations). A parser that returns
+something other than `ParsedHostedAgentRequest` also fails the request with a public error. Native workflow hosts
+likewise return an `InvalidHostedRequest` message and replace other parser errors with a generic message, reject
+model options or client kwargs that override hosting, agent, or
+transport controls, and skip `parse_input` when recovering a background response, because the checkpoint already
+holds that turn's input; the workflow factory still runs and receives `is_recovery=True`. The agent host calls
+`parse_input` on recovery too. See the
+[agent history and options samples](../../samples/04-hosting/foundry-hosted-agents/responses/basic/) and
+[input parsing samples](../../samples/04-hosting/foundry-hosted-agents/responses/input_parsing/).
 
 `request.options` provides a per-request `ChatOptions` dictionary. It translates `max_output_tokens` to
 `max_tokens`, `parallel_tool_calls` to `allow_multiple_tool_calls`, function tool choices to `ToolMode`, and
@@ -682,7 +748,9 @@ Invocations sessions use the separate `invocation_sessions` store.
 
 Each stored agent turn saves a snapshot under its **own** outer `response.id`. For a named `conversation`, a
 separate mutable conversation-head key is also updated. Loaded MAF sessions use PR1's ETag condition for that key:
-a competing turn that advanced the head causes a visible conflict rather than a stale overwrite. A superseded
+a competing turn that advanced the head causes a visible conflict rather than a stale overwrite. In
+`"host_managed"` mode this check happens at commit, so the losing concurrent turn has already run its agent and
+tools; the host does not serialize same-conversation requests. A superseded
 steered turn saves its response snapshot but skips the head update. In `"inference_service"` or `"agent_managed"` history mode, a
 stored named-conversation turn first claims that head with a conditional write *before* calling the inner agent.
 Another request that read the old head loses the CAS; one that reads the claim fails before touching the provider.
@@ -803,11 +871,25 @@ outputs. Native Invocations workflows also require their complete pending reply 
 
 Clients must send all decisions in the currently issued MCP batch together. After
 each response, they must check for another approval request before continuing.
-On rejection, retry using the original `previous_response_id` or named conversation,
-not the failed response ID. Until the SDK provides the pre-header
-validation hook tracked by #9537, invalid batches return HTTP 200 with a terminal
-failed response after `response.created`. Pre-execution approval gating is unchanged;
-eager execution is separate vNext work tracked by #10334.
+**Partial approval replies (#9537):** the SDK does not expose a public preflight hook
+or request context before response creation. The hosts therefore cannot safely return
+HTTP 400 for an incomplete or invalid MCP approval batch before streaming. These
+invalid continuations fail after `response.created` with `error.code="invalid_prompt"`
+and do not dispatch the agent or consume pending approval state. HTTP 400 preflight
+requires an upstream public SDK API.
+Pre-execution approval gating is unchanged; eager execution is separate vNext work tracked by #10334.
+The workflow-as-agent adapter is no longer hosted; native workflows follow the workflow rules above.
+
+**Decision records (#10019):** when the agent host consumes approval replies, it appends a
+record to private session state, saved with the same guarded session write. Each record holds
+the approver's platform user ID (from the request identity headers, never from run state), the
+caller-facing and native approval IDs, the function call ID and name, a SHA-256 of the canonical
+arguments, the decision, any reason, and a UTC timestamp. Only the last 100 records are kept.
+Native workflows do not write decision records.
+
+**MCP call identity (#8418):** when a hosted `mcp_call` answers an approval this host issued,
+its `approval_request_id` is the caller-facing approval ID, including in stored history. The
+field is omitted when the mapping is unavailable.
 
 Remove `function_approval_store_provider` and imports of `FunctionApprovalStore`,
 `FoundryFunctionApprovalStore`, and `FunctionApprovalStoreProvider` when upgrading.

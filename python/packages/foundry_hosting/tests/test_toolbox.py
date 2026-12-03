@@ -2460,23 +2460,34 @@ async def test_toolbox_oauth_consent_remains_distinct_from_native_policy_approva
         session = await sessions.store.get(first["id"])
         assert session is not None
         before = session.to_dict()
-        rejected, _ = await post_consent_response(
-            host,
-            {
-                "input": [
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": "Keep this instruction."}],
-                    },
-                    *decisions,
-                ],
-                "previous_response_id": first["id"],
-                "stream": stream,
-            },
-        )
-        assert rejected["status"] == "failed"
-        assert "cannot be mixed with new input" in rejected["error"]["message"]
+        async with host_httpx.AsyncClient(
+            transport=host_httpx.ASGITransport(app=host), base_url="http://test"
+        ) as client:
+            rejected = await client.post(
+                "/responses",
+                json={
+                    "model": "test-model",
+                    "input": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "Keep this instruction."}],
+                        },
+                        *decisions,
+                    ],
+                    "previous_response_id": first["id"],
+                    "stream": stream,
+                },
+            )
+        assert rejected.status_code == 200, rejected.text
+        if stream:
+            data_lines = [line[6:] for line in rejected.text.splitlines() if line.startswith("data: ")]
+            failed = json.loads(data_lines[-1])["response"]
+        else:
+            failed = rejected.json()
+        assert failed["status"] == "failed", failed
+        assert failed["error"]["code"] == "invalid_prompt", failed
+        assert "cannot be mixed with new input" in failed["error"]["message"]
         unchanged = await sessions.store.get(first["id"])
         assert unchanged is not None and unchanged.to_dict() == before
         assert not mcp.calls

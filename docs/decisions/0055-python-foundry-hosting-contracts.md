@@ -228,10 +228,11 @@ complete batch of all pending replies.
 Clients must submit every decision in the currently issued MCP batch together, then check the next
 response for additional approvals. Retry an invalid batch against the original continuation.
 
-The interim transport emits a terminal failed response with HTTP 200 after `response.created`. The
-intended HTTP contract rejects incomplete hosted MCP approval sets before streaming, response headers,
-or `response.created`, without consuming pending authority. Exact pre-header HTTP 400 behavior remains
-blocked on a suitable public SDK validation hook under #9537; do not move `response.created` to simulate it.
+Under #9537, the hosts validate approval batches in the request handler and fail invalid batches with
+a terminal `response.failed` event using `invalid_prompt`. The Responses SDK does not expose a public
+preflight hook or request context before response creation, so the hosts cannot safely return HTTP 400
+before streaming without relying on private SDK APIs. Treat HTTP 400 preflight as blocked on an upstream
+public SDK API; do not call private SDK methods or move `response.created` to simulate pre-header behavior.
 
 Represent invocation-time OAuth consent as structured consent with incomplete response status.
 Pair each OAuth-interrupted invocation with one terminal result and preserve every authorized batch result.

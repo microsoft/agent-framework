@@ -175,6 +175,40 @@ def _build_response_server_options(  # pyright: ignore[reportUnusedFunction]
     )
 
 
+class _ShutdownChain:  # pyright: ignore[reportUnusedClass]
+    """Run the SDK drain, developer shutdown handlers, then host cleanup.
+
+    The AgentServer SDK keeps a single shutdown function, so registering a handler
+    would otherwise replace the SDK's in-flight response drain and hosting cleanup.
+    """
+
+    def __init__(
+        self,
+        *,
+        sdk_handler: Callable[[], Awaitable[None]] | None,
+        on_shutdown: Callable[[], Awaitable[None] | None] | None,
+        cleanup: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        self._sdk_handler = sdk_handler
+        self._handlers: list[Callable[[], Awaitable[None] | None]] = [] if on_shutdown is None else [on_shutdown]
+        self._cleanup = cleanup
+
+    def add(self, handler: Callable[[], Awaitable[None] | None]) -> None:
+        self._handlers.append(handler)
+
+    async def run(self) -> None:
+        for handler in (self._sdk_handler, *self._handlers, self._cleanup):
+            if handler is None:
+                continue
+            try:
+                result = handler()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                # One failed handler must not prevent later handlers or host cleanup.
+                logger.exception("A shutdown handler failed.")
+
+
 InputT = TypeVar("InputT", default=Any)
 OptionsT = TypeVar("OptionsT", bound="ChatOptions[Any]", default="ChatOptions[None]", covariant=True)
 
@@ -224,9 +258,12 @@ class WorkflowTurn(Generic[InputT]):
 class ParsedHostedAgentRequest(Generic[OptionsT]):
     """One hosted agent turn parsed from a Responses or Invocations request.
 
-    Both agent hosts accept a sync or async ``parse_input(request)`` returning this type.
-    ``messages`` and ``options`` map to ``agent.run(messages, options=...)``; ``stream`` and
-    ``background`` are host transport controls and are never passed as run options.
+    Both agent hosts accept a sync or async ``parse_input(request)`` returning this type. It runs once per
+    request, before an agent factory and the agent. ``messages`` and ``options`` map to
+    ``agent.run(messages, options=...)``; run options override the agent's ``default_options`` key by key, so
+    return only the options callers may set. ``stream`` and ``background`` are host transport controls and are
+    never passed as run options. Raise ``InvalidHostedRequest`` for a client-visible error; other parser
+    exceptions are reported as internal failures.
     Specify a provider-specific ``ChatOptions`` type to enable option autocomplete.
     Pass an empty dictionary when this turn has no options.
 
@@ -374,7 +411,12 @@ def _responses_chat_options(request: CreateResponse) -> ChatOptions:
 
 
 class ResponsesRequest:
-    """Expose generic inference options, the raw payload, trusted scope, and prepared input."""
+    """Expose generic inference options, the raw payload, trusted scope, and prepared input.
+
+    Responses hosts pass this to ``parse_input`` and request-aware factories. ``client_headers`` holds the
+    forwarded ``x-client-*`` headers and ``is_recovery`` reports a crash-recovered background response. The
+    native workflow host skips ``parse_input`` on recovery, but its factory still receives the request.
+    """
 
     def __init__(
         self,
@@ -388,6 +430,8 @@ class ResponsesRequest:
         self.scope = scope
         self.response_id = context.response_id
         self.conversation_id = context.conversation_id
+        self.client_headers: Mapping[str, str] = MappingProxyType(dict(context.client_headers))
+        self.is_recovery = context.is_recovery
         self._input_items = deepcopy(list(input_items))
         self._workflow_responses: Callable[[], dict[str, Any]] | None = None
         self._options: ChatOptions | None = None

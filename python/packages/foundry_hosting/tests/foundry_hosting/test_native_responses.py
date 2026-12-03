@@ -33,6 +33,7 @@ from agent_framework import (
     Workflow,
     WorkflowBuilder,
     WorkflowContext,
+    WorkflowEvent,
     handler,
     response_handler,
 )
@@ -46,19 +47,21 @@ from azure.ai.agentserver.responses import (
     ResponseExitForRecovery,
 )
 from azure.ai.agentserver.responses._id_generator import IdGenerator
+from azure.ai.agentserver.responses.aio import ResponseEventStream
 from azure.ai.agentserver.responses.models import CreateResponse
 from pydantic import BaseModel
 
 from agent_framework_foundry_hosting import (
     CheckpointStoreProvider,
     FoundryRequestScope,
+    InvalidHostedRequest,
     ResponsesHostServer,
     ResponsesRequest,
     ResponsesWorkflowHostServer,
     WorkflowTurn,
 )
-from agent_framework_foundry_hosting._responses_shared import _SignalledIterator
-from agent_framework_foundry_hosting._responses_workflow import _validate_reply_part
+from agent_framework_foundry_hosting._responses_shared import _OutputItemTracker, _SignalledIterator
+from agent_framework_foundry_hosting._responses_workflow import _record_buffered_usage, _validate_reply_part
 from agent_framework_foundry_hosting._shared import FoundryWorkflowBindingStore, HostedWorkflowRun
 
 from .web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
@@ -315,7 +318,7 @@ def _server(
     )
 
 
-async def _post(
+async def _post_raw(
     server: ResponsesWorkflowHostServer | ResponsesHostServer,
     input: Any,
     *,
@@ -323,16 +326,36 @@ async def _post(
     user: str = "user",
     call: str = "call",
     **kwargs: Any,
-) -> dict[str, Any]:
+) -> httpx.Response:
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
-        response = await client.post(
+        return await client.post(
             "/responses",
             params={"agent_session_id": sandbox},
             headers={"x-agent-user-id": user, "x-agent-foundry-call-id": call},
             json={"input": input, "agent_session_id": sandbox, **kwargs},
         )
+
+
+async def _post(
+    server: ResponsesWorkflowHostServer | ResponsesHostServer,
+    input: Any,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    response = await _post_raw(server, input, **kwargs)
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def _assert_failed_in_stream(response: httpx.Response, message: str) -> None:
+    assert response.status_code == 200, response.text
+    if "text/event-stream" in response.headers.get("content-type", ""):
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        body = events[-1]["response"]
+    else:
+        body = response.json()
+    assert body["status"] == "failed", body
+    assert body["error"]["code"] == "invalid_prompt", body
+    assert message in body["error"]["message"], body
 
 
 def _texts(response: dict[str, Any]) -> list[str]:
@@ -492,6 +515,70 @@ async def test_workflow_usage_keeps_each_agent_run_when_snapshots_replace() -> N
     assert response["status"] == "completed", response
     # Agent a runs twice in the fan-out superstep and once more in the next superstep.
     assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (3 * 250 + 70, 3 * 25 + 7)
+
+
+class _UsageThenFail(Executor):
+    def __init__(self, output: Any) -> None:
+        super().__init__("usage_then_fail")
+        self.output = output
+
+    @handler
+    async def run(self, message: str, ctx: WorkflowContext[str, Any]) -> None:
+        await ctx.yield_output(self.output)
+        raise RuntimeError("boom")
+
+
+@pytest.mark.parametrize(
+    "shape", ["message", "messages", "agent_response", "agent_response_usage", "chat_response_usage"]
+)
+async def test_workflow_failure_reports_usage_consumed_before_the_failure(shape: str) -> None:
+    usage: UsageDetails = {"input_token_count": 40, "output_token_count": 4}
+    usage_content = Content.from_usage(usage)
+    if shape == "message":
+        output: Any = Message(role="assistant", contents=[usage_content])
+    elif shape == "messages":
+        output = [Message(role="assistant", contents=[usage_content])]
+    elif shape == "agent_response":
+        output = AgentResponse(messages=[Message(role="assistant", contents=[usage_content])], usage_details=usage)
+    elif shape == "agent_response_usage":
+        output = AgentResponse(messages=[], usage_details=usage)
+    else:
+        output = ChatResponse(messages=[], usage_details=usage)
+
+    response = await _post(
+        _server(
+            lambda request: WorkflowBuilder(name="fail", start_executor=_UsageThenFail(output)).build(),
+            parser=_parse_text,
+        ),
+        "go",
+    )
+
+    assert response["status"] == "failed", response
+    assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (40, 4)
+
+
+def test_workflow_failure_does_not_count_executor_input_usage() -> None:
+    tracker = _OutputItemTracker(ResponseEventStream(response_id="response"))
+    response = AgentResponse(messages=[], usage_details={"input_token_count": 40})
+    _record_buffered_usage(tracker, [WorkflowEvent("executor_invoked", data=response, executor_id="executor")])
+    assert tracker.usage is None
+
+
+@pytest.mark.parametrize("abort_fails", [False, True])
+async def test_invalid_workflow_request_code_requires_persisted_abort(abort_fails: bool) -> None:
+    def parse_invalid(_request: ResponsesRequest) -> WorkflowTurn[str]:
+        raise InvalidHostedRequest("prompt must be a string")
+
+    server = _server(lambda request: _build(), parser=parse_invalid)
+    if abort_fails:
+        with patch.object(HostedWorkflowRun, "abort", new=AsyncMock(side_effect=RuntimeError("storage unavailable"))):
+            response = await _post(server, "bad")
+    else:
+        response = await _post(server, "bad")
+
+    assert response["status"] == "failed", response
+    expected_code = "server_error" if abort_fails else "invalid_prompt"
+    assert response["error"]["code"] == expected_code, response
 
 
 class _ReplaceUsageClient(BaseChatClient):
@@ -787,14 +874,15 @@ async def test_approval_wire_ids_bind_only_to_exact_pending_checkpoint() -> None
         {"type": "mcp_approval_response", "approval_request_id": wire_ids[0], "approve": True},
         {"type": "mcp_approval_response", "approval_request_id": wire_ids[1], "approve": False},
     ]
-    for replies in (
-        full[:1],
-        [full[0], dict(full[0]), full[1]],
-        [{**full[0], "approval_request_id": "forged"}, full[1]],
+    for replies, message in (
+        (full[:1], "complete pending workflow request batch"),
+        ([full[0], dict(full[0]), full[1]], "Duplicate workflow replies"),
+        ([{**full[0], "approval_request_id": "forged"}, full[1]], "unavailable in this exact pending checkpoint"),
+        ([*full, {"type": "message", "role": "user", "content": "more"}], "cannot be mixed with new input"),
     ):
-        rejected = await _post(server, replies, previous_response_id=first["id"])
-        assert rejected["status"] == "failed"
-        assert not rejected["output"]
+        for stream in (False, True):
+            rejected = await _post_raw(server, replies, previous_response_id=first["id"], stream=stream)
+            _assert_failed_in_stream(rejected, message)
     wrong_scope = await _post(server, full, sandbox="other", previous_response_id=first["id"])
     assert wrong_scope["status"] == "failed"
     completed = await _post(server, full, previous_response_id=first["id"])
@@ -802,6 +890,29 @@ async def test_approval_wire_ids_bind_only_to_exact_pending_checkpoint() -> None
     assert _texts(completed) == ["first:True", "second:False"]
     replay = await _post(server, full, previous_response_id=first["id"])
     assert replay["status"] == "failed"
+
+
+async def test_partial_conversation_approval_batch_is_rejected_before_claiming_the_checkpoint() -> None:
+    server = _server(lambda request: _build(_Approvals()), parser=_parse_text)
+    conversation = "conv_partial_approvals"
+    first = await _post(server, "/safe", conversation=conversation)
+    assert first["status"] == "completed", first
+    wire_ids = [item["id"] for item in first["output"] if item["type"] == "mcp_approval_request"]
+    full = [
+        {"type": "mcp_approval_response", "approval_request_id": wire_ids[0], "approve": False},
+        {"type": "mcp_approval_response", "approval_request_id": wire_ids[1], "approve": True},
+    ]
+    scope = FoundryRequestScope(session_id="sandbox", user_id="user", call_id="call", is_hosted=False)
+    head_before, _ = await FoundryWorkflowBindingStore(scope).get_head(conversation, conversation)
+
+    partial = await _post_raw(server, full[1:], conversation=conversation, stream=True)
+
+    _assert_failed_in_stream(partial, "complete pending workflow request batch")
+    head_after, _ = await FoundryWorkflowBindingStore(scope).get_head(conversation, conversation)
+    assert head_after == head_before
+    completed = await _post(server, full, conversation=conversation)
+    assert completed["status"] == "completed", completed
+    assert _texts(completed) == ["first:False", "second:True"]
 
 
 async def test_store_false_has_no_durable_native_state_and_cannot_pause() -> None:
@@ -816,6 +927,45 @@ async def test_store_false_has_no_durable_native_state_and_cannot_pause() -> Non
         assert not paused["output"]
         bindings.assert_not_called()
         checkpoints.assert_not_called()
+
+
+async def test_concurrent_continuations_of_one_response_dispatch_only_one_workflow_turn() -> None:
+    executed: list[str] = []
+
+    class _RecordingCounter(Executor):
+        def __init__(self) -> None:
+            super().__init__("counter")
+
+        @handler
+        async def count(self, message: _Ticket, ctx: WorkflowContext[str, _Summary]) -> None:
+            executed.append(message.text)
+            await ctx.yield_output(_Summary(text=message.text, count=len(executed)))
+
+    server = _server(lambda request: _build(_RecordingCounter()))
+    first = await _post(server, '{"text":"one"}')
+    assert first["status"] == "completed", first
+
+    both_read = asyncio.Event()
+    reads = 0
+    original_get_head = FoundryWorkflowBindingStore.get_head
+
+    async def concurrent_get_head(store: FoundryWorkflowBindingStore, *args: Any) -> Any:
+        nonlocal reads
+        result = await original_get_head(store, *args)
+        reads += 1
+        if reads == 2:
+            both_read.set()
+        await asyncio.wait_for(both_read.wait(), timeout=10)
+        return result
+
+    with patch.object(FoundryWorkflowBindingStore, "get_head", new=concurrent_get_head):
+        results = await asyncio.gather(
+            _post(server, '{"text":"left"}', previous_response_id=first["id"], call="call-left"),
+            _post(server, '{"text":"right"}', previous_response_id=first["id"], call="call-right"),
+        )
+
+    assert sorted(result["status"] for result in results) == ["completed", "failed"]
+    assert len(executed) == 2 and executed[0] == "one"
 
 
 async def test_unsupported_shared_workflow_is_not_cloned_or_unwrapped() -> None:
@@ -910,6 +1060,52 @@ async def test_private_executor_error_never_reaches_wire_or_native_logs(caplog: 
         for record in caplog.records
         if record.name.startswith("agent_framework_foundry_hosting")
     )
+
+
+async def test_shutdown_hooks_chain_with_sdk_drain() -> None:
+    calls: list[str] = []
+
+    async def on_shutdown() -> None:
+        calls.append("on_shutdown")
+
+    server = _server(on_shutdown=on_shutdown)
+    server._shutdown_chain._sdk_handler = AsyncMock(side_effect=lambda: calls.append("sdk"))  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+    server.shutdown_handler(AsyncMock(side_effect=lambda: calls.append("registered")))
+
+    await server._dispatch_shutdown()  # pyright: ignore[reportPrivateUsage]
+
+    assert calls == ["sdk", "on_shutdown", "registered"]
+
+
+async def test_parser_and_factory_receive_forwarded_client_headers() -> None:
+    seen: list[tuple[Mapping[str, str], bool]] = []
+
+    async def parse(request: ResponsesRequest) -> WorkflowTurn[Any]:
+        seen.append((request.client_headers, request.is_recovery))
+        return await _parse_text(request)
+
+    class _Echo(Executor):
+        def __init__(self) -> None:
+            super().__init__("echo")
+
+        @handler
+        async def start(self, message: str, ctx: WorkflowContext[str, str]) -> None:
+            await ctx.yield_output(message)
+
+    def factory(request: ResponsesRequest) -> Workflow:
+        seen.append((request.client_headers, request.is_recovery))
+        return _build(_Echo())
+
+    server = _server(factory, parser=parse)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+        response = await client.post(
+            "/responses",
+            params={"agent_session_id": "sandbox"},
+            headers={"x-agent-user-id": "user", "x-agent-foundry-call-id": "call", "x-client-tenant": "contoso"},
+            json={"input": "hello", "agent_session_id": "sandbox"},
+        )
+    assert response.status_code == 200, response.text
+    assert seen == [({"x-client-tenant": "contoso"}, False)] * 2
 
 
 async def test_typed_framework_output_hides_private_provider_continuation() -> None:
@@ -1605,6 +1801,61 @@ async def test_native_agent_executor_applies_options_without_mutating_defaults_o
     assert lifecycle == ["open", "close", "open", "close"]
     assert "private-provider-id" not in json.dumps(first)
     assert all("options" not in call["kwargs"] for call in calls)
+
+
+@pytest.mark.parametrize("background", [False, True])
+async def test_native_workflow_rejects_agent_default_provider_background(
+    background: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def create(request: ResponsesRequest) -> Workflow:
+        agent = Agent(
+            client=_RecordingClient(calls, []),
+            name="model",
+            default_options=cast(ChatOptions[Any], {"background": True}),
+        )
+        return _build(AgentExecutor(agent, id="model"))
+
+    server = _server(create, parser=_parse_text)
+    caplog.set_level(logging.ERROR, logger="agent_framework_foundry_hosting._responses_workflow")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+        response = await client.post(
+            "/responses",
+            json={"input": "hello", "agent_session_id": "sandbox", "store": True, "background": background},
+        )
+        result = await _poll(client, response.json()["id"]) if background else response.json()
+
+    assert result["status"] == "failed", result
+    assert "input validation (ValueError)" in caplog.text
+    assert calls == []
+
+
+async def test_native_workflow_rejects_unstored_resilient_background(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    server = _server(
+        parser=_parse_count,
+        response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
+        resilient_background=True,
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+        response = await client.post(
+            "/responses", json={"input": "1", "agent_session_id": "sandbox", "store": False, "background": True}
+        )
+    assert response.status_code == 400
+
+    request = CreateResponse(input="1", store=False, background=True)
+    context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+    context.is_recovery = True
+    token = set_request_context(FoundryAgentRequestContext(session_id="sandbox", user_id="user", call_id="call"))
+    try:
+        events = await _collect_workflow_events(server, request, context, asyncio.Event())
+    finally:
+        reset_request_context(token)
+    failed = next(event for event in events if isinstance(event, Mapping) and event["type"] == "response.failed")
+    assert "stored resilient background" in failed["response"]["error"]["message"]
 
 
 async def test_registry_backed_executor_gets_native_options_and_resource_lifecycle() -> None:

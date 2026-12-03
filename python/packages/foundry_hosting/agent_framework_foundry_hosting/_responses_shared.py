@@ -109,6 +109,11 @@ _NATIVE_APPROVAL_ID_KEY = "agent_framework_approval_id"
 _NATIVE_APPROVAL_SESSION_KEY = "agent_framework_approval_session_id"
 _NATIVE_APPROVAL_CORRELATION_PREFIX = "agent-framework-approval-v1:"
 _NATIVE_APPROVAL_OCCURRENCE_KEY = "_foundry_approval_occurrence"
+# Private session state: caller-facing approval wire ID -> issued native request and occurrence.
+_NATIVE_APPROVAL_ALIASES_KEY = "_foundry_approval_aliases"
+# Private session state: bounded record of consumed approval decisions.
+_APPROVAL_DECISIONS_KEY = "_foundry_approval_decisions"
+_MAX_APPROVAL_DECISIONS = 100
 _HOSTED_PROVIDER_STATE_KEY = "_foundry_provider_background"
 _HOSTED_SOURCE_CONVERSATION_KEY = "_foundry_source_conversation"
 _HOSTED_SERVICE_CHILD_KEY = "_foundry_service_child"
@@ -133,6 +138,10 @@ class _PublicResponseFailure(Exception):
         super().__init__(public_message or str(error) or type(error).__name__)
         self.error = error
         self.public_message = public_message or str(error) or type(error).__name__
+
+
+class _InvalidPromptFailure(_PublicResponseFailure):
+    """Mark a caller-validation failure for the Responses invalid_prompt error code."""
 
 
 async def _set_agent_session(  # pyright: ignore[reportUnusedFunction]
@@ -668,6 +677,19 @@ _RESERVED_RESPONSE_METADATA_KEY = "_internal_metadata"
 # region Active Builder State
 
 
+def _mcp_approval_request_id(content: Content) -> str | None:
+    """Return the explicit native approval reference carried by an MCP call."""
+    raw = content.raw_representation
+    native_id = (
+        cast(Mapping[str, Any], raw).get("approval_request_id")
+        if isinstance(raw, Mapping)
+        else getattr(raw, "approval_request_id", None)
+    )
+    if not isinstance(native_id, str) or not native_id:
+        native_id = content.additional_properties.get("approval_request_id")
+    return native_id if isinstance(native_id, str) and native_id else None
+
+
 class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
     """Converts a stream of agent ``Content`` into ``ResponseStreamEvent``s for one response.
 
@@ -715,6 +737,8 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._reasoning_encrypted_content: str | None = None
         self._fc_builder: OutputItemFunctionCallBuilder | None = None
         self._mcp_builder: OutputItemMcpCallBuilder | None = None
+        self._mcp_approval_request_id: str | None = None
+        self._approval_wire_ids: dict[str, str] = {}
         self._outstanding_function_calls: dict[str, str | None] = {}
         self._outstanding_computer_calls: set[str] = set()
         self._oauth_consent_requests: set[tuple[str, str]] = set()
@@ -830,6 +854,13 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             total_tokens=int(total_tokens) if total_tokens is not None else input_tokens + output_tokens,
         )
 
+    def record_usage(self, content: Content, *, usage_source: str | None = None) -> None:
+        """Account a usage content without emitting output."""
+        self._source_usage[usage_source] = add_usage_details(
+            None if content.merge_mode == "replace" else self._source_usage.get(usage_source),
+            content.usage_details,
+        )
+
     def close_usage_source(self, usage_source: str | None) -> None:
         """Retain a finished producer's usage so its next run's snapshots add to it."""
         usage = self._source_usage.pop(usage_source, None)
@@ -886,6 +917,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         *,
         complete_message: bool = False,
         approval_session_id: str | None = None,
+        approval_wire_ids: Mapping[str, str] | None = None,
         usage_source: str | None = None,
         final_answer_content_index: int | None = None,
     ) -> AsyncGenerator[ResponseStreamEvent]:
@@ -905,6 +937,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 message_id=update.message_id,
                 start_new_content_part=complete_message,
                 approval_session_id=approval_session_id,
+                approval_wire_ids=approval_wire_ids,
                 usage_source=usage_source,
             ):
                 yield event
@@ -918,6 +951,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         *,
         start_new_content_part: bool = False,
         approval_session_id: str | None = None,
+        approval_wire_ids: Mapping[str, str] | None = None,
         usage_source: str | None = None,
     ) -> AsyncGenerator[ResponseStreamEvent]:
         """Process a content item, yielding its events.
@@ -931,6 +965,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             start_new_content_part: Whether text and refusal content start a new independent
                 content part instead of continuing the current streaming occurrence.
             approval_session_id: Native session identity used only to scope stored wire correlation.
+            approval_wire_ids: Pre-assigned caller-facing approval item IDs, keyed by native approval correlation.
             usage_source: The producer of ``content``. A ``replace`` usage snapshot replaces only
                 the open usage of the same producer, never restored or other producers' usage.
         """
@@ -1025,8 +1060,11 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             accumulated = "".join(self._accumulated)
             yield self._mcp_builder.emit_arguments_done(accumulated)
             yield self._mcp_builder.emit_completed()
-            yield self._mcp_builder.emit_done(output=_stringify_mcp_output(content.output))
+            yield self._with_mcp_approval_identity(
+                self._mcp_builder, self._mcp_builder.emit_done(output=_stringify_mcp_output(content.output))
+            )
             self._mcp_builder = None
+            self._mcp_approval_request_id = None
             self._active_type = None
             self._active_id = None
             self._accumulated.clear()
@@ -1050,11 +1088,13 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 name=content.tool_name or "",
                 item_id=content.call_id,
             )
-            yield mcp_call.emit_added()
+            self._mcp_approval_request_id = self._outbound_mcp_approval_id(content)
+            yield self._with_mcp_approval_identity(mcp_call, mcp_call.emit_added())
             async for event in mcp_call.arguments(_json_safe_to_str(content.arguments)):
                 yield event
             yield mcp_call.emit_completed()
-            yield mcp_call.emit_done()
+            yield self._with_mcp_approval_identity(mcp_call, mcp_call.emit_done())
+            self._mcp_approval_request_id = None
 
         elif content.type == "mcp_server_tool_result":
             # Reached when there's no correlated in-progress mcp_server_tool_call to close against.
@@ -1178,7 +1218,9 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             if not content.id or function_call is None or not function_call.name:
                 raise ValueError("An approval request requires a native request ID and a named function call.")
             server_label = function_call.server_name or "agent_framework"
-            wire_id = IdGenerator.new_mcp_approval_request_item_id(str(self._stream.response["id"]))
+            wire_id = (approval_wire_ids or {}).get(content.id) or IdGenerator.new_mcp_approval_request_item_id(
+                str(self._stream.response["id"])
+            )
             item = OutputItemMcpApprovalRequest(
                 type="mcp_approval_request",
                 id=wire_id,
@@ -1229,10 +1271,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             yield builder.emit_done(oauth_item)
 
         elif content.type == "usage":
-            self._source_usage[usage_source] = add_usage_details(
-                None if content.merge_mode == "replace" else self._source_usage.get(usage_source),
-                content.usage_details,
-            )
+            self.record_usage(content, usage_source=usage_source)
 
         else:
             for event in self._close():
@@ -1355,7 +1394,33 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         )
         self._active_type = "mcp_server_tool_call"
         self._active_id = content.call_id or f"{content.server_name or 'default'}::{content.tool_name}"
-        yield self._mcp_builder.emit_added()
+        self._mcp_approval_request_id = self._outbound_mcp_approval_id(content)
+        yield self._with_mcp_approval_identity(self._mcp_builder, self._mcp_builder.emit_added())
+
+    def set_approval_wire_ids(self, approval_wire_ids: Mapping[str, str]) -> None:
+        """Map native approval request IDs to the caller-facing approval item IDs that hosting issued."""
+        self._approval_wire_ids = dict(approval_wire_ids)
+
+    def _outbound_mcp_approval_id(self, content: Content) -> str | None:
+        """Return the issued approval ID for a provider MCP call, only through its explicit approval reference."""
+        native_id = _mcp_approval_request_id(content)
+        return self._approval_wire_ids.get(native_id) if isinstance(native_id, str) and native_id else None
+
+    def _with_mcp_approval_identity(
+        self, builder: OutputItemMcpCallBuilder, event: ResponseStreamEvent
+    ) -> ResponseStreamEvent:
+        """Stamp the standard ``approval_request_id`` on an mcp_call item event and its response snapshot."""
+        approval_request_id = self._mcp_approval_request_id
+        if approval_request_id is None:
+            return event
+        item = cast(dict[str, Any], cast(dict[str, Any], event)["item"])
+        item["approval_request_id"] = approval_request_id
+        response_output = self._stream.response.get("output")
+        if isinstance(response_output, list):
+            output_items = cast(list[Any], response_output)
+            if builder.output_index < len(output_items) and isinstance(output_items[builder.output_index], dict):
+                cast(dict[str, Any], output_items[builder.output_index])["approval_request_id"] = approval_request_id
+        return event
 
     def _close(self, *, attach_sources: bool = False) -> Generator[ResponseStreamEvent]:
         if self._active_type in {"text", "refusal"}:
@@ -1409,8 +1474,9 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             accumulated = "".join(self._accumulated)
             yield self._mcp_builder.emit_arguments_done(accumulated)
             yield self._mcp_builder.emit_completed()
-            yield self._mcp_builder.emit_done()
+            yield self._with_mcp_approval_identity(self._mcp_builder, self._mcp_builder.emit_done())
             self._mcp_builder = None
+            self._mcp_approval_request_id = None
 
         self._active_type = None
         self._active_id = None
@@ -2189,7 +2255,7 @@ def _check_input_file_size(data_uri: str) -> None:
     # Four base64 characters carry three bytes, less the padding.
     size = len(encoded) * 3 // 4 - encoded[-2:].count("=") if separator else len(data_uri)
     if size >= _MAX_INPUT_FILE_BYTES:
-        raise _PublicResponseFailure(ValueError("Each input file must be under 50 MB."))
+        raise _InvalidPromptFailure(ValueError("Each input file must be under 50 MB."))
 
 
 def _convert_file_data(data_uri: str, filename: str | None = None) -> Content:
