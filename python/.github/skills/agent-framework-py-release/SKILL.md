@@ -389,7 +389,7 @@ Contract:
 - Prefer public `agent_framework.*` bridges. Never derive checks from build configuration (the root's
   `agent_framework_meta` is not its public API), or substitute a private implementation module.
   Packages without a bridge use their documented public top-level entry points. The explicit exceptions are
-  `agent_framework_azure_cosmos_memory`, `agent_framework_azure_documentdb`, `agent_framework_duckdb`,
+  `agent_framework_azure_cosmos_memory`, `agent_framework_azure_documentdb`, `agent_framework_cohere`, `agent_framework_duckdb`,
   `agent_framework_hosting`, `agent_framework_hosting_a2a`, `agent_framework_hosting_mcp`,
   `agent_framework_hosting_responses`, `agent_framework_hosting_telegram`, `agent_framework_mongodb`,
   `agent_framework_nvidia`, `agent_framework_oracle`, `agent_framework_postgres`, `agent_framework_qdrant`,

@@ -189,7 +189,8 @@ only to approved first-party endpoints.
 | 87 | `hosting.telegram` | Telegram hosting converters | `agent_framework_hosting_telegram.telegram_to_run` |
 | 88 | `lab` | Experimental Agent Framework Lab features | `agent_framework.lab` feature entry points |
 | 89 | `nvidia` | NVIDIA NIM embedding client | `agent_framework_nvidia.NvidiaEmbeddingClient` |
-| 90–127 | _reserved_ | future packages | — |
+| 90 | `cohere` | Cohere embedding clients | `agent_framework_cohere.CohereEmbeddingClient` / `CohereFoundryEmbeddingClient` |
+| 91–127 | _reserved_ | future packages | — |
 
 ## Index table — .NET (`agent-framework-dotnet`, version 1)
 
