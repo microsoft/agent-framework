@@ -51,8 +51,9 @@ public sealed class HostedAgentBuilderToolsExtensionsTests
     }
 
     [Fact]
-    public void RegisteredTools_ResolvesAllToolsForAgent()
+    public void WithAITools_ResolvesAllToolsForAgent()
     {
+        // Arrange
         var services = new ServiceCollection();
         services.AddSingleton<IChatClient>(new MockChatClient());
 
@@ -60,12 +61,12 @@ public sealed class HostedAgentBuilderToolsExtensionsTests
         var tool1 = new DummyAITool();
         var tool2 = new DummyAITool();
 
-        builder
-            .WithAITool(tool1)
-            .WithAITool(tool2);
+        // Act
+        var result = builder.WithAITools(tool1, tool2);
 
-        var serviceProvider = services.BuildServiceProvider();
-
+        // Assert
+        Assert.Same(builder, result);
+        using var serviceProvider = services.BuildServiceProvider();
         var agent1Tools = ResolveToolsFromAgent(serviceProvider, "test-agent");
         Assert.Contains(tool1, agent1Tools);
         Assert.Contains(tool2, agent1Tools);
@@ -467,6 +468,46 @@ public sealed class HostedAgentBuilderToolsExtensionsTests
                 .WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "test-agent")
                 .WithPartition(IsolationKeyScopedAgentSessionStore.IsolationPartitionName, "tenant-1"),
             It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Verifies that in-memory session state is available across scopes for the configured caller.
+    /// </summary>
+    [Fact]
+    public async Task WithInMemorySessionStore_RestoresSessionAcrossScopesAsync()
+    {
+        // Arrange
+        const string AgentName = "test-agent";
+        const string ConversationId = "conversation";
+        var services = new ServiceCollection();
+        var isolationKeyProvider = new Mock<AgentIsolationKeyProvider>();
+        isolationKeyProvider.Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>())).ReturnsAsync("local-caller");
+        services.AddSingleton(isolationKeyProvider.Object);
+        services.AddAIAgent(AgentName, (_, name) => new TestEchoAgent(name: name), ServiceLifetime.Scoped)
+            .WithInMemorySessionStore();
+        using var provider = services.BuildServiceProvider();
+        var key = new AgentSessionStoreKey(ConversationId).WithPartition(AgentSessionStoreKey.AgentIdPartitionName, AgentName);
+
+        using (IServiceScope scope = provider.CreateScope())
+        {
+            var agent = scope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName);
+            var store = scope.ServiceProvider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
+            var runStore = await IsolationKeyScopedAgentSessionStoreFactory.Create(scope.ServiceProvider, AgentName).CreateStoreAsync(store);
+            AgentSession session = await agent.CreateSessionAsync();
+            session.StateBag.SetValue("marker", "persisted");
+            await runStore.SaveSessionAsync(agent, key, session);
+        }
+
+        // Act
+        using IServiceScope nextScope = provider.CreateScope();
+        var nextAgent = nextScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName);
+        var nextStore = nextScope.ServiceProvider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
+        var nextRunStore = await IsolationKeyScopedAgentSessionStoreFactory.Create(nextScope.ServiceProvider, AgentName).CreateStoreAsync(nextStore);
+        AgentSession? restored = await nextRunStore.GetSessionAsync(nextAgent, key);
+
+        // Assert
+        Assert.NotNull(restored);
+        Assert.Equal("persisted", restored.StateBag.GetValue<string>("marker"));
     }
 
     private sealed class TestDelegatingAgentSessionStore(AgentSessionStore innerStore) : DelegatingAgentSessionStore(innerStore);
