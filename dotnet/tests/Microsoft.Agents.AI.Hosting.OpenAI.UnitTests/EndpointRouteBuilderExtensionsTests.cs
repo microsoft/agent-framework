@@ -32,7 +32,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         AssertFeatureUsed(74);
     }
 
-    private static void AssertFeatureUsed(int featureIndex)
+    internal static void AssertFeatureUsed(int featureIndex)
     {
 #pragma warning disable MAAI001
         string userAgent = FeatureUsage.ApplyToUserAgent(string.Empty);

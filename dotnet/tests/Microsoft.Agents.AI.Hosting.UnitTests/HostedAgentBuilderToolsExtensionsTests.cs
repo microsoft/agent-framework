@@ -428,7 +428,7 @@ public sealed class HostedAgentBuilderToolsExtensionsTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task WithSessionStore_DecoratedIsolation_PreservesConfiguredStoreAsync(bool useFactory)
+    public async Task WithSessionStore_RegistersConfiguredStoreAndIsolationAsync(bool useFactory)
     {
         // Arrange
         var services = new ServiceCollection();
@@ -440,8 +440,8 @@ public sealed class HostedAgentBuilderToolsExtensionsTests
         var session = new TestAgentSession();
         innerStore.Setup(s => s.GetSessionAsync(agent, It.IsAny<AgentSessionStoreKey>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(session);
-        var isolation = new IsolationKeyScopedAgentSessionStore(innerStore.Object, provider.Object);
-        var decoratedStore = new TestDelegatingAgentSessionStore(new TestDelegatingAgentSessionStore(isolation));
+        services.AddSingleton(provider.Object);
+        var decoratedStore = new TestDelegatingAgentSessionStore(new TestDelegatingAgentSessionStore(innerStore.Object));
         if (useFactory)
         {
             builder.WithSessionStore((sp, name) => decoratedStore);
@@ -455,33 +455,19 @@ public sealed class HostedAgentBuilderToolsExtensionsTests
 
         // Act
         var resolvedStore = servicesProvider.GetRequiredKeyedService<AgentSessionStore>("test-agent");
-        var key = new AgentSessionStoreKey("session-1").WithPartition("region", "west");
-        var result = await resolvedStore.GetSessionAsync(agent, key);
+        var key = new AgentSessionStoreKey("session-1").WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "test-agent");
+        var runStore = await IsolationKeyScopedAgentSessionStoreFactory.Create(servicesProvider, "test-agent").CreateStoreAsync(resolvedStore);
+        var result = await runStore.GetSessionAsync(agent, key);
 
         // Assert
         Assert.Same(decoratedStore, resolvedStore);
-        Assert.Same(isolation, resolvedStore.GetService<IsolationKeyScopedAgentSessionStore>());
         Assert.Same(session, result);
         innerStore.Verify(s => s.GetSessionAsync(
-            agent, key.WithPartition("isolation", "tenant-1"), It.IsAny<CancellationToken>()), Times.Once);
-    }
-
-    [Fact]
-    public void WithSessionStore_WithoutExistingIsolation_AddsIsolation()
-    {
-        // Arrange
-        var services = new ServiceCollection();
-        var builder = services.AddAIAgent("test-agent", (sp, name) => new Mock<AIAgent>().Object);
-        var store = new InMemoryAgentSessionStore();
-        builder.WithSessionStore(store);
-        using var provider = services.BuildServiceProvider();
-
-        // Act
-        var resolvedStore = provider.GetRequiredKeyedService<AgentSessionStore>("test-agent");
-
-        // Assert
-        Assert.IsType<IsolationKeyScopedAgentSessionStore>(resolvedStore);
-        Assert.Same(store, resolvedStore.GetService<InMemoryAgentSessionStore>());
+            agent,
+            new AgentSessionStoreKey("session-1")
+                .WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "test-agent")
+                .WithPartition(IsolationKeyScopedAgentSessionStore.IsolationPartitionName, "tenant-1"),
+            It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>
@@ -500,26 +486,27 @@ public sealed class HostedAgentBuilderToolsExtensionsTests
         services.AddAIAgent(AgentName, (_, name) => new TestEchoAgent(name: name), ServiceLifetime.Scoped)
             .WithInMemorySessionStore();
         using var provider = services.BuildServiceProvider();
+        var key = new AgentSessionStoreKey(ConversationId).WithPartition(AgentSessionStoreKey.AgentIdPartitionName, AgentName);
 
         using (IServiceScope scope = provider.CreateScope())
         {
             var agent = scope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName);
             var store = scope.ServiceProvider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
-            var hostedAgent = new AIHostAgent(agent, store, AgentName);
-            AgentSession session = await hostedAgent.GetOrCreateSessionAsync(ConversationId);
+            var runStore = await IsolationKeyScopedAgentSessionStoreFactory.Create(scope.ServiceProvider, AgentName).CreateStoreAsync(store);
+            AgentSession session = await agent.CreateSessionAsync();
             session.StateBag.SetValue("marker", "persisted");
-            await hostedAgent.SaveSessionAsync(ConversationId, session);
+            await runStore.SaveSessionAsync(agent, key, session);
         }
 
         // Act
         using IServiceScope nextScope = provider.CreateScope();
         var nextAgent = nextScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName);
         var nextStore = nextScope.ServiceProvider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
-        var nextHostedAgent = new AIHostAgent(nextAgent, nextStore, AgentName);
-        AgentSession restored = await nextHostedAgent.GetOrCreateSessionAsync(ConversationId);
+        var nextRunStore = await IsolationKeyScopedAgentSessionStoreFactory.Create(nextScope.ServiceProvider, AgentName).CreateStoreAsync(nextStore);
+        AgentSession? restored = await nextRunStore.GetSessionAsync(nextAgent, key);
 
         // Assert
-        Assert.IsType<IsolationKeyScopedAgentSessionStore>(nextStore);
+        Assert.NotNull(restored);
         Assert.Equal("persisted", restored.StateBag.GetValue<string>("marker"));
     }
 

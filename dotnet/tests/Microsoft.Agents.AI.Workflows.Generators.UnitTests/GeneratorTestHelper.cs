@@ -31,13 +31,7 @@ public static class GeneratorTestHelper
     {
         var syntaxTrees = sources.Select(s => CSharpSyntaxTree.ParseText(s)).ToArray();
 
-        var references = GetMetadataReferences();
-
-        var compilation = CSharpCompilation.Create(
-            assemblyName: "TestAssembly",
-            syntaxTrees: syntaxTrees,
-            references: references,
-            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        var compilation = CreateCompilation(syntaxTrees);
 
         var generator = new ExecutorRouteGenerator();
 
@@ -51,6 +45,13 @@ public static class GeneratorTestHelper
             outputCompilation,
             diagnostics);
     }
+
+    internal static CSharpCompilation CreateCompilation(params SyntaxTree[] syntaxTrees) =>
+        CSharpCompilation.Create(
+            assemblyName: "TestAssembly",
+            syntaxTrees: syntaxTrees,
+            references: GetMetadataReferences(),
+            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
     /// <summary>
     /// Runs the generator and asserts that it produces exactly one generated file with the expected content.

@@ -10,7 +10,10 @@ using Microsoft.Agents.AI.Purview.Models.Jobs;
 using Microsoft.Agents.AI.Purview.Models.Requests;
 using Microsoft.Agents.AI.Purview.Models.Responses;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Moq;
 
 namespace Microsoft.Agents.AI.Purview.UnitTests;
@@ -296,13 +299,15 @@ public sealed class ScopedContentProcessorTests
         Assert.Equal(ExecutionMode.EvaluateInline, executionMode);
     }
 
-    [Fact]
-    public void CheckApplicableScopes_MatchesUrlLocationHostCaseInsensitively()
+    [Theory]
+    [InlineData("")]
+    [InlineData("/sites/marketing")]
+    public void CheckApplicableScopes_MatchesUrlLocationHostCaseInsensitively(string suffix)
     {
         // Arrange
         ProcessContentRequest pcRequest = CreateProcessContentRequest();
         pcRequest.ContentToProcess.ProtectedAppMetadata.ApplicationLocation =
-            new("microsoft.graph.policyLocationUrl", "HTTPS://Contoso.com/sites/marketing");
+            new("microsoft.graph.policyLocationUrl", "HTTPS://Contoso.com" + suffix);
         ProtectionScopesResponse psResponse = new()
         {
             Scopes =
@@ -310,7 +315,7 @@ public sealed class ScopedContentProcessorTests
                 new()
                 {
                     Activities = ProtectionScopeActivities.UploadText,
-                    Locations = [new("#microsoft.graph.policyLocationUrl", "https://contoso.com/sites/marketing")],
+                    Locations = [new("#microsoft.graph.policyLocationUrl", "https://contoso.com" + suffix)],
                     ExecutionMode = ExecutionMode.EvaluateInline
                 }
             ]
@@ -528,47 +533,31 @@ public sealed class ScopedContentProcessorTests
         var settings = CreateValidPurviewSettings();
         var tokenInfo = new TokenInfo { TenantId = "tenant-123", UserId = "user-123", ClientId = "client-123" };
 
-        this._mockPurviewClient.Setup(x => x.GetUserInfoFromTokenAsync(It.IsAny<CancellationToken>(), null))
+        this._mockPurviewClient.Setup(x => x.GetUserInfoFromTokenAsync(It.IsAny<CancellationToken>(), settings.TenantId))
             .ReturnsAsync(tokenInfo);
 
-        var psResponse = new ProtectionScopesResponse
-        {
-            ScopeIdentifier = "etag-1",
-            Scopes =
-            [
-                new()
-                {
-                    Activities = ProtectionScopeActivities.UploadText,
-                    Locations =
-                    [
-                        new ("microsoft.graph.policyLocationApplication", "app-123")
-                    ],
-                    ExecutionMode = ExecutionMode.EvaluateInline
-                }
-            ]
-        };
-
-        this._mockCacheProvider.Setup(x => x.GetAsync<ProtectionScopesCacheKey, ProtectionScopesResponse>(
-            It.IsAny<ProtectionScopesCacheKey>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(psResponse);
-
-        var pcResponse = new ProcessContentResponse
-        {
-            ProtectionScopeState = ProtectionScopeState.Modified,
-            PolicyActions = []
-        };
-
-        this._mockPurviewClient.Setup(x => x.ProcessContentAsync(
-            It.IsAny<ProcessContentRequest>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(pcResponse);
+        var cache = new CacheProvider(new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions())), settings);
+        var processor = new ScopedContentProcessor(this._mockPurviewClient.Object, cache, this._mockChannelHandler.Object);
+        var refreshes = new List<ScopeRetrievalJob>();
+        this._mockChannelHandler.Setup(x => x.QueueJob(It.IsAny<ScopeRetrievalJob>()))
+            .Callback<BackgroundJobBase>(job => refreshes.Add(Assert.IsType<ScopeRetrievalJob>(job)));
+        var scopeIdentifiers = new List<string?>();
+        this._mockPurviewClient.Setup(x => x.ProcessContentAsync(It.IsAny<ProcessContentRequest>(), It.IsAny<CancellationToken>()))
+            .Callback<ProcessContentRequest, CancellationToken>((request, _) => scopeIdentifiers.Add(request.ScopeIdentifier))
+            .ReturnsAsync(new ProcessContentResponse { ProtectionScopeState = ProtectionScopeState.Modified });
 
         // Act
-        await this._processor.ProcessMessagesAsync(
-            messages, "session-123", Activity.UploadText, settings, "user-123", CancellationToken.None);
+        await processor.ProcessMessagesAsync(messages, "session-123", Activity.UploadText, settings, null, CancellationToken.None);
+        var firstRefresh = Assert.Single(refreshes);
+        var scopes = CreateApplicableProtectionScopesResponse();
+        await cache.SetAsync(firstRefresh.CacheKey, scopes, CancellationToken.None);
 
-        // Assert
-        this._mockCacheProvider.Verify(x => x.RemoveAsync(
-            It.IsAny<ProtectionScopesCacheKey>(), It.IsAny<CancellationToken>()), Times.Once);
+        await processor.ProcessMessagesAsync(messages, "session-123", Activity.UploadText, settings, null, CancellationToken.None);
+        await processor.ProcessMessagesAsync(messages, "session-123", Activity.UploadText, settings, null, CancellationToken.None);
+
+        // Assert: the changed scope is seen exactly once, then the processor refreshes it again.
+        Assert.Equal(new[] { null, scopes.ScopeIdentifier, null }, scopeIdentifiers);
+        Assert.Equal(2, refreshes.Count);
     }
 
     [Fact]
@@ -1326,7 +1315,9 @@ public sealed class ScopedContentProcessorTests
             new(ChatRole.User,
             [
                 new TextContent(string.Empty),
-                new DataContent(emptyData, "application/octet-stream")
+                new DataContent(emptyData, "application/octet-stream"),
+                new TextReasoningContent(string.Empty),
+                new UsageContent(new UsageDetails { InputTokenCount = 42 })
             ])
         ];
         PurviewSettings settings = CreateValidPurviewSettings();
@@ -1532,6 +1523,130 @@ public sealed class ScopedContentProcessorTests
         Assert.NotEqual(nameof(UnknownTestContent), content.Data);
     }
 
+    [Fact]
+    public async Task ProcessMessagesAsync_SubmitsReasoningUriAndToolResultForEvaluationAsync()
+    {
+        // Arrange
+        ChatMessage message = new(ChatRole.Assistant,
+        [
+            new TextReasoningContent("reasoning marker"),
+            new UriContent("https://assets.example.invalid/item.png", "image/png"),
+            new FunctionResultContent("test-call", "tool output marker"),
+        ]);
+        var settings = new PurviewSettings("TestApp");
+        this._mockPurviewClient.Setup(x => x.GetUserInfoFromTokenAsync(It.IsAny<CancellationToken>(), null))
+            .ReturnsAsync(new TokenInfo { TenantId = "test-tenant", ClientId = "test-app" });
+        var user = Guid.Parse("00000000-0000-0000-0000-000000000001");
+        message.SetUserId(Guid.Empty);
+        message.SetUserId(user);
+        List<ProcessContentRequest> requests = [];
+        this._mockPurviewClient.Setup(x => x.ProcessContentAsync(It.IsAny<ProcessContentRequest>(), It.IsAny<CancellationToken>()))
+            .Callback<ProcessContentRequest, CancellationToken>((request, _) => requests.Add(request))
+            .ReturnsAsync(new ProcessContentResponse());
+
+        // Act
+        var (blocked, resolvedUser) = await this._processor.ProcessMessagesAsync(
+            [message], null, Activity.DownloadText, settings, null, CancellationToken.None);
+
+        // Assert
+        Assert.False(blocked);
+        Assert.Equal(user.ToString(), resolvedUser);
+        Assert.All(requests, request =>
+        {
+            Assert.Equal(user.ToString(), request.UserId);
+            Assert.Equal("test-app", request.ContentToProcess.ProtectedAppMetadata.ApplicationLocation.Value);
+        });
+        Assert.Collection(requests,
+            request => Assert.Equal("reasoning marker", ReadText(request)),
+            request => Assert.Equal("image/png https://assets.example.invalid/item.png", ReadText(request)),
+            request => Assert.Contains("tool output marker", ReadText(request), StringComparison.Ordinal));
+
+        static string ReadText(ProcessContentRequest request) =>
+            Assert.IsType<PurviewTextContent>(Assert.Single(request.ContentToProcess.ContentEntries).Content).Data;
+    }
+
+    [Fact]
+    public async Task ProcessMessagesAsync_WhenContentSerializationFails_DoesNotSubmitPartialMessageAsync()
+    {
+        // Arrange
+        var settings = CreateValidPurviewSettings();
+        this._mockPurviewClient.Setup(x => x.GetUserInfoFromTokenAsync(It.IsAny<CancellationToken>(), null))
+            .ReturnsAsync(new TokenInfo { TenantId = "test-tenant", UserId = "test-user" });
+        ChatMessage message = new(ChatRole.User, [new TextContent("Synthetic prompt"), new NonSerializableContent()]);
+
+        // Act
+        var error = await Assert.ThrowsAsync<PurviewRequestException>(() =>
+            this._processor.ProcessMessagesAsync([message], null, Activity.UploadText, settings, null, CancellationToken.None));
+
+        // Assert
+        Assert.IsType<InvalidOperationException>(error.InnerException);
+        this._mockPurviewClient.Verify(x => x.ProcessContentAsync(It.IsAny<ProcessContentRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+        this._mockChannelHandler.Verify(x => x.QueueJob(It.IsAny<BackgroundJobBase>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(PurviewLocationType.Uri, "https://APP.example.invalid", "https://app.example.invalid", "policyLocationUrl")]
+    [InlineData(PurviewLocationType.Domain, "APP.example.invalid", "app.example.invalid", "policyLocationDomain")]
+    public async Task ProcessMessagesAsync_EnforcesCachedLocationPolicyWithoutServerActionsAsync(
+        PurviewLocationType locationType, string appLocation, string scopeLocation, string graphLocationType)
+    {
+        // Arrange
+        var settings = new PurviewSettings("TestApp") { PurviewAppLocation = new PurviewAppLocation(locationType, appLocation) };
+        this._mockPurviewClient.Setup(x => x.GetUserInfoFromTokenAsync(It.IsAny<CancellationToken>(), null))
+            .ReturnsAsync(new TokenInfo { TenantId = "test-tenant", UserId = "test-user" });
+        var scopes = new ProtectionScopesResponse
+        {
+            Scopes =
+            [
+                new()
+                {
+                    Activities = ProtectionScopeActivities.DownloadText,
+                    Locations = [new($"microsoft.graph.{graphLocationType}", scopeLocation)],
+                    ExecutionMode = ExecutionMode.EvaluateInline,
+                    PolicyActions = [new() { Action = DlpAction.BlockAccess }],
+                }
+            ],
+        };
+        this._mockCacheProvider.Setup(x => x.GetAsync<ProtectionScopesCacheKey, ProtectionScopesResponse>(
+            It.IsAny<ProtectionScopesCacheKey>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(scopes);
+        this._mockPurviewClient.Setup(x => x.ProcessContentAsync(It.IsAny<ProcessContentRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ProcessContentResponse());
+
+        // Act
+        var (blocked, _) = await this._processor.ProcessMessagesAsync(
+            [new ChatMessage(ChatRole.Assistant, "Synthetic response")], null, Activity.DownloadText, settings, null, CancellationToken.None);
+
+        // Assert
+        Assert.True(blocked);
+        this._mockPurviewClient.Verify(x => x.ProcessContentAsync(
+            It.Is<ProcessContentRequest>(request => request.ProcessInline), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(null, "No app location provided or inferred")]
+    [InlineData((PurviewLocationType)99, "Invalid location type")]
+    public async Task ProcessMessagesAsync_WithUnusableAppLocation_DoesNotSubmitContentAsync(PurviewLocationType? locationType, string expectedMessage)
+    {
+        // Arrange
+        var settings = new PurviewSettings("TestApp")
+        {
+            PurviewAppLocation = locationType is { } type ? new PurviewAppLocation(type, "example.invalid") : null,
+        };
+        this._mockPurviewClient.Setup(x => x.GetUserInfoFromTokenAsync(It.IsAny<CancellationToken>(), null))
+            .ReturnsAsync(new TokenInfo { TenantId = "test-tenant", UserId = "test-user" });
+
+        // Act
+        var error = await Record.ExceptionAsync(() => this._processor.ProcessMessagesAsync(
+            [new ChatMessage(ChatRole.User, "Synthetic prompt")], null, Activity.UploadText, settings, null, CancellationToken.None));
+
+        // Assert
+        Assert.NotNull(error);
+        Assert.Contains(expectedMessage, error.Message, StringComparison.Ordinal);
+        this._mockPurviewClient.Verify(x => x.ProcessContentAsync(It.IsAny<ProcessContentRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+        this._mockChannelHandler.Verify(x => x.QueueJob(It.IsAny<BackgroundJobBase>()), Times.Never);
+    }
+
     #endregion
 
     #region Helper Methods
@@ -1543,6 +1658,11 @@ public sealed class ScopedContentProcessorTests
     private sealed class UnknownTestContent : AIContent
     {
         public string Secret { get; set; } = string.Empty;
+    }
+
+    private sealed class NonSerializableContent : AIContent
+    {
+        public string Value => throw new InvalidOperationException("The provider payload cannot be read.");
     }
 
     private static ProtectionScopesRequest CreateProtectionScopesRequest()
