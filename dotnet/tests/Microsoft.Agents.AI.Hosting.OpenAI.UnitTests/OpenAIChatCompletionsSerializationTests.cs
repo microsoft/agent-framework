@@ -166,6 +166,38 @@ public sealed class OpenAIChatCompletionsSerializationTests : ConformanceTestBas
             message => Assert.Equal("file_notes", message.Content));
     }
 
+    /// <summary>Chat completions still emit numeric usage when the agent reports no token counts.</summary>
+    [Fact]
+    public void ToChatCompletion_WithoutAgentUsage_EmitsZeroTokenCounts()
+    {
+        // Arrange
+        var response = new AgentResponse(new ChatMessage(ChatRole.Assistant, "Hello."));
+        var request = new CreateChatCompletion { Model = "test-model", Messages = [] };
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.ChatCompletion;
+        using var expected = JsonDocument.Parse("""
+            {
+                "completion_tokens": 0,
+                "prompt_tokens": 0,
+                "total_tokens": 0,
+                "completion_tokens_details": {
+                    "accepted_prediction_tokens": 0,
+                    "audio_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "rejected_prediction_tokens": 0
+                },
+                "prompt_tokens_details": { "audio_tokens": 0, "cached_tokens": 0 }
+            }
+            """);
+
+        // Act
+        var completion = ChatCompletionsAgentResponseExtensions.ToChatCompletion(response, request);
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(completion, typeInfo));
+
+        // Assert
+        var usage = serialized.RootElement.GetProperty("usage");
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, usage), $"Unexpected usage: {usage}");
+    }
+
     #region Request Deserialization Tests
 
     /// <summary>Verifies tool selections retain their wire shape and reach the request mapping callback.</summary>
@@ -305,6 +337,25 @@ public sealed class OpenAIChatCompletionsSerializationTests : ConformanceTestBas
         }
 
         Assert.True(JsonElement.DeepEquals(expected.RootElement, serialized.RootElement.GetProperty("response_format")));
+    }
+
+    /// <summary>Invalid response-format selections report why they cannot be applied.</summary>
+    [Theory]
+    [InlineData("[]", "Unexpected token type")]
+    [InlineData("{}", "must have a 'type' property")]
+    [InlineData("""{"type":"unknown"}""", "Unknown response format type: unknown")]
+    public void ResponseFormat_Deserialize_RejectsInvalidShape(string formatJson, string expectedMessage)
+    {
+        // Arrange
+        string json = CreateRequestJson("response_format", formatJson);
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion;
+
+        // Act
+        var exception = Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(json, typeInfo));
+
+        // Assert
+        Assert.Equal("$.response_format", exception.Path);
+        Assert.Contains(expectedMessage, exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
