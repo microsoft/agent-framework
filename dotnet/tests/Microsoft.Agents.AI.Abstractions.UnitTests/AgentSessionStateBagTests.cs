@@ -692,6 +692,31 @@ public sealed class AgentSessionStateBagTests
     }
 
     [Fact]
+    public void TryGetValue_WhenConverterReturnsNull_DoesNotCacheTheFailedRead()
+    {
+        // Arrange
+        using var document = JsonDocument.Parse("""{"value":"original"}""");
+        var stateBag = AgentSessionStateBag.Deserialize(document.RootElement);
+        var options = new JsonSerializerOptions(AgentAbstractionsJsonUtilities.DefaultOptions);
+        options.Converters.Add(new NullStringConverter());
+
+        // Act
+        bool found = stateBag.TryGetValue<string>("value", out var value, options);
+
+        // Assert
+        Assert.False(found);
+        Assert.Null(value);
+        Assert.Equal("original", stateBag.GetValue<string>("value"));
+    }
+
+    private sealed class NullStringConverter : JsonConverter<string>
+    {
+        public override string? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => null;
+
+        public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options) => writer.WriteStringValue(value);
+    }
+
+    [Fact]
     public void SerializeDeserialize_WithComplexObject_Roundtrips()
     {
         // Arrange
