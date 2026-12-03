@@ -272,10 +272,12 @@ public class AspireDashboardTracingTests
     {
         // Arrange
         var capture = new SseResponseIdCapture();
-        var instructions = new string('x', 80 * 1024);
+        const int OverflowByteCount = (64 * 1024) + 1;
+        const string Prefix = "data: {\"response\":{\"instructions\":\"";
+        var instructions = new string('x', OverflowByteCount - Prefix.Length);
 
         // Act
-        capture.Append(Encoding.UTF8.GetBytes($"data: {{\"response\":{{\"instructions\":\"{instructions}"));
+        capture.Append(Encoding.UTF8.GetBytes(Prefix + instructions));
         capture.Append(Encoding.UTF8.GetBytes(oversizedTail + "\n\ndata: {\"response\":{\"id\":\"resp_completed\"}}\n\n"));
 
         // Assert
