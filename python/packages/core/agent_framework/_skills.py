@@ -103,6 +103,7 @@ from ._types import SKILL_CONTEXT_NAME_KEY
 
 if TYPE_CHECKING:
     from mcp import Client, ClientSession
+    from mcp.client.extensions.skills import SkillsClient
     from mcp.shared.skills import Skill as MCPListedSkill
     from mcp.types import ReadResourceResult
 
@@ -4803,11 +4804,12 @@ def _fully_unquote(value: str, *, remaining_depth: int = _MAX_RESOURCE_NAME_DECO
 
 @experimental(feature_id=ExperimentalFeature.MCP_SKILLS)
 class MCPSkill(Skill):
-    """A :class:`Skill` discovered from an MCP server exposing the Agent Skills convention.
+    """A :class:`Skill` whose ``SKILL.md`` and supporting files are MCP resources.
 
-    The skill is constructed from ``skill://index.json`` discovery metadata;
-    :meth:`get_content` fetches the full ``SKILL.md`` content from the MCP
-    server on demand via ``resources/read``.
+    :class:`MCPSkillsSource` creates these from Skills-extension ``skills/list``
+    results or, for servers without the extension, from ``skill://index.json``
+    discovery metadata. :meth:`get_content` fetches the full ``SKILL.md`` content
+    from the MCP server on demand via ``resources/read``.
 
     Per SEP-2640, resources referenced inside SKILL.md are fetched on demand
      via the originating MCP server: :meth:`get_resource` resolves a relative
@@ -4982,12 +4984,12 @@ class MCPSkill(Skill):
         return skill_md_uri + "/"
 
 
-class _ListedMCPSkill(MCPSkill):  # pyright: ignore[reportUnusedClass]
+class _ListedMCPSkill(MCPSkill):
     """Retain a static Skills-extension descriptor and borrow its originating Client.
 
-    Construction performs no I/O and does not discover or enable extensions. The
-    discovery owner supplies an already-listed descriptor and an already-entered
-    high-level Client. Unlike legacy MCPSkill instances, this object never follows
+    Construction performs no I/O and does not discover or enable extensions.
+    :class:`MCPSkillsSource` supplies a descriptor returned by ``skills/list`` and
+    the already-entered high-level Client it was listed on. Unlike legacy MCPSkill instances, this object never follows
     a connection provider to a replacement connection. Its content cache and
     manifest belong only to this descriptor on this connection.
 
@@ -4999,7 +5001,7 @@ class _ListedMCPSkill(MCPSkill):  # pyright: ignore[reportUnusedClass]
         self,
         advertised_skill: MCPListedSkill,
         *,
-        server_name: str,
+        server_name: str | None,
         client: Client,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
     ) -> None:
@@ -5026,8 +5028,8 @@ class _ListedMCPSkill(MCPSkill):  # pyright: ignore[reportUnusedClass]
         return self._advertised_skill.model_copy(deep=True)
 
     @property
-    def server_name(self) -> str:
-        """Return the originating server's identity, independent of the skill name."""
+    def server_name(self) -> str | None:
+        """Return the originating server's advertised name, or ``None`` for an anonymous server."""
         return self._server_name
 
     @property
@@ -5538,9 +5540,25 @@ class _ArchiveEntryLoader:
 class MCPSkillsSource(SkillsSource):
     """A :class:`SkillsSource` that discovers Agent Skills served over MCP.
 
-    Discovery follows the SEP-2640 recommended approach: the source reads
-    the well-known ``skill://index.json`` resource and constructs one
-    :class:`Skill` per index entry.
+    Discovery uses the typed ``skills/list`` request of the MCP Skills extension
+    (``io.modelcontextprotocol/skills``) when both of these hold:
+
+    * the connection is a high-level ``Client`` that registered the SDK
+      ``Skills()`` extension (MCP tools do so only when created with
+      ``extensions=[MCPSkillsExtension()]``), and
+    * the server advertises the extension in its capabilities.
+
+    Each listed skill keeps its advertised descriptor and static resource
+    manifest; ``SKILL.md`` and supporting resources are read lazily, and only
+    URIs in that manifest are read. Skills with a ``dynamic`` manifest are
+    skipped with a warning. If ``skills/list`` fails or returns any other
+    non-conformant skill, the error propagates and no partial catalog is
+    returned; discovery never falls back to the legacy index once the
+    extension was negotiated.
+
+    Otherwise, discovery falls back to the deprecated SEP-2640 approach: the
+    source reads the well-known ``skill://index.json`` resource and constructs
+    one :class:`Skill` per index entry.
 
     Index entries are dispatched by their ``type`` (matched case-insensitively):
 
@@ -5581,8 +5599,9 @@ class MCPSkillsSource(SkillsSource):
         their extension registration. MCP tools register it when created with
         ``extensions=[MCPSkillsExtension()]``.
         Caller-owned ``ClientSession`` connections remain legacy-only
-        (``skill://index.json``). Discovery in this source currently uses that legacy
-        resource for all connections; extension-based discovery is not yet implemented.
+        (``skill://index.json``). Skills listed through the extension borrow the
+        Client they were listed on and never follow ``session_provider`` to a
+        replacement connection; rediscover after reconnecting.
 
     Archive digests:
         An archive entry's non-null ``digest`` must be ``sha256:`` followed by
@@ -5700,9 +5719,10 @@ class MCPSkillsSource(SkillsSource):
     async def get_skills(self, context: SkillsSourceContext) -> list[Skill]:
         """Discover and return skills from the MCP server.
 
-        Reads ``skill://index.json``, parses it, dispatches each entry to the
-        handler for its ``type`` (``skill-md`` or ``archive``), and returns the
-        aggregated skill list.
+        Uses ``skills/list`` when the Skills extension is both registered on the
+        Client and advertised by the server. Otherwise reads ``skill://index.json``,
+        parses it, dispatches each entry to the handler for its ``type``
+        (``skill-md`` or ``archive``), and returns the aggregated skill list.
 
         Args:
             context: Contextual information about the agent and session
@@ -5714,6 +5734,11 @@ class MCPSkillsSource(SkillsSource):
             A list of discovered :class:`Skill` instances.
         """
         mark_feature_used(FeatureIndex.CORE_MCP_SKILLS_SOURCE)
+        connection = self._connection_provider()
+        skills_client = self._negotiated_skills_client(connection)
+        if skills_client is not None and connection.client is not None:
+            return await self._get_listed_skills(skills_client, connection.client)
+
         index = await self._try_read_index()
 
         skill_md_entries: list[_McpSkillIndexEntry] = []
@@ -5749,6 +5774,56 @@ class MCPSkillsSource(SkillsSource):
         skills.extend(await self._archive_loader.load(archive_entries, context))
 
         logger.info("Successfully loaded %d skills from MCP server", len(skills))
+        return skills
+
+    @staticmethod
+    def _negotiated_skills_client(connection: _MCPConnection) -> SkillsClient | None:
+        """Return the typed Skills API when the Client opted in and the server advertises it."""
+        client = connection.client
+        if client is None:
+            return None
+
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import EXTENSION_ID
+
+        if not any(isinstance(extension, Skills) for extension in client.extensions or ()):
+            return None
+        server_extensions = client.server_capabilities.extensions
+        if not isinstance(server_extensions, Mapping) or server_extensions.get(EXTENSION_ID) is None:
+            return None
+        return client.extension(Skills)
+
+    async def _get_listed_skills(self, skills_client: SkillsClient, client: Client) -> list[Skill]:
+        """List skills through the negotiated extension without falling back to the legacy index."""
+        try:
+            advertised_skills = await skills_client.list_skills()
+        except Exception:
+            logger.warning("skills/list failed on an MCP server that advertises the Skills extension.", exc_info=True)
+            raise
+
+        server_info = client.server_info
+        server_name = server_info.name if server_info is not None else None
+        skills: list[Skill] = []
+        for advertised_skill in advertised_skills:
+            if advertised_skill.resources == "dynamic":
+                logger.warning(
+                    "Skipping MCP skill '%s': dynamic resource manifests are not supported.", advertised_skill.uri
+                )
+                continue
+            try:
+                skill = _ListedMCPSkill(
+                    advertised_skill,
+                    server_name=server_name,
+                    client=client,
+                    _result_adapter_factory=self._result_adapter_factory,
+                )
+            except Exception:
+                logger.warning("skills/list returned a non-conformant skill '%s'.", advertised_skill.uri, exc_info=True)
+                raise
+            skills.append(skill)
+            logger.info("Loaded MCP skill: %s", skill.frontmatter.name)
+
+        logger.info("Successfully listed %d skills from MCP server", len(skills))
         return skills
 
     async def _try_read_index(self) -> _McpSkillIndex | None:
