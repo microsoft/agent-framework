@@ -1,8 +1,16 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.ClientModel.Primitives;
+using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
 using System.Text.Json;
+using System.Threading.Tasks;
+using Azure.AI.Projects;
+using Microsoft.Extensions.AI.Evaluation;
 
 namespace Microsoft.Agents.AI.Foundry.UnitTests;
 
@@ -11,6 +19,282 @@ namespace Microsoft.Agents.AI.Foundry.UnitTests;
 /// </summary>
 public sealed class FoundryEvalsTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EvaluateAsync_PartialPagedResults_PreservesDetailsAndPadsMissingItemAsync(bool hasExplicitCursor)
+    {
+        // Arrange
+        const string Run = """
+            {
+                "status": "completed",
+                "report_url": "https://report.example/quality",
+                "per_testing_criteria_results": [
+                    {"testing_criteria": "relevance", "passed": 1, "failed": 0}
+                ]
+            }
+            """;
+        const string FirstPage = """
+            {
+                "has_more": true,
+                "data": [{
+                    "id": "item-1",
+                    "status": "pass",
+                    "results": [
+                        {"name": "relevance", "score": 4.5, "passed": true, "sample": {
+                            "properties": {"dimension_scores": [{"id": "quality", "score": 5, "applicable": true, "weight": 2}]}
+                        }},
+                        {"name": "informational"}
+                    ],
+                    "sample": {
+                        "input": [{"role": "system", "content": "Be concise"}, {"role": "user", "content": "Hello"}],
+                        "output": [{"role": "assistant", "content": "Hi there"}],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+                    },
+                    "datasource_item": {"resp_id": "response-1"}
+                }]
+            }
+            """;
+        const string SecondPage = """
+            {
+                "data": [{
+                    "id": "item-2",
+                    "status": "fail",
+                    "results": [{"name": "relevance", "passed": false}],
+                    "sample": {"error": {"code": "unavailable", "message": "No answer"}},
+                    "datasource_item": {"response_id": "response-2"}
+                }]
+            }
+            """;
+        string firstPage = hasExplicitCursor ? FirstPage.Insert(1, "\"last_id\":\"next-page\",") : FirstPage;
+        using var service = new EvalService(
+            """{"id":"eval-1"}""", """{"id":"run-1"}""", Run, firstPage, SecondPage);
+        string[] evaluators = ["relevance"];
+        var evaluator = new FoundryEvals(service.Client, "judge", evaluators);
+        EvalItem[] inputs = [
+            new("Hello", "Hi there") { Context = "Greeting", ExpectedOutput = "Hi" },
+            new("Question two", "Answer two"),
+            new("Question three", "Answer three"),
+        ];
+
+        // Act
+        AgentEvaluationResults result = await evaluator.EvaluateAsync(inputs, "Quality");
+
+        // Assert
+        Assert.Equal(5, service.Requests.Count);
+        using var definition = JsonDocument.Parse(service.Requests[0].Body!);
+        var config = definition.RootElement.GetProperty("data_source_config");
+        Assert.Equal("custom", config.GetProperty("type").GetString());
+        var schema = config.GetProperty("item_schema").GetProperty("properties");
+        Assert.True(schema.TryGetProperty("context", out _));
+        Assert.True(schema.TryGetProperty("ground_truth", out _));
+        var criterion = Assert.Single(definition.RootElement.GetProperty("testing_criteria").EnumerateArray());
+        Assert.Equal("relevance", criterion.GetProperty("name").GetString());
+        Assert.Equal("judge", criterion.GetProperty("initialization_parameters").GetProperty("deployment_name").GetString());
+        using var run = JsonDocument.Parse(service.Requests[1].Body!);
+        Assert.Equal("Quality Run", run.RootElement.GetProperty("name").GetString());
+        var rows = run.RootElement.GetProperty("data_source").GetProperty("source").GetProperty("content");
+        Assert.Equal(inputs.Length, rows.GetArrayLength());
+        Assert.Equal("Greeting", rows[0].GetProperty("item").GetProperty("context").GetString());
+        Assert.Equal("Hi", rows[0].GetProperty("item").GetProperty("ground_truth").GetString());
+        Assert.False(rows[1].GetProperty("item").TryGetProperty("ground_truth", out _));
+        Assert.DoesNotContain("after=", service.Requests[3].Uri.Query, StringComparison.Ordinal);
+        Assert.Contains(hasExplicitCursor ? "after=next-page" : "after=item-1", service.Requests[4].Uri.Query, StringComparison.Ordinal);
+
+        Assert.Equal("eval-1", result.EvalId);
+        Assert.Equal("run-1", result.RunId);
+        Assert.Equal("completed", result.Status);
+        Assert.Equal(new Uri("https://report.example/quality"), result.ReportUrl);
+        Assert.Equal(new PerEvaluatorResult(1, 0), result.PerEvaluator!["relevance"]);
+        Assert.Same(inputs, result.InputItems);
+        Assert.Equal(1, result.Passed);
+        Assert.Equal(2, result.Failed);
+        Assert.Collection(result.Items,
+            item =>
+            {
+                var metric = Assert.IsType<NumericMetric>(Assert.Single(item.Metrics).Value);
+                Assert.Equal(4.5, metric.Value);
+                Assert.Equal(EvaluationRating.Good, metric.Interpretation!.Rating);
+            },
+            item =>
+            {
+                var metric = Assert.IsType<BooleanMetric>(Assert.Single(item.Metrics).Value);
+                Assert.False(metric.Value);
+                Assert.True(metric.Interpretation!.Failed);
+            },
+            item => Assert.Empty(item.Metrics));
+        Assert.Collection(result.DetailedItems!,
+            item =>
+            {
+                Assert.Equal("response-1", item.ResponseId);
+                Assert.Equal("Hello", item.InputText);
+                Assert.Equal("Hi there", item.OutputText);
+                Assert.Equal(5, item.TokenUsage!["total_tokens"]);
+                Assert.Equal(2, item.TokenUsage["completion_tokens"]);
+                var dimension = Assert.Single(item.Scores[0].Dimensions!);
+                Assert.Equal("quality", dimension.Id);
+                Assert.Equal(5, dimension.Score);
+                Assert.Equal(2, dimension.Weight);
+                Assert.Contains(item.Scores, score => string.Equals(score.Name, "informational", StringComparison.Ordinal) && score.Passed is null);
+            },
+            item =>
+            {
+                Assert.Equal("response-2", item.ResponseId);
+                Assert.Equal("unavailable", item.ErrorCode);
+                Assert.Equal("No answer", item.ErrorMessage);
+            });
+    }
+
+    [Fact]
+    public async Task EvaluateAsync_MissingExpectedOutputForOneItem_FailsBeforeSendingAsync()
+    {
+        // Arrange
+        using var service = new EvalService();
+        var evaluator = new FoundryEvals(service.Client, "judge", FoundryEvals.Similarity);
+        EvalItem[] inputs = [new("First", "One") { ExpectedOutput = "One" }, new("Second", "Two")];
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => evaluator.EvaluateAsync(inputs));
+
+        // Assert
+        Assert.Contains(FoundryEvals.Similarity, exception.Message, StringComparison.Ordinal);
+        Assert.Contains(nameof(EvalItem.ExpectedOutput), exception.Message, StringComparison.Ordinal);
+        Assert.Empty(service.Requests);
+    }
+
+    [Theory]
+    [InlineData("""{"status":"failed","error":{"message":"No evaluator results"}}""", "failed", "No evaluator results")]
+    [InlineData("""{"status":"canceled"}""", "canceled", "no details available")]
+    public async Task EvaluateAsync_UnsuccessfulRun_ReportsStatusAndSkipsOutputFetchAsync(string statusJson, string status, string error)
+    {
+        // Arrange
+        using var service = new EvalService("""{"id":"eval-1"}""", """{"id":"run-1"}""", statusJson);
+        var evaluator = new FoundryEvals(service.Client, "judge");
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => evaluator.EvaluateAsync([new EvalItem("Question", "Answer")]));
+
+        // Assert
+        Assert.Contains($"run-1 {status}", exception.Message, StringComparison.Ordinal);
+        Assert.Contains(error, exception.Message, StringComparison.Ordinal);
+        Assert.Equal(3, service.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EvaluateTracesAsync_WithResponseOrTraceIds_SendsMatchingDataSourceAsync(bool useResponseIds)
+    {
+        // Arrange
+        using var service = new EvalService(
+            """{"id":"trace-eval"}""", """{"id":"trace-run"}""", """{"status":"completed"}""", """{"data":[]}""");
+        string[] evaluators = ["coherence"];
+
+        // Act
+        var result = await FoundryEvals.EvaluateTracesAsync(
+            service.Client, "judge",
+            responseIds: useResponseIds ? ["response-1", "response-2"] : [],
+            traceIds: ["trace-1"],
+            agentId: "agent-1",
+            lookbackHours: 6,
+            evaluators: evaluators);
+
+        // Assert
+        Assert.Equal("trace-run", result.RunId);
+        Assert.Equal("completed", result.Status);
+        Assert.Null(result.ReportUrl);
+        Assert.Empty(result.Items);
+        using var definition = JsonDocument.Parse(service.Requests[0].Body!);
+        var config = definition.RootElement.GetProperty("data_source_config");
+        Assert.Equal(useResponseIds ? "responses" : "traces", config.GetProperty("scenario").GetString());
+        var criterion = Assert.Single(definition.RootElement.GetProperty("testing_criteria").EnumerateArray());
+        Assert.Equal("coherence", criterion.GetProperty("name").GetString());
+        Assert.False(criterion.TryGetProperty("data_mapping", out _));
+        using var run = JsonDocument.Parse(service.Requests[1].Body!);
+        var source = run.RootElement.GetProperty("data_source");
+        if (useResponseIds)
+        {
+            var retrieval = source.GetProperty("item_generation_params");
+            Assert.Equal("{{item.resp_id}}", retrieval.GetProperty("data_mapping").GetProperty("response_id").GetString());
+            Assert.Equal(["response-1", "response-2"], retrieval.GetProperty("source").GetProperty("content")
+                .EnumerateArray().Select(row => row.GetProperty("item").GetProperty("resp_id").GetString()));
+            Assert.False(source.TryGetProperty("trace_ids", out _));
+        }
+        else
+        {
+            Assert.Equal(6, source.GetProperty("lookback_hours").GetInt32());
+            Assert.Equal("agent-1", source.GetProperty("agent_id").GetString());
+            Assert.Equal("trace-1", Assert.Single(source.GetProperty("trace_ids").EnumerateArray()).GetString());
+        }
+    }
+
+    [Fact]
+    public async Task EvaluateFoundryTargetAsync_PollsUntilCompletedAndSendsQueriesInOrderAsync()
+    {
+        // Arrange
+        using var service = new EvalService(
+            """{"id":"target-eval"}""", """{"id":"target-run"}""", """{"status":"in_progress"}""",
+            """{"status":"completed","report_url":"https://report.example/target"}""", """{"data":[]}""");
+        var target = new Dictionary<string, object> { ["type"] = "azure_ai_agent", ["name"] = "test-agent" };
+
+        // Act
+        var result = await FoundryEvals.EvaluateFoundryTargetAsync(
+            service.Client, "judge", target, ["Capital of France?", "Capital of Italy?"],
+            evaluators: Array.Empty<string>(),
+            evalName: "Geography", pollIntervalSeconds: 0.001);
+
+        // Assert
+        Assert.Equal("target-eval", result.EvalId);
+        Assert.Equal("completed", result.Status);
+        Assert.Equal(new Uri("https://report.example/target"), result.ReportUrl);
+        Assert.Equal(5, service.Requests.Count);
+        Assert.Equal(service.Requests[2].Uri, service.Requests[3].Uri);
+        using var definition = JsonDocument.Parse(service.Requests[0].Body!);
+        Assert.Equal("target_completions", definition.RootElement.GetProperty("data_source_config").GetProperty("scenario").GetString());
+        Assert.Equal(["relevance", "coherence", "task_adherence"], definition.RootElement.GetProperty("testing_criteria")
+            .EnumerateArray().Select(criterion => criterion.GetProperty("name").GetString()));
+        using var run = JsonDocument.Parse(service.Requests[1].Body!);
+        Assert.Equal("Geography Run", run.RootElement.GetProperty("name").GetString());
+        var source = run.RootElement.GetProperty("data_source");
+        Assert.Equal("test-agent", source.GetProperty("target").GetProperty("name").GetString());
+        Assert.Equal(["Capital of France?", "Capital of Italy?"], source.GetProperty("source").GetProperty("content")
+            .EnumerateArray().Select(row => row.GetProperty("item").GetProperty("query").GetString()));
+    }
+
+    [Theory]
+    [InlineData(false, "target")]
+    [InlineData(true, "testQueries")]
+    public async Task EvaluateFoundryTargetAsync_InvalidTargetOrQueries_FailsBeforeSendingAsync(bool hasTargetType, string paramName)
+    {
+        // Arrange
+        using var service = new EvalService();
+        var target = new Dictionary<string, object>();
+        if (hasTargetType)
+        {
+            target["type"] = "azure_ai_agent";
+        }
+
+        // Act
+        await Assert.ThrowsAsync<ArgumentException>(paramName, () => FoundryEvals.EvaluateFoundryTargetAsync(
+            service.Client, "judge", target, hasTargetType ? [] : ["Question"], evaluators: Array.Empty<FoundryEvaluatorSpec>()));
+
+        // Assert
+        Assert.Empty(service.Requests);
+    }
+
+    [Theory]
+    [InlineData(0, 10, "pollIntervalSeconds")]
+    [InlineData(1, -1, "timeoutSeconds")]
+    public void Constructor_NonPositivePollingOptions_Throws(double interval, double timeout, string paramName)
+    {
+        // Arrange
+        using var service = new EvalService();
+
+        // Act & Assert
+        Assert.Throws<ArgumentOutOfRangeException>(paramName, () => new FoundryEvals(service.Client, "judge", null, interval, timeout));
+    }
+
     [Fact]
     public void FilterToolEvaluators_AllToolEvaluators_NoTools_ThrowsArgumentException()
     {
@@ -250,5 +534,39 @@ public sealed class FoundryEvalsTests
             new GeneratedEvaluatorRef("policy", "1"),
         };
         FoundryEvals.EnsureAllSpecsValid(specs, "evaluators");
+    }
+
+    private sealed class EvalService : IDisposable
+    {
+        private readonly HttpClient _httpClient;
+
+        public EvalService(params string[] responses)
+        {
+            var remaining = new Queue<string>(responses);
+            var handler = new HttpHandlerAssert(async request =>
+            {
+                string? body = request.Content is null ? null : await request.Content.ReadAsStringAsync();
+                this.Requests.Add((request.RequestUri!, body));
+                Assert.True(remaining.TryDequeue(out var response), $"Unexpected evaluation request: {request.Method} {request.RequestUri}");
+                return new HttpResponseMessage(request.Method == HttpMethod.Post ? HttpStatusCode.Created : HttpStatusCode.OK)
+                {
+                    Content = new StringContent(response, Encoding.UTF8, "application/json"),
+                };
+            })
+            {
+                CheckCertificateRevocationList = true,
+            };
+            this._httpClient = new HttpClient(handler);
+            this.Client = new AIProjectClient(
+                new Uri("https://test.services.ai.azure.com/api/projects/test"),
+                new FakeAuthenticationTokenProvider(),
+                new AIProjectClientOptions { Transport = new HttpClientPipelineTransport(this._httpClient) });
+        }
+
+        public AIProjectClient Client { get; }
+
+        public List<(Uri Uri, string? Body)> Requests { get; } = [];
+
+        public void Dispose() => this._httpClient.Dispose();
     }
 }
