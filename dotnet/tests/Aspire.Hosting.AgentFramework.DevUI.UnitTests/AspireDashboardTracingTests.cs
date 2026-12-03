@@ -244,8 +244,8 @@ public class AspireDashboardTracingTests
 
             """u8);
         Assert.Null(capture.ResponseId);
-        capture.Append("data:{\"type\":\"response.completed\",\"id\":\"resp_first\"}\n"u8);
-        capture.Append("data: {\"response\":{\"id\":\"resp_second\"}}\n"u8);
+        capture.Append("data:{\"type\":\"response.completed\",\"id\":\"resp_first\"}\ndata: {\"response\":{\"id\":\"resp_second\"}}\n"u8);
+        capture.Append("data: {\"response\":{\"id\":\"resp_third\"}}\n"u8);
 
         // Assert
         Assert.Equal("resp_first", capture.ResponseId);
@@ -264,17 +264,18 @@ public class AspireDashboardTracingTests
         Assert.Null(capture.ResponseId);
     }
 
-    [Fact]
-    public void SseResponseIdCapture_OversizedOutputEvent_ResumesOnNextLine()
+    [Theory]
+    [InlineData("\",\"id\":\"resp_too_late\"}}")] // Completes a valid but oversized response event.
+    [InlineData("data: {\"response\":{\"id\":\"resp_in_tail\"}}")] // Looks like an event but is still part of the oversized line.
+    public void SseResponseIdCapture_FragmentedOversizedEvent_ResumesOnNextLine(string oversizedTail)
     {
         // Arrange
         var capture = new SseResponseIdCapture();
-        var delta = new string('x', 80 * 1024);
+        var instructions = new string('x', 80 * 1024);
 
         // Act
-        capture.Append(Encoding.UTF8.GetBytes($"data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{delta}\"}}\n"));
-        Assert.Null(capture.ResponseId);
-        capture.Append("data: {\"response\":{\"id\":\"resp_completed\"}}\n"u8);
+        capture.Append(Encoding.UTF8.GetBytes($"data: {{\"response\":{{\"instructions\":\"{instructions}"));
+        capture.Append(Encoding.UTF8.GetBytes(oversizedTail + "\ndata: {\"response\":{\"id\":\"resp_completed\"}}\n"));
 
         // Assert
         Assert.Equal("resp_completed", capture.ResponseId);
@@ -510,9 +511,10 @@ public class AspireDashboardTracingTests
     public async Task GetTraceEventsAsync_EmptyDashboardPayload_ReturnsNoEventsAsync()
     {
         // Arrange
+        HttpRequestMessage? observedRequest = null;
         using var client = new HttpClient(new StubHttpMessageHandler(request =>
         {
-            Assert.False(request.Headers.Contains("x-api-key"));
+            observedRequest = request;
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent("""{"totalCount":0,"returnedCount":0,"data":null}""", Encoding.UTF8, "application/json")
@@ -530,6 +532,8 @@ public class AspireDashboardTracingTests
             CancellationToken.None);
 
         // Assert
+        Assert.NotNull(observedRequest);
+        Assert.False(observedRequest.Headers.Contains("x-api-key"));
         Assert.NotNull(events);
         Assert.Empty(events);
     }
