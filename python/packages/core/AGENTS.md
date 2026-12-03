@@ -284,7 +284,9 @@ The vector store API is experimental under the shared `VECTOR_STORES` feature ID
 - **Tool discovery refresh** - Validate the complete current tool snapshot alongside retained non-tool functions,
   not stale tool wrappers. Successful refreshes atomically replace the previous tool set and metadata, including
   call metadata, declared parameter names, and server annotations, while preserving prompts, custom functions, and
-  unchanged tool wrappers (including caller customizations). Empty snapshots clear all session-derived tool
+  retained tool wrappers (including caller customizations and invocation counters). Updated descriptions and schemas
+  are applied in place so active references see them. A server schema change replaces local schema edits; an unchanged
+  server schema preserves them. Empty snapshots clear all session-derived tool
   metadata. Removed or replaced tool identities lose their persisted progressive-loaded state; failed refreshes
   preserve the previous complete state. MCP security labeling reads the retained annotation snapshot instead of
   independently listing tools; `SecureMCPToolProxy.refresh_labels()` explicitly performs a bounded tool refresh
