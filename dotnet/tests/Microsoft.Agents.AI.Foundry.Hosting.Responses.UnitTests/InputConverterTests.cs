@@ -283,6 +283,26 @@ public class InputConverterTests
         Assert.Equal("[{\"id\":1}]", result.Result as string);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("First line\nSecond line")]
+    public void ConvertOutputItemsToMessages_FunctionToolCallOutput_PreservesLegacyLiteralText(string payload)
+    {
+        // Arrange
+        var output = new OutputItemFunctionToolCallOutput(
+            callId: "call_legacy",
+            output: BinaryData.FromString(payload));
+
+        // Act
+        var message = Assert.Single(InputConverter.ConvertOutputItemsToMessages([output]));
+
+        // Assert
+        Assert.Equal(ChatRole.Tool, message.Role);
+        var result = Assert.IsType<FunctionResultContent>(Assert.Single(message.Contents));
+        Assert.Equal("call_legacy", result.CallId);
+        Assert.Equal(payload, Assert.IsType<string>(result.Result));
+    }
+
     [Fact]
     public void ConvertOutputItemsToMessages_LocalToolboxMcpCall_RestoresFunctionTranscript()
     {

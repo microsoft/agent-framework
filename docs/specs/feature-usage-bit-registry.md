@@ -246,7 +246,7 @@ only to approved first-party endpoints.
 | 68 | `azurefunctions` | Azure Functions agent host | `Microsoft.Agents.AI.Hosting.AzureFunctions` |
 | 69 | `tools.shell` | Shell tools | `Microsoft.Agents.AI.Tools.Shell.ShellExecutor` |
 | 70 | `hyperlight` | Hyperlight CodeAct provider | `Microsoft.Agents.AI.Hyperlight.HyperlightCodeActProvider` |
-| 71 | `hosting.agent` | Hosted AF agent wrapper | `Microsoft.Agents.AI.Hosting.AIHostAgent` |
+| 71 | `hosting.agent` | Hosted AF agent | Marked on each agent run by `Microsoft.Agents.AI.Hosting.A2A.A2AAgentHandler`, `Microsoft.Agents.AI.Hosting.AGUI.AspNetCore.AGUIEndpointRouteBuilderExtensions.MapAGUIServer` and `Microsoft.Agents.AI.Hosting.OpenAI.Responses.AgentResponseExecution` |
 | 72 | `local_codeact` | Local Python CodeAct provider | `Microsoft.Agents.AI.LocalCodeAct.LocalCodeActProvider` |
 | 73 | `hosting.a2a` | A2A hosting endpoints | `Microsoft.AspNetCore.Builder.A2AEndpointRouteBuilderExtensions.MapA2AJsonRpc` |
 | 74 | `hosting.openai` | OpenAI-compatible hosting endpoints | `Microsoft.AspNetCore.Builder.MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExtensions.MapOpenAIResponses` |
@@ -283,7 +283,10 @@ whole-User-Agent opt-out is outside this design.
    decoders keep working because the version prefix disambiguates the mapping.
 5. A repository validation test gathers all package-local declarations for each
    `(language, version)` and asserts exact table parity, complete non-reserved
-   coverage, `0..127` range, and **no duplicate/overlapping indexes**.
+   coverage, `0..127` range, and **no duplicate/overlapping indexes**. The one exception
+   is a feature that several packages mark independently (for example .NET `hosting.agent`,
+   marked by the A2A, AG-UI and OpenAI hosting packages). Each of those packages declares the
+   same index in its own `FeatureIndex`, and the test lists the allowed packages explicitly.
 
 > **No machine-readable registry file ships today.** Nothing consumes one at
 > runtime (packages own private declarations). If/when a programmatic decoder is built, this

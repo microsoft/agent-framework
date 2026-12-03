@@ -15,8 +15,8 @@ namespace Microsoft.Agents.AI.Hosting.A2A;
 /// </summary>
 /// <remarks>
 /// <para>
-/// This class mirrors the isolation pattern of <see cref="IsolationKeyScopedAgentSessionStore"/>
-/// but applies it to the A2A task store, preventing cross-tenant task access in multi-tenant deployments.
+/// This class applies caller isolation to the A2A task store, matching the isolation partition that hosting
+/// adds to agent session keys and preventing cross-tenant task access in multi-tenant deployments.
 /// </para>
 /// <para>
 /// Both the store key and the persisted <see cref="AgentTask.ContextId"/> are scoped with the isolation

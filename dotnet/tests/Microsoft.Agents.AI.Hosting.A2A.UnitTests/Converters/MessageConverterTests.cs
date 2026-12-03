@@ -2,6 +2,7 @@
 
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using A2A;
 using Microsoft.Agents.AI.Hosting.A2A.Converters;
 using Microsoft.Extensions.AI;
@@ -10,6 +11,36 @@ namespace Microsoft.Agents.AI.Hosting.A2A.UnitTests.Converters;
 
 public class MessageConverterTests
 {
+    /// <summary>
+    /// Verifies that the hosting JSON options round-trip protocol messages and agent continuation state.
+    /// </summary>
+    [Fact]
+    public void HostingJsonOptions_RoundTripProtocolMessageAndAgentResponse()
+    {
+        // Arrange
+        JsonSerializerOptions options = A2AHostingJsonUtilities.DefaultOptions;
+        var message = new Message { MessageId = "request", Role = Role.User, Parts = [Part.FromText("Hello")] };
+        byte[] tokenBytes = [1, 2, 3];
+#pragma warning disable MEAI001
+        var response = new AgentResponse([new ChatMessage(ChatRole.Assistant, "Working")])
+        {
+            ContinuationToken = ResponseContinuationToken.FromBytes(tokenBytes)
+        };
+
+        // Act
+        Message? restoredMessage = JsonSerializer.Deserialize<Message>(JsonSerializer.Serialize(message, options), options);
+        AgentResponse? restoredResponse = JsonSerializer.Deserialize<AgentResponse>(JsonSerializer.Serialize(response, options), options);
+
+        // Assert
+        Assert.NotNull(restoredMessage);
+        Assert.Equal("request", restoredMessage.MessageId);
+        Assert.Equal("Hello", Assert.Single(restoredMessage.Parts).Text);
+        Assert.NotNull(restoredResponse);
+        Assert.Equal("Working", Assert.Single(restoredResponse.Messages).Text);
+        Assert.Equal(tokenBytes, restoredResponse.ContinuationToken?.ToBytes().ToArray());
+#pragma warning restore MEAI001
+    }
+
     [Fact]
     public void ToChatMessages_SendMessageRequest_Null_ReturnsEmptyCollection()
     {

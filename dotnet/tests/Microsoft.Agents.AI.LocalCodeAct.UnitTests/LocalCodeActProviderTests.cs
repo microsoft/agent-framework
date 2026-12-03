@@ -74,6 +74,29 @@ public sealed class LocalCodeActProviderTests
     }
 
     [Fact]
+    public void Constructor_RegistersConfiguredMountsByNormalizedPath()
+    {
+        // Arrange
+        var options = new LocalCodeActProviderOptions
+        {
+            FileMounts =
+            [
+                new FileMount(AppContext.BaseDirectory, "/input//data"),
+                new FileMount(AppContext.BaseDirectory, "/input/data", FileMountMode.ReadOnly, writeBytesLimit: 256),
+            ],
+        };
+
+        // Act
+        using var provider = new LocalCodeActProvider(Environment.ProcessPath!, options);
+
+        // Assert
+        var mount = Assert.Single(provider.GetFileMounts());
+        Assert.Equal("/input/data", mount.MountPath);
+        Assert.Equal(FileMountMode.ReadOnly, mount.Mode);
+        Assert.Equal(256L, mount.WriteBytesLimit);
+    }
+
+    [Fact]
     public void ClearMethods_EmptyState()
     {
         using var provider = new LocalCodeActProvider(Environment.ProcessPath!, Options());

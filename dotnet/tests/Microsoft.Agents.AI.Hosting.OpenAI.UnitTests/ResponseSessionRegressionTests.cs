@@ -47,7 +47,7 @@ public sealed class ResponseSessionRegressionTests
                 AgentName,
                 (_, name) => new ChatClientAgent(chatClient.Object, name: name, tools: [function]),
                 ServiceLifetime.Transient)
-            .WithInMemorySessionStore(withIsolation: false);
+            .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
         builder.AddOpenAIResponses();
 
         await using WebApplication app = builder.Build();
@@ -88,7 +88,7 @@ public sealed class ResponseSessionRegressionTests
             .WithSessionStore(
                 (_, _) => new InMemoryAgentSessionStore(),
                 ServiceLifetime.Scoped,
-                withIsolation: false);
+                configureIsolation: o => o.DisableIsolationKeyProvider = true);
         builder.AddOpenAIResponses();
 
         await using WebApplication app = builder.Build();
@@ -173,7 +173,7 @@ public sealed class ResponseSessionRegressionTests
             .WithSessionStore(
                 (_, _) => storeTracker.CreateStore(),
                 ServiceLifetime.Scoped,
-                withIsolation: false);
+                configureIsolation: o => o.DisableIsolationKeyProvider = true);
         builder.AddOpenAIResponses();
 
         await using WebApplication app = builder.Build();
@@ -238,7 +238,7 @@ public sealed class ResponseSessionRegressionTests
         var agent = new PausingApprovalAgent();
         WebApplicationBuilder builder = CreateBuilder();
         builder.AddAIAgent(AgentName, (_, _) => agent)
-            .WithInMemorySessionStore(withIsolation: false);
+            .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
         builder.AddOpenAIResponses();
 
         await using WebApplication app = builder.Build();

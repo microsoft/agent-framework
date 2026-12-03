@@ -11,7 +11,7 @@ namespace Microsoft.Agents.AI.Hosting.AzureStorage.UnitTests;
 public sealed class AzureBlobHostedAgentBuilderExtensionsTests
 {
     [Fact]
-    public void WithAzureBlobSessionStore_RegistersSingletonWithIsolation()
+    public void WithAzureBlobSessionStore_RegistersSingletonStore()
     {
         // Arrange
         var services = new ServiceCollection();
@@ -32,7 +32,7 @@ public sealed class AzureBlobHostedAgentBuilderExtensionsTests
                 service.ServiceType == typeof(AgentSessionStore) &&
                 service.ServiceKey as string == "assistant");
         Assert.Equal(ServiceLifetime.Singleton, descriptor.Lifetime);
-        Assert.IsType<IsolationKeyScopedAgentSessionStore>(store);
+        Assert.IsType<AzureBlobAgentSessionStore>(store);
     }
 
     [Fact]
@@ -54,7 +54,7 @@ public sealed class AzureBlobHostedAgentBuilderExtensionsTests
                 return containerClient;
             },
             lifetime: ServiceLifetime.Scoped,
-            withIsolation: false);
+            configureIsolation: o => o.DisableIsolationKeyProvider = true);
         using ServiceProvider serviceProvider = services.BuildServiceProvider();
         AgentSessionStore store = serviceProvider.GetRequiredKeyedService<AgentSessionStore>("assistant");
 
