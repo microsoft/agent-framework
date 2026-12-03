@@ -1276,6 +1276,12 @@ class MCPTool:
         those approvals when trust changes. Server-declared parameters can receive values from
         ``function_invocation_kwargs``, so do not pass secrets there to untrusted servers.
 
+    Extensions:
+        Framework-created Clients register the MCP SDK's ``Skills()`` extension, including Clients created
+        by derived integrations such as Foundry Toolbox. Caller-supplied Clients are not modified; callers
+        intending to use the Skills extension must register ``Skills()`` when constructing their Client.
+        Caller-supplied ``ClientSession`` connections remain limited to legacy ``skill://index.json`` discovery.
+
     Examples:
         See the subclass documentation for usage examples:
 
@@ -2662,6 +2668,7 @@ class MCPTool:
             try:
                 try:
                     from mcp import Client, types
+                    from mcp.client.extensions.skills import Skills
                 except ModuleNotFoundError as ex:
                     await self._safe_close_exit_stack()
                     raise _mcp_tool_exception(
@@ -2677,6 +2684,7 @@ class MCPTool:
                 mcp_client = await self._exit_stack.enter_async_context(
                     Client(
                         server=self.get_mcp_client(),
+                        extensions=[Skills()],
                         read_timeout_seconds=self.request_timeout,
                         message_handler=self.message_handler,
                         logging_callback=self.logging_callback,
