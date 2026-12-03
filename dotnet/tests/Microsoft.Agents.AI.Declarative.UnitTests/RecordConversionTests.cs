@@ -111,8 +111,8 @@ public sealed class RecordConversionTests
         var schema = WrapSchema(schemaValue).GetSchema();
 
         // Assert
-        Assert.NotNull(schema);
-        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(Json), JsonNode.Parse(schema.Value.GetRawText())));
+        var schemaValueJson = Assert.IsType<JsonElement>(schema);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(Json), JsonNode.Parse(schemaValueJson.GetRawText())));
     }
 
     [Fact]
