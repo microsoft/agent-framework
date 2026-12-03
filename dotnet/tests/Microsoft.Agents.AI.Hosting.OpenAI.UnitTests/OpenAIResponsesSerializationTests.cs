@@ -19,6 +19,70 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI.UnitTests;
 /// </summary>
 public sealed class OpenAIResponsesSerializationTests : ConformanceTestBase
 {
+    /// <summary>Verifies request reasoning reserves its own output item without replacing the assistant message.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ToResponse_IncludesReasoningItemOnlyWhenRequested(bool includeReasoning)
+    {
+        // Arrange
+        var request = new CreateResponse
+        {
+            Input = "Compare two forecasts.",
+            Reasoning = includeReasoning ? new Responses.Models.ReasoningOptions { Effort = "low" } : null,
+            Store = false
+        };
+        var context = new Responses.AgentInvocationContext(new IdGenerator("resp_weather", "conv_forecast", randomSeed: 42));
+        var response = new AgentResponse(new ChatMessage(ChatRole.Assistant, "Expect rain."))
+        {
+            CreatedAt = DateTimeOffset.FromUnixTimeSeconds(1700000000)
+        };
+
+        // Act
+        var result = ResponsesAgentResponseExtensions.ToResponse(response, request, context);
+
+        // Assert
+        Assert.Equal("resp_weather", result.Id);
+        Assert.Equal("conv_forecast", result.Conversation?.Id);
+        Assert.Equal(1700000000, result.CreatedAt);
+        Assert.False(result.Store);
+        Assert.Equal(ResponseStatus.Completed, result.Status);
+        Assert.Equal(includeReasoning ? 2 : 1, result.Output.Count);
+        if (includeReasoning)
+        {
+            var reasoning = Assert.IsType<ReasoningItemResource>(result.Output[0]);
+            Assert.StartsWith("rs_", reasoning.Id);
+        }
+
+        var message = Assert.IsType<ResponsesAssistantMessageItemResource>(result.Output[^1]);
+        Assert.Equal("Expect rain.", Assert.IsType<ItemContentOutputText>(Assert.Single(message.Content)).Text);
+    }
+
+    /// <summary>Verifies typed audio can be mapped to agent content and rebuilt for Responses output.</summary>
+    [Theory]
+    [InlineData("WAV", "audio/wav", "wav")]
+    [InlineData("opus", "audio/opus", "opus")]
+    [InlineData("aac", "audio/aac", "aac")]
+    [InlineData("flac", "audio/flac", "flac")]
+    [InlineData("pcm16", "audio/pcm", "pcm16")]
+    [InlineData("mp3", "audio/mpeg", "mp3")]
+    public void AudioItem_ConvertsToAgentContentAndBack(string inputFormat, string mediaType, string outputFormat)
+    {
+        // Arrange
+        var item = new ItemContentInputAudio { Data = "data:;base64,AQI=", Format = inputFormat };
+
+        // Act
+        var input = Assert.IsType<DataContent>(ItemContentConverter.ToAIContent(item));
+        var output = Assert.IsType<ItemContentInputAudio>(
+            ItemContentConverter.ToItemContent(new DataContent(input.Data, input.MediaType)));
+
+        // Assert
+        Assert.Equal(mediaType, input.MediaType);
+        Assert.Equal("AQI=", input.Base64Data.ToString());
+        Assert.Equal(outputFormat, output.Format);
+        Assert.Equal($"data:{mediaType};base64,AQI=", output.Data);
+    }
+
     #region Request Serialization Tests
 
     /// <summary>Verifies typed input items preserve payloads when materialized and read back as resources.</summary>

@@ -19,6 +19,153 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI.UnitTests;
 /// </summary>
 public sealed class OpenAIChatCompletionsSerializationTests : ConformanceTestBase
 {
+    /// <summary>Verifies multipart requests retain their wire representation and map each supported attachment.</summary>
+    [Fact]
+    public void MultipartMessage_RoundTrip_PreservesAttachmentKindsAndOrder()
+    {
+        // Arrange
+        const string Json = """
+            {"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"https://example.com/diagram.WEBP"}},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AQI="}},
+                {"type":"input_audio","input_audio":{"data":"data:;base64,AQI=","format":"WAV"}},
+                {"type":"file","file":{"file_id":"file_notes"}},
+                {"type":"file","file":{"file_data":"data:;base64,AQI=","filename":"notes.txt"}}
+            ]}
+            """;
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.ChatCompletionRequestMessage;
+        using var expected = JsonDocument.Parse(Json);
+
+        // Act
+        var request = JsonSerializer.Deserialize(Json, typeInfo);
+        Assert.NotNull(request);
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(request, typeInfo));
+        ChatMessage message = request.ToChatMessage();
+
+        // Assert
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, serialized.RootElement));
+        Assert.Collection(message.Contents,
+            content =>
+            {
+                var image = Assert.IsType<UriContent>(content);
+                Assert.Equal(new Uri("https://example.com/diagram.WEBP"), image.Uri);
+                Assert.Equal("image/webp", image.MediaType);
+            },
+            content =>
+            {
+                var image = Assert.IsType<DataContent>(content);
+                Assert.Equal("image/*", image.MediaType);
+                Assert.Equal("AQI=", image.Base64Data.ToString());
+            },
+            content =>
+            {
+                var audio = Assert.IsType<DataContent>(content);
+                Assert.Equal("audio/wav", audio.MediaType);
+                Assert.Equal("AQI=", audio.Base64Data.ToString());
+            },
+            content => Assert.Equal("file_notes", Assert.IsType<HostedFileContent>(content).FileId),
+            content =>
+            {
+                var file = Assert.IsType<DataContent>(content);
+                Assert.Equal("application/octet-stream", file.MediaType);
+                Assert.Equal("notes.txt", file.Name);
+                Assert.Equal("AQI=", file.Base64Data.ToString());
+            });
+    }
+
+    /// <summary>Verifies output choices preserve media and citations while omitting internal tool results.</summary>
+    [Fact]
+    public void ToChatCompletion_MapsAttachmentsAndExpandsCitationRegions()
+    {
+        // Arrange
+        var source = new Uri("https://example.com/source");
+        var text = new TextContent("One and two")
+        {
+            Annotations =
+            [
+                new CitationAnnotation
+                {
+                    Title = "Source",
+                    Url = source,
+                    AnnotatedRegions =
+                    [
+                        new TextSpanAnnotatedRegion { StartIndex = 0, EndIndex = 3 },
+                        new TextSpanAnnotatedRegion { StartIndex = 8, EndIndex = 11 },
+                        new TextSpanAnnotatedRegion { StartIndex = 4 }
+                    ]
+                },
+                new CitationAnnotation { Title = "General reference", Url = source }
+            ]
+        };
+        var response = new AgentResponse(new ChatMessage(ChatRole.Assistant,
+        [
+            text,
+            new FunctionResultContent("call_notes", "internal result"),
+            new DataContent(new byte[] { 1, 2 }, "image/png"),
+            new UriContent(source, "image/png"),
+            new DataContent(new byte[] { 1, 2 }, "audio/wav") { Name = "audio_intro" },
+            new DataContent(new byte[] { 1, 2 }, "application/octet-stream"),
+            new HostedFileContent("file_notes")
+        ]))
+        {
+            CreatedAt = DateTimeOffset.FromUnixTimeSeconds(1700000000),
+            FinishReason = ChatFinishReason.Length,
+            Usage = new UsageDetails
+            {
+                InputTokenCount = 8,
+                OutputTokenCount = 4,
+                TotalTokenCount = 12,
+                AdditionalCounts = new() { ["InputTokenDetails.CachedTokenCount"] = 2 }
+            }
+        };
+        var request = new CreateChatCompletion { Model = "test-model", Messages = [], ServiceTier = "flex" };
+
+        // Act
+        var completion = ChatCompletionsAgentResponseExtensions.ToChatCompletion(response, request);
+
+        // Assert
+        Assert.Equal(1700000000, completion.Created);
+        Assert.Equal("test-model", completion.Model);
+        Assert.Equal("flex", completion.ServiceTier);
+        Assert.NotNull(completion.Usage);
+        Assert.Equal(8, completion.Usage.PromptTokens);
+        Assert.Equal(4, completion.Usage.CompletionTokens);
+        Assert.Equal(12, completion.Usage.TotalTokens);
+        Assert.Equal(2, completion.Usage.PromptTokensDetails.CachedTokens);
+        Assert.Equal(0, completion.Usage.CompletionTokensDetails.ReasoningTokens);
+        Assert.Equal([0, 1, 2, 3, 4, 5], completion.Choices.Select(choice => choice.Index));
+        Assert.All(completion.Choices, choice =>
+        {
+            Assert.Equal("assistant", choice.Message.Role);
+            Assert.Equal("length", choice.FinishReason);
+        });
+        Assert.Collection(completion.Choices.Select(choice => choice.Message),
+            message =>
+            {
+                Assert.Equal("One and two", message.Content);
+                Assert.NotNull(message.Annotations);
+                Assert.Equal(
+                    [("Source", source.AbsoluteUri, 0, 3),
+                     ("Source", source.AbsoluteUri, 8, 11),
+                     ("General reference", source.AbsoluteUri, null, null)],
+                    message.Annotations.Select(annotation =>
+                    {
+                        var citation = Assert.IsType<AnnotationUrlCitation>(annotation.AnnotationUrlCitation);
+                        return (citation.Title, citation.Url, citation.StartIndex, citation.EndIndex);
+                    }));
+            },
+            message => Assert.Equal("AQI=", message.Content),
+            message => Assert.Equal(source.AbsoluteUri, message.Content),
+            message =>
+            {
+                Assert.NotNull(message.Audio);
+                Assert.Equal("audio_intro", message.Audio.Id);
+                Assert.Equal("AQI=", message.Audio.Data);
+            },
+            message => Assert.Equal("AQI=", message.Content),
+            message => Assert.Equal("file_notes", message.Content));
+    }
+
     #region Request Deserialization Tests
 
     /// <summary>Verifies tool selections retain their wire shape and reach the request mapping callback.</summary>
