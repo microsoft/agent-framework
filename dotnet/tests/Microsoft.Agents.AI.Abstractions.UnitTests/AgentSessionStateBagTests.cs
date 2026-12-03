@@ -2,6 +2,7 @@
 
 using System;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Agents.AI.Abstractions.UnitTests.Models;
 
 namespace Microsoft.Agents.AI.Abstractions.UnitTests;
@@ -497,6 +498,60 @@ public sealed class AgentSessionStateBagTests
 
         // Assert
         Assert.Equal("stringValue", restoredStateBag.GetValue<string>("stringKey"));
+    }
+
+    /// <summary>
+    /// Verifies that a successful try-read of restored state caches the deserialized object for later reads.
+    /// </summary>
+    [Fact]
+    public void TryGetValue_WithRestoredObject_CachesDeserializedValue()
+    {
+        // Arrange
+        using var json = JsonDocument.Parse("""{"animal":{"id":4,"fullName":"Polly","species":"Bear"}}""");
+        var stateBag = AgentSessionStateBag.Deserialize(json.RootElement);
+        var options = TestJsonSerializerContext.Default.Options;
+
+        // Act
+        var found = stateBag.TryGetValue<Animal>("animal", out var animal, options);
+
+        // Assert
+        Assert.True(found);
+        Assert.NotNull(animal);
+        Assert.Equal(4, animal.Id);
+        Assert.Equal("Polly", animal.FullName);
+        Assert.Equal(Species.Bear, animal.Species);
+        Assert.Same(animal, stateBag.GetValue<Animal>("animal", options));
+    }
+
+    /// <summary>
+    /// Verifies that a converter returning null for stored non-null JSON is a failed read and does not replace the stored value.
+    /// </summary>
+    [Fact]
+    public void GetValue_WithConverterReturningNull_CanRetryWithDifferentOptions()
+    {
+        // Arrange
+        using var json = JsonDocument.Parse("""{"name":""}""");
+        var stateBag = AgentSessionStateBag.Deserialize(json.RootElement);
+        var options = new JsonSerializerOptions(AgentAbstractionsJsonUtilities.DefaultOptions);
+        options.Converters.Add(new EmptyStringAsNullConverter());
+
+        // Act and Assert
+        Assert.False(stateBag.TryGetValue<string>("name", out var name, options));
+        Assert.Null(name);
+        Assert.Throws<InvalidOperationException>(() => stateBag.GetValue<string>("name", options));
+        Assert.Equal(string.Empty, stateBag.GetValue<string>("name"));
+    }
+
+    private sealed class EmptyStringAsNullConverter : JsonConverter<string>
+    {
+        public override string? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            string? value = reader.GetString();
+            return string.IsNullOrEmpty(value) ? null : value;
+        }
+
+        public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options) =>
+            writer.WriteStringValue(value);
     }
 
     #endregion
