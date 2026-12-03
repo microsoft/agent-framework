@@ -2,9 +2,12 @@
 
 using System;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Hyperlight.Internal;
 using Microsoft.Extensions.AI;
+using Moq;
+using Moq.Protected;
 
 namespace Microsoft.Agents.AI.Hyperlight.UnitTests;
 
@@ -79,6 +82,22 @@ public sealed class ToolBridgeTests
 
         // Assert
         Assert.Equal("\"hi\"", result);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_NullToolResult_ReturnsJsonNullAsync()
+    {
+        // Arrange
+        var tool = new Mock<AIFunction>();
+        tool.Protected()
+            .Setup<ValueTask<object?>>("InvokeCoreAsync", ItExpr.IsAny<AIFunctionArguments>(), ItExpr.IsAny<CancellationToken>())
+            .Returns(new ValueTask<object?>((object?)null));
+
+        // Act
+        var result = await ToolBridge.InvokeAsync(tool.Object, "{}");
+
+        // Assert
+        Assert.Equal("null", result);
     }
 
     [Theory]
