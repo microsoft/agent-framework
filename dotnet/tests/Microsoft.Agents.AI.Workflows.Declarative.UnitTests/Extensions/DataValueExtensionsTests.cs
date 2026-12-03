@@ -669,6 +669,25 @@ public sealed class DataValueExtensionsTests
         Assert.Equal(typeof(TimeSpan), result);
     }
 
+    /// <summary>
+    /// Converting numeric table data back to a CLR list preserves the single-column rows and order.
+    /// </summary>
+    [Fact]
+    public void AsListPreservesFloatingPointTableValues()
+    {
+        // Arrange
+        DataValue table = DataValue.TableFromValues([FloatDataValue.Create(-2.5), FloatDataValue.Create(0.25)]);
+
+        // Act
+        IList<Dictionary<string, object?>>? rows = table.AsList<Dictionary<string, object?>>();
+
+        // Assert
+        Assert.NotNull(rows);
+        Assert.Collection(rows,
+            row => Assert.Equal(-2.5, Assert.IsType<double>(row["Value"])),
+            row => Assert.Equal(0.25, Assert.IsType<double>(row["Value"])));
+    }
+
     [Fact]
     public void AsListWithNull()
     {
