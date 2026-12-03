@@ -36,6 +36,7 @@ from agent_framework import (
     FunctionMiddleware,
     FunctionTool,
     InMemoryHistoryProvider,
+    MCPSkillsExtension,
     MCPStdioTool,
     MCPStreamableHTTPTool,
     MCPTaskOptions,  # ty: ignore[deprecated]
@@ -7458,11 +7459,35 @@ async def test_mcp_tool_sampling_callback_always_passes_max_tokens():
 
 
 @pytest.mark.parametrize("transport", ["stdio", "http"])
-async def test_connect_registers_skills_on_framework_created_client(transport: str) -> None:
+async def test_connect_enables_no_extensions_by_default(transport: str) -> None:
     if transport == "stdio":
         tool = MCPStdioTool(name="test", command="test-command", load_tools=False, load_prompts=False)
     else:
         tool = MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", load_tools=False, load_prompts=False)
+
+    with patch("mcp.Client", side_effect=lambda **_: _mock_sdk_client()) as client_class:
+        async with tool:
+            assert client_class.call_args.kwargs["extensions"] == []
+
+
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+async def test_connect_maps_skills_extension_on_framework_created_client(transport: str) -> None:
+    if transport == "stdio":
+        tool = MCPStdioTool(
+            name="test",
+            command="test-command",
+            load_tools=False,
+            load_prompts=False,
+            extensions=[MCPSkillsExtension()],
+        )
+    else:
+        tool = MCPStreamableHTTPTool(
+            name="test",
+            url="https://example.com/mcp",
+            load_tools=False,
+            load_prompts=False,
+            extensions=[MCPSkillsExtension()],
+        )
 
     with patch("mcp.Client", side_effect=lambda **_: _mock_sdk_client()) as client_class:
         async with tool:
@@ -7475,6 +7500,16 @@ async def test_connect_registers_skills_on_framework_created_client(transport: s
             assert len(replacement_extensions) == 1
             assert isinstance(replacement_extensions[0], Skills)
             assert replacement_extensions[0] is not first_extensions[0]
+
+
+@pytest.mark.parametrize("connection", ["mcp_client", "session"])
+def test_extensions_reject_caller_owned_connection(connection: str) -> None:
+    connection_kwargs: dict[str, Any] = (
+        {"mcp_client": Mock()} if connection == "mcp_client" else {"session": Mock(spec=ClientSession)}
+    )
+
+    with pytest.raises(ValueError, match="cannot be combined"):
+        MCPStreamableHTTPTool(name="test", extensions=[MCPSkillsExtension()], **connection_kwargs)
 
 
 async def test_connect_sampling_capabilities_with_client():
