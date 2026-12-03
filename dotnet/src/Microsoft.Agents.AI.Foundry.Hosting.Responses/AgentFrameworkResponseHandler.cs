@@ -162,7 +162,9 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
             conversationId, request.PreviousResponseId, context.ResponseId);
         AgentSessionStoreKey? agentSessionKey = string.IsNullOrWhiteSpace(agentSessionId)
             ? null
-            : new AgentSessionStoreKey(agentSessionId);
+            : new AgentSessionStoreKey(agentSessionId).WithPartition(
+                AgentSessionStoreKey.AgentIdPartitionName,
+                FoundrySessionIdentity.Resolve(agentLease.Agent));
         if (agentSessionKey is not null && resolvedUserId is not null)
         {
             agentSessionKey = agentSessionKey.WithPartition(UserPartitionName, resolvedUserId);
@@ -998,18 +1000,17 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
 
     /// <summary>
     /// Wraps an agent with what hosting adds to every run apart from telemetry: the hosted-agent
-    /// <c>User-Agent</c>, Foundry workflow checkpointing, and its session storage identity.
+    /// <c>User-Agent</c> and Foundry workflow checkpointing.
     /// </summary>
     /// <param name="agent">The agent supplied by the agent source.</param>
     /// <returns>The wrapped agent.</returns>
-    private FoundryHostingAgent PrepareAgent(AIAgent agent)
+    private AIAgent PrepareAgent(AIAgent agent)
     {
         ResponsesServiceCollectionExtensions.TryApplyUserAgent(agent);
 
         // Apply checkpoint storage before hosting adds telemetry. A factory-supplied wrapper is left unchanged,
         // because only the workflow agent itself can be copied with different checkpoint storage.
-        AIAgent prepared = agent.WithFoundryCheckpointing(this._serviceProvider);
-        return new FoundryHostingAgent(prepared, FoundryHostingAgent.ResolveSessionStorageIdentity(agent));
+        return agent.WithFoundryCheckpointing(this._serviceProvider);
     }
 
     /// <summary>

@@ -6,13 +6,10 @@ using Microsoft.Shared.Diagnostics;
 namespace Microsoft.Agents.AI.Foundry.Hosting;
 
 /// <summary>
-/// Carries Foundry hosting metadata alongside the agent served by the response handler.
+/// Resolves the agent identity that the Foundry response handler puts in the
+/// <see cref="AgentSessionStoreKey.AgentIdPartitionName"/> partition of every session key.
 /// </summary>
-/// <remarks>
-/// This wrapper is the central extension point for hosting-specific agent metadata. Outer agent
-/// middleware continues to expose it through <see cref="AIAgent.GetService{TService}(object?)"/>.
-/// </remarks>
-internal sealed class FoundryHostingAgent : DelegatingAIAgent
+internal static class FoundrySessionIdentity
 {
     /// <summary>The prefix of the identity of an agent's sessions that is derived from its name.</summary>
     private const string NameIdentityPrefix = "name:";
@@ -23,45 +20,6 @@ internal sealed class FoundryHostingAgent : DelegatingAIAgent
     /// </summary>
     private const string LegacyKeyIdentityPrefix = "key:";
 
-    internal FoundryHostingAgent(AIAgent innerAgent, string sessionStorageIdentity)
-        : base(innerAgent)
-    {
-        this.SessionStorageIdentity = Throw.IfNullOrWhitespace(sessionStorageIdentity);
-    }
-
-    internal string SessionStorageIdentity { get; }
-
-    /// <summary>
-    /// Gets the session storage identity carried by a hosting wrapper, or derives one for direct use.
-    /// </summary>
-    /// <param name="agent">The agent whose storage identity is required.</param>
-    /// <param name="allowInstanceId">
-    /// Whether an unnamed direct agent may use its process-local <see cref="AIAgent.Id"/>.
-    /// </param>
-    /// <returns>The resolved session storage identity.</returns>
-    internal static string GetSessionStorageIdentity(AIAgent agent, bool allowInstanceId = false)
-    {
-        _ = Throw.IfNull(agent);
-
-        if (agent.GetService<FoundryHostingAgent>() is { } hostingAgent)
-        {
-            return hostingAgent.SessionStorageIdentity;
-        }
-
-        if (!string.IsNullOrWhiteSpace(agent.Name))
-        {
-            return NameIdentityPrefix + agent.Name;
-        }
-
-        if (allowInstanceId)
-        {
-            return $"id:{agent.Id}";
-        }
-
-        throw new InvalidOperationException(
-            $"Persistent session storage requires a stable {nameof(AIAgent.Name)} or Foundry hosting registration.");
-    }
-
     /// <summary>
     /// Resolves the stable identity used to partition session storage for the agent a container serves.
     /// </summary>
@@ -69,12 +27,12 @@ internal sealed class FoundryHostingAgent : DelegatingAIAgent
     /// The identity is <c>name:{agent.Name}</c> when the agent has a name, or <c>default</c> otherwise. It is
     /// the identity releases through 1.28.0 gave the default agent, so sessions saved by such a container are
     /// still found. Sessions those releases saved under a keyed registration are found through
-    /// <see cref="GetLegacySessionStorageIdentity(string)"/>. The name must stay the same across requests,
+    /// <see cref="GetLegacy(string)"/>. The name must stay the same across requests,
     /// including for an agent created per response run, because a different name is a different identity.
     /// </remarks>
     /// <param name="agent">The agent the container serves.</param>
     /// <returns>The stable session storage identity.</returns>
-    internal static string ResolveSessionStorageIdentity(AIAgent agent)
+    internal static string Resolve(AIAgent agent)
     {
         _ = Throw.IfNull(agent);
 
@@ -104,7 +62,7 @@ internal sealed class FoundryHostingAgent : DelegatingAIAgent
     /// </remarks>
     /// <param name="sessionStorageIdentity">The identity the agent's sessions are saved under now.</param>
     /// <returns>The legacy identity, or <see langword="null"/> when there is none.</returns>
-    internal static string? GetLegacySessionStorageIdentity(string sessionStorageIdentity)
+    internal static string? GetLegacy(string sessionStorageIdentity)
     {
         _ = Throw.IfNull(sessionStorageIdentity);
 
