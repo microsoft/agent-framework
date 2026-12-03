@@ -3,6 +3,7 @@
 using System;
 using System.Linq;
 using System.Text.Json;
+using Microsoft.Agents.AI.Workflows.Checkpointing;
 
 namespace Microsoft.Agents.AI.Workflows.UnitTests;
 
