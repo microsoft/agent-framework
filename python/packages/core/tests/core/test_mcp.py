@@ -36,6 +36,7 @@ from agent_framework import (
     FunctionMiddleware,
     FunctionTool,
     InMemoryHistoryProvider,
+    MCPExtension,
     MCPSkillsExtension,
     MCPStdioTool,
     MCPStreamableHTTPTool,
@@ -7465,7 +7466,11 @@ async def test_connect_enables_no_extensions_by_default(transport: str) -> None:
     else:
         tool = MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", load_tools=False, load_prompts=False)
 
-    with patch("mcp.Client", side_effect=lambda **_: _mock_sdk_client()) as client_class:
+    # Default connections must not require an `mcp` release that ships the Skills extension.
+    with (
+        patch.dict(sys.modules, {"mcp.client.extensions.skills": None}),
+        patch("mcp.Client", side_effect=lambda **_: _mock_sdk_client()) as client_class,
+    ):
         async with tool:
             assert client_class.call_args.kwargs["extensions"] == []
 
@@ -7510,6 +7515,11 @@ def test_extensions_reject_caller_owned_connection(connection: str) -> None:
 
     with pytest.raises(ValueError, match="cannot be combined"):
         MCPStreamableHTTPTool(name="test", extensions=[MCPSkillsExtension()], **connection_kwargs)
+
+
+def test_extensions_reject_unsupported_extension() -> None:
+    with pytest.raises(TypeError, match="Only `MCPSkillsExtension`"):
+        MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", extensions=[MCPExtension()])
 
 
 async def test_connect_sampling_capabilities_with_client():

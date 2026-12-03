@@ -1406,6 +1406,8 @@ class MCPTool:
             raise ValueError("`mcp_client` and `session` are mutually exclusive. If possible, prefer `mcp_client`.")
         if extensions and (mcp_client is not None or session is not None):
             raise ValueError("`extensions` cannot be combined with `mcp_client` or `session`.")
+        if any(type(extension) is not MCPSkillsExtension for extension in extensions):
+            raise TypeError("Only `MCPSkillsExtension` is currently supported in `extensions`.")
         self._extensions = tuple(extensions)
         if mcp_client is not None:
             self._connection = _ClientMCPConnection(mcp_client, is_framework_owned=False)
@@ -2681,7 +2683,12 @@ class MCPTool:
             try:
                 try:
                     from mcp import Client, types
-                    from mcp.client.extensions.skills import Skills
+
+                    sdk_extensions: list[Any] = []
+                    if self._extensions:
+                        from mcp.client.extensions.skills import Skills
+
+                        sdk_extensions = [Skills() for _ in self._extensions]
                 except ModuleNotFoundError as ex:
                     await self._safe_close_exit_stack()
                     raise _mcp_tool_exception(
@@ -2697,7 +2704,7 @@ class MCPTool:
                 mcp_client = await self._exit_stack.enter_async_context(
                     Client(
                         server=self.get_mcp_client(),
-                        extensions=[Skills() for ext in self._extensions if isinstance(ext, MCPSkillsExtension)],
+                        extensions=sdk_extensions,
                         read_timeout_seconds=self.request_timeout,
                         message_handler=self.message_handler,
                         logging_callback=self.logging_callback,
