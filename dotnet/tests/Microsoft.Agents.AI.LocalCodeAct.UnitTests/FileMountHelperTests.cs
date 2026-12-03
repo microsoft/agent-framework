@@ -14,6 +14,88 @@ namespace Microsoft.Agents.AI.LocalCodeAct.UnitTests;
 /// </summary>
 public sealed class FileMountHelperTests
 {
+    /// <summary>Captured artifacts expose their media type, bytes, and mount-relative path.</summary>
+    [Theory]
+    [InlineData("notes.txt", "text/plain")]
+    [InlineData("result.JSON", "application/json")]
+    [InlineData("report.xml", "application/xml")]
+    [InlineData("page.html", "text/html")]
+    [InlineData("style.css", "text/css")]
+    [InlineData("index.js", "application/javascript")]
+    [InlineData("diagram.PNG", "image/png")]
+    [InlineData("photo.jpg", "image/jpeg")]
+    [InlineData("photo.jpeg", "image/jpeg")]
+    [InlineData("animation.gif", "image/gif")]
+    [InlineData("icon.svg", "image/svg+xml")]
+    [InlineData("document.pdf", "application/pdf")]
+    [InlineData("bundle.zip", "application/zip")]
+    [InlineData("summary.csv", "text/csv")]
+    [InlineData("readme.md", "text/markdown")]
+    [InlineData("example.py", "text/x-python")]
+    [InlineData("Example.cs", "text/x-csharp")]
+    [InlineData("artifact", "application/octet-stream")]
+    public void CaptureWrittenFiles_LabelsNestedArtifacts(string fileName, string mediaType)
+    {
+        // Arrange
+        var root = Directory.CreateTempSubdirectory("fmh-artifacts-");
+        try
+        {
+            var mount = FileMountHelper.Normalize(new FileMount(root.FullName, "/output", FileMountMode.ReadWrite));
+            DirectoryInfo nested = root.CreateSubdirectory("nested");
+            File.WriteAllText(Path.Combine(nested.FullName, "unchanged.txt"), "Old");
+            var before = FileMountHelper.SnapshotWritableMounts([mount]);
+            byte[] expected = [1, 2, 3];
+            File.WriteAllBytes(Path.Combine(nested.FullName, fileName), expected);
+
+            // Act
+            var captured = FileMountHelper.CaptureWrittenFiles([mount], before, new ProcessExecutionLimits());
+
+            // Assert
+            var file = Assert.IsType<DataContent>(Assert.Single(captured));
+            Assert.Equal(mediaType, file.MediaType);
+            Assert.Equal(expected, file.Data.ToArray());
+            Assert.NotNull(file.AdditionalProperties);
+            Assert.Equal($"/output/nested/{fileName}", file.AdditionalProperties["path"]);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>Only writable mounts contribute artifacts, including mounts created after the snapshot.</summary>
+    [Fact]
+    public void CaptureWrittenFiles_CapturesNewWritableMountButNotReadOnlyMount()
+    {
+        // Arrange
+        var root = Directory.CreateTempSubdirectory("fmh-lifecycle-");
+        try
+        {
+            var readOnly = new FileMount(root.CreateSubdirectory("static").FullName, "/input", FileMountMode.ReadOnly);
+            var created = new FileMount(Path.Combine(root.FullName, "created"), "/output", FileMountMode.ReadWrite);
+            var absent = new FileMount(Path.Combine(root.FullName, "missing"), "/missing", FileMountMode.ReadWrite);
+            FileMount[] mounts = [readOnly, created, absent];
+            var before = FileMountHelper.SnapshotWritableMounts(mounts);
+            Directory.CreateDirectory(created.HostPath);
+            File.WriteAllText(Path.Combine(created.HostPath, "result.txt"), "Ready");
+            File.WriteAllText(Path.Combine(readOnly.HostPath, "input.txt"), "Reference");
+
+            // Act
+            var captured = FileMountHelper.CaptureWrittenFiles(mounts, before, new ProcessExecutionLimits());
+
+            // Assert
+            Assert.DoesNotContain("/input", before.Keys);
+            Assert.Empty(before["/output"].Files);
+            var file = Assert.IsType<DataContent>(Assert.Single(captured));
+            Assert.NotNull(file.AdditionalProperties);
+            Assert.Equal("/output/result.txt", file.AdditionalProperties["path"]);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void CaptureWrittenFiles_PerFileLimit_ReturnsTextPlaceholder()
     {

@@ -84,6 +84,26 @@ public partial class WorkflowBuilderTests
         Assert.Equal(typeof(NoOpExecutor), workflow.ExecutorBindings["start"].ExecutorType);
     }
 
+    /// <summary>A placeholder cannot be registered as the concrete binding, and the builder can still bind it correctly.</summary>
+    [Fact]
+    public void BindExecutor_RejectsPlaceholderWithoutPreventingConcreteBinding()
+    {
+        // Arrange
+        var placeholder = new ExecutorPlaceholder("start");
+        var builder = new WorkflowBuilder(placeholder.Id);
+        var executor = new NoOpExecutor(placeholder.Id);
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => builder.BindExecutor(placeholder));
+        var workflow = builder.BindExecutor(executor).Build();
+
+        // Assert
+        Assert.Contains("placeholder registration", exception.Message, StringComparison.Ordinal);
+        var binding = Assert.Single(workflow.ReflectExecutors());
+        Assert.Equal(placeholder.Id, binding.Key);
+        Assert.False(binding.Value.IsPlaceholder);
+    }
+
     [Fact]
     public void Test_LateImplicitBinding_Executor()
     {
@@ -129,6 +149,26 @@ public partial class WorkflowBuilderTests
         Assert.Single(workflow.ExecutorBindings);
         Assert.Contains("start", workflow.ExecutorBindings!);
         Assert.Equal(typeof(NoOpExecutor), workflow.ExecutorBindings["start"].ExecutorType);
+    }
+
+    /// <summary>A duplicate instance with the same ID cannot silently replace the executor already bound to the workflow.</summary>
+    [Fact]
+    public void RebindExecutor_WithDifferentInstanceOfSameType_RejectsReplacement()
+    {
+        // Arrange
+        NoOpExecutor original = new("start");
+        NoOpExecutor replacement = new("start");
+        ExecutorBinding binding = original.BindExecutor();
+        WorkflowBuilder builder = new(binding);
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => builder.BindExecutor(replacement));
+        Workflow workflow = builder.Build();
+
+        // Assert
+        Assert.Contains("different instance", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("start", exception.Message, StringComparison.Ordinal);
+        Assert.Same(binding, workflow.ExecutorBindings["start"]);
     }
 
     [Theory]
@@ -235,6 +275,7 @@ public partial class WorkflowBuilderTests
         Assert.Equal(target.Id, edge.DirectEdgeData!.SinkId);
         Assert.NotNull(edge.DirectEdgeData.Condition);
         Assert.True(edge.DirectEdgeData.Condition!("message"));
+        Assert.True(edge.DirectEdgeData.Condition(new PortableValue("message")));
         Assert.False(edge.DirectEdgeData.Condition!(42));
         Assert.False(edge.DirectEdgeData.Condition!(null));
     }
@@ -260,6 +301,8 @@ public partial class WorkflowBuilderTests
         Assert.Equal([target1.Id, target2.Id], edge.FanOutEdgeData!.SinkIds);
         Assert.NotNull(edge.FanOutEdgeData.EdgeAssigner);
         Assert.Equal([0, 1], edge.FanOutEdgeData.EdgeAssigner!("match", 2));
+        Assert.Equal([0, 1], edge.FanOutEdgeData.EdgeAssigner(new PortableValue("match"), 2));
+        Assert.Empty(edge.FanOutEdgeData.EdgeAssigner(new PortableValue("other"), 2) ?? []);
         Assert.Empty(edge.FanOutEdgeData.EdgeAssigner!("other", 2) ?? []);
         Assert.Empty(edge.FanOutEdgeData.EdgeAssigner!(42, 2) ?? []);
     }
@@ -284,6 +327,8 @@ public partial class WorkflowBuilderTests
         Assert.Equal(target.Id, edge.DirectEdgeData!.SinkId);
         Assert.NotNull(edge.DirectEdgeData.Condition);
         Assert.False(edge.DirectEdgeData.Condition!("message"));
+        Assert.False(edge.DirectEdgeData.Condition(new PortableValue("message")));
+        Assert.True(edge.DirectEdgeData.Condition(new PortableValue(42)));
         Assert.True(edge.DirectEdgeData.Condition!(42));
         Assert.True(edge.DirectEdgeData.Condition!(null));
     }
@@ -309,6 +354,8 @@ public partial class WorkflowBuilderTests
         Assert.Equal([target1.Id, target2.Id], edge.FanOutEdgeData!.SinkIds);
         Assert.NotNull(edge.FanOutEdgeData.EdgeAssigner);
         Assert.Equal([0, 1], edge.FanOutEdgeData.EdgeAssigner!(42, 2));
+        Assert.Equal([0, 1], edge.FanOutEdgeData.EdgeAssigner(new PortableValue(42), 2));
+        Assert.Empty(edge.FanOutEdgeData.EdgeAssigner(new PortableValue("message"), 2) ?? []);
         Assert.Empty(edge.FanOutEdgeData.EdgeAssigner!("message", 2) ?? []);
     }
 

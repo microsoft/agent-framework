@@ -195,15 +195,18 @@ public class InputConverterTests
         Assert.Contains(messages[0].Contents, c => c is MeaiTextContent tc && tc.Text == "Hello from assistant");
     }
 
-    [Fact]
-    public void ConvertOutputItemsToMessages_DeveloperMessageWithAttachments_PreservesRoleAndContentOrder()
+    /// <summary>Instruction messages retain their role and the order of their attachments when replayed.</summary>
+    [Theory]
+    [InlineData(MessageRole.Developer, "developer")]
+    [InlineData(MessageRole.System, "system")]
+    public void ConvertOutputItemsToMessages_InstructionMessageWithAttachments_PreservesRoleAndContentOrder(MessageRole role, string expectedRole)
     {
         // Arrange
         var imageUri = new Uri("https://example.com/chart.png");
         const string FileData = "data:application/pdf;base64,JVBERg==";
         var outputMessage = new OutputItemMessage(
             id: "out_attachments",
-            role: MessageRole.Developer,
+            role: role,
             content:
             [
                 new MessageContentInputTextContent("Review these attachments."),
@@ -216,7 +219,7 @@ public class InputConverterTests
         var message = Assert.Single(InputConverter.ConvertOutputItemsToMessages([outputMessage]));
 
         // Assert
-        Assert.Equal(new ChatRole("developer"), message.Role);
+        Assert.Equal(new ChatRole(expectedRole), message.Role);
         Assert.Collection(
             message.Contents,
             content => Assert.Equal("Review these attachments.", Assert.IsType<MeaiTextContent>(content).Text),
@@ -225,7 +228,8 @@ public class InputConverterTests
             {
                 var file = Assert.IsType<DataContent>(content);
                 Assert.Equal("%PDF"u8.ToArray(), file.Data.ToArray());
-                Assert.Equal("report.pdf", file.AdditionalProperties!["filename"]);
+                Assert.NotNull(file.AdditionalProperties);
+                Assert.Equal("report.pdf", file.AdditionalProperties["filename"]);
             });
     }
 
@@ -438,6 +442,46 @@ public class InputConverterTests
         Assert.Contains("tool failed", error.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>Incomplete provider error details still produce a correlated error on transcript replay.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("\"\"")]
+    [InlineData("""{"code":"timeout"}""")]
+    [InlineData("incomplete provider message")]
+    public void ConvertOutputItemsToMessages_NativeMcpNonSuccess_FallsBackToStatus(string? providerMessage)
+    {
+        // Arrange
+        var mcpCall = new OutputItemMcpToolCall("mcp_timeout", "remote-server", "lookup", "{}")
+        {
+            Output = "partial output",
+            Status = MCPToolCallStatus.Incomplete,
+        };
+        if (providerMessage is not null)
+        {
+            mcpCall.Error["message"] = BinaryData.FromString(providerMessage);
+        }
+
+        // Act
+        var messages = InputConverter.ConvertOutputItemsToMessages([mcpCall]);
+
+        // Assert
+        Assert.Collection(messages,
+            call =>
+            {
+                Assert.Equal(ChatRole.Assistant, call.Role);
+                Assert.Equal("mcp_timeout", Assert.IsType<McpServerToolCallContent>(Assert.Single(call.Contents)).CallId);
+            },
+            tool =>
+            {
+                Assert.Equal(ChatRole.Tool, tool.Role);
+                var result = Assert.IsType<McpServerToolResultContent>(Assert.Single(tool.Contents));
+                Assert.Equal("mcp_timeout", result.CallId);
+                Assert.NotNull(result.Outputs);
+                var error = Assert.IsType<ErrorContent>(Assert.Single(result.Outputs));
+                Assert.Contains("Incomplete", error.Message, StringComparison.OrdinalIgnoreCase);
+            });
+    }
+
     [Fact]
     public void ConvertOutputItemsToMessages_LocalToolboxMcpCall_MismatchedIdentityThrows()
     {
@@ -493,6 +537,31 @@ public class InputConverterTests
         var funcResult = messages[0].Contents.OfType<FunctionResultContent>().FirstOrDefault();
         Assert.NotNull(funcResult);
         Assert.Equal("sunny", funcResult.Result as string);
+    }
+
+    /// <summary>Legacy structured output and tool calls without output retain their meaning on replay.</summary>
+    [Theory]
+    [InlineData("""{"stock":3}""", """{"stock":3}""")]
+    [InlineData("""["notebook","pencil"]""", """["notebook","pencil"]""")]
+    [InlineData("""null""", "null")]
+    public void ConvertInputToMessages_FunctionCallOutput_ReplaysLegacyPayload(string outputJson, string expected)
+    {
+        // Arrange
+        var request = new CreateResponse
+        {
+            Input = BinaryData.FromString(
+                $$"""[{"type":"function_call_output","id":"fc_out","call_id":"inventory","output":{{outputJson}}}]""")
+        };
+
+        // Act
+        var messages = InputConverter.ConvertInputToMessages(request);
+
+        // Assert
+        var message = Assert.Single(messages);
+        Assert.Equal(ChatRole.Tool, message.Role);
+        var result = Assert.IsType<FunctionResultContent>(Assert.Single(message.Contents));
+        Assert.Equal("inventory", result.CallId);
+        Assert.Equal(expected, result.Result);
     }
 
     [Fact]
@@ -1240,30 +1309,39 @@ public class InputConverterTests
         Assert.Equal("delete_file", fcc.Name);
     }
 
-    [Fact]
-    public void ConvertOutputItemsToMessages_RejectedLocalMcpApproval_RestoresSyntheticResult()
+    /// <summary>A denied tool call restores a rejection in the transcript appropriate to its tool type.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ConvertOutputItemsToMessages_RejectedMcpApproval_RestoresSyntheticResult(bool nativeMcp)
     {
         // Arrange
-        const string AfRequestId = "ficc_call_rejected";
-        var wireId = ToolApprovalIdMap.ComputeWireId(AfRequestId);
+        const string Rejection = "Tool call invocation was rejected by the approver and must not be retried.";
+        const string CallId = "call_rejected";
+        const string ToolName = "lookup_book";
+        const string Arguments = """{"title":"The Odyssey"}""";
+        string afRequestId = nativeMcp ? "mstc_call_rejected" : "ficc_call_rejected";
+        string serverLabel = nativeMcp ? "remote-catalog" : "local-catalog";
+        var wireId = ToolApprovalIdMap.ComputeWireId(afRequestId);
         var stateBag = new AgentSessionStateBag();
         ToolApprovalIdMap.Record(
             stateBag,
             wireId,
-            AfRequestId,
-            "call_rejected",
-            "local_delete",
-            """{"path":"/tmp/x"}""",
-            "local-mcp",
-            "delete");
+            afRequestId,
+            CallId,
+            ToolName,
+            Arguments,
+            serverLabel,
+            ToolName,
+            isMcpToolCall: nativeMcp);
         ToolApprovalIdMap.RecordDecision(stateBag, wireId, approved: false);
         OutputItem[] items =
         [
             new OutputItemMcpApprovalRequest(
                 id: wireId,
-                serverLabel: "local-mcp",
-                name: "delete",
-                arguments: """{"path":"/tmp/x"}"""),
+                serverLabel: serverLabel,
+                name: ToolName,
+                arguments: Arguments),
             new OutputItemMcpApprovalResponseResource(
                 id: "ar_rejected",
                 approvalRequestId: wireId,
@@ -1274,12 +1352,20 @@ public class InputConverterTests
         var messages = InputConverter.ConvertOutputItemsToMessages(items, stateBag);
 
         // Assert
-        FunctionResultContent result = Assert.Single(
-            messages.SelectMany(message => message.Contents).OfType<FunctionResultContent>());
-        Assert.Equal("call_rejected", result.CallId);
-        Assert.Equal(
-            "Tool call invocation was rejected by the approver and must not be retried.",
-            result.Result);
+        var output = Assert.Single(messages, message => message.Role == ChatRole.Tool);
+        if (nativeMcp)
+        {
+            var result = Assert.IsType<McpServerToolResultContent>(Assert.Single(output.Contents));
+            Assert.Equal(CallId, result.CallId);
+            Assert.NotNull(result.Outputs);
+            Assert.Equal(Rejection, Assert.IsType<ErrorContent>(Assert.Single(result.Outputs)).Message);
+        }
+        else
+        {
+            var result = Assert.IsType<FunctionResultContent>(Assert.Single(output.Contents));
+            Assert.Equal(CallId, result.CallId);
+            Assert.Equal(Rejection, result.Result);
+        }
     }
 
     [Fact]

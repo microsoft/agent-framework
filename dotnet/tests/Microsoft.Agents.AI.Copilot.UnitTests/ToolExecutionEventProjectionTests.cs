@@ -1,5 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System.Collections.Generic;
 using System.Text.Json;
 using Microsoft.Copilot;
 using Microsoft.Extensions.AI;
@@ -15,6 +16,54 @@ public sealed class ToolExecutionEventProjectionTests
 
     private static MicrosoftCopilotAgent CreateAgent(string? id = null) =>
         new(new CopilotClient(new CopilotClientOptions { Mode = CopilotClientMode.CodingAgent }), ownsClient: false, id: id, tools: null);
+
+    /// <summary>Explicitly missing SDK arguments do not create an argument dictionary.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ConvertToAgentResponseUpdate_MissingJsonArgumentsRemainAbsent(bool explicitNull)
+    {
+        // Arrange
+        var agent = CreateAgent("catalog");
+        JsonElement arguments = explicitNull ? ParseJson("null") : default;
+        var start = new ToolExecutionStartEvent
+        {
+            Data = new ToolExecutionStartData { ToolCallId = "call-search", ToolName = "searchCatalog", Arguments = arguments },
+        };
+
+        // Act
+        var update = agent.ConvertToAgentResponseUpdate(start);
+
+        // Assert
+        Assert.Equal("catalog", update.AgentId);
+        Assert.Equal(ChatRole.Assistant, update.Role);
+        var call = Assert.IsType<FunctionCallContent>(Assert.Single(update.Contents));
+        Assert.Equal("call-search", call.CallId);
+        Assert.Equal("searchCatalog", call.Name);
+        Assert.Null(call.Arguments);
+        Assert.Same(start, call.RawRepresentation);
+    }
+
+    /// <summary>Older SDK events with scalar arguments keep the reported value for display.</summary>
+    [Fact]
+    public void ConvertToAgentResponseUpdate_ScalarArgumentRetainsDisplayValue()
+    {
+        // Arrange
+        var agent = CreateAgent();
+        var start = new ToolExecutionStartEvent
+        {
+            Data = new ToolExecutionStartData { ToolCallId = "call-search", ToolName = "searchCatalog", Arguments = ParseJson("\"notebooks\"") },
+        };
+
+        // Act
+        var update = agent.ConvertToAgentResponseUpdate(start);
+
+        // Assert
+        var call = Assert.IsType<FunctionCallContent>(Assert.Single(update.Contents));
+        Assert.Equal("call-search", call.CallId);
+        Assert.NotNull(call.Arguments);
+        Assert.Equal(new KeyValuePair<string, object?>("value", "notebooks"), Assert.Single(call.Arguments));
+    }
 
     [Fact]
     public void ConvertToAgentResponseUpdate_ToolExecutionStartEvent_ProducesFunctionCallContent()

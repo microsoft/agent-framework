@@ -132,6 +132,41 @@ public sealed class DockerShellExecutorTests : IDisposable
         Assert.Equal(this._dockerBinaryPath, stateless[0]);
     }
 
+    /// <summary>A stateless command carries its read-only workspace and resource settings without splitting paths or values.</summary>
+    [Fact]
+    public async Task BuildRunArgvStateless_PreservesWorkspaceAndEnvironmentAsync()
+    {
+        // Arrange
+        string hostWorkdir = Path.Combine(Path.GetTempPath(), "workspace with spaces");
+        await using var executor = new DockerShellExecutor(this._dockerBinaryPath, new()
+        {
+            Mode = ShellMode.Stateless,
+            HostWorkdir = hostWorkdir,
+            ContainerWorkdir = "/project",
+            MemoryBytes = 128L * 1024 * 1024,
+            Environment = new Dictionary<string, string> { ["GREET"] = "hello world" },
+        });
+
+        // Act
+        var argv = executor.BuildRunArgvStateless("per-call");
+
+        // Assert
+        Assert.Equal("per-call", ValueAfter("--name"));
+        Assert.Equal("/project", ValueAfter("--workdir"));
+        Assert.Equal($"{hostWorkdir}:/project:ro", ValueAfter("-v"));
+        Assert.Equal("GREET=hello world", ValueAfter("-e"));
+        Assert.Equal("134217728b", ValueAfter("--memory"));
+        Assert.Contains("--read-only", argv);
+        Assert.Equal("none", ValueAfter("--network"));
+
+        string ValueAfter(string flag)
+        {
+            int index = argv.IndexOf(flag);
+            Assert.True(index >= 0, $"Expected flag '{flag}'.");
+            return argv[index + 1];
+        }
+    }
+
     [Fact]
     public void BuildRunArgv_EmitsRestrictiveDefaults()
     {

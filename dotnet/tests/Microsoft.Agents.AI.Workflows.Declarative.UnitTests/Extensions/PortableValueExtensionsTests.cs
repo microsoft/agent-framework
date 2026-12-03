@@ -233,6 +233,46 @@ public sealed class PortableValueExtensionsTests
         Assert.Equal("box", normalized["unit"]);
     }
 
+    /// <summary>Unsupported values identify the type that could not be normalized.</summary>
+    [Fact]
+    public void NormalizeRejectsUnsupportedPortableType()
+    {
+        // Arrange
+        var argument = new PortableValue(DateTime.UnixEpoch);
+
+        // Act
+        var exception = Assert.Throws<DeclarativeActionException>(() => argument.Normalize());
+
+        // Assert
+        Assert.Contains(nameof(DateTime), exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Portable tool arguments retain numeric precision and runtime types during normalization.</summary>
+    [Fact]
+    public void NormalizePortableValuesPreservesNumericTypes()
+    {
+        // Arrange
+        Dictionary<string, object?> inputs = new()
+        {
+            ["sequence"] = new PortableValue(long.MaxValue),
+            ["total"] = new PortableValue(0.1234567890123456789m),
+            ["weight"] = new PortableValue(1.25f),
+            ["average"] = new PortableValue(1.25d),
+            ["rounded"] = new PortableValue(false),
+        };
+
+        // Act
+        var normalized = inputs.NormalizePortableValues();
+
+        // Assert
+        Assert.NotNull(normalized);
+        Assert.Equal(long.MaxValue, Assert.IsType<long>(normalized["sequence"]));
+        Assert.Equal(0.1234567890123456789m, Assert.IsType<decimal>(normalized["total"]));
+        Assert.Equal(1.25f, Assert.IsType<float>(normalized["weight"]));
+        Assert.Equal(1.25d, Assert.IsType<double>(normalized["average"]));
+        Assert.False(Assert.IsType<bool>(normalized["rounded"]));
+    }
+
     [Fact]
     public void DictionaryType()
     {

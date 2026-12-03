@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Moq;
 using Moq.Protected;
 
@@ -36,6 +37,73 @@ public class PerServiceCallChatHistoryPersistingChatClientTests
         Assert.NotNull(marker);
         Assert.True(marker.IsLiteral);
         Assert.Equal("_agent_local_chat_history", marker.GetRawConstantValue());
+    }
+
+    /// <summary>
+    /// Verifies that an incorrectly configured pipeline fails before making a provider request.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetResponse_OutsideAgentRun_RejectsUnscopedCallsAsync(bool streaming)
+    {
+        // Arrange
+        Mock<IChatClient> provider = new();
+        using var client = new PerServiceCallChatHistoryPersistingChatClient(provider.Object);
+        ChatMessage[] messages = [new(ChatRole.User, "Hello")];
+
+        // Act
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            if (streaming)
+            {
+                await foreach (var _ in client.GetStreamingResponseAsync(messages))
+                {
+                }
+            }
+            else
+            {
+                await client.GetResponseAsync(messages);
+            }
+        });
+
+        // Assert
+        Assert.Contains("context of a running AIAgent", error.Message, StringComparison.Ordinal);
+        provider.VerifyNoOtherCalls();
+    }
+
+    /// <summary>A custom pipeline warns if it requires local persistence but omitted the middleware.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AgentConstruction_ReportsMissingPersistenceMiddlewareOnlyWhenAbsent(bool includesMiddleware)
+    {
+        // Arrange
+        var logger = new Mock<ILogger>();
+        logger.Setup(instance => instance.IsEnabled(LogLevel.Warning)).Returns(true);
+        var loggerFactory = new Mock<ILoggerFactory>();
+        loggerFactory.Setup(factory => factory.CreateLogger(It.IsAny<string>())).Returns(logger.Object);
+        var provider = new Mock<IChatClient>();
+        using var persistingClient = new PerServiceCallChatHistoryPersistingChatClient(provider.Object);
+        IChatClient client = includesMiddleware ? persistingClient : provider.Object;
+        ChatClientAgentOptions options = new()
+        {
+            UseProvidedChatClientAsIs = true,
+            RequirePerServiceCallChatHistoryPersistence = true,
+        };
+
+        // Act
+        var agent = new ChatClientAgent(client, options, loggerFactory.Object);
+
+        // Assert
+        Assert.Same(client, agent.ChatClient);
+        logger.Verify(instance => instance.Log(
+            LogLevel.Warning,
+            It.Is<EventId>(id => string.Equals(id.Name, nameof(ChatClientAgentLogMessages.LogAgentChatClientMissingPersistingClient), StringComparison.Ordinal)),
+            It.Is<It.IsAnyType>((state, _) => (state.ToString() ?? string.Empty).Contains("Chat history will not be persisted", StringComparison.Ordinal)),
+            It.IsAny<Exception?>(),
+            It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+            includesMiddleware ? Times.Never() : Times.Once());
     }
 
     /// <summary>

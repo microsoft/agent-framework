@@ -2,13 +2,98 @@
 
 using System;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
 
 namespace Microsoft.Agents.AI.UnitTests;
 
 public class ChatClientAgentContinuationTokenTests
 {
+    /// <summary>A continuation without transcript data restores the provider token and ignores optional metadata from a newer writer.</summary>
+    [Fact]
+    public void FromToken_RestoresProviderTokenWithoutTranscript()
+    {
+        // Arrange
+        byte[] providerBytes = [1, 2, 3];
+        ChatClientAgentContinuationToken original = new(ResponseContinuationToken.FromBytes(providerBytes))
+        {
+            InputMessages = [],
+            ResponseUpdates = []
+        };
+        var stored = Assert.IsType<JsonObject>(JsonNode.Parse(original.ToBytes().Span));
+        stored["writerVersion"] = "next";
+        var savedToken = ResponseContinuationToken.FromBytes(Encoding.UTF8.GetBytes(stored.ToJsonString()));
+
+        // Act
+        var restored = ChatClientAgentContinuationToken.FromToken(savedToken);
+
+        // Assert
+        Assert.Equal(providerBytes, restored.InnerToken.ToBytes().ToArray());
+        Assert.Null(restored.InputMessages);
+        Assert.Null(restored.ResponseUpdates);
+    }
+
+    /// <summary>A truncated checkpoint reports the missing provider continuation rather than returning an unusable token.</summary>
+    [Fact]
+    public void FromToken_RejectsMissingProviderToken()
+    {
+        // Arrange
+        ChatClientAgentContinuationToken original = new(ResponseContinuationToken.FromBytes(new byte[] { 1, 2, 3 }));
+        var stored = Assert.IsType<JsonObject>(JsonNode.Parse(original.ToBytes().Span));
+        Assert.True(stored.Remove("innerToken"));
+        var savedToken = ResponseContinuationToken.FromBytes(Encoding.UTF8.GetBytes(stored.ToJsonString()));
+
+        // Act
+        var error = Assert.Throws<ArgumentException>("token", () => ChatClientAgentContinuationToken.FromToken(savedToken));
+
+        // Assert
+        Assert.Contains("does not contain an inner token", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A persisted continuation identifies which stored field is missing its serialized value.</summary>
+    [Theory]
+    [InlineData("innerToken")]
+    [InlineData("inputMessages")]
+    [InlineData("responseUpdates")]
+    public void FromToken_RejectsNullSerializedFieldWithFieldDiagnostic(string field)
+    {
+        // Arrange
+        ChatClientAgentContinuationToken original = new(ResponseContinuationToken.FromBytes(new byte[] { 1, 2, 3 }))
+        {
+            InputMessages = [new ChatMessage(ChatRole.User, "Continue")],
+            ResponseUpdates = [new ChatResponseUpdate(ChatRole.Assistant, "Partial reply")]
+        };
+        var stored = Assert.IsType<JsonObject>(JsonNode.Parse(original.ToBytes().Span));
+        Assert.NotNull(stored[field]);
+        stored[field] = null;
+        var savedToken = ResponseContinuationToken.FromBytes(Encoding.UTF8.GetBytes(stored.ToJsonString()));
+
+        // Act
+        var error = Assert.Throws<ArgumentException>("token", () => ChatClientAgentContinuationToken.FromToken(savedToken));
+
+        // Assert
+        Assert.Contains($"No content for {field} property", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Missing or unrelated saved data is diagnosed before attempting to restore the transcript.</summary>
+    [Theory]
+    [InlineData("", "does not contain any data")]
+    [InlineData("""{"type":"DifferentContinuation"}""", "is not of the correct type")]
+    [InlineData("""{"type":""", "could not be parsed")]
+    public void FromToken_RejectsUnusableStoredData(string stored, string diagnostic)
+    {
+        // Arrange
+        var savedToken = ResponseContinuationToken.FromBytes(Encoding.UTF8.GetBytes(stored));
+
+        // Act
+        var error = Assert.Throws<ArgumentException>("token", () => ChatClientAgentContinuationToken.FromToken(savedToken));
+
+        // Assert
+        Assert.Contains(diagnostic, error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ToBytes_Roundtrip()
     {

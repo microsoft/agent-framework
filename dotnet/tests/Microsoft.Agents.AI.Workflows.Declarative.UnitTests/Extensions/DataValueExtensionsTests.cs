@@ -7,13 +7,172 @@ using System.Collections.Immutable;
 using System.Linq;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
 using Microsoft.Agents.AI.Workflows.Declarative.Kit;
+using Microsoft.Agents.AI.Workflows.Declarative.PowerFx;
 using Microsoft.Agents.ObjectModel;
+using Microsoft.Extensions.AI;
 using Microsoft.PowerFx.Types;
 
 namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.Extensions;
 
 public sealed class DataValueExtensionsTests
 {
+    /// <summary>A table without rows becomes an empty typed formula table and an empty CLR sequence.</summary>
+    [Fact]
+    public void EmptyTable_ConvertsWithoutInferringColumns()
+    {
+        // Arrange
+        DataValue table = DataValue.EmptyTable;
+
+        // Act
+        FormulaValue formula = table.ToFormula();
+        object? converted = table.ToObject();
+
+        // Assert
+        Assert.Empty(Assert.IsAssignableFrom<TableValue>(formula).Rows);
+        Assert.Empty(Assert.IsAssignableFrom<IEnumerable<object>>(converted));
+    }
+
+    /// <summary>Tagged dynamic rows preserve their field names and values at the CLR boundary.</summary>
+    [Fact]
+    public void ToObject_RestoresTaggedDynamicRows()
+    {
+        // Arrange
+        RecordDataValue first = CreateRow("notebook", 3);
+        RecordDataValue second = CreateRow("pencil", 8);
+        DataValue table = DataValue.TableFromRecords(first, second);
+
+        // Act
+        object? row = first.ToObject();
+        object? rows = table.ToObject();
+
+        // Assert
+        VerifyRow(Assert.IsAssignableFrom<IDictionary<string, object?>>(row), "notebook", 3);
+        Assert.Collection(Assert.IsAssignableFrom<IEnumerable<IDictionary<string, object?>>>(rows),
+            item => VerifyRow(item, "notebook", 3),
+            item => VerifyRow(item, "pencil", 8));
+
+        static RecordDataValue CreateRow(string name, int count) => DataValue.RecordFromFields(
+            new KeyValuePair<string, DataValue>(TypeSchema.Discriminator, StringDataValue.Create("ExpandoObject")),
+            new KeyValuePair<string, DataValue>("Name", StringDataValue.Create(name)),
+            new KeyValuePair<string, DataValue>("Count", NumberDataValue.Create(count)));
+
+        static void VerifyRow(IDictionary<string, object?> fields, string name, int count)
+        {
+            Assert.Equal(name, Assert.IsType<string>(fields["Name"]));
+            Assert.Equal(count, Assert.IsType<decimal>(fields["Count"]));
+        }
+    }
+
+    /// <summary>A scalar <c>Value</c> column remains a row field rather than being interpreted as a nested record.</summary>
+    [Fact]
+    public void ToObject_PreservesScalarValueColumn()
+    {
+        // Arrange
+        DataValue table = DataValue.TableFromRecords(DataValue.RecordFromFields(
+            new KeyValuePair<string, DataValue>("Value", StringDataValue.Create("notebook"))));
+
+        // Act
+        object? value = table.ToObject();
+
+        // Assert
+        var row = Assert.Single(Assert.IsAssignableFrom<IEnumerable<object>>(value));
+        var field = Assert.Single(Assert.IsAssignableFrom<IDictionary<string, object?>>(row));
+        Assert.Equal("Value", field.Key);
+        Assert.Equal("notebook", field.Value);
+    }
+
+    /// <summary>An option literal projects its stable name into a formula or a CLR value.</summary>
+    [Fact]
+    public void OptionLiteral_ProjectsItsName()
+    {
+        // Arrange
+        DataValue literal = new OptionDataValue.Builder { Value = "submitted", OptionSetName = "OrderStatus" }.Build();
+
+        // Act
+        FormulaValue formula = literal.ToFormula();
+        object? value = literal.ToObject();
+
+        // Assert
+        Assert.Equal("submitted", Assert.IsType<StringValue>(formula).Value);
+        Assert.Equal("submitted", Assert.IsType<string>(value));
+    }
+
+    /// <summary>Converting table records to CLR values preserves names, row order, and temporal types.</summary>
+    [Fact]
+    public void ToObject_ConvertsTableRecordsInOrder()
+    {
+        // Arrange
+        DateTime date = new(2026, 6, 1);
+        DateTime appointment = date.AddHours(13);
+        TimeSpan duration = TimeSpan.FromMinutes(45);
+        RecordDataValue first = DataValue.RecordFromFields(
+            new KeyValuePair<string, DataValue>("Start", DateTimeDataValue.Create(appointment)),
+            new KeyValuePair<string, DataValue>("Duration", TimeDataValue.Create(duration)));
+        RecordDataValue second = DataValue.RecordFromFields(
+            new KeyValuePair<string, DataValue>("Start", DateDataValue.Create(date)),
+            new KeyValuePair<string, DataValue>("Duration", DataValue.Blank()));
+        DataValue table = DataValue.TableFromRecords(first, second);
+
+        // Act
+        var records = Assert.IsAssignableFrom<IEnumerable<object>>(table.ToObject());
+
+        // Assert
+        Assert.Collection(records,
+            row =>
+            {
+                var fields = Assert.IsAssignableFrom<IDictionary<string, object?>>(row);
+                Assert.Equal(appointment, Assert.IsType<DateTime>(fields["Start"]));
+                Assert.Equal(duration, Assert.IsType<TimeSpan>(fields["Duration"]));
+            },
+            row =>
+            {
+                var fields = Assert.IsAssignableFrom<IDictionary<string, object?>>(row);
+                Assert.Equal(date, Assert.IsType<DateTime>(fields["Start"]));
+                Assert.Null(fields["Duration"]);
+            });
+    }
+
+    /// <summary>Workflow state reconstructs typed chat messages from both a single record and a conversation table.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ToObject_RestoresChatMessageRecordsAndTables(bool wrapRows)
+    {
+        // Arrange
+        const string Question = "Is the notebook available?";
+        const string Answer = "Three are available.";
+        RecordDataValue message = CreateMessage("User", Question);
+        RecordDataValue response = CreateMessage("Agent", Answer);
+        DataValue table = wrapRows
+            ? DataValue.TableFromRecords(Wrap(message), Wrap(response))
+            : DataValue.TableFromRecords(message, response);
+
+        // Act
+        object? restoredMessage = message.ToObject();
+        object? restoredConversation = table.ToObject();
+
+        // Assert
+        VerifyMessage(ChatRole.User, Question, Assert.IsType<ChatMessage>(restoredMessage));
+        Assert.Collection(Assert.IsType<ChatMessage[]>(restoredConversation),
+            item => VerifyMessage(ChatRole.User, Question, item),
+            item => VerifyMessage(ChatRole.Assistant, Answer, item));
+
+        static RecordDataValue CreateMessage(string role, string text) => DataValue.RecordFromFields(
+            new KeyValuePair<string, DataValue>(TypeSchema.Discriminator, StringDataValue.Create(nameof(ChatMessage))),
+            new KeyValuePair<string, DataValue>(TypeSchema.Message.Fields.Role, StringDataValue.Create(role)),
+            new KeyValuePair<string, DataValue>(TypeSchema.Message.Fields.Content, DataValue.TableFromRecords(
+                DataValue.RecordFromFields(new KeyValuePair<string, DataValue>(TypeSchema.MessageContent.Fields.Value, StringDataValue.Create(text))))));
+
+        static RecordDataValue Wrap(RecordDataValue message) =>
+            DataValue.RecordFromFields(new KeyValuePair<string, DataValue>("Value", message));
+
+        static void VerifyMessage(ChatRole role, string text, ChatMessage actual)
+        {
+            Assert.Equal(role, actual.Role);
+            Assert.Equal(text, Assert.IsType<TextContent>(Assert.Single(actual.Contents)).Text);
+        }
+    }
+
     [Fact]
     public void ToDataValueWithNull()
     {

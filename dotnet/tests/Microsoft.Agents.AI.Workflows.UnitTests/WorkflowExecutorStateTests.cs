@@ -13,6 +13,44 @@ namespace Microsoft.Agents.AI.Workflows.UnitTests;
 
 public sealed class WorkflowExecutorStateTests
 {
+    /// <summary>A typed stateful executor advertises its route and any explicitly configured message types.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StatefulExecutor_WithTypedResultRoutesMessagesAndRetainsStateAsync(bool declareAdditionalTypes)
+    {
+        // Arrange
+        AccumulatingExecutor executor = new(
+            declareAdditionalTypes ? [typeof(decimal)] : null,
+            declareAdditionalTypes ? [typeof(string)] : null);
+        TestWorkflowContext context = new(executor.Id);
+
+        // Act
+        ProtocolDescriptor protocol = executor.DescribeProtocol();
+        int first = await executor.HandleAsync(2, context);
+        await context.StateManager.PublishUpdatesAsync(null);
+        int second = await executor.HandleAsync(4, context);
+
+        // Assert
+        Assert.Contains(typeof(int), protocol.Accepts);
+        Assert.Contains(typeof(int), protocol.Sends);
+        Assert.Equal(declareAdditionalTypes, protocol.Sends.Contains(typeof(decimal)));
+        Assert.Equal(declareAdditionalTypes, protocol.Yields.Contains(typeof(string)));
+        Assert.Equal(2, first);
+        Assert.Equal(6, second);
+    }
+
+    private sealed class AccumulatingExecutor(IEnumerable<Type>? sends, IEnumerable<Type>? yields)
+        : StatefulExecutor<int, int, int>("sum", () => 0, sentMessageTypes: sends, outputTypes: yields)
+    {
+        public override async ValueTask<int> HandleAsync(int message, IWorkflowContext context, CancellationToken cancellationToken = default)
+        {
+            int total = message + await this.ReadStateAsync(context, cancellationToken: cancellationToken);
+            await this.QueueStateUpdateAsync(total, context, cancellationToken);
+            return total;
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -133,6 +171,51 @@ public sealed class WorkflowExecutorStateTests
 
         // Assert
         workflow.CheckOwnership();
+    }
+
+    /// <summary>A second owner cannot claim an active workflow, and the original owner can still release it.</summary>
+    [Theory]
+    [InlineData(false, false, "already owned by another runner or parent workflow")]
+    [InlineData(false, true, "Cannot use a running Workflow as a subworkflow")]
+    [InlineData(true, false, "Cannot directly run a Workflow that is a subworkflow")]
+    [InlineData(true, true, "Cannot use a Workflow as a subworkflow of multiple parent workflows")]
+    public async Task Ownership_RejectsConflictingRunnersAndParentsAsync(bool currentIsParent, bool incomingIsParent, string diagnostic)
+    {
+        // Arrange
+        var executor = new SessionStateExecutor(false, declareCrossRunShareable: true);
+        Workflow workflow = new WorkflowBuilder(executor).Build();
+        var current = new object();
+        var incoming = new object();
+        workflow.TakeOwnership(current, subworkflow: currentIsParent);
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => workflow.TakeOwnership(incoming, subworkflow: incomingIsParent));
+
+        // Assert
+        Assert.Contains(diagnostic, exception.Message, StringComparison.Ordinal);
+        workflow.CheckOwnership(current);
+        await workflow.ReleaseOwnershipAsync(current, null);
+        workflow.CheckOwnership();
+    }
+
+    /// <summary>Only the current owner can release a workflow held by another runner.</summary>
+    [Fact]
+    public async Task Ownership_RejectsReleaseFromTheWrongRunnerAsync()
+    {
+        // Arrange
+        var executor = new SessionStateExecutor(false, declareCrossRunShareable: true);
+        Workflow workflow = new WorkflowBuilder(executor).Build();
+        var current = new object();
+        workflow.TakeOwnership(current);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => workflow.ReleaseOwnershipAsync(new object(), null).AsTask());
+
+        // Assert
+        Assert.Contains("non-owner", exception.Message, StringComparison.Ordinal);
+        workflow.CheckOwnership(current);
+        await workflow.ReleaseOwnershipAsync(current, null);
     }
 
     [Theory]

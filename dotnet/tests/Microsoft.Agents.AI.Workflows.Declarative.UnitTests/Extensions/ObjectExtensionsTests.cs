@@ -3,13 +3,47 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
 using Microsoft.Agents.AI.Workflows.Declarative.Kit;
+using Microsoft.Agents.ObjectModel;
+using Microsoft.PowerFx.Types;
 
 namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.Extensions;
 
 public sealed class ObjectExtensionsTests
 {
+    /// <summary>Missing values from workflow state and formula evaluation do not become singleton lists.</summary>
+    [Fact]
+    public void AsList_TreatsWorkflowAndFormulaBlanksAsAbsent()
+    {
+        // Arrange
+        object[] blanks = [UnassignedValue.Instance, FormulaValue.NewBlank(), DataValue.Blank()];
+
+        // Act
+        var lists = blanks.Select(value => value.AsList<object>()).ToArray();
+
+        // Assert
+        Assert.All(lists, list => Assert.Null(list));
+    }
+
+    /// <summary>A projected typed sequence is materialized in order and can be extended independently of the source.</summary>
+    [Fact]
+    public void AsList_MaterializesProjectedSequence()
+    {
+        // Arrange
+        IEnumerable<string> values = Enumerable.Range(1, 2).Select(index => $"item-{index}");
+
+        // Act
+        IList<string>? list = values.AsList<string>();
+        Assert.NotNull(list);
+        list.Add("item-3");
+
+        // Assert
+        Assert.Equal(["item-1", "item-2", "item-3"], list);
+        Assert.Equal(["item-1", "item-2"], values);
+    }
+
     [Fact]
     public void AsListWithNullInput()
     {

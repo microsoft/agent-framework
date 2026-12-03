@@ -2,6 +2,7 @@
 
 using System;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Azure.Core;
 using Microsoft.Agents.AI.Workflows;
@@ -15,6 +16,57 @@ namespace Microsoft.Agents.AI.CosmosNoSql.UnitTests;
 
 public sealed class CosmosDBExtensionsTests
 {
+    /// <summary>Both owned-client authentication paths configure the requested chat history container.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WithCosmosDBChatHistoryProvider_ConfiguresOwnedClientRouting(bool useManagedIdentity)
+    {
+        // Arrange
+        const string AccountEndpoint = "https://cosmos.invalid";
+        string connectionString = $"AccountEndpoint={AccountEndpoint};AccountKey={Convert.ToBase64String(new byte[64])}";
+        var credential = CreateTestCredential();
+        var options = new ChatClientAgentOptions();
+
+        // Act
+        var configured = useManagedIdentity
+            ? options.WithCosmosDBChatHistoryProviderUsingManagedIdentity(AccountEndpoint, "archive", "messages", credential)
+            : options.WithCosmosDBChatHistoryProvider(connectionString, "archive", "messages");
+        using var provider = Assert.IsType<CosmosChatHistoryProvider>(configured.ChatHistoryProvider);
+
+        // Assert
+        Assert.Same(options, configured);
+        Assert.Equal("archive", provider.DatabaseId);
+        Assert.Equal("messages", provider.ContainerId);
+    }
+
+    /// <summary>Owned-client checkpoint stores are configured consistently for typed and JSON checkpoints.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void CreateCheckpointStore_ConfiguresOwnedClientRouting(bool useManagedIdentity, bool typed)
+    {
+        // Arrange
+        const string AccountEndpoint = "https://cosmos.invalid";
+        string connectionString = $"AccountEndpoint={AccountEndpoint};AccountKey={Convert.ToBase64String(new byte[64])}";
+        var credential = CreateTestCredential();
+
+        // Act
+        using CosmosCheckpointStore<JsonElement> store = (useManagedIdentity, typed) switch
+        {
+            (true, true) => CosmosDBWorkflowExtensions.CreateCheckpointStoreUsingManagedIdentity<JsonElement>(AccountEndpoint, "archive", "steps", credential),
+            (true, false) => CosmosDBWorkflowExtensions.CreateCheckpointStoreUsingManagedIdentity(AccountEndpoint, "archive", "steps", credential),
+            (false, true) => CosmosDBWorkflowExtensions.CreateCheckpointStore<JsonElement>(connectionString, "archive", "steps"),
+            (false, false) => CosmosDBWorkflowExtensions.CreateCheckpointStore(connectionString, "archive", "steps"),
+        };
+
+        // Assert
+        Assert.Equal("archive", store.DatabaseId);
+        Assert.Equal("steps", store.ContainerId);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -126,6 +178,14 @@ public sealed class CosmosDBExtensionsTests
         Assert.Throws<ArgumentException>(parameter, () => CosmosDBWorkflowExtensions.CreateCheckpointStore<int>(UnusedConnectionString, databaseId!, containerId));
         Assert.Throws<ArgumentException>(parameter, () => CosmosDBWorkflowExtensions.CreateCheckpointStoreUsingManagedIdentity(UnusedEndpoint, databaseId!, containerId, credential));
         Assert.Throws<ArgumentException>(parameter, () => CosmosDBWorkflowExtensions.CreateCheckpointStoreUsingManagedIdentity<int>(UnusedEndpoint, databaseId!, containerId, credential));
+    }
+
+    private static TokenCredential CreateTestCredential()
+    {
+        var credential = new Mock<TokenCredential>(MockBehavior.Strict);
+        credential.Setup(c => c.GetTokenAsync(It.IsAny<TokenRequestContext>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new AccessToken("test-token", DateTimeOffset.UtcNow.AddHours(1)));
+        return credential.Object;
     }
 
     private static (Mock<CosmosClient> Client, Mock<Container> Container) CreateClient()
