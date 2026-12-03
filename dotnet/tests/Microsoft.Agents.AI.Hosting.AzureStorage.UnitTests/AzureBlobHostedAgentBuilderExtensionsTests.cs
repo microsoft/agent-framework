@@ -36,13 +36,12 @@ public sealed class AzureBlobHostedAgentBuilderExtensionsTests
         containerClient.Setup(client => client.GetBlobClient(It.IsAny<string>())).Returns(blobClient.Object);
         const string AgentName = "assistant";
         AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: AgentName);
-        var key = new AgentSessionStoreKey("missing-session");
+        var key = new AgentSessionStoreKey("missing-session").WithPartition(AgentSessionStoreKey.AgentIdPartitionName, AgentName);
         var services = new ServiceCollection();
         services.AddAIAgent(AgentName, (_, _) => agent)
             .WithAzureBlobSessionStore(
                 containerClient.Object,
-                new AzureBlobAgentSessionStoreOptions { CreateContainerIfNotExists = true },
-                withIsolation: false);
+                new AzureBlobAgentSessionStoreOptions { CreateContainerIfNotExists = true });
         using var provider = services.BuildServiceProvider();
         var store = provider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
 
@@ -146,14 +145,13 @@ public sealed class AzureBlobHostedAgentBuilderExtensionsTests
 
         const string AgentName = "assistant";
         AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: AgentName);
-        var key = new AgentSessionStoreKey("session-1");
-        var unprefixedStore = new AzureBlobAgentSessionStore(containerClient.Object, AgentName);
+        var key = new AgentSessionStoreKey("session-1").WithPartition(AgentSessionStoreKey.AgentIdPartitionName, AgentName);
+        var unprefixedStore = new AzureBlobAgentSessionStore(containerClient.Object);
         var services = new ServiceCollection();
         services.AddAIAgent(AgentName, (_, _) => agent)
             .WithAzureBlobSessionStore(
                 containerClient.Object,
-                new AzureBlobAgentSessionStoreOptions { BlobNamePrefix = "/tenant/sessions/" },
-                withIsolation: false);
+                new AzureBlobAgentSessionStoreOptions { BlobNamePrefix = "/tenant/sessions/" });
         using ServiceProvider serviceProvider = services.BuildServiceProvider();
         AgentSessionStore prefixedStore = serviceProvider.GetRequiredKeyedService<AgentSessionStore>(AgentName);
 
