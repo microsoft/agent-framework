@@ -327,11 +327,11 @@ public class AgentHostingServiceCollectionExtensionsTests
     public void AddAIAgent_OnHostBuilder_ResolvesWithinEachScope()
     {
         // Arrange
-        const string AgentName = "scoped-agent";
+        const string scopedAgentName = "scoped-agent";
         var builder = Host.CreateApplicationBuilder();
         builder.Services.AddScoped(_ => new ScopeMarker());
         var createdFor = new List<ScopeMarker>();
-        builder.AddAIAgent(AgentName, (services, key) =>
+        builder.AddAIAgent(scopedAgentName, (services, key) =>
         {
             createdFor.Add(services.GetRequiredService<ScopeMarker>());
             return new ChatClientAgent(Mock.Of<IChatClient>(), name: key);
@@ -341,15 +341,15 @@ public class AgentHostingServiceCollectionExtensionsTests
         using var secondScope = host.Services.CreateScope();
 
         // Act
-        var first = firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName);
-        var again = firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName);
-        var second = secondScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName);
+        var first = firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(scopedAgentName);
+        var again = firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(scopedAgentName);
+        var second = secondScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(scopedAgentName);
 
         // Assert
         Assert.Same(first, again);
         Assert.NotSame(first, second);
-        Assert.Equal(AgentName, first.Name);
-        Assert.Equal(AgentName, second.Name);
+        Assert.Equal(scopedAgentName, first.Name);
+        Assert.Equal(scopedAgentName, second.Name);
         Assert.Collection(createdFor,
             marker => Assert.Same(firstScope.ServiceProvider.GetRequiredService<ScopeMarker>(), marker),
             marker => Assert.Same(secondScope.ServiceProvider.GetRequiredService<ScopeMarker>(), marker));
