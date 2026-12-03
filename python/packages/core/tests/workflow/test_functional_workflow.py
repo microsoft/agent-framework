@@ -4819,7 +4819,7 @@ class TestDeterministicAutoRequestId:
         r3 = await wf.run(responses={rid1: "A", rid2: "B"})
         assert r3.get_outputs() == ["A/B"]
 
-    async def test_cached_step_advances_auto_request_id_counter(self):
+    async def test_cached_step_preserves_following_auto_request_ids(self):
         call_count = 0
 
         @step(replay_key=lambda value: str(value))
@@ -4851,6 +4851,136 @@ class TestDeterministicAutoRequestId:
 
         assert call_count == completed_call_count
         assert final_run.get_outputs() == ["A/B"]
+
+    async def test_concurrent_cached_step_does_not_shift_auto_request_id(self):
+        ask_started = asyncio.Event()
+        work_calls = 0
+
+        @step(replay_key=lambda: "work")
+        async def work() -> str:
+            nonlocal work_calls
+            work_calls += 1
+            await ask_started.wait()
+            return "work"
+
+        @step(replay_key=lambda: "ask")
+        async def ask(ctx: RunContext) -> str:
+            ask_started.set()
+            return await ctx.request_info("question", response_type=str)
+
+        @built_workflow
+        async def wf(_: int) -> list[str]:
+            return list(await asyncio.gather(work(), ask()))
+
+        paused = await wf.run(1)
+        request_id = paused.get_request_info_events()[0].request_id
+        assert request_id == "auto::0"
+        assert work_calls == 1
+
+        resumed = await wf.run(responses={request_id: "answer"})
+
+        assert resumed.get_final_state() == WorkflowRunState.IDLE
+        assert resumed.get_outputs() == [["work", "answer"]]
+        assert work_calls == 1
+
+    async def test_step_auto_request_id_mapping_survives_fresh_checkpoint_restore(self):
+        storage = InMemoryCheckpointStorage()
+        ask_started = asyncio.Event()
+        work_calls = 0
+
+        @step(replay_key=lambda: "work")
+        async def work() -> str:
+            nonlocal work_calls
+            work_calls += 1
+            await ask_started.wait()
+            return "work"
+
+        @step(replay_key=lambda: "ask")
+        async def ask(ctx: RunContext) -> str:
+            ask_started.set()
+            return await ctx.request_info("question", response_type=str)
+
+        async def run_workflow(_: int) -> list[str]:
+            return list(await asyncio.gather(work(), ask()))
+
+        first_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
+        paused = await first_workflow.run(1)
+        request_id = paused.get_request_info_events()[0].request_id
+        checkpoints = await storage.list_checkpoints(workflow_name=first_workflow.name)
+        checkpoint_id = checkpoints[-1].checkpoint_id
+
+        restored_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
+        resumed = await restored_workflow.run(checkpoint_id=checkpoint_id, responses={request_id: "answer"})
+
+        assert resumed.get_final_state() == WorkflowRunState.IDLE
+        assert resumed.get_outputs() == [["work", "answer"]]
+        assert work_calls == 1
+
+    async def test_concurrent_step_auto_request_ids_are_stable_when_execution_order_changes(self):
+        @step(replay_key=lambda: "first")
+        async def first(ctx: RunContext) -> str:
+            return await ctx.request_info("first question", response_type=str)
+
+        @step(replay_key=lambda: "second")
+        async def second(ctx: RunContext) -> str:
+            return await ctx.request_info("second question", response_type=str)
+
+        @built_workflow
+        async def wf(_: int, ctx: RunContext) -> list[str]:
+            run_count = ctx.get_state("run_count") or 0
+            ctx.set_state("run_count", run_count + 1)
+            if run_count == 0:
+                return list(await asyncio.gather(first(), second()))
+            return list(await asyncio.gather(second(), first()))
+
+        first_pause = await wf.run(1)
+        first_request_id = first_pause.get_request_info_events()[0].request_id
+        assert first_request_id == "auto::0"
+
+        second_pause = await wf.run(responses={first_request_id: "first answer"})
+        second_request_id = second_pause.get_request_info_events()[0].request_id
+        assert second_request_id == "auto::1"
+
+        resumed = await wf.run(responses={first_request_id: "first answer", second_request_id: "second answer"})
+
+        assert resumed.get_final_state() == WorkflowRunState.IDLE
+        assert resumed.get_outputs() == [["second answer", "first answer"]]
+
+    async def test_legacy_checkpoint_request_info_counts_remain_supported(self):
+        storage = InMemoryCheckpointStorage()
+
+        @step(replay_key=lambda: "first")
+        async def first(ctx: RunContext) -> str:
+            return await ctx.request_info("first question", response_type=str)
+
+        @step(replay_key=lambda: "second")
+        async def second(ctx: RunContext) -> str:
+            return await ctx.request_info("second question", response_type=str)
+
+        async def run_workflow(_: int) -> str:
+            return f"{await first()}/{await second()}"
+
+        initial_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
+        first_pause = await initial_workflow.run(1)
+        first_request_id = first_pause.get_request_info_events()[0].request_id
+        second_pause = await initial_workflow.run(responses={first_request_id: "A"})
+        second_request_id = second_pause.get_request_info_events()[0].request_id
+
+        checkpoint = (await storage.list_checkpoints(workflow_name=initial_workflow.name))[-1]
+        checkpoint.state.pop("_auto_request_info_ids_by_scope")
+        checkpoint.state.pop("_auto_request_info_index")
+        first_step_cache_key = next(iter(checkpoint.state["_step_cache"]))
+        checkpoint.state["_step_cache_auto_request_info_counts"] = {first_step_cache_key: 1}
+        legacy_checkpoint_id = await storage.save(checkpoint)
+
+        restored_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
+        resumed = await restored_workflow.run(
+            checkpoint_id=legacy_checkpoint_id,
+            responses={second_request_id: "B"},
+        )
+
+        assert resumed.get_final_state() == WorkflowRunState.IDLE
+        assert resumed.get_outputs() == ["A/B"]
 
 
 class TestPendingRequestsPruned:

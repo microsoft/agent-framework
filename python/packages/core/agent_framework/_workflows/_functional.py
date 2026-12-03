@@ -83,6 +83,21 @@ _UNSUPPORTED_STEP_IDENTITY = object()
 # ContextVar holding the active RunContext during workflow execution.
 # ContextVar is per-asyncio-Task, so concurrent workflows each get their own context.
 _active_run_ctx: ContextVar[RunContext | None] = ContextVar("_active_run_ctx", default=None)
+
+
+class _RequestInfoScope:
+    """Track auto-generated request IDs within one stable workflow or step invocation."""
+
+    def __init__(self, context: RunContext, cache_key: str) -> None:
+        self.context = context
+        self.cache_key = cache_key
+        self.next_index = 0
+        self.active = True
+
+
+_active_request_info_scope: ContextVar[_RequestInfoScope | None] = ContextVar(
+    "_active_request_info_scope", default=None
+)
 _workflow_task_factory_states: dict[asyncio.AbstractEventLoop, _WorkflowTaskFactoryState] = {}
 
 
@@ -680,8 +695,12 @@ class RunContext:
         self._step_cache: dict[str, Any] = {}
         # Keys whose live values could not be copied and therefore cannot be replayed.
         self._non_replayable_step_cache_keys: set[str] = set()
-        # Cached step metadata used to keep auto-generated request_info IDs in sync on bypass.
+        # Legacy metadata used to keep auto-generated request_info IDs in sync on cache bypass.
         self._step_cache_auto_request_info_counts: dict[str, int] = {}
+        # Stable request IDs allocated by each replayable execution scope.
+        self._auto_request_info_ids_by_scope: dict[str, list[str]] = {}
+        # Old checkpoints lack scoped request IDs and retain the legacy counter behavior.
+        self._uses_scoped_request_info_ids = True
         # Wrapper identities reachable from the current workflow definition.
         self._expected_step_wrapper_identities: dict[str, set[str]] = {}
         # Legacy per-step call counters retained for old checkpoint compatibility.
@@ -768,9 +787,9 @@ class RunContext:
                 needed (e.g. a Pydantic model, dict, or string prompt).
             response_type: The expected Python type of the response value.
             request_id: Optional stable identifier for this request.  If
-                omitted, a deterministic identifier is derived from the call
-                order (``auto::<index>``) so that resume works without the
-                caller needing to echo back an explicit ID.
+                omitted, a deterministic ``auto::<index>`` identifier is
+                reused for the same execution scope and request position
+                during replay.
 
         Returns:
             The response value supplied during replay.  ``None`` is allowed
@@ -783,9 +802,18 @@ class RunContext:
         """
         self._raise_if_current_task_interrupted()
         if request_id is None:
-            # Deterministic id; same determinism contract as @step caching.
-            rid = f"auto::{self._auto_request_info_index}"
-            self._auto_request_info_index += 1
+            scope = _active_request_info_scope.get()
+            if (
+                self._uses_scoped_request_info_ids
+                and scope is not None
+                and scope.context is self
+                and scope.active
+            ):
+                rid = self._get_scoped_auto_request_info_id(scope)
+            else:
+                # Calls without an active replay scope retain run-order IDs.
+                rid = f"auto::{self._auto_request_info_index}"
+                self._auto_request_info_index += 1
         else:
             rid = request_id
 
@@ -1298,10 +1326,24 @@ class RunContext:
             self._non_replayable_step_cache_keys.add(key)
 
     def _set_cached_step_auto_request_info_count(self, key: str, count: int) -> None:
-        self._step_cache_auto_request_info_counts[key] = count
+        if not self._uses_scoped_request_info_ids:
+            self._step_cache_auto_request_info_counts[key] = count
 
     def _advance_auto_request_info_index_for_cached_step(self, key: str) -> None:
-        self._auto_request_info_index += self._step_cache_auto_request_info_counts.get(key, 0)
+        if not self._uses_scoped_request_info_ids:
+            self._auto_request_info_index += self._step_cache_auto_request_info_counts.get(key, 0)
+
+    def _get_scoped_auto_request_info_id(self, scope: _RequestInfoScope) -> str:
+        request_index = scope.next_index
+        scope.next_index += 1
+        request_ids = self._auto_request_info_ids_by_scope.setdefault(scope.cache_key, [])
+        if request_index < len(request_ids):
+            return request_ids[request_index]
+
+        request_id = f"auto::{self._auto_request_info_index}"
+        self._auto_request_info_index += 1
+        request_ids.append(request_id)
+        return request_id
 
     def _set_responses(self, responses: dict[str, Any]) -> None:
         for rid, value in responses.items():
@@ -1344,6 +1386,10 @@ class RunContext:
         """Serialize per-step auto request_info counts for checkpointing."""
         return dict(self._step_cache_auto_request_info_counts)
 
+    def _export_auto_request_info_ids_by_scope(self) -> dict[str, list[str]]:
+        """Serialize scoped auto request_info IDs for checkpointing."""
+        return {key: list(request_ids) for key, request_ids in self._auto_request_info_ids_by_scope.items()}
+
     def _import_step_cache(self, data: dict[str, Any]) -> None:
         """Restore step cache from checkpoint data."""
         self._step_cache = {}
@@ -1370,6 +1416,40 @@ class RunContext:
                     f"The checkpoint may be from an incompatible version or corrupted. "
                     f"Original error: {exc}"
                 ) from exc
+
+    def _import_auto_request_info_ids_by_scope(self, data: Any) -> None:
+        """Restore scoped auto request_info IDs from checkpoint data."""
+        if not isinstance(data, dict):
+            raise ValueError("Corrupted checkpoint request_info ID metadata: expected an object.")
+
+        self._auto_request_info_ids_by_scope = {}
+        seen_ids: set[str] = set()
+        for raw_key, raw_request_ids in data.items():
+            try:
+                key = _validate_step_cache_key(raw_key)
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    f"Corrupted checkpoint request_info ID metadata: invalid step key {raw_key!r}. "
+                    f"Original error: {exc}"
+                ) from exc
+            if not isinstance(raw_request_ids, list):
+                raise ValueError(f"Corrupted checkpoint request_info ID metadata for step {key!r}.")
+
+            request_ids: list[str] = []
+            for request_id in raw_request_ids:
+                if not isinstance(request_id, str) or not request_id.startswith("auto::"):
+                    raise ValueError(f"Corrupted checkpoint request_info ID metadata for step {key!r}.")
+                index_text = request_id.removeprefix("auto::")
+                try:
+                    index = int(index_text)
+                except ValueError as exc:
+                    raise ValueError(f"Corrupted checkpoint request_info ID metadata for step {key!r}.") from exc
+                if index < 0 or f"auto::{index}" != request_id or request_id in seen_ids:
+                    raise ValueError(f"Corrupted checkpoint request_info ID metadata for step {key!r}.")
+                seen_ids.add(request_id)
+                request_ids.append(request_id)
+            self._auto_request_info_ids_by_scope[key] = request_ids
+        self._uses_scoped_request_info_ids = True
 
 
 # ---------------------------------------------------------------------------
@@ -1617,21 +1697,27 @@ class StepWrapper(Generic[R]):
                 invocation_data = None
             await ctx.add_event(WorkflowEvent.executor_invoked(self.name, invocation_data))
             auto_request_info_index_before = ctx._auto_request_info_index
+            request_info_scope = _RequestInfoScope(ctx, cache_key)
+            request_info_scope_token = _active_request_info_scope.set(request_info_scope)
             try:
-                result = await self._func(*call_args, **call_kwargs)
-            except Exception as exc:
-                # NOTE: WorkflowInterrupted (from request_info inside a step) inherits
-                # from BaseException, NOT Exception, so it propagates past this handler
-                # without emitting a spurious executor_failed event.  This is intentional
-                # — request_info is fully supported inside @step functions.
-                from ..observability import OBSERVABILITY_SETTINGS
+                try:
+                    result = await self._func(*call_args, **call_kwargs)
+                except Exception as exc:
+                    # NOTE: WorkflowInterrupted (from request_info inside a step) inherits
+                    # from BaseException, NOT Exception, so it propagates past this handler
+                    # without emitting a spurious executor_failed event.  This is intentional
+                    # — request_info is fully supported inside @step functions.
+                    from ..observability import OBSERVABILITY_SETTINGS
 
-                details = WorkflowErrorDetails.from_exception(
-                    exc,
-                    include_sensitive_data=OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED,
-                )
-                await ctx.add_event(WorkflowEvent.executor_failed(self.name, details))
-                raise
+                    details = WorkflowErrorDetails.from_exception(
+                        exc,
+                        include_sensitive_data=OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED,
+                    )
+                    await ctx.add_event(WorkflowEvent.executor_failed(self.name, details))
+                    raise
+            finally:
+                request_info_scope.active = False
+                _active_request_info_scope.reset(request_info_scope_token)
             task_interruption = ctx._get_new_descendant_interruption(step_task, task_interruptions_before)
             if task_interruption is not None:
                 raise task_interruption
@@ -1861,6 +1947,9 @@ class FunctionalWorkflow:
         self._last_message: Any = None
         self._last_step_cache: dict[str, Any] = {}
         self._last_step_cache_auto_request_info_counts: dict[str, int] = {}
+        self._last_auto_request_info_ids_by_scope: dict[str, list[str]] = {}
+        self._last_auto_request_info_index = 0
+        self._last_uses_scoped_request_info_ids = True
         self._last_state: dict[str, Any] = {}
         self._last_pending_request_ids: set[str] = set()
         self._last_graph_signature_hash: str | None = None
@@ -1886,6 +1975,9 @@ class FunctionalWorkflow:
             self._last_message = self._snapshot_replay_message(message)
         self._last_step_cache = ctx._export_step_cache()
         self._last_step_cache_auto_request_info_counts = dict(ctx._step_cache_auto_request_info_counts)
+        self._last_auto_request_info_ids_by_scope = ctx._export_auto_request_info_ids_by_scope()
+        self._last_auto_request_info_index = ctx._auto_request_info_index
+        self._last_uses_scoped_request_info_ids = ctx._uses_scoped_request_info_ids
         self._last_state = dict(ctx._state)
         self._last_pending_request_ids = set(ctx._pending_requests)
         self._last_graph_signature_hash = self.graph_signature_hash
@@ -1899,6 +1991,13 @@ class FunctionalWorkflow:
         ctx._step_cache = dict(self._last_step_cache)
         ctx._non_replayable_step_cache_keys = set()
         ctx._step_cache_auto_request_info_counts = dict(self._last_step_cache_auto_request_info_counts)
+        ctx._auto_request_info_ids_by_scope = {
+            key: list(request_ids) for key, request_ids in self._last_auto_request_info_ids_by_scope.items()
+        }
+        ctx._auto_request_info_index = (
+            self._last_auto_request_info_index if self._last_uses_scoped_request_info_ids else 0
+        )
+        ctx._uses_scoped_request_info_ids = self._last_uses_scoped_request_info_ids
         ctx._state = dict(self._last_state)
         return self._last_message
 
@@ -1907,6 +2006,9 @@ class FunctionalWorkflow:
         self._last_message = None
         self._last_step_cache = {}
         self._last_step_cache_auto_request_info_counts = {}
+        self._last_auto_request_info_ids_by_scope = {}
+        self._last_auto_request_info_index = 0
+        self._last_uses_scoped_request_info_ids = True
         self._last_state = {}
         self._last_pending_request_ids = set()
         self._last_graph_signature_hash = None
@@ -2169,6 +2271,27 @@ class FunctionalWorkflow:
             ctx._import_step_cache(step_cache_data)
             step_cache_auto_request_info_counts = checkpoint.state.get("_step_cache_auto_request_info_counts", {})
             ctx._import_step_cache_auto_request_info_counts(step_cache_auto_request_info_counts)
+            if "_auto_request_info_ids_by_scope" in checkpoint.state:
+                ctx._import_auto_request_info_ids_by_scope(checkpoint.state["_auto_request_info_ids_by_scope"])
+                request_info_index = checkpoint.state.get("_auto_request_info_index")
+                highest_request_id_index = max(
+                    (
+                        int(request_id.removeprefix("auto::"))
+                        for request_ids in ctx._auto_request_info_ids_by_scope.values()
+                        for request_id in request_ids
+                    ),
+                    default=-1,
+                )
+                if (
+                    type(request_info_index) is not int
+                    or request_info_index < 0
+                    or request_info_index <= highest_request_id_index
+                ):
+                    raise ValueError("Corrupted checkpoint request_info ID metadata: invalid auto request index.")
+                ctx._auto_request_info_index = request_info_index
+            else:
+                # Checkpoints created before scoped IDs rely on cached per-step counts.
+                ctx._uses_scoped_request_info_ids = False
             # Restore user state
             ctx._state = {k: v for k, v in checkpoint.state.items() if not k.startswith("_")}
             # Restore pending request info events
@@ -2347,6 +2470,11 @@ class FunctionalWorkflow:
             )
 
         token = _active_run_ctx.set(ctx)
+        root_scope = _RequestInfoScope(
+            ctx,
+            _encode_step_cache_key("explicit", f"workflow:{self.name}", self.graph_signature_hash, "request_info"),
+        )
+        root_scope_token = _active_request_info_scope.set(root_scope)
         release_task_tracking = _track_workflow_tasks()
         try:
             sig = inspect.signature(self._func)
@@ -2444,6 +2572,8 @@ class FunctionalWorkflow:
                 raise ctx._workflow_interruption
             return result
         finally:
+            root_scope.active = False
+            _active_request_info_scope.reset(root_scope_token)
             release_task_tracking()
             _active_run_ctx.reset(token)
 
@@ -2459,6 +2589,9 @@ class FunctionalWorkflow:
         state = _snapshot_workflow_state(ctx._state)
         state["_step_cache"] = ctx._export_step_cache()
         state["_step_cache_auto_request_info_counts"] = ctx._export_step_cache_auto_request_info_counts()
+        if ctx._uses_scoped_request_info_ids:
+            state["_auto_request_info_ids_by_scope"] = ctx._export_auto_request_info_ids_by_scope()
+            state["_auto_request_info_index"] = ctx._auto_request_info_index
         state["_original_message"] = self._last_message
 
         return WorkflowCheckpoint(
