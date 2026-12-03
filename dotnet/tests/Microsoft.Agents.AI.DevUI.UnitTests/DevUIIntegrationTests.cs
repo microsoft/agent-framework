@@ -169,8 +169,9 @@ public class DevUIIntegrationTests
         Assert.Equal(unnamed.Id, unnamed.Name);
         Assert.Equal("publish", unnamed.StartExecutorId);
         Assert.Equal(["publish"], unnamed.Executors);
-        Assert.NotNull(unnamed.WorkflowDump);
-        var dump = unnamed.WorkflowDump.Value;
+        var workflowDump = unnamed.WorkflowDump;
+        Assert.NotNull(workflowDump);
+        var dump = workflowDump!.Value;
         Assert.True(Guid.TryParse(dump.GetProperty("id").GetString(), out _));
         Assert.False(dump.TryGetProperty("name", out _));
         Assert.False(dump.TryGetProperty("description", out _));
