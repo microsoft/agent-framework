@@ -12,7 +12,7 @@ this as a separate, non-blocking check using the existing Linux unit-test covera
 
 ## Generate the report
 
-Use PowerShell 7.3+ from the repository root. Start with a fresh results directory so old reports
+Use PowerShell 7.4+ from the repository root. Start with a fresh results directory so old reports
 cannot affect either percentage. The commands use the CI coverage target (`net11.0`, Release),
 Microsoft Testing Platform, the repository coverage settings, and the same ReportGenerator version
 as CI. Stop if a command fails.
