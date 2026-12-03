@@ -85,6 +85,43 @@ public sealed class OpenAIResponsesSerializationTests : ConformanceTestBase
 
     #region Request Serialization Tests
 
+    /// <summary>Conversation references accept both request shapes and keep metadata on the canonical object shape.</summary>
+    [Theory]
+    [InlineData("\"conv_archive\"", """{"id":"conv_archive"}""")]
+    [InlineData("""{"id":"conv_archive","metadata":{"topic":"notes","team":"support"}}""", """{"id":"conv_archive","metadata":{"topic":"notes","team":"support"}}""")]
+    public void ConversationReference_RoundTripUsesObjectShape(string conversation, string expectedConversation)
+    {
+        // Arrange
+        string json = $$"""{"model":"test-model","input":"Find the latest note","conversation":{{conversation}}}""";
+        var typeInfo = OpenAIHostingJsonContext.Default.CreateResponse;
+        using var expected = JsonDocument.Parse(expectedConversation);
+
+        // Act
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(request, typeInfo));
+
+        // Assert
+        Assert.NotNull(request.Conversation);
+        Assert.Equal("conv_archive", request.Conversation.Id);
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, serialized.RootElement.GetProperty("conversation")));
+    }
+
+    /// <summary>A conversation reference must use an ID string or an object, not a JSON collection.</summary>
+    [Fact]
+    public void ConversationReference_ArrayReportsInvalidShape()
+    {
+        // Arrange
+        const string Json = """{"model":"test-model","input":"Find the latest note","conversation":[]}""";
+
+        // Act
+        var exception = Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(Json, OpenAIHostingJsonContext.Default.CreateResponse));
+
+        // Assert
+        Assert.Equal("$.conversation", exception.Path);
+        Assert.Contains("Unexpected token type for ConversationReference", exception.Message, StringComparison.Ordinal);
+    }
+
     /// <summary>Verifies typed input items preserve payloads when materialized and read back as resources.</summary>
     [Theory]
     [InlineData(typeof(FunctionToolCallItemParam), typeof(FunctionToolCallItemResource), """{"type":"function_call","call_id":"call_weather","name":"lookup_weather","arguments":"{\"city\":\"Oslo\"}"}""")]
