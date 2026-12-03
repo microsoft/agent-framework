@@ -782,6 +782,46 @@ public sealed class DeclarativeWorkflowTest(ITestOutputHelper output) : Workflow
         Assert.True(visitor.HasUnsupportedActions);
     }
 
+    /// <summary>
+    /// Cancelling a dialog terminates its current path instead of executing later sibling actions.
+    /// </summary>
+    [Theory]
+    [InlineData("CancelDialog")]
+    [InlineData("CancelAllDialogs")]
+    public async Task CancelActionsStopFollowingSiblingsAsync(string actionKind)
+    {
+        // Arrange
+        using StringReader reader = new($$"""
+            kind: Workflow
+            trigger:
+              kind: OnConversationStart
+              id: cancellation_workflow
+              actions:
+                - kind: SendActivity
+                  id: before_cancel
+                  activity: "Before cancellation"
+                - kind: {{actionKind}}
+                  id: cancel
+                - kind: SendActivity
+                  id: after_cancel
+                  activity: "After cancellation"
+            """);
+        Workflow workflow = DeclarativeWorkflowBuilder.Build<string>(reader, new(new MockAgentProvider().Object));
+
+        // Act
+        await using StreamingRun run = await InProcessExecution.RunStreamingAsync(workflow, "start");
+        await foreach (WorkflowEvent workflowEvent in run.WatchStreamAsync())
+        {
+            this.WorkflowEvents.Add(workflowEvent);
+        }
+
+        // Assert
+        Assert.DoesNotContain(this.WorkflowEvents, evt => evt is WorkflowErrorEvent or ExecutorFailedEvent);
+        this.AssertExecuted("cancel");
+        Assert.Single(this.WorkflowEvents.OfType<MessageActivityEvent>());
+        this.AssertMessage("Before cancellation");
+    }
+
     [Fact]
     public void UnsupportedActionLogsWarning()
     {
