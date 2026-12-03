@@ -1155,8 +1155,10 @@ public class OutputConverterTests
         Assert.IsType<ResponseCompletedEvent>(Assert.Single(events));
     }
 
-    [Fact]
-    public async Task ConvertUpdatesToEventsAsync_ReusedCallId_UsesLatestDecidedApprovalAsync()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConvertUpdatesToEventsAsync_ReusedCallId_UsesLatestDecidedApprovalAsync(bool legacyState)
     {
         // Arrange
         var (stream, _) = CreateTestStream();
@@ -1184,6 +1186,27 @@ public class OutputConverterTests
             "current-server",
             "current_search");
         ToolApprovalIdMap.RecordDecision(stateBag, currentWireId, approved: true);
+
+        string pendingWireId = ToolApprovalIdMap.ComputeWireId("ficc_pending");
+        ToolApprovalIdMap.Record(
+            stateBag,
+            pendingWireId,
+            "ficc_pending",
+            "call_reused",
+            "pending_search",
+            "{}",
+            "pending-server",
+            "pending_search");
+
+        if (legacyState)
+        {
+            // Older sessions persisted the approval entries but not the decision index.
+            var legacyStateBag = new AgentSessionStateBag();
+            legacyStateBag.SetValue(
+                ToolApprovalIdMap.StateBagKey,
+                stateBag.GetValue<Dictionary<string, ToolApprovalIdMap.ApprovalEntry>>(ToolApprovalIdMap.StateBagKey));
+            stateBag = AgentSessionStateBag.Deserialize(legacyStateBag.Serialize());
+        }
 
         // Act
         var events = new List<ResponseStreamEvent>();
@@ -1947,8 +1970,10 @@ public class OutputConverterTests
         Assert.Equal("delete_resource", mapping.McpToolName);
     }
 
-    [Fact]
-    public async Task ConvertUpdatesToEventsAsync_NativeMcpApprovalRequest_RoundTripsMcpToolCallAsync()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConvertUpdatesToEventsAsync_NativeMcpApprovalRequest_RoundTripsMcpToolCallAsync(bool hasOutputs)
     {
         // Arrange
         var (stream, _) = CreateTestStream();
@@ -1987,6 +2012,40 @@ public class OutputConverterTests
         Assert.Equal("mcp_call_approval", replayedCall.CallId);
         Assert.Equal("remote-server", replayedCall.ServerName);
         Assert.Equal("delete_resource", replayedCall.Name);
+
+        const string ImageData = "data:image/png;base64,iVBORw0KGgo=";
+        var reportUri = new Uri("https://example.com/report");
+        var result = new McpServerToolResultContent(replayedCall.CallId)
+        {
+            Outputs = hasOutputs ? [new MeaiTextContent("Done"), new DataContent(ImageData, "image/png"), new UriContent(reportUri, "text/plain")] : [],
+        };
+        var (resultStream, _) = CreateTestStream();
+        var resultEvents = new List<ResponseStreamEvent>();
+        await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(
+            ToAsync([new AgentResponseUpdate { Contents = [result] }]),
+            resultStream,
+            stateBag))
+        {
+            resultEvents.Add(evt);
+        }
+
+        var done = Assert.IsType<OutputItemMcpToolCall>(Assert.Single(resultEvents.OfType<ResponseOutputItemDoneEvent>()).Item);
+        Assert.Equal(MCPToolCallStatus.Completed, done.Status);
+        Assert.Equal(item.ServerLabel, done.ServerLabel);
+        Assert.Equal(item.Name, done.Name);
+        Assert.Equal(item.Arguments, done.Arguments);
+        string expectedOutput = hasOutputs ? $"Done\n{ImageData}\n{reportUri}" : string.Empty;
+        Assert.Equal(expectedOutput, done.Output);
+        var replay = InputConverter.ConvertOutputItemsToMessages([done], stateBag);
+        Assert.Collection(
+            replay,
+            message => Assert.Equal(replayedCall.CallId, Assert.IsType<McpServerToolCallContent>(Assert.Single(message.Contents)).CallId),
+            message =>
+            {
+                var replayedResult = Assert.IsType<McpServerToolResultContent>(Assert.Single(message.Contents));
+                Assert.Equal(replayedCall.CallId, replayedResult.CallId);
+                Assert.Equal(expectedOutput, Assert.IsType<MeaiTextContent>(Assert.Single(replayedResult.Outputs!)).Text);
+            });
     }
 
     [Fact]
@@ -2601,6 +2660,43 @@ public class OutputConverterTests
         Assert.Equal(4L, containerCitation.StartIndex);
         Assert.Equal(9L, containerCitation.EndIndex);
         Assert.Equal("chart.png", containerCitation.Filename);
+    }
+
+    /// <summary>Repeated file annotations are deduplicated without dropping a separate reference to the same file.</summary>
+    [Fact]
+    public async Task ConvertUpdatesToEventsAsync_DuplicateFileAnnotations_EmitsDistinctReferencesInOrderAsync()
+    {
+        // Arrange
+        const string FileId = "file_123";
+        const string Filename = "report.pdf";
+        var (stream, _) = CreateTestStream();
+        var text = new AgentResponseUpdate { MessageId = "msg_1", Contents = [new MeaiTextContent("See the report and download it here.")] };
+        AgentResponseUpdate firstReferences = References(
+            new FileCitationMessageAnnotation(FileId, 2, Filename),
+            new ContainerFileCitationMessageAnnotation("container_123", FileId, 4, 9, Filename),
+            new FilePathMessageAnnotation(FileId, 3));
+        AgentResponseUpdate repeatedReferences = References(
+            new FileCitationMessageAnnotation(FileId, 2, Filename),
+            new ContainerFileCitationMessageAnnotation("container_123", FileId, 4, 9, Filename),
+            new FilePathMessageAnnotation(FileId, 3),
+            new FileCitationMessageAnnotation(FileId, 7, Filename));
+
+        // Act
+        var events = await CollectAsync(stream, text, firstReferences, repeatedReferences);
+
+        // Assert
+        Assert.Collection(
+            events.OfType<ResponseOutputTextAnnotationAddedEvent>().Select(e => e.Annotation),
+            annotation => Assert.Equal(2L, Assert.IsType<FileCitationBody>(annotation).Index),
+            annotation => Assert.Equal("container_123", Assert.IsType<ContainerFileCitationBody>(annotation).ContainerId),
+            annotation => Assert.Equal(3L, Assert.IsType<FilePath>(annotation).Index),
+            annotation => Assert.Equal(7L, Assert.IsType<FileCitationBody>(annotation).Index));
+
+        static AgentResponseUpdate References(params object[] rawAnnotations) => new()
+        {
+            MessageId = "msg_1",
+            Contents = [new AIContent { Annotations = rawAnnotations.Select(raw => (AIAnnotation)new CitationAnnotation { RawRepresentation = raw }).ToList() }],
+        };
     }
 
     /// <summary>The content_part.done and output_item.done payloads carry the url_citation metadata, guarding against the empty-annotations regression where only the annotation.added event fires.</summary>
