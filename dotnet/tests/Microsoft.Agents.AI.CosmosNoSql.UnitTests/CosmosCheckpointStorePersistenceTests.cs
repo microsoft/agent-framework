@@ -3,7 +3,6 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
-using System.Reflection;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,6 +13,7 @@ using Moq;
 using Moq.Protected;
 using Newtonsoft.Json;
 using CheckpointDocument = Microsoft.Agents.AI.Workflows.Checkpointing.CosmosCheckpointStore<System.Text.Json.JsonElement>.CosmosCheckpointDocument;
+using CheckpointQueryResult = Microsoft.Agents.AI.Workflows.Checkpointing.CosmosCheckpointStore<System.Text.Json.JsonElement>.CheckpointQueryResult;
 
 namespace Microsoft.Agents.AI.CosmosNoSql.UnitTests;
 
@@ -103,13 +103,8 @@ public sealed class CosmosCheckpointStorePersistenceTests
         var (store, _, container) = CreateStore();
         using var storeLifetime = store;
         var parent = parentId is null ? null : new CheckpointInfo(SessionId, parentId);
-        container.Setup(c => c.GetItemQueryIterator<It.IsAnyType>(It.IsAny<QueryDefinition>(), null, null))
-            .Returns(new InvocationFunc(invocation =>
-                // Adapt the fake pages to the private projection type supplied by the store.
-                typeof(CosmosCheckpointStorePersistenceTests)
-                    .GetMethod(nameof(CreateIndexFeed), BindingFlags.Static | BindingFlags.NonPublic)!
-                    .MakeGenericMethod(invocation.Method.GetGenericArguments())
-                    .Invoke(null, null)!));
+        container.Setup(c => c.GetItemQueryIterator<CheckpointQueryResult>(It.IsAny<QueryDefinition>(), null, null))
+            .Returns(CreateIndexFeed<CheckpointQueryResult>());
 
         // Act
         var results = await store.RetrieveIndexAsync(SessionId, parent);
