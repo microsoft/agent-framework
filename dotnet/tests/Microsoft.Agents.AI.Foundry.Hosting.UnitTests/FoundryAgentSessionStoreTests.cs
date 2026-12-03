@@ -708,6 +708,29 @@ public sealed class FoundryAgentSessionStoreTests
     }
 
     [Fact]
+    public void BuildItemKey_UnicodeIdentityAndSessionId_PreservePersistedKeyFormat()
+    {
+        // Arrange
+        string logicalKey = FoundryAgentSessionKeyEncoder.BuildLogicalKey("agent-\U0001F9EA", Key("café-14"));
+
+        // Act
+        string itemKey = FoundryAgentSessionKeyEncoder.BuildStorageKey(logicalKey);
+
+        // Assert
+        Assert.Equal("s-tmIDWsqj08Al9C8AxGGuML_-vdfC5nYlvcKeCcgxPHQ", itemKey);
+    }
+
+    [Fact]
+    public void BuildItemKey_IncompleteUnicodeCharacter_IsRejected()
+    {
+        // Arrange
+        string logicalKey = FoundryAgentSessionKeyEncoder.BuildLogicalKey("default", Key("session-\uD83D"));
+
+        // Act and assert
+        Assert.Throws<ArgumentException>("logicalKey", () => FoundryAgentSessionKeyEncoder.BuildStorageKey(logicalKey));
+    }
+
+    [Fact]
     public void Constructor_NullOrWhitespaceStoreName_Throws()
     {
         // Act / Assert
