@@ -92,6 +92,39 @@ public sealed class ChatClientAgentFactoryTests
         Assert.Equal("customValue", chatClientAgent?.ChatOptions?.AdditionalProperties?["customProperty"]);
     }
 
+    [Theory]
+    [InlineData("none")]
+    [InlineData("require_any")]
+    [InlineData("Lookup")]
+    public async Task GetChatOptionsAsync_MapsToolModeWithoutLeakingItIntoAdditionalPropertiesAsync(string mode)
+    {
+        // Arrange
+        var definition = AgentBotElementYaml.FromYaml($"""
+            kind: Prompt
+            name: Review
+            model:
+              id: local-test
+              options:
+                chatToolMode: {mode}
+            """);
+
+        // Act
+        var options = await definition.GetChatOptionsAsync(null, null, TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.NotNull(options);
+        Assert.Null(options.AdditionalProperties);
+        if (string.Equals(mode, "none", StringComparison.Ordinal))
+        {
+            Assert.Equal(ChatToolMode.None, options.ToolMode);
+        }
+        else
+        {
+            var required = Assert.IsType<RequiredChatToolMode>(options.ToolMode);
+            Assert.Equal(string.Equals(mode, "require_any", StringComparison.Ordinal) ? null : "Lookup", required.RequiredFunctionName);
+        }
+    }
+
     [Fact]
     public async Task TryCreateAsync_Creates_ToolsAsync()
     {
