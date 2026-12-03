@@ -232,6 +232,55 @@ public class AspireDashboardTracingTests
     }
 
     [Fact]
+    public void SseResponseIdCapture_StreamWithNonResponseEvents_KeepsFirstResponseId()
+    {
+        // Arrange
+        var capture = new SseResponseIdCapture();
+
+        // Act
+        capture.Append("""
+            : keep-alive
+            data: {"type":"response.output_item.added","id":"item_1","item":{"id":"resp_not_top_level"}}
+
+            """u8);
+        Assert.Null(capture.ResponseId);
+        capture.Append("data:{\"type\":\"response.completed\",\"id\":\"resp_first\"}\n"u8);
+        capture.Append("data: {\"response\":{\"id\":\"resp_second\"}}\n"u8);
+
+        // Assert
+        Assert.Equal("resp_first", capture.ResponseId);
+    }
+
+    [Fact]
+    public void SseResponseIdCapture_StreamWithNoResponseId_LeavesCaptureEmpty()
+    {
+        // Arrange
+        var capture = new SseResponseIdCapture();
+
+        // Act
+        capture.Append("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: [DONE]\n\n"u8);
+
+        // Assert
+        Assert.Null(capture.ResponseId);
+    }
+
+    [Fact]
+    public void SseResponseIdCapture_OversizedOutputEvent_ResumesOnNextLine()
+    {
+        // Arrange
+        var capture = new SseResponseIdCapture();
+        var delta = new string('x', 80 * 1024);
+
+        // Act
+        capture.Append(Encoding.UTF8.GetBytes($"data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{delta}\"}}\n"));
+        Assert.Null(capture.ResponseId);
+        capture.Append("data: {\"response\":{\"id\":\"resp_completed\"}}\n"u8);
+
+        // Assert
+        Assert.Equal("resp_completed", capture.ResponseId);
+    }
+
+    [Fact]
     public void ConvertToTraceEvents_OtlpSpan_PreservesHierarchyTimingAttributesAndError()
     {
         // Arrange
@@ -336,6 +385,47 @@ public class AspireDashboardTracingTests
     }
 
     [Fact]
+    public void ConvertToTraceEvents_MixedSpanEntries_PreservesNumericAndStructuredAttributes()
+    {
+        // Arrange
+        using var document = JsonDocument.Parse("""
+            {
+              "resourceSpans": [
+                {"resource": {}},
+                {"scopeSpans": [
+                  {"scope": {"name": "empty"}},
+                  {"spans": [
+                    {"traceId": "trace", "name": "missing_span_id"},
+                    {
+                      "traceId": "trace", "spanId": "span", "name": "invoke_agent",
+                      "startTimeUnixNano": 1000000000, "endTimeUnixNano": 1250000000,
+                      "status": {"code": 1},
+                      "attributes": [
+                        {"key": "count", "value": {"intValue": 42}},
+                        {"key": "score", "value": {"doubleValue": 0.75}},
+                        {"key": "labels", "value": {"arrayValue": {"values": [{"stringValue": "draft"}]}}}
+                      ]
+                    }
+                  ]}
+                ]}
+              ]
+            }
+            """);
+
+        // Act
+        var events = AspireDashboardTraceClient.ConvertToTraceEvents(document.RootElement, "resp_123", "writer");
+
+        // Assert
+        var data = Assert.Single(events)["data"]!.AsObject();
+        Assert.Equal("OK", data["status"]?.GetValue<string>());
+        Assert.Equal(250, data["duration_ms"]?.GetValue<double>());
+        var attributes = data["attributes"]!.AsObject();
+        Assert.Equal(42, attributes["count"]?.GetValue<long>());
+        Assert.Equal(0.75, attributes["score"]?.GetValue<double>());
+        Assert.Equal("draft", attributes["labels"]?["arrayValue"]?["values"]?[0]?["stringValue"]?.GetValue<string>());
+    }
+
+    [Fact]
     public async Task GetTraceEventsAsync_UsesTraceByIdEndpointAndKeepsDashboardKeyServerSideAsync()
     {
         // Arrange
@@ -414,6 +504,34 @@ public class AspireDashboardTracingTests
 
         // Assert
         Assert.Null(events);
+    }
+
+    [Fact]
+    public async Task GetTraceEventsAsync_EmptyDashboardPayload_ReturnsNoEventsAsync()
+    {
+        // Arrange
+        using var client = new HttpClient(new StubHttpMessageHandler(request =>
+        {
+            Assert.False(request.Headers.Contains("x-api-key"));
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"totalCount":0,"returnedCount":0,"data":null}""", Encoding.UTF8, "application/json")
+            };
+        }));
+
+        // Act
+        var events = await AspireDashboardTraceClient.GetTraceEventsAsync(
+            client,
+            new Uri("https://localhost:18888"),
+            dashboardApiKey: null,
+            "trace",
+            "resp_123",
+            "writer",
+            CancellationToken.None);
+
+        // Assert
+        Assert.NotNull(events);
+        Assert.Empty(events);
     }
 
     [Fact]
@@ -556,6 +674,32 @@ public class AspireDashboardTracingTests
         Assert.Equal(HttpStatusCode.OK, tracesResponse.StatusCode);
         Assert.Equal(0, context.DashboardResourceProbeCount);
         Assert.Equal(context.AgentTraceParents["resp_before_meta"][3..35], context.DashboardTraceId);
+    }
+
+    [Fact]
+    public async Task Aggregator_DashboardIndexing_ReturnsAcceptedUntilTraceIsAvailableAsync()
+    {
+        // Arrange
+        await using var context = await TracingProxyTestContext.StartAsync();
+        context.DashboardTracePending = true;
+        using var request = CreateAgentRequest("resp_indexing");
+        using var response = await context.Client.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+        var traceUri = new Uri("/v1/responses/resp_indexing/traces", UriKind.Relative);
+
+        // Act
+        using var pendingResponse = await context.Client.GetAsync(traceUri);
+        context.DashboardTracePending = false;
+        using var readyResponse = await context.Client.GetAsync(traceUri);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.Accepted, pendingResponse.StatusCode);
+        using var pending = JsonDocument.Parse(await pendingResponse.Content.ReadAsStreamAsync());
+        Assert.Empty(pending.RootElement.GetProperty("data").EnumerateArray());
+        Assert.Equal(HttpStatusCode.OK, readyResponse.StatusCode);
+        using var ready = JsonDocument.Parse(await readyResponse.Content.ReadAsStreamAsync());
+        var traceEvent = Assert.Single(ready.RootElement.GetProperty("data").EnumerateArray());
+        Assert.Equal("resp_indexing", traceEvent.GetProperty("data").GetProperty("response_id").GetString());
     }
 
     [Fact]
@@ -815,6 +959,7 @@ public class AspireDashboardTracingTests
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _dashboardResourceProbeCount;
         private volatile bool _failDashboardResourceProbe;
+        private volatile bool _dashboardTracePending;
 
         private TracingProxyTestContext(
             WebApplication agentBackend,
@@ -841,6 +986,12 @@ public class AspireDashboardTracingTests
         public string? DashboardTraceId { get; private set; }
 
         public int DashboardResourceProbeCount => Volatile.Read(ref this._dashboardResourceProbeCount);
+
+        public bool DashboardTracePending
+        {
+            get => this._dashboardTracePending;
+            set => this._dashboardTracePending = value;
+        }
 
         public void FailDashboardResourceProbe() => this._failDashboardResourceProbe = true;
 
@@ -943,6 +1094,11 @@ public class AspireDashboardTracingTests
             {
                 testContext!.DashboardApiKey = context.Request.Headers["x-api-key"].FirstOrDefault();
                 testContext.DashboardTraceId = traceId;
+
+                if (testContext.DashboardTracePending)
+                {
+                    return Results.NotFound();
+                }
 
                 if (dashboardUnavailable)
                 {
