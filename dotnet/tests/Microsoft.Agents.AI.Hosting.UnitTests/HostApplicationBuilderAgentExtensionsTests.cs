@@ -1,7 +1,11 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Moq;
@@ -307,5 +311,50 @@ public class HostApplicationBuilderAgentExtensionsTests
         Assert.NotNull(descriptor);
         Assert.Equal(lifetime, descriptor.Lifetime);
         Assert.Equal(lifetime, result.Lifetime);
+    }
+
+    /// <summary>
+    /// Verifies that scoped agents use the explicit or keyed chat client rather than the unkeyed default.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AddAIAgent_WithExplicitOrKeyedClient_ResolvesScopedAgentAsync(bool useKeyedClient)
+    {
+        // Arrange
+        const string AgentName = "assistant";
+        const string ClientKey = "assistant-client";
+        const string Instructions = "Answer concisely.";
+        const string Description = "A scoped assistant.";
+        const string Reply = "Configured client response";
+        var client = new Mock<IChatClient>();
+        client.Setup(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ChatResponse(new ChatMessage(ChatRole.Assistant, Reply)));
+        var builder = Host.CreateEmptyApplicationBuilder(settings: null);
+        builder.Services.AddSingleton(Mock.Of<IChatClient>());
+        if (useKeyedClient)
+        {
+            builder.Services.AddKeyedSingleton(ClientKey, client.Object);
+            builder.AddAIAgent(AgentName, Instructions, Description, ClientKey, ServiceLifetime.Scoped);
+        }
+        else
+        {
+            builder.AddAIAgent(AgentName, Instructions, client.Object, ServiceLifetime.Scoped);
+        }
+
+        using IHost host = builder.Build();
+        using IServiceScope firstScope = host.Services.CreateScope();
+        using IServiceScope secondScope = host.Services.CreateScope();
+
+        // Act
+        var agent = firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName);
+        AgentResponse response = await agent.RunAsync("Hello");
+
+        // Assert
+        Assert.Equal(Reply, response.Text);
+        Assert.Equal(AgentName, agent.Name);
+        Assert.Equal(useKeyedClient ? Description : null, agent.Description);
+        Assert.Same(agent, firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName));
+        Assert.NotSame(agent, secondScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(AgentName));
     }
 }

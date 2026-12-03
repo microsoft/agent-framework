@@ -51,6 +51,24 @@ public class AgentHostingServiceCollectionExtensionsTests
         AssertFeatureUsed(71);
     }
 
+    /// <summary>
+    /// Verifies that binding does not replace a host agent without an isolation-aware session store.
+    /// </summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("local-caller")]
+    public void AIHostAgent_BindIsolationKey_WithoutIsolationStore_ReturnsSameAgent(string? isolationKey)
+    {
+        // Arrange
+        var hostAgent = new AIHostAgent(new TestEchoAgent(name: "hosted-agent"), new NoopAgentSessionStore());
+
+        // Act
+        AIHostAgent boundAgent = hostAgent.BindIsolationKey(isolationKey);
+
+        // Assert
+        Assert.Same(hostAgent, boundAgent);
+    }
+
     private static void AssertFeatureUsed(int featureIndex)
     {
 #pragma warning disable MAAI001
