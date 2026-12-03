@@ -554,6 +554,33 @@ public sealed class PurviewClientTests : IDisposable
 
     #endregion
 
+    [Fact]
+    public void SerializeContentActivitiesRequest_EmitsFileMetadataAndOmitsRequestRoutingFields()
+    {
+        // Arrange
+        var content = CreateValidContentToProcess();
+        content.ContentEntries =
+        [
+            new ProcessFileMetadata(new PurviewTextContent("Test content"), "document-id", true, "notes.txt", "content-correlation")
+            {
+                OwnerId = "file-owner",
+            },
+        ];
+        var request = new ContentActivitiesRequest("test-user", "test-tenant", content, scopeIdentifier: "test-scope");
+
+        // Act
+        var json = JsonSerializer.SerializeToElement(request, PurviewSerializationUtils.SerializationSettings.GetTypeInfo(typeof(ContentActivitiesRequest)));
+
+        // Assert
+        Assert.False(json.TryGetProperty("tenantId", out _));
+        Assert.False(json.TryGetProperty("correlationId", out _));
+        Assert.Equal("test-scope", json.GetProperty("scopeIdentifier").GetString());
+        var entry = Assert.Single(json.GetProperty("contentMetadata").GetProperty("contentEntries").EnumerateArray());
+        Assert.Equal("microsoft.graph.processFileMetadata", entry.GetProperty("@odata.type").GetString());
+        Assert.Equal("file-owner", entry.GetProperty("ownerId").GetString());
+        Assert.True(entry.GetProperty("isTruncated").GetBoolean());
+    }
+
     #region Helper Methods
 
     private static ProcessContentRequest CreateValidProcessContentRequest()
