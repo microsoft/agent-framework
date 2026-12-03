@@ -943,6 +943,32 @@ public sealed class A2AAgentHandlerTests
     }
 
     /// <summary>
+    /// Verifies that an aggregated task with no agent output completes without an empty artifact.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteAsync_WhenAggregatedTaskHasNoOutput_CompletesWithoutArtifactAsync()
+    {
+        // Arrange
+        A2AAgentHandler handler = CreateHandler(CreateStreamingAgentMock([]), runMode: AgentRunMode.ReturnTask);
+
+        // Act
+        var events = await CollectEventsAsync(handler, new RequestContext
+        {
+            StreamingResponse = false,
+            TaskId = "task-1",
+            ContextId = "ctx",
+            Configuration = new SendMessageConfiguration { ReturnImmediately = false },
+            Message = new Message { MessageId = "test-id", Role = Role.User, Parts = [new Part { Text = "Hello" }] }
+        });
+
+        // Assert
+        Assert.Empty(events.Messages);
+        Assert.Empty(events.ArtifactUpdates);
+        Assert.Equal(TaskState.Submitted, Assert.Single(events.Tasks).Status.State);
+        Assert.Equal(TaskState.Completed, Assert.Single(events.StatusUpdates).Status.State);
+    }
+
+    /// <summary>
     /// Verifies that an aggregated task artifact preserves response metadata.
     /// </summary>
     [Fact]
