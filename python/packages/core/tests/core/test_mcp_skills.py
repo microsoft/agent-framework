@@ -18,7 +18,9 @@ from unittest.mock import AsyncMock, call, patch
 from urllib.parse import unquote
 
 import pytest
-from mcp import MCPError
+from mcp import Client, MCPError
+from mcp.shared.skills import Skill as MCPListedSkill
+from mcp.shared.skills import SkillResource as MCPListedSkillResource
 from mcp.types import (
     INVALID_PARAMS,
     BlobResourceContents,
@@ -38,7 +40,7 @@ from agent_framework import (
     SkillsSourceContext,
 )
 from agent_framework._middleware import FunctionInvocationContext
-from agent_framework._skills import InlineSkillResource, _fully_unquote, _parse_mcp_skill_index
+from agent_framework._skills import InlineSkillResource, _fully_unquote, _ListedMCPSkill, _parse_mcp_skill_index
 from agent_framework._tools import _finalize_function_result  # pyright: ignore[reportPrivateUsage]
 
 from .conftest import MockAgent
@@ -650,6 +652,209 @@ class TestMCPSkill:
 # ---------------------------------------------------------------------------
 # MCPSkillsSource tests
 # ---------------------------------------------------------------------------
+
+
+class TestListedMCPSkill:
+    """Exercise the runtime independently of skills/list discovery."""
+
+    @pytest.fixture
+    def descriptor(self) -> MCPListedSkill:
+        return MCPListedSkill(
+            uri="skill://unit-converter/SKILL.md",
+            frontmatter={
+                "name": "unit-converter",
+                "description": "Convert between common units.",
+                "allowed-tools": "shell",
+                "metadata": {"owner": "example"},
+            },
+            resources=[
+                MCPListedSkillResource(
+                    uri="skill://unit-converter/SKILL.md",
+                    digest="sha256:" + hashlib.sha256(SAMPLE_SKILL_MD.encode()).hexdigest(),
+                    size=len(SAMPLE_SKILL_MD.encode()),
+                ),
+                MCPListedSkillResource(
+                    uri="skill://unit-converter/references/checklist.md",
+                    digest="sha256:" + hashlib.sha256(b"Checklist").hexdigest(),
+                    size=len(b"Checklist"),
+                ),
+            ],
+            _meta={"origin": {"revision": 1}},
+        )
+
+    @pytest.fixture
+    def client(self) -> AsyncMock:
+        return AsyncMock(spec=Client, read_resource=AsyncMock(return_value=_make_text_result(SAMPLE_SKILL_MD)))
+
+    async def test_creation_retains_detached_advertisement_without_fetching(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        snapshot = skill.advertised_skill
+
+        assert snapshot == descriptor
+        assert skill.server_name == "origin"
+        assert skill.skill_uri == descriptor.uri
+        assert skill.frontmatter.name == "unit-converter"
+        assert skill.frontmatter.description == "Convert between common units."
+        assert skill.frontmatter.allowed_tools is None
+        assert await skill.get_script("shell") is None
+
+        descriptor.frontmatter["metadata"]["owner"] = "changed"
+        assert isinstance(descriptor.resources, list)
+        descriptor.resources.clear()
+        snapshot.frontmatter["metadata"]["owner"] = "also changed"
+        assert snapshot.meta is not None
+        snapshot.meta["origin"]["revision"] = 2
+        retained = skill.advertised_skill
+        assert retained.frontmatter["metadata"] == {"owner": "example"}
+        assert retained.meta == {"origin": {"revision": 1}}
+        assert retained.resources != []
+        client.read_resource.assert_not_awaited()
+
+    async def test_content_is_lazy_and_cached_per_instance(self, descriptor: MCPListedSkill, client: AsyncMock) -> None:
+        first = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        second = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        client.read_resource.assert_not_awaited()
+
+        assert await first.get_content() == SAMPLE_SKILL_MD
+        assert await first.get_content() == SAMPLE_SKILL_MD
+        client.read_resource.assert_awaited_once_with(descriptor.uri, cache_mode="use")
+        client.read_resource.return_value = _make_text_result("Updated content")
+        assert await second.get_content() == "Updated content"
+        assert await first.get_content() == SAMPLE_SKILL_MD
+
+    @pytest.mark.parametrize(
+        ("result", "expected"),
+        [(_make_text_result("Checklist"), "Checklist"), (_make_blob_result(b"\x01\x02"), b"\x01\x02")],
+    )
+    async def test_manifest_resource_is_fetched_only_on_request(
+        self, descriptor: MCPListedSkill, client: AsyncMock, result: ReadResourceResult, expected: str | bytes
+    ) -> None:
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        client.read_resource.return_value = result
+        client.read_resource.assert_not_awaited()
+
+        resource = await skill.get_resource("references\\checklist.md")
+        assert isinstance(resource, MCPSkillResource)
+        assert await resource.read() == expected
+        client.read_resource.assert_awaited_once_with(
+            "skill://unit-converter/references/checklist.md", cache_mode="use"
+        )
+        await resource.read()
+        assert client.read_resource.await_count == 1
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "",
+            " ",
+            "references/unlisted.md",
+            "references/checklist.md?other=1",
+            "references/checklist.md#fragment",
+            "references/%63hecklist.md",
+            "../escape.md",
+            "references/../../escape.md",
+            "%252e%252e/escape.md",
+            "%252e%252e%255cescape.md",
+            "/references/checklist.md",
+            "skill://other/references/checklist.md",
+            "references/\x00checklist.md",
+            "references/%250achecklist.md",
+            _encode(33),
+        ],
+    )
+    async def test_unlisted_and_unsafe_names_never_reach_server(
+        self, descriptor: MCPListedSkill, client: AsyncMock, name: str
+    ) -> None:
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        assert await skill.get_resource(name) is None
+        client.read_resource.assert_not_awaited()
+
+    async def test_manifest_mutation_does_not_authorize_another_resource(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        unlisted = MCPListedSkillResource(
+            uri="skill://unit-converter/unlisted.md",
+            digest="sha256:" + hashlib.sha256(b"unlisted").hexdigest(),
+            size=len(b"unlisted"),
+        )
+        assert isinstance(descriptor.resources, list)
+        descriptor.resources.append(unlisted)
+        snapshot = skill.advertised_skill
+        assert isinstance(snapshot.resources, list)
+        snapshot.resources.append(unlisted)
+        descriptor.uri = "skill://other/SKILL.md"
+        snapshot.uri = "skill://other/SKILL.md"
+        assert await skill.get_resource("unlisted.md") is None
+        assert await skill.get_resource("references/checklist.md") is not None
+        client.read_resource.assert_awaited_once_with(
+            "skill://unit-converter/references/checklist.md", cache_mode="use"
+        )
+        await skill.get_content()
+        client.read_resource.assert_awaited_with("skill://unit-converter/SKILL.md", cache_mode="use")
+
+    async def test_same_uri_on_different_connections_preserves_provenance(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        other_client = AsyncMock(spec=Client)
+        other_client.read_resource.return_value = _make_text_result("Other server")
+        first = _ListedMCPSkill(descriptor, server_name="first", client=client)
+        second = _ListedMCPSkill(descriptor, server_name="second", client=other_client)
+        assert await first.get_content() == SAMPLE_SKILL_MD
+        assert await second.get_content() == "Other server"
+        assert first.server_name != second.server_name
+        assert first.skill_uri == second.skill_uri
+
+        client.read_resource.return_value = _make_text_result("First resource")
+        assert await first.get_content() == SAMPLE_SKILL_MD
+        first_resource = await first.get_resource("references/checklist.md")
+        second_resource = await second.get_resource("references/checklist.md")
+        assert first_resource is not None and second_resource is not None
+        assert await first_resource.read() == "First resource"
+        assert await second_resource.read() == "Other server"
+
+    async def test_borrows_client_without_entering_or_closing(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        await skill.get_content()
+        await skill.get_resource("references/checklist.md")
+        client.__aenter__.assert_not_awaited()
+        client.__aexit__.assert_not_awaited()
+
+    async def test_failed_content_read_is_not_cached(self, descriptor: MCPListedSkill, client: AsyncMock) -> None:
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        client.read_resource.side_effect = RuntimeError("Connection closed")
+        with pytest.raises(RuntimeError, match="Connection closed"):
+            await skill.get_content()
+        client.read_resource.side_effect = None
+        assert await skill.get_content() == SAMPLE_SKILL_MD
+
+    async def test_skill_uri_absent_from_manifest_is_never_read(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        assert isinstance(descriptor.resources, list)
+        unvalidated = MCPListedSkill.model_construct(
+            uri=descriptor.uri,
+            frontmatter=descriptor.frontmatter,
+            resources=[resource for resource in descriptor.resources if resource.uri != descriptor.uri],
+            meta=None,
+        )
+        skill = _ListedMCPSkill(unvalidated, server_name="origin", client=client)
+        with pytest.raises(ValueError, match="static resource manifest"):
+            await skill.get_content()
+        assert await skill.get_resource("references/checklist.md") is not None
+        client.read_resource.assert_awaited_once_with(
+            "skill://unit-converter/references/checklist.md", cache_mode="use"
+        )
+
+    def test_dynamic_manifest_is_rejected(self, descriptor: MCPListedSkill, client: AsyncMock) -> None:
+        descriptor.resources = "dynamic"
+        with pytest.raises(ValueError, match="static resource manifest"):
+            _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        client.read_resource.assert_not_awaited()
 
 
 class TestMCPSkillsSource:
