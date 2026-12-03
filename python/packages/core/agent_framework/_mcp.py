@@ -79,6 +79,13 @@ _MCPListResultT = TypeVar(
 )
 
 
+def _mcp_input_schemas_equal(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    """Compare MCP schemas by JSON value and type, independent of object key order."""
+    return json.dumps(left, sort_keys=True, separators=(",", ":"), allow_nan=False) == json.dumps(
+        right, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+
+
 def _mcp_exception_log_level() -> Literal[10] | None:
     """Return the automatic exception log level allowed by observability settings."""
     from .observability import OBSERVABILITY_SETTINGS
@@ -3570,7 +3577,7 @@ class MCPTool:
                     previous = self._tool_definitions_by_name.get(tool.name)
                     tool_metadata_updates[local_name] = (
                         previous is None or previous[0] != description,
-                        previous is None or previous[1] != input_schema,
+                        previous is None or not _mcp_input_schemas_equal(previous[1], input_schema),
                     )
                     if approval_mode is not None:
                         tool_approval_updates[local_name] = approval_mode

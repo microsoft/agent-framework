@@ -189,6 +189,7 @@ do not fully trust.
 
 A server can declare parameter names that receive values from `function_invocation_kwargs`. Do not
 pass secrets through those kwargs to untrusted servers.
+For broader guidance, see [Agent Safety](https://learn.microsoft.com/agent-framework/concepts/agents/safety).
 
 ### MCP HTTP client ownership and cookies
 

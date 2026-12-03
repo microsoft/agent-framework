@@ -738,7 +738,36 @@ async def test_tool_refresh_updates_retained_function_metadata(change: str) -> N
     if change in {"schema", "both"}:
         session.call_tool = AsyncMock(return_value=types.CallToolResult(content=[]))
         await function.invoke(arguments={"query": "q", "limit": 4})
-        assert session.call_tool.await_args.kwargs["arguments"] == {"query": "q", "limit": 4}
+        call = session.call_tool.await_args
+        assert call is not None
+        assert call.kwargs["arguments"] == {"query": "q", "limit": 4}
+
+
+async def test_tool_refresh_distinguishes_boolean_and_numeric_schema_values() -> None:
+    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    session = AsyncMock()
+    tool.session = session
+
+    def schema(value: int | bool) -> dict[str, Any]:
+        value_type = "boolean" if isinstance(value, bool) else "integer"
+        return {
+            "type": "object",
+            "properties": {"value": {"type": value_type, "enum": [value]}},
+        }
+
+    session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(tools=[types.Tool(name="convert", input_schema=schema(1))])
+    )
+    await tool.load_tools()
+    function = tool.functions[0]
+
+    for value in (True, False):
+        session.list_tools.return_value = types.ListToolsResult(
+            tools=[types.Tool(name="convert", input_schema=schema(value))]
+        )
+        await tool.load_tools()
+        assert tool.functions[0] is function
+        assert function.parameters()["properties"]["value"]["enum"] == [value]
 
 
 async def test_unchanged_tool_refresh_preserves_local_schema_customization() -> None:
