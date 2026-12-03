@@ -180,20 +180,14 @@ public static class A2AServerServiceCollectionExtensions
         var agentHandler = serviceProvider.GetKeyedService<IAgentHandler>(agent.Name);
         if (agentHandler is null)
         {
-            var agentSessionStore = serviceProvider.GetKeyedService<AgentSessionStore>(agent.Name);
+            // Without a registered store, sessions are ephemeral, but isolation rules still apply.
+            var agentSessionStore = serviceProvider.GetKeyedService<AgentSessionStore>(agent.Name) ?? new NoopAgentSessionStore();
+            var isolationFactory = IsolationKeyScopedAgentSessionStoreFactory.Create(serviceProvider, agent.Name);
 
-            // Ensure that we have an IsolationKeyScopedAgentSessionStore registered.
-            if (agentSessionStore?.GetService<IsolationKeyScopedAgentSessionStore>() is null)
-            {
-                agentSessionStore ??= new NoopAgentSessionStore();
-                agentSessionStore = new IsolationKeyScopedAgentSessionStore(agentSessionStore, isolationKeyProvider, new() { Strict = isolationKeyProvider != null });
-            }
-
-            var hostAgent = new AIHostAgent(
-                innerAgent: agent,
-                sessionStore: agentSessionStore);
-
-            return new MessageOnlyA2AServer(new A2AAgentHandler(hostAgent, AgentRunMode.ReturnMessage), logger, options?.ServerOptions);
+            return new MessageOnlyA2AServer(
+                new A2AAgentHandler(agent, agentSessionStore, isolationFactory, AgentRunMode.ReturnMessage),
+                logger,
+                options?.ServerOptions);
         }
 
         ITaskStore taskStore = serviceProvider.GetKeyedService<ITaskStore>(agent.Name) ?? new InMemoryTaskStore();

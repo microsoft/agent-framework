@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Agents.AI.Compaction;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -2034,16 +2035,19 @@ public class HarnessAgentTests
     }
 
     /// <summary>
-    /// Verify that when only MaxContextWindowTokens is provided (no MaxOutputTokens), compaction is disabled.
+    /// Verify that either token limit alone leaves compaction disabled.
     /// </summary>
-    [Fact]
-    public void Constructor_SucceedsWithOnlyMaxContextWindowTokens()
+    [Theory]
+    [InlineData(TestMaxContextWindowTokens, null)]
+    [InlineData(null, TestMaxOutputTokens)]
+    public void Constructor_DoesNotConfigureCompactionWithOnlyOneTokenLimit(int? maxContextWindowTokens, int? maxOutputTokens)
     {
         // Arrange
         var chatClient = new Mock<IChatClient>().Object;
         var options = new HarnessAgentOptions
         {
-            MaxContextWindowTokens = TestMaxContextWindowTokens,
+            MaxContextWindowTokens = maxContextWindowTokens,
+            MaxOutputTokens = maxOutputTokens,
             DisableToolAutoApproval = true,
             DisableOpenTelemetry = true,
             DisableFileMemory = true,
@@ -2059,9 +2063,8 @@ public class HarnessAgentTests
         // Assert — compaction should be disabled (only one token value provided)
         var innerAgent = agent.GetService<ChatClientAgent>();
         Assert.NotNull(innerAgent);
-        var historyProvider = innerAgent!.ChatHistoryProvider as InMemoryChatHistoryProvider;
-        Assert.NotNull(historyProvider);
-        Assert.Null(historyProvider!.ChatReducer);
+        var historyProvider = Assert.IsType<InMemoryChatHistoryProvider>(innerAgent.ChatHistoryProvider);
+        Assert.Null(historyProvider.ChatReducer);
     }
 
     /// <summary>
@@ -2082,6 +2085,35 @@ public class HarnessAgentTests
         var historyProvider = innerAgent!.ChatHistoryProvider as InMemoryChatHistoryProvider;
         Assert.NotNull(historyProvider);
         Assert.NotNull(historyProvider!.ChatReducer);
+    }
+
+    /// <summary>
+    /// Verify that a custom compaction strategy takes precedence over the token limits.
+    /// </summary>
+    [Fact]
+    public async Task Constructor_CustomCompactionStrategyTakesPrecedenceOverTokenLimitsAsync()
+    {
+        // Arrange
+        var retainedMessage = new ChatMessage(ChatRole.User, "retain this message");
+        ChatMessage[] messages = [new(ChatRole.User, "discard this message"), retainedMessage];
+        var customReducer = new Mock<IChatReducer>();
+        customReducer
+            .Setup(reducer => reducer.ReduceAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { retainedMessage });
+        var options = CreateAllDisabledOptions();
+        options.CompactionStrategy = new ChatReducerCompactionStrategy(customReducer.Object, CompactionTriggers.Always);
+        var agent = new HarnessAgent(new Mock<IChatClient>().Object, options);
+        var innerAgent = agent.GetService<ChatClientAgent>();
+        Assert.NotNull(innerAgent);
+        var historyProvider = Assert.IsType<InMemoryChatHistoryProvider>(innerAgent.ChatHistoryProvider);
+        Assert.NotNull(historyProvider.ChatReducer);
+
+        // Act
+        var reduced = await historyProvider.ChatReducer.ReduceAsync(messages, TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.Same(retainedMessage, Assert.Single(reduced));
+        customReducer.Verify(reducer => reducer.ReduceAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     #endregion

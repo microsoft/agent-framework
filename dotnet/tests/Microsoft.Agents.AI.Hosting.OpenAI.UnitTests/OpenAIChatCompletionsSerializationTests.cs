@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using Microsoft.Agents.AI.Hosting.OpenAI.ChatCompletions.Converters;
 using Microsoft.Agents.AI.Hosting.OpenAI.ChatCompletions.Models;
 using Microsoft.Agents.AI.Hosting.OpenAI.Tests;
 using Microsoft.Extensions.AI;
@@ -19,6 +20,145 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI.UnitTests;
 public sealed class OpenAIChatCompletionsSerializationTests : ConformanceTestBase
 {
     #region Request Deserialization Tests
+
+    /// <summary>Verifies tool selections retain their wire shape and reach the request mapping callback.</summary>
+    [Theory]
+    [InlineData("\"auto\"", "auto")]
+    [InlineData("\"none\"", "none")]
+    [InlineData("\"required\"", "required")]
+    [InlineData("""{"type":"function","function":{"name":"lookup_weather"}}""", "required", "lookup_weather")]
+    [InlineData("""{"type":"custom","custom":{"name":"draw_chart"}}""", "required", "draw_chart")]
+    [InlineData("""{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"lookup_weather"}}]}}""", "auto")]
+    [InlineData("""{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"function","function":{"name":"lookup_weather"}}]}}""", "required")]
+    public void ToolChoice_RoundTrip_PreservesSelection(string toolChoiceJson, string mode, string? toolName = null)
+    {
+        // Arrange
+        string json = CreateRequestJson("tool_choice", toolChoiceJson);
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion;
+        using var expected = JsonDocument.Parse(toolChoiceJson);
+        ChatToolMode expectedMode = mode switch
+        {
+            "auto" => ChatToolMode.Auto,
+            "none" => ChatToolMode.None,
+            _ when toolName is not null => ChatToolMode.RequireSpecific(toolName),
+            _ => ChatToolMode.RequireAny,
+        };
+
+        // Act
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(request, typeInfo));
+
+        // Assert
+        Assert.Equal(expectedMode, request.ToRequestInfo().ToolChoice);
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, serialized.RootElement.GetProperty("tool_choice")));
+    }
+
+    /// <summary>Verifies unsupported or incomplete tool choices fail at the request boundary.</summary>
+    [Theory]
+    [InlineData("""{"function":{"name":"lookup_weather"}}""", "'type' property")]
+    [InlineData("""{"type":"unknown"}""", "Unknown tool choice type")]
+    [InlineData("[]", "Unexpected token type")]
+    public void ToolChoice_Deserialize_RejectsInvalidShape(string toolChoiceJson, string expectedMessage)
+    {
+        // Arrange
+        string json = CreateRequestJson("tool_choice", toolChoiceJson);
+
+        // Act
+        var exception = Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(json, ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion));
+
+        // Assert
+        Assert.Contains(expectedMessage, exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Verifies stop sequences are forwarded in order and null leaves the default unset.</summary>
+    [Theory]
+    [InlineData("null", null)]
+    [InlineData("\"END\"", new[] { "END" })]
+    [InlineData("""["END","[DONE]","\n\n","---"]""", new[] { "END", "[DONE]", "\n\n", "---" })]
+    public void StopSequences_Deserialize_PreservesOrder(string stopJson, string[]? expectedStops)
+    {
+        // Arrange
+        string json = CreateRequestJson("stop", stopJson);
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion;
+
+        // Act
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+        var actualStops = request.ToRequestInfo().StopSequences;
+
+        // Assert
+        Assert.Equal(expectedStops, actualStops);
+    }
+
+    /// <summary>Verifies the single-stop form remains a JSON string when serialized.</summary>
+    [Fact]
+    public void StopSequences_RoundTrip_PreservesStringShape()
+    {
+        // Arrange
+        string json = CreateRequestJson("stop", "\"END\"");
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion;
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+
+        // Act
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(request, typeInfo));
+
+        // Assert
+        Assert.Equal("END", serialized.RootElement.GetProperty("stop").GetString());
+    }
+
+    /// <summary>Verifies malformed stop sequence shapes are rejected.</summary>
+    [Theory]
+    [InlineData("42")]
+    [InlineData("""["END",42]""")]
+    public void StopSequences_Deserialize_RejectsNonStringValues(string stopJson)
+    {
+        // Arrange
+        string json = CreateRequestJson("stop", stopJson);
+
+        // Act and assert
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(json, ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion));
+    }
+
+    /// <summary>Verifies the API limit of four stop sequences is enforced.</summary>
+    [Fact]
+    public void StopSequences_Deserialize_RejectsMoreThanFourStops()
+    {
+        // Arrange
+        string json = CreateRequestJson("stop", """["A","B","C","D","E"]""");
+
+        // Act and assert
+        Assert.Throws<ArgumentException>(() => JsonSerializer.Deserialize(json, ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion));
+    }
+
+    /// <summary>Verifies structured-output options retain their selected wire format.</summary>
+    [Theory]
+    [InlineData("""{"type":"text"}""", typeof(ChatResponseFormatText))]
+    [InlineData("""{"type":"json_object"}""", typeof(ChatResponseFormatJson))]
+    [InlineData("""{"type":"json_schema","json_schema":{"name":"forecast","description":"The weather forecast","strict":true,"schema":{"type":"object","properties":{"forecast":{"type":"string"}},"required":["forecast"],"additionalProperties":false}}}""", typeof(ChatResponseFormatJson), "forecast")]
+    public void ResponseFormat_RoundTrip_PreservesSelectedFormat(string formatJson, Type expectedFormatType, string? schemaName = null)
+    {
+        // Arrange
+        string json = CreateRequestJson("response_format", formatJson);
+        var typeInfo = ChatCompletions.ChatCompletionsJsonContext.Default.CreateChatCompletion;
+        using var expected = JsonDocument.Parse(formatJson);
+
+        // Act
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(request, typeInfo));
+
+        // Assert
+        var format = request.ToRequestInfo().ResponseFormat;
+        Assert.IsType(expectedFormatType, format);
+        if (format is ChatResponseFormatJson jsonFormat)
+        {
+            Assert.Equal(schemaName, jsonFormat.SchemaName);
+        }
+
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, serialized.RootElement.GetProperty("response_format")));
+    }
 
     [Fact]
     public void Deserialize_BasicRequest_Success()
@@ -591,6 +731,9 @@ public sealed class OpenAIChatCompletionsSerializationTests : ConformanceTestBas
 
         return chunks;
     }
+
+    private static string CreateRequestJson(string property, string valueJson) =>
+        $$"""{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Show the forecast"}],"{{property}}":{{valueJson}}}""";
 
     #endregion
 }

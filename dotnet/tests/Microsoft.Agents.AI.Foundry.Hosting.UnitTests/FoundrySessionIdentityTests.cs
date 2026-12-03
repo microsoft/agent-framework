@@ -9,16 +9,16 @@ using Microsoft.Extensions.AI;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.UnitTests;
 
-public sealed class FoundryHostingAgentTests
+public sealed class FoundrySessionIdentityTests
 {
     [Fact]
-    public void ResolveSessionStorageIdentity_NamedAgent_UsesItsName()
+    public void Resolve_NamedAgent_UsesItsName()
     {
         // Arrange: the identity releases through 1.28.0 gave the default agent, so its sessions are still found.
         var agent = new TestAgent("billing");
 
         // Act
-        string identity = FoundryHostingAgent.ResolveSessionStorageIdentity(agent);
+        string identity = FoundrySessionIdentity.Resolve(agent);
 
         // Assert
         Assert.Equal("name:billing", identity);
@@ -28,31 +28,16 @@ public sealed class FoundryHostingAgentTests
     [InlineData(null)]
     [InlineData("")]
     [InlineData("   ")]
-    public void ResolveSessionStorageIdentity_UnnamedAgent_UsesDefaultIdentity(string? name)
+    public void Resolve_UnnamedAgent_UsesDefaultIdentity(string? name)
     {
         // Arrange
         var agent = new TestAgent(name);
 
         // Act
-        string identity = FoundryHostingAgent.ResolveSessionStorageIdentity(agent);
+        string identity = FoundrySessionIdentity.Resolve(agent);
 
         // Assert
         Assert.Equal("default", identity);
-    }
-
-    [Fact]
-    public void GetService_ThroughOuterMiddleware_ReturnsHostingAgent()
-    {
-        // Arrange
-        var hostingAgent = new FoundryHostingAgent(new TestAgent("billing"), "name:billing");
-        AIAgent outerAgent = hostingAgent.AsBuilder().UseOpenTelemetry().Build();
-
-        // Act
-        var resolved = outerAgent.GetService<FoundryHostingAgent>();
-
-        // Assert
-        Assert.Same(hostingAgent, resolved);
-        Assert.Equal("name:billing", resolved!.SessionStorageIdentity);
     }
 
     private sealed class TestAgent(string? name = null) : AIAgent

@@ -30,6 +30,110 @@ public class AgentHooksCodecTests
     }
 
     [Fact]
+    public void InputCodecRebuildsMessageListsWithoutShiftingOriginals()
+    {
+        // Arrange
+        var instruction = new ChatMessage(ChatRole.System, "Be concise");
+        var first = new ChatMessage(ChatRole.User, "First question") { MessageId = "first" };
+        var second = new ChatMessage(ChatRole.User, "Second question") { MessageId = "second" };
+        List<ChatMessage> messages = [instruction, first, second];
+        var (before, content, role) = InputCodec.ToWire(messages);
+        var entries = Assert.IsType<JsonArray>(content);
+        Assert.Equal("user", role);
+        Assert.True(JsonNode.DeepEquals(
+            JsonNode.Parse("""[{"role":"system","content":"Be concise"},{"role":"user","content":"First question"},{"role":"user","content":"Second question"}]"""),
+            entries));
+        var after = (JsonObject)before.DeepClone();
+        after["content"] = new JsonArray(
+            entries[0]!.DeepClone(),
+            new JsonObject { ["role"] = "user", ["content"] = "Background" },
+            entries[1]!.DeepClone(),
+            new JsonObject { ["role"] = "user", ["content"] = "Updated question" });
+
+        // Act
+        InputCodec.WriteBack(messages, before, after);
+
+        // Assert
+        Assert.Collection(messages,
+            item => Assert.Same(instruction, item),
+            item =>
+            {
+                Assert.Equal(ChatRole.User, item.Role);
+                Assert.Equal("Background", item.Text);
+                Assert.Null(item.MessageId);
+            },
+            item =>
+            {
+                Assert.Same(first, item);
+                Assert.Equal("First question", item.Text);
+            },
+            item =>
+            {
+                Assert.Same(second, item);
+                Assert.Equal("second", item.MessageId);
+                Assert.Equal("Updated question", item.Text);
+            });
+        Assert.True(JsonNode.DeepEquals(after, InputCodec.ToWire(messages).Payload));
+    }
+
+    [Fact]
+    public void InputCodecWritesBackRoleOnlyWithoutReplacingRichContent()
+    {
+        // Arrange
+        var image = new DataContent(new byte[] { 1, 2, 3 }, "image/png");
+        var original = new ChatMessage(ChatRole.Assistant, [image]);
+        List<ChatMessage> messages = [original];
+        var (before, _, role) = InputCodec.ToWire(messages);
+        Assert.Equal("external", role);
+        var after = (JsonObject)before.DeepClone();
+        after["role"] = "user";
+
+        // Act
+        InputCodec.WriteBack(messages, before, after);
+
+        // Assert
+        Assert.Same(original, Assert.Single(messages));
+        Assert.Equal(ChatRole.User, original.Role);
+        Assert.Same(image, Assert.Single(original.Contents));
+        Assert.True(JsonNode.DeepEquals(after, InputCodec.ToWire(messages).Payload));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InputCodecDecodesRichContentWithoutTreatingItAsMessages(bool withCaption)
+    {
+        // Arrange
+        var image = new DataContent(new byte[] { 1, 2, 3 }, "image/png");
+        var original = new ChatMessage(ChatRole.User, "See attachment");
+        List<ChatMessage> messages = [original];
+        var (before, _, _) = InputCodec.ToWire(messages);
+        var after = (JsonObject)before.DeepClone();
+        var imageWire = Assert.IsType<JsonArray>(Wire.ContentsToWire([image]))[0]!.DeepClone();
+        after["content"] = withCaption ? new JsonArray(JsonValue.Create("Caption"), imageWire) : imageWire;
+
+        // Act
+        InputCodec.WriteBack(messages, before, after);
+
+        // Assert
+        Assert.Same(original, Assert.Single(messages));
+        var contents = original.Contents;
+        if (withCaption)
+        {
+            Assert.Equal(2, contents.Count);
+            Assert.Equal("Caption", Assert.IsType<TextContent>(contents[0]).Text);
+        }
+        else
+        {
+            Assert.Single(contents);
+        }
+
+        var decoded = Assert.IsType<DataContent>(contents[^1]);
+        Assert.Equal("image/png", decoded.MediaType);
+        Assert.Equal(image.Data.ToArray(), decoded.Data.ToArray());
+    }
+
+    [Fact]
     public void ToolArgumentsCodecMergesOnlyChangedKeys()
     {
         // Arrange: a non-JSON-native original value that a faithful projection cannot
@@ -121,6 +225,120 @@ public class AgentHooksCodecTests
         Assert.Contains("hosted_tool", wire["content"]?.ToJsonString(), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void ModelResponseCodecReconcilesToolCallsAndFinishReason()
+    {
+        // Arrange
+        var unchanged = new FunctionCallContent("kept", "forecast");
+        var updated = new FunctionCallContent("updated", "forecast", new Dictionary<string, object?> { ["city"] = "Paris" });
+        var removed = new FunctionCallContent("removed", "forecast");
+        var first = new ChatMessage(ChatRole.Assistant, [unchanged, updated]);
+        var last = new ChatMessage(ChatRole.Assistant, [new TextContent("Checking"), removed]);
+        var response = new ChatResponse([first, last]) { FinishReason = ChatFinishReason.Stop };
+        var before = ModelResponseCodec.ToWire(response);
+        var after = (JsonObject)before.DeepClone();
+        after["finish_reason"] = ChatFinishReason.ToolCalls.Value;
+        after["tool_calls"] = JsonNode.Parse("""
+            [
+                {"id":"kept","name":"forecast","args":{}},
+                {"id":"updated","name":"forecast","args":{"city":"Berlin"}},
+                {"id":"added","name":"current_time","args":{"timezone":null}}
+            ]
+            """);
+
+        // Act
+        bool changed = ModelResponseCodec.WriteBack(response, before, after);
+
+        // Assert
+        Assert.True(changed);
+        Assert.Equal(ChatFinishReason.ToolCalls, response.FinishReason);
+        Assert.Collection(response.Messages, item => Assert.Same(first, item), item => Assert.Same(last, item));
+        Assert.Collection(first.Contents,
+            item => Assert.Same(unchanged, item),
+            item =>
+            {
+                var call = Assert.IsType<FunctionCallContent>(item);
+                Assert.Equal("updated", call.CallId);
+                Assert.Equal("Berlin", Assert.IsAssignableFrom<JsonNode>(call.Arguments!["city"]).GetValue<string>());
+            });
+        Assert.Collection(last.Contents,
+            item => Assert.Equal("Checking", Assert.IsType<TextContent>(item).Text),
+            item =>
+            {
+                var call = Assert.IsType<FunctionCallContent>(item);
+                Assert.Equal("added", call.CallId);
+                Assert.Equal("current_time", call.Name);
+                Assert.Null(call.Arguments!["timezone"]);
+            });
+        Assert.True(JsonNode.DeepEquals(after, ModelResponseCodec.ToWire(response)));
+    }
+
+    [Fact]
+    public void ModelResponseCodecCreatesAssistantMessageForToolOnlyResponse()
+    {
+        // Arrange
+        var response = new ChatResponse();
+        var before = ModelResponseCodec.ToWire(response);
+        var after = (JsonObject)before.DeepClone();
+        after["tool_calls"] = JsonNode.Parse("""[{"id":"call","name":"forecast","args":{}}]""");
+
+        // Act
+        bool changed = ModelResponseCodec.WriteBack(response, before, after);
+
+        // Assert
+        Assert.True(changed);
+        var message = Assert.Single(response.Messages);
+        Assert.Equal(ChatRole.Assistant, message.Role);
+        Assert.Equal("call", Assert.IsType<FunctionCallContent>(Assert.Single(message.Contents)).CallId);
+        Assert.True(JsonNode.DeepEquals(after, ModelResponseCodec.ToWire(response)));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Updated answer")]
+    public void ModelResponseCodecRetainsToolCallsWhenVisibleContentChanges(string? text)
+    {
+        // Arrange
+        var call = new FunctionCallContent("call", "forecast");
+        var response = new ChatResponse(new ChatMessage(ChatRole.Assistant, [new TextContent("Original answer"), call]));
+        var originalMessages = response.Messages;
+        var before = ModelResponseCodec.ToWire(response);
+        var after = (JsonObject)before.DeepClone();
+        after["content"] = text;
+
+        // Act
+        bool changed = ModelResponseCodec.WriteBack(response, before, after);
+
+        // Assert
+        Assert.True(changed);
+        Assert.Same(originalMessages, response.Messages);
+        var message = Assert.Single(response.Messages);
+        Assert.Equal(ChatRole.Assistant, message.Role);
+        Assert.Same(call, Assert.Single(message.Contents.OfType<FunctionCallContent>()));
+        Assert.True(JsonNode.DeepEquals(after, ModelResponseCodec.ToWire(response)));
+    }
+
+    [Theory]
+    [InlineData(false, """{"output_token_count":0}""")]
+    [InlineData(true, """{"input_token_count":12,"output_token_count":0,"total_token_count":12,"cached_tokens":5}""")]
+    public void WireUsageIncludesReportedCountsOnly(bool includeMoreCounts, string expectedJson)
+    {
+        // Arrange
+        var usage = new UsageDetails { OutputTokenCount = 0 };
+        if (includeMoreCounts)
+        {
+            usage.InputTokenCount = 12;
+            usage.TotalTokenCount = 12;
+            usage.AdditionalCounts = new() { ["cached_tokens"] = 5 };
+        }
+
+        // Act
+        var wire = Wire.UsageToWire(usage);
+
+        // Assert
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expectedJson), wire));
+    }
+
     [Theory]
     [InlineData("""[{"id":"","name":"tool","args":{}}]""")] // empty id
     [InlineData("""[{"id":1,"name":"tool","args":{}}]""")] // non-string id
@@ -209,6 +427,41 @@ public class AgentHooksCodecTests
         // Assert
         var contents = Assert.IsType<List<AIContent>>(result);
         Assert.Equal("clean", Assert.IsType<TextContent>(contents[0]).Text);
+    }
+
+    [Fact]
+    public void ToolResultCodecProjectsMultipleContentsInOrder()
+    {
+        // Arrange
+        List<AIContent> original =
+        [
+            new TextContent("first"),
+            new FunctionResultContent("call-1", JsonNode.Parse("""{"count":2}""")),
+            new TextContent("last"),
+        ];
+
+        // Act
+        var projected = ToolResultCodec.ToWire(original);
+
+        // Assert
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""["first",{"count":2},"last"]"""), projected));
+    }
+
+    [Fact]
+    public void ToolResultCodecWritesBackTextWithoutChangingTheNativeShape()
+    {
+        // Arrange
+        var originalContent = new TextContent("raw");
+        var after = JsonValue.Create("updated");
+
+        // Act
+        var stringResult = ToolResultCodec.WriteBack("raw", ToolResultCodec.ToWire("raw"), after);
+        var contentResult = ToolResultCodec.WriteBack(originalContent, ToolResultCodec.ToWire(originalContent), after);
+
+        // Assert
+        Assert.Equal("updated", Assert.IsType<string>(stringResult));
+        Assert.Equal("updated", Assert.IsType<TextContent>(contentResult).Text);
+        Assert.Equal("raw", originalContent.Text);
     }
 
     [Fact]
