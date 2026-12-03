@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 import asyncio
+import json
 import os
 from pathlib import Path
 
@@ -9,6 +10,12 @@ from agent_framework.declarative import WorkflowFactory
 FIXTURES = Path(__file__).with_name("workflow_fixtures")
 ROUTING_YAML = (FIXTURES / "routing.yaml").read_text(encoding="utf-8")
 LOOP_YAML = (FIXTURES / "loop.yaml").read_text(encoding="utf-8")
+ACTIVITY_YAML = (FIXTURES / "send_activity.yaml").read_text(encoding="utf-8")
+
+
+def activity_yaml(text: str) -> str:
+    """Keep authored whitespace inside a quoted YAML scalar."""
+    return ACTIVITY_YAML.replace("__AUTHORED_TEXT__", json.dumps(text), 1)
 
 
 def loop_yaml(items: list[int], *, dotnet: bool) -> str:

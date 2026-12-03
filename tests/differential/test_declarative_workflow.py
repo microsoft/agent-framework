@@ -10,7 +10,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from workflow_scenarios import FIXTURES, ROUTING_YAML, loop_yaml, python_activities
+from workflow_scenarios import FIXTURES, ROUTING_YAML, activity_yaml, loop_yaml, python_activities
 
 
 class RoutingSeed(TypedDict):
@@ -26,6 +26,24 @@ class LoopSeed(TypedDict):
 
 
 SEEDS = [json.loads(line) for line in (FIXTURES / "seeds.jsonl").read_text(encoding="utf-8").splitlines()]
+
+# Authored text -> exact (Python output, .NET output) for the SendActivity workflow.
+KNOWN = {"  hello  ": (["  hello  "], ["hello"])}
+
+
+@pytest.mark.parametrize("text", ["hello", "  hello  "], ids=["unpadded", "outer-whitespace"])
+def test_send_activity_text(dotnet_exchange: Callable[[str, object], object], text: str) -> None:
+    yaml_text = activity_yaml(text)
+    python = asyncio.run(python_activities(yaml_text, "start"))
+    dotnet = dotnet_exchange("declarative_workflow", {"yaml": yaml_text, "input": "start"})
+
+    if (known := KNOWN.get(text)) is not None:
+        if (python, dotnet) == known:
+            pytest.xfail("Known SendActivity divergence: Python preserves authored whitespace and .NET trims it")
+        if python == dotnet:
+            pytest.fail(f"SendActivity now agrees for {text!r}; remove the stale KNOWN entry")
+
+    assert python == dotnet
 
 
 @pytest.mark.parametrize("seed", SEEDS)

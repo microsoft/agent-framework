@@ -35,7 +35,7 @@ jobs:
         run: |
           uv run --locked --with-editable ../../python/packages/core \
             --with-editable ../../python/packages/declarative \
-            python -X utf8 -m pytest -q --hypothesis-profile=differential --hypothesis-show-statistics \
+            python -X utf8 -m pytest -q -rx --hypothesis-profile=differential --hypothesis-show-statistics \
             2>&1 | tee "$RUNNER_TEMP/abstractions-differential.log"
       - name: Summarize results
         if: always() && steps.tests.outcome != 'skipped'

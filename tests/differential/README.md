@@ -42,9 +42,24 @@ YAML bindings: Python uses `source`/`itemName`/`indexName`, while .NET uses
 `items`/`value`/`index`. The harness supplies only those native bindings; the
 loop body is shared. Python emits activity text as workflow output and .NET
 emits a dedicated activity event alongside response events. The test compares
-only the ordered activity texts, with no output normalization. These fixtures
-don't exercise leading or trailing activity whitespace: .NET trims it and
-Python preserves it.
+only the ordered activity texts, with no output normalization.
+
+### Known differences
+
+The `SendActivity` replay gives both SDKs the same quoted YAML `activity: "  hello  "`.
+Python emits `["  hello  "]` because its
+[executor](../../python/packages/declarative/agent_framework_declarative/_workflows/_executors_basic.py)
+yields the formatted string as is. .NET emits `["hello"]` because its
+[executor](../../dotnet/src/Microsoft.Agents.AI.Workflows.Declarative/ObjectModel/SendActivityExecutor.cs)
+calls `Trim()` before raising the activity event. The unpadded control agrees.
+
+Following the `KNOWN` list in [std-uritemplate/std-uritemplate#573](https://github.com/std-uritemplate/std-uritemplate/pull/573),
+the suite records this divergence, but still runs both SDKs and reports an
+expected failure only for the exact input and output pair. Different outputs
+fail normally; if the SDKs converge, the test fails until the stale entry is
+removed. This records current behavior without endorsing either result. To
+see the raw parity failure, append `--runxfail -k outer-whitespace` to the
+test command above.
 
 ## Triage
 
