@@ -96,15 +96,28 @@ public class RepresentationTests
 
         // Act
         bool matchesBoxedEdge = first.Equals(sameEdge);
-        bool matchesBoxedIndex = first.Equals(7);
 
         // Assert
         Assert.True(matchesBoxedEdge);
-        Assert.True(matchesBoxedIndex);
         Assert.False(first.Equals(otherEdge));
         Assert.False(first.Equals(8));
         Assert.False(first.Equals("7"));
-        Assert.False(first.Equals(null));
+    }
+
+    /// <summary>Untyped equality accepts a matching index but rejects null.</summary>
+    [Theory]
+    [InlineData(7, true)]
+    [InlineData(null, false)]
+    public void EdgeId_EqualsMatchingIndexButNotNull(object? other, bool expected)
+    {
+        // Arrange
+        EdgeId first = new(7);
+
+        // Act
+        bool matches = first.Equals(other);
+
+        // Assert
+        Assert.Equal(expected, matches);
     }
 
     /// <summary>A factory cannot bind an executor to an ID different from its own.</summary>

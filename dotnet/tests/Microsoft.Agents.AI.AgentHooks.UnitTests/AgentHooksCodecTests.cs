@@ -500,7 +500,7 @@ public class AgentHooksCodecTests
 
         // Assert
         Assert.Equal("books", filter["category"]?.GetValue<string>());
-        Assert.Equal(circular.ToString(), projection["metadata"]?.GetValue<string>());
+        Assert.Equal("System.Collections.Generic.Dictionary`2[System.String,System.Object]", projection["metadata"]?.GetValue<string>());
     }
 
     /// <summary>Structured response content retains explicit roles and defaults an omitted role to assistant.</summary>

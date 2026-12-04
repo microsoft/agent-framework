@@ -308,9 +308,9 @@ public class ChatClientAgent_ChatOptionsMergingTests
     /// </summary>
     [Theory]
     [InlineData(null)]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ChatOptionsMergingCopiesCollectionsFromBothSourcesAsync(bool? hasRequestEntries)
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task ChatOptionsMergingCopiesCollectionsFromBothSourcesAsync(int? requestEntryCount)
     {
         // Arrange
         AITool agentTool = AIFunctionFactory.Create(() => "agent", "agent_tool");
@@ -319,18 +319,15 @@ public class ChatClientAgent_ChatOptionsMergingTests
         string[] runStops = ["request-stop"];
         var agentStops = Array.AsReadOnly(defaultStops);
         var agentTools = Array.AsReadOnly(new[] { agentTool });
-        IList<string>? requestStops = hasRequestEntries switch
+        ChatOptions requestOptions = requestEntryCount switch
         {
-            true => Array.AsReadOnly(runStops),
-            false => Array.Empty<string>(),
-            null => null,
+            null => new(),
+            0 => new() { StopSequences = Array.Empty<string>(), Tools = Array.Empty<AITool>() },
+            1 => new() { StopSequences = Array.AsReadOnly(runStops), Tools = Array.AsReadOnly(new[] { requestTool }) },
+            _ => throw new ArgumentOutOfRangeException(nameof(requestEntryCount)),
         };
-        IList<AITool>? requestTools = hasRequestEntries switch
-        {
-            true => Array.AsReadOnly(new[] { requestTool }),
-            false => Array.Empty<AITool>(),
-            null => null,
-        };
+        var requestStops = requestOptions.StopSequences;
+        var requestTools = requestOptions.Tools;
 
         ChatOptions? captured = null;
         Mock<IChatClient> client = new();
@@ -338,14 +335,14 @@ public class ChatClientAgent_ChatOptionsMergingTests
             .Callback<IEnumerable<ChatMessage>, ChatOptions, CancellationToken>((_, options, _) => captured = options)
             .ReturnsAsync(new ChatResponse(new ChatMessage(ChatRole.Assistant, "response")));
         ChatClientAgent agent = new(client.Object, options: new() { ChatOptions = new() { StopSequences = agentStops, Tools = agentTools } });
-        ChatClientAgentRunOptions runOptions = new(new ChatOptions { StopSequences = requestStops, Tools = requestTools });
+        ChatClientAgentRunOptions runOptions = new(requestOptions);
 
         // Act
         await agent.RunAsync("test", options: runOptions);
 
         // Assert
         Assert.NotNull(captured);
-        bool appendToRequest = hasRequestEntries is true;
+        bool appendToRequest = requestEntryCount == 1;
         Assert.Equal(appendToRequest ? ["request-stop", "agent-stop"] : ["agent-stop"], captured.StopSequences);
         Assert.Equal(appendToRequest ? [requestTool, agentTool] : [agentTool], captured.Tools);
         Assert.Equal("agent-stop", Assert.Single(agentStops));

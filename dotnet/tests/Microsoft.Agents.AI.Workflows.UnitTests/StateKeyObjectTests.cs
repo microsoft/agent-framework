@@ -46,8 +46,23 @@ public class StateKeyObjectTests
         Assert.Equal(3, scopes.Count);
         Assert.Contains(new ScopeId("third", "shared"), scopes);
         Assert.DoesNotContain(new ScopeId("third"), scopes);
-        Assert.False(firstPrivate.Equals(null));
         Assert.False(firstPrivate.Equals(firstShared));
+    }
+
+    /// <summary>Untyped equality rejects null and values of unrelated types.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("first")]
+    public void ScopeId_DoesNotEqualNullOrExecutorName(object? other)
+    {
+        // Arrange
+        ScopeId scope = new("first");
+
+        // Act
+        bool matches = scope.Equals(other);
+
+        // Assert
+        Assert.False(matches);
     }
 
     /// <summary>Scope comparisons distinguish absent scopes from named scopes in either operand order.</summary>

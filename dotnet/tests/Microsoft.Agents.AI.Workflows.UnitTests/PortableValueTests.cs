@@ -30,10 +30,24 @@ public class PortableValueTests
         Assert.Equal("completed", state);
         Assert.False(states.ContainsKey(differentNumber));
         Assert.False(states.ContainsKey(differentType));
-        Assert.True(original.Equals(7));
         Assert.False(original.Equals(8));
         Assert.False(original.Equals(7L));
-        Assert.False(original.Equals(null));
+    }
+
+    /// <summary>Untyped equality accepts a matching value but rejects null.</summary>
+    [Theory]
+    [InlineData(7, true)]
+    [InlineData(null, false)]
+    public void PortableValue_EqualsMatchingValueButNotNull(object? other, bool expected)
+    {
+        // Arrange
+        PortableValue original = new(7);
+
+        // Act
+        bool matches = original.Equals(other);
+
+        // Assert
+        Assert.Equal(expected, matches);
     }
 
     /// <summary>A failed runtime conversion does not prevent later retrieval of a compatible value.</summary>

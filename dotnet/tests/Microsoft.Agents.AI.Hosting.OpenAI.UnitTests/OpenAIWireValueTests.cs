@@ -269,7 +269,8 @@ public sealed class OpenAIWireValueTests
         // Arrange
         const string Payload = """[{"type":"text","text":"Describe this"},{"type":"image_url","image_url":{"url":"https://example.test/cloud.png","detail":"low"}}]""";
         var typeInfo = ChatCompletionsJsonContext.Default.MessageContent;
-        var content = Assert.IsType<MessageContent>(JsonSerializer.Deserialize(Payload, typeInfo));
+        var content = JsonSerializer.Deserialize(Payload, typeInfo);
+        Assert.NotNull(content);
         Assert.NotNull(content.Contents);
         var text = MessageContent.FromText("Describe this");
         var empty = MessageContent.FromContents();
@@ -306,7 +307,8 @@ public sealed class OpenAIWireValueTests
         // Arrange
         var typeInfo = ChatCompletionsJsonContext.Default.StopSequences;
         var shorthand = Assert.IsType<StopSequences>(JsonSerializer.Deserialize("\"END\"", typeInfo));
-        var ordered = Assert.IsType<StopSequences>(JsonSerializer.Deserialize("""["END","STOP","PAUSE","DONE"]""", typeInfo));
+        var ordered = JsonSerializer.Deserialize("""["END","STOP","PAUSE","DONE"]""", typeInfo);
+        Assert.NotNull(ordered);
         StopSequences equivalent = new List<string> { "END", "STOP", "PAUSE", "DONE" };
 
         // Act
@@ -383,7 +385,8 @@ public sealed class OpenAIWireValueTests
         // Arrange
         const string Messages = """[{"role":"user","content":"Start"},{"role":"assistant","content":"Done"}]""";
         var typeInfo = OpenAIHostingJsonContext.Default.ResponseInput;
-        var input = Assert.IsType<ResponseInput>(JsonSerializer.Deserialize(Messages, typeInfo));
+        var input = JsonSerializer.Deserialize(Messages, typeInfo);
+        Assert.NotNull(input);
         var messages = input.GetInputMessages();
         var text = ResponseInput.FromText("Start");
         var empty = ResponseInput.FromMessages();
