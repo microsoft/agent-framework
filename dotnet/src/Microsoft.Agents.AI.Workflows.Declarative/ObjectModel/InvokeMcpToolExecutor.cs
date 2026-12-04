@@ -148,7 +148,8 @@ internal sealed class InvokeMcpToolExecutor(
         ToolApprovalResponseContent? approvalResponse = response.Messages
             .SelectMany(m => m.Contents)
             .OfType<ToolApprovalResponseContent>()
-            .FirstOrDefault(r => this._approvalSnapshots.ContainsKey(r.RequestId));
+            .FirstOrDefault(r => this._approvalSnapshots.ContainsKey(r.RequestId)
+                && (response.RequestId is null || string.Equals(r.RequestId, response.RequestId, StringComparison.Ordinal)));
 
         if (approvalResponse is null)
         {
