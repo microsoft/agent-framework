@@ -4568,12 +4568,12 @@ async def test_agent_streaming_when_disabled(span_exporter: InMemorySpanExporter
 
 
 def test_configure_log_export_requires_logging_instrumentation_with_new_sdk(monkeypatch) -> None:
-    import agent_framework.observability as observability
+    from agent_framework.observability import ObservabilitySettings
 
     sdk_logs = _import_otel_logs("opentelemetry.sdk.logs")
     monkeypatch.delattr(sdk_logs, "LoggingHandler", raising=False)
     monkeypatch.setitem(sys.modules, "opentelemetry.instrumentation.logging.handler", None)
-    settings = observability.ObservabilitySettings()
+    settings = ObservabilitySettings()
 
     with (
         patch("opentelemetry.trace.set_tracer_provider") as set_tracer,
@@ -4585,6 +4585,38 @@ def test_configure_log_export_requires_logging_instrumentation_with_new_sdk(monk
     set_tracer.assert_not_called()
     set_logger.assert_not_called()
     set_meter.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("body", "args", "formatter", "expected_body"),
+    [
+        ({"status": "ok"}, (), None, {"status": "ok"}),
+        (["ok", 1], (), None, ["ok", 1]),
+        ("status=%s", ("ok",), None, "status=ok"),
+        ({"status": "ok"}, (), "formatted: %(message)s", "formatted: {'status': 'ok'}"),
+    ],
+)
+def test_configure_providers_preserves_log_bodies(body, args, formatter, expected_body) -> None:
+    from agent_framework.observability import ObservabilitySettings
+
+    exporter = InMemoryLogRecordExporter()
+    with (
+        patch.object(otel_logs, "set_logger_provider") as set_logger,
+        patch("agent_framework.observability.logger.addHandler") as add_handler,
+    ):
+        ObservabilitySettings()._configure_providers([exporter])
+
+    provider = set_logger.call_args.args[0]
+    handler = add_handler.call_args.args[0]
+    try:
+        if formatter:
+            handler.setFormatter(logging.Formatter(formatter))
+        handler.handle(logging.LogRecord("agent_framework", logging.WARNING, __file__, 1, body, args, None))
+        provider.force_flush()
+        assert exporter.get_finished_logs()[0].log_record.body == expected_body
+    finally:
+        handler.close()
+        provider.shutdown()
 
 
 def test_configure_providers_share_agent_framework_resource() -> None:

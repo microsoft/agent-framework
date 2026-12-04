@@ -56,7 +56,7 @@ else:
     from typing_extensions import TypeVar  # pragma: no cover
 
 if TYPE_CHECKING:  # pragma: no cover
-    from opentelemetry._logs import Logger
+    from opentelemetry._logs import Logger, LogRecord
     from opentelemetry.sdk._logs.export import LogRecordExporter
     from opentelemetry.sdk.metrics.export import MetricExporter
     from opentelemetry.sdk.metrics.view import View
@@ -1386,8 +1386,27 @@ class ObservabilitySettings:
         # Logging
         if log_exporters:
             logger_provider = otel_sdk_logs.LoggerProvider(resource=resource)
-            handler_options = {} if handler_module is otel_sdk_logs else {"log_code_attributes": True}
-            handler = handler_module.LoggingHandler(logger_provider=logger_provider, **handler_options)
+            if handler_module is otel_sdk_logs:
+                handler = handler_module.LoggingHandler(logger_provider=logger_provider)
+            else:
+                if TYPE_CHECKING:
+                    from opentelemetry.instrumentation.logging.handler import LoggingHandler as BaseLoggingHandler
+                else:
+                    BaseLoggingHandler = handler_module.LoggingHandler
+
+                class NativeBodyLoggingHandler(BaseLoggingHandler):
+                    def _translate(self, record: logging.LogRecord) -> LogRecord:
+                        translated = super()._translate(record)
+                        # The relocated handler stringifies bodies the legacy SDK preserved.
+                        if (
+                            not self.formatter
+                            and not record.args
+                            and isinstance(record.msg, (type(None), bool, bytes, int, float, str, Sequence, Mapping))
+                        ):
+                            translated.body = record.msg  # pyright: ignore[reportUnknownMemberType]
+                        return translated
+
+                handler = NativeBodyLoggingHandler(logger_provider=logger_provider, log_code_attributes=True)
             for log_exporter in log_exporters:
                 logger_provider.add_log_record_processor(logs_export.BatchLogRecordProcessor(log_exporter))
             # Attach a handler with the provider to the agent_framework logger

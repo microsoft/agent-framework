@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping, Sequence
 from random import randint
 from typing import TYPE_CHECKING, Annotated
 
@@ -24,7 +25,7 @@ from pydantic import Field
 
 if TYPE_CHECKING:
     import opentelemetry.sdk._logs as sdk_logs
-    from opentelemetry._logs import set_logger_provider
+    from opentelemetry._logs import LogRecord, set_logger_provider
     from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, ConsoleLogRecordExporter
 else:
     try:
@@ -66,9 +67,20 @@ def setup_logging():
         handler = sdk_logs.LoggingHandler(logger_provider=logger_provider)
     else:
         # SDK 1.46 moved the handler to opentelemetry-instrumentation-logging.
-        from opentelemetry.instrumentation.logging.handler import LoggingHandler
+        from opentelemetry.instrumentation.logging.handler import LoggingHandler as BaseLoggingHandler
 
-        handler = LoggingHandler(logger_provider=logger_provider, log_code_attributes=True)
+        class NativeBodyLoggingHandler(BaseLoggingHandler):
+            def _translate(self, record: logging.LogRecord) -> LogRecord:
+                translated = super()._translate(record)
+                if (
+                    not self.formatter
+                    and not record.args
+                    and isinstance(record.msg, (type(None), bool, bytes, int, float, str, Sequence, Mapping))
+                ):
+                    translated.body = record.msg
+                return translated
+
+        handler = NativeBodyLoggingHandler(logger_provider=logger_provider, log_code_attributes=True)
     # Attach the handler to the root logger. `getLogger()` with no arguments returns the root logger.
     # Events from all child loggers will be processed by this handler.
     logger = logging.getLogger()
