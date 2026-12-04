@@ -7,10 +7,10 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
 using Moq;
 
-namespace Microsoft.Agents.AI.Hosting.UnitTests;
+namespace Microsoft.Agents.AI.UnitTests;
 
 /// <summary>
-/// Unit tests for the in-box session stores.
+/// Unit tests for <see cref="InMemoryAgentSessionStore"/>.
 /// </summary>
 public class InMemoryAgentSessionStoreTests
 {
@@ -67,20 +67,25 @@ public class InMemoryAgentSessionStoreTests
         // Arrange
         AIAgent agent = new ChatClientAgent(new NotInvokedChatClient(), name: "assistant");
         var store = new InMemoryAgentSessionStore();
-        var user1Key = new AgentSessionStoreKey("s1").WithPartition("user", "user-1");
-        var user2Key = new AgentSessionStoreKey("s1").WithPartition("user", "user-2");
+        var tenantKey = new AgentSessionStoreKey("s1").WithPartition("tenant", "tenant-1");
+        var user1Key = tenantKey.WithPartition("user", "user-1");
+        var user2Key = tenantKey.WithPartition("user", "user-2");
         AgentSession session = await agent.CreateSessionAsync();
         session.StateBag.SetValue("marker", "user-1");
         await store.SaveSessionAsync(agent, user1Key, session);
 
         // Act
-        AgentSession? matchingUser = await store.GetSessionAsync(agent, user1Key);
+        AgentSession? matchingUser = await store.GetSessionAsync(
+            agent,
+            new AgentSessionStoreKey("s1").WithPartition("user", "user-1").WithPartition("tenant", "tenant-1"));
         AgentSession? differentUser = await store.GetSessionAsync(agent, user2Key);
+        AgentSession? differentTenant = await store.GetSessionAsync(agent, user1Key.WithPartition("tenant", "tenant-2"));
 
         // Assert
         Assert.NotNull(matchingUser);
         Assert.Equal("user-1", matchingUser.StateBag.GetValue<string>("marker"));
         Assert.Null(differentUser);
+        Assert.Null(differentTenant);
     }
 
     [Fact]
@@ -104,6 +109,30 @@ public class InMemoryAgentSessionStoreTests
         // Assert
         Assert.Equal("persisted", restored.StateBag.GetValue<string>("marker"));
         Assert.Null(otherAgent);
+    }
+
+    [Fact]
+    public async Task SaveSessionAsync_SameKeyFromDifferentAgent_OverwritesSnapshotAsync()
+    {
+        // Arrange
+        var store = new InMemoryAgentSessionStore();
+        var firstAgent = new ChatClientAgent(new NotInvokedChatClient(), name: "first-agent");
+        var secondAgent = new ChatClientAgent(new NotInvokedChatClient(), name: "second-agent");
+        var key = new AgentSessionStoreKey("shared-session");
+        AgentSession original = await firstAgent.CreateSessionAsync();
+        original.StateBag.SetValue("marker", "original");
+        await store.SaveSessionAsync(firstAgent, key, original);
+        AgentSession replacement = await secondAgent.CreateSessionAsync();
+        replacement.StateBag.SetValue("marker", "replacement");
+
+        // Act
+        await store.SaveSessionAsync(secondAgent, key, replacement);
+        replacement.StateBag.SetValue("marker", "not-saved");
+        AgentSession? restored = await store.GetSessionAsync(firstAgent, key);
+
+        // Assert
+        Assert.NotNull(restored);
+        Assert.Equal("replacement", restored.StateBag.GetValue<string>("marker"));
     }
 
     [Fact]
@@ -133,16 +162,6 @@ public class InMemoryAgentSessionStoreTests
 
         // Act and assert
         await store.DeleteSessionAsync(new Mock<AIAgent>().Object, new AgentSessionStoreKey("missing"));
-    }
-
-    [Fact]
-    public async Task DeleteSessionAsync_NoopStore_CompletesAsync()
-    {
-        // Arrange
-        var store = new NoopAgentSessionStore();
-
-        // Act and assert
-        await store.DeleteSessionAsync(new Mock<AIAgent>().Object, new AgentSessionStoreKey("any"));
     }
 
     // A chat client that is never invoked: these tests only create, serialize, and deserialize sessions.
