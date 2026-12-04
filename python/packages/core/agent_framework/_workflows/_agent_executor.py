@@ -27,6 +27,7 @@ from .._types import (
     Message,
     ResponseStream,
     _CumulativeUsageProjector,  # pyright: ignore[reportPrivateUsage]
+    _EVALUATION_TOOLS_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     _get_operation_state,  # pyright: ignore[reportPrivateUsage]
     _set_operation_state,  # pyright: ignore[reportPrivateUsage]
 )
@@ -934,9 +935,20 @@ class AgentExecutor(Executor):
         last_continuation_seen = False
         last_terminal_state_emitted = False
 
-        def operation_for_update(response_id: str | None) -> int:
+        def operation_for_update(update: AgentResponseUpdate) -> int:
             nonlocal operation_sequence, active_operation_id, active_response_id, active_operation_open
             nonlocal active_continuation_seen, active_terminal_state_emitted
+
+            response_id = update.response_id
+            if (
+                not active_operation_open
+                and last_operation_id is not None
+                and response_id is None
+                and not update.contents
+                and _EVALUATION_TOOLS_METADATA_KEY in update.additional_properties
+            ):
+                # Agent/RawAgent append this ID-less metadata after provider finalization.
+                return last_operation_id
 
             if active_operation_id is None or not active_operation_open or (
                 response_id is not None and active_response_id is not None and response_id != active_response_id
@@ -981,7 +993,7 @@ class AgentExecutor(Executor):
         usage_projector = self._invocation_usage_projector(ctx)
         async for update in stream:
             updates.append(update)
-            operation_id = operation_for_update(update.response_id)
+            operation_id = operation_for_update(update)
             operation_state = _get_operation_state(update)
             if update.continuation_token is not None and operation_state != "terminal":
                 active_continuation_seen = True
