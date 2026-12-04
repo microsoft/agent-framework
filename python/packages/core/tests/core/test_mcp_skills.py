@@ -887,11 +887,18 @@ class TestListedMCPSkill:
             "skill://unit-converter/references/checklist.md", cache_mode="use"
         )
 
-    def test_dynamic_manifest_is_rejected(self, descriptor: MCPListedSkill, client: AsyncMock) -> None:
+    async def test_dynamic_manifest_reads_safe_relative_paths_on_demand(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
         descriptor.resources = "dynamic"
-        with pytest.raises(ValueError, match="directoryRead"):
-            _ListedMCPSkill(descriptor, server_name="origin", client=client)
-        client.read_resource.assert_not_awaited()
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+
+        assert await skill.get_resource("references/unlisted.md") is not None
+        client.read_resource.assert_awaited_once_with("skill://unit-converter/references/unlisted.md", cache_mode="use")
+
+        for unsafe in ("../other/SKILL.md", "/etc/passwd", "%2e%2e/x", "https://example.com/x"):
+            assert await skill.get_resource(unsafe) is None
+        client.read_resource.assert_awaited_once()
 
 
 class TestMCPSkillsSource:
@@ -1262,7 +1269,6 @@ class TestMCPSkillsSourceExtensionDiscovery:
         *,
         advertise: bool = True,
         list_skills: Callable[..., Any] | None = None,
-        read_directory: Callable[..., Any] | None = None,
         extra_resources: Mapping[str, str] | None = None,
     ) -> tuple[Any, list[str]]:
         from mcp.server.mcpserver import MCPServer
@@ -1283,7 +1289,6 @@ class TestMCPSkillsSourceExtensionDiscovery:
                 ServerSkills(
                     list_skills=list_skills or default_list_skills,
                     get_skill=get_skill,
-                    read_directory=read_directory,
                 )
             ]
             if advertise
@@ -1533,101 +1538,34 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert [type(skill) for skill in skills] == [MCPSkill]
         assert reads == ["skill://index.json"]
 
-    async def test_dynamic_manifest_is_skipped_without_directory_read(self, caplog: pytest.LogCaptureFixture) -> None:
+    async def test_dynamic_manifest_reads_requested_paths_without_directory_read(self) -> None:
         from mcp.client.extensions.skills import Skills
         from mcp.shared.skills import ListSkillsResult
+
+        skill_md_uri = "skill://dynamic-skill/SKILL.md"
+        nested_resource_uri = "skill://dynamic-skill/references/checklist.md"
 
         async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
             return ListSkillsResult(skills=[make_listed_skill(), make_listed_skill("dynamic-skill", dynamic=True)])
 
-        server, reads = self._server(list_skills=list_skills)
-        async with Client(server, extensions=[Skills()]) as client:
-            with caplog.at_level("WARNING"):
-                skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
-
-        assert [skill.frontmatter.name for skill in skills] == ["unit-converter"]
-        assert reads == []
-        assert "does not advertise directoryRead" in caplog.text
-
-    async def test_dynamic_manifest_uses_bounded_directory_allowlist(self) -> None:
-        from mcp.client.extensions.skills import Skills
-        from mcp.shared.skills import ListSkillsResult, ReadDirectoryResult
-        from mcp.types import Resource
-
-        skill_md_uri = "skill://dynamic-skill/SKILL.md"
-        nested_resource_uri = "skill://dynamic-skill/references/checklist.md"
-        directory_calls: list[str] = []
-        dynamic_skill = self._listed_skill("dynamic-skill", dynamic=True)
-
-        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
-            return ListSkillsResult(skills=[dynamic_skill])
-
-        async def read_directory(_ctx: Any, params: Any) -> ReadDirectoryResult:
-            uri = str(params.uri)
-            directory_calls.append(uri)
-            if uri == "skill://dynamic-skill":
-                return ReadDirectoryResult(
-                    resources=[
-                        Resource(uri=skill_md_uri, name="SKILL.md", mime_type="text/markdown"),
-                        Resource(
-                            uri="skill://dynamic-skill/references", name="references", mime_type="inode/directory"
-                        ),
-                    ]
-                )
-            if uri == "skill://dynamic-skill/references":
-                return ReadDirectoryResult(
-                    resources=[Resource(uri=nested_resource_uri, name="checklist.md", mime_type="text/markdown")]
-                )
-            raise AssertionError(f"Unexpected directory URI: {uri}")
-
         server, reads = self._server(
             list_skills=list_skills,
-            read_directory=read_directory,
             extra_resources={skill_md_uri: SAMPLE_SKILL_MD, nested_resource_uri: "Checklist"},
         )
         async with Client(server, extensions=[Skills()]) as client:
             skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
-            assert len(skills) == 1
-            skill = skills[0]
+            assert [skill.frontmatter.name for skill in skills] == ["unit-converter", "dynamic-skill"]
+            skill = skills[1]
             assert isinstance(skill, _ListedMCPSkill)
-            assert directory_calls == []
-            assert await skill.get_content() == SAMPLE_SKILL_MD
-            assert directory_calls == []
+            assert reads == []
 
+            assert await skill.get_content() == SAMPLE_SKILL_MD
             resource = await skill.get_resource("references/checklist.md")
             assert resource is not None
             assert await resource.read() == "Checklist"
-            assert await skill.get_resource("not-listed.md") is None
+            assert await skill.get_resource("../unit-converter/SKILL.md") is None
 
-        assert directory_calls == ["skill://dynamic-skill", "skill://dynamic-skill/references"]
         assert reads == [skill_md_uri, nested_resource_uri]
-
-    async def test_dynamic_manifest_directory_item_limit_fails_closed(self, caplog: pytest.LogCaptureFixture) -> None:
-        from mcp.client.extensions.skills import Skills
-        from mcp.shared.skills import ListSkillsResult, ReadDirectoryResult
-        from mcp.types import Resource
-
-        skill_md_uri = "skill://dynamic-skill/SKILL.md"
-
-        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
-            return ListSkillsResult(skills=[self._listed_skill("dynamic-skill", dynamic=True)])
-
-        async def read_directory(_ctx: Any, _params: Any) -> ReadDirectoryResult:
-            return ReadDirectoryResult(
-                resources=[
-                    Resource(uri=skill_md_uri, name="SKILL.md", mime_type="text/markdown"),
-                    Resource(uri="skill://dynamic-skill/reference.md", name="reference.md", mime_type="text/markdown"),
-                ]
-            )
-
-        server, reads = self._server(list_skills=list_skills, read_directory=read_directory)
-        async with Client(server, extensions=[Skills()]) as client:
-            skill = (await MCPSkillsSource(client=client, max_discovery_items=1).get_skills(_SOURCE_CTX))[0]
-            with caplog.at_level("WARNING"):
-                assert await skill.get_resource("reference.md") is None
-
-        assert "max_discovery_items=1" in caplog.text
-        assert reads == []
 
     @pytest.mark.parametrize("value", [0, -1])
     def test_discovery_item_limit_must_be_positive_or_none(self, value: int) -> None:
