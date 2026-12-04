@@ -32,6 +32,75 @@ public sealed class DataValueExtensionsTests
         Assert.Empty(Assert.IsAssignableFrom<IEnumerable<object>>(converted));
     }
 
+    /// <summary>CLR state turns a dictionary into named fields and a nested sequence into ordered table rows.</summary>
+    [Fact]
+    public void ToDataValue_ConvertsNestedClrRecordAndSequence()
+    {
+        // Arrange
+        object source = new Dictionary<string, object?>
+        {
+            ["Label"] = "supplies",
+            ["Items"] = new[] { "notebook", "pencil" },
+            ["Notes"] = null,
+        };
+
+        // Act
+        var record = Assert.IsType<RecordDataValue>(source.ToDataValue());
+
+        // Assert
+        Assert.Equal("supplies", Assert.IsType<StringDataValue>(record.Properties["Label"]).Value);
+        var items = Assert.IsType<TableDataValue>(record.Properties["Items"]);
+        Assert.Collection(items.Values,
+            row => Assert.Equal("notebook", Assert.IsType<StringDataValue>(row.Properties["Value"]).Value),
+            row => Assert.Equal("pencil", Assert.IsType<StringDataValue>(row.Properties["Value"]).Value));
+        Assert.IsType<BlankDataValue>(record.Properties["Notes"]);
+    }
+
+    /// <summary>An unsupported CLR scalar cannot silently become a blank workflow value.</summary>
+    [Fact]
+    public void ToDataValue_RejectsUnsupportedClrValue()
+    {
+        // Arrange
+        object source = Guid.Empty;
+
+        // Act
+        var exception = Assert.Throws<DeclarativeModelException>(() => source.ToDataValue());
+
+        // Assert
+        Assert.Contains(nameof(Guid), exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A file schema maps to a blob, but a file reference is not a materialized formula or CLR literal.</summary>
+    [Fact]
+    public void FileLiteralReportsUnsupportedConversionWithoutReadingTheFile()
+    {
+        // Arrange
+        DataValue file = FileDataValue.Create(new ConversationFileReference("inventory-attachment"));
+
+        // Act
+        var formula = Assert.IsType<ErrorValue>(file.ToFormula());
+        var exception = Assert.Throws<DeclarativeModelException>(() => file.ToObject());
+
+        // Assert
+        Assert.Equal(FormulaType.Blob, DataType.File.ToFormulaType());
+        Assert.Contains(nameof(FileDataValue), Assert.Single(formula.Errors).Message, StringComparison.Ordinal);
+        Assert.Contains(nameof(FileDataValue), exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Specialized declared schemas retain their Power Fx counterpart.</summary>
+    [Fact]
+    public void SpecializedSchemasPreserveFormulaTypes()
+    {
+        // Arrange
+        DataType[] types = [DataType.Color, DataType.Guid, DataType.Any, DataType.Unspecified];
+
+        // Act
+        var actual = types.Select(type => type.ToFormulaType()).ToArray();
+
+        // Assert
+        Assert.Equal(new[] { FormulaType.Color, FormulaType.Guid, FormulaType.UntypedObject, FormulaType.Unknown }, actual);
+    }
+
     /// <summary>Tagged dynamic rows preserve their field names and values at the CLR boundary.</summary>
     [Fact]
     public void ToObject_RestoresTaggedDynamicRows()
