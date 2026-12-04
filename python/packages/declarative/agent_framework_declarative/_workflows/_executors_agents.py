@@ -373,7 +373,7 @@ def _validate_conversation_history(messages: list[Message], agent_name: str) -> 
 AGENT_REGISTRY_KEY = "_agent_registry"
 TOOL_REGISTRY_KEY = "_tool_registry"
 # Prefix for per-request external loop state used for resumption. Older versions stored a single
-# continuation under this exact key; see InvokeAzureAgentExecutor._take_legacy_loop_state.
+# continuation under this exact key, which is never resumed because it has no request association.
 EXTERNAL_LOOP_STATE_KEY = "_external_loop_state"
 
 
@@ -1030,48 +1030,6 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
         # No external loop or condition is false - complete the action
         await ctx.send_message(ActionComplete())
 
-    async def _take_legacy_loop_state(
-        self,
-        ctx: WorkflowContext[ActionComplete, str],
-        state: DeclarativeWorkflowState,
-        original_request: AgentExternalInputRequest,
-    ) -> ExternalLoopState | None:
-        """Adopt loop state saved by older versions under the single, request-agnostic key.
-
-        That slot does not record which request it belongs to, so it is adopted only when every
-        field the resume path reads equals what this executor would have saved for this request.
-        Resuming from it is then indistinguishable from resuming this executor's own continuation.
-        """
-        legacy_state = ctx.state.get(EXTERNAL_LOOP_STATE_KEY)
-        if not isinstance(legacy_state, ExternalLoopState):
-            return None
-
-        conversation_id_expr = self._get_conversation_id()
-        # A conversation path computed from an expression may differ from the one used when saving.
-        if isinstance(conversation_id_expr, str) and conversation_id_expr.startswith("="):
-            matches = False
-        else:
-            _, _, external_loop_when, max_iterations = self._get_input_config()
-            messages_var, response_obj_var, result_property, _ = self._get_output_config(state)
-            messages_path = await self._get_conversation_messages_path(state, conversation_id_expr)
-            matches = (
-                legacy_state.agent_name == original_request.agent_name
-                and legacy_state.iteration == original_request.iteration + 1
-                and legacy_state.external_loop_when == external_loop_when
-                and legacy_state.max_iterations == max_iterations
-                and legacy_state.messages_var == messages_var
-                and legacy_state.response_obj_var == response_obj_var
-                and legacy_state.result_property == result_property
-                and legacy_state.messages_path == messages_path
-            )
-
-        if not matches:
-            logger.warning("InvokeAzureAgent: legacy external loop state does not match this request, ignoring it")
-            return None
-
-        ctx.state.delete(EXTERNAL_LOOP_STATE_KEY)
-        return legacy_state
-
     @response_handler
     async def handle_external_input_response(
         self,
@@ -1093,14 +1051,19 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
         # Retrieve the loop state saved for this specific request
         loop_state_key = _external_loop_state_key(original_request.request_id)
         loop_state: ExternalLoopState | None = ctx.state.get(loop_state_key)
-        if loop_state is not None:
-            ctx.state.delete(loop_state_key)
-        else:
-            loop_state = await self._take_legacy_loop_state(ctx, state, original_request)
         if loop_state is None:
-            logger.error("InvokeAzureAgent: external loop state not found, cannot resume")
+            if ctx.state.get(EXTERNAL_LOOP_STATE_KEY) is not None:
+                # State saved by older versions does not record which request it belongs to, so it
+                # is never resumed here and is left in place.
+                logger.error(
+                    "InvokeAzureAgent: external loop state saved by an older version cannot be "
+                    "associated with this request; the pending turn will not be resumed"
+                )
+            else:
+                logger.error("InvokeAzureAgent: external loop state not found, cannot resume")
             await ctx.send_message(ActionComplete())
             return
+        ctx.state.delete(loop_state_key)
 
         agent_name = loop_state.agent_name
         iteration = loop_state.iteration
