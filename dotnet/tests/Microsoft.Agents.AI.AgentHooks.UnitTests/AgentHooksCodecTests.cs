@@ -434,6 +434,55 @@ public class AgentHooksCodecTests
         Assert.True(JsonNode.DeepEquals(after, ModelResponseCodec.ToWire(response)));
     }
 
+    /// <summary>A no-op response transform preserves the original message and its native contents.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ModelResponseCodecUnchangedTransformPreservesResponse(bool omitTransform)
+    {
+        // Arrange
+        var text = new TextContent("Original");
+        var message = new ChatMessage(ChatRole.Assistant, [text]);
+        var response = new ChatResponse(message) { FinishReason = ChatFinishReason.Stop };
+        var before = ModelResponseCodec.ToWire(response);
+
+        // Act
+        bool changed = ModelResponseCodec.WriteBack(response, before, omitTransform ? null : before.DeepClone());
+
+        // Assert
+        Assert.False(changed);
+        Assert.Same(message, Assert.Single(response.Messages));
+        Assert.Same(text, Assert.Single(message.Contents));
+        Assert.Equal(ChatFinishReason.Stop, response.FinishReason);
+    }
+
+    /// <summary>Renaming a tool call preserves its identifier, arguments, and unrelated message contents.</summary>
+    [Fact]
+    public void ModelResponseCodecRenamesToolCallWithoutReplacingOtherMessages()
+    {
+        // Arrange
+        var other = new ChatMessage(ChatRole.Assistant, "Checking availability");
+        var originalContents = other.Contents;
+        var call = new FunctionCallContent("call-1", "lookup", new Dictionary<string, object?> { ["item"] = "notebook" });
+        var response = new ChatResponse([other, new ChatMessage(ChatRole.Assistant, [call])]);
+        var before = ModelResponseCodec.ToWire(response);
+        var after = (JsonObject)before.DeepClone();
+        var updated = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(after["tool_calls"])));
+        updated["name"] = "check_inventory";
+
+        // Act
+        bool changed = ModelResponseCodec.WriteBack(response, before, after);
+
+        // Assert
+        Assert.True(changed);
+        Assert.Same(other, response.Messages[0]);
+        Assert.Same(originalContents, other.Contents);
+        var renamed = Assert.IsType<FunctionCallContent>(Assert.Single(response.Messages[1].Contents));
+        Assert.Equal("check_inventory", renamed.Name);
+        Assert.Equal(call.CallId, renamed.CallId);
+        Assert.True(JsonNode.DeepEquals(after, ModelResponseCodec.ToWire(response)));
+    }
+
     [Fact]
     public void ModelResponseCodecCreatesAssistantMessageForToolOnlyResponse()
     {

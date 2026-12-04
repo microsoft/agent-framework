@@ -212,6 +212,35 @@ public class ExecutorRouteGeneratorTests
         Assert.DoesNotContain(result.OutputCompilation.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error);
     }
 
+    /// <summary>Array messages and synchronous array results retain their types in generated routes.</summary>
+    [Fact]
+    public void SingleHandler_WithArrayResult_GeneratesTypedRoute()
+    {
+        // Arrange
+        var source = """
+            using Microsoft.Agents.AI.Workflows;
+
+            namespace TestNamespace;
+
+            public partial class TestExecutor : Executor
+            {
+                public TestExecutor() : base("test") { }
+
+                [MessageHandler]
+                private int[] Handle(string[] message, IWorkflowContext context) => [message.Length];
+            }
+            """;
+
+        // Act
+        var result = GeneratorTestHelper.RunGenerator(source);
+
+        // Assert
+        Assert.Empty(result.Diagnostics);
+        var generated = Assert.Single(result.RunResult.GeneratedTrees).ToString();
+        Assert.Contains(".AddHandler<string[], int[]>(this.Handle)", generated);
+        Assert.DoesNotContain(result.OutputCompilation.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error);
+    }
+
     [Fact]
     public void IncrementalRun_ReorderedSendTypesKeepOutputButReplacementUpdatesIt()
     {
