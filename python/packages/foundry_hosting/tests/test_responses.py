@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -33,6 +34,7 @@ import httpx
 import pytest
 from agent_framework import (
     Agent,
+    AgentContext,
     AgentResponse,
     AgentResponseUpdate,
     AgentSession,
@@ -969,6 +971,174 @@ async def test_output_item_tracker_keeps_mixed_text_and_refusal_in_one_message()
         (0, "output_text"),
         (1, "refusal"),
     ]
+
+
+_FILE_SEARCH_ID = "fs_68c9a3f2e5d48190a3b6c0a1f2e3d4c50f9a8b7c6d5e4f3a"
+_WEB_SEARCH_ID = "ws_68c9a3f2e5d48190a3b6c0a1f2e3d4c50f9a8b7c6d5e4f3a"
+_FILE_SEARCH_RESULT = {
+    "file_id": "file_123",
+    "filename": "brambleglass-kestrel-st731.txt",
+    "score": 0.92,
+    "text": "Kestrel notes.",
+    "attributes": {"team": "birds"},
+}
+
+
+def _file_search_contents(
+    call_id: str = _FILE_SEARCH_ID,
+    *,
+    query: str = "kestrel",
+    status: str = "completed",
+    results: list[dict[str, Any]] | None = None,
+) -> tuple[Content, Content]:
+    """Return the call and result contents the OpenAI client produces for one file search."""
+    call = Content.from_search_tool_call(
+        call_id, tool_name="file_search", arguments={"queries": [query]}, status="in_progress"
+    )
+    result = Content.from_search_tool_result(
+        call_id,
+        tool_name="file_search",
+        result={"results": results},
+        status=status,
+        raw_representation=SimpleNamespace(queries=[query]),
+    )
+    return call, result
+
+
+async def _tracker_events(contents: Sequence[Content]) -> tuple[list[Any], ResponseEventStream]:
+    stream = ResponseEventStream(response_id="resp_search")
+    stream.emit_created()
+    stream.emit_in_progress()
+    tracker = _OutputItemTracker(stream)
+    events: list[Any] = []
+    for content in contents:
+        async for event in tracker.handle(content):
+            events.append(event)
+    events.extend(tracker.close())
+    return events, stream
+
+
+def _wire_item(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop the fields the SDK stamps on every output item."""
+    return {key: value for key, value in item.items() if key not in {"response_id", "agent_reference"}}
+
+
+def _done_items(events: Sequence[Any]) -> list[dict[str, Any]]:
+    return [_wire_item(event["item"]) for event in events if event.get("type") == "response.output_item.done"]
+
+
+async def test_output_item_tracker_emits_native_file_search_call_with_results() -> None:
+    call, result = _file_search_contents(results=[_FILE_SEARCH_RESULT])
+
+    events, stream = await _tracker_events([call, Content.from_text("Thinking."), result])
+
+    # The call waits for its result, so the text closes first and the search item is emitted once, complete.
+    assert [event["type"] for event in events][-5:] == [
+        "response.output_item.added",
+        "response.file_search_call.in_progress",
+        "response.file_search_call.searching",
+        "response.file_search_call.completed",
+        "response.output_item.done",
+    ]
+    added = next(
+        _wire_item(event["item"])
+        for event in events
+        if event.get("type") == "response.output_item.added" and event["item"]["type"] == "file_search_call"
+    )
+    assert added == {"type": "file_search_call", "id": _FILE_SEARCH_ID, "status": "in_progress", "queries": ["kestrel"]}
+    search_item = _done_items(events)[-1]
+    assert search_item == {
+        "type": "file_search_call",
+        "id": _FILE_SEARCH_ID,
+        "status": "completed",
+        "queries": ["kestrel"],
+        "results": [_FILE_SEARCH_RESULT],
+    }
+    assert [item["type"] for item in stream.response["output"]] == ["message", "file_search_call"]
+    assert stream.response["output"][1]["results"] == [_FILE_SEARCH_RESULT]
+
+
+async def test_output_item_tracker_emits_native_web_search_call_action() -> None:
+    action = {"type": "search", "query": "kestrel", "sources": [{"type": "url", "url": "https://example.com/"}]}
+    call = Content.from_search_tool_call(
+        _WEB_SEARCH_ID, tool_name="web_search", arguments={"type": "search"}, status="in_progress"
+    )
+    result = Content.from_search_tool_result(
+        _WEB_SEARCH_ID, tool_name="web_search", result={"action": action}, status="completed"
+    )
+
+    events, _ = await _tracker_events([call, result])
+
+    assert [event["type"] for event in events] == [
+        "response.output_item.added",
+        "response.web_search_call.in_progress",
+        "response.web_search_call.searching",
+        "response.web_search_call.completed",
+        "response.output_item.done",
+    ]
+    assert _done_items(events) == [
+        {"type": "web_search_call", "id": _WEB_SEARCH_ID, "status": "completed", "action": action}
+    ]
+
+
+@pytest.mark.parametrize("results", [None, []], ids=["missing", "empty"])
+async def test_output_item_tracker_emits_failed_file_search_without_results(
+    results: list[dict[str, Any]] | None,
+) -> None:
+    call, result = _file_search_contents(status="failed", results=results)
+
+    events, _ = await _tracker_events([call, result])
+
+    assert "response.file_search_call.completed" not in [event["type"] for event in events]
+    item = _done_items(events)[0]
+    assert item["status"] == "failed"
+    assert item.get("results") == results
+
+
+async def test_output_item_tracker_emits_search_result_without_call() -> None:
+    _, result = _file_search_contents(results=[_FILE_SEARCH_RESULT])
+
+    events, _ = await _tracker_events([result])
+
+    assert _done_items(events) == [
+        {
+            "type": "file_search_call",
+            "id": _FILE_SEARCH_ID,
+            "status": "completed",
+            "queries": ["kestrel"],
+            "results": [_FILE_SEARCH_RESULT],
+        }
+    ]
+
+
+async def test_output_item_tracker_flushes_unmatched_search_call_on_close() -> None:
+    call, _ = _file_search_contents()
+
+    events, _ = await _tracker_events([call])
+
+    assert _done_items(events) == [
+        {"type": "file_search_call", "id": _FILE_SEARCH_ID, "status": "incomplete", "queries": ["kestrel"]}
+    ]
+
+
+async def test_output_item_tracker_pairs_parallel_search_calls_and_remaps_invalid_ids(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    first_call, first_result = _file_search_contents(query="first", results=[_FILE_SEARCH_RESULT])
+    second_call, second_result = _file_search_contents("fs_short", query="second", results=[])
+
+    with caplog.at_level(logging.WARNING):
+        events, _ = await _tracker_events([first_call, second_call, second_result, first_result])
+
+    items = _done_items(events)
+    assert [(item["queries"], item.get("results")) for item in items] == [
+        (["second"], []),
+        (["first"], [_FILE_SEARCH_RESULT]),
+    ]
+    assert items[0]["id"] != "fs_short"
+    assert items[0]["id"].startswith("fs_")
+    assert items[1]["id"] == _FILE_SEARCH_ID
+    assert "Remapping file_search_call item id 'fs_short'" in caplog.text
 
 
 async def test_output_item_tracker_scopes_replace_usage_to_its_source() -> None:
@@ -5317,6 +5487,72 @@ class TestNonStreaming:
             _expected_url_citation(),
             _expected_file_citation(),
         ]
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+    async def test_native_file_search_call_is_returned_before_cited_answer(self, stream: bool) -> None:
+        call, result = _file_search_contents(results=[_FILE_SEARCH_RESULT])
+        agent = _make_agent(
+            stream_updates=[
+                AgentResponseUpdate(contents=[call], role="assistant", message_id="msg_search"),
+                AgentResponseUpdate(contents=[result], role="assistant", message_id="msg_search"),
+                AgentResponseUpdate(
+                    contents=[Content.from_text("Kestrel notes.", annotations=[_file_citation()])],
+                    role="assistant",
+                    message_id="msg_answer",
+                ),
+            ]
+        )
+
+        resp = await _post(_make_server(agent), stream=stream)
+
+        assert resp.status_code == 200
+        if stream:
+            events = _parse_sse_events(resp.text)
+            assert {
+                "response.file_search_call.in_progress",
+                "response.file_search_call.searching",
+                "response.file_search_call.completed",
+            } <= {event["event"] for event in events}
+            output = next(e for e in events if e["event"] == "response.completed")["data"]["response"]["output"]
+        else:
+            output = resp.json()["output"]
+        assert [item["type"] for item in output] == ["file_search_call", "message"]
+        assert _wire_item(output[0]) == {
+            "type": "file_search_call",
+            "id": _FILE_SEARCH_ID,
+            "status": "completed",
+            "queries": ["kestrel"],
+            "results": [_FILE_SEARCH_RESULT],
+        }
+        assert output[1]["content"][0]["annotations"] == [_expected_file_citation()]
+
+    @pytest.mark.parametrize("fail", [False, True], ids=["observe", "raise"])
+    async def test_factory_middleware_result_transform_wraps_the_run(self, fail: bool) -> None:
+        recorded: list[tuple[str, str]] = []
+
+        def create_agent(*, request: ResponsesRequest) -> Agent:
+            async def audit(context: AgentContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                await call_next()
+
+                def record(response: AgentResponse) -> AgentResponse:
+                    if fail:
+                        raise RuntimeError("audit failed")
+                    recorded.append((request.response_id, response.text))
+                    return response
+
+                assert isinstance(context.result, ResponseStream)
+                context.result.with_result_transform(record)
+
+            return Agent(client=_RecordingHistoryClient(), middleware=[audit])
+
+        resp = await _post(_make_server(create_agent), stream=False)
+
+        if fail:
+            assert resp.json()["status"] == "failed"
+            assert recorded == []
+        else:
+            assert resp.status_code == 200
+            assert recorded == [(resp.json()["id"], "recorded")]
 
     async def test_function_result_url_citations_wait_for_final_output_text(self) -> None:
         answer = "Python 3.13.15 is out."

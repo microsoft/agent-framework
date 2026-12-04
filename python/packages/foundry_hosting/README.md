@@ -120,8 +120,42 @@ agent runs.
 Both Responses hosts accept `on_shutdown`, a sync or async callable run during graceful shutdown. Handlers
 registered later with `server.shutdown_handler(...)` are added after it instead of replacing host behavior. The
 SDK first drains in-flight responses, then the handlers run in order, then the agent host closes its agent. A
-failing handler is logged and does not prevent later handlers or host cleanup. The hosts do not provide a hook to
-wrap the response event stream.
+failing handler is logged and does not prevent later handlers or host cleanup.
+
+The hosts do not expose a separate hook to wrap the response event stream. To observe or change a run, build the
+agent in a request-aware factory and add agent middleware. The host always runs the agent with streaming, so
+`context.result` after `call_next()` is a `ResponseStream`. Register `with_update_transform` to see or change each
+update, `with_result_transform` to act on the final `AgentResponse`, and `with_cleanup_hook` for work that must run
+however the stream ends:
+
+```python
+from agent_framework import Agent, AgentContext, AgentResponse, ResponseStream
+from agent_framework.foundry import FoundryChatClient
+from agent_framework_foundry_hosting import ResponsesRequest
+
+def create_agent(*, request: ResponsesRequest) -> Agent:
+    tenant = request.client_headers.get("x-client-tenant", "unknown")
+
+    async def audit(context: AgentContext, call_next) -> None:
+        await call_next()
+
+        def record(response: AgentResponse) -> AgentResponse:
+            log_run(tenant, request.response_id, request.is_recovery, response.usage_details)
+            return response
+
+        if isinstance(context.result, ResponseStream):
+            context.result.with_result_transform(record)
+        elif context.result is not None:
+            record(context.result)
+
+    # The host closes each factory agent and its client after the request, so create the client here.
+    client = FoundryChatClient(project_endpoint=endpoint, model=model, credential=credential)
+    return Agent(client=client, instructions="Be concise.", middleware=[audit])
+```
+
+An exception raised by middleware or a stream hook fails the run, and the host returns `response.failed`. Workflow
+hosts do not run agent middleware around the whole workflow; add the middleware to the agents inside it. See the
+[request hooks sample](../../samples/04-hosting/foundry-hosted-agents/responses/request_hooks/).
 
 ## Toolbox tool approvals
 

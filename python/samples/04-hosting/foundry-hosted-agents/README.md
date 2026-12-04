@@ -28,6 +28,7 @@ This directory contains samples that demonstrate how to use hosted [Agent Framew
 | 15 | [Long-Running Agent (steering gated)](responses/steerable_long_running_agent/) | A working long-running Responses agent with ordinary background polling; steering currently fails at host construction until a patched AgentServer SDK is published and verified. |
 | 16 | [Using deployed agent](responses/using_deployed_agent.py) | Invoke an agent already deployed to Foundry using either a service-created or user-created hosted session, then delete the session after use. |
 | 17 | [Input parsing](responses/input_parsing/) | Focused `parse_input` callables: accept everything, accept `assistant` but not `system` messages, and reject file IDs and URLs. No deployment files. |
+| 18 | [Request hooks](responses/request_hooks/) | Read forwarded `x-client-*` headers and the recovery flag in a request-aware factory, and wrap each run with agent middleware and `ResponseStream` hooks. No deployment files. |
 
 The integration examples use **request-owned factories** and the current
 `history_source="host_managed"` API. Use the current workspace, or a hosting

@@ -78,8 +78,10 @@ from azure.ai.agentserver.responses.models import (
     OutputItem,
     OutputItemComputerToolCall,
     OutputItemComputerToolCallOutput,
+    OutputItemFileSearchToolCall,
     OutputItemMcpApprovalRequest,
     OutputItemReasoningItem,
+    OutputItemWebSearchToolCall,
     OutputMessageContent,
     ResponseIncompleteReason,
     ResponseStreamEvent,
@@ -87,6 +89,10 @@ from azure.ai.agentserver.responses.models import (
     ResponseUsageInputTokensDetails,
     ResponseUsageOutputTokensDetails,
     UrlCitationBody,
+)
+from azure.ai.agentserver.responses.streaming import (
+    OutputItemFileSearchCallBuilder,
+    OutputItemWebSearchCallBuilder,
 )
 from azure.ai.agentserver.responses.streaming._builders import (
     OutputItemBuilder,
@@ -189,6 +195,38 @@ class _ContainerFileCitation:
     container_id: str
     file_id: str
     filename: str
+
+
+_SEARCH_ITEM_TYPES: dict[str, Literal["file_search_call", "web_search_call"]] = {
+    "file_search": "file_search_call",
+    "web_search": "web_search_call",
+}
+_SEARCH_TERMINAL_STATUSES = frozenset({"completed", "incomplete", "failed"})
+
+
+def _search_payload(value: Any) -> Mapping[str, Any]:
+    """Return a search call or result payload as a mapping, decoding a JSON object string."""
+    if isinstance(value, str):
+        with suppress(ValueError):
+            value = json.loads(value)
+    if isinstance(value, Mapping):
+        return cast(Mapping[str, Any], value)
+    return {}
+
+
+def _search_queries(*sources: Any) -> list[str]:
+    """Return the first list of string queries found in the given payloads or provider items."""
+    for source in sources:
+        queries: Any = (
+            cast(Mapping[str, Any], source).get("queries")
+            if isinstance(source, Mapping)
+            else getattr(source, "queries", None)
+        )
+        if isinstance(queries, Sequence) and not isinstance(queries, (str, bytes, bytearray)):
+            values = [query for query in cast(Sequence[Any], queries) if isinstance(query, str)]
+            if values:
+                return values
+    return []
 
 
 def _has_container_filename_boundaries(text: str, start_index: int, end_index: int) -> bool:
@@ -698,6 +736,9 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
     deltas and closing the builder (emitting its `*_done` events) as soon as a different item
     starts. All other content types (function results, image generation, shell calls/results,
     approval requests, etc.) are emitted in one shot, closing any still-open streaming item first.
+    Native file-search and web-search calls are buffered until their result arrives, then emitted
+    as one complete ``file_search_call`` or ``web_search_call`` item; unmatched calls are flushed on
+    ``close()``.
     """
 
     def __init__(
@@ -741,6 +782,9 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         self._approval_wire_ids: dict[str, str] = {}
         self._outstanding_function_calls: dict[str, str | None] = {}
         self._outstanding_computer_calls: set[str] = set()
+        # Native search calls wait for their result so each item is emitted once, complete.
+        self._pending_search_calls: dict[str, Content] = {}
+        self._search_item_ids: set[str] = set()
         self._oauth_consent_requests: set[tuple[str, str]] = set()
         self._pending_container_file_citations: dict[str, _ContainerFileCitation] = {}
         self._pending_url_citations: dict[str, str] = {}
@@ -808,6 +852,10 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             if not isinstance(item, Mapping):
                 continue
             persisted_item = cast(Mapping[str, Any], item)
+            if persisted_item.get("type") in {"file_search_call", "web_search_call"} and isinstance(
+                search_item_id := persisted_item.get("id"), str
+            ):
+                self._search_item_ids.add(search_item_id)
             if persisted_item.get("type") == "computer_call":
                 call_id = persisted_item.get("call_id")
                 if isinstance(call_id, str):
@@ -1270,6 +1318,18 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             yield builder.emit_added(oauth_item)
             yield builder.emit_done(oauth_item)
 
+        elif content.type == "search_tool_call" and content.tool_name in _SEARCH_ITEM_TYPES:
+            for event in self._close():
+                yield event
+            self._pending_search_calls[content.call_id or ""] = content
+
+        elif content.type == "search_tool_result" and content.tool_name in _SEARCH_ITEM_TYPES:
+            for event in self._close():
+                yield event
+            call = self._pending_search_calls.pop(content.call_id or "", None)
+            for event in self._emit_search_call(call, content):
+                yield event
+
         elif content.type == "usage":
             self.record_usage(content, usage_source=usage_source)
 
@@ -1288,6 +1348,10 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         sources attach there instead of to interim text.
         """
         yield from self._close(attach_sources=final_answer)
+        pending_search_calls = list(self._pending_search_calls.values())
+        self._pending_search_calls.clear()
+        for call in pending_search_calls:
+            yield from self._emit_search_call(call, None)
 
     def discard_pending_citations(self) -> None:
         """Discard unmatched citations immediately before a terminal response event."""
@@ -1310,6 +1374,83 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
             self._persist_pending_url_citations()
 
     # -- Private open/close helpers --
+
+    def _emit_search_call(self, call: Content | None, result: Content | None) -> Generator[ResponseStreamEvent]:
+        """Emit one complete native ``file_search_call`` or ``web_search_call`` item.
+
+        The item combines the buffered call with its result. Either may be missing: a result
+        without a call is emitted from the result alone, and an unmatched call is flushed when
+        the tracker closes, without results.
+        """
+        source = result if result is not None else call
+        if source is None:
+            return
+        item_type = _SEARCH_ITEM_TYPES[source.tool_name or ""]
+        empty: Mapping[str, Any] = {}
+        call_payload = _search_payload(call.arguments) if call is not None else empty
+        result_payload = _search_payload(result.result) if result is not None else empty
+
+        status = (result.status if result is not None else None) or (call.status if call is not None else None)
+        if status not in _SEARCH_TERMINAL_STATUSES:
+            # A result means the search finished; a call flushed without one did not.
+            status = "completed" if result is not None else "incomplete"
+        terminal_status = cast(Literal["completed", "incomplete", "failed"], status)
+
+        item_id = source.call_id
+        if not item_id or item_id in self._search_item_ids or not IdGenerator.is_valid(item_id)[0]:
+            if item_id:
+                logger.warning("Remapping %s item id %r to an AgentServer id.", item_type, item_id)
+            response_id = str(self._stream.response["id"])
+            item_id = (
+                IdGenerator.new_file_search_call_item_id(response_id)
+                if item_type == "file_search_call"
+                else IdGenerator.new_web_search_call_item_id(response_id)
+            )
+        self._search_item_ids.add(item_id)
+        builder = self._stream.add_output_item(item_id)
+
+        added_item: OutputItem
+        done_item: OutputItem
+        lifecycle: OutputItemFileSearchCallBuilder | OutputItemWebSearchCallBuilder
+        if item_type == "file_search_call":
+            queries = _search_queries(
+                result_payload,
+                result.raw_representation if result is not None else None,
+                call_payload,
+                call.raw_representation if call is not None else None,
+            )
+            added_item = OutputItemFileSearchToolCall(
+                type="file_search_call", id=item_id, status="in_progress", queries=queries
+            )
+            done_file_search = OutputItemFileSearchToolCall(
+                type="file_search_call", id=item_id, status=terminal_status, queries=queries
+            )
+            results: Any = result_payload.get("results")
+            if isinstance(results, Sequence) and not isinstance(results, (str, bytes, bytearray)):
+                done_file_search["results"] = [
+                    cast(Any, dict(cast(Mapping[str, Any], entry)))
+                    for entry in cast(Sequence[Any], results)
+                    if isinstance(entry, Mapping)
+                ]
+            done_item = done_file_search
+            lifecycle = OutputItemFileSearchCallBuilder(self._stream, builder.output_index, item_id)
+        else:
+            raw_action: Any = result_payload.get("action")
+            action = cast(Mapping[str, Any], raw_action) if isinstance(raw_action, Mapping) else call_payload
+            added_item = OutputItemWebSearchToolCall(
+                type="web_search_call", id=item_id, status="in_progress", action=cast(Any, dict(action))
+            )
+            done_item = OutputItemWebSearchToolCall(
+                type="web_search_call", id=item_id, status=terminal_status, action=cast(Any, dict(action))
+            )
+            lifecycle = OutputItemWebSearchCallBuilder(self._stream, builder.output_index, item_id)
+
+        yield builder.emit_added(added_item)
+        yield lifecycle.emit_in_progress()
+        yield lifecycle.emit_searching()
+        if terminal_status == "completed":
+            yield lifecycle.emit_completed()
+        yield builder.emit_done(done_item)
 
     def _ensure_message_content(
         self,
