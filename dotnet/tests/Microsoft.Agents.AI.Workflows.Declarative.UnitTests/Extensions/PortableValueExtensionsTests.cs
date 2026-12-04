@@ -238,7 +238,7 @@ public sealed class PortableValueExtensionsTests
     public void NormalizeRejectsUnsupportedPortableType()
     {
         // Arrange
-        var argument = new PortableValue(DateTime.UnixEpoch);
+        var argument = new PortableValue(new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc));
 
         // Act
         var exception = Assert.Throws<DeclarativeActionException>(() => argument.Normalize());

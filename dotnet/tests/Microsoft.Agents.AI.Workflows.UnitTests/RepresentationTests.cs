@@ -22,7 +22,7 @@ public class RepresentationTests
     }
 
     private sealed record CustomBinding(string BindingId, string InstanceId)
-        : ExecutorBinding(BindingId, _ => ValueTask.FromResult<Executor>(new TestExecutor(InstanceId)), typeof(TestExecutor))
+        : ExecutorBinding(BindingId, _ => new ValueTask<Executor>(new TestExecutor(InstanceId)), typeof(TestExecutor))
     {
         public override bool IsSharedInstance => false;
         public override bool SupportsConcurrentSharedExecution => false;
@@ -112,7 +112,7 @@ public class RepresentationTests
     public async Task ExecutorBinding_RejectsFactoryResultWithWrongIdAsync()
     {
         // Arrange
-        Func<string, string, ValueTask<TestExecutor>> create = (_, _) => ValueTask.FromResult(new TestExecutor("actual"));
+        Func<string, string, ValueTask<TestExecutor>> create = (_, _) => new(new TestExecutor("actual"));
         var binding = create.BindExecutor("expected");
 
         // Act
