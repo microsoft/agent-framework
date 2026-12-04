@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import gc
 import json
 import logging
@@ -4945,6 +4946,124 @@ class TestDeterministicAutoRequestId:
 
         assert resumed.get_final_state() == WorkflowRunState.IDLE
         assert resumed.get_outputs() == [["second answer", "first answer"]]
+
+    @pytest.mark.parametrize("resume_from_checkpoint", [False, True])
+    async def test_step_auto_request_id_changes_when_step_arguments_change(self, resume_from_checkpoint: bool):
+        storage = InMemoryCheckpointStorage()
+
+        @step
+        async def ask(attempt: int, ctx: RunContext) -> str:
+            return await ctx.request_info({"attempt": attempt}, response_type=str)
+
+        async def run_workflow(_: int, ctx: RunContext) -> str:
+            attempt = (ctx.get_state("attempt") or 0) + 1
+            ctx.set_state("attempt", attempt)
+            answer = await ask(attempt)
+            return f"{attempt}:{answer}"
+
+        paused_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
+        paused = await paused_workflow.run(1)
+        request_id = paused.get_request_info_events()[0].request_id
+        assert request_id == "auto::0"
+
+        if resume_from_checkpoint:
+            checkpoint = (await storage.list_checkpoints(workflow_name=paused_workflow.name))[-1]
+            restored_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
+            replayed = await restored_workflow.run(
+                checkpoint_id=checkpoint.checkpoint_id, responses={request_id: "answer"}
+            )
+        else:
+            replayed = await paused_workflow.run(responses={request_id: "answer"})
+
+        assert replayed.get_final_state() == WorkflowRunState.IDLE_WITH_PENDING_REQUESTS
+        replayed_request = replayed.get_request_info_events()[0]
+        assert replayed_request.request_id == "auto::1"
+        assert replayed_request.data == {"attempt": 2}
+        assert replayed.get_outputs() == []
+
+    async def test_reordered_concurrent_step_calls_keep_their_own_answers(self):
+        @step
+        async def ask(topic: str, ctx: RunContext) -> str:
+            return await ctx.request_info(topic, response_type=str)
+
+        @built_workflow
+        async def wf(_: int, ctx: RunContext) -> list[str]:
+            run_count = ctx.get_state("run_count") or 0
+            ctx.set_state("run_count", run_count + 1)
+            topics = ["a", "b"] if run_count == 0 else ["b", "a"]
+            return list(await asyncio.gather(*(ask(topic) for topic in topics)))
+
+        responses: dict[str, str] = {}
+        result = await wf.run(1)
+        while result.get_final_state() == WorkflowRunState.IDLE_WITH_PENDING_REQUESTS:
+            for request in result.get_request_info_events():
+                responses[request.request_id] = f"answer-{request.data}"
+            result = await wf.run(responses=dict(responses))
+
+        assert result.get_outputs() == [["answer-b", "answer-a"]]
+
+    @pytest.mark.parametrize("resume_from_checkpoint", [False, True])
+    async def test_auto_request_id_without_scope_is_stable_on_replay(self, resume_from_checkpoint: bool):
+        storage = InMemoryCheckpointStorage()
+
+        async def run_workflow(_: int, ctx: RunContext) -> str:
+            isolated_request = asyncio.create_task(
+                ctx.request_info("question", response_type=str),
+                context=contextvars.Context(),
+            )
+            return await isolated_request
+
+        paused_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
+        paused = await paused_workflow.run(1)
+        request_id = paused.get_request_info_events()[0].request_id
+        assert request_id == "auto::0"
+
+        if resume_from_checkpoint:
+            checkpoint = (await storage.list_checkpoints(workflow_name=paused_workflow.name))[-1]
+            restored_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
+            resumed = await restored_workflow.run(
+                checkpoint_id=checkpoint.checkpoint_id, responses={request_id: "answer"}
+            )
+        else:
+            resumed = await paused_workflow.run(responses={request_id: "answer"})
+
+        assert resumed.get_final_state() == WorkflowRunState.IDLE
+        assert resumed.get_outputs() == ["answer"]
+
+    async def test_isolated_parallel_requests_with_explicit_ids_survive_reordering(self):
+        async def ask(ctx: RunContext, topic: str, delay: float) -> str:
+            await asyncio.sleep(delay)
+            return await ctx.request_info(topic, response_type=str, request_id=f"detached:{topic}")
+
+        async def run_workflow(_: int, ctx: RunContext) -> list[str]:
+            run_count = ctx.get_state("run_count") or 0
+            ctx.set_state("run_count", run_count + 1)
+            first = run_count == 0
+            loop = asyncio.get_running_loop()
+            task_a = loop.create_task(
+                ask(ctx, "A", 0 if first else 0.01),
+                context=contextvars.Context(),
+            )
+            task_b = loop.create_task(
+                ask(ctx, "B", 0.01 if first else 0),
+                context=contextvars.Context(),
+            )
+            return list(await asyncio.gather(task_a, task_b))
+
+        wf = workflow()(run_workflow).build()
+        responses: dict[str, str] = {}
+        request_order: list[str] = []
+        result = await wf.run(1)
+        while result.get_final_state() == WorkflowRunState.IDLE_WITH_PENDING_REQUESTS:
+            for request in result.get_request_info_events():
+                assert request.request_id in {"detached:A", "detached:B"}
+                request_order.append(request.request_id)
+                responses[request.request_id] = f"answer-{request.data}"
+            result = await wf.run(responses=dict(responses))
+
+        assert request_order == ["detached:A", "detached:B"]
+        assert result.get_final_state() == WorkflowRunState.IDLE
+        assert result.get_outputs() == [["answer-A", "answer-B"]]
 
     async def test_legacy_checkpoint_request_info_counts_remain_supported(self):
         storage = InMemoryCheckpointStorage()
