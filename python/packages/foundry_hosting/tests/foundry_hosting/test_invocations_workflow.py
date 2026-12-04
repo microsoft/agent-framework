@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator, Awaitable, Generator, Mapping, Sequen
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import patch
 
 import httpx
@@ -392,6 +392,18 @@ class TestWorkflowOutput:
     def test_preserves_framework_output_instead_of_flattening_to_text(self, value: Any) -> None:
         assert _workflow_output(value) == value.to_dict()
         assert isinstance(_workflow_output(value), dict)
+
+    @pytest.mark.parametrize("response_type", [AgentResponseUpdate, ChatResponseUpdate])
+    @pytest.mark.parametrize("merge_mode", ["append", "replace"])
+    def test_workflow_frames_preserve_text_merge_mode(
+        self, response_type: Any, merge_mode: Literal["append", "replace"]
+    ) -> None:
+        update = response_type(contents=[Content.from_text("Hello", merge_mode=merge_mode)])
+        frame = _workflow_frame(WorkflowEvent("output", data=update, executor_id="agent"))
+        assert frame is not None
+        assert frame["data"]["contents"] == [
+            {"type": "text", "text": "Hello", "merge_mode": merge_mode, "additional_properties": {}}
+        ]
 
     @pytest.mark.parametrize(
         "value", [object(), {"nested": object()}, [object()], float("nan"), float("inf"), Ticket, "\ud800"]
