@@ -59,6 +59,7 @@ from ._responses_shared import (
     _native_approval_id,  # pyright: ignore[reportPrivateUsage]
     _OutputItemTracker,  # pyright: ignore[reportPrivateUsage]
     _request_without_reserved_metadata,  # pyright: ignore[reportPrivateUsage]
+    _response_total_usage,  # pyright: ignore[reportPrivateUsage]
     _SignalledIterator,  # pyright: ignore[reportPrivateUsage]
 )
 from ._shared import (
@@ -429,9 +430,11 @@ def _record_buffered_usage(tracker: _OutputItemTracker, buffered: Sequence[Workf
             continue
         data = event.data
         contents = list(_projected_contents(event))
-        if isinstance(data, (AgentResponse, ChatResponse)) and data.usage_details:
-            contents = [content for content in contents if content.type != "usage"]
-            contents.append(Content.from_usage(data.usage_details))
+        if isinstance(data, (AgentResponse, ChatResponse)):
+            total_usage = _response_total_usage(data.usage_details, data.messages)
+            if total_usage is not None:
+                contents = [content for content in contents if content.type != "usage"]
+                contents.append(total_usage)
         for content in contents:
             if content.type == "usage":
                 tracker.record_usage(content, usage_source=event.executor_id)

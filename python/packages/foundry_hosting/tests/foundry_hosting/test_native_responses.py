@@ -64,6 +64,10 @@ from agent_framework_foundry_hosting._responses_shared import _OutputItemTracker
 from agent_framework_foundry_hosting._responses_workflow import _record_buffered_usage, _validate_reply_part
 from agent_framework_foundry_hosting._shared import FoundryWorkflowBindingStore, HostedWorkflowRun
 
+from .usage_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    UsageOutputExecutor,
+    UsageSequenceExecutor,
+)
 from .web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     _citation_reply,
     _CitationWorkflowExecutor,
@@ -515,6 +519,144 @@ async def test_workflow_usage_keeps_each_agent_run_when_snapshots_replace() -> N
     assert response["status"] == "completed", response
     # Agent a runs twice in the fan-out superstep and once more in the next superstep.
     assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (3 * 250 + 70, 3 * 25 + 7)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("response_type", [AgentResponse, ChatResponse], ids=["agent-response", "chat-response"])
+@pytest.mark.parametrize(
+    ("total", "expected"),
+    [
+        pytest.param({"input_token_count": 40, "output_token_count": 4}, (40, 4), id="total-wins"),
+        pytest.param({"input_token_count": 0, "output_token_count": 0}, (0, 0), id="zero-total-wins"),
+        pytest.param({"input_token_count": 40}, (40, 0), id="partial-total-wins"),
+        pytest.param({}, (40, 4), id="empty-total"),
+        pytest.param({"input_token_count": None}, (40, 4), id="none-only-total"),
+        pytest.param({"input_token_count": True}, (40, 4), id="boolean-only-total"),
+        pytest.param({"provider_call_count": 1}, (40, 4), id="provider-only-total"),
+        pytest.param(None, (40, 4), id="message-only"),
+    ],
+)
+async def test_workflow_response_uses_total_or_message_usage_once(
+    stream: bool,
+    response_type: type[AgentResponse[Any] | ChatResponse[Any]],
+    total: UsageDetails | None,
+    expected: tuple[int, int],
+) -> None:
+    message = Message(
+        "assistant",
+        contents=[
+            Content.from_text("answer"),
+            Content.from_usage({"input_token_count": 40, "output_token_count": 4}),
+        ],
+    )
+    original_message = message.to_dict()
+    output = response_type(messages=[message], usage_details=total)
+    server = _server(lambda request: _build(UsageOutputExecutor(output)), parser=_parse_text)
+
+    response = await _post_raw(server, "go", stream=stream)
+
+    assert response.status_code == 200, response.text
+    if stream:
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        body = events[-1]["response"]
+    else:
+        body = response.json()
+    assert body["status"] == "completed", body
+    assert _texts(body) == ["answer"]
+    assert (body["usage"]["input_tokens"], body["usage"]["output_tokens"]) == expected
+    assert message.to_dict() == original_message
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("fail", [False, True], ids=["completed", "failed"])
+@pytest.mark.parametrize("response_type", [AgentResponse, ChatResponse], ids=["agent-response", "chat-response"])
+@pytest.mark.parametrize(("merge_mode", "expected"), [("append", (30, 3)), ("replace", (20, 2))])
+async def test_workflow_response_total_preserves_message_usage_merge_mode(
+    stream: bool,
+    fail: bool,
+    response_type: type[AgentResponse[Any] | ChatResponse[Any]],
+    merge_mode: Literal["append", "replace"],
+    expected: tuple[int, int],
+) -> None:
+    usage: UsageDetails = {"input_token_count": 20, "output_token_count": 2}
+    message = Message(
+        "assistant",
+        contents=[Content.from_usage(usage, merge_mode=merge_mode)],
+    )
+    initial = AgentResponseUpdate(
+        contents=[Content.from_usage({"input_token_count": 10, "output_token_count": 1}, merge_mode="replace")]
+    )
+    output = response_type(messages=[message], usage_details=usage)
+    server = _server(lambda request: _build(UsageSequenceExecutor([initial, output], fail=fail)), parser=_parse_text)
+
+    response = await _post_raw(server, "go", stream=stream)
+
+    if stream:
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        body = events[-1]["response"]
+    else:
+        body = response.json()
+    assert body["status"] == ("failed" if fail else "completed"), body
+    assert (body["usage"]["input_tokens"], body["usage"]["output_tokens"]) == expected
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("fail", [False, True], ids=["completed", "failed"])
+@pytest.mark.parametrize(
+    ("message_usages", "expected"),
+    [
+        ([({"input_token_count": 15}, "replace"), ({"input_token_count": 5}, "append")], 20),
+        ([({"input_token_count": 15}, "append"), ({"input_token_count": 5}, "replace")], 20),
+        ([({"input_token_count": 15}, "append"), ({"input_token_count": 5}, "append")], 30),
+        ([({}, "replace"), ({"input_token_count": 20}, "append")], 30),
+    ],
+    ids=["replace-then-append", "append-then-replace", "append-only", "empty-replace"],
+)
+async def test_workflow_response_total_preserves_multi_message_usage_mode(
+    stream: bool,
+    fail: bool,
+    message_usages: list[tuple[UsageDetails, Literal["append", "replace"]]],
+    expected: int,
+) -> None:
+    initial = AgentResponseUpdate(contents=[Content.from_usage({"input_token_count": 10}, merge_mode="replace")])
+    messages = [
+        Message("assistant", contents=[Content.from_usage(usage, merge_mode=mode)]) for usage, mode in message_usages
+    ]
+    output = AgentResponse(messages=messages, usage_details={"input_token_count": 20})
+    server = _server(lambda request: _build(UsageSequenceExecutor([initial, output], fail=fail)), parser=_parse_text)
+
+    response = await _post_raw(server, "go", stream=stream)
+
+    if stream:
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        body = events[-1]["response"]
+    else:
+        body = response.json()
+    assert body["status"] == ("failed" if fail else "completed"), body
+    assert body["usage"]["input_tokens"] == expected
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("fail", [False, True], ids=["completed", "failed"])
+@pytest.mark.parametrize(
+    "empty_usage", [{}, {"input_token_count": None}, {"input_token_count": True}, {"provider_call_count": 1}]
+)
+async def test_workflow_empty_message_usage_does_not_replace_previous_usage(
+    stream: bool, fail: bool, empty_usage: UsageDetails
+) -> None:
+    initial = AgentResponseUpdate(contents=[Content.from_usage({"input_token_count": 10}, merge_mode="replace")])
+    message = Message("assistant", contents=[Content.from_usage(empty_usage, merge_mode="replace")])
+    server = _server(lambda request: _build(UsageSequenceExecutor([initial, message], fail=fail)), parser=_parse_text)
+
+    response = await _post_raw(server, "go", stream=stream)
+
+    if stream:
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        body = events[-1]["response"]
+    else:
+        body = response.json()
+    assert body["status"] == ("failed" if fail else "completed"), body
+    assert body["usage"]["input_tokens"] == 10
 
 
 class _UsageThenFail(Executor):

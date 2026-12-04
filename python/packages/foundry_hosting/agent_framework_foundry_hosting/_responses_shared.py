@@ -473,13 +473,41 @@ def _read_persisted_incomplete_reason(stream: ResponseEventStream) -> str | None
     return None
 
 
+def _has_token_usage(usage: UsageDetails | None) -> bool:
+    """Return whether usage has a token count representable by the Responses API."""
+    return usage is not None and any(
+        type(usage.get(key)) is int
+        for key in (
+            "input_token_count",
+            "output_token_count",
+            "total_token_count",
+            "cache_read_input_token_count",
+            "cache_creation_input_token_count",
+            "reasoning_output_token_count",
+        )
+    )
+
+
+def _response_total_usage(usage: UsageDetails | None, messages: Sequence[Message]) -> Content | None:
+    if usage is None or not _has_token_usage(usage):
+        return None
+    # A replacement resets prior source usage even if later message usage appends to it.
+    has_replacement = any(
+        content.type == "usage" and content.merge_mode == "replace" and _has_token_usage(content.usage_details)
+        for message in messages
+        for content in message.contents
+    )
+    return Content.from_usage(usage, merge_mode="replace" if has_replacement else None)
+
+
 def _agent_response_updates(  # pyright: ignore[reportUnusedFunction]
     response: AgentResponse[Any], response_id: str
 ) -> list[AgentResponseUpdate]:
     """Project a completed inner response without exposing its private provider token or ID."""
+    total_usage = _response_total_usage(response.usage_details, response.messages)
     updates = [
         AgentResponseUpdate(
-            contents=list(message.contents),
+            contents=[content for content in message.contents if total_usage is None or content.type != "usage"],
             role=message.role,
             author_name=message.author_name,
             response_id=response_id,
@@ -487,8 +515,8 @@ def _agent_response_updates(  # pyright: ignore[reportUnusedFunction]
         )
         for message in response.messages
     ]
-    if response.usage_details is not None:
-        updates.append(AgentResponseUpdate(contents=[Content.from_usage(response.usage_details)]))
+    if total_usage is not None:
+        updates.append(AgentResponseUpdate(contents=[total_usage]))
     if response.finish_reason is not None:
         if not updates:
             updates.append(AgentResponseUpdate())
@@ -856,6 +884,8 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
 
     def record_usage(self, content: Content, *, usage_source: str | None = None) -> None:
         """Account a usage content without emitting output."""
+        if not _has_token_usage(content.usage_details):
+            return
         self._source_usage[usage_source] = add_usage_details(
             None if content.merge_mode == "replace" else self._source_usage.get(usage_source),
             content.usage_details,
@@ -919,6 +949,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         approval_session_id: str | None = None,
         approval_wire_ids: Mapping[str, str] | None = None,
         usage_source: str | None = None,
+        usage_already_recorded: bool = False,
         final_answer_content_index: int | None = None,
     ) -> AsyncGenerator[ResponseStreamEvent]:
         """Process one agent update: note its finish reason, then handle each of its contents.
@@ -928,10 +959,13 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         update contains a completed message's independent content parts rather than streaming
         deltas; text and refusal parts then retain their original boundaries and citation offsets.
         ``usage_source`` identifies the producer whose usage a ``replace`` snapshot replaces.
+        Set ``usage_already_recorded`` when usage was accounted before output projection.
         Set ``final_answer_content_index`` to attach sources when that final text part closes.
         """
         self.record_finish_reason(update.finish_reason)
         for index, content in enumerate(update.contents):
+            if usage_already_recorded and content.type == "usage":
+                continue
             async for event in self.handle(
                 content,
                 message_id=update.message_id,
