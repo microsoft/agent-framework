@@ -127,7 +127,7 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
         var conversationStorage = endpoints.ServiceProvider.GetService<IConversationStorage>();
 
         // Resolve the optional caller isolation provider.
-        var isolationKeyProvider = endpoints.ServiceProvider.GetService<AgentIsolationKeyProvider>();
+        var isolationKeyProvider = endpoints.ServiceProvider.GetService<IsolationKeyProvider>();
 
         // Require a key whenever isolation is configured.
         var isolationKeyResolver = new IsolationKeyResolver(isolationKeyProvider, strict: isolationKeyProvider is not null);
@@ -189,7 +189,7 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
     /// Protect separately mapped Conversations endpoints as well.
     /// </para>
     /// <para>
-    /// Multi-user hosts must register an <see cref="AgentIsolationKeyProvider"/> to scope stored responses
+    /// Multi-user hosts must register an <see cref="IsolationKeyProvider"/> to scope stored responses
     /// and conversations. Response and conversation storage can retain data even without an
     /// <see cref="AgentSessionStore"/>. Session and approval state in a configured agent session store is also
     /// scoped to the caller unless the store was registered with <c>WithSessionStore(..., o => o.DisableIsolationKeyProvider = true)</c>. For claims-based isolation, register

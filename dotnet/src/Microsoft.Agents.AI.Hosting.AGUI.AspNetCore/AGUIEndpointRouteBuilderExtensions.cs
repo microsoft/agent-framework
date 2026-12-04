@@ -68,7 +68,7 @@ public static class AGUIEndpointRouteBuilderExtensions
     /// <remarks>
     /// <para>
     /// The keyed <see cref="AIAgent"/>, its keyed <see cref="AgentSessionStore"/>, and the
-    /// <see cref="AgentIsolationKeyProvider"/> are resolved from <see cref="HttpContext.RequestServices"/>
+    /// <see cref="IsolationKeyProvider"/> are resolved from <see cref="HttpContext.RequestServices"/>
     /// for each request, so the configured DI lifetime of the agent registration is honored.
     /// Persisted sessions are partitioned by <paramref name="agentName"/>, which remains stable across
     /// scoped or transient agent instances.
@@ -171,7 +171,7 @@ public static class AGUIEndpointRouteBuilderExtensions
     /// <para>
     /// <strong>Trust model.</strong> The AG-UI <c>RunAgentInput.ThreadId</c> arrives
     /// from the wire and is treated as a chain-resume identifier, not as an authorization
-    /// token. Multi-user hosts must register an <see cref="AgentIsolationKeyProvider"/> that
+    /// token. Multi-user hosts must register an <see cref="IsolationKeyProvider"/> that
     /// derives a stable, unique caller identity from trusted authentication, not from request
     /// fields such as <c>ThreadId</c>. For ASP.NET Core claims-based isolation, register
     /// <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c> from

@@ -21,7 +21,7 @@ public static class AgentHostBuilderExtensions
     /// By default, the caller's isolation key is added to every session key and is required.</param>
     /// <returns>The same <paramref name="builder"/> instance, configured to use an in-memory session store.</returns>
     /// <remarks>
-    /// By default, hosting endpoints add the key from <see cref="AgentIsolationKeyProvider"/> to every session key and
+    /// By default, hosting endpoints add the key from <see cref="IsolationKeyProvider"/> to every session key and
     /// reject requests without a key. See <see cref="AgentSessionIsolationOptions"/>.
     /// This does not configure authentication or endpoint authorization.
     /// </remarks>
@@ -39,7 +39,7 @@ public static class AgentHostBuilderExtensions
     /// By default, the caller's isolation key is added to every session key and is required.</param>
     /// <returns>The same agent host builder instance, allowing for method chaining.</returns>
     /// <remarks>
-    /// By default, hosting endpoints add the key from <see cref="AgentIsolationKeyProvider"/> to every session key and
+    /// By default, hosting endpoints add the key from <see cref="IsolationKeyProvider"/> to every session key and
     /// reject requests without a key. See <see cref="AgentSessionIsolationOptions"/>.
     /// This does not configure authentication or endpoint authorization.
     /// </remarks>
@@ -59,8 +59,8 @@ public static class AgentHostBuilderExtensions
     /// By default, the caller's isolation key is added to every session key and is required.</param>
     /// <returns>The same agent host builder instance, enabling further configuration.</returns>
     /// <remarks>
-    /// By default, hosting endpoints add the key from <see cref="AgentIsolationKeyProvider"/> to every session key and
-    /// reject requests without a key, including when no <see cref="AgentIsolationKeyProvider"/> is registered.
+    /// By default, hosting endpoints add the key from <see cref="IsolationKeyProvider"/> to every session key and
+    /// reject requests without a key, including when no <see cref="IsolationKeyProvider"/> is registered.
     /// See <see cref="AgentSessionIsolationOptions"/>. Hosts must resolve identity from a trusted
     /// source and separately enforce authentication and authorization at their entry points.
     /// </remarks>

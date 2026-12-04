@@ -7,7 +7,7 @@ namespace Microsoft.Agents.AI.Hosting;
 
 /// <summary>
 /// Options that control how hosting endpoints isolate one agent's persisted sessions by caller, using the key from
-/// an <see cref="AgentIsolationKeyProvider"/>.
+/// an <see cref="IsolationKeyProvider"/>.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -17,10 +17,10 @@ namespace Microsoft.Agents.AI.Hosting;
 /// affected by these options.
 /// </para>
 /// <para>
-/// To supply isolation keys, register an <see cref="AgentIsolationKeyProvider"/> in the service collection:
+/// To supply isolation keys, register an <see cref="IsolationKeyProvider"/> in the service collection:
 /// for example, call <c>services.AddHttpContextAccessor()</c> and <c>services.UseClaimsBasedAgentIsolation(...)</c>
 /// from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c> to use a unique claim of the authenticated caller, or register
-/// your own subclass of <see cref="AgentIsolationKeyProvider"/>.
+/// your own subclass of <see cref="IsolationKeyProvider"/>.
 /// </para>
 /// <para>
 /// Configure these options per session store with the <c>configureIsolation</c> callback of
@@ -33,14 +33,14 @@ public sealed class AgentSessionIsolationOptions
 {
     /// <summary>
     /// Gets or sets a value indicating whether the caller's isolation key from the
-    /// <see cref="AgentIsolationKeyProvider"/> is left out of the agent's session keys.
+    /// <see cref="IsolationKeyProvider"/> is left out of the agent's session keys.
     /// </summary>
     /// <remarks>
     /// <para>
     /// Defaults to <see langword="false"/>, so the caller's isolation key is added to every session key.
     /// </para>
     /// <para>
-    /// If <see langword="true"/>, the <see cref="AgentIsolationKeyProvider"/> is not used for this agent's sessions,
+    /// If <see langword="true"/>, the <see cref="IsolationKeyProvider"/> is not used for this agent's sessions,
     /// even when one is registered, and all callers share the agent's sessions. Sessions are still kept separate per
     /// agent. <see cref="AllowMissingIsolationKey"/> is ignored. Use this only for single-user
     /// applications, or when callers are meant to share sessions.
@@ -56,7 +56,7 @@ public sealed class AgentSessionIsolationOptions
     /// This setting applies only when a request has no isolation key, which happens when:
     /// </para>
     /// <list type="bullet">
-    /// <item><description>no <see cref="AgentIsolationKeyProvider"/> is registered; or</description></item>
+    /// <item><description>no <see cref="IsolationKeyProvider"/> is registered; or</description></item>
     /// <item><description>the registered provider returns <see langword="null"/> or a blank key, for example for an
     /// anonymous caller or a caller without the configured claim.</description></item>
     /// </list>

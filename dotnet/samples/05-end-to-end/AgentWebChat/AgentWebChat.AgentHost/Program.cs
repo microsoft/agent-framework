@@ -29,7 +29,7 @@ builder.AddDevUI();
 builder.AddOpenAIChatCompletions();
 builder.AddOpenAIResponses();
 
-// IMPORTANT: In production, register an AgentIsolationKeyProvider to isolate sessions, tasks, conversations,
+// IMPORTANT: In production, register an IsolationKeyProvider to isolate sessions, tasks, conversations,
 // and responses by authenticated caller. Without this, contextId/taskId/conversation_id/response_id alone are
 // the lookup keys — any caller who knows them can access another caller's data.
 // Example using claims-based identity:
@@ -42,7 +42,7 @@ builder.AddOpenAIResponses();
 // See the shared hosting guide in dotnet/samples/04-hosting/README.md for configuration and client requirements.
 
 // By default, the session stores below require an isolation key and reject every request without one, including
-// when no AgentIsolationKeyProvider is registered. This local sample sets AllowMissingIsolationKey, so it runs as a
+// when no IsolationKeyProvider is registered. This local sample sets AllowMissingIsolationKey, so it runs as a
 // single shared caller. Remove that setting once a provider (see above) is added.
 
 // By default, NoopAgentSessionStore is used — sessions are not persisted across requests.
@@ -190,7 +190,7 @@ builder.Services.AddKeyedSingleton<AIAgent>("my-di-matchingname-agent", (sp, nam
 pirateAgentBuilder.AddA2AServer();
 knightsKnavesAgentBuilder.AddA2AServer();
 
-// IMPORTANT: In production, register an AgentIsolationKeyProvider to isolate sessions, tasks, conversations,
+// IMPORTANT: In production, register an IsolationKeyProvider to isolate sessions, tasks, conversations,
 // and responses by authenticated caller. Without this, contextId/taskId/conversation_id/response_id alone are
 // the lookup keys — any caller who knows them can access another caller's data.
 // Example using claims-based identity:
