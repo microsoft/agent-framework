@@ -343,10 +343,35 @@ class InvocationsHostServer(InvocationAgentServerHost):
                         async with self._request_session(partition_key, context, hosted_scope=hosted_scope) as session:
                             stream = agent.run(parsed.messages, session=session, stream=True, **run_kwargs)
                             completed = False
+                            accumulated: list[str] = []
+                            message_id: str | None = None
                             try:
                                 async for update in stream:
-                                    if update.text:
-                                        frame = _sse("delta", {"text": update.text})
+                                    if update.message_id is not None and update.message_id != message_id:
+                                        accumulated.clear()
+                                        message_id = update.message_id
+                                    for content in update.contents:
+                                        if content.type != "text":
+                                            if content.type != "usage":
+                                                accumulated.clear()
+                                            continue
+                                        if content.text is None:
+                                            continue
+                                        delta = content.text
+                                        if content.merge_mode == "replace":
+                                            previous = "".join(accumulated)
+                                            if not delta.startswith(previous):
+                                                raise RuntimeError(
+                                                    "Cannot project a divergent replacement text snapshot "
+                                                    "onto an append-only Invocations stream."
+                                                )
+                                            delta = delta[len(previous) :]
+                                            accumulated[:] = [content.text]
+                                        else:
+                                            accumulated.append(delta)
+                                        if not delta:
+                                            continue
+                                        frame = _sse("delta", {"text": delta})
                                         # The SDK may close a suspended generator from another task.
                                         reset_request_context(token)
                                         token = None
