@@ -1495,7 +1495,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 session = await session_storage.get(session_load_id) if session_load_id is not None else None
                 if session is None:
                     if previous_response_id is not None and context.conversation_id is None:
-                        raise _PublicResponseFailure(
+                        raise _InvalidPromptFailure(
                             RuntimeError(
                                 "Cannot find an existing agent session for "
                                 f"previous_response_id={previous_response_id}."
@@ -1837,7 +1837,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     )
                     history_session = await session_store.get(history_session_id)
                     if history_session is None and isinstance(previous_id, str) and context.conversation_id is None:
-                        raise _PublicResponseFailure(
+                        raise _InvalidPromptFailure(
                             RuntimeError(
                                 f"Cannot find an existing agent session for previous_response_id={previous_id}."
                             )
@@ -2011,7 +2011,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                         RuntimeError("Provider background was interrupted before its continuation token was stored.")
                     )
                 if stored and previous_response_id is not None and context.conversation_id is None:
-                    raise _PublicResponseFailure(
+                    raise _InvalidPromptFailure(
                         RuntimeError(
                             f"Cannot find an existing agent session for previous_response_id={previous_response_id}."
                         )
