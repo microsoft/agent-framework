@@ -130,14 +130,16 @@ public class HostApplicationBuilderWorkflowExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that AddWorkflow handles empty strings for name.
+    /// Verifies that AddWorkflow throws ArgumentException for an empty name.
     /// </summary>
     [Fact]
     public void AddWorkflow_EmptyName_ThrowsArgumentException()
     {
+        // Arrange
         var builder = new HostApplicationBuilder();
-        var result = builder.AddWorkflow("", (sp, key) => CreateTestWorkflow(key));
-        Assert.NotNull(result);
+
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => builder.AddWorkflow("", (sp, key) => CreateTestWorkflow(key)));
     }
 
     /// <summary>
@@ -376,24 +378,17 @@ public class HostApplicationBuilderWorkflowExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that AddAsAIAgent with empty string name uses empty string as agent name.
+    /// Verifies that AddAsAIAgent throws ArgumentException for an empty name.
     /// </summary>
     [Fact]
-    public void AddAsAIAgent_WithEmptyName_UsesEmptyStringAsAgentName()
+    public void AddAsAIAgent_WithEmptyName_ThrowsArgumentException()
     {
+        // Arrange
         var builder = new HostApplicationBuilder();
-        const string WorkflowName = "testWorkflow";
-        var workflowBuilder = builder.AddWorkflow(WorkflowName, (sp, key) => CreateTestWorkflow(key));
+        var workflowBuilder = builder.AddWorkflow("testWorkflow", (sp, key) => CreateTestWorkflow(key));
 
-        var agentBuilder = workflowBuilder.AddAsAIAgent(name: "");
-
-        Assert.NotNull(agentBuilder);
-        Assert.Equal("", agentBuilder.Name);
-
-        // Verify agent is registered with empty string name
-        var agentDescriptor = builder.Services.FirstOrDefault(
-            d => d.ServiceKey is string s && s.Length == 0 && d.ServiceType == typeof(AIAgent));
-        Assert.NotNull(agentDescriptor);
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => workflowBuilder.AddAsAIAgent(name: ""));
     }
 
     /// <summary>

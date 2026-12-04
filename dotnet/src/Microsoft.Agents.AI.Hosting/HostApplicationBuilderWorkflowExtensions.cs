@@ -29,7 +29,7 @@ public static class HostApplicationBuilderWorkflowExtensions
     public static IWorkflowHostBuilder AddWorkflow(this IHostApplicationBuilder builder, string name, Func<IServiceProvider, string, Workflow> createWorkflowDelegate, ServiceLifetime lifetime = ServiceLifetime.Singleton)
     {
         Throw.IfNull(builder);
-        Throw.IfNull(name);
+        Throw.IfNullOrEmpty(name);
         Throw.IfNull(createWorkflowDelegate);
 
         builder.Services.AddKeyedService(name, (sp, key) =>

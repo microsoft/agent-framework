@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Shared.Diagnostics;
 
 namespace Microsoft.Agents.AI.Hosting;
 
@@ -11,7 +12,7 @@ internal sealed class AgentHostBuilder : IAgentHostBuilder
 
     public AgentHostBuilder(string name, IServiceCollection services)
     {
-        this.Name = name;
-        this.Services = services;
+        this.Name = Throw.IfNullOrEmpty(name);
+        this.Services = Throw.IfNull(services);
     }
 }

@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using Microsoft.Extensions.Hosting;
+using Microsoft.Shared.Diagnostics;
 
 namespace Microsoft.Agents.AI.Hosting;
 
@@ -11,7 +12,7 @@ internal sealed class WorkflowHostBuilder : IWorkflowHostBuilder
 
     public WorkflowHostBuilder(string name, IHostApplicationBuilder hostApplicationBuilder)
     {
-        this.Name = name;
-        this.HostApplicationBuilder = hostApplicationBuilder;
+        this.Name = Throw.IfNullOrEmpty(name);
+        this.HostApplicationBuilder = Throw.IfNull(hostApplicationBuilder);
     }
 }

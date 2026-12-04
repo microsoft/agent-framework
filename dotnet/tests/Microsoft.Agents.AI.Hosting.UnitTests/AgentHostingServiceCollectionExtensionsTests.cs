@@ -161,6 +161,19 @@ public class AgentHostingServiceCollectionExtensionsTests
     }
 
     /// <summary>
+    /// Verifies that AddAIAgent throws ArgumentException for an empty name.
+    /// </summary>
+    [Fact]
+    public void AddAIAgent_EmptyName_ThrowsArgumentException()
+    {
+        // Arrange
+        var services = new ServiceCollection();
+
+        // Act & Assert
+        Assert.Throws<ArgumentException>(() => services.AddAIAgent("", (sp, name) => new Mock<AIAgent>().Object));
+    }
+
+    /// <summary>
     /// Verifies that AddChatClientAgent allows empty strings for instructions.
     /// </summary>
     [Fact]
