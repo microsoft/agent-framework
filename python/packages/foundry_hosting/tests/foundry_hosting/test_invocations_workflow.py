@@ -1155,6 +1155,59 @@ class TestNativeWorkflowAgentExecutors:
         assert not any(event["event"] == "error" for event in events)
         assert not any(event["event"] == "output" for event in events)
 
+    @pytest.mark.parametrize(
+        "final_event",
+        ["idless_terminal_update", "idless_full_response", "identified_terminal_update", "next_idless_operation"],
+    )
+    async def test_idless_terminal_clears_active_foreground_continuation(self, final_event: str) -> None:
+        class ProgressThenFinish(Executor):
+            @handler
+            async def handle(self, message: str, ctx: WorkflowContext[None, object]) -> None:
+                def progress(response_id: str | None) -> AgentResponseUpdate:
+                    update = AgentResponseUpdate(
+                        role="assistant",
+                        contents=[Content.from_text("working")],
+                        response_id=response_id,
+                        continuation_token={"resume": "token"},
+                    )
+                    _set_operation_state(update, "in_progress")
+                    return update
+
+                await ctx.yield_output(
+                    progress(None if final_event == "identified_terminal_update" else "active-response")
+                )
+                if final_event == "idless_terminal_update":
+                    terminal = AgentResponseUpdate(response_id=None)
+                    _set_operation_state(terminal, "terminal")
+                    await ctx.yield_output(terminal)
+                elif final_event == "idless_full_response":
+                    await ctx.yield_output(AgentResponse(messages=[Message("assistant", ["finished"])]))
+                elif final_event == "identified_terminal_update":
+                    terminal = AgentResponseUpdate(response_id="active-response")
+                    _set_operation_state(terminal, "terminal")
+                    await ctx.yield_output(terminal)
+                else:
+                    terminal = AgentResponseUpdate(response_id="active-response")
+                    _set_operation_state(terminal, "terminal")
+                    await ctx.yield_output(terminal)
+                    await ctx.yield_output(progress(None))
+                    terminal = AgentResponseUpdate(response_id=None)
+                    _set_operation_state(terminal, "terminal")
+                    await ctx.yield_output(terminal)
+
+        def factory(_request: Request) -> Workflow:
+            return WorkflowBuilder(
+                name="idless-terminal", start_executor=ProgressThenFinish("response")
+            ).build()
+
+        response, events = await _invoke(
+            _host(factory, parser=lambda _: WorkflowTurn(input="hello")), {}, call_id=f"idless-{final_event}"
+        )
+
+        assert response.status_code == 200, events
+        assert not any(event["event"] == "error" for event in events)
+        assert any("working" in json.dumps(event) for event in events)
+
     async def test_token_free_full_response_clears_in_progress_continuation(self) -> None:
         class ProgressThenResponse(Executor):
             @handler

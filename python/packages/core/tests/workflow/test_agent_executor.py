@@ -173,6 +173,13 @@ async def test_agent_executor_preserves_terminal_state_for_deferred_computer_req
             )
 
             async def updates() -> AsyncIterable[AgentResponseUpdate]:
+                completed_round = AgentResponseUpdate(
+                    contents=[Content.from_text("Tool round completed.")],
+                    role="assistant",
+                    response_id="tool-response",
+                )
+                _set_operation_state(completed_round, "terminal")
+                yield completed_round
                 progress = AgentResponseUpdate(
                     contents=[request],
                     role="assistant",
@@ -201,6 +208,67 @@ async def test_agent_executor_preserves_terminal_state_for_deferred_computer_req
     assert terminal_markers[0].response_id == "computer-response"
     assert not terminal_markers[0].contents
     assert any(event.type == "request_info" for event in events)
+    assert not any(
+        event.type == "output" and isinstance(event.data, AgentResponseUpdate) and not event.data.contents
+        for event in events
+    )
+
+
+async def test_agent_executor_preserves_terminal_state_after_computer_call_completes() -> None:
+    class CompletedComputerAgent(BaseAgent):
+        def run(  # type: ignore[override]
+            self,
+            messages: AgentRunInputs | None = None,
+            *,
+            stream: bool = False,
+            session: AgentSession | None = None,
+            **kwargs: Any,
+        ) -> ResponseStream[AgentResponseUpdate, AgentResponse[Any]]:
+            request = Content.from_computer_tool_call(
+                id="computer-item",
+                call_id="computer-call",
+                actions=[{"type": "click", "x": 1, "y": 2}],
+            )
+            completed_call = Content.from_computer_tool_call(
+                id="computer-item",
+                call_id="computer-call",
+                actions=[{"type": "click", "x": 1, "y": 2}],
+            )
+            completed_call.user_input_request = False
+
+            async def updates() -> AsyncIterable[AgentResponseUpdate]:
+                progress = AgentResponseUpdate(
+                    contents=[request],
+                    role="assistant",
+                    response_id="computer-response",
+                    continuation_token={"resume": "token"},
+                )
+                _set_operation_state(progress, "in_progress")
+                yield progress
+                terminal = AgentResponseUpdate(response_id=None)
+                _set_operation_state(terminal, "terminal")
+                yield terminal
+
+            def finalize(_updates: Any) -> AgentResponse[Any]:
+                response = AgentResponse(messages=[Message("assistant", [completed_call])])
+                _set_operation_state(response, "terminal")
+                return response
+
+            return ResponseStream(updates(), finalizer=finalize)
+
+    workflow = WorkflowBuilder(start_executor=AgentExecutor(CompletedComputerAgent(), id="computer")).build()
+    events = [event async for event in workflow.run("Use the computer", stream=True)]
+
+    terminal_markers = [
+        event.data
+        for event in events
+        if event.type == "intermediate"
+        and isinstance(event.data, AgentResponseUpdate)
+        and _get_operation_state(event.data) == "terminal"
+    ]
+    assert len(terminal_markers) == 1
+    assert terminal_markers[0].response_id == "computer-response"
+    assert not any(event.type == "request_info" for event in events)
     assert not any(
         event.type == "output" and isinstance(event.data, AgentResponseUpdate) and not event.data.contents
         for event in events

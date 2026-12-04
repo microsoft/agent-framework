@@ -921,9 +921,53 @@ class AgentExecutor(Executor):
             )
 
         updates: list[AgentResponseUpdate] = []
-        deferred_computer_updates: list[AgentResponseUpdate] = []
+        deferred_computer_updates: list[tuple[AgentResponseUpdate, int]] = []
         awaiting_computer_finalization = False
-        terminal_state_emitted = False
+        operation_sequence = 0
+        active_operation_id: int | None = None
+        active_response_id: str | None = None
+        active_operation_open = False
+        active_continuation_seen = False
+        active_terminal_state_emitted = False
+        last_operation_id: int | None = None
+        last_response_id: str | None = None
+        last_continuation_seen = False
+        last_terminal_state_emitted = False
+
+        def operation_for_update(response_id: str | None) -> int:
+            nonlocal operation_sequence, active_operation_id, active_response_id, active_operation_open
+            nonlocal active_continuation_seen, active_terminal_state_emitted
+
+            if active_operation_id is None or not active_operation_open or (
+                response_id is not None and active_response_id is not None and response_id != active_response_id
+            ):
+                operation_sequence += 1
+                active_operation_id = operation_sequence
+                active_response_id = response_id
+                active_continuation_seen = False
+                active_terminal_state_emitted = False
+            elif response_id is not None and active_response_id is None:
+                active_response_id = response_id
+
+            active_operation_open = True
+            return active_operation_id
+
+        def operation_for_response(response_id: str | None) -> int | None:
+            nonlocal active_response_id
+
+            if response_id is not None:
+                if (
+                    active_operation_open
+                    and active_operation_id is not None
+                    and active_response_id in (None, response_id)
+                ):
+                    active_response_id = response_id
+                    return active_operation_id
+                if last_operation_id is not None and last_response_id in (None, response_id):
+                    return last_operation_id
+                return None
+            return active_operation_id if active_operation_open else last_operation_id
+
         run_agent_stream = cast(Callable[..., ResponseStream[AgentResponseUpdate, AgentResponse[Any]]], self._agent.run)
         run_kwargs: dict[str, Any] = {
             "stream": True,
@@ -937,10 +981,14 @@ class AgentExecutor(Executor):
         usage_projector = self._invocation_usage_projector(ctx)
         async for update in stream:
             updates.append(update)
+            operation_id = operation_for_update(update.response_id)
+            operation_state = _get_operation_state(update)
+            if update.continuation_token is not None and operation_state != "terminal":
+                active_continuation_seen = True
             if any(content.type == "computer_tool_call" and content.user_input_request for content in update.contents):
                 awaiting_computer_finalization = True
             if awaiting_computer_finalization:
-                deferred_computer_updates.append(update)
+                deferred_computer_updates.append((update, operation_id))
             elif update.user_input_requests:
                 user_input_request_count = len(update.user_input_requests)
                 total_message_content_count = len(update.contents)
@@ -959,7 +1007,14 @@ class AgentExecutor(Executor):
                 # This is to avoid emitting two events of different types ('output' and 'request_info')
                 # that carry the same payload.
                 await ctx.yield_output(usage_projector.project(update))
-                terminal_state_emitted = terminal_state_emitted or _get_operation_state(update) == "terminal"
+                if operation_state == "terminal":
+                    active_terminal_state_emitted = True
+            if operation_state == "terminal":
+                last_operation_id = operation_id
+                last_response_id = active_response_id
+                last_continuation_seen = active_continuation_seen
+                last_terminal_state_emitted = active_terminal_state_emitted
+                active_operation_open = False
 
         # Prefer stream finalization when available so result hooks run
         # (e.g., thread conversation updates). Fall back to reconstructing from updates
@@ -980,13 +1035,14 @@ class AgentExecutor(Executor):
         else:
             response = AgentResponse.from_updates(updates)
 
+        final_operation_id = operation_for_response(response.response_id)
         completed_computer_calls = {
             (content.id, content.call_id)
             for message in response.messages
             for content in message.contents
             if content.type == "computer_tool_call" and not content.user_input_request
         }
-        for update in deferred_computer_updates:
+        for update, operation_id in deferred_computer_updates:
             for content in update.contents:
                 if content.type == "computer_tool_call" and (content.id, content.call_id) in completed_computer_calls:
                     content.user_input_request = False
@@ -999,22 +1055,38 @@ class AgentExecutor(Executor):
                     output_update = copy.copy(update)
                     output_update.contents = output_contents
                     await ctx.yield_output(usage_projector.project(output_update))
-                terminal_state_emitted = terminal_state_emitted or _get_operation_state(update) == "terminal"
+                if _get_operation_state(update) == "terminal":
+                    if operation_id == active_operation_id:
+                        active_terminal_state_emitted = True
+                    elif operation_id == last_operation_id:
+                        last_terminal_state_emitted = True
         usage_projector.complete_inner_stream()
 
         # The finalized response is authoritative: streamed calls can have been
         # satisfied by later output items in the same turn.
+        if final_operation_id == active_operation_id:
+            final_continuation_seen = active_continuation_seen
+            final_terminal_state_emitted = active_terminal_state_emitted
+            effective_response_id = active_response_id
+        else:
+            final_continuation_seen = last_continuation_seen
+            final_terminal_state_emitted = last_terminal_state_emitted
+            effective_response_id = last_response_id
+        if effective_response_id is None:
+            effective_response_id = response.response_id
+        if (
+            _get_operation_state(response) == "terminal"
+            and final_operation_id is not None
+            and final_continuation_seen
+            and not final_terminal_state_emitted
+        ):
+            # Preserve terminal state without publishing an empty response update.
+            terminal_update = AgentResponseUpdate(response_id=effective_response_id)
+            _set_operation_state(terminal_update, "terminal")
+            with _framework_event_origin():
+                await ctx.add_event(WorkflowEvent("intermediate", executor_id=self.id, data=terminal_update))
+
         if response.user_input_requests:
-            if (
-                _get_operation_state(response) == "terminal"
-                and not terminal_state_emitted
-                and any(update.continuation_token is not None for update in updates)
-            ):
-                # Preserve terminal state without publishing an empty response update.
-                terminal_update = AgentResponseUpdate(response_id=response.response_id)
-                _set_operation_state(terminal_update, "terminal")
-                with _framework_event_origin():
-                    await ctx.add_event(WorkflowEvent("intermediate", executor_id=self.id, data=terminal_update))
             await self._register_user_input_requests(response.user_input_requests, ctx, response=response)
             return None
 

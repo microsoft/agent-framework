@@ -2315,33 +2315,60 @@ class HostedWorkflowRun:
             ),
         )
         unfinished_executors: set[tuple[str | None, str | None]] = set()
+        active_response_ids: dict[str | None, str | None] = {}
         nested_executors = {
             executor_id
             for executor_id, executor in self.workflow.executors.items()
             if isinstance(executor, WorkflowExecutor)
         }
+
+        def continuation_key(executor_id: str | None, response_id: str | None) -> tuple[str | None, str | None]:
+            if executor_id in nested_executors:
+                return executor_id, response_id
+
+            if response_id is None:
+                if executor_id not in active_response_ids:
+                    active_response_ids[executor_id] = None
+                return executor_id, active_response_ids[executor_id]
+
+            if executor_id in active_response_ids and active_response_ids[executor_id] is None:
+                idless_key = (executor_id, None)
+                unfinished_for_executor = [key for key in unfinished_executors if key[0] == executor_id]
+                if idless_key in unfinished_executors and len(unfinished_for_executor) == 1:
+                    unfinished_executors.remove(idless_key)
+                    unfinished_executors.add((executor_id, response_id))
+
+            active_response_ids[executor_id] = response_id
+            return executor_id, response_id
+
+        def clear_continuation(executor_id: str | None, response_id: str | None) -> None:
+            key = continuation_key(executor_id, response_id)
+            unfinished_executors.discard(key)
+            if executor_id not in nested_executors and active_response_ids.get(executor_id) == key[1]:
+                active_response_ids.pop(executor_id, None)
+
         try:
             async for event in stream:
                 data = event.data
                 if isinstance(data, (AgentResponseUpdate, ChatResponseUpdate)):
                     # Foreground providers also emit resumable progress; only the final state is authoritative.
                     operation_state = _get_operation_state(data)
-                    continuation_key = (event.executor_id, data.response_id)
+                    key = continuation_key(event.executor_id, data.response_id)
                     if operation_state == "terminal" or (operation_state is None and data.continuation_token is None):
                         # Nested workflows flatten child IDs, so require a response ID to clear their state.
                         if event.executor_id not in nested_executors or data.response_id is not None:
-                            unfinished_executors.discard(continuation_key)
+                            clear_continuation(event.executor_id, data.response_id)
                     elif data.continuation_token is not None:
                         if operation_state is None:
                             raise RuntimeError(
                                 "Native workflows cannot checkpoint unfinished provider background output."
                             )
-                        unfinished_executors.add(continuation_key)
+                        unfinished_executors.add(key)
                 elif isinstance(data, (AgentResponse, ChatResponse)):
                     if data.continuation_token is not None:
                         raise RuntimeError("Native workflows cannot checkpoint unfinished provider background output.")
                     if event.executor_id not in nested_executors or data.response_id is not None:
-                        unfinished_executors.discard((event.executor_id, data.response_id))
+                        clear_continuation(event.executor_id, data.response_id)
                 if (
                     event.type == "executor_completed"
                     and any(executor_id == event.executor_id for executor_id, _ in unfinished_executors)
