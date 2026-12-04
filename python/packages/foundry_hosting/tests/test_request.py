@@ -72,7 +72,7 @@ def test_response_request_copies_the_payload() -> None:
     context.client_headers["x-client-tenant"] = "changed"
     assert request.client_headers == {"x-client-tenant": "contoso"}
     with pytest.raises(TypeError):
-        request.client_headers["x-client-tenant"] = "forged"  # type: ignore[index]
+        request.client_headers["x-client-tenant"] = "forged"  # type: ignore[index]  # ty: ignore[invalid-assignment]
     assert not hasattr(request, "request")
     assert not hasattr(request, "parameters")
 
