@@ -832,8 +832,7 @@ public sealed class DeclarativeWorkflowTest(ITestOutputHelper output) : Workflow
         Mock<IMcpToolHandler> handler = new(MockBehavior.Strict);
         handler.Setup(h => h.InvokeToolAsync(
                 ServerUrl, null, ToolName,
-                It.Is<IDictionary<string, object?>?>(args => args != null && args.Count == 1 &&
-                    args.TryGetValue("item", out object? item) && Equals("notebook", item)),
+                It.Is<IDictionary<string, object?>?>(args => HasExpectedLookupArguments(args)),
                 It.IsAny<IDictionary<string, string>?>(), null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new McpServerToolResultContent("lookup-result") { Outputs = [new TextContent("in stock")] });
         Workflow workflow = DeclarativeWorkflowBuilder.Build<string>(reader,
@@ -870,6 +869,9 @@ public sealed class DeclarativeWorkflowTest(ITestOutputHelper output) : Workflow
         this.AssertMessage("Lookup finished");
         Assert.Equal(requireApproval ? 0 : 1, handler.Invocations.Count);
     }
+
+    private static bool HasExpectedLookupArguments(IDictionary<string, object?>? arguments) =>
+        arguments?.Count == 1 && arguments.TryGetValue("item", out object? item) && Equals("notebook", item);
 
     [Theory]
     [InlineData(typeof(ActivateExternalTrigger.Builder))]
