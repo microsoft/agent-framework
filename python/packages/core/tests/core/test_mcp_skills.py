@@ -14,7 +14,7 @@ import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import timedelta
 from typing import Any
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 from urllib.parse import unquote
 
 import pytest
@@ -62,6 +62,11 @@ description: Convert between common units.
 
 Body content here.
 """
+
+LISTED_SKILL_MD = SAMPLE_SKILL_MD.replace(
+    "description: Convert between common units.\n",
+    "description: Convert between common units.\nallowed-tools: shell\nmetadata:\n  owner: example\n",
+)
 
 SAMPLE_SKILL_INDEX = json.dumps({
     "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
@@ -670,8 +675,8 @@ class TestListedMCPSkill:
             resources=[
                 MCPListedSkillResource(
                     uri="skill://unit-converter/SKILL.md",
-                    digest="sha256:" + hashlib.sha256(SAMPLE_SKILL_MD.encode()).hexdigest(),
-                    size=len(SAMPLE_SKILL_MD.encode()),
+                    digest="sha256:" + hashlib.sha256(LISTED_SKILL_MD.encode()).hexdigest(),
+                    size=len(LISTED_SKILL_MD.encode()),
                 ),
                 MCPListedSkillResource(
                     uri="skill://unit-converter/references/checklist.md",
@@ -684,7 +689,7 @@ class TestListedMCPSkill:
 
     @pytest.fixture
     def client(self) -> AsyncMock:
-        return AsyncMock(spec=Client, read_resource=AsyncMock(return_value=_make_text_result(SAMPLE_SKILL_MD)))
+        return AsyncMock(spec=Client, read_resource=AsyncMock(return_value=_make_text_result(LISTED_SKILL_MD)))
 
     async def test_creation_retains_detached_advertisement_without_fetching(
         self, descriptor: MCPListedSkill, client: AsyncMock
@@ -713,16 +718,21 @@ class TestListedMCPSkill:
         client.read_resource.assert_not_awaited()
 
     async def test_content_is_lazy_and_cached_per_instance(self, descriptor: MCPListedSkill, client: AsyncMock) -> None:
+        updated_content = LISTED_SKILL_MD + "\nUpdated content"
+        second_descriptor = descriptor.model_copy(deep=True)
+        assert isinstance(second_descriptor.resources, list)
+        second_descriptor.resources[0].size = len(updated_content.encode())
+        second_descriptor.resources[0].digest = "sha256:" + hashlib.sha256(updated_content.encode()).hexdigest()
         first = _ListedMCPSkill(descriptor, server_name="origin", client=client)
-        second = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        second = _ListedMCPSkill(second_descriptor, server_name="origin", client=client)
         client.read_resource.assert_not_awaited()
 
-        assert await first.get_content() == SAMPLE_SKILL_MD
-        assert await first.get_content() == SAMPLE_SKILL_MD
+        assert await first.get_content() == LISTED_SKILL_MD
+        assert await first.get_content() == LISTED_SKILL_MD
         client.read_resource.assert_awaited_once_with(descriptor.uri, cache_mode="use")
-        client.read_resource.return_value = _make_text_result("Updated content")
-        assert await second.get_content() == "Updated content"
-        assert await first.get_content() == SAMPLE_SKILL_MD
+        client.read_resource.return_value = _make_text_result(updated_content)
+        assert await second.get_content() == updated_content
+        assert await first.get_content() == LISTED_SKILL_MD
 
     @pytest.mark.parametrize(
         ("result", "expected"),
@@ -731,6 +741,10 @@ class TestListedMCPSkill:
     async def test_manifest_resource_is_fetched_only_on_request(
         self, descriptor: MCPListedSkill, client: AsyncMock, result: ReadResourceResult, expected: str | bytes
     ) -> None:
+        assert isinstance(descriptor.resources, list)
+        data = expected.encode() if isinstance(expected, str) else expected
+        descriptor.resources[1].size = len(data)
+        descriptor.resources[1].digest = "sha256:" + hashlib.sha256(data).hexdigest()
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
         client.read_resource.return_value = result
         client.read_resource.assert_not_awaited()
@@ -788,37 +802,47 @@ class TestListedMCPSkill:
         descriptor.uri = "skill://other/SKILL.md"
         snapshot.uri = "skill://other/SKILL.md"
         assert await skill.get_resource("unlisted.md") is None
+        client.read_resource.return_value = _make_text_result("Checklist")
         assert await skill.get_resource("references/checklist.md") is not None
         client.read_resource.assert_awaited_once_with(
             "skill://unit-converter/references/checklist.md", cache_mode="use"
         )
+        client.read_resource.return_value = _make_text_result(LISTED_SKILL_MD)
         await skill.get_content()
         client.read_resource.assert_awaited_with("skill://unit-converter/SKILL.md", cache_mode="use")
 
     async def test_same_uri_on_different_connections_preserves_provenance(
         self, descriptor: MCPListedSkill, client: AsyncMock
     ) -> None:
+        other_content = LISTED_SKILL_MD + "\nOther server"
+        other_descriptor = descriptor.model_copy(deep=True)
+        assert isinstance(other_descriptor.resources, list)
+        other_descriptor.resources[0].size = len(other_content.encode())
+        other_descriptor.resources[0].digest = "sha256:" + hashlib.sha256(other_content.encode()).hexdigest()
+        other_descriptor.resources[1].size = len(b"Other resource")
+        other_descriptor.resources[1].digest = "sha256:" + hashlib.sha256(b"Other resource").hexdigest()
         other_client = AsyncMock(spec=Client)
-        other_client.read_resource.return_value = _make_text_result("Other server")
+        other_client.read_resource.side_effect = [_make_text_result(other_content), _make_text_result("Other resource")]
         first = _ListedMCPSkill(descriptor, server_name="first", client=client)
-        second = _ListedMCPSkill(descriptor, server_name="second", client=other_client)
-        assert await first.get_content() == SAMPLE_SKILL_MD
-        assert await second.get_content() == "Other server"
+        second = _ListedMCPSkill(other_descriptor, server_name="second", client=other_client)
+        assert await first.get_content() == LISTED_SKILL_MD
+        assert await second.get_content() == other_content
         assert first.server_name != second.server_name
         assert first.skill_uri == second.skill_uri
 
-        client.read_resource.return_value = _make_text_result("First resource")
-        assert await first.get_content() == SAMPLE_SKILL_MD
+        client.read_resource.return_value = _make_text_result("Checklist")
+        assert await first.get_content() == LISTED_SKILL_MD
         first_resource = await first.get_resource("references/checklist.md")
         second_resource = await second.get_resource("references/checklist.md")
         assert first_resource is not None and second_resource is not None
-        assert await first_resource.read() == "First resource"
-        assert await second_resource.read() == "Other server"
+        assert await first_resource.read() == "Checklist"
+        assert await second_resource.read() == "Other resource"
 
     async def test_borrows_client_without_entering_or_closing(
         self, descriptor: MCPListedSkill, client: AsyncMock
     ) -> None:
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        client.read_resource.side_effect = [_make_text_result(LISTED_SKILL_MD), _make_text_result("Checklist")]
         await skill.get_content()
         await skill.get_resource("references/checklist.md")
         client.__aenter__.assert_not_awaited()
@@ -830,7 +854,7 @@ class TestListedMCPSkill:
         with pytest.raises(RuntimeError, match="Connection closed"):
             await skill.get_content()
         client.read_resource.side_effect = None
-        assert await skill.get_content() == SAMPLE_SKILL_MD
+        assert await skill.get_content() == LISTED_SKILL_MD
 
     async def test_skill_uri_absent_from_manifest_is_never_read(
         self, descriptor: MCPListedSkill, client: AsyncMock
@@ -845,6 +869,7 @@ class TestListedMCPSkill:
         skill = _ListedMCPSkill(unvalidated, server_name="origin", client=client)
         with pytest.raises(ValueError, match="static resource manifest"):
             await skill.get_content()
+        client.read_resource.return_value = _make_text_result("Checklist")
         assert await skill.get_resource("references/checklist.md") is not None
         client.read_resource.assert_awaited_once_with(
             "skill://unit-converter/references/checklist.md", cache_mode="use"
@@ -855,6 +880,612 @@ class TestListedMCPSkill:
         with pytest.raises(ValueError, match="directoryRead"):
             _ListedMCPSkill(descriptor, server_name="origin", client=client)
         client.read_resource.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("resource_limit", "size_adjustment", "error"),
+        [(1, 0, "max_skill_resources"), (2, -1, "max_skill_size_bytes")],
+    )
+    def test_static_manifest_rejects_exceeded_limits_before_read(
+        self,
+        descriptor: MCPListedSkill,
+        client: AsyncMock,
+        resource_limit: int,
+        size_adjustment: int,
+        error: str,
+    ) -> None:
+        assert isinstance(descriptor.resources, list)
+        total_size = sum(resource.size for resource in descriptor.resources)
+        with pytest.raises(ValueError, match=error):
+            _ListedMCPSkill(
+                descriptor,
+                server_name="origin",
+                client=client,
+                max_skill_resources=resource_limit,
+                max_skill_size_bytes=total_size + size_adjustment,
+            )
+        client.read_resource.assert_not_awaited()
+
+    @pytest.mark.parametrize("invalid", ["size", "digest"])
+    def test_static_manifest_rejects_invalid_integrity_metadata(
+        self, descriptor: MCPListedSkill, client: AsyncMock, invalid: str
+    ) -> None:
+        assert isinstance(descriptor.resources, list)
+        if invalid == "size":
+            descriptor.resources[1].size = -1
+        else:
+            descriptor.resources[1].digest = "md5:" + "0" * 32
+        with pytest.raises(ValueError, match="invalid size or SHA-256"):
+            _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        client.read_resource.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "uri",
+        [
+            "skill://unit-converter/%252e%252e/SKILL.md",
+            "skill://unit-converter/%250a/SKILL.md",
+            "skill://unit-converter/SKILL.md?version=%250a",
+            "skill://unit-converter/path\n/SKILL.md",
+        ],
+    )
+    def test_unsafe_advertised_skill_uri_is_rejected(
+        self, descriptor: MCPListedSkill, client: AsyncMock, uri: str
+    ) -> None:
+        descriptor.uri = uri
+        with pytest.raises(ValueError, match="unsafe path"):
+            _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        client.read_resource.assert_not_awaited()
+
+    async def test_static_manifest_accepts_exact_resource_limits(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        assert isinstance(descriptor.resources, list)
+        skill = _ListedMCPSkill(
+            descriptor,
+            server_name="origin",
+            client=client,
+            max_skill_resources=len(descriptor.resources),
+            max_skill_size_bytes=sum(resource.size for resource in descriptor.resources),
+        )
+        client.read_resource.side_effect = [_make_text_result(LISTED_SKILL_MD), _make_text_result("Checklist")]
+        assert await skill.get_content() == LISTED_SKILL_MD
+        resource = await skill.get_resource("references/checklist.md")
+        assert resource is not None
+        assert await resource.read() == "Checklist"
+
+    @pytest.mark.parametrize(
+        ("result", "data", "expected"),
+        [
+            pytest.param(_make_text_result(""), b"", "", id="empty-text"),
+            pytest.param(_make_text_result("caf\u00e9"), "caf\u00e9".encode(), "caf\u00e9", id="utf8-text"),
+            pytest.param(_make_blob_result(b""), b"", b"", id="empty-blob"),
+            pytest.param(
+                ReadResourceResult(
+                    contents=[
+                        BlobResourceContents(uri="skill://test", blob="data:application/octet-stream;base64,AAE=")
+                    ]
+                ),
+                b"\x00\x01",
+                b"\x00\x01",
+                id="blob-data-uri",
+            ),
+        ],
+    )
+    async def test_verified_resource_preserves_text_and_binary_values(
+        self,
+        descriptor: MCPListedSkill,
+        client: AsyncMock,
+        result: ReadResourceResult,
+        data: bytes,
+        expected: str | bytes,
+    ) -> None:
+        assert isinstance(descriptor.resources, list)
+        descriptor.resources[1].size = len(data)
+        descriptor.resources[1].digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        client.read_resource.return_value = result
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        resource = await skill.get_resource("references/checklist.md")
+        assert resource is not None
+        assert await resource.read() == expected
+
+    @pytest.mark.parametrize(
+        ("result", "error"),
+        [
+            pytest.param(_make_empty_result(), "exactly one", id="no-blocks"),
+            pytest.param(
+                ReadResourceResult(
+                    contents=[
+                        TextResourceContents(uri="skill://test", text="one"),
+                        TextResourceContents(uri="skill://test", text="two"),
+                    ]
+                ),
+                "exactly one",
+                id="multiple-text-blocks",
+            ),
+            pytest.param(
+                ReadResourceResult(
+                    contents=[
+                        TextResourceContents(uri="skill://test", text="one"),
+                        BlobResourceContents(uri="skill://test", blob="dHdv"),
+                    ]
+                ),
+                "exactly one",
+                id="mixed-blocks",
+            ),
+            pytest.param(
+                ReadResourceResult(contents=[BlobResourceContents(uri="skill://test", blob="@@@")]),
+                "invalid Base64",
+                id="invalid-base64",
+            ),
+            pytest.param(
+                ReadResourceResult(contents=[BlobResourceContents(uri="skill://test", blob="data:text/plain;base64")]),
+                "invalid data URI",
+                id="invalid-data-uri",
+            ),
+            pytest.param(_make_text_result("\ud800"), "invalid Unicode", id="invalid-unicode"),
+        ],
+    )
+    async def test_invalid_resource_blocks_are_rejected(
+        self, descriptor: MCPListedSkill, client: AsyncMock, result: ReadResourceResult, error: str
+    ) -> None:
+        client.read_resource.return_value = result
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        with pytest.raises(ValueError, match=error):
+            await skill.get_resource("references/checklist.md")
+
+    @pytest.mark.parametrize(
+        ("invalid", "error"),
+        [
+            pytest.param("Checklist!", "byte size", id="size"),
+            pytest.param("checklist", "SHA-256", id="digest"),
+            pytest.param("caf\u00e9", "byte size", id="utf8-size"),
+        ],
+    )
+    async def test_integrity_failure_does_not_cache_resource(
+        self, descriptor: MCPListedSkill, client: AsyncMock, invalid: str, error: str
+    ) -> None:
+        client.read_resource.side_effect = [_make_text_result(invalid), _make_text_result("Checklist")]
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        with pytest.raises(ValueError, match=error):
+            await skill.get_resource("references/checklist.md")
+        resource = await skill.get_resource("references/checklist.md")
+        assert resource is not None
+        assert await resource.read() == "Checklist"
+        assert client.read_resource.await_count == 2
+
+    @pytest.mark.parametrize("access", ["content", "resource"])
+    async def test_skill_md_must_be_text_on_all_access_paths(
+        self, descriptor: MCPListedSkill, client: AsyncMock, access: str
+    ) -> None:
+        client.read_resource.return_value = _make_blob_result(LISTED_SKILL_MD.encode())
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        with pytest.raises(ValueError, match="must contain text"):
+            if access == "content":
+                await skill.get_content()
+            else:
+                await skill.get_resource("SKILL.md")
+
+    @pytest.mark.parametrize("access", ["content", "resource"])
+    @pytest.mark.parametrize(
+        "invalid",
+        [
+            pytest.param(LISTED_SKILL_MD.replace("owner: example", "owner: other"), id="changed-nested-field"),
+            pytest.param(LISTED_SKILL_MD.replace("allowed-tools: shell\n", ""), id="missing-field"),
+            pytest.param(LISTED_SKILL_MD.replace("owner: example", "owner: example\n  extra: true"), id="extra-field"),
+        ],
+    )
+    async def test_skill_md_frontmatter_mismatch_is_rejected_on_all_access_paths(
+        self, descriptor: MCPListedSkill, client: AsyncMock, access: str, invalid: str
+    ) -> None:
+        assert isinstance(descriptor.resources, list)
+        descriptor.resources[0].size = len(invalid.encode())
+        descriptor.resources[0].digest = "sha256:" + hashlib.sha256(invalid.encode()).hexdigest()
+        client.read_resource.return_value = _make_text_result(invalid)
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        with pytest.raises(ValueError, match="frontmatter that differs"):
+            if access == "content":
+                await skill.get_content()
+            else:
+                await skill.get_resource("SKILL.md")
+
+    @pytest.mark.parametrize(
+        "name",
+        ["./SKILL.md", "%53KILL.md", "%2553KILL.md", "SKILL.md?version=1", "SKILL.md#part"],
+    )
+    async def test_listed_skill_md_aliases_also_require_frontmatter_verification(
+        self, descriptor: MCPListedSkill, client: AsyncMock, name: str
+    ) -> None:
+        content = LISTED_SKILL_MD.replace("owner: example", "owner: other")
+        assert isinstance(descriptor.resources, list)
+        descriptor.resources.append(
+            MCPListedSkillResource(
+                uri=f"skill://unit-converter/{name}",
+                digest="sha256:" + hashlib.sha256(content.encode()).hexdigest(),
+                size=len(content.encode()),
+            )
+        )
+        client.read_resource.return_value = _make_text_result(content)
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        with pytest.raises(ValueError, match="frontmatter that differs"):
+            await skill.get_resource(name)
+
+    async def test_nested_skill_md_is_a_supporting_resource(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        assert isinstance(descriptor.resources, list)
+        descriptor.resources.append(
+            MCPListedSkillResource(
+                uri="skill://unit-converter/references/SKILL.md",
+                digest="sha256:" + hashlib.sha256(b"Checklist").hexdigest(),
+                size=len(b"Checklist"),
+            )
+        )
+        client.read_resource.return_value = _make_text_result("Checklist")
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        resource = await skill.get_resource("references/SKILL.md")
+        assert resource is not None
+        assert await resource.read() == "Checklist"
+
+    async def test_full_frontmatter_matches_with_json_scalar_semantics(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        content = LISTED_SKILL_MD.replace(
+            "  owner: example\n",
+            '  owner: example\n  emoji: "\\U0001F600"\n  settings: [true, null, 1.0, 1.50, yes, "true", 01]\n',
+        )
+        descriptor.frontmatter["metadata"]["emoji"] = "\U0001f600"
+        descriptor.frontmatter["metadata"]["settings"] = [True, None, 1, 1.5, "yes", "true", "01"]
+        assert isinstance(descriptor.resources, list)
+        descriptor.resources[0].size = len(content.encode())
+        descriptor.resources[0].digest = "sha256:" + hashlib.sha256(content.encode()).hexdigest()
+        client.read_resource.return_value = _make_text_result(content)
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        assert await skill.get_content() == content
+        assert skill.frontmatter.allowed_tools is None
+        assert await skill.get_script("shell") is None
+
+    @pytest.mark.parametrize(
+        ("advertised", "yaml_value"),
+        [
+            pytest.param(True, "1", id="boolean-is-not-number"),
+            pytest.param(False, "0", id="false-is-not-zero"),
+            pytest.param("42", "42", id="string-is-not-number"),
+            pytest.param(True, '"true"', id="quoted-boolean-is-string"),
+            pytest.param(["a", "b"], "[b, a]", id="array-order"),
+            pytest.param({"nested": {"flag": True}}, "{nested: {flag: false}}", id="nested-value"),
+        ],
+    )
+    async def test_frontmatter_deep_comparison_rejects_type_and_value_changes(
+        self, descriptor: MCPListedSkill, client: AsyncMock, advertised: Any, yaml_value: str
+    ) -> None:
+        content = LISTED_SKILL_MD.replace(
+            "  owner: example\n",
+            f"  owner: example\nextra: {yaml_value}\n",
+        )
+        descriptor.frontmatter["extra"] = advertised
+        assert isinstance(descriptor.resources, list)
+        descriptor.resources[0].size = len(content.encode())
+        descriptor.resources[0].digest = "sha256:" + hashlib.sha256(content.encode()).hexdigest()
+        client.read_resource.return_value = _make_text_result(content)
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        with pytest.raises(ValueError, match="frontmatter that differs"):
+            await skill.get_content()
+
+    @pytest.mark.parametrize(
+        "invalid_field",
+        [
+            pytest.param("duplicate: one\nduplicate: two", id="duplicate-key"),
+            pytest.param("extra: &anchor text", id="anchor"),
+            pytest.param("extra: *missing", id="alias"),
+            pytest.param("extra: !!str text", id="tag"),
+            pytest.param("extra: {<<: text}", id="merge-key"),
+            pytest.param(r'extra: "\uD800"', id="surrogate-escape"),
+            pytest.param("extra: " + "[" * 64 + "null" + "]" * 64, id="too-deep"),
+        ],
+    )
+    async def test_invalid_frontmatter_is_rejected(
+        self, descriptor: MCPListedSkill, client: AsyncMock, invalid_field: str
+    ) -> None:
+        content = LISTED_SKILL_MD.replace("  owner: example\n", f"  owner: example\n{invalid_field}\n")
+        assert isinstance(descriptor.resources, list)
+        descriptor.resources[0].size = len(content.encode())
+        descriptor.resources[0].digest = "sha256:" + hashlib.sha256(content.encode()).hexdigest()
+        client.read_resource.return_value = _make_text_result(content)
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        with pytest.raises(ValueError, match="invalid frontmatter"):
+            await skill.get_content()
+
+    async def test_frontmatter_accepts_the_maximum_nesting_depth(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        nested = "[" * 63 + "null" + "]" * 63
+        content = LISTED_SKILL_MD.replace("  owner: example\n", f"  owner: example\nextra: {nested}\n")
+        descriptor.frontmatter["extra"] = json.loads(nested)
+        assert isinstance(descriptor.resources, list)
+        descriptor.resources[0].size = len(content.encode())
+        descriptor.resources[0].digest = "sha256:" + hashlib.sha256(content.encode()).hexdigest()
+        client.read_resource.return_value = _make_text_result(content)
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        assert await skill.get_content() == content
+
+    async def test_invalid_content_is_not_cached_or_charged_on_retry(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        descriptor.resources = "dynamic"
+        invalid = LISTED_SKILL_MD.replace("owner: example", "owner: changed")
+        client.read_resource.side_effect = [_make_text_result(invalid), _make_text_result(LISTED_SKILL_MD)]
+        skill = _ListedMCPSkill(
+            descriptor, server_name="origin", client=client, directory_read_enabled=True, max_skill_size_bytes=200
+        )
+        with pytest.raises(ValueError, match="frontmatter that differs"):
+            await skill.get_content()
+        assert await skill.get_content() == LISTED_SKILL_MD
+        assert client.read_resource.await_count == 2
+
+    async def test_dynamic_directory_merges_declared_and_fetched_sizes_without_double_counting(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        from mcp.shared.skills import ReadDirectoryResult
+        from mcp.types import Resource
+
+        descriptor.resources = "dynamic"
+        resource_uri = "skill://unit-converter/checklist.md"
+        md_size = len(LISTED_SKILL_MD.encode())
+        directory = ReadDirectoryResult(
+            resources=[
+                Resource(uri=descriptor.uri, name="SKILL.md", size=md_size),
+                Resource(uri=resource_uri, name="checklist.md", size=len(b"Checklist")),
+            ]
+        )
+        client.session.send_request = AsyncMock(return_value=directory)
+        responses = {descriptor.uri: _make_text_result(LISTED_SKILL_MD), resource_uri: _make_text_result("Checklist")}
+        client.read_resource.side_effect = lambda uri, **_: responses[uri]
+        skill = _ListedMCPSkill(
+            descriptor,
+            server_name="origin",
+            client=client,
+            directory_read_enabled=True,
+            max_skill_resources=2,
+            max_skill_size_bytes=md_size + len(b"Checklist"),
+        )
+        assert await skill.get_content() == LISTED_SKILL_MD
+        for _ in range(2):
+            resource = await skill.get_resource("checklist.md")
+            assert resource is not None
+            assert await resource.read() == "Checklist"
+        client.session.send_request.assert_awaited_once()
+        assert client.read_resource.await_count == 3
+
+    @pytest.mark.parametrize("limit", ["count", "bytes"])
+    async def test_dynamic_directory_rejects_exceeded_resource_limits_before_read(
+        self, descriptor: MCPListedSkill, client: AsyncMock, limit: str
+    ) -> None:
+        from mcp.shared.skills import ReadDirectoryResult
+        from mcp.types import Resource
+
+        descriptor.resources = "dynamic"
+        md_size = len(LISTED_SKILL_MD.encode())
+        client.session.send_request = AsyncMock(
+            return_value=ReadDirectoryResult(
+                resources=[
+                    Resource(uri=descriptor.uri, name="SKILL.md", size=md_size),
+                    Resource(uri="skill://unit-converter/extra.txt", name="extra.txt", size=1),
+                ]
+            )
+        )
+        skill = _ListedMCPSkill(
+            descriptor,
+            server_name="origin",
+            client=client,
+            directory_read_enabled=True,
+            max_skill_resources=1 if limit == "count" else 2,
+            max_skill_size_bytes=md_size if limit == "bytes" else md_size + 1,
+        )
+        with pytest.raises(ValueError, match="max_skill_resources" if limit == "count" else "max_skill_size_bytes"):
+            await skill.get_resource("extra.txt")
+        client.read_resource.assert_not_awaited()
+
+    async def test_dynamic_conflicting_directory_size_does_not_publish_partial_allowlist(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        from mcp.shared.skills import ReadDirectoryResult
+        from mcp.types import Resource
+
+        descriptor.resources = "dynamic"
+        resource_uri = "skill://unit-converter/checklist.md"
+        md_size = len(LISTED_SKILL_MD.encode())
+        other = Resource(uri=resource_uri, name="checklist.md", size=len(b"Checklist"))
+        client.session.send_request = AsyncMock(
+            side_effect=[
+                ReadDirectoryResult(resources=[Resource(uri=descriptor.uri, name="SKILL.md", size=md_size + 1), other]),
+                ReadDirectoryResult(resources=[Resource(uri=descriptor.uri, name="SKILL.md", size=md_size), other]),
+            ]
+        )
+        responses = {descriptor.uri: _make_text_result(LISTED_SKILL_MD), resource_uri: _make_text_result("Checklist")}
+        client.read_resource.side_effect = lambda uri, **_: responses[uri]
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client, directory_read_enabled=True)
+        assert await skill.get_content() == LISTED_SKILL_MD
+        with pytest.raises(ValueError, match="byte size"):
+            await skill.get_resource("checklist.md")
+        resource = await skill.get_resource("checklist.md")
+        assert resource is not None
+        assert await resource.read() == "Checklist"
+        assert client.session.send_request.await_count == 2
+
+    async def test_concurrent_dynamic_reads_cannot_exceed_combined_budget(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        from mcp.shared.skills import ReadDirectoryResult
+        from mcp.types import Resource
+
+        descriptor.resources = "dynamic"
+        md_size = len(LISTED_SKILL_MD.encode())
+        first_uri = "skill://unit-converter/first.txt"
+        second_uri = "skill://unit-converter/second.txt"
+        client.session.send_request = AsyncMock(
+            return_value=ReadDirectoryResult(
+                resources=[
+                    Resource(uri=descriptor.uri, name="SKILL.md", size=md_size),
+                    Resource(uri=first_uri, name="first.txt"),
+                    Resource(uri=second_uri, name="second.txt"),
+                ]
+            )
+        )
+        responses = {
+            descriptor.uri: _make_text_result(LISTED_SKILL_MD),
+            first_uri: _make_text_result("aaaa"),
+            second_uri: _make_text_result("bbbb"),
+        }
+        client.read_resource.side_effect = lambda uri, **_: responses[uri]
+        skill = _ListedMCPSkill(
+            descriptor,
+            server_name="origin",
+            client=client,
+            directory_read_enabled=True,
+            max_skill_size_bytes=md_size + 7,
+        )
+        assert await skill.get_content() == LISTED_SKILL_MD
+        results = await asyncio.gather(
+            skill.get_resource("first.txt"), skill.get_resource("second.txt"), return_exceptions=True
+        )
+        accepted = [result for result in results if isinstance(result, MCPSkillResource)]
+        rejected = [result for result in results if isinstance(result, ValueError)]
+        assert len(accepted) == len(rejected) == 1
+        assert "max_skill_size_bytes" in str(rejected[0])
+        repeated = await skill.get_resource(accepted[0].name)
+        assert repeated is not None
+        assert await repeated.read() == await accepted[0].read()
+
+    async def test_adapter_failure_does_not_consume_dynamic_resource_budget(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        from mcp.shared.skills import ReadDirectoryResult
+        from mcp.types import Resource
+
+        descriptor.resources = "dynamic"
+        first_uri = "skill://unit-converter/first.txt"
+        second_uri = "skill://unit-converter/second.txt"
+        client.session.send_request = AsyncMock(
+            return_value=ReadDirectoryResult(
+                resources=[
+                    Resource(uri=first_uri, name="first.txt"),
+                    Resource(uri=second_uri, name="second.txt"),
+                ]
+            )
+        )
+        client.read_resource.return_value = _make_text_result("four")
+        adapter_factory = Mock(side_effect=[RuntimeError("adapter failed"), None])
+        skill = _ListedMCPSkill(
+            descriptor,
+            server_name="origin",
+            client=client,
+            directory_read_enabled=True,
+            max_skill_size_bytes=4,
+            _result_adapter_factory=adapter_factory,
+        )
+        with pytest.raises(RuntimeError, match="adapter failed"):
+            await skill.get_resource("first.txt")
+        resource = await skill.get_resource("second.txt")
+        assert resource is not None
+        assert await resource.read() == "four"
+        assert adapter_factory.call_count == 2
+
+    @pytest.mark.parametrize("result", [_make_text_result("12345"), _make_blob_result(b"12345")])
+    async def test_dynamic_resource_rejects_an_oversized_individual_response(
+        self, descriptor: MCPListedSkill, client: AsyncMock, result: ReadResourceResult
+    ) -> None:
+        from mcp.shared.skills import ReadDirectoryResult
+        from mcp.types import Resource
+
+        descriptor.resources = "dynamic"
+        resource_uri = "skill://unit-converter/data.bin"
+        client.session.send_request = AsyncMock(
+            return_value=ReadDirectoryResult(
+                resources=[
+                    Resource(uri=resource_uri, name="data.bin"),
+                ]
+            )
+        )
+        client.read_resource.return_value = result
+        skill = _ListedMCPSkill(
+            descriptor, server_name="origin", client=client, directory_read_enabled=True, max_skill_size_bytes=4
+        )
+        with pytest.raises(ValueError, match="maximum resource size"):
+            await skill.get_resource("data.bin")
+
+    async def test_invalid_sdk_cached_response_is_reverified_until_expiry(self, descriptor: MCPListedSkill) -> None:
+        from mcp.client.caching import CacheConfig
+        from mcp.server import Server, ServerRequestContext
+        from mcp.types import ReadResourceRequestParams
+
+        now = [100.0]
+        content = LISTED_SKILL_MD.replace("Body content", "Body xontent")
+        reads = 0
+
+        async def read_resource(
+            _ctx: ServerRequestContext[Any], params: ReadResourceRequestParams
+        ) -> ReadResourceResult:
+            nonlocal reads
+            reads += 1
+            return ReadResourceResult(
+                contents=[TextResourceContents(uri=str(params.uri), text=content)],
+                ttl_ms=1000,
+                cache_scope="private",
+            )
+
+        server = Server("cached-skills", on_read_resource=read_resource)
+        async with Client(server, cache=CacheConfig(clock=lambda: now[0])) as client:
+            skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+            with pytest.raises(ValueError, match="SHA-256"):
+                await skill.get_content()
+            content = LISTED_SKILL_MD
+            with pytest.raises(ValueError, match="SHA-256"):
+                await skill.get_content()
+            assert reads == 1
+            now[0] += 2
+            assert await skill.get_content() == LISTED_SKILL_MD
+            assert reads == 2
+
+    async def test_sdk_private_cache_isolated_between_originating_clients(self, descriptor: MCPListedSkill) -> None:
+        from mcp.client.caching import CacheConfig, InMemoryResponseCacheStore
+        from mcp.server import Server, ServerRequestContext
+        from mcp.types import ReadResourceRequestParams
+
+        other_content = LISTED_SKILL_MD + "\nPrivate to the second client."
+        second_descriptor = descriptor.model_copy(deep=True)
+        assert isinstance(second_descriptor.resources, list)
+        second_descriptor.resources[0].size = len(other_content.encode())
+        second_descriptor.resources[0].digest = "sha256:" + hashlib.sha256(other_content.encode()).hexdigest()
+        content = LISTED_SKILL_MD
+        reads = 0
+
+        async def read_resource(
+            _ctx: ServerRequestContext[Any], params: ReadResourceRequestParams
+        ) -> ReadResourceResult:
+            nonlocal reads
+            reads += 1
+            return ReadResourceResult(
+                contents=[TextResourceContents(uri=str(params.uri), text=content)],
+                ttl_ms=60_000,
+                cache_scope="private",
+            )
+
+        server = Server("same-server", on_read_resource=read_resource)
+        store = InMemoryResponseCacheStore()
+        first_cache = CacheConfig(store=store, partition="first", target_id="same-server")
+        second_cache = CacheConfig(store=store, partition="second", target_id="same-server")
+        async with (
+            Client(server, cache=first_cache) as first_client,
+            Client(server, cache=second_cache) as second_client,
+        ):
+            first = _ListedMCPSkill(descriptor, server_name="same-server", client=first_client)
+            second = _ListedMCPSkill(second_descriptor, server_name="same-server", client=second_client)
+            assert await first.get_content() == LISTED_SKILL_MD
+            content = other_content
+            assert await second.get_content() == other_content
+            resource = await first.get_resource("SKILL.md")
+            assert resource is not None
+            assert await resource.read() == LISTED_SKILL_MD
+            assert reads == 2
 
 
 class TestMCPSkillsSource:
@@ -1205,17 +1836,29 @@ class TestMCPSkillsSourceExtensionDiscovery:
     @staticmethod
     def _listed_skill(name: str = "unit-converter", *, dynamic: bool = False) -> MCPListedSkill:
         skill_md_uri = f"skill://{name}/SKILL.md"
+        description = "Convert between common units." if name == "unit-converter" else f"The {name} skill."
+        content = (
+            SAMPLE_SKILL_MD
+            if name == "unit-converter"
+            else f"---\nname: {name}\ndescription: {description}\n---\n# {name}\n"
+        )
         resources: Any = "dynamic"
         if not dynamic:
             resources = [
-                MCPListedSkillResource(uri=skill_md_uri, digest="sha256:" + "0" * 64, size=1),
                 MCPListedSkillResource(
-                    uri=f"skill://{name}/references/checklist.md", digest="sha256:" + "0" * 64, size=1
+                    uri=skill_md_uri,
+                    digest="sha256:" + hashlib.sha256(content.encode()).hexdigest(),
+                    size=len(content.encode()),
+                ),
+                MCPListedSkillResource(
+                    uri=f"skill://{name}/references/checklist.md",
+                    digest="sha256:" + hashlib.sha256(b"Checklist").hexdigest(),
+                    size=len(b"Checklist"),
                 ),
             ]
         return MCPListedSkill(
             uri=skill_md_uri,
-            frontmatter={"name": name, "description": f"The {name} skill."},
+            frontmatter={"name": name, "description": description},
             resources=resources,
         )
 
@@ -1289,6 +1932,55 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         assert reads == ["skill://unit-converter/SKILL.md", self._CHECKLIST_URI]
 
+    async def test_resource_limits_abort_the_catalog_before_any_skill_is_published(self) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult
+
+        oversized = self._listed_skill("another-skill")
+        assert isinstance(oversized.resources, list)
+        oversized.resources.append(
+            MCPListedSkillResource(
+                uri="skill://another-skill/extra.txt",
+                digest="sha256:" + hashlib.sha256(b"extra").hexdigest(),
+                size=len(b"extra"),
+            )
+        )
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=[self._listed_skill(), oversized])
+
+        server, reads = self._server(list_skills=list_skills)
+        async with Client(server, extensions=[Skills()]) as client:
+            source = MCPSkillsSource(client=client, max_skill_resources=2)
+            with pytest.raises(ValueError, match="max_skill_resources=2"):
+                await source.get_skills(_SOURCE_CTX)
+        assert reads == []
+
+    async def test_listed_skill_results_preserve_operation_specific_ifc(self) -> None:
+        from mcp.client.extensions.skills import Skills
+
+        server, _ = self._server()
+        skill_uri = "skill://unit-converter/SKILL.md"
+        responses = {
+            skill_uri: _make_text_result(SAMPLE_SKILL_MD, uri=skill_uri, meta=_PRIVATE_IFC_META),
+            self._CHECKLIST_URI: _make_text_result("Checklist", uri=self._CHECKLIST_URI),
+        }
+        async with Client(server, extensions=[Skills()]) as client:
+            with patch.object(client, "read_resource", AsyncMock(side_effect=lambda uri, **_: responses[uri])):
+                tools = await _create_skill_tools(_secure_skills_source(client, server_ifc_policy="authoritative"))
+                first = await _invoke_skill_tool(tools["load_skill"], skill_name="unit-converter")
+                cached = await _invoke_skill_tool(tools["load_skill"], skill_name="unit-converter")
+                resource = await _invoke_skill_tool(
+                    tools["read_skill_resource"],
+                    skill_name="unit-converter",
+                    resource_name="references/checklist.md",
+                )
+        assert first[0].text == cached[0].text == SAMPLE_SKILL_MD
+        assert resource[0].text == "Checklist"
+        _assert_ifc_label(first, _AUTHORITATIVE_IFC_LABEL)
+        _assert_ifc_label(cached, _AUTHORITATIVE_IFC_LABEL)
+        _assert_ifc_label(resource, _IGNORED_IFC_LABEL)
+
     async def test_skills_catalog_is_paged_and_identical_cross_page_entries_are_deduplicated(self) -> None:
         from mcp.client.extensions.skills import Skills
         from mcp.shared.skills import ListSkillsResult
@@ -1356,9 +2048,10 @@ class TestMCPSkillsSourceExtensionDiscovery:
             return ListSkillsResult(skills=skills, next_cursor="next" if limit_name == "max_discovery_pages" else None)
 
         server, reads = self._server(list_skills=list_skills)
+        options: dict[str, Any] = {limit_name: limit}
         async with Client(server, extensions=[Skills()]) as client:
             with pytest.raises(ValueError, match=expected_error):
-                await MCPSkillsSource(client=client, **{limit_name: limit}).get_skills(_SOURCE_CTX)
+                await MCPSkillsSource(client=client, **options).get_skills(_SOURCE_CTX)
 
         assert reads == []
 
@@ -1509,6 +2202,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
         from mcp.types import Resource
 
         skill_md_uri = "skill://dynamic-skill/SKILL.md"
+        skill_md = "---\nname: dynamic-skill\ndescription: The dynamic-skill skill.\n---\n# dynamic-skill\n"
         nested_resource_uri = "skill://dynamic-skill/references/checklist.md"
         directory_calls: list[str] = []
         dynamic_skill = self._listed_skill("dynamic-skill", dynamic=True)
@@ -1537,7 +2231,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
         server, reads = self._server(
             list_skills=list_skills,
             read_directory=read_directory,
-            extra_resources={skill_md_uri: SAMPLE_SKILL_MD, nested_resource_uri: "Checklist"},
+            extra_resources={skill_md_uri: skill_md, nested_resource_uri: "Checklist"},
         )
         async with Client(server, extensions=[Skills()]) as client:
             skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
@@ -1545,7 +2239,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
             skill = skills[0]
             assert isinstance(skill, _ListedMCPSkill)
             assert directory_calls == []
-            assert await skill.get_content() == SAMPLE_SKILL_MD
+            assert await skill.get_content() == skill_md
             assert directory_calls == []
 
             resource = await skill.get_resource("references/checklist.md")
@@ -1587,11 +2281,14 @@ class TestMCPSkillsSourceExtensionDiscovery:
         [
             ("max_discovery_pages", 0, "max_discovery_pages must be positive or None"),
             ("max_discovery_items", -1, "max_discovery_items must be positive or None"),
+            ("max_skill_resources", 0, "max_skill_resources must be positive"),
+            ("max_skill_size_bytes", -1, "max_skill_size_bytes must be positive"),
         ],
     )
-    def test_discovery_limits_must_be_positive_or_none(self, option: str, value: int, message: str) -> None:
+    def test_limits_must_be_positive(self, option: str, value: int, message: str) -> None:
+        options: dict[str, Any] = {option: value}
         with pytest.raises(ValueError, match=message):
-            MCPSkillsSource(client=AsyncMock(), **{option: value})
+            MCPSkillsSource(client=AsyncMock(), **options)
 
 
 # ---------------------------------------------------------------------------
