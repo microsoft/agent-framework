@@ -341,16 +341,18 @@ internal sealed class WorkflowExpressionEngine
         string? expressionText = GetExpressionText(expression);
 
         this.ValidateExpression(expressionText);
-        ImmutableArray<string> sensitiveReferences = this.GetSensitiveReferences(expression);
+        ImmutableArray<string> sensitiveReferences = this.GetSensitiveReferences(expression, out bool isBound);
         SensitivityLevel sensitivity = sensitiveReferences.IsEmpty ? SensitivityLevel.None : SensitivityLevel.Sensitive;
+        if (!isBound)
+        {
+            return BlankResult(FormulaType.Blank);
+        }
+
         FormulaValue result = this._state.Engine.Eval(expressionText, options: this._parserOptions);
 
         if (sensitivity == SensitivityLevel.Sensitive && ContainsError(result))
         {
-            Trace.TraceWarning(
-                "Expression evaluation returned a blank result for references: {0}.",
-                string.Join(", ", sensitiveReferences));
-            return new(FormulaValue.NewBlank(result.Type), sensitivity);
+            return BlankResult(result.Type);
         }
 
         if (result is ErrorValue errorValue)
@@ -359,6 +361,14 @@ internal sealed class WorkflowExpressionEngine
         }
 
         return new(result, sensitivity);
+
+        EvaluationResult<FormulaValue> BlankResult(FormulaType type)
+        {
+            Trace.TraceWarning(
+                "Expression evaluation returned a blank result for references: {0}.",
+                string.Join(", ", sensitiveReferences));
+            return new(FormulaValue.NewBlank(type), sensitivity);
+        }
     }
 
     public void Validate(BotElement element)
@@ -447,8 +457,9 @@ internal sealed class WorkflowExpressionEngine
             _ => false,
         };
 
-    private ImmutableArray<string> GetSensitiveReferences(ExpressionBase expression)
+    private ImmutableArray<string> GetSensitiveReferences(ExpressionBase expression, out bool isBound)
     {
+        isBound = true;
         if (expression.VariableReference is { VariableName: string variableName })
         {
             return GetReferenceSensitivity(expression.VariableReference.NamespaceAlias, variableName) == SensitivityLevel.Sensitive
@@ -463,7 +474,10 @@ internal sealed class WorkflowExpressionEngine
         }
 
         CheckResult checkResult = this._state.Engine.Check(expressionText, options: this._parserOptions);
-        checkResult.ThrowOnErrors();
+        if (!checkResult.Parse.IsSuccess)
+        {
+            checkResult.ThrowOnErrors();
+        }
 
         HashSet<string> sensitiveReferences = new(StringComparer.Ordinal);
         foreach ((string? ScopeName, string VariableName) reference in GetVariableReferences(checkResult.Parse.Root))
@@ -474,6 +488,14 @@ internal sealed class WorkflowExpressionEngine
                     ? reference.VariableName
                     : $"{reference.ScopeName}.{reference.VariableName}");
             }
+        }
+
+        // The type of a labeled variable follows its value, so a binding failure is
+        // reported the same way as an evaluation failure rather than ending the action.
+        isBound = checkResult.IsSuccess;
+        if (!isBound && sensitiveReferences.Count == 0)
+        {
+            checkResult.ThrowOnErrors();
         }
 
         return [.. sensitiveReferences];
