@@ -27,7 +27,7 @@ from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
 from typing import Annotated, Any, Never, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -167,6 +167,68 @@ def _parse_sse_events(body: str) -> list[dict[str, Any]]:
 def _sse_event_types(events: list[dict[str, Any]]) -> list[str]:
     """Extract event type strings from parsed SSE events."""
     return [e["event"] for e in events]
+
+
+@pytest.mark.integration
+@pytest.mark.flaky
+@skip_if_foundry_hosting_integration_tests_disabled
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
+async def test_native_search_then_local_function_with_host_managed_history(
+    live_native_search_server: tuple[ResponsesHostServer, FoundryChatClient, list[str]],
+    tool_name: str,
+    stream: bool,
+) -> None:
+    server, client, calls = live_native_search_server
+    answer = "CONTOSO-ORCHARD-68142" if tool_name == "file_search" else "https://www.python.org/"
+    search_prompt = (
+        "Use file_search to find the Contoso orchard code. Return that exact code."
+        if tool_name == "file_search"
+        else "Use web_search to find the official Python website. Return its URL."
+    )
+    followup = (
+        "Call confirm_search_answer with the orchard code from your previous answer. Return the exact tool result."
+        if tool_name == "file_search"
+        else f"Call confirm_search_answer with {answer}. Return the exact tool result."
+    )
+    bodies: list[dict[str, Any]] = []
+    with patch.object(
+        client.client.responses.with_raw_response,
+        "create",
+        wraps=client.client.responses.with_raw_response.create,
+    ) as create:
+        for prompt in (search_prompt, followup):
+            payload: dict[str, Any] = {"input": prompt, "stream": stream}
+            if bodies:
+                payload["previous_response_id"] = bodies[0]["id"]
+            response = await _post_json(server, payload)
+            assert response.status_code == 200, response.text
+            body = (
+                next(
+                    event["data"]["response"]
+                    for event in _parse_sse_events(response.text)
+                    if event["event"] in ("response.completed", "response.failed")
+                )
+                if stream
+                else response.json()
+            )
+            assert body["status"] == "completed", body
+            bodies.append(body)
+
+    search_items = [item for item in bodies[0]["output"] if item["type"] == f"{tool_name}_call"]
+    assert search_items, json.dumps(bodies[0]["output"])
+    if tool_name == "file_search":
+        assert all(item.get("results") is None for item in search_items)
+    assert calls == [answer]
+    final_text = " ".join(
+        part.get("text", "") for item in bodies[1]["output"] if item["type"] == "message" for part in item["content"]
+    )
+    assert f"CONFIRMED:{answer}" in final_text, json.dumps(bodies[1]["output"])
+    assert create.call_count >= 3
+    for call in create.call_args_list:
+        assert call.kwargs["store"] is False
+        assert not call.kwargs.get("previous_response_id")
+        assert "file_search_call.results" not in call.kwargs.get("include", [])
 
 
 # ---------------------------------------------------------------------------

@@ -36,6 +36,128 @@ from .toolbox_approval_helpers import (  # pyrefly: ignore[missing-import] - pyt
 
 _PYTHON_SOURCE_URL = "https://www.python.org/downloads/release/python-31315/"
 _DOCS_SOURCE_URL = "https://docs.python.org/3/whatsnew/3.13.html"
+_NATIVE_SEARCH_QUERY = "kestrel"
+_NATIVE_SEARCH_RESULT = {"file_id": "file_1", "filename": "notes.txt", "score": 0.9, "text": "Result"}
+
+
+class _SplitNativeSearchExecutor(Executor):
+    """Emit a native search call and its result in separate workflow supersteps."""
+
+    def __init__(
+        self,
+        tool_name: Literal["file_search", "web_search"],
+        *,
+        structured: bool = False,
+        unmatched: bool = False,
+        fail_after_call: bool = False,
+        effects: list[int] | None = None,
+        result_gate: asyncio.Event | None = None,
+    ) -> None:
+        super().__init__("split-native-search")
+        self.tool_name = tool_name
+        self.structured = structured
+        self.unmatched = unmatched
+        self.fail_after_call = fail_after_call
+        self.effects = effects
+        self.result_gate = result_gate
+
+    @handler
+    async def run(self, step: int, ctx: WorkflowContext[int, Any]) -> None:
+        if not step and self.result_gate is not None:
+            await self.result_gate.wait()
+        if self.effects is not None:
+            self.effects.append(step)
+        call_id = ("fs_" if self.tool_name == "file_search" else "ws_") + "a" * 48
+        action = {"type": "search", "query": _NATIVE_SEARCH_QUERY}
+        if step:
+            arguments = {"queries": [_NATIVE_SEARCH_QUERY]} if self.tool_name == "file_search" else action
+            call = Content.from_search_tool_call(
+                call_id, tool_name=self.tool_name, arguments=arguments, status="in_progress"
+            )
+            await ctx.yield_output(Message("assistant", [call]))
+            if self.structured:
+                await ctx.yield_output({"progress": "searching"})
+            if not self.unmatched:
+                await ctx.send_message(0)
+        else:
+            if self.fail_after_call:
+                await ctx.yield_output(Message("assistant", [Content.from_text("uncommitted output")]))
+                raise RuntimeError("The search result superstep failed.")
+            result: dict[str, Any] = (
+                {"results": [_NATIVE_SEARCH_RESULT]} if self.tool_name == "file_search" else {"action": action}
+            )
+            content = Content.from_search_tool_result(
+                call_id, tool_name=self.tool_name, result=result, status="completed"
+            )
+            await ctx.yield_output(Message("assistant", [content]))
+
+
+def _native_search_workflow(
+    tool_name: Literal["file_search", "web_search"],
+    *,
+    structured: bool = False,
+    unmatched: bool = False,
+    fail_after_call: bool = False,
+    effects: list[int] | None = None,
+    result_gate: asyncio.Event | None = None,
+) -> Workflow:
+    executor = _SplitNativeSearchExecutor(
+        tool_name,
+        structured=structured,
+        unmatched=unmatched,
+        fail_after_call=fail_after_call,
+        effects=effects,
+        result_gate=result_gate,
+    )
+    return WorkflowBuilder(name="native-search", start_executor=executor).add_edge(executor, executor).build()
+
+
+def _native_search_provider_transport(
+    requests: list[dict[str, Any]], item: Mapping[str, Any]
+) -> Callable[[Any], httpx.Response]:
+    """Serve one search response, then an empty follow-up, while recording provider requests."""
+
+    def handle(request: Any) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        payload = requests[-1]
+        if payload.get("store") is False and any(
+            item.get("type") == "file_search_call" and item.get("results") is None for item in payload["input"]
+        ):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Search item not found. Items are not persisted when store is set to false.",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        events: list[dict[str, Any]] = []
+        if len(requests) == 1:
+            added = dict(item)
+            added["status"] = "in_progress"
+            if added["type"] == "file_search_call":
+                added["queries"] = []
+                added.pop("results", None)
+            else:
+                added["action"] = {"type": "search"}
+            events.extend([
+                {"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": added},
+                {"type": "response.output_item.done", "sequence_number": 2, "output_index": 0, "item": dict(item)},
+            ])
+        response = {
+            "id": f"resp_inner_{len(requests)}",
+            "object": "response",
+            "created_at": 0,
+            "model": "test-model",
+            "status": "completed",
+            "output": [dict(item)] if len(requests) == 1 else [],
+        }
+        events.append({"type": "response.completed", "sequence_number": 3, "response": response})
+        body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+
+    return handle
 
 
 class _ToolResultServer(ToolboxApprovalServer):

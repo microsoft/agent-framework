@@ -69,6 +69,8 @@ from .usage_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's 
     UsageSequenceExecutor,
 )
 from .web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    _NATIVE_SEARCH_QUERY,
+    _NATIVE_SEARCH_RESULT,
     _citation_reply,
     _CitationWorkflowExecutor,
     _collect_workflow_events,
@@ -76,6 +78,7 @@ from .web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pyte
     _fail_after_workflow_stage,
     _gate_workflow_stage,
     _interrupt_after_workflow_event,
+    _native_search_workflow,
     _ordered_citation_workflow,
     _PausedCitationExecutor,
     _read_citation_response,
@@ -1425,6 +1428,129 @@ async def test_native_workflow_streams_final_sources_consistently() -> None:
     completed = next(event["response"] for event in events if event["type"] == "response.completed")
     messages = [item for item in completed["output"] if item["type"] == "message"]
     assert messages[-1]["content"][0]["annotations"] == expected
+
+
+@pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
+@pytest.mark.parametrize("structured", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stored", [False, True])
+async def test_native_search_spans_workflow_flushes(
+    tool_name: Literal["file_search", "web_search"], structured: bool, stream: bool, stored: bool
+) -> None:
+    server = _server(lambda request: _native_search_workflow(tool_name, structured=structured), parser=_parse_count)
+    response = await _post_raw(server, "1", store=stored, stream=stream)
+    body, events = _read_citation_response(response, stream=stream)
+
+    assert body["status"] == "completed", body
+    expected_type = f"{tool_name}_call"
+    assert [item["type"] for item in body["output"]] == (["structured_outputs"] if structured else []) + [expected_type]
+    item = body["output"][-1]
+    assert item["status"] == "completed"
+    if tool_name == "file_search":
+        assert item["queries"] == [_NATIVE_SEARCH_QUERY]
+        assert item["results"] == [_NATIVE_SEARCH_RESULT]
+    else:
+        assert item["action"] == {"type": "search", "query": _NATIVE_SEARCH_QUERY}
+    if stream:
+        added = [
+            event
+            for event in events
+            if event["type"] == "response.output_item.added" and event["item"]["type"] == expected_type
+        ]
+        done = [
+            event
+            for event in events
+            if event["type"] == "response.output_item.done" and event["item"]["type"] == expected_type
+        ]
+        assert len(added) == len(done) == 1
+        assert done[0]["item"]["status"] == "completed"
+
+
+@pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
+async def test_unmatched_native_search_is_finalized_at_workflow_terminal(
+    tool_name: Literal["file_search", "web_search"],
+) -> None:
+    server = _server(lambda request: _native_search_workflow(tool_name, unmatched=True), parser=_parse_count)
+
+    body = await _post(server, "1", store=True)
+
+    assert body["status"] == "completed", body
+    assert [item["type"] for item in body["output"]] == [f"{tool_name}_call"]
+    assert body["output"][0]["status"] == "incomplete"
+
+
+@pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stored", [False, True])
+async def test_workflow_failure_finalizes_committed_search_but_withholds_failed_superstep(
+    tool_name: Literal["file_search", "web_search"], stream: bool, stored: bool
+) -> None:
+    server = _server(lambda request: _native_search_workflow(tool_name, fail_after_call=True), parser=_parse_count)
+
+    response = await _post_raw(server, "1", store=stored, stream=stream)
+    body, events = _read_citation_response(response, stream=stream)
+
+    assert body["status"] == "failed", body
+    assert [item["type"] for item in body["output"]] == [f"{tool_name}_call"]
+    assert body["output"][0]["status"] == "incomplete"
+    if stream:
+        done = [
+            event
+            for event in events
+            if event["type"] == "response.output_item.done" and event["item"]["type"] == f"{tool_name}_call"
+        ]
+        assert len(done) == 1
+        assert done[0]["item"]["status"] == "incomplete"
+
+
+async def test_pending_native_search_survives_workflow_shutdown_and_recovery(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    effects: list[int] = []
+    gate = asyncio.Event()
+    server = _server(
+        lambda request: _native_search_workflow("file_search", effects=effects, result_gate=gate),
+        parser=lambda request: WorkflowTurn(input=1),
+        response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
+        resilient_background=True,
+    )
+    request = CreateResponse(input="1", store=True, background=True)
+    context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+    platform = FoundryAgentRequestContext(session_id="sandbox", user_id="user", call_id="call")
+    token = set_request_context(platform)
+    try:
+        with (
+            patch.object(_SignalledIterator, "__anext__", new=_interrupt_after_workflow_event(signal=context.shutdown)),
+            patch.object(ResponseContext, "exit_for_recovery", new=AsyncMock(side_effect=ResponseExitForRecovery())),
+            pytest.raises(ResponseExitForRecovery),
+        ):
+            await _collect_workflow_events(server, request, context, asyncio.Event())
+
+        binding_store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", "user", "call", False))
+        record, _ = await binding_store.get_response(context.response_id)
+        assert record is not None and record.snapshot is not None
+        assert record.snapshot["output"] == []
+        assert len(record.snapshot["internal_metadata"]["_foundry_pending_search_calls"]) == 1
+        assert effects == [1]
+
+        gate.set()
+        recovered = ResponseContext(response_id=context.response_id, mode_flags=MagicMock())
+        recovered.is_recovery = True
+        events = await _collect_workflow_events(server, request, recovered, asyncio.Event())
+        completed = next(
+            event["response"]
+            for event in events
+            if isinstance(event, Mapping) and event.get("type") == "response.completed"
+        )
+        assert effects == [1, 0]
+        assert [item["type"] for item in completed["output"]] == ["file_search_call"]
+        assert completed["output"][0]["queries"] == [_NATIVE_SEARCH_QUERY]
+        assert completed["output"][0]["results"] == [_NATIVE_SEARCH_RESULT]
+        assert "_foundry_pending_search_calls" not in completed.get("internal_metadata", {})
+    finally:
+        gate.set()
+        reset_request_context(token)
 
 
 @pytest.mark.parametrize("output_first", [False, True])

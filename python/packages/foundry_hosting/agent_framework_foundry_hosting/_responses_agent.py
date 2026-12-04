@@ -1583,7 +1583,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 # below so its partial output is not misreported as a failure.
                 return
 
-            for event in tracker.close(final_answer=True):
+            for event in tracker.close(final_answer=True, finalize_search=True):
                 yield event
 
             if cancellation_signal.is_set() and context.client_cancelled:
@@ -2755,7 +2755,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         _log_response_failure(phase, response_id, ex)
         if tracker is not None:
             try:
-                yield from tracker.close()
+                yield from tracker.close(finalize_search=True)
             except Exception as close_error:
                 _log_response_failure("failed tracker cleanup", response_id, close_error)
             tracker.discard_pending_citations()

@@ -219,6 +219,7 @@ _OPENAI_IMAGE_DETAIL_KEY = "image_detail"
 _OPENAI_ITEM_ID_KEY = "item_id"
 _OPENAI_LOGPROBS_KEY = "logprobs"
 _OPENAI_REASONING_TEXT_KEY = "reasoning_text"
+_OPENAI_SEARCH_QUERIES_KEY = "search_queries"
 _OPENAI_SHELL_ENVIRONMENT_NAMESPACE_KEY = "shell_environment"
 _OPENAI_SHELL_OUTPUT_TYPE_NAMESPACE_KEY = "shell_output_type"
 _OPENAI_LOCAL_SHELL_CALL_ITEM_ID_NAMESPACE_KEY = "local_shell_call_item_id"
@@ -240,6 +241,9 @@ def _provider_status(value: Any) -> str | None:
 # coalesces these markers into the most recent matching `mcp_call` input
 # item before returning, dropping any that are unmatched.
 _AF_MCP_PENDING_OUTPUT_KEY = "__af_pending_mcp_result__"
+_AF_SEARCH_CONTENT_KEY = "__af_search_content__"
+_SEARCH_ITEM_TYPES = {"file_search": "file_search_call", "web_search": "web_search_call"}
+_SEARCH_ITEM_STATUSES = frozenset({"in_progress", "searching", "completed", "incomplete", "failed"})
 
 
 class OpenAIContinuationToken(ContinuationToken):
@@ -1767,7 +1771,12 @@ class RawOpenAIChatClient(
         request_uses_service_side_storage = False
         for key in ("conversation_id", "previous_response_id", "conversation"):
             value = options.get(key)
-            if isinstance(value, str) and value:
+            continuation_id = (
+                cast(Mapping[str, Any], value).get("id")
+                if key == "conversation" and isinstance(value, Mapping)
+                else value
+            )
+            if isinstance(continuation_id, str) and continuation_id:
                 request_uses_service_side_storage = True
                 break
         if not request_uses_service_side_storage:
@@ -1910,7 +1919,133 @@ class RawOpenAIChatClient(
         flat = list(chain.from_iterable(list_of_list))
         # Coalesce hosted-MCP result markers onto matching mcp_call input
         # items (drop unmatched). See `_AF_MCP_PENDING_OUTPUT_KEY`.
-        return self._coalesce_pending_mcp_results(flat)
+        return self._coalesce_search_items(self._coalesce_pending_mcp_results(flat))
+
+    def _coalesce_search_items(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Combine native search calls and results while retaining the call's position."""
+        output: list[dict[str, Any]] = []
+        pending: dict[tuple[str, str], int] = {}
+        seen: set[tuple[str, str]] = set()
+        for item in items:
+            content = item.get(_AF_SEARCH_CONTENT_KEY)
+            if not isinstance(content, Content):
+                output.append(item)
+                continue
+            if not content.call_id or content.tool_name not in _SEARCH_ITEM_TYPES:
+                raise ChatClientInvalidRequestException("Native search replay requires a tool name and call ID.")
+            key = (content.tool_name, content.call_id)
+            if content.type == "search_tool_call":
+                if key in seen:
+                    raise ChatClientInvalidRequestException(
+                        f"Native search replay has a duplicate {content.tool_name} call ID {content.call_id!r}."
+                    )
+                seen.add(key)
+                pending[key] = len(output)
+                output.append(item)
+            else:
+                call_index = pending.pop(key, None)
+                if call_index is None:
+                    if key in seen:
+                        raise ChatClientInvalidRequestException(
+                            f"Native search replay has a duplicate {content.tool_name} result ID {content.call_id!r}."
+                        )
+                    seen.add(key)
+                    output.append(self._prepare_search_item_for_openai(None, content))
+                else:
+                    call = cast(Content, output[call_index][_AF_SEARCH_CONTENT_KEY])
+                    output[call_index] = self._prepare_search_item_for_openai(call, content)
+        for call_index in pending.values():
+            call = cast(Content, output[call_index][_AF_SEARCH_CONTENT_KEY])
+            output[call_index] = self._prepare_search_item_for_openai(call, None)
+        return output
+
+    def _prepare_search_item_for_openai(self, call: Content | None, result: Content | None) -> dict[str, Any]:
+        """Reconstruct search history without requiring a stored provider item."""
+        source = result or call
+        if source is None or not source.call_id or source.tool_name not in _SEARCH_ITEM_TYPES:
+            raise ChatClientInvalidRequestException("Native search replay requires a tool name and call ID.")
+        raw = self._serialize_provider_payload(source.raw_representation)
+        raw_item: Mapping[str, Any] = cast(Mapping[str, Any], raw) if isinstance(raw, Mapping) else {}
+        arguments: Any = self._serialize_provider_payload(call.arguments) if call is not None else {}
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError as exc:
+                raise ChatClientInvalidRequestException("Native search call arguments must be a JSON object.") from exc
+        call_payload: Mapping[str, Any] = cast(Mapping[str, Any], arguments) if isinstance(arguments, Mapping) else {}
+        result_value: Any = self._serialize_provider_payload(result.result) if result is not None else {}
+        result_payload: Mapping[str, Any] = (
+            cast(Mapping[str, Any], result_value) if isinstance(result_value, Mapping) else {}
+        )
+        status: Any = (result.status if result is not None else None) or (call.status if call is not None else None)
+        status = status or raw_item.get("status") or ("completed" if result is not None else "incomplete")
+        if not isinstance(status, str) or status not in _SEARCH_ITEM_STATUSES:
+            raise ChatClientInvalidRequestException(f"Native search replay has an unsupported status: {status!r}.")
+        item: dict[str, Any] = {
+            "type": _SEARCH_ITEM_TYPES[source.tool_name],
+            "id": source.call_id,
+            "status": status,
+        }
+        if source.tool_name == "file_search":
+            queries: list[str] = []
+            found_queries = False
+            for candidate in (
+                _get_openai_metadata(result.additional_properties, _OPENAI_SEARCH_QUERIES_KEY)
+                if result is not None
+                else None,
+                result_payload.get("queries"),
+                raw_item.get("queries"),
+                call_payload.get("queries"),
+            ):
+                if candidate is None:
+                    continue
+                if not isinstance(candidate, list) or not all(
+                    isinstance(query, str) for query in cast(list[Any], candidate)
+                ):
+                    raise ChatClientInvalidRequestException(
+                        "Stateless file search replay requires valid original queries."
+                    )
+                candidate_queries = cast(list[str], candidate)
+                found_queries = True
+                if candidate_queries:
+                    queries = candidate_queries
+                    break
+            if not found_queries:
+                raise ChatClientInvalidRequestException(
+                    "Stateless file search replay requires the original queries. "
+                    "Use service-side continuation or preserve the search call."
+                )
+            item["queries"] = queries
+            if "results" in result_payload:
+                item["results"] = result_payload["results"]
+            elif "results" in raw_item:
+                item["results"] = raw_item["results"]
+            if item.get("results") is None:
+                # Without results, the provider treats this native item as a stored-item lookup.
+                # Retain the known metadata as context rather than inventing empty search results.
+                return {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": json.dumps(item),
+                }
+        else:
+            action: Any = result_payload.get("action") or raw_item.get("action") or call_payload
+            if not isinstance(action, Mapping):
+                raise ChatClientInvalidRequestException(
+                    "Stateless web search replay requires the original action. "
+                    "Use service-side continuation or preserve the search call."
+                )
+            action_fields = cast(Mapping[str, Any], action)
+            if action_fields.get("type") not in {"search", "open_page", "find_in_page"} or (
+                action_fields.get("type") == "find_in_page"
+                and (not isinstance(action_fields.get("pattern"), str) or not isinstance(action_fields.get("url"), str))
+            ):
+                raise ChatClientInvalidRequestException(
+                    "Stateless web search replay requires the original action. "
+                    "Use service-side continuation or preserve the search call."
+                )
+            item["action"] = dict(action_fields)
+        return item
 
     def _validate_reasoning_groups_for_stateless_replay(
         self,
@@ -1942,6 +2077,8 @@ class RawOpenAIChatClient(
                     "computer_tool_result",
                     "mcp_server_tool_call",
                     "mcp_server_tool_result",
+                    "search_tool_call",
+                    "search_tool_result",
                 }
                 and content.call_id
             ]
@@ -2103,6 +2240,13 @@ class RawOpenAIChatClient(
                             replays_local_storage=replays_local_storage,
                         )
                     )
+                case "search_tool_call" | "search_tool_result":
+                    if request_uses_service_side_storage or content.tool_name not in _SEARCH_ITEM_TYPES:
+                        continue
+                    if "content" in args or "tool_calls" in args:
+                        all_messages.append(args)
+                        args = {"type": "message", "role": message.role}
+                    all_messages.append({_AF_SEARCH_CONTENT_KEY: content})
                 case "function_approval_request":
                     # Service-stored hosted requests are already present remotely, and local approvals
                     # are resolved in-process; neither should be serialized as an MCP input item.
@@ -3439,13 +3583,17 @@ class RawOpenAIChatClient(
         call_id = getattr(item, "id", None) or getattr(item, "call_id", None) or ""
         if item_type == "web_search_call":
             result = {"action": self._serialize_provider_payload(getattr(item, "action", None))}
+            additional_properties = None
         else:
             result = {"results": self._serialize_provider_payload(getattr(item, "results", None))}
+            queries = self._serialize_provider_payload(getattr(item, "queries", None))
+            additional_properties = _openai_additional_properties({_OPENAI_SEARCH_QUERIES_KEY: queries})
         return Content.from_search_tool_result(
             call_id=call_id,
             tool_name=self._get_search_tool_name(item_type),
             result=result,
             status=_provider_status(getattr(item, "status", None)),
+            additional_properties=additional_properties,
             raw_representation=item,
         )
 

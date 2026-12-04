@@ -197,7 +197,7 @@ def _unambiguous_approval_pairs(messages: Sequence[Message]) -> list[tuple[int, 
 
 def _unambiguous_tool_call_output_pairs(messages: Sequence[Message]) -> list[tuple[int, int]]:
     """Pair tool results and approval requests with unambiguous declaration occurrences."""
-    unmatched_declaration_indices: dict[tuple[str, str], list[int]] = {}
+    unmatched_declaration_indices: dict[tuple[str, str, str], list[int]] = {}
     pairs: list[tuple[int, int]] = []
 
     for message_index, message in enumerate(messages):
@@ -209,20 +209,36 @@ def _unambiguous_tool_call_output_pairs(messages: Sequence[Message]) -> list[tup
                 and content.type in ("function_call", "computer_tool_call")
                 and content.call_id
             ):
-                unmatched_declaration_indices.setdefault((content.type, content.call_id), []).append(message_index)
+                unmatched_declaration_indices.setdefault((content.type, "", content.call_id), []).append(message_index)
+                continue
+            if (
+                message.role == "assistant"
+                and content.type == "search_tool_call"
+                and content.call_id
+                and content.tool_name
+            ):
+                unmatched_declaration_indices.setdefault(
+                    ("search_tool_call", content.tool_name, content.call_id), []
+                ).append(message_index)
                 continue
             if message.role == "assistant" and content.type == "function_approval_request":
                 function_call = getattr(content, "function_call", None)
                 call_id = getattr(function_call, "call_id", None)
-                candidates = unmatched_declaration_indices.get(("function_call", call_id)) if call_id else None
+                candidates = unmatched_declaration_indices.get(("function_call", "", call_id)) if call_id else None
                 if candidates is not None and len(candidates) == 1:
                     # The same declaration also owns the later tool result.
                     pairs.append((candidates[0], message_index))
                 continue
-            if content.type not in ("function_result", "computer_tool_result") or not content.call_id:
+            if content.type == "search_tool_result":
+                if not content.call_id or not content.tool_name:
+                    continue
+                identity = ("search_tool_call", content.tool_name, content.call_id)
+            elif content.type in ("function_result", "computer_tool_result") and content.call_id:
+                call_type = "function_call" if content.type == "function_result" else "computer_tool_call"
+                identity = (call_type, "", content.call_id)
+            else:
                 continue
-            call_type = "function_call" if content.type == "function_result" else "computer_tool_call"
-            candidates = unmatched_declaration_indices.get((call_type, content.call_id))
+            candidates = unmatched_declaration_indices.get(identity)
             if candidates is None or len(candidates) != 1:
                 continue
             pairs.append((candidates.pop(), message_index))
@@ -291,6 +307,8 @@ def _link_tool_call_result_spans(messages: Sequence[Message], spans: list[dict[s
         result_span_index = span_by_message_index[result_message_index]
         if declaration_span_index < result_span_index and union(result_span_index, declaration_span_index):
             linked = True
+            if _has_content_type(messages[declaration_message_index], "search_tool_call"):
+                spans[result_span_index]["kind"] = spans[declaration_span_index]["kind"]
     if not linked:
         return
 
@@ -324,7 +342,7 @@ def group_messages(
     Returns:
         Ordered list of lightweight span dicts with keys:
         ``group_id``, ``kind``, ``start_index``, ``end_index``, ``has_reasoning``.
-        Non-contiguous function or computer call/result spans share a group id.
+        Non-contiguous function, computer, and native search call/result spans share a group id.
     """
     _ensure_message_ids(messages, id_offset=id_offset, reserved_ids=reserved_ids)
     spans: list[dict[str, Any]] = []
@@ -893,7 +911,7 @@ def _reannotation_start(messages: Sequence[Message], index: int) -> int:
 
 
 def _tool_pair_reannotation_start(messages: Sequence[Message], start_index: int) -> int:
-    unmatched_declaration_indices: dict[tuple[str, str], list[int]] = {}
+    unmatched_declaration_indices: dict[tuple[str, str, str], list[int]] = {}
     matching_indices: list[int] = []
     for message_index, message in enumerate(messages):
         if message.role not in ("assistant", "tool"):
@@ -904,12 +922,28 @@ def _tool_pair_reannotation_start(messages: Sequence[Message], start_index: int)
                 and content.type in ("function_call", "computer_tool_call")
                 and content.call_id
             ):
-                unmatched_declaration_indices.setdefault((content.type, content.call_id), []).append(message_index)
+                unmatched_declaration_indices.setdefault((content.type, "", content.call_id), []).append(message_index)
                 continue
-            if content.type not in ("function_result", "computer_tool_result") or not content.call_id:
+            if (
+                message.role == "assistant"
+                and content.type == "search_tool_call"
+                and content.call_id
+                and content.tool_name
+            ):
+                unmatched_declaration_indices.setdefault(
+                    ("search_tool_call", content.tool_name, content.call_id), []
+                ).append(message_index)
                 continue
-            call_type = "function_call" if content.type == "function_result" else "computer_tool_call"
-            candidates = unmatched_declaration_indices.get((call_type, content.call_id))
+            if content.type == "search_tool_result":
+                if not content.call_id or not content.tool_name:
+                    continue
+                identity = ("search_tool_call", content.tool_name, content.call_id)
+            elif content.type in ("function_result", "computer_tool_result") and content.call_id:
+                call_type = "function_call" if content.type == "function_result" else "computer_tool_call"
+                identity = (call_type, "", content.call_id)
+            else:
+                continue
+            candidates = unmatched_declaration_indices.get(identity)
             if not candidates:
                 continue
             if message_index >= start_index:
@@ -963,7 +997,12 @@ def annotate_message_groups(
         start_index = min(candidate_starts)
 
     start_index = _reannotation_start(messages, start_index)
-    start_index = _tool_pair_reannotation_start(messages, start_index)
+    while True:
+        expanded_start = _tool_pair_reannotation_start(messages, start_index)
+        if expanded_start >= start_index:
+            break
+        # Expanding for one interleaved pair can expose an earlier result/call pair.
+        start_index = expanded_start
 
     # Linked groups can be non-contiguous, so the last prefix message does not
     # necessarily carry the highest group index.
