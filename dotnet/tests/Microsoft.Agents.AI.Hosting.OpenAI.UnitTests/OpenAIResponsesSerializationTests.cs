@@ -233,6 +233,23 @@ public sealed class OpenAIResponsesSerializationTests : ConformanceTestBase
         Assert.True(JsonElement.DeepEquals(expected.RootElement, serialized.RootElement.GetProperty("conversation")));
     }
 
+    /// <summary>Conversation metadata alone does not establish a reference to a stored conversation.</summary>
+    [Theory]
+    [InlineData("""{"metadata":{"topic":"notes"}}""")]
+    [InlineData("""{"id":null,"metadata":{"topic":"notes"}}""")]
+    public void ConversationReference_WithoutAnId_DoesNotCreateAReference(string conversation)
+    {
+        // Arrange
+        string json = $$"""{"model":"test-model","input":"Find the notes","conversation":{{conversation}}}""";
+
+        // Act
+        var request = JsonSerializer.Deserialize(json, OpenAIHostingJsonContext.Default.CreateResponse);
+
+        // Assert
+        Assert.NotNull(request);
+        Assert.Null(request.Conversation);
+    }
+
     /// <summary>A conversation reference must use an ID string or an object, not a JSON collection.</summary>
     [Fact]
     public void ConversationReference_ArrayReportsInvalidShape()
