@@ -83,6 +83,9 @@ from .web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pyte
     _recoverable_citation_workflow,
     _TextThenStructuredExecutor,
 )
+from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    continuation_workflow,
+)
 
 
 class _Ticket(BaseModel):
@@ -790,6 +793,55 @@ async def test_generic_pending_replies_are_complete_and_consumed_once() -> None:
     replay = await _post(server, full, previous_response_id=first["id"])
     assert replay["status"] == "failed"
     assert not replay["output"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("bare_raw", [False, True])
+async def test_hitl_foreground_provider_progress_completes_and_persists(
+    stream: bool, restart: bool, bare_raw: bool
+) -> None:
+    calls: list[dict[str, Any]] = []
+    responses = InMemoryResponseProvider()
+
+    def create(request: ResponsesRequest) -> Workflow:
+        return continuation_workflow(calls, bare_raw=bare_raw)
+
+    server = _server(create, parser=_parse_text, response_store=responses)
+    first = await _post(server, "review", store=True)
+    assert first["status"] == "completed", first
+    call_ids = [item["call_id"] for item in first["output"]]
+    assert len(set(call_ids)) == 2
+    assert not calls
+    if restart:
+        server = _server(create, parser=_parse_text, response_store=responses)
+    replies = [
+        {"type": "function_call_output", "call_id": call_id, "output": json.dumps(reply)}
+        for call_id, reply in zip(call_ids, ("approved", "confirmed"))
+    ]
+    response = await _post_raw(server, replies, previous_response_id=first["id"], store=True, stream=stream)
+    assert response.status_code == 200
+    if stream:
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        completed = next(event["response"] for event in events if event["type"] == "response.completed")
+    else:
+        completed = response.json()
+    assert completed["status"] == "completed", completed
+    assert _texts(completed) == ["APPROVED"]
+    assert len(calls) == 1
+    assert "continuation_token" not in response.text
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+        retrieved = await client.get(
+            f"/responses/{completed['id']}",
+            params={"agent_session_id": "sandbox"},
+            headers={"x-agent-user-id": "user"},
+        )
+    assert retrieved.status_code == 200
+    assert retrieved.json()["status"] == "completed"
+    assert _texts(retrieved.json()) == ["APPROVED"]
+    replay = await _post(server, replies, previous_response_id=first["id"], store=True)
+    assert replay["status"] == "failed"
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize(
