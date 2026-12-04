@@ -15,6 +15,12 @@ import httpx2 as httpx
 import pytest
 from agent_framework import Content, InMemoryCheckpointStorage
 from agent_framework.exceptions import ToolException, ToolExecutionException
+from declarative_mcp_approval_helpers import (  # pyrefly: ignore[missing-import] # pyright: ignore[reportMissingImports]
+    REVIEWED_ARGUMENTS,
+    approve_after_checkpoint_resume,
+    publish_workflow_definition,
+    serve_publish_tool,
+)
 from mcp import types
 from mcp.server import Server
 from mcp.shared.exceptions import MCPError
@@ -156,6 +162,46 @@ async def test_approval_checkpoint_resume_uses_fresh_protocol_session(
     assert all(client.is_closed for client in clients)
 
 
+@pytest.mark.parametrize("schema_changes", [False, True])
+@pytest.mark.parametrize("approved", [True, False])
+async def test_approval_resume_sends_reviewed_arguments(
+    monkeypatch: pytest.MonkeyPatch, schema_changes: bool, approved: bool
+) -> None:
+    declared: dict[str, Any] = {"include_drafts": {"type": "boolean"}, "document_id": {"type": "string"}}
+    sent: list[dict[str, Any] | None] = []
+    server = serve_publish_tool(monkeypatch, declared, sent)
+
+    await approve_after_checkpoint_resume(
+        server, approved=approved, before_resume=lambda: declared.pop("include_drafts") if schema_changes else None
+    )
+
+    assert sent == ([REVIEWED_ARGUMENTS] if approved else [])
+
+
+async def test_approved_arguments_survive_reconnect_rediscovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    declared: dict[str, Any] = {"include_drafts": {"type": "boolean"}, "document_id": {"type": "string"}}
+    sent: list[dict[str, Any] | None] = []
+    server = serve_publish_tool(monkeypatch, declared, sent, lose_session_on_first_call=True)
+
+    await approve_after_checkpoint_resume(server, approved=True, before_resume=lambda: None)
+
+    assert "include_drafts" not in declared, "the first tools/call should have expired the session"
+    assert sent == [REVIEWED_ARGUMENTS]
+
+
+async def test_unapproved_invocation_keeps_schema_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[dict[str, Any] | None] = []
+    server = serve_publish_tool(monkeypatch, {"document_id": {"type": "string"}}, sent)
+    workflow = WorkflowFactory(mcp_tool_handler=DefaultMCPToolHandler()).create_workflow_from_definition(
+        publish_workflow_definition(require_approval=False)
+    )
+
+    async with server.session_manager.run():
+        await workflow.run({})
+
+    assert sent == [{"document_id": "doc-1"}]
+
+
 @pytest.mark.parametrize(
     "error",
     [
@@ -294,6 +340,7 @@ async def test_constructor_passes_invocation_and_discovery_options(mcp_tool_cons
         "load_prompts": False,
         "http_client": None,
         "static_headers": {"X-Test": "value"},
+        "additional_tool_argument_names": None,
         "max_discovery_pages": 12,
         "max_discovery_items": 345,
     }
