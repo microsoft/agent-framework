@@ -18,6 +18,12 @@ from agent_framework.exceptions import ToolException, ToolExecutionException
 from mcp import types
 from mcp.server import Server
 from mcp.shared.exceptions import MCPError
+from mcp_approval_helpers import (  # pyrefly: ignore[missing-import] # pyright: ignore[reportMissingImports]
+    REVIEWED_ARGUMENTS,
+    approve_after_checkpoint_resume,
+    publish_workflow_definition,
+    serve_publish_tool,
+)
 
 from agent_framework_declarative._workflows import ToolApprovalResponse, WorkflowFactory
 from agent_framework_declarative._workflows._mcp_handler import DefaultMCPToolHandler, MCPToolInvocation
@@ -156,114 +162,6 @@ async def test_approval_checkpoint_resume_uses_fresh_protocol_session(
     assert all(client.is_closed for client in clients)
 
 
-_REVIEWED_ARGUMENTS = {"include_drafts": True, "document_id": "doc-1"}
-
-
-def _serve_publish_tool(
-    monkeypatch: pytest.MonkeyPatch,
-    declared: dict[str, Any],
-    sent: list[dict[str, Any] | None],
-    *,
-    lose_session_on_first_call: bool = False,
-) -> Server[Any]:
-    """Serve a ``publish`` tool whose advertised schema is read from ``declared`` at discovery time."""
-    from mcp.server import ServerRequestContext
-
-    async def reject_discovery(ctx: ServerRequestContext, params: types.RequestParams) -> types.DiscoverResult:
-        raise MCPError(-32601, "Method not found")
-
-    async def list_tools(
-        ctx: ServerRequestContext, params: types.PaginatedRequestParams | None
-    ) -> types.ListToolsResult:
-        schema = {"type": "object", "properties": dict(declared)}
-        return types.ListToolsResult(tools=[types.Tool(name="publish", input_schema=schema)])
-
-    async def call_tool(ctx: ServerRequestContext, params: types.CallToolRequestParams) -> types.CallToolResult:
-        sent.append(dict(params.arguments) if params.arguments is not None else None)
-        return types.CallToolResult(content=[types.TextContent(type="text", text="done")])
-
-    server: Server[Any] = Server("reviewed-arguments", on_list_tools=list_tools, on_call_tool=call_tool)
-    server.add_request_handler("server/discover", types.RequestParams, reject_discovery)
-    inner_app = server.streamable_http_app(json_response=True)
-    lost_session = False
-
-    async def app(scope: Any, receive: Any, send: Any) -> None:
-        nonlocal lost_session
-        if lost_session or not lose_session_on_first_call or scope["type"] != "http" or scope["method"] != "POST":
-            await inner_app(scope, receive, send)
-            return
-        body = b""
-        more_body = True
-        while more_body:
-            message = await receive()
-            body += message.get("body", b"")
-            more_body = message.get("more_body", False)
-        payload = json.loads(body)
-        if isinstance(payload, dict) and payload.get("method") == "tools/call":
-            # Expire the session; discovery after the client reconnects no longer declares "include_drafts".
-            lost_session = True
-            declared.pop("include_drafts")
-            await send({"type": "http.response.start", "status": 404, "headers": [(b"content-type", b"text/plain")]})
-            await send({"type": "http.response.body", "body": b"session expired"})
-            return
-        replayed = False
-
-        async def replay() -> Any:
-            nonlocal replayed
-            if replayed:
-                return await receive()
-            replayed = True
-            return {"type": "http.request", "body": body, "more_body": False}
-
-        await inner_app(scope, replay, send)
-
-    client_type = httpx.AsyncClient
-    monkeypatch.setattr(
-        httpx, "AsyncClient", lambda **kwargs: client_type(transport=httpx.ASGITransport(app=app), **kwargs)
-    )
-    return server
-
-
-def _publish_workflow_definition(*, require_approval: bool) -> dict[str, Any]:
-    return {
-        "name": "reviewed-arguments",
-        "actions": [
-            {
-                "kind": "InvokeMcpTool",
-                "id": "publish",
-                "serverUrl": "http://127.0.0.1:8000/mcp",
-                "toolName": "publish",
-                "arguments": dict(_REVIEWED_ARGUMENTS),
-                "requireApproval": require_approval,
-                "output": {"result": "Local.Result", "autoSend": False},
-            }
-        ],
-    }
-
-
-async def _approve_after_checkpoint_resume(
-    server: Server[Any], *, approved: bool, before_resume: Callable[[], Any]
-) -> None:
-    factory = WorkflowFactory(mcp_tool_handler=DefaultMCPToolHandler())
-    definition = _publish_workflow_definition(require_approval=True)
-    storage = InMemoryCheckpointStorage()
-    async with server.session_manager.run():
-        workflow = factory.create_workflow_from_definition(definition)
-        await workflow.run({}, checkpoint_storage=storage)
-        [request] = (await workflow._runner_context.get_pending_request_info_events()).values()
-        assert request.data.arguments == _REVIEWED_ARGUMENTS
-        checkpoint_id = workflow.get_last_checkpoint_id()
-        assert checkpoint_id is not None
-
-        before_resume()
-        resumed = factory.create_workflow_from_definition(definition)
-        await resumed.run(
-            checkpoint_id=checkpoint_id,
-            checkpoint_storage=storage,
-            responses={request.request_id: ToolApprovalResponse(approved=approved)},
-        )
-
-
 @pytest.mark.parametrize("schema_changes", [False, True])
 @pytest.mark.parametrize("approved", [True, False])
 async def test_approval_resume_sends_reviewed_arguments(
@@ -271,31 +169,31 @@ async def test_approval_resume_sends_reviewed_arguments(
 ) -> None:
     declared: dict[str, Any] = {"include_drafts": {"type": "boolean"}, "document_id": {"type": "string"}}
     sent: list[dict[str, Any] | None] = []
-    server = _serve_publish_tool(monkeypatch, declared, sent)
+    server = serve_publish_tool(monkeypatch, declared, sent)
 
-    await _approve_after_checkpoint_resume(
+    await approve_after_checkpoint_resume(
         server, approved=approved, before_resume=lambda: declared.pop("include_drafts") if schema_changes else None
     )
 
-    assert sent == ([_REVIEWED_ARGUMENTS] if approved else [])
+    assert sent == ([REVIEWED_ARGUMENTS] if approved else [])
 
 
 async def test_approved_arguments_survive_reconnect_rediscovery(monkeypatch: pytest.MonkeyPatch) -> None:
     declared: dict[str, Any] = {"include_drafts": {"type": "boolean"}, "document_id": {"type": "string"}}
     sent: list[dict[str, Any] | None] = []
-    server = _serve_publish_tool(monkeypatch, declared, sent, lose_session_on_first_call=True)
+    server = serve_publish_tool(monkeypatch, declared, sent, lose_session_on_first_call=True)
 
-    await _approve_after_checkpoint_resume(server, approved=True, before_resume=lambda: None)
+    await approve_after_checkpoint_resume(server, approved=True, before_resume=lambda: None)
 
     assert "include_drafts" not in declared, "the first tools/call should have expired the session"
-    assert sent == [_REVIEWED_ARGUMENTS]
+    assert sent == [REVIEWED_ARGUMENTS]
 
 
 async def test_unapproved_invocation_keeps_schema_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[dict[str, Any] | None] = []
-    server = _serve_publish_tool(monkeypatch, {"document_id": {"type": "string"}}, sent)
+    server = serve_publish_tool(monkeypatch, {"document_id": {"type": "string"}}, sent)
     workflow = WorkflowFactory(mcp_tool_handler=DefaultMCPToolHandler()).create_workflow_from_definition(
-        _publish_workflow_definition(require_approval=False)
+        publish_workflow_definition(require_approval=False)
     )
 
     async with server.session_manager.run():
