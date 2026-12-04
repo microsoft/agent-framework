@@ -22,12 +22,12 @@ from .._sessions import (
     _paired_local_function_results,  # pyright: ignore[reportPrivateUsage]
 )
 from .._types import (
+    _EVALUATION_TOOLS_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     AgentResponse,
     AgentResponseUpdate,
     Message,
     ResponseStream,
     _CumulativeUsageProjector,  # pyright: ignore[reportPrivateUsage]
-    _EVALUATION_TOOLS_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     _get_operation_state,  # pyright: ignore[reportPrivateUsage]
     _set_operation_state,  # pyright: ignore[reportPrivateUsage]
 )
@@ -945,13 +945,16 @@ class AgentExecutor(Executor):
                 and last_operation_id is not None
                 and response_id is None
                 and not update.contents
+                and update.additional_properties is not None
                 and _EVALUATION_TOOLS_METADATA_KEY in update.additional_properties
             ):
                 # Agent/RawAgent append this ID-less metadata after provider finalization.
                 return last_operation_id
 
-            if active_operation_id is None or not active_operation_open or (
-                response_id is not None and active_response_id is not None and response_id != active_response_id
+            if (
+                active_operation_id is None
+                or not active_operation_open
+                or (response_id is not None and active_response_id is not None and response_id != active_response_id)
             ):
                 operation_sequence += 1
                 active_operation_id = operation_sequence
@@ -979,6 +982,14 @@ class AgentExecutor(Executor):
                     return last_operation_id
                 return None
             return active_operation_id if active_operation_open else last_operation_id
+
+        def mark_terminal_state_emitted(operation_id: int) -> None:
+            nonlocal active_terminal_state_emitted, last_terminal_state_emitted
+
+            if operation_id == active_operation_id:
+                active_terminal_state_emitted = True
+            elif operation_id == last_operation_id:
+                last_terminal_state_emitted = True
 
         run_agent_stream = cast(Callable[..., ResponseStream[AgentResponseUpdate, AgentResponse[Any]]], self._agent.run)
         run_kwargs: dict[str, Any] = {
@@ -1068,10 +1079,7 @@ class AgentExecutor(Executor):
                     output_update.contents = output_contents
                     await ctx.yield_output(usage_projector.project(output_update))
                 if _get_operation_state(update) == "terminal":
-                    if operation_id == active_operation_id:
-                        active_terminal_state_emitted = True
-                    elif operation_id == last_operation_id:
-                        last_terminal_state_emitted = True
+                    mark_terminal_state_emitted(operation_id)
         usage_projector.complete_inner_stream()
 
         # The finalized response is authoritative: streamed calls can have been

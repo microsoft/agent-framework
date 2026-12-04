@@ -1152,9 +1152,7 @@ class TestNativeWorkflowAgentExecutors:
                 name="computer-agent",
                 default_options={"store": False},
             )
-            return WorkflowBuilder(
-                name="computer-pause", start_executor=AgentExecutor(agent, id="computer")
-            ).build()
+            return WorkflowBuilder(name="computer-pause", start_executor=AgentExecutor(agent, id="computer")).build()
 
         response, events = await _invoke(
             _host(factory, parser=lambda _: WorkflowTurn(input="Use the computer")),
@@ -1208,9 +1206,7 @@ class TestNativeWorkflowAgentExecutors:
                     await ctx.yield_output(terminal)
 
         def factory(_request: Request) -> Workflow:
-            return WorkflowBuilder(
-                name="idless-terminal", start_executor=ProgressThenFinish("response")
-            ).build()
+            return WorkflowBuilder(name="idless-terminal", start_executor=ProgressThenFinish("response")).build()
 
         response, events = await _invoke(
             _host(factory, parser=lambda _: WorkflowTurn(input="hello")), {}, call_id=f"idless-{final_event}"

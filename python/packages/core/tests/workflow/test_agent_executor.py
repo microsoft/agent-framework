@@ -21,6 +21,7 @@ from agent_framework import (
     WorkflowEvent,
     WorkflowRunState,
 )
+from agent_framework._types import _get_operation_state, _set_operation_state
 from agent_framework._workflows._agent_executor import AgentExecutorResponse
 from agent_framework._workflows._agent_utils import prepare_executor_run_kwargs
 from agent_framework._workflows._checkpoint import InMemoryCheckpointStorage
@@ -29,7 +30,6 @@ from agent_framework._workflows._const import (
     RAW_CLIENT_KWARGS_KEY,
     RAW_FUNCTION_INVOCATION_KWARGS_KEY,
 )
-from agent_framework._types import _get_operation_state, _set_operation_state
 
 
 class _CountingAgent(BaseAgent):

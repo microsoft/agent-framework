@@ -1382,7 +1382,7 @@ class _FoundryStateStoreCache:
         return loop
 
     @asynccontextmanager
-    async def open_store(self, name: str) -> AsyncGenerator[FoundryStateStore, None]:
+    async def open_store(self, name: str) -> AsyncGenerator[FoundryStateStore]:
         """Yield a cached store under a lease, or an operation-scoped store when the cache is full."""
         loop = self._bind_loop()
         if self._closed:
@@ -1494,7 +1494,7 @@ class FoundryAgentSessionStore(SessionStore):
         self._store_cache: _FoundryStateStoreCache | None = None
 
     @asynccontextmanager
-    async def _open_store(self) -> AsyncGenerator[FoundryStateStore, None]:
+    async def _open_store(self) -> AsyncGenerator[FoundryStateStore]:
         name = _store_name(self._store_name, self._scope)
         if self._store_cache is not None and self._store_cache.active:
             async with self._store_cache.open_store(name) as store:
@@ -2372,9 +2372,7 @@ class HostedWorkflowRun:
                 if (
                     event.type == "executor_completed"
                     and any(executor_id == event.executor_id for executor_id, _ in unfinished_executors)
-                ) or (
-                    event.type == "superstep_completed" and unfinished_executors
-                ):
+                ) or (event.type == "superstep_completed" and unfinished_executors):
                     raise RuntimeError("Native workflows cannot checkpoint unfinished provider background output.")
                 if event.type == "superstep_completed":
                     validate_workflow_provider_state(self.workflow)
