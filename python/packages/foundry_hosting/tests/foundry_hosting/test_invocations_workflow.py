@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator, Awaitable, Generator, Mapping, Sequen
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import patch
 
 import httpx
@@ -38,10 +38,13 @@ from agent_framework import (
     Workflow,
     WorkflowBuilder,
     WorkflowContext,
+    WorkflowEvent,
+    WorkflowExecutor,
     handler,
     response_handler,
     tool,
 )
+from agent_framework._types import _set_operation_state
 from azure.ai.agentserver.core import (
     FoundryAgentRequestContext,
     get_request_context,
@@ -56,12 +59,20 @@ from agent_framework_foundry_hosting import (
     CheckpointStoreProvider,
     FoundryRequestScope,
     InvocationsHostServer,
+    InvocationsWorkflowHostServer,
     WorkflowSource,
     WorkflowTurn,
 )
-from agent_framework_foundry_hosting._invocations import _workflow_output, _WorkflowOutputError
-from agent_framework_foundry_hosting._state_store import FoundryCheckpointStore
-from agent_framework_foundry_hosting._workflow_state import FoundryWorkflowBindingStore, WorkflowHead
+from agent_framework_foundry_hosting._invocations_shared import (
+    _workflow_frame,
+    _workflow_output,
+    _WorkflowOutputError,
+)
+from agent_framework_foundry_hosting._shared import FoundryCheckpointStore, FoundryWorkflowBindingStore, WorkflowHead
+
+from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    continuation_workflow,
+)
 
 
 @dataclass(frozen=True)
@@ -301,10 +312,10 @@ def _host(
     *,
     parser: Any = _parse_ticket,
     checkpoints: CheckpointStoreProvider | None = None,
-) -> InvocationsHostServer:
-    return InvocationsHostServer(
+) -> InvocationsWorkflowHostServer:
+    return InvocationsWorkflowHostServer(
         workflow=factory,
-        parse_request=parser,
+        parse_input=parser,
         checkpoint_store_provider=checkpoints
         or CheckpointStoreProvider(
             allowed_checkpoint_types=[
@@ -312,7 +323,7 @@ def _host(
                 for value in (Ticket, TicketModel, TicketState, TicketReview, TicketDecision)
             ]
         ),
-        configure_observability=None,
+        agent_server_kwargs={"configure_observability": None},
     )
 
 
@@ -339,7 +350,7 @@ async def _events(response: Response) -> list[dict[str, Any]]:
 
 
 async def _invoke(
-    server: InvocationsHostServer,
+    server: InvocationsWorkflowHostServer,
     payload: Any,
     *,
     session_id: str = "session",
@@ -387,6 +398,18 @@ class TestWorkflowOutput:
     def test_preserves_framework_output_instead_of_flattening_to_text(self, value: Any) -> None:
         assert _workflow_output(value) == value.to_dict()
         assert isinstance(_workflow_output(value), dict)
+
+    @pytest.mark.parametrize("response_type", [AgentResponseUpdate, ChatResponseUpdate])
+    @pytest.mark.parametrize("merge_mode", ["append", "replace"])
+    def test_workflow_frames_preserve_text_merge_mode(
+        self, response_type: Any, merge_mode: Literal["append", "replace"]
+    ) -> None:
+        update = response_type(contents=[Content.from_text("Hello", merge_mode=merge_mode)])
+        frame = _workflow_frame(WorkflowEvent("output", data=update, executor_id="agent"))
+        assert frame is not None
+        assert frame["data"]["contents"] == [
+            {"type": "text", "text": "Hello", "merge_mode": merge_mode, "additional_properties": {}}
+        ]
 
     @pytest.mark.parametrize(
         "value", [object(), {"nested": object()}, [object()], float("nan"), float("inf"), Ticket, "\ud800"]
@@ -438,18 +461,10 @@ class TestNativeWorkflowConfiguration:
             return WorkflowBuilder(name="tickets", start_executor=_TicketExecutor([])).build()
 
         invalid_agent: Any = object()
-        with pytest.raises(TypeError, match="exactly one"):
-            InvocationsHostServer(agent=invalid_agent, workflow=create, parse_request=_parse_ticket)
-        with pytest.raises(TypeError, match="parse_request is required"):
-            InvocationsHostServer(workflow=create)
-
-    def test_workflow_rejects_agent_legacy_wire_format(self) -> None:
-        with pytest.raises(ValueError, match="legacy_wire_format.*native"):
-            InvocationsHostServer(
-                workflow=lambda _: WorkflowBuilder(name="tickets", start_executor=_TicketExecutor([])).build(),
-                parse_request=_parse_ticket,
-                legacy_wire_format=True,
-            )
+        with pytest.raises(TypeError, match="workflow"):
+            cast(Any, InvocationsHostServer)(agent=invalid_agent, workflow=create)
+        with pytest.raises(TypeError, match="parse_input"):
+            cast(Any, InvocationsWorkflowHostServer)(workflow=create)
 
     @pytest.mark.parametrize("stream", [False, True])
     async def test_parser_must_return_workflow_turn_before_building_or_loading_state(self, stream: bool) -> None:
@@ -465,9 +480,7 @@ class TestNativeWorkflowConfiguration:
         assert "WorkflowTurn" in events[0]["error"]
         assert created == []
 
-    @pytest.mark.parametrize(
-        "field", ["additional_function_arguments", "instructions", "tools", "middleware", "session"]
-    )
+    @pytest.mark.parametrize("field", ["additional_function_arguments", "session"])
     @pytest.mark.parametrize("shape", ["flat", "options", "executor-options"])
     async def test_client_kwargs_cannot_override_execution_controls(self, field: str, shape: str) -> None:
         created: list[Request] = []
@@ -488,27 +501,36 @@ class TestNativeWorkflowConfiguration:
         assert len(created) == 1
         assert calls == []
 
-    @pytest.mark.parametrize("stream", [False, True])
-    async def test_built_workflow_allows_one_shot_output_but_rejects_pauses_without_state(self, stream: bool) -> None:
+    def test_built_workflow_is_rejected_before_execution_or_state_access(self) -> None:
         calls: list[tuple[Ticket, str | None]] = []
         one_shot = WorkflowBuilder(name="one-shot", start_executor=_TicketExecutor(calls)).build()
-        response, events = await _invoke(_host(one_shot), {"ticket_id": "T-1", "stream": stream})
-        assert response.status_code == 200
-        assert [event["event"] for event in events if event["event"] == "output"] == ["output"]
-        assert calls == [(Ticket("T-1", "Help"), None)]
-        store = FoundryWorkflowBindingStore(FoundryRequestScope("session", None, None, False))
-        assert await store.get_head("invocations", None) == (None, None)
-
-        pausing = WorkflowBuilder(name="pausing", start_executor=_ReviewExecutor([])).build()
-        response, events = await _invoke(_host(pausing), {"ticket_id": "T-2", "stream": stream})
-        assert response.status_code == (200 if stream else 400)
-        assert [event["event"] for event in events] == ["error"]
-        message = events[0].get("message") or events[0].get("error")
-        assert isinstance(message, str) and "request-aware factory" in message
-        assert await store.get_head("invocations", None) == (None, None)
+        with pytest.raises(TypeError, match="request-aware factory"):
+            _host(cast(Any, one_shot))
+        assert calls == []
 
 
 class TestNativeWorkflowTurns:
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_new_wrappers_from_shared_builder_fail_before_second_dispatch(self, stream: bool) -> None:
+        calls: list[tuple[Ticket, str | None]] = []
+        builder = WorkflowBuilder(name="shared-builder", start_executor=_TicketExecutor(calls))
+        graphs: list[Workflow] = []
+
+        def create(request: Request) -> Workflow:
+            graph = builder.build()
+            graphs.append(graph)
+            return graph
+
+        server = _host(create)
+        first, _ = await _invoke(server, {"ticket_id": "T-1", "stream": stream})
+        second, events = await _invoke(server, {"ticket_id": "T-2", "stream": stream})
+        assert first.status_code == 200
+        assert second.status_code == (200 if stream else 500)
+        assert [event["event"] for event in events] == ["error"]
+        assert len(calls) == 1
+        assert graphs[0] is not graphs[1]
+        assert graphs[0].get_start_executor() is graphs[1].get_start_executor()
+
     async def test_checkpoint_allowlist_failure_happens_before_claim_and_dispatch(self) -> None:
         calls: list[tuple[Ticket, str | None]] = []
 
@@ -1042,6 +1064,230 @@ class TestNativeWorkflowConcurrency:
 
 
 class TestNativeWorkflowAgentExecutors:
+    @pytest.mark.parametrize(
+        ("first_response_id", "second_response_id"),
+        [(None, None), ("child-a-response", "child-b-response")],
+    )
+    async def test_nested_child_continuation_is_not_cleared_by_sibling_response(
+        self, first_response_id: str | None, second_response_id: str | None
+    ) -> None:
+        class Continue(Executor):
+            @handler
+            async def handle(self, message: str, ctx: WorkflowContext[str, object]) -> None:
+                update = AgentResponseUpdate(
+                    role="assistant",
+                    contents=[Content.from_text("working")],
+                    response_id=first_response_id,
+                    continuation_token=cast(Any, {"resume": "token"}),
+                )
+                _set_operation_state(update, "in_progress")
+                await ctx.yield_output(update)
+                await ctx.send_message(message)
+
+        class Finish(Executor):
+            @handler
+            async def handle(self, message: str, ctx: WorkflowContext[None, object]) -> None:
+                await ctx.yield_output(
+                    AgentResponse(
+                        messages=[Message("assistant", ["finished"])],
+                        response_id=second_response_id,
+                    )
+                )
+
+        def factory(_request: Request) -> Workflow:
+            first = Continue("child-a")
+            second = Finish("child-b")
+            child = (
+                WorkflowBuilder(name="nested-continuation", start_executor=first, output_from=[first, second])
+                .add_edge(first, second)
+                .build()
+            )
+            wrapper = WorkflowExecutor(child, id="nested", allow_direct_output=True)
+            return WorkflowBuilder(name="nested-continuation-host", start_executor=wrapper).build()
+
+        response, events = await _invoke(
+            _host(factory, parser=lambda _: WorkflowTurn(input="hello")), {}, call_id="nested-continuation"
+        )
+
+        assert response.status_code == 500
+        assert events[-1]["event"] == "error"
+        assert not any(event["event"] == "done" for event in events)
+
+    async def test_terminal_computer_use_pause_clears_foreground_continuation(self) -> None:
+        class PausedComputerClient(_ContextClient):
+            def _inner_get_response(
+                self,
+                *,
+                messages: Sequence[Message],
+                stream: bool,
+                options: Mapping[str, Any],
+                **kwargs: Any,
+            ) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+                self.round += 1
+                request = Content.from_computer_tool_call(
+                    id="computer-item",
+                    call_id="computer-call",
+                    actions=[{"type": "click", "x": 1, "y": 2}],
+                    pending_safety_checks=[{"id": "safety-check", "message": "Review before clicking."}],
+                )
+
+                async def updates() -> AsyncIterator[ChatResponseUpdate]:
+                    progress = ChatResponseUpdate(
+                        contents=[request],
+                        role="assistant",
+                        response_id="computer-response",
+                        continuation_token=cast(Any, {"resume": "token"}),
+                    )
+                    _set_operation_state(progress, "in_progress")
+                    yield progress
+                    terminal = ChatResponseUpdate(response_id="computer-response")
+                    _set_operation_state(terminal, "terminal")
+                    yield terminal
+
+                return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
+
+        def factory(_request: Request) -> Workflow:
+            agent = Agent(
+                client=PausedComputerClient([], []),
+                name="computer-agent",
+                default_options=cast(Any, {"store": False}),
+            )
+            return WorkflowBuilder(name="computer-pause", start_executor=AgentExecutor(agent, id="computer")).build()
+
+        response, events = await _invoke(
+            _host(factory, parser=lambda _: WorkflowTurn(input="Use the computer")),
+            {},
+            call_id="computer-pause",
+        )
+
+        assert response.status_code == 200, events
+        assert any(event["event"] == "request_info" for event in events)
+        assert not any(event["event"] == "error" for event in events)
+        assert not any(event["event"] == "output" for event in events)
+
+    @pytest.mark.parametrize(
+        "final_event",
+        ["idless_terminal_update", "idless_full_response", "identified_terminal_update", "next_idless_operation"],
+    )
+    async def test_idless_terminal_clears_active_foreground_continuation(self, final_event: str) -> None:
+        class ProgressThenFinish(Executor):
+            @handler
+            async def handle(self, message: str, ctx: WorkflowContext[None, object]) -> None:
+                def progress(response_id: str | None) -> AgentResponseUpdate:
+                    update = AgentResponseUpdate(
+                        role="assistant",
+                        contents=[Content.from_text("working")],
+                        response_id=response_id,
+                        continuation_token=cast(Any, {"resume": "token"}),
+                    )
+                    _set_operation_state(update, "in_progress")
+                    return update
+
+                await ctx.yield_output(
+                    progress(None if final_event == "identified_terminal_update" else "active-response")
+                )
+                if final_event == "idless_terminal_update":
+                    terminal = AgentResponseUpdate(response_id=None)
+                    _set_operation_state(terminal, "terminal")
+                    await ctx.yield_output(terminal)
+                elif final_event == "idless_full_response":
+                    await ctx.yield_output(AgentResponse(messages=[Message("assistant", ["finished"])]))
+                elif final_event == "identified_terminal_update":
+                    terminal = AgentResponseUpdate(response_id="active-response")
+                    _set_operation_state(terminal, "terminal")
+                    await ctx.yield_output(terminal)
+                else:
+                    terminal = AgentResponseUpdate(response_id="active-response")
+                    _set_operation_state(terminal, "terminal")
+                    await ctx.yield_output(terminal)
+                    await ctx.yield_output(progress(None))
+                    terminal = AgentResponseUpdate(response_id=None)
+                    _set_operation_state(terminal, "terminal")
+                    await ctx.yield_output(terminal)
+
+        def factory(_request: Request) -> Workflow:
+            return WorkflowBuilder(name="idless-terminal", start_executor=ProgressThenFinish("response")).build()
+
+        response, events = await _invoke(
+            _host(factory, parser=lambda _: WorkflowTurn(input="hello")), {}, call_id=f"idless-{final_event}"
+        )
+
+        assert response.status_code == 200, events
+        assert not any(event["event"] == "error" for event in events)
+        assert any("working" in json.dumps(event) for event in events)
+
+    async def test_token_free_full_response_clears_in_progress_continuation(self) -> None:
+        class ProgressThenResponse(Executor):
+            @handler
+            async def handle(self, message: str, ctx: WorkflowContext[None, object]) -> None:
+                update = AgentResponseUpdate(
+                    role="assistant",
+                    contents=[Content.from_text("working")],
+                    continuation_token=cast(Any, {"resume": "token"}),
+                )
+                _set_operation_state(update, "in_progress")
+                await ctx.yield_output(update)
+                await ctx.yield_output(AgentResponse(messages=[Message("assistant", ["finished"])]))
+
+        def factory(_request: Request) -> Workflow:
+            return WorkflowBuilder(
+                name="foreground-full-response", start_executor=ProgressThenResponse("response")
+            ).build()
+
+        response, events = await _invoke(
+            _host(factory, parser=lambda _: WorkflowTurn(input="hello")), {}, call_id="full-response"
+        )
+
+        assert response.status_code == 200
+        assert not [event for event in events if event["event"] == "error"]
+        assert any("finished" in json.dumps(event) for event in events)
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("restart", [False, True])
+    @pytest.mark.parametrize("bare_raw", [False, True])
+    async def test_hitl_foreground_provider_progress_completes_and_persists(
+        self, stream: bool, restart: bool, bare_raw: bool
+    ) -> None:
+        calls: list[dict[str, Any]] = []
+
+        def create(request: Request) -> Workflow:
+            return continuation_workflow(calls, bare_raw=bare_raw)
+
+        async def parse(request: Request) -> WorkflowTurn[Any]:
+            payload = await request.json()
+            return WorkflowTurn(
+                input=payload.get("input"),
+                responses=payload.get("responses"),
+                stream=payload.get("stream", False),
+            )
+
+        server = _host(create, parser=parse)
+        response, events = await _invoke(server, {"input": "review"}, call_id="pause")
+        assert response.status_code == 200
+        request_ids = [event["request_id"] for event in events if event["event"] == "request_info"]
+        assert len(set(request_ids)) == 2
+        assert not calls
+        if restart:
+            server = _host(create, parser=parse)
+        payload = {
+            "responses": dict(zip(request_ids, ("approved", "confirmed"))),
+            "stream": stream,
+        }
+        response, events = await _invoke(server, payload, call_id="complete")
+        assert response.status_code == 200
+        assert not [event for event in events if event["event"] in ("error", "request_info")]
+        assert any("APPROVED" in json.dumps(event) for event in events)
+        if stream:
+            assert events[-1]["event"] == "done"
+        assert len(calls) == 1
+        assert "continuation_token" not in json.dumps(events)
+        _, replayed = await _invoke(_host(create, parser=parse), payload, call_id="complete")
+        assert replayed == events
+        assert len(calls) == 1
+        _, stale = await _invoke(server, payload, call_id="stale")
+        assert [event["event"] for event in stale] == ["error"]
+        assert len(calls) == 1
+
     async def test_registry_backed_agent_resources_are_owned_and_reuse_is_rejected(self) -> None:
         resources: list[tuple[str, str | None]] = []
 
@@ -1098,33 +1344,40 @@ class TestNativeWorkflowAgentExecutors:
         assert response.status_code == 400
         assert calls == resources == []
 
-    async def test_borrowed_raw_workflow_cannot_forge_fresh_factory_authority(self) -> None:
+    def test_borrowed_raw_workflow_is_rejected_at_construction(self) -> None:
         calls: list[dict[str, Any]] = []
         resources: list[tuple[str, str | None]] = []
         options: ChatOptions = {"store": False, "temperature": 0.7}
         agent = RawAgent(client=_ContextClient(calls, resources), name="raw", default_options=options)
         workflow = WorkflowBuilder(name="raw-agent", start_executor=AgentExecutor(agent, id="responder")).build()
-        server = _host(
-            workflow,
-            parser=lambda _: WorkflowTurn(input="hello", client_kwargs={"options": {"temperature": 0.7}}),
-        )
-        response, _ = await _invoke(server, {"fresh_factory": True})
-        assert response.status_code == 400
+        with pytest.raises(TypeError, match="request-aware factory"):
+            _host(
+                cast(Any, workflow),
+                parser=lambda _: WorkflowTurn(input="hello", client_kwargs={"options": {"temperature": 0.7}}),
+            )
         assert calls == resources == []
 
     @pytest.mark.parametrize("bare_raw", [False, True])
     @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("progress", [False, True])
     async def test_unfinished_provider_tokens_are_not_published_or_committed(
-        self, bare_raw: bool, stream: bool
+        self, bare_raw: bool, stream: bool, progress: bool
     ) -> None:
         class BackgroundClient(_ContextClient):
             def _inner_get_response(
                 self, *, messages: Sequence[Message], stream: bool, options: Mapping[str, Any], **kwargs: Any
             ) -> Any:
                 async def updates() -> AsyncIterator[ChatResponseUpdate]:
-                    yield ChatResponseUpdate(
+                    update = ChatResponseUpdate(
                         role="assistant", contents=[Content.from_text("unfinished")], continuation_token={}
                     )
+                    if progress:
+                        _set_operation_state(update, "in_progress")
+                    yield update
+                    if progress:
+                        tokenless = ChatResponseUpdate(role="assistant")
+                        _set_operation_state(tokenless, "in_progress")
+                        yield tokenless
 
                 async def complete() -> ChatResponse:
                     return ChatResponse(messages=[Message("assistant", ["unfinished"])], continuation_token={})
@@ -1137,12 +1390,18 @@ class TestNativeWorkflowAgentExecutors:
             agent = agent_type(client=BackgroundClient([], []), default_options=options)
             return WorkflowBuilder(name="background", start_executor=AgentExecutor(agent, id="responder")).build()
 
-        response, events = await _invoke(
-            _host(factory, parser=lambda _: WorkflowTurn(input="hello", stream=stream)), {}
-        )
+        server = _host(factory, parser=lambda _: WorkflowTurn(input="hello", stream=stream))
+        response, events = await _invoke(server, {}, call_id="unfinished")
         assert response.status_code == (200 if stream else 500)
-        assert [event["event"] for event in events] == ["error"]
+        assert events[-1]["event"] == "error"
+        assert not any(event["event"] == "done" for event in events)
+        if not progress:
+            assert [event["event"] for event in events] == ["error"]
         assert "continuation_token" not in json.dumps(events)
+        record, _ = await FoundryWorkflowBindingStore(FoundryRequestScope("session", None, None, False)).get_response(
+            "unfinished"
+        )
+        assert record is not None and record.status == "blocked"
 
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("bare_raw", [False, True])
@@ -1159,6 +1418,8 @@ class TestNativeWorkflowAgentExecutors:
             @tool
             def inspect_runtime(ctx: FunctionInvocationContext) -> str:
                 """Inspect only the explicit trusted function context."""
+                # Platform identity comes from the request context, never from forwardable runtime kwargs.
+                assert not {"session_id", "user_id", "call_id"} & set(ctx.kwargs)
                 tools.append((get_request_context().call_id, ctx.kwargs.get("tenant_id")))
                 return "checked"
 
@@ -1264,11 +1525,11 @@ class TestNativeWorkflowStreamingLifecycle:
         byte_limit = 4096 if limit_kind == "events" else 128
         with (
             patch(
-                "agent_framework_foundry_hosting._invocations._MAX_WORKFLOW_SNAPSHOT_EVENTS",
+                "agent_framework_foundry_hosting._invocations_workflow._MAX_WORKFLOW_SNAPSHOT_EVENTS",
                 event_limit,
             ),
             patch(
-                "agent_framework_foundry_hosting._invocations._MAX_WORKFLOW_SNAPSHOT_BYTES",
+                "agent_framework_foundry_hosting._invocations_workflow._MAX_WORKFLOW_SNAPSHOT_BYTES",
                 byte_limit,
             ),
         ):
@@ -1344,7 +1605,7 @@ class TestNativeWorkflowStreamingLifecycle:
         store = FoundryWorkflowBindingStore(trusted_scope)
         before, before_etag = await store.get_head("invocations", None)
 
-        def hosted() -> InvocationsHostServer:
+        def hosted() -> InvocationsWorkflowHostServer:
             replacement = _host(factory)
             replacement.config.is_hosted = True
             replacement.config.session_id = ""
@@ -1545,3 +1806,22 @@ class TestNativeWorkflowStreamingLifecycle:
             frames = _sse_events(second.text)
             assert frames[0]["data"]["turn"] == 2
             assert frames[-1] == {"event": "done", "session_id": session_id}
+
+
+@pytest.mark.parametrize("event_type", ["output", "request_info"])
+def test_workflow_frames_relay_only_allowed_oauth_consent_links(event_type: str) -> None:
+    def frame(link: str, allowed: frozenset[str] | None = None) -> dict[str, Any] | None:
+        content = Content.from_oauth_consent_request(link)
+        event = (
+            WorkflowEvent("output", executor_id="executor", data=[content])
+            if event_type == "output"
+            else WorkflowEvent.request_info("request-1", "executor", content, str)
+        )
+        return _workflow_frame(event, allowed)
+
+    allowed = frame("https://logic-apis-eastus.consent.azure-apihub.net/login?data=1")
+    assert allowed is not None
+    assert "consent.azure-apihub.net" in json.dumps(allowed)
+    with pytest.raises(_WorkflowOutputError, match="consent link"):
+        frame("https://evil.example/phish")
+    assert frame("https://evil.example/phish", frozenset({"https://evil.example"})) is not None

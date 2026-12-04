@@ -1,24 +1,32 @@
 # Copyright (c) Microsoft. All rights reserved.
 
-"""Let a developer option hook override a caller's model-option selection."""
+"""Map selected Responses request fields to agent run options with a custom input parser."""
+
+from __future__ import annotations
 
 import os
-from typing import Any
 
 from agent_framework import Agent
-from agent_framework.foundry import FoundryChatClient
-from agent_framework.openai import OpenAIChatOptions
-from agent_framework_foundry_hosting import HostedResponseRequest, ResponsesHostServer
+from agent_framework.foundry import (
+    FoundryChatClient,
+    FoundryChatOptions,
+    ParsedHostedAgentRequest,
+    ResponsesHostServer,
+    ResponsesRequest,
+)
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
 
 load_dotenv()
 
 
-def prepare_options(_request: HostedResponseRequest, options: dict[str, Any]) -> dict[str, Any]:
-    """Use the agent's output-token default instead of the caller's override."""
-    options.pop("max_tokens", None)
-    return options
+def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[FoundryChatOptions]:
+    """Forward the caller's temperature; keep the agent's own output-token default."""
+    options: FoundryChatOptions = {}
+    temperature = request.options.get("temperature")
+    if temperature is not None:
+        options["temperature"] = temperature
+    return ParsedHostedAgentRequest[FoundryChatOptions](messages=request.get_input_messages(), options=options)
 
 
 def main() -> None:
@@ -29,13 +37,12 @@ def main() -> None:
             credential=DefaultAzureCredential(),
         ),
         instructions="Be concise.",
-        default_options=OpenAIChatOptions(max_tokens=256),
+        default_options=FoundryChatOptions(max_tokens=256),
     )
     ResponsesHostServer(
         agent=agent,
-        history_source="agent_server",
-        prepare_options=prepare_options,
-        unsupported_options="warn",
+        history_source="host_managed",
+        parse_input=parse_input,
     ).run()
 
 

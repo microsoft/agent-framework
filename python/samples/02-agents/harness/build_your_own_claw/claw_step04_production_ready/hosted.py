@@ -23,7 +23,7 @@ Observability requires no exporter setup here. Agent Framework is natively instr
 default), and the Foundry hosting runtime collects and exports the traces, metrics, and logs — so
 there is no ``configure_otel_providers()`` call. When deployed, Foundry injects
 ``APPLICATIONINSIGHTS_CONNECTION_STRING`` automatically. To capture prompt/response content, set
-``ENABLE_SENSITIVE_DATA=true`` (see ``agent.yaml``). Because the exporters are Foundry-managed, run
+``ENABLE_SENSITIVE_DATA=true`` (see ``azure.yaml``). Because the exporters are Foundry-managed, run
 this host with ``azd ai agent run`` to see telemetry; running it directly won't export anything.
 
 File access and shell are disabled on the hosted container (see ``enable_file_access`` /
@@ -63,8 +63,7 @@ from agent_framework import (
     ResponseStream,
     agent_middleware,
 )
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_foundry_hosting import FoundryRequestScope, ResponsesHostServer
+from agent_framework.foundry import FoundryChatClient, FoundryRequestScope, ResponsesHostServer, ResponsesRequest
 from azure.ai.agentserver.core import AgentConfig, get_request_context
 from azure.identity import AzureCliCredential, ManagedIdentityCredential
 from dotenv import load_dotenv
@@ -102,7 +101,7 @@ def _log_environment() -> None:
     )
 
 
-async def create_agent() -> Agent:
+async def create_agent(*, request: ResponsesRequest) -> Agent:
     """Build request-owned tools and scope file memory by trusted user and sandbox."""
     config, context = AgentConfig.from_env(), get_request_context()
     scope = FoundryRequestScope.from_context(config, context, local_session_id="local-development")
@@ -232,7 +231,7 @@ async def main() -> None:
     _configure_logging()
     load_dotenv()
     _log_environment()
-    server = ResponsesHostServer(agent=create_agent, history_source="agent_server")
+    server = ResponsesHostServer(agent=create_agent, history_source="host_managed")
     await server.run_async()
 
 

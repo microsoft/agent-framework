@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 from collections.abc import AsyncIterable, Awaitable
-from typing import Any, Literal, overload
+from typing import Any, Literal, cast, overload
 
 import pytest
 
@@ -15,10 +15,13 @@ from agent_framework import (
     Content,
     Message,
     ResponseStream,
+    SupportsAgentRun,
+    UsageDetails,
     WorkflowBuilder,
     WorkflowEvent,
     WorkflowRunState,
 )
+from agent_framework._types import _get_operation_state, _set_operation_state
 from agent_framework._workflows._agent_executor import AgentExecutorResponse
 from agent_framework._workflows._agent_utils import prepare_executor_run_kwargs
 from agent_framework._workflows._checkpoint import InMemoryCheckpointStorage
@@ -150,6 +153,193 @@ async def test_agent_executor_streaming_finalizes_stream_and_runs_result_hooks()
 
     assert output_events
     assert agent.result_hook_called
+
+
+async def test_agent_executor_preserves_terminal_state_for_deferred_computer_request() -> None:
+    class PausedComputerAgent(BaseAgent):
+        def run(  # type: ignore[override]
+            self,
+            messages: AgentRunInputs | None = None,
+            *,
+            stream: bool = False,
+            session: AgentSession | None = None,
+            **kwargs: Any,
+        ) -> ResponseStream[AgentResponseUpdate, AgentResponse[Any]]:
+            request = Content.from_computer_tool_call(
+                id="computer-item",
+                call_id="computer-call",
+                actions=[{"type": "click", "x": 1, "y": 2}],
+                pending_safety_checks=[{"id": "safety-check", "message": "Review before clicking."}],
+            )
+
+            async def updates() -> AsyncIterable[AgentResponseUpdate]:
+                completed_round = AgentResponseUpdate(
+                    contents=[Content.from_text("Tool round completed.")],
+                    role="assistant",
+                    response_id="tool-response",
+                )
+                _set_operation_state(completed_round, "terminal")
+                yield completed_round
+                progress = AgentResponseUpdate(
+                    contents=[request],
+                    role="assistant",
+                    response_id="computer-response",
+                    continuation_token=cast(Any, {"resume": "token"}),
+                )
+                _set_operation_state(progress, "in_progress")
+                yield progress
+                terminal = AgentResponseUpdate(response_id="computer-response")
+                _set_operation_state(terminal, "terminal")
+                yield terminal
+
+            return ResponseStream(updates(), finalizer=AgentResponse.from_updates)
+
+    workflow = WorkflowBuilder(start_executor=AgentExecutor(PausedComputerAgent(), id="computer")).build()
+    events = [event async for event in workflow.run("Use the computer", stream=True)]
+
+    terminal_markers = [
+        event.data
+        for event in events
+        if event.type == "intermediate"
+        and isinstance(event.data, AgentResponseUpdate)
+        and _get_operation_state(event.data) == "terminal"
+    ]
+    assert len(terminal_markers) == 1
+    assert terminal_markers[0].response_id == "computer-response"
+    assert not terminal_markers[0].contents
+    assert any(event.type == "request_info" for event in events)
+    assert not any(
+        event.type == "output" and isinstance(event.data, AgentResponseUpdate) and not event.data.contents
+        for event in events
+    )
+
+
+async def test_agent_executor_preserves_terminal_state_after_computer_call_completes() -> None:
+    class CompletedComputerAgent(BaseAgent):
+        def run(  # type: ignore[override]
+            self,
+            messages: AgentRunInputs | None = None,
+            *,
+            stream: bool = False,
+            session: AgentSession | None = None,
+            **kwargs: Any,
+        ) -> ResponseStream[AgentResponseUpdate, AgentResponse[Any]]:
+            request = Content.from_computer_tool_call(
+                id="computer-item",
+                call_id="computer-call",
+                actions=[{"type": "click", "x": 1, "y": 2}],
+            )
+            completed_call = Content.from_computer_tool_call(
+                id="computer-item",
+                call_id="computer-call",
+                actions=[{"type": "click", "x": 1, "y": 2}],
+            )
+            completed_call.user_input_request = False
+
+            async def updates() -> AsyncIterable[AgentResponseUpdate]:
+                progress = AgentResponseUpdate(
+                    contents=[request],
+                    role="assistant",
+                    response_id="computer-response",
+                    continuation_token=cast(Any, {"resume": "token"}),
+                )
+                _set_operation_state(progress, "in_progress")
+                yield progress
+                terminal = AgentResponseUpdate(response_id=None)
+                _set_operation_state(terminal, "terminal")
+                yield terminal
+
+            def finalize(_updates: Any) -> AgentResponse[Any]:
+                response = AgentResponse(messages=[Message("assistant", [completed_call])])
+                _set_operation_state(response, "terminal")
+                return response
+
+            return ResponseStream(updates(), finalizer=finalize)
+
+    workflow = WorkflowBuilder(start_executor=AgentExecutor(CompletedComputerAgent(), id="computer")).build()
+    events = [event async for event in workflow.run("Use the computer", stream=True)]
+
+    terminal_markers = [
+        event.data
+        for event in events
+        if event.type == "intermediate"
+        and isinstance(event.data, AgentResponseUpdate)
+        and _get_operation_state(event.data) == "terminal"
+    ]
+    assert len(terminal_markers) == 1
+    assert terminal_markers[0].response_id == "computer-response"
+    assert not any(event.type == "request_info" for event in events)
+    assert not any(
+        event.type == "output" and isinstance(event.data, AgentResponseUpdate) and not event.data.contents
+        for event in events
+    )
+
+
+class _ReplaceUsageAgent(BaseAgent):
+    """Agent that streams each run's usage as one ``replace`` snapshot, which restarts per run."""
+
+    def __init__(self, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.call_count = 0
+
+    def run(  # type: ignore[override]
+        self,
+        messages: AgentRunInputs | None = None,
+        *,
+        stream: bool = False,
+        session: AgentSession | None = None,
+        **kwargs: Any,
+    ) -> ResponseStream[AgentResponseUpdate, AgentResponse[Any]]:
+        self.call_count += 1
+        usage: UsageDetails = {"input_token_count": 10 * self.call_count, "output_token_count": self.call_count}
+
+        async def _stream() -> AsyncIterable[AgentResponseUpdate]:
+            yield AgentResponseUpdate(contents=[Content.from_text(text=f"run {self.call_count}")], role="assistant")
+            yield AgentResponseUpdate(contents=[Content.from_usage(usage, merge_mode="replace")])
+
+        return ResponseStream(_stream(), finalizer=AgentResponse.from_updates)
+
+
+class _RunsAgentTwiceExecutor(AgentExecutor):
+    """Runs its agent twice per invocation, like handoff autonomous mode."""
+
+    def __init__(self, agent: SupportsAgentRun, **kwargs: Any) -> None:
+        super().__init__(agent, **kwargs)
+        self.response_usage: list[Any] = []
+
+    async def _run_agent_streaming(self, ctx: Any, *, messages: list[Message] | None = None) -> AgentResponse | None:
+        responses: list[AgentResponse | None] = []
+        for _ in range(2):
+            responses.append(await super()._run_agent_streaming(ctx, messages=messages))
+        self.response_usage.extend(response.usage_details for response in responses if response is not None)
+        return responses[-1]
+
+
+async def test_agent_executor_streaming_keeps_earlier_run_usage_within_one_invocation() -> None:
+    executor = _RunsAgentTwiceExecutor(_ReplaceUsageAgent(id="usage_agent", name="UsageAgent"), id="usage_exec")
+    workflow = WorkflowBuilder(start_executor=executor).build()
+
+    usage: list[Any] = []
+    for _ in range(2):
+        async for event in workflow.run("go", stream=True):
+            if event.type == "output" and isinstance(event.data, AgentResponseUpdate):
+                usage.extend(c.usage_details for c in event.data.contents if c.type == "usage")
+
+    assert usage == [
+        {"input_token_count": 10, "output_token_count": 1},
+        # The second run's snapshot includes the first run of the same invocation.
+        {"input_token_count": 30, "output_token_count": 3},
+        # A new invocation starts again from its own first run.
+        {"input_token_count": 30, "output_token_count": 3},
+        {"input_token_count": 70, "output_token_count": 7},
+    ]
+    # Responses sent downstream keep each run's own usage.
+    assert executor.response_usage == [
+        {"input_token_count": 10, "output_token_count": 1},
+        {"input_token_count": 20, "output_token_count": 2},
+        {"input_token_count": 30, "output_token_count": 3},
+        {"input_token_count": 40, "output_token_count": 4},
+    ]
 
 
 async def test_agent_executor_checkpoint_stores_and_restores_state() -> None:

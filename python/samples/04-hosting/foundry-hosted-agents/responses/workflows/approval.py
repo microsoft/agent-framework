@@ -16,10 +16,10 @@ from agent_framework import (
     handler,
     response_handler,
 )
-from agent_framework_foundry_hosting import (
+from agent_framework.foundry import (
     CheckpointStoreProvider,
-    HostedResponseRequest,
-    ResponsesHostServer,
+    ResponsesRequest,
+    ResponsesWorkflowHostServer,
     WorkflowTurn,
 )
 from pydantic import BaseModel, Field
@@ -55,21 +55,21 @@ class PublicationExecutor(Executor):
         await ctx.yield_output(PublicationResult(summary=ctx.get_state("summary"), approved=response.approved is True))
 
 
-def build_workflow(request: HostedResponseRequest) -> Workflow:
+def build_workflow(request: ResponsesRequest) -> Workflow:
     return WorkflowBuilder(name="approved-publication-v1", start_executor=PublicationExecutor()).build()
 
 
-async def parse_response(request: HostedResponseRequest) -> WorkflowTurn[PublicationRequest]:
-    items = await request.get_input_items()
+def parse_input(request: ResponsesRequest) -> WorkflowTurn[PublicationRequest]:
+    items = request.get_input_items()
     if any(item.get("type") == "mcp_approval_response" for item in items):
-        return WorkflowTurn(responses=await request.get_workflow_responses())
-    return WorkflowTurn(input=PublicationRequest.model_validate_json(await request.get_input_text() or ""))
+        return WorkflowTurn(responses=request.get_workflow_responses())
+    return WorkflowTurn(input=PublicationRequest.model_validate_json(request.get_input_text() or ""))
 
 
 def main() -> None:
-    ResponsesHostServer(
+    ResponsesWorkflowHostServer(
         workflow=build_workflow,
-        parse_response=parse_response,
+        parse_input=parse_input,
         checkpoint_store_provider=CheckpointStoreProvider(
             allowed_checkpoint_types=[f"{PublicationRequest.__module__}:{PublicationRequest.__qualname__}"],
         ),

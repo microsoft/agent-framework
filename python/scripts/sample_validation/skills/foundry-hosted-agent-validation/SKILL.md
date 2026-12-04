@@ -24,8 +24,8 @@ checks, plus cleanup:
 3. **Deployed** — `azd deploy` to Foundry, then invoke the hosted agent.
 
 Each check must succeed for **single-turn** and **multi-turn** (session /
-`previous_response_id`) conversation. Always end with **cleanup** (delete the
-deployed agent, remove the temp `azd` project, restore the sample dir).
+`previous_response_id`) conversation. Always end with **cleanup** of the
+agent and temporary project created for the validation.
 
 > Read the sample's own `README.md` and the parent
 > `.../foundry-hosted-agents/README.md` first — they define the run/deploy
@@ -44,31 +44,32 @@ Gather these:
   `/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.CognitiveServices/accounts/<account>/projects/<project>`.
   Find it with `az cognitiveservices account list` + the project name.
 - **A real, deployed model name** in that project (e.g. `gpt-4.1-mini`). This is
-  often **different** from the model id in `agent.manifest.yaml` — the actual
-  deployment name wins.
+  often **different** from the model declared in `azure.yaml`. The
+  model-free workflow sample does not need one.
 - **An existing ACR to reuse** for deployment (login server, e.g.
   `myacr.azurecr.io`). Reusing one avoids `azd provision` creating resources.
-- Whether a like-named agent **already exists** in the project (remove it first
-  for a clean validation — see below).
+- A **unique agent name** for the validation, so deployment does not create a
+  new version of an existing agent.
 
 ## Tooling / auth
 
 - `az` (logged in: `az login`) and `azd` (logged in: `azd auth login`).
-- `azd` **agents extension**: `azd extension list` should show
-  `azure.ai.agents`; install with `azd extension install azure.ai.agents`.
+- `azd` 1.36.0 or later and the Foundry extensions: install them with
+  `azd extension install microsoft.foundry`.
 - `uv` for the native-Python local run. **`python` need not be on PATH** — `uv`
   and `azd ai agent run` provision their own interpreter.
-- Docker is **not** required when you reuse an ACR (`remoteBuild: true` builds
-  in ACR Tasks).
+- Container deployment needs a local Docker build or an ACR remote build, with
+  the permissions required by the chosen build path.
 
 ---
 
 ## Phase 0 — Understand the sample
 
 A responses/invocations sample folder typically contains:
-`main.py` (entry point + `ResponsesHostServer`/`InvocationsHostServer`),
-`agent.manifest.yaml` (used by `azd ai agent init`), `agent.yaml` (the deployed
-agent definition), `requirements.txt`, `Dockerfile`, `.env.example`.
+`main.py` (entry point + agent `ResponsesHostServer`/`InvocationsHostServer`, or native
+`ResponsesWorkflowHostServer`/`InvocationsWorkflowHostServer` with a request-aware factory and parser),
+`azure.yaml` (the project and hosted-agent definition used by
+`azd ai agent init -t`), `requirements.txt`, `Dockerfile`, `.env.example`.
 
 **The sample is the whole directory whose entry point is `main.py` — not every
 `.py` file in it.** Other Python files in (or alongside) a sample folder are
@@ -76,8 +77,8 @@ agent definition), `requirements.txt`, `Dockerfile`, `.env.example`.
 script as an individual sample — validate the sample via its `main.py` host, and
 run a helper only when the sample's `README.md` calls for it as a setup.
 
-Note the **protocol** (`responses` or `invocations`) from `agent.yaml` /
-manifest — it changes the invoke command (`--protocol invocations`) and the HTTP
+Note the **protocol** (`responses` or `invocations`) from the agent service in
+`azure.yaml` — it changes the invoke command (`--protocol invocations`) and the HTTP
 path (`/responses` vs the invocations route).
 
 ---
@@ -99,7 +100,8 @@ FOUNDRY_MODEL="<real-deployed-model>"
 ```
 
 Start the server (`python main.py`) — it listens on `http://localhost:8088`.
-`main.py` uses `DefaultAzureCredential`, so `az login` must be current.
+The local Azure credential requires a current `az login`; check the sample's
+README for additional authentication requirements.
 The sample code prefers `FOUNDRY_MODEL` locally and falls back to the
 azd-managed `AZURE_AI_MODEL_DEPLOYMENT_NAME` when hosted.
 
@@ -157,25 +159,22 @@ out of scope for the cached playbook.
 ### Init the azd project (once)
 
 Run in an **empty temp directory outside the repo** (short path avoids Windows
-path-length issues, e.g. `C:\afval\<sample>`). Point `-m` at the **local**
-manifest so it validates the working-tree sample:
+path-length issues, e.g. `C:\afval\<sample>`). Point `-t` at the **local**
+`azure.yaml` so it validates the working-tree sample:
 
 ```bash
-azd ai agent init -m <path>/agent.manifest.yaml \
+azd ai agent init -t <path>/azure.yaml --src . \
   --project-id "<project-resource-id>" \
   --model-deployment "<real-deployed-model>" \
-  --agent-name "<agent-name-from-manifest>" \
-  --no-prompt --force
+  --agent-name "<unique-validation-agent-name>" \
+  --no-prompt
 ```
 
-`init` downloads the template into a **subfolder named after the agent**, so the
-azd project root is `<tempdir>/<agent-name>/`. `cd` there for all later `azd`
-commands.
+Omit `--model-deployment` for a model-free sample. With `--src .`, the current
+temporary directory is the project root; run subsequent commands there.
 
-> **Before init, remove any `.venv` you created in the sample dir** — `init`
-> copies the entire manifest directory into `src/`. (`.venv` is excluded from
-> deploy packaging by `.agentignore`/`.dockerignore`, so it is harmless but
-> bloats/slows the copy.)
+> Use a clean sample source without a local `.venv` or credential-bearing `.env`;
+> initialization copies the referenced source into the temporary project.
 
 ### Fix the model deployment name (critical — see Gotcha 1)
 
@@ -183,10 +182,13 @@ commands.
 azd env set AZURE_AI_MODEL_DEPLOYMENT_NAME "<real-deployed-model>"
 ```
 
+The agent service passes this value to the container. Check any sample-specific
+environment values as well.
+
 ### Run and invoke locally
 
 ```bash
-azd ai agent run --no-inspector        # auto-creates a uv venv + installs deps; listens on :8088
+azd ai agent run --no-client           # installs deps and listens on :8088
 azd ai agent invoke --local --new-session "My name is Tao. Remember it."
 azd ai agent invoke --local "What is my name?"   # same session is reused automatically
 ```
@@ -196,24 +198,11 @@ azd ai agent invoke --local "What is my name?"   # same session is reused automa
 
 ---
 
-## Removing a pre-existing agent (do this before deploying)
+## Choose a unique validation agent
 
-`init` prints a warning if the agent name already exists in the project. To
-delete it, note that **`azd ai agent delete`/`show` resolve the deployed agent
-name from an azd env var, not from the positional argument.** The var is
-`AGENT_{SERVICEKEY}_NAME`, where `SERVICEKEY` = the `azure.yaml` service name
-uppercased with `-`/spaces → `_`.
-
-Example for service `agent-framework-agent-basic-responses`:
-
-```bash
-azd env set AGENT_AGENT_FRAMEWORK_AGENT_BASIC_RESPONSES_NAME agent-framework-agent-basic-responses
-azd ai agent delete <service-name> --force --no-prompt --output json
-# -> {"object":"agent.deleted","name":"...","deleted":true}
-```
-
-(After a successful `azd deploy`, this var is set automatically, so later
-`show`/`delete`/`invoke` work without setting it.)
+Pass a unique `--agent-name` during initialization. Reusing an existing name
+creates another version of that agent; do not remove an existing agent as a
+prerequisite for validating the sample.
 
 ---
 
@@ -221,25 +210,28 @@ azd ai agent delete <service-name> --force --no-prompt --output json
 
 ### Reuse an existing ACR (avoid provisioning)
 
-For an existing project + model, **do not run `azd provision`/`azd up`** — the
-generated `azure.yaml` has a `deployments` block for the manifest's model
-(often an auto-selected `GlobalProvisionedManaged` PTU SKU) that provision would
-try to create (costly / quota failures). Instead reuse an ACR:
+For an existing project + model, avoid `azd provision`/`azd up` when the sample
+doesn't need other resources: its `azure.yaml` can declare a model deployment
+that provisioning would try to create. When container deployment is configured,
+reuse an ACR:
 
 ```bash
 azd env set AZURE_CONTAINER_REGISTRY_ENDPOINT <acr-login-server>   # e.g. myacr.azurecr.io
+azd env set AZURE_CONTAINER_REGISTRY_RESOURCE_ID "<acr-resource-id>"
 azd deploy
 ```
 
-`azd deploy` fails with _"could not determine container registry endpoint"_ if
-this is unset and no ACR is provisioned.
+Check the ACR permissions for the selected local or remote build path. Code
+deployment does not require an ACR. Some samples, such as Foundry Toolbox,
+declare connections that `azd provision` must create first; follow their setup
+instructions and review the model declarations before provisioning.
 
 ### Verify the deployed model env var, then invoke
 
 ```bash
-azd ai agent show <agent-name> --output json   # check definition.environment_variables.AZURE_AI_MODEL_DEPLOYMENT_NAME
-azd ai agent invoke <agent-name> --new-session "My name is Tao. Remember it."
-azd ai agent invoke <agent-name> "What is my name?"
+azd ai agent show --output json   # check definition.environment_variables.AZURE_AI_MODEL_DEPLOYMENT_NAME
+azd ai agent invoke --new-session "My name is Tao. Remember it."
+azd ai agent invoke "What is my name?"
 ```
 
 Use `--output raw` on invoke to see raw SSE events and any failure, e.g.:
@@ -250,8 +242,7 @@ event: response.failed
 ```
 
 `DeploymentNotFound` means the deployed `AZURE_AI_MODEL_DEPLOYMENT_NAME` points
-at a model that isn't deployed → fix per Gotcha 1 and redeploy (creates a new
-version).
+at a model that isn't deployed. Update the azd model value and redeploy.
 
 **Pass:** agent reaches `status: active`, invoke returns text (not empty, no
 `response.failed`), and multi-turn recalls the name.
@@ -260,48 +251,34 @@ version).
 
 ## Cleanup (always)
 
-- Delete the deployed agent: `azd ai agent delete <agent-name> --force --no-prompt`.
+- Delete only the validation agent created for this run, with explicit approval.
 - Delete the temp `azd` project directory.
 - Remove `.env`/`.venv` you created in the sample dir; confirm the sample dir is
   pristine (`git status --porcelain <dir>` is empty — `.env`/`.venv` are
   gitignored).
-- Stop any leftover local server still holding port 8088:
-  `Get-NetTCPConnection -LocalPort 8088 -State Listen` → `Stop-Process -Id <pid>`
-  (Linux/macOS: `lsof -ti:8088 | xargs kill`). Stopping the shell may leave the
-  child interpreter running.
+- Stop any leftover local server started for this validation, using its recorded
+  process ID. Stopping the shell may leave the child interpreter running.
 
 ---
 
 ## Gotchas (the parts that waste the most time)
 
-1. **The deployed model name comes from `agent.yaml`, not the azd env.**
-   `azd ai agent init` ignores `--model-deployment` in `--no-prompt` mode and
-   writes the **manifest's** model id (e.g. `gpt-4.1-mini`) as a **literal** into
-   both the azd env `AZURE_AI_MODEL_DEPLOYMENT_NAME` and the generated
-   `src/<agent>/agent.yaml` env var. Local runs read the azd env (so
-   `azd env set` fixes them), but **deployment injects `agent.yaml`'s value**.
-   Fix by setting the generated `agent.yaml` env var to the template
-   `value: ${AZURE_AI_MODEL_DEPLOYMENT_NAME}` (what the repo sample already uses;
-   `init` flattens it) **and** `azd env set AZURE_AI_MODEL_DEPLOYMENT_NAME <real>`,
-   then redeploy. A literal `value: <real-model>` also works.
+1. **The model deployment name must match the existing project.** Pass
+   `--model-deployment` during initialization and verify
+   `AZURE_AI_MODEL_DEPLOYMENT_NAME` in the azd environment and in the deployed
+   agent.
 
-2. **`azd ai agent delete/show` need the `AGENT_{SERVICEKEY}_NAME` env var** — a
-   bare positional agent name is treated as the _service_ name and the deployed
-   agent name is looked up from that env var (see "Removing a pre-existing
-   agent").
+2. **`azd provision`/`azd up` can create the model deployment** declared in
+   `azure.yaml`. Review it before provisioning an existing project.
 
-3. **`azd provision`/`azd up` will try to create the manifest's model
-   deployment** (from `azure.yaml`'s `deployments` block). Prefer `azd deploy`
-   with a reused ACR when the project + model already exist.
-
-4. **`python` on PATH is not required.** `uv venv` and `azd ai agent run`
+3. **`python` on PATH is not required.** `uv venv` and `azd ai agent run`
    provision their own interpreter and install `requirements.txt`.
 
-5. **`init` copies the whole manifest directory into `src/`.** Remove a local
-   `.venv` from the sample dir first to keep the copy clean/fast.
+4. **`init -t` copies the referenced source.** Keep local virtual environments
+   out of the source to keep the copy clean and fast.
 
-6. **Port 8088 can stay bound after stopping the shell** — kill the interpreter
-   by PID (see Cleanup).
+5. **Port 8088 can stay bound after stopping the shell** — stop only the
+   interpreter started by this validation, by PID (see Cleanup).
 
 ---
 
@@ -309,7 +286,7 @@ version).
 
 - [ ] Native local run: 200 + non-empty text + multi-turn recall.
 - [ ] `azd ai agent run` local: text returned + session reused across invokes.
-- [ ] Pre-existing agent removed (if any).
+- [ ] Unique validation agent name selected.
 - [ ] `azd deploy` succeeds; agent `status: active`.
 - [ ] `azd ai agent show` confirms `AZURE_AI_MODEL_DEPLOYMENT_NAME` = the real
       deployed model.

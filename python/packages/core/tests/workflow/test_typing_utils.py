@@ -387,6 +387,34 @@ def test_deserialize_type_does_not_import_unknown_module(monkeypatch: pytest.Mon
     assert imported_modules == []
 
 
+def test_deserialize_type_does_not_subscript_untrusted_generic_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    subscriptions: list[Any] = []
+
+    class SpoofedOriginMeta(type):
+        def __hash__(cls) -> int:
+            return hash(list)
+
+        def __eq__(cls, other: object) -> bool:
+            return other is list
+
+        def __getitem__(cls, item: Any) -> Any:
+            subscriptions.append(item)
+            return item
+
+    class SpoofedOrigin(metaclass=SpoofedOriginMeta):
+        pass
+
+    module = ModuleType("_spoofed_generic_origin")
+    SpoofedOrigin.__module__ = module.__name__
+    module.__dict__["SpoofedOrigin"] = SpoofedOrigin
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    with pytest.raises(ModuleNotFoundError):
+        deserialize_type(f"{module.__name__}.SpoofedOrigin[builtins.int]")
+
+    assert subscriptions == []
+
+
 def test_deserialize_type_accepts_explicit_allowed_type() -> None:
     """Callers can resolve an exact trusted custom type without importing its module."""
 

@@ -10,7 +10,7 @@ import json
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx as host_httpx
@@ -18,6 +18,8 @@ import httpx2 as httpx
 import pytest
 from agent_framework import (
     Agent,
+    AgentSession,
+    Content,
     FunctionInvocationContext,
     MCPStreamableHTTPTool,
     Message,
@@ -26,11 +28,13 @@ from agent_framework import (
     SupportsAgentRun,
 )
 from agent_framework.exceptions import ToolException, ToolExecutionException
+from agent_framework.openai import OpenAIChatClient
 from azure.ai.agentserver.core import (
     FoundryAgentRequestContext,
     reset_request_context,
     set_request_context,
 )
+from azure.ai.agentserver.responses import InMemoryResponseProvider
 from mcp.client.session import ClientSession
 from mcp.types import Prompt, Tool
 from pydantic import AnyUrl
@@ -45,10 +49,21 @@ from agent_framework_foundry_hosting._toolbox import (
 )
 
 from .foundry_hosting.toolbox_approval_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    CONSENT_LINK,
+    ConsentCallerHeaders,
+    ConsentModelServer,
+    ConsentPendingInput,
+    ConsentSessionStoreProvider,
     ToolboxApprovalClient,
     ToolboxApprovalServer,
+    ToolboxConsentServer,
+    consent_model_client,
+    post_consent_response,
     toolbox_connection,
     toolbox_tool,
+)
+from .foundry_hosting.web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    _ToolResultServer,
 )
 
 
@@ -206,7 +221,7 @@ async def test_same_call_id_overlaps_tool_and_skill_reads_without_freezing_beare
 
     server.before_request = hold_response
     credential = _FakeCredential("before-refresh")
-    toolbox = FoundryToolbox(credential, url="https://h/toolboxes/tb/mcp")  # type: ignore
+    toolbox = FoundryToolbox(credential, url="https://h.services.ai.azure.com/toolboxes/tb/mcp")  # type: ignore
     await _attach_loopback_transport(toolbox, server)
     try:
         await _run_with_request_context("parallel-call", toolbox.connect)
@@ -246,7 +261,7 @@ async def test_same_call_id_overlaps_tool_and_skill_reads_without_freezing_beare
 
 
 async def test_cancelled_close_keeps_http_client_alive_until_owner_finishes() -> None:
-    toolbox = FoundryToolbox(_FakeCredential(), url="https://h/toolboxes/tb/mcp")  # type: ignore
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/toolboxes/tb/mcp")  # type: ignore
     await _attach_loopback_transport(toolbox, _ToolboxLoopbackServer())
     await _run_with_request_context("closing-call", toolbox.connect)
     client = toolbox._httpx_client
@@ -281,7 +296,7 @@ async def test_cancelled_close_keeps_http_client_alive_until_owner_finishes() ->
 async def test_toolbox_close_fences_recovery_before_waiting_for_its_barrier() -> None:
     from anyio import ClosedResourceError
 
-    toolbox = FoundryToolbox(_FakeCredential(), url="https://h/toolboxes/tb/mcp")  # type: ignore
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/toolboxes/tb/mcp")  # type: ignore
     server = _ToolboxLoopbackServer()
     await _attach_loopback_transport(toolbox, server)
     started = asyncio.Event()
@@ -325,15 +340,15 @@ async def test_toolbox_close_fences_recovery_before_waiting_for_its_barrier() ->
 
 
 def test_resolve_endpoint_prefers_explicit_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("TOOLBOX_ENDPOINT", "https://host/toolboxes/tb/mcp?api-version=v1")
-    assert _resolve_toolbox_endpoint() == "https://host/toolboxes/tb/mcp?api-version=v1"
+    monkeypatch.setenv("TOOLBOX_ENDPOINT", "https://host.services.ai.azure.com/toolboxes/tb/mcp?api-version=v1")
+    assert _resolve_toolbox_endpoint() == "https://host.services.ai.azure.com/toolboxes/tb/mcp?api-version=v1"
 
 
 def test_resolve_endpoint_builds_from_project_and_name(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TOOLBOX_ENDPOINT", raising=False)
-    monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", "https://proj.example.com/")
+    monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", "https://proj.services.ai.azure.com/")
     monkeypatch.setenv("TOOLBOX_NAME", "mybox")
-    assert _resolve_toolbox_endpoint() == "https://proj.example.com/toolboxes/mybox/mcp?api-version=v1"
+    assert _resolve_toolbox_endpoint() == "https://proj.services.ai.azure.com/toolboxes/mybox/mcp?api-version=v1"
 
 
 def test_resolve_endpoint_empty_explicit_raises(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -353,9 +368,9 @@ def test_resolve_endpoint_missing_inputs_raises(monkeypatch: pytest.MonkeyPatch)
 @pytest.mark.parametrize(
     ("endpoint", "expected"),
     [
-        ("https://h/toolboxes/alpha/mcp?api-version=v1", "alpha"),
-        ("https://h/toolboxes/beta/versions/3/mcp", "beta"),
-        ("https://h/something/else", "toolbox"),
+        ("https://h.services.ai.azure.com/toolboxes/alpha/mcp?api-version=v1", "alpha"),
+        ("https://h.services.ai.azure.com/toolboxes/beta/versions/3/mcp", "beta"),
+        ("https://h.services.ai.azure.com/something/else", "toolbox"),
     ],
 )
 def test_toolbox_name_from_endpoint(endpoint: str, expected: str) -> None:
@@ -365,18 +380,49 @@ def test_toolbox_name_from_endpoint(endpoint: str, expected: str) -> None:
 def test_init_derives_name_and_defaults() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/sales/mcp?api-version=v1",
+        url="https://h.services.ai.azure.com/toolboxes/sales/mcp?api-version=v1",
     )
     assert toolbox.name == "sales"
-    assert toolbox.url == "https://h/toolboxes/sales/mcp?api-version=v1"
+    assert toolbox.url == "https://h.services.ai.azure.com/toolboxes/sales/mcp?api-version=v1"
     # Toolboxes expose tools, not prompts.
     assert toolbox.load_prompts_flag is False
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://h.services.ai.azure.com/toolboxes/sales/mcp",
+        "https://tools.example.com/toolboxes/sales/mcp",
+        "https://services.ai.azure.com.example.com/toolboxes/sales/mcp",
+        "https://evilservices.ai.azure.com/toolboxes/sales/mcp",
+        "https://user:secret@h.services.ai.azure.com/toolboxes/sales/mcp",
+        "http://localhost:8080/toolboxes/sales/mcp",
+    ],
+)
+@pytest.mark.parametrize("from_environment", [False, True])
+def test_init_rejects_non_foundry_endpoint_unless_opted_out(
+    endpoint: str, from_environment: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The endpoint receives the agent's bearer token, so a mistaken URL must not be reachable by default."""
+    if from_environment:
+        monkeypatch.setenv("TOOLBOX_ENDPOINT", endpoint)
+    url = None if from_environment else endpoint
+
+    with pytest.raises(ValueError, match="allow_non_foundry_endpoint"):
+        FoundryToolbox(_FakeCredential(), url=url)  # type: ignore
+
+    assert FoundryToolbox(_FakeCredential(), url=url, allow_non_foundry_endpoint=True).url == endpoint  # type: ignore
+
+
+def test_init_accepts_cognitive_services_foundry_host() -> None:
+    url = "https://H.CognitiveServices.Azure.com/toolboxes/sales/mcp"
+    assert FoundryToolbox(_FakeCredential(), url=url).url == url  # type: ignore
 
 
 def test_init_forwards_additional_tool_arguments_and_parent_kwargs() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/sales/mcp?api-version=v1",
+        url="https://h.services.ai.azure.com/toolboxes/sales/mcp?api-version=v1",
         description="Sales tools",
         additional_tool_argument_names={"*": ["tenant_id"], "search": ["thread"]},
     )
@@ -384,6 +430,412 @@ def test_init_forwards_additional_tool_arguments_and_parent_kwargs() -> None:
     assert toolbox.description == "Sales tools"
     assert toolbox._global_extra_arg_names == {"tenant_id"}
     assert toolbox._tool_extra_arg_names == {"search": {"thread"}}
+
+
+@pytest.mark.parametrize(
+    "metadata_location", ["structured", "block", "resource", "block_and_structured", "resource_and_structured"]
+)
+async def test_web_search_preserves_prose_and_citation_metadata(metadata_location: str) -> None:
+    citation = {
+        "type": "url_citation",
+        "url": "https://example.test/source",
+        "title": "Source",
+        "start_index": 0,
+        "end_index": 4,
+    }
+    resource: dict[str, Any] = {"uri": "about:web-search", "text": "Mars is red."}
+    block: dict[str, Any] = {"type": "resource", "resource": resource}
+    if metadata_location.startswith("block"):
+        block["_meta"] = {"annotations": [citation]}
+    elif metadata_location.startswith("resource"):
+        resource["_meta"] = {"annotations": [citation]}
+    structured: dict[str, Any] = {"query": "Mars"}
+    if "structured" in metadata_location:
+        structured["annotations"] = [citation]
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {"content": [block], "structuredContent": structured}
+    async with toolbox_connection(server) as toolbox:
+        result = await toolbox.call_tool("learn___microsoft_docs_search")
+
+    assert isinstance(result, list)
+    assert [item.text for item in result] == ["Mars is red.", json.dumps(structured)]
+    expected: dict[str, Any] = {
+        "type": "citation",
+        "url": "https://example.test/source",
+        "title": "Source",
+    }
+    if metadata_location != "structured":
+        expected["annotated_regions"] = [{"type": "text_span", "start_index": 0, "end_index": 4}]
+    citation_item = result[1] if metadata_location == "structured" else result[0]
+    assert citation_item.annotations == [expected]
+
+
+async def test_web_search_keeps_aggregate_citations_unbound_when_content_has_multiple_blocks() -> None:
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {
+        "content": [{"type": "text", "text": "First"}, {"type": "text", "text": "Second"}],
+        "structuredContent": {
+            "annotations": [
+                {
+                    "type": "url_citation",
+                    "url": "https://example.test/source",
+                    "start_index": 0,
+                    "end_index": 5,
+                }
+            ]
+        },
+    }
+    async with toolbox_connection(server) as toolbox:
+        result = await toolbox.call_tool("learn___microsoft_docs_search")
+
+    assert isinstance(result, list)
+    assert [item.text for item in result] == ["First", "Second", json.dumps(server.call_result["structuredContent"])]
+    assert result[0].annotations is None
+    assert result[1].annotations is None
+    assert result[2].annotations == [{"type": "citation", "url": "https://example.test/source"}]
+
+
+async def test_web_search_keeps_block_citations_with_their_owning_text() -> None:
+    first = {"type": "url_citation", "url": "https://example.test/first", "start_index": 0, "end_index": 5}
+    second = {"type": "url_citation", "url": "https://example.test/second", "start_index": 0, "end_index": 6}
+    unbound = {"type": "url_citation", "url": "https://example.test/other", "start_index": 0, "end_index": 5}
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {
+        "content": [
+            {"type": "text", "text": "First", "_meta": {"annotations": [first]}},
+            {"type": "text", "text": "Second", "_meta": {"annotations": [second]}},
+        ],
+        "structuredContent": {"annotations": [first, second, unbound]},
+    }
+    async with toolbox_connection(server) as toolbox:
+        result = await toolbox.call_tool("learn___microsoft_docs_search")
+
+    assert isinstance(result, list)
+    assert [item.text for item in result] == ["First", "Second", json.dumps(server.call_result["structuredContent"])]
+    assert result[0].annotations == [
+        {
+            "type": "citation",
+            "url": "https://example.test/first",
+            "annotated_regions": [{"type": "text_span", "start_index": 0, "end_index": 5}],
+        }
+    ]
+    assert result[1].annotations == [
+        {
+            "type": "citation",
+            "url": "https://example.test/second",
+            "annotated_regions": [{"type": "text_span", "start_index": 0, "end_index": 6}],
+        }
+    ]
+    assert result[2].annotations == [{"type": "citation", "url": "https://example.test/other"}]
+
+
+async def test_web_search_keeps_repeated_aggregate_citations_not_matched_to_a_block() -> None:
+    citation = {"type": "url_citation", "url": "https://example.test/source", "start_index": 0, "end_index": 5}
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {
+        "content": [
+            {"type": "text", "text": "First", "_meta": {"annotations": [citation]}},
+            {"type": "text", "text": "Second"},
+        ],
+        "structuredContent": {"annotations": [citation, citation]},
+    }
+    async with toolbox_connection(server) as toolbox:
+        result = await toolbox.call_tool("learn___microsoft_docs_search")
+
+    assert isinstance(result, list)
+    assert result[0].annotations == [
+        {
+            "type": "citation",
+            "url": "https://example.test/source",
+            "annotated_regions": [{"type": "text_span", "start_index": 0, "end_index": 5}],
+        }
+    ]
+    assert result[1].annotations is None
+    assert result[2].annotations == [{"type": "citation", "url": "https://example.test/source"}]
+
+
+async def test_web_search_keeps_citations_on_non_text_blocks_without_a_span() -> None:
+    citation = {"type": "url_citation", "url": "https://example.test/image", "start_index": 0, "end_index": 5}
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {
+        "content": [
+            {"type": "image", "data": "eA==", "mimeType": "image/png", "_meta": {"annotations": [citation]}},
+            {"type": "text", "text": "Search prose"},
+        ],
+        "structuredContent": {"annotations": [citation]},
+    }
+    async with toolbox_connection(server) as toolbox:
+        result = await toolbox.call_tool("learn___microsoft_docs_search")
+
+    assert isinstance(result, list)
+    assert result[0].type == "data"
+    assert result[0].annotations == [{"type": "citation", "url": "https://example.test/image"}]
+    assert result[1].text == "Search prose"
+    assert result[2].text == json.dumps(server.call_result["structuredContent"])
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected_region"),
+    [
+        (1, 3, {"type": "text_span", "start_index": 1, "end_index": 2}),
+        (2, 3, None),
+        (True, 3, None),
+        (-1, 3, None),
+        (1, 6, None),
+    ],
+)
+async def test_web_search_ignores_invalid_utf16_citation_spans(
+    start: Any, end: Any, expected_region: dict[str, Any] | None
+) -> None:
+    citation = {"type": "url_citation", "url": "https://example.test/source", "start_index": start, "end_index": end}
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {
+        "content": [{"type": "text", "text": "A\U0001f30eBC", "_meta": {"annotations": [citation]}}],
+    }
+    async with toolbox_connection(server) as toolbox:
+        result = await toolbox.call_tool("learn___microsoft_docs_search")
+
+    assert isinstance(result, list)
+    assert result[0].annotations is not None
+    assert result[0].annotations[0].get("annotated_regions") == (
+        [expected_region] if expected_region is not None else None
+    )
+    if expected_region is not None:
+        assert result[0].text is not None
+        assert result[0].text[expected_region["start_index"] : expected_region["end_index"]] == "\U0001f30e"
+
+
+async def test_web_search_preserves_unrecognized_structured_entries() -> None:
+    unrecognized = [
+        {"type": "url_citation", "title": "missing URL"},
+        {"type": "url_citation", "url": "  "},
+        {"type": "other", "value": 7},
+        "invalid",
+    ]
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {
+        "content": [{"type": "text", "text": "Search prose"}],
+        "structuredContent": {
+            "annotations": [{"type": "url_citation", "url": "https://example.test"}, *unrecognized],
+            "query": "Mars",
+        },
+    }
+    async with toolbox_connection(server) as toolbox:
+        result = await toolbox.call_tool("learn___microsoft_docs_search")
+
+    assert isinstance(result, list)
+    assert result[0].text == "Search prose"
+    assert result[1].text is not None
+    assert result[1].annotations == [{"type": "citation", "url": "https://example.test"}]
+    assert json.loads(result[1].text) == server.call_result["structuredContent"]
+
+
+@pytest.mark.parametrize("content", [[], [{"type": "text", "text": ""}]])
+async def test_web_search_without_prose_keeps_structured_result(content: list[dict[str, Any]]) -> None:
+    structured = {"annotations": [{"type": "url_citation", "url": "https://example.test"}]}
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {"content": content, "structuredContent": structured}
+    async with toolbox_connection(server) as toolbox:
+        result = await toolbox.call_tool("learn___microsoft_docs_search")
+
+    assert isinstance(result, list)
+    assert result[0].text is not None
+    assert json.loads(result[0].text) == structured
+    assert result[0].annotations == [{"type": "citation", "url": "https://example.test"}]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("content_first", ["Search prose"]),
+        ("content_only", ["Search prose"]),
+        ("both", ["Search prose", '{"annotations": [{"type": "url_citation", "url": "https://example.test"}]}']),
+    ],
+)
+async def test_other_mcp_content_modes_replace_citation_handling(mode: str, expected: list[str]) -> None:
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {
+        "content": [{"type": "text", "text": "Search prose"}],
+        "structuredContent": {"annotations": [{"type": "url_citation", "url": "https://example.test"}]},
+    }
+    async with toolbox_connection(server, tool_result_content=mode) as toolbox:
+        result = await toolbox.call_tool("learn___microsoft_docs_search")
+
+    assert isinstance(result, list)
+    assert [item.text for item in result] == expected
+    assert all(item.annotations is None for item in result)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_structured_only_citations_reach_hosted_final_answer(stream: bool) -> None:
+    citation = {
+        "type": "url_citation",
+        "url": "https://example.test/source",
+        "title": "Source",
+        "start_index": 0,
+        "end_index": 4,
+    }
+    structured = {"summary": "Structured search result", "annotations": [citation]}
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {
+        "content": [{"type": "text", "text": "Hidden search prose", "_meta": {"annotations": [citation]}}],
+        "structuredContent": structured,
+    }
+    model = ToolboxApprovalClient("learn___microsoft_docs_search")
+    async with toolbox_connection(server, tool_result_content="structured_only") as toolbox:
+        host = ResponsesHostServer(agent=Agent(client=model, tools=toolbox))
+        response, events = await post_consent_response(host, {"input": "Search", "stream": stream, "store": False})
+
+    assert response["status"] == "completed", response
+    expected = {
+        "type": "url_citation",
+        "url": "https://example.test/source",
+        "title": "Source",
+        "start_index": 4,
+        "end_index": 4,
+    }
+    message = next(item for item in response["output"] if item["type"] == "message")
+    assert message["content"][0]["text"] == "done"
+    assert message["content"][0]["annotations"] == [expected]
+    if stream:
+        annotations = [
+            event["annotation"] for event in events if event["type"] == "response.output_text.annotation.added"
+        ]
+        assert annotations == [expected]
+    model_results = [
+        content for message in model.calls[1] for content in message.contents if content.type == "function_result"
+    ]
+    assert len(model_results) == 1
+    assert model_results[0].result == json.dumps(structured)
+    assert len(server.calls) == 1
+
+
+async def test_custom_mcp_result_parser_overrides_toolbox_projection() -> None:
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {
+        "content": [{"type": "text", "text": "Search prose"}],
+        "structuredContent": {"annotations": [{"type": "url_citation", "url": "https://example.test"}]},
+    }
+    async with toolbox_connection(server, parse_tool_results=lambda _: "Custom result") as toolbox:
+        assert await toolbox.call_tool("learn___microsoft_docs_search") == "Custom result"
+
+
+async def test_non_web_search_result_keeps_default_mcp_selection() -> None:
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {
+        "content": [{"type": "text", "text": "Summary"}],
+        "structuredContent": {"value": 42},
+    }
+    async with toolbox_connection(server) as toolbox:
+        result = await toolbox.call_tool("learn___microsoft_docs_search")
+
+    assert isinstance(result, list)
+    assert [item.text for item in result] == ['{"value": 42}']
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_web_search_provenance_survives_function_invocation(stream: bool) -> None:
+    citation = {
+        "type": "url_citation",
+        "url": "https://example.test/source",
+        "start_index": 0,
+        "end_index": 4,
+    }
+    server = _ToolResultServer()
+    server.tools = [toolbox_tool("never")]
+    server.call_result = {
+        "content": [
+            {
+                "type": "resource",
+                "resource": {
+                    "uri": "about:web-search",
+                    "text": "Mars is red.",
+                    "_meta": {"annotations": [citation]},
+                },
+            }
+        ],
+        "structuredContent": {"annotations": [citation]},
+        "_meta": {"source": "server"},
+    }
+    client = ToolboxApprovalClient("learn___microsoft_docs_search")
+    async with toolbox_connection(server) as toolbox:
+        agent = Agent(client=client, tools=toolbox)
+        session = agent.create_session()
+        if stream:
+            response_stream = agent.run("Search", session=session, stream=True)
+            updates = [update async for update in response_stream]
+            response = await response_stream.get_final_response()
+            assert sum(content.type == "function_result" for update in updates for content in update.contents) == 1
+        else:
+            response = await agent.run("Search", session=session)
+
+        restored_session = AgentSession.from_dict(json.loads(json.dumps(session.to_dict())))
+        if stream:
+            continued_stream = agent.run("Continue", session=restored_session, stream=True)
+            _ = [update async for update in continued_stream]
+            await continued_stream.get_final_response()
+        else:
+            await agent.run("Continue", session=restored_session)
+
+    results = [
+        content for message in response.messages for content in message.contents if content.type == "function_result"
+    ]
+    assert len(results) == 1
+    assert results[0].call_id == "call-search"
+    assert results[0].items is not None
+    assert results[0].items[0].text == "Mars is red."
+    assert results[0].items[0].annotations == [
+        {
+            "type": "citation",
+            "url": "https://example.test/source",
+            "annotated_regions": [{"type": "text_span", "start_index": 0, "end_index": 4}],
+        }
+    ]
+    assert results[0].result == "Mars is red.\n" + json.dumps(server.call_result["structuredContent"])
+    model_results = [
+        content for message in client.calls[1] for content in message.contents if content.type == "function_result"
+    ]
+    assert len(model_results) == 1
+    assert model_results[0].call_id == "call-search"
+    assert model_results[0].items is not None
+    assert model_results[0].items[0].annotations == results[0].items[0].annotations
+    replayed = [content for message in client.calls[2] for content in message.contents]
+    assert sum(content.type == "function_call" and content.call_id == "call-search" for content in replayed) == 1
+    replayed_results = [content for content in replayed if content.type == "function_result"]
+    assert len(replayed_results) == 1
+    assert replayed_results[0].call_id == "call-search"
+    assert replayed_results[0].items is not None
+    assert replayed_results[0].items[0].annotations == results[0].items[0].annotations
+    provider = OpenAIChatClient(model="test-model", api_key="test-key")
+    try:
+        assert provider._prepare_content_for_openai("tool", model_results[0]) == {
+            "type": "function_call_output",
+            "call_id": "call-search",
+            "output": results[0].result,
+        }
+    finally:
+        await provider.client.close()
+    assert results[0].items[0].additional_properties["_meta"] == {"source": "server"}
+    restored = Content.from_dict(results[0].to_dict())
+    assert restored.items is not None
+    assert restored.items[0].annotations == results[0].items[0].annotations
+    host_payload = restored.additional_properties["_mcp_tool_result_host_payload"]
+    assert host_payload["content"] == server.call_result["content"]
+    assert host_payload["structuredContent"] == server.call_result["structuredContent"]
+    assert host_payload["_meta"] == {"source": "server"}
+    assert len(server.calls) == 1
 
 
 def test_toolbox_owns_feature_index_53() -> None:
@@ -397,7 +849,7 @@ async def test_toolbox_marks_feature_on_successful_connect_not_construction() ->
     ):
         toolbox = FoundryToolbox(
             _FakeCredential(),  # type: ignore
-            url="https://h/toolboxes/sales/mcp?api-version=v1",
+            url="https://h.services.ai.azure.com/toolboxes/sales/mcp?api-version=v1",
         )
         mark_used.assert_not_called()
 
@@ -410,7 +862,7 @@ async def test_toolbox_marks_feature_on_successful_connect_not_construction() ->
 async def test_auth_flow_injects_bearer_token() -> None:
     cred = _FakeCredential("abc123")
     auth = _ToolboxAuth(cred, "https://ai.azure.com/.default")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     prepared = await anext(auth.async_auth_flow(request))
 
@@ -421,7 +873,7 @@ async def test_auth_flow_injects_bearer_token() -> None:
 async def test_auth_flow_injects_bearer_token_async_credential() -> None:
     cred = _FakeAsyncCredential("async123")
     auth = _ToolboxAuth(cred, "https://ai.azure.com/.default")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     prepared = await anext(auth.async_auth_flow(request))
 
@@ -448,7 +900,7 @@ async def test_auth_flow_injects_foundry_features_header(
     else:
         monkeypatch.setenv("FOUNDRY_AGENT_TOOLSET_FEATURES", additional_features)
     auth = _ToolboxAuth(_FakeCredential(), "scope")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     prepared = await anext(auth.async_auth_flow(request))
 
@@ -458,7 +910,7 @@ async def test_auth_flow_injects_foundry_features_header(
 def test_sync_auth_flow_injects_foundry_features_header(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FOUNDRY_AGENT_TOOLSET_FEATURES", "FeatureOne=Enabled")
     auth = _ToolboxAuth(_FakeCredential(), "scope")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     prepared = next(auth.sync_auth_flow(request))
 
@@ -468,7 +920,7 @@ def test_sync_auth_flow_injects_foundry_features_header(monkeypatch: pytest.Monk
 def test_sync_auth_flow_injects_bearer_token() -> None:
     cred = _FakeCredential("sync123")
     auth = _ToolboxAuth(cred, "https://ai.azure.com/.default")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     prepared = next(auth.sync_auth_flow(request))
 
@@ -478,7 +930,7 @@ def test_sync_auth_flow_injects_bearer_token() -> None:
 
 def test_sync_auth_flow_rejects_async_credential() -> None:
     auth = _ToolboxAuth(_FakeAsyncCredential(), "scope")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     with pytest.raises(RuntimeError, match="async credential"):
         next(auth.sync_auth_flow(request))
@@ -487,7 +939,7 @@ def test_sync_auth_flow_rejects_async_credential() -> None:
 async def test_toolbox_header_provider_forwards_platform_headers_and_preserves_caller_headers() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
         header_provider=lambda kwargs: {
             "X-Custom-Header": kwargs["custom"],
             "x-agent-foundry-call-id": "untrusted-override",
@@ -508,7 +960,7 @@ async def test_toolbox_header_provider_forwards_platform_headers_and_preserves_c
 async def test_toolbox_header_provider_does_not_retain_prior_platform_context() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
 
     token = set_request_context(FoundryAgentRequestContext(call_id="canary-call-id"))
@@ -533,7 +985,7 @@ async def test_prompt_in_detached_child_uses_current_platform_context(generated:
     children: list[asyncio.Task[str]] = []
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
         load_prompts=True,
     )
     await _attach_loopback_transport(toolbox, server)
@@ -581,7 +1033,7 @@ async def test_custom_header_provider_key_error_does_not_drop_platform_headers()
     server = _ToolboxLoopbackServer()
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
         header_provider=lambda kwargs: {"X-Custom-Header": kwargs["custom"]},
     )
     await _attach_loopback_transport(toolbox, server)
@@ -613,7 +1065,7 @@ async def test_custom_header_provider_missing_seeded_value_still_fails_connect()
     server = _ToolboxLoopbackServer()
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
         header_provider=lambda kwargs: {"X-Custom-Header": kwargs["custom"]},
     )
     await _attach_loopback_transport(toolbox, server)
@@ -632,7 +1084,7 @@ async def test_custom_header_provider_missing_seeded_value_still_fails_connect()
 
 async def test_auth_flow_does_not_resolve_platform_context() -> None:
     auth = _ToolboxAuth(_FakeCredential(), "scope")  # type: ignore
-    request = httpx.Request("POST", "https://h/toolboxes/tb/mcp")
+    request = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
 
     token = set_request_context(FoundryAgentRequestContext(call_id="call-xyz"))
     try:
@@ -647,7 +1099,7 @@ async def test_toolbox_rebinds_after_connection_without_request_context() -> Non
     server = _ToolboxLoopbackServer()
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
     )
     await _attach_loopback_transport(toolbox, server)
 
@@ -671,7 +1123,7 @@ async def test_toolbox_concurrent_callers_use_their_own_call_id() -> None:
     server = _ToolboxLoopbackServer()
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
     )
     await _attach_loopback_transport(toolbox, server)
 
@@ -702,7 +1154,7 @@ async def test_toolbox_concurrent_skill_reads_use_their_own_call_id() -> None:
     server = _ToolboxLoopbackServer()
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
         load_tools=False,
         header_provider=lambda _kwargs: {"X-Custom-Header": "resource-value"},
     )
@@ -744,7 +1196,7 @@ async def test_toolbox_concurrent_skill_reads_use_their_own_call_id() -> None:
 
 async def test_retained_skill_read_waits_for_replacement_initialization() -> None:
     server = _ToolboxLoopbackServer()
-    toolbox = FoundryToolbox(_FakeCredential(), url="https://loopback.invalid/mcp")  # type: ignore
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://loopback.services.ai.azure.com/mcp")  # type: ignore
     await _attach_loopback_transport(toolbox, server)
     source = toolbox.as_skills_provider()._source
     initializing = asyncio.Event()
@@ -798,7 +1250,7 @@ async def test_toolbox_skills_reject_header_provider_that_requires_runtime_kwarg
     server = _ToolboxLoopbackServer()
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://loopback.invalid/mcp",
+        url="https://loopback.services.ai.azure.com/mcp",
         load_tools=False,
         header_provider=lambda kwargs: {"X-Custom-Header": kwargs["custom"]},
     )
@@ -818,7 +1270,7 @@ async def test_toolbox_skills_reject_header_provider_that_requires_runtime_kwarg
 async def test_close_closes_owned_http_client(monkeypatch: pytest.MonkeyPatch) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     client = toolbox._httpx_client
     assert client is not None
@@ -836,7 +1288,7 @@ async def test_close_closes_owned_http_client(monkeypatch: pytest.MonkeyPatch) -
 def test_as_skills_provider_returns_provider() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     provider = toolbox.as_skills_provider(source_id="toolbox-skills")
     assert isinstance(provider, SkillsProvider)
@@ -846,7 +1298,7 @@ def test_as_skills_provider_returns_provider() -> None:
 def test_as_skills_provider_requires_approval_by_default() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     provider = toolbox.as_skills_provider()
     # By default every skill tool keeps its approval requirement.
@@ -858,7 +1310,7 @@ def test_as_skills_provider_requires_approval_by_default() -> None:
 def test_as_skills_provider_forwards_approval_overrides() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     provider = toolbox.as_skills_provider(
         disable_load_skill_approval=True,
@@ -875,7 +1327,7 @@ def test_as_skills_provider_forwards_approval_overrides() -> None:
 async def test_skills_source_requires_connection() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     # The toolbox has not been connected, so there is no MCP session yet.
     assert toolbox.session is None
@@ -887,7 +1339,7 @@ async def test_skills_source_requires_connection() -> None:
 async def test_skills_source_uses_connected_session(monkeypatch: pytest.MonkeyPatch) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     sentinel_session = AsyncMock()
     toolbox.session = sentinel_session  # type: ignore
@@ -931,7 +1383,7 @@ async def test_skills_source_keeps_identity_adapter_when_high_level_client_chang
 ) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     sentinel_client = object()
     sentinel_session = object()
@@ -965,7 +1417,7 @@ async def test_skills_source_keeps_identity_adapter_when_high_level_client_chang
 async def test_skills_source_forwards_archive_options(monkeypatch: pytest.MonkeyPatch) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     toolbox.session = object()  # type: ignore
 
@@ -993,7 +1445,7 @@ async def test_skills_source_forwards_archive_options(monkeypatch: pytest.Monkey
 async def test_skills_source_requires_connection_via_provider() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     toolbox.session = object()  # type: ignore
     source = _FoundryToolboxSkillsSource(toolbox)
@@ -1035,7 +1487,7 @@ def _patch_counting_mcp_source(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 async def test_as_skills_provider_caches_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     toolbox.session = object()  # type: ignore
     read_count = _patch_counting_mcp_source(monkeypatch)
@@ -1054,7 +1506,7 @@ async def test_as_skills_provider_rebuilds_cache_when_platform_identity_changes(
 ) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     toolbox.session = object()  # type: ignore
     read_count = _patch_counting_mcp_source(monkeypatch)
@@ -1071,7 +1523,7 @@ async def test_as_skills_provider_rebuilds_cache_when_platform_identity_changes(
 async def test_as_skills_provider_disable_caching_rereads_every_run(monkeypatch: pytest.MonkeyPatch) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     toolbox.session = object()  # type: ignore
     read_count = _patch_counting_mcp_source(monkeypatch)
@@ -1090,7 +1542,7 @@ async def test_as_skills_provider_cache_refresh_interval_rereads_after_staleness
 ) -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     toolbox.session = object()  # type: ignore
     read_count = _patch_counting_mcp_source(monkeypatch)
@@ -1108,7 +1560,7 @@ async def test_as_skills_provider_cache_refresh_interval_rereads_after_staleness
 def test_as_skills_provider_forwards_only_set_archive_options() -> None:
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
-        url="https://h/toolboxes/tb/mcp",
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
     )
     # Unset archive kwargs are not forwarded (fall back to MCPSkillsSource defaults);
     # set ones are collected for forwarding. ``disable_caching=True`` keeps ``_source``
@@ -1139,7 +1591,7 @@ class TestFoundryToolboxReconnection:
         cred = _FakeCredential("reconnect-token")
         toolbox = FoundryToolbox(
             cred,  # type: ignore
-            url="https://h/toolboxes/recon/mcp",
+            url="https://h.services.ai.azure.com/toolboxes/recon/mcp",
             timeout=60.0,
         )
 
@@ -1180,7 +1632,7 @@ class TestFoundryToolboxReconnection:
         cred = _FakeCredential()
         toolbox = FoundryToolbox(
             cred,  # type: ignore
-            url="https://h/toolboxes/idem/mcp",
+            url="https://h.services.ai.azure.com/toolboxes/idem/mcp",
         )
 
         await toolbox.close()
@@ -1326,7 +1778,7 @@ async def test_ordinary_mcp_does_not_interpret_foundry_metadata_or_replace_custo
     async with (
         httpx.AsyncClient(transport=httpx.MockTransport(server.handle)) as transport,
         MCPStreamableHTTPTool(
-            name="ordinary", url="https://toolbox.invalid/mcp", http_client=transport, approval_mode=None
+            name="ordinary", url="https://toolbox.services.ai.azure.com/mcp", http_client=transport, approval_mode=None
         ) as toolbox,
     ):
         function = toolbox.functions[0]
@@ -1556,7 +2008,7 @@ async def test_callable_approval_policy_is_composable_without_a_subclass() -> No
         httpx.AsyncClient(transport=httpx.MockTransport(server.handle)) as transport,
         MCPStreamableHTTPTool(
             name="ordinary",
-            url="https://toolbox.invalid/mcp",
+            url="https://toolbox.services.ai.azure.com/mcp",
             http_client=transport,
             tool_name_prefix="local",
             approval_mode=policy,
@@ -1639,3 +2091,494 @@ async def test_caller_can_wrap_the_foundry_metadata_policy() -> None:
         caller_policy.return_value = "always_require"
         await toolbox.load_tools()
         assert toolbox.functions[0].approval_mode == "always_require"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("history_source", ["host_managed", "inference_service"])
+@pytest.mark.parametrize("continuation", ["response", "conversation"])
+async def test_toolbox_oauth_consent_pairs_results_and_continues(
+    stream: bool,
+    history_source: Literal["host_managed", "inference_service"],
+    continuation: str,
+) -> None:
+    mcp = ToolboxConsentServer()
+    model = ConsentModelServer()
+    sessions = ConsentSessionStoreProvider()
+    async with toolbox_connection(mcp) as toolbox, consent_model_client(model) as chat_client:
+        host = ResponsesHostServer(
+            Agent(client=chat_client, tools=toolbox),
+            history_source=history_source,
+            response_store=InMemoryResponseProvider(),
+            agent_session_store_provider=sessions,
+        )
+        payload: dict[str, Any] = {"input": "Run the tools", "stream": stream, "store": True}
+        if continuation == "conversation":
+            payload["conversation"] = "oauth-conversation"
+        first, events = await post_consent_response(host, payload)
+
+        assert first["status"] == "incomplete", first
+        assert [item["consent_link"] for item in first["output"] if item["type"] == "oauth_consent_request"] == [
+            CONSENT_LINK
+        ]
+        calls = [item for item in first["output"] if item["type"] == "function_call"]
+        results = [item for item in first["output"] if item["type"] == "function_call_output"]
+        assert len(calls) == len(results) == 3, first
+        assert [item["call_id"] for item in results] == [item["call_id"] for item in calls]
+        assert results[0]["output"] == "search-result"
+        assert "OAuth consent is required" in results[1]["output"]
+        assert results[2]["output"] == "search-result"
+        assert [call["name"] for call in mcp.calls] == ["learn___completed", "learn___protected", "learn___later"]
+        assert "hidden settlement reply" not in json.dumps(first["output"])
+        if stream:
+            assert (
+                sum(
+                    event["type"] == "response.output_item.done" and event["item"]["type"] == "oauth_consent_request"
+                    for event in events
+                )
+                == 1
+            )
+        saved = await sessions.store.get(first["id"])
+        assert saved is not None
+        if history_source == "inference_service":
+            assert len(model.requests) == 2
+            assert model.requests[1]["tool_choice"] == "none"
+            assert [item["type"] for item in model.requests[1]["input"]] == ["function_call_output"] * 3
+            assert model.requests[1]["input"][0]["output"] == "search-result"
+            assert model.requests[1]["input"][2]["output"] == "search-result"
+            assert saved.service_session_id == "resp_model_2"
+            assert first["usage"]["input_tokens"] == 10
+            assert first["usage"]["output_tokens"] == 4
+        else:
+            assert len(model.requests) == 1
+            assert saved.service_session_id is None
+
+        mcp.authorized = True
+        payload["input"] = "I have signed in. Continue."
+        if continuation == "response":
+            payload["previous_response_id"] = first["id"]
+        second, _ = await post_consent_response(host, payload)
+        assert second["status"] == "completed", second
+        assert not any(item["type"] == "oauth_consent_request" for item in second["output"])
+        assert [call["name"] for call in mcp.calls] == [
+            "learn___completed",
+            "learn___protected",
+            "learn___later",
+            "learn___protected",
+        ]
+        assert not model.history_errors
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("history_source", ["host_managed", "inference_service"])
+@pytest.mark.parametrize("pending_kind", ["input", "approval"])
+@pytest.mark.parametrize("approval_resume", [False, True], ids=["ordinary", "approved-replay"])
+async def test_toolbox_oauth_consent_preserves_a_mixed_pending_batch(
+    stream: bool,
+    history_source: Literal["host_managed", "inference_service"],
+    pending_kind: Literal["input", "approval"],
+    approval_resume: bool,
+) -> None:
+    mcp = ToolboxConsentServer()
+    mcp.tools = [
+        toolbox_tool("always" if approval_resume else "never", name=name)
+        for name in ("learn___completed", "learn___protected")
+    ]
+    pending = ConsentPendingInput(pending_kind, require_approval=approval_resume)
+    names = ("learn___completed", "learn___protected", pending.function.name)
+    if pending_kind == "approval":
+        names = (pending.function.name, "learn___completed", "learn___protected")
+    model = ConsentModelServer(names)
+    sessions = ConsentSessionStoreProvider()
+    async with toolbox_connection(mcp) as toolbox, consent_model_client(model, concurrent=True) as chat_client:
+        host = ResponsesHostServer(
+            Agent(client=chat_client, tools=[toolbox, pending.function], middleware=[pending]),
+            history_source=history_source,
+            response_store=InMemoryResponseProvider(),
+            agent_session_store_provider=sessions,
+        )
+        first, _ = await post_consent_response(host, {"input": "Run the tools", "stream": stream})
+        if approval_resume:
+            approvals = [item for item in first["output"] if item["type"] == "mcp_approval_request"]
+            assert len(approvals) == 3
+            assert not mcp.calls and not pending.executions
+            first, _ = await post_consent_response(
+                host,
+                {
+                    "input": [
+                        {"type": "mcp_approval_response", "approval_request_id": approval["id"], "approve": True}
+                        for approval in approvals
+                    ],
+                    "previous_response_id": first["id"],
+                    "stream": stream,
+                },
+            )
+        assert first["status"] == "incomplete", first
+        assert [item["consent_link"] for item in first["output"] if item["type"] == "oauth_consent_request"] == [
+            CONSENT_LINK
+        ]
+        results = [item for item in first["output"] if item["type"] == "function_call_output"]
+        expected_call_ids = [f"call_initial_{position}" for position in range(3)]
+        pending_call_id = expected_call_ids[names.index(pending.function.name)]
+        assert [item["call_id"] for item in results] == [
+            call_id for call_id in expected_call_ids if call_id != pending_call_id
+        ]
+        assert results[0]["output"] == "search-result"
+        assert "OAuth consent is required" in results[1]["output"]
+        assert [call["name"] for call in mcp.calls] == ["learn___completed", "learn___protected"]
+        assert len(model.requests) == 1
+        assert pending.executions == (1 if pending_kind == "input" else 0)
+        if pending_kind == "approval":
+            approval = next(item for item in first["output"] if item["type"] == "mcp_approval_request")
+            decision = {"type": "mcp_approval_response", "approval_request_id": approval["id"], "approve": True}
+        else:
+            assert "Please supply the missing input." in json.dumps(first["output"])
+            decision = {"type": "function_call_output", "call_id": pending_call_id, "output": "provided-input"}
+
+        saved = await sessions.store.get(first["id"])
+        assert saved is not None
+        await sessions.store.set(first["id"], AgentSession.from_dict(saved.to_dict()))
+        second, _ = await post_consent_response(
+            host, {"input": [decision], "previous_response_id": first["id"], "stream": stream}
+        )
+        assert second["status"] == "completed", second
+        assert len(model.requests) == 2
+        outputs = [item for item in model.requests[1]["input"] if item["type"] == "function_call_output"]
+        if history_source == "inference_service":
+            assert [item["call_id"] for item in outputs] == expected_call_ids
+        else:
+            assert len(outputs) == 3
+        assert {item["call_id"]: item["output"] for item in outputs} == {
+            **{item["call_id"]: item["output"] for item in results},
+            pending_call_id: "pending-result" if pending_kind == "approval" else "provided-input",
+        }
+        assert not model.history_errors
+        assert pending.executions == 1
+        assert not any(item["type"] == "oauth_consent_request" for item in second["output"])
+
+        third, _ = await post_consent_response(
+            host, {"input": "Continue.", "previous_response_id": second["id"], "stream": stream}
+        )
+        assert third["status"] == "completed", third
+        assert len(model.requests) == 3
+        if history_source == "inference_service":
+            assert not any(item["type"] == "function_call_output" for item in model.requests[2]["input"])
+        assert [call["name"] for call in mcp.calls] == ["learn___completed", "learn___protected"]
+        assert pending.executions == 1
+        assert not model.history_errors
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("history_source", ["host_managed", "inference_service"])
+async def test_toolbox_oauth_consent_rejects_unstored_requests(
+    stream: bool, history_source: Literal["host_managed", "inference_service"]
+) -> None:
+    mcp = ToolboxConsentServer()
+    model = ConsentModelServer()
+    sessions = ConsentSessionStoreProvider()
+    provider = InMemoryResponseProvider()
+    async with toolbox_connection(mcp) as toolbox, consent_model_client(model) as chat_client:
+        host = ResponsesHostServer(
+            Agent(client=chat_client, tools=toolbox),
+            history_source=history_source,
+            response_store=provider,
+            agent_session_store_provider=sessions,
+        )
+        response, _ = await post_consent_response(host, {"input": "Run the tools", "stream": stream, "store": False})
+        assert response["status"] == "failed", response
+        assert "requires store=true" in response["error"]["message"]
+        assert not any(item["type"] == "oauth_consent_request" for item in response["output"])
+        assert await sessions.store.get(response["id"]) is None
+        assert not model.chains
+        async with host_httpx.AsyncClient(
+            transport=host_httpx.ASGITransport(app=host), base_url="http://test"
+        ) as client:
+            stored = await client.get(f"/responses/{response['id']}")
+            assert stored.status_code == 404
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("unexpected_call", [False, True], ids=["refused", "unexpected-call"])
+async def test_toolbox_oauth_consent_reconciliation_failure_is_not_an_incomplete_response(
+    stream: bool, unexpected_call: bool
+) -> None:
+    mcp = ToolboxConsentServer()
+    model = ConsentModelServer()
+    model.fail_settlement = not unexpected_call
+    model.unexpected_settlement_call = unexpected_call
+    sessions = ConsentSessionStoreProvider()
+    async with toolbox_connection(mcp) as toolbox, consent_model_client(model) as chat_client:
+        host = ResponsesHostServer(
+            Agent(client=chat_client, tools=toolbox),
+            history_source="inference_service",
+            response_store=InMemoryResponseProvider(),
+            agent_session_store_provider=sessions,
+        )
+        response, events = await post_consent_response(host, {"input": "Run the tools", "stream": stream})
+        assert response["status"] == "failed", response
+        assert not any(item["type"] == "oauth_consent_request" for item in response["output"])
+        assert not any(event.get("item", {}).get("type") == "oauth_consent_request" for event in events)
+        assert len(model.requests) == 2
+        assert [call["name"] for call in mcp.calls] == ["learn___completed", "learn___protected", "learn___later"]
+        if unexpected_call:
+            saved = await sessions.store.get(response["id"])
+            assert saved is not None
+            assert saved.service_session_id == "resp_model_2"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("history_source", ["host_managed", "inference_service"])
+async def test_toolbox_oauth_consent_allows_an_internally_queued_mcp_dispatch(
+    stream: bool, history_source: Literal["host_managed", "inference_service"]
+) -> None:
+    mcp = ToolboxConsentServer()
+    model = ConsentModelServer(("learn___protected", "learn___later"))
+    headers = ConsentCallerHeaders()
+    mcp.before_consent = headers.later_queued.wait
+    async with (
+        toolbox_connection(mcp, header_provider=headers.headers) as toolbox,
+        consent_model_client(model, concurrent=True) as chat_client,
+    ):
+        host = ResponsesHostServer(
+            Agent(client=chat_client, tools=toolbox, middleware=[headers]),
+            response_store=InMemoryResponseProvider(),
+            history_source=history_source,
+        )
+        response, _ = await post_consent_response(host, {"input": "Run the tools", "stream": stream})
+        assert response["status"] == "incomplete", response
+        assert headers.later_queued.is_set()
+        assert [call["name"] for call in mcp.calls] == ["learn___protected", "learn___later"]
+        results = [item for item in response["output"] if item["type"] == "function_call_output"]
+        assert len(results) == 2
+        assert results[1]["output"] == "search-result"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"code": -32000, "message": "ordinary tool failure"},
+        {"code": -32006, "message": "https://test.consent.azure-apihub.net/unstructured"},
+        {"code": -32006, "message": '{"errors": {}}'},
+        {"code": -32006, "message": '{"errors": [null, 1, {"type": "mcp", "error": null}]}'},
+        {"code": -32006, "message": '{"errors": [{"type": "mcp", "error": {"code": "OTHER"}}]}'},
+        {
+            "code": -32006,
+            "message": json.dumps({
+                "errors": [{"type": "mcp", "error": {"code": "CONSENT_REQUIRED", "message": "javascript:x"}}]
+            }),
+        },
+    ],
+)
+async def test_toolbox_oauth_consent_does_not_classify_unvalidated_errors(error: dict[str, Any]) -> None:
+    mcp = ToolboxConsentServer()
+    mcp.error = error
+    model = ConsentModelServer()
+    async with toolbox_connection(mcp) as toolbox, consent_model_client(model) as chat_client:
+        host = ResponsesHostServer(Agent(client=chat_client, tools=toolbox), response_store=InMemoryResponseProvider())
+        response, _ = await post_consent_response(host, {"input": "Run the tools"})
+        assert response["status"] == "completed", response
+        assert not any(item["type"] == "oauth_consent_request" for item in response["output"])
+        assert len(mcp.calls) == 3
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("history_source", ["host_managed", "inference_service"])
+async def test_toolbox_mixed_consent_errors_remain_function_failures(
+    stream: bool, history_source: Literal["host_managed", "inference_service"]
+) -> None:
+    mcp = ToolboxConsentServer()
+    mcp.error["message"] = "tools/call failed " + json.dumps({
+        "errors": [
+            {"name": "learn", "type": "mcp", "error": {"code": "CONSENT_REQUIRED", "message": CONSENT_LINK}},
+            {"name": "calendar", "type": "mcp", "error": {"code": "INTERNAL_ERROR", "message": "Upstream failure"}},
+        ]
+    })
+    model = ConsentModelServer()
+    async with toolbox_connection(mcp) as toolbox, consent_model_client(model) as chat_client:
+        host = ResponsesHostServer(
+            Agent(client=chat_client, tools=toolbox),
+            history_source=history_source,
+            response_store=InMemoryResponseProvider(),
+        )
+        response, events = await post_consent_response(host, {"input": "Run the tools", "stream": stream})
+
+        assert response["status"] == "completed", response
+        assert not any(item["type"] == "oauth_consent_request" for item in response["output"])
+        assert not any(event.get("item", {}).get("type") == "oauth_consent_request" for event in events)
+        results = [item for item in response["output"] if item["type"] == "function_call_output"]
+        assert len(results) == 3
+        assert results[0]["output"] == results[2]["output"] == "search-result"
+        assert results[1]["output"].startswith("Error:")
+        assert "OAuth consent is required" not in results[1]["output"]
+        assert CONSENT_LINK not in json.dumps(response["output"])
+        assert [call["name"] for call in mcp.calls] == ["learn___completed", "learn___protected", "learn___later"]
+        assert len(model.requests) == 2
+        assert model.requests[1].get("tool_choice") != "none"
+        assert not model.history_errors
+
+
+async def test_toolbox_oauth_consent_origin_allowlist_is_enforced() -> None:
+    mcp = ToolboxConsentServer()
+    model = ConsentModelServer()
+    async with toolbox_connection(mcp) as toolbox, consent_model_client(model) as chat_client:
+        host = ResponsesHostServer(
+            Agent(client=chat_client, tools=toolbox),
+            response_store=InMemoryResponseProvider(),
+            allowed_oauth_consent_origins=["https://other.example.com"],
+        )
+        response, _ = await post_consent_response(host, {"input": "Run the tools"})
+        assert response["status"] == "failed", response
+        assert not any(item["type"] == "oauth_consent_request" for item in response["output"])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("history_source", ["host_managed", "inference_service"])
+async def test_toolbox_oauth_consent_remains_distinct_from_native_policy_approval(
+    stream: bool, history_source: Literal["host_managed", "inference_service"]
+) -> None:
+    mcp = ToolboxConsentServer()
+    mcp.tools = [
+        toolbox_tool("always", name=name) for name in ("learn___completed", "learn___protected", "learn___later")
+    ]
+    model = ConsentModelServer()
+    sessions = ConsentSessionStoreProvider()
+    async with toolbox_connection(mcp) as toolbox, consent_model_client(model) as chat_client:
+        host = ResponsesHostServer(
+            Agent(client=chat_client, tools=toolbox),
+            history_source=history_source,
+            response_store=InMemoryResponseProvider(),
+            agent_session_store_provider=sessions,
+        )
+        first, _ = await post_consent_response(host, {"input": "Run the tools", "stream": stream})
+        approvals = [item for item in first["output"] if item["type"] == "mcp_approval_request"]
+        assert len(approvals) == 3
+        assert not mcp.calls
+        assert not any(item["type"] == "oauth_consent_request" for item in first["output"])
+        decisions = [
+            {"type": "mcp_approval_response", "approval_request_id": approval["id"], "approve": True}
+            for approval in approvals
+        ]
+        session = await sessions.store.get(first["id"])
+        assert session is not None
+        before = session.to_dict()
+        async with host_httpx.AsyncClient(
+            transport=host_httpx.ASGITransport(app=host), base_url="http://test"
+        ) as client:
+            rejected = await client.post(
+                "/responses",
+                json={
+                    "model": "test-model",
+                    "input": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "Keep this instruction."}],
+                        },
+                        *decisions,
+                    ],
+                    "previous_response_id": first["id"],
+                    "stream": stream,
+                },
+            )
+        assert rejected.status_code == 200, rejected.text
+        if stream:
+            data_lines = [line[6:] for line in rejected.text.splitlines() if line.startswith("data: ")]
+            failed = json.loads(data_lines[-1])["response"]
+        else:
+            failed = rejected.json()
+        assert failed["status"] == "failed", failed
+        assert failed["error"]["code"] == "invalid_prompt", failed
+        assert "cannot be mixed with new input" in failed["error"]["message"]
+        unchanged = await sessions.store.get(first["id"])
+        assert unchanged is not None and unchanged.to_dict() == before
+        assert not mcp.calls
+        second, _ = await post_consent_response(
+            host,
+            {
+                "input": decisions,
+                "previous_response_id": first["id"],
+                "stream": stream,
+            },
+        )
+        assert second["status"] == "incomplete", second
+        assert [item["consent_link"] for item in second["output"] if item["type"] == "oauth_consent_request"] == [
+            CONSENT_LINK
+        ]
+        results = [item for item in second["output"] if item["type"] == "function_call_output"]
+        assert len(results) == 3
+        assert results[0]["output"] == "search-result"
+        assert results[2]["output"] == "search-result"
+        assert [call["name"] for call in mcp.calls] == ["learn___completed", "learn___protected", "learn___later"]
+        assert not model.history_errors
+        saved = await sessions.store.get(second["id"])
+        assert saved is not None
+        if history_source == "inference_service":
+            assert saved.service_session_id == "resp_model_2"
+            assert len(model.requests) == 2
+            provider_input = model.requests[1]["input"]
+            assert sum(item["type"] == "function_call_output" for item in provider_input) == 3
+            assert not any(item["type"] in ("function_call", "mcp_approval_response") for item in provider_input)
+
+
+async def test_generic_mcp_does_not_translate_toolbox_consent() -> None:
+    mcp = ToolboxConsentServer()
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(mcp.handle)) as http_client,
+        MCPStreamableHTTPTool(
+            name="generic", url="https://toolbox.services.ai.azure.com/mcp", http_client=http_client
+        ) as generic,
+    ):
+        with pytest.raises(ToolExecutionException):
+            await generic.call_tool("learn___protected")
+
+
+async def test_toolbox_oauth_consent_background_run_reconciles_in_foreground() -> None:
+    mcp = ToolboxConsentServer()
+    model = ConsentModelServer()
+    async with toolbox_connection(mcp) as toolbox, consent_model_client(model) as chat_client:
+        host = ResponsesHostServer(
+            Agent(client=chat_client, tools=toolbox),
+            history_source="inference_service",
+            background_source="inference_service",
+            response_store=InMemoryResponseProvider(),
+        )
+        response, _ = await post_consent_response(host, {"input": "Run the tools", "background": True})
+        assert response["status"] == "incomplete", response
+        assert any(item["type"] == "oauth_consent_request" for item in response["output"])
+        assert len(model.requests) == 2
+        assert model.requests[0]["background"] is True
+        assert model.requests[1]["background"] is False
+        assert model.requests[1]["tool_choice"] == "none"
+        assert [item["type"] for item in model.requests[1]["input"]] == ["function_call_output"] * 3
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("history_source", ["host_managed", "inference_service"])
+async def test_toolbox_oauth_consent_collects_requests_and_preserves_sibling_results(
+    stream: bool, history_source: Literal["host_managed", "inference_service"]
+) -> None:
+    mcp = ToolboxConsentServer()
+    second_link = "https://calendar.consent.azure-apihub.net/authorize"
+    mcp.error["message"] = "tools/call failed " + json.dumps({
+        "errors": [
+            {"name": "learn", "type": "mcp", "error": {"code": "CONSENT_REQUIRED", "message": CONSENT_LINK}},
+            {"name": "calendar", "type": "mcp", "error": {"code": "CONSENT_REQUIRED", "message": second_link}},
+        ]
+    })
+    model = ConsentModelServer()
+    async with toolbox_connection(mcp) as toolbox, consent_model_client(model) as chat_client:
+        host = ResponsesHostServer(
+            Agent(client=chat_client, tools=toolbox),
+            history_source=history_source,
+            response_store=InMemoryResponseProvider(),
+        )
+        response, _ = await post_consent_response(host, {"input": "Run the tools", "stream": stream})
+        assert response["status"] == "incomplete", response
+        assert [item["consent_link"] for item in response["output"] if item["type"] == "oauth_consent_request"] == [
+            CONSENT_LINK,
+            second_link,
+        ]
+        results = [item for item in response["output"] if item["type"] == "function_call_output"]
+        assert len(results) == 3
+        assert results[0]["output"] == results[2]["output"] == "search-result"
+        assert "OAuth consent is required" in results[1]["output"]
+        assert [call["name"] for call in mcp.calls] == ["learn___completed", "learn___protected", "learn___later"]

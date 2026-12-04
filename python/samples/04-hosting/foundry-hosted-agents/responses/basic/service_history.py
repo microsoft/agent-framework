@@ -5,8 +5,7 @@
 import os
 
 from agent_framework import Agent
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_foundry_hosting import ResponsesHostServer
+from agent_framework.foundry import FoundryChatClient, ResponsesHostServer
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
 
@@ -23,7 +22,7 @@ def main() -> None:
         instructions="Be concise.",
         default_options={"store": True},
     )
-    ResponsesHostServer(agent=agent, history_source="service").run()
+    ResponsesHostServer(agent=agent, history_source="inference_service").run()
 
 
 if __name__ == "__main__":

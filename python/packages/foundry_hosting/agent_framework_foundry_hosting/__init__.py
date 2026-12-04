@@ -1,26 +1,33 @@
 # Copyright (c) Microsoft. All rights reserved.
 
+"""Expose Foundry agent hosts, native workflow hosts, and scoped storage integrations."""
+
+from __future__ import annotations
+
 import importlib.metadata
 from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:
-    from ._invocations import InvocationsHostServer
-    from ._request import HostedResponseRequest, InvocationRun, WorkflowTurn, response_input_messages
-    from ._responses import ResponsesHostServer
-    from ._scope import FoundryRequestScope
-    from ._state_store import (
+    from ._invocations_agent import InvocationsHostServer
+    from ._invocations_workflow import InvocationsWorkflowHostServer
+    from ._request_fields import INVOCATIONS_ALLOWED_REQUEST_FIELDS, RESPONSES_ALLOWED_REQUEST_FIELDS
+    from ._responses_agent import ResponsesHostServer
+    from ._responses_workflow import ResponsesWorkflowHostServer
+    from ._shared import (
         AgentSessionStoreProvider,
         CheckpointStoreProvider,
         ContextScopedStoreProvider,
         FoundryAgentSessionStore,
         FoundryCheckpointStore,
-        FoundryFunctionApprovalStore,
-        FunctionApprovalStore,
-        FunctionApprovalStoreProvider,
+        FoundryRequestScope,
+        InvalidHostedRequest,
+        ParsedHostedAgentRequest,
+        ResponsesRequest,
         StoreProvider,
+        WorkflowSource,
+        WorkflowTurn,
     )
-    from ._toolbox import FoundryToolbox
-    from ._workflow_source import WorkflowSource
+    from ._toolbox import DEFAULT_OAUTH_CONSENT_ORIGINS, FoundryToolbox
 
 try:
     __version__ = importlib.metadata.version(__name__)
@@ -28,45 +35,49 @@ except importlib.metadata.PackageNotFoundError:
     __version__ = "0.0.0"
 
 _LAZY_EXPORTS: Final[dict[str, str]] = {
-    "AgentSessionStoreProvider": "._state_store",
-    "CheckpointStoreProvider": "._state_store",
-    "ContextScopedStoreProvider": "._state_store",
-    "FoundryAgentSessionStore": "._state_store",
-    "FoundryCheckpointStore": "._state_store",
-    "FoundryFunctionApprovalStore": "._state_store",
-    "FoundryRequestScope": "._scope",
+    "DEFAULT_OAUTH_CONSENT_ORIGINS": "._toolbox",
+    "INVOCATIONS_ALLOWED_REQUEST_FIELDS": "._request_fields",
+    "RESPONSES_ALLOWED_REQUEST_FIELDS": "._request_fields",
+    "AgentSessionStoreProvider": "._shared",
+    "CheckpointStoreProvider": "._shared",
+    "ContextScopedStoreProvider": "._shared",
+    "FoundryAgentSessionStore": "._shared",
+    "FoundryCheckpointStore": "._shared",
+    "FoundryRequestScope": "._shared",
     "FoundryToolbox": "._toolbox",
-    "HostedResponseRequest": "._request",
-    "InvocationRun": "._request",
-    "FunctionApprovalStore": "._state_store",
-    "FunctionApprovalStoreProvider": "._state_store",
-    "InvocationsHostServer": "._invocations",
-    "ResponsesHostServer": "._responses",
-    "StoreProvider": "._state_store",
-    "WorkflowSource": "._workflow_source",
-    "WorkflowTurn": "._request",
-    "response_input_messages": "._request",
+    "InvocationsHostServer": "._invocations_agent",
+    "InvocationsWorkflowHostServer": "._invocations_workflow",
+    "InvalidHostedRequest": "._shared",
+    "ParsedHostedAgentRequest": "._shared",
+    "ResponsesHostServer": "._responses_agent",
+    "ResponsesRequest": "._shared",
+    "ResponsesWorkflowHostServer": "._responses_workflow",
+    "StoreProvider": "._shared",
+    "WorkflowSource": "._shared",
+    "WorkflowTurn": "._shared",
 }
 
 __all__ = [
+    "DEFAULT_OAUTH_CONSENT_ORIGINS",
+    "INVOCATIONS_ALLOWED_REQUEST_FIELDS",
+    "RESPONSES_ALLOWED_REQUEST_FIELDS",
     "AgentSessionStoreProvider",
     "CheckpointStoreProvider",
     "ContextScopedStoreProvider",
     "FoundryAgentSessionStore",
     "FoundryCheckpointStore",
-    "FoundryFunctionApprovalStore",
     "FoundryRequestScope",
     "FoundryToolbox",
-    "FunctionApprovalStore",
-    "FunctionApprovalStoreProvider",
-    "HostedResponseRequest",
-    "InvocationRun",
+    "InvalidHostedRequest",
     "InvocationsHostServer",
+    "InvocationsWorkflowHostServer",
+    "ParsedHostedAgentRequest",
     "ResponsesHostServer",
+    "ResponsesRequest",
+    "ResponsesWorkflowHostServer",
     "StoreProvider",
     "WorkflowSource",
     "WorkflowTurn",
-    "response_input_messages",
 ]
 
 

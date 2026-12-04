@@ -2,11 +2,10 @@
 
 [`main.py`](main.py) hosts an Agent Framework agent using the Foundry
 Invocations protocol. The sample accepts application JSON with a `prompt`
-field rather than the host's default `message` field. Its `parse_request`
-callback returns `InvocationRun(messages, options, stream)`, and
-`prepare_options` allows only `temperature` and `max_tokens` from the caller.
-The host also rejects platform IDs, `store`, and private continuation options
-even if a hook tries to return them. The agent keeps `store=False` as a
+field rather than the host's default `messages` field. Its `parse_input`
+callback returns `ParsedHostedAgentRequest(messages, options, stream)` and accepts only
+`temperature` and `max_tokens` options from the caller. The parser owns the
+allowlist; the host does not filter its options. The agent keeps `store=False` as a
 developer default; caller options cannot enable service-managed history.
 
 **Invocations does not store conversation history.** The sample's
@@ -72,11 +71,7 @@ for scope and retention details.
 Malformed requests return JSON client errors. Streaming failures produce
 `event: error` instead of `done`; a competing host's session write is reported
 as a conflict, not silently overwritten. Do not blindly retry calls with
-non-idempotent tools. Existing clients that still require the old plain-text
-response and raw text-chunk stream can set `legacy_wire_format=True` on the
-host temporarily; the host warns once and the mode is deprecated. Migrate
-clients to JSON and framed SSE before removing that opt-in in a deliberate
-breaking change.
+non-idempotent tools. Clients must use JSON responses and framed SSE.
 
 Follow the [parent deployment guide](../../README.md#deploying-the-agent-to-foundry)
 when deploying this example to Foundry.
@@ -85,7 +80,7 @@ when deploying this example to Foundry.
 
 [`workflow.py`](workflow.py) is an alternative entrypoint, not a wrapper around
 the agent above. It hosts a native `Workflow` with
-`InvocationsHostServer(workflow=build_workflow, parse_request=parse_request)`;
+`InvocationsWorkflowHostServer(workflow=build_workflow, parse_input=parse_input)`;
 there is no `workflow.as_agent()`. Its deterministic ticket/review executors
 need no model deployment or Azure credentials locally.
 
@@ -150,12 +145,11 @@ If the connection drops after commit, retry the request with the same trusted
 user, sandbox and platform call ID to replay the complete stored response
 without executing the ticket workflow again.
 Failures produce `error`, not `done`. Non-streaming pauses expose the same
-`request_info` data in the JSON event list. Native workflows do not support
-`legacy_wire_format=True`; the old plain-text/raw-chunk opt-in applies only
-to the agent entrypoint.
+`request_info` data in the JSON event list.
 
 ### Checkpoints, fresh factories and pending replies
 
+`InvocationsWorkflowHostServer` requires a request-aware factory, not a built workflow.
 `build_workflow(request)` builds fresh executors on every request. The graph
 name `ticket-workflow` and executor ID `ticket_start` remain stable. Typed
 `TicketState` is saved in workflow state through `ctx.set_state`, and restored
@@ -187,6 +181,6 @@ created hosted session and a matching routed query, as described above.
 Local requests retain the SDK's single-user session fallback.
 
 For hosted deployment, use the parent guide with `workflow.py` as the Python
-entrypoint (or the container command). The existing basic manifest and
-Dockerfile still launch `main.py`; change the entrypoint deliberately rather
-than expecting this alternative to replace the agent sample.
+entrypoint (or the container command). The existing `azure.yaml` and Dockerfile
+still launch `main.py`; change the entrypoint deliberately rather than
+expecting this alternative to replace the agent sample.

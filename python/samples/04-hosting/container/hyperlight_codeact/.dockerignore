@@ -1,6 +1,14 @@
 .venv
 __pycache__
+.azure
+.git
+.env
+.env.*
 *.pyc
 *.pyo
 *.pyd
 .Python
+.agent_configs
+venv
+.pytest_cache
+.ruff_cache

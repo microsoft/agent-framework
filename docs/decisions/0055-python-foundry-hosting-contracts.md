@@ -1,0 +1,280 @@
+---
+status: proposed
+date: 2026-11-10
+deciders: ["@eavanvalkenburg"]
+---
+
+# Python Foundry hosting contracts
+
+## Context and Problem Statement
+
+Foundry agent and native workflow hosting have different construction and state-ownership contracts.
+A combined constructor exposes settings that apply to only one execution model and makes required
+workflow inputs appear optional. Hosting also spans several distinct concerns: caller-visible
+persistence, agent history, workflow checkpoints, downstream inference storage, background execution,
+and recovery.
+
+The public API must make these boundaries explicit without duplicating protocol engines or implying
+stronger persistence and execution guarantees than the underlying systems provide.
+
+## Decision Drivers
+
+- Make required inputs and state ownership visible in public signatures.
+- Resolve identity-dependent resources from trusted request context.
+- Treat caller-supplied transcript content, links, and endpoints as untrusted unless the developer opts in.
+- Isolate workflow execution state without cloning graphs or redesigning Core.
+- Use consistent terminology while preserving protocol-specific request contracts.
+- Expose supported configuration rather than the upstream SDK's entire options surface.
+
+## Considered Options
+
+- Separate agent and workflow hosts: explicit contracts, at the cost of more public entry points.
+- One host with typed configuration groups: fewer entry points, but extra configuration layers.
+- One flat constructor: fewer types, but conditional requirements and invalid setting combinations.
+
+## Decision Outcome
+
+Choose separate agent and native workflow hosts. Share protocol internals, but keep construction,
+configuration, and state ownership specific to each execution model.
+
+The decisions below define the intended hosting contracts, not the implementation status of each feature.
+
+### Host boundaries
+
+Use `ResponsesHostServer` and `InvocationsHostServer` for agents, and
+`ResponsesWorkflowHostServer` and `InvocationsWorkflowHostServer` for native workflows.
+Agent hosts reject `WorkflowAgent`; workflow hosts require a factory returning a native `Workflow`.
+Do not silently unwrap agents, migrate their state, or retain a combined-host compatibility shim.
+
+Workflow hosts expose checkpoint storage rather than agent-session storage or agent history settings.
+Both Invocations hosts inherit directly from the SDK host and own their mode-specific construction,
+parsing, state, and execution. Do not retain a private combined host or replace it with a mode-switching
+base or mixin. Share small identity, wire, and streaming-cleanup helpers rather than duplicating protocol
+logic. Group each protocol into agent, workflow, and shared modules,
+with cross-protocol request contracts and factory resolution in a central shared module.
+
+Keep all hosts in one package. Responses is the initial stable-surface target; Invocations and Toolbox
+remain experimental. Separate classes do not require separate distribution packages.
+
+### Request adaptation and construction
+
+Use `parse_input` for custom input adaptation across both protocols. Agent parsers on both protocols return
+the shared `ParsedHostedAgentRequest(messages, options, stream, background)`; workflow parsers return `WorkflowTurn`
+containing either typed start input or complete pending replies.
+Parsing does not replace the host's checkpoint and pending-authority validation.
+Default agent parsers consume only the input and host-owned protocol fields; other request fields are never
+forwarded implicitly as run options. An `extra_fields` policy (`warn` by default, `ignore`, or `error`)
+reports them. Explicit run options come only from a custom parser's `ParsedHostedAgentRequest.options` (agents) or
+`WorkflowTurn.client_kwargs` (workflows); there is no separate option hook.
+Default agent parsers accept only input a user may author. The Responses default accepts user-role messages and
+replies to requests the host issued (approval responses, and outputs for pending user-input or computer-use calls);
+the Invocations default accepts user-role text. Other roles and item types (`system`, `developer`, `assistant`,
+tool calls, reasoning, item references) are rejected with HTTP 400 before a response is created or stored. The SDK
+also stores the input of a turn that the host fails later, so host-managed history replays stored caller input only
+when the selected parser accepted it, and keeps a call output only when it answers an unanswered host-issued call.
+For named conversations, failed turns are excluded using the last committed session head, including after a later
+successful retry or a continuation from that response ID; the history limit applies after this exclusion.
+Host output is identified by the `response_id` the SDK records on output items. There is no host switch that widens this policy: a developer who wants more converts
+the input in `parse_input`, where `ResponsesRequest.get_input_messages()` remains the unfiltered standard conversion.
+File IDs and URLs inside user messages pass to the model provider unchanged; filtering them is also a parser concern.
+Use `ResponsesRequest` for the Responses wrapper, including factory inputs.
+Resolve SDK input references asynchronously before invoking a factory or parser. The wrapper's current-turn
+input and workflow-reply helpers then perform no I/O and are synchronous. Preserve a copied wire payload in
+`raw_request` and expose normalized `ChatOptions` through `options`, excluding only input and outer host controls.
+Retain other caller settings, including model, instructions, tools, metadata, and provider-specific fields.
+This view does not grant permission to forward them: parsers must select or validate the fields they permit.
+Do not automatically collect unknown fields into `extra_body`; the OpenAI SDK has already flattened inbound
+`extra_body` into the wire payload, and an outbound `extra_body` can override host storage controls.
+Do not retain aliases for the former parser keywords or request-type name.
+
+Agent hosts accept an instance or a sync/async factory implementing a named-request callable protocol.
+Factories must declare a required `request` parameter and are called as `factory(request=request)`.
+Additional parameters may have defaults; the factory may ignore the request. Reject zero-argument,
+positional-only request, and implicit `**kwargs`-only factories rather than guessing which parameter
+represents request context. Validate the signature before invocation. Never retry a factory-body
+exception with a different call shape: that could duplicate side effects.
+
+Responses agent factories receive trusted scope and current-turn input; Invocations agent factories
+receive the Starlette `Request`. On both protocols `parse_input` runs before the factory. Keep the
+protocol-specific request types rather than forcing identical factory signatures.
+
+Native workflow factories are request-aware and must allocate fresh workflows, executors, agents,
+clients, providers, and mutable tools. A new graph wrapper around shared executors is not isolation.
+Reject known shared execution resources rather than cloning them. This guard cannot prove that arbitrary
+application globals are isolated. Keep workflow names and executor IDs stable for checkpoint restoration.
+
+Construct tool objects inside the workflow factory as the default. Module-level `@tool` decoration
+constructs one shared wrapper with its own lifetime counters and any captured resources. The current
+ownership guard rejects reused function-tool objects without attempting to infer function purity.
+A function may be defined elsewhere and wrapped inside the factory, but developers remain responsible
+for captured or externally shared state. Fresh wrappers do not clone that state or establish isolation.
+
+Close factory-owned context-managed agents for the request, including failure and cancellation cleanup.
+Applications own cleanup of other resources they create; caller-owned shared resources must not be closed.
+State needed across requests belongs in supported stores, not request-owned instance fields.
+
+### Trust boundaries
+
+Trusted request context exists only behind the Foundry platform, which authenticates callers, supplies the user,
+call, and sandbox identity, and removes client copies of the identity headers. Hosted requests without that
+identity fail closed, and default state is namespaced by user and sandbox.
+
+Running a host outside Foundry is a single-developer, single-agent test mode on the developer's own machine.
+It has no authentication, trusts client-supplied identity, does not partition agent sessions by user, and binds all
+interfaces by default. Do not add code that makes this mode appear multi-user safe; document it as unsupported for
+anything else.
+
+Platform identity is not passed to tools as runtime kwargs. Core MCP tools forward every runtime kwarg whose name
+the server declares, so tools read identity from the AgentServer request context instead.
+
+`FoundryToolbox` sends the agent's Entra token and platform headers to its endpoint, so it requires an HTTPS
+Foundry host unless the developer passes `allow_non_foundry_endpoint=True`. OAuth consent links are relayed only
+by the Responses hosts and the Invocations workflow host
+for origins on an allowlist that defaults to the known Foundry consent origins; a supplied list replaces the
+default, and the default is exported so that it can be extended.
+
+A caller-supplied response ID is reserved by the SDK only while its execution or replay is retained. The agent
+host therefore checks its session store for an existing snapshot before running the agent, so a reused ID fails
+before any tool side effect rather than at the final create-if-absent write. The SDK may still record the failed
+duplicate in the response store; preventing that needs an SDK pre-creation hook.
+
+Neither Foundry hosted agents nor the AgentServer SDK define a request-body limit, and hosting does not invent
+one. Hosting enforces the Responses protocol's 50 MB per-file limit on inline file data.
+
+### Persistence and history ownership
+
+Regular agents continue through agent-session storage. Native workflows continue through their exact
+scoped checkpoints, including pending-reply authority. Neither execution model converts the other's state.
+Native workflow agents use checkpoint-owned history, not private inference-service continuation.
+
+Keep three storage decisions distinct:
+
+- The wire-level `store` flag controls caller-facing Responses persistence.
+- The constructor's `response_store` selects the backend for that persistence.
+- `history_source` selects who supplies prior messages to the model.
+
+Use `history_source="host_managed"` by default, with `"agent_managed"` and `"inference_service"`
+as explicit alternatives. `agent_managed` permits developer-owned history providers or downstream
+service storage; it is not restricted to `HistoryProvider`. Remove the constructor `store=` alias,
+including acceptance of `None`, without changing the wire flag or downstream storage controls.
+
+### Background execution and recovery
+
+Treat outer background execution, inner inference-service background execution, and recovery permission
+as separate controls. Use `background_source="host_managed"` by default. Retain `"inference_service"`
+for supported regular agents with inference-service history and outer-background passthrough.
+Reject hidden provider background under an outer foreground request.
+
+Outer workflow background must not enable background on constituent agents. Native inner provider
+background is unsupported. Do not introduce a per-agent workflow-host background switch.
+Recovery permission neither selects an execution mode nor guarantees exactly-once external side effects.
+
+### Supported host settings
+
+Expose supported first-class settings and construct SDK options internally, without another framework
+options wrapper. Validate framework-owned settings and their applicability before side effects.
+Remove variadic constructor `**kwargs` from all four public hosts. Unknown top-level names fail through
+Python argument binding, including removed names supplied as `None`.
+
+Expose `agent_server_kwargs: Mapping[str, Any] | None = None` as a separate, caller-owned SDK boundary.
+Expand its entries only into the upstream SDK constructor, without inspecting, validating, filtering,
+or mutating the contents. Let Python and the SDK report invalid arguments and duplicate keyword
+collisions; do not add a reserved-key blacklist or a custom merge policy. This does not remove validation
+of framework parameters, caller model options, hooks, or execution policies.
+
+| Setting | Contract |
+| --- | --- |
+| `log_level=None` | Available on all four hosts as `Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] \| None`, forwarded unchanged to the SDK constructor. `None` preserves the SDK default. |
+| `max_history_items: int \| None = None` | `None` supplies no framework override and inherits the installed supported SDK's default. Positive caps count prior history items and apply only to regular host-managed agent history. |
+| `sse_keep_alive_interval_seconds: int \| None = None` | Available on all four framed-SSE hosts. Explicit values must be positive; zero and negative values are invalid. `None` inherits a positive `SSE_KEEPALIVE_INTERVAL`, otherwise disables heartbeats. No separate force-disable switch. |
+| `shutdown_grace_period_seconds: int = 10` | Shutdown waiting, not a per-request timeout. Also document the upstream reuse for DELETE waiting on response persistence. |
+| `resilient_background: bool = False` | Permit recovery of eligible background work without selecting background execution. |
+
+Do not interpret a history limit of `None` as unlimited, map it to `-1`, or raise the dependency floor
+to obtain a particular SDK default. History caps do not limit tokens, turns, retention, or checkpoints.
+Heartbeats are not model or request timeouts.
+
+Configure inference defaults on agents and clients, not through host `default_model`. Do not expose
+host span callbacks, server-version stamping, or steering settings. Retain framework observability
+and keep steering disabled. Removing host defaults does not redefine caller-supplied request models
+or other request-option precedence.
+
+### Approvals and consent
+
+The native agent owns approval tracking, pending snapshots, policy decisions, binding, consumption,
+and execution in its `AgentSession`. Hosting persists the complete session rather than implementing a
+second approval store or a Foundry-specific approval dictionary in session state.
+Native workflow pending authority remains checkpoint-owned.
+
+AgentServer's wire IDs differ from native approval IDs. Retain only transport correlation in the
+response item's internal metadata; it is not executable authority. Correlate each wire item to the
+session and to an occurrence token on the native pending request snapshot, even if a provider reuses
+an identical call ID. The native session must still contain the matching pending request. Save that
+session before publishing a resumable approval. Remove the separate approval-store configuration and
+exports without silently migrating old pending work or wire records without occurrence correlation.
+
+This migration preserves Core's existing session-level guarantees. Durable single-consumption across
+workers and independently restored old snapshots requires separate native session-store coordination.
+Do not implement that guarantee in a hosting-specific approval manager.
+
+For #9530, both Responses hosts require complete MCP approval batches. The agent host validates all
+unanswered approvals already issued to the client before agent initialization or dispatch and rejects
+missing, duplicate, unknown, stale, or mismatched replies without changing pending approval state. A
+complete batch may mix approvals and rejections but not new user messages. Approvals queued by
+`ToolApprovalMiddleware` are issued one at a time; each response can reveal the next approval. Existing
+agent-host partial `function_call_output` continuations remain supported. Native workflows require a
+complete batch of all pending replies.
+
+Clients must submit every decision in the currently issued MCP batch together, then check the next
+response for additional approvals. Retry an invalid batch against the original continuation.
+
+Under #9537, the hosts validate approval batches in the request handler and fail invalid batches with
+a terminal `response.failed` event using `invalid_prompt`. The Responses SDK does not expose a public
+preflight hook or request context before response creation, so the hosts cannot safely return HTTP 400
+before streaming without relying on private SDK APIs. Treat HTTP 400 preflight as blocked on an upstream
+public SDK API; do not call private SDK methods or move `response.created` to simulate pre-header behavior.
+
+Represent invocation-time OAuth consent as structured consent with incomplete response status.
+Pair each OAuth-interrupted invocation with one terminal result and preserve every authorized batch result.
+OAuth consent does not suspend sibling calls: let the batch finish under its configured concurrency,
+then return all consent requests with the complete results. Existing pre-execution approval gating
+remains unchanged; eager execution before approval is separate vNext work tracked in #10334.
+Require `store=true` so continuation can retain the required state;
+do not support ephemeral consent under `store=false`.
+Preserve results rather than cancelling or automatically replaying completed calls.
+For inference-service history, reconcile a fully terminal batch before publishing consent and retain the accepted
+continuation even when the service's reconciliation output is rejected. When another call still requires approval
+or other input, publish both requests and retain completed results and unsent caller input in the native pending
+batch until that call is resolved. Submit the real results together on continuation without replaying completed
+calls or fabricating a terminal result for a pending call.
+This behavior depends on the coordinated native Core change; select and validate the released Core
+dependency floor during release preparation rather than adding a hosting-only compatibility fallback.
+
+### Unresolved boundaries
+
+Do not infer a single-target restriction or a multi-target router without a documented Foundry platform
+contract. Request `model` is not implicitly an agent selector.
+
+Broader option precedence and validation details require separate design. The host split does not
+authorize removing existing hooks or applying workflow-only assumptions to regular agents.
+
+Keep current dependency requirements and the steering guard until published-wheel compatibility and
+concurrent queue-overflow behavior are verified. An upstream merge alone is not release evidence.
+These decisions do not redesign Core, concurrency, checkpoints, retries, or external exactly-once execution.
+
+## Consequences
+
+- Public signatures identify execution models and their state owners.
+- Shared internals avoid duplicate engines without obscuring public contracts.
+- Request-aware factories support identity-dependent resources but require deliberate isolation and cleanup.
+- The API migration breaks combined-host construction, wrapper hosting, unnamed or zero-argument agent factories, old parser/request names, source literals, and the storage-backend alias.
+- SDK constructor arguments move from arbitrary top-level keywords to the explicit, unvalidated `agent_server_kwargs` mapping. The public SDK options bag is replaced by supported first-class settings.
+- Settings, authority, and consent changes require their own implementation and correctness validation; recording a decision does not establish that it has shipped.
+
+## Validation
+
+Cover public imports and signatures, invalid construction before SDK side effects, sync/async factory
+invocation, failure/cancellation cleanup, and rejection of shared workflow resources.
+Exercise streaming and non-streaming execution, session/checkpoint continuation, pending replies,
+and model-free process crash/recovery. Validate maintained samples against public exports.
+Offline checks do not establish live Foundry deployment compatibility.

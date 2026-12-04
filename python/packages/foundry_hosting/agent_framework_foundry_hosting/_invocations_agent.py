@@ -1,0 +1,531 @@
+# Copyright (c) Microsoft. All rights reserved.
+
+"""Host session-owned agents through the Invocations protocol."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sys
+import weakref
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+from contextvars import Token
+from typing import Any, Literal, cast
+
+from agent_framework import AgentSession, Content, Message, RawAgent, ResponseStream, SessionStore, SupportsAgentRun
+from agent_framework._telemetry import mark_feature_used
+from azure.ai.agentserver.core import (
+    FoundryAgentRequestContext,
+    get_request_context,
+    reset_request_context,
+    set_request_context,
+)
+from azure.ai.agentserver.invocations import InvocationAgentServerHost
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from typing_extensions import Sentinel
+
+from ._feature_usage import FeatureIndex
+from ._invocations_shared import (
+    _invocation_failure,  # pyright: ignore[reportPrivateUsage]
+    _InvocationStreamingResponse,  # pyright: ignore[reportPrivateUsage]
+    _sse,  # pyright: ignore[reportPrivateUsage]
+    invocation_partition_key,
+    invocation_request_scope,
+    log_invocation_failure,
+)
+from ._request_fields import INVOCATIONS_ALLOWED_REQUEST_FIELDS
+from ._shared import (
+    AgentSessionStoreProvider,
+    AgentSource,
+    ExtraFieldsPolicy,
+    FoundryRequestScope,
+    InvalidHostedRequest,
+    ParsedHostedAgentRequest,
+    StoreProvider,
+    _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
+    _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
+    apply_extra_fields_policy,
+    is_agent,
+    parse_agent_turn,
+    resolve_agent,
+    validate_agent_source,
+    validate_extra_fields_policy,
+    validate_sse_keep_alive_interval,
+)
+
+logger = logging.getLogger(__name__)
+
+_NO_TEXT_RUN = Sentinel("_NO_TEXT_RUN")
+
+
+def _model_output_kind(content: Content) -> object:
+    core_properties = content.additional_properties.get("core")
+    if isinstance(core_properties, Mapping):
+        return cast(Mapping[str, Any], core_properties).get("model_output_kind")
+    return None
+
+
+def _text_content_runs(contents: Sequence[Content]) -> list[tuple[object, list[Content] | None]]:
+    runs: list[tuple[object, list[Content] | None]] = []
+    active_kind: object = _NO_TEXT_RUN
+    active_run: list[Content] | None = None
+    for content in contents:
+        if content.type == "usage":
+            continue
+        if content.type != "text":
+            active_kind = _NO_TEXT_RUN
+            active_run = None
+            runs.append((_NO_TEXT_RUN, None))
+            continue
+
+        output_kind = _model_output_kind(content)
+        if active_run is None or output_kind != active_kind:
+            active_kind = output_kind
+            active_run = []
+            runs.append((output_kind, active_run))
+        active_run.append(content)
+    return runs
+
+
+def _normalize_text_run(contents: Sequence[Content]) -> str:
+    parts: list[str] = []
+    for content in contents:
+        if content.merge_mode == "replace":
+            parts[:] = [content.text or ""]
+        elif content.text is not None:
+            parts.append(content.text)
+    return "".join(parts)
+
+
+def _normalize_text_snapshot(contents: Sequence[Content]) -> tuple[str, str | None, object]:
+    snapshot_parts: list[str] = []
+    active_run: str | None = None
+    active_kind: object = _NO_TEXT_RUN
+    for output_kind, run in _text_content_runs(contents):
+        if run is None:
+            active_run = None
+            active_kind = _NO_TEXT_RUN
+            continue
+        active_run = _normalize_text_run(run)
+        active_kind = output_kind
+        snapshot_parts.append(active_run)
+    return "".join(snapshot_parts), active_run, active_kind
+
+
+def _validate_invocations_agent_defaults(agent: SupportsAgentRun) -> None:
+    if not isinstance(agent, RawAgent):
+        return
+    if agent.default_options.get("background") is True:
+        raise ValueError(
+            "Invocations agent hosting does not support background execution; "
+            "remove `background=True` from the agent's default_options."
+        )
+
+
+def _default_message(value: object) -> str | Message | Content:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Mapping):
+        item = cast(Mapping[str, Any], value)
+        if "role" in item:
+            if item.get("role") != "user":
+                raise ValueError("Default messages must have the user role; use parse_input for other roles.")
+            if "content" in item:
+                raise ValueError("Use 'contents' for serialized messages, or supply parse_input for other shapes.")
+            message = Message.from_dict(dict(item))
+            if any(content.type != "text" or not isinstance(content.text, str) for content in message.contents):
+                raise ValueError("Default messages support text only; use parse_input for other content.")
+            return Message("user", [cast(str, content.text) for content in message.contents])
+        if "type" in item:
+            if item.get("type") != "text":
+                raise ValueError("Default messages support text only; use parse_input for other content.")
+            content = Content.from_dict(dict(item))
+            if not isinstance(content.text, str):
+                raise ValueError("Default text content must contain a string.")
+            return Content.from_text(content.text)
+    raise ValueError("messages must be a string, a message or content object, or a list of them.")
+
+
+def _default_messages(value: object) -> str | list[str | Message | Content]:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        items = cast(list[object], value)
+        if not items:
+            raise ValueError("messages must not be empty.")
+        return [_default_message(item) for item in items]
+    return [_default_message(value)]
+
+
+class InvocationsHostServer(InvocationAgentServerHost):
+    """Host an agent with application-defined Invocations turns."""
+
+    _shutdown_chain: _ShutdownChain | None = None
+    _sdk_shutdown_handler: Callable[[], Awaitable[None]] | None = None
+
+    def __init__(
+        self,
+        agent: AgentSource[Request],
+        *,
+        openapi_spec: dict[str, Any] | None = None,
+        agent_session_store_provider: StoreProvider[SessionStore] | None = None,
+        parse_input: Callable[[Request], ParsedHostedAgentRequest[Any] | Awaitable[ParsedHostedAgentRequest[Any]]]
+        | None = None,
+        extra_fields: ExtraFieldsPolicy = "warn",
+        sse_keep_alive_interval_seconds: int | None = None,
+        log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
+        agent_server_kwargs: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Create an agent host with session-backed application turns.
+
+        Args:
+            agent: Agent instance or sync/async factory called once per request. Factories must declare a
+                required parameter named `request`, accepting the Starlette `Request` passed by keyword.
+                Extra parameters must have defaults. The factory may ignore the request.
+                Factories run after request parsing. Use a factory when mutable state
+                is not session-scoped. The host enters and closes factory-owned
+                context-managed agents; injected instances remain application-owned. `WorkflowAgent` is
+                rejected; use `InvocationsWorkflowHostServer` with a native workflow factory instead.
+
+        Keyword Args:
+            openapi_spec: Application OpenAPI specification forwarded to AgentServer.
+            agent_session_store_provider: Conversation session storage. Defaults to Foundry storage when
+                hosted and file-backed storage locally. Default stores expire 30 days after the last write.
+            parse_input: Sync or async parser receiving the Starlette `Request` and returning a
+                `ParsedHostedAgentRequest`. Without a parser, accept a JSON object with required `messages`
+                (a string, a serialized Microsoft Agent Framework
+                user message or text content object, or a list of them) and optional boolean `stream` and
+                `background` (which must be false). Run options
+                are never read from the request by default; return them in `ParsedHostedAgentRequest.options` from a
+                custom parser; they override the agent's `default_options` key by key. The parser runs before
+                the agent for each request. `InvalidHostedRequest` returns HTTP 400 with its message; other
+                parser exceptions return HTTP 500 with a generic message. Background execution is not
+                supported by the Invocations protocol.
+            extra_fields: Policy for request fields the default parser does not consume: `"warn"` logs and
+                ignores them, `"ignore"` drops them silently, and `"error"` rejects the request with 400.
+                It has no effect when `parse_input` is supplied.
+            sse_keep_alive_interval_seconds: Positive streaming heartbeat interval in seconds.
+                `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
+                Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
+                Zero and negative explicit values are invalid. This is not a request or inference timeout.
+            log_level: Logging level forwarded unchanged to AgentServer. `None` preserves the SDK default.
+            agent_server_kwargs: Caller-owned settings expanded into the AgentServer SDK constructor.
+                Hosting does not validate their contents or mutate the mapping. SDK errors propagate.
+
+        Raises:
+            TypeError: If the agent source, parser, or heartbeat type is invalid.
+            ValueError: If the heartbeat interval is nonpositive or the extra-fields policy is invalid.
+        """
+        validate_agent_source(agent)
+        if is_agent(agent):
+            _validate_invocations_agent_defaults(agent)
+        if parse_input is not None and not callable(parse_input):
+            raise TypeError("parse_input must be a callable.")
+        validate_sse_keep_alive_interval(sse_keep_alive_interval_seconds)
+        extra_fields = validate_extra_fields_policy(extra_fields)
+        super().__init__(
+            openapi_spec=openapi_spec,
+            log_level=log_level,
+            **({} if agent_server_kwargs is None else agent_server_kwargs),
+        )
+        if sse_keep_alive_interval_seconds is not None:
+            self.config.sse_keepalive_interval = sse_keep_alive_interval_seconds
+        self._agent = agent
+        self._owns_request_agent = not is_agent(agent)
+        self._parse_input = parse_input
+        self._extra_fields: ExtraFieldsPolicy = extra_fields
+        self._session_store_provider = (
+            AgentSessionStoreProvider(store_name="invocation_sessions")
+            if agent_session_store_provider is None
+            else agent_session_store_provider
+        )
+        self._owned_session_store_provider = (
+            self._session_store_provider if agent_session_store_provider is None else None
+        )
+        self._session_locks: weakref.WeakValueDictionary[str | tuple[str, str], asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
+        self._shutdown_chain = _ShutdownChain(
+            sdk_handler=self._sdk_shutdown_handler, on_shutdown=None, cleanup=self._close_session_store_provider
+        )
+        super().shutdown_handler(self._shutdown_chain.run)
+        self.invoke_handler(self._handle_invoke)
+        mark_feature_used(FeatureIndex.FOUNDRY_HOSTING)
+
+    def shutdown_handler(self, fn: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
+        """Add a graceful shutdown handler without replacing hosting cleanup."""
+        if self._shutdown_chain is None:
+            self._sdk_shutdown_handler = fn
+            return super().shutdown_handler(fn)
+        self._shutdown_chain.add(fn)
+        return fn
+
+    async def _close_session_store_provider(self) -> None:
+        provider = self._owned_session_store_provider
+        if isinstance(provider, AgentSessionStoreProvider):
+            await provider.aclose()
+
+    @asynccontextmanager
+    async def _request_agent(self, request: Request) -> AsyncGenerator[SupportsAgentRun]:
+        agent = await resolve_agent(self._agent, request)
+        async with AsyncExitStack() as resources:
+            if self._owns_request_agent and isinstance(agent, AbstractAsyncContextManager):
+                await resources.enter_async_context(agent)
+            _validate_invocations_agent_defaults(agent)
+            yield agent
+
+    @asynccontextmanager
+    async def _request_session(
+        self,
+        partition_key: str | tuple[str, str],
+        context: FoundryAgentRequestContext,
+        *,
+        hosted_scope: FoundryRequestScope | None = None,
+    ) -> AsyncGenerator[AgentSession]:
+        session_id = (
+            json.dumps(partition_key, separators=(",", ":")) if isinstance(partition_key, tuple) else partition_key
+        )
+        try:
+            provider = self._session_store_provider
+            if hosted_scope is not None and not self.config.session_id and type(provider) is AgentSessionStoreProvider:
+                store = provider._get_scoped_store(context, hosted_scope)  # pyright: ignore[reportPrivateUsage]
+            else:
+                store = provider.get_store(config=self.config, platform_context=context)
+            session = await store.get(session_id)
+            if session is None:
+                session = AgentSession(session_id=session_id)
+        except Exception:
+            log_invocation_failure(logger, "Failed to load invocation session")
+            raise
+        try:
+            yield session
+        finally:
+            failure = sys.exc_info()[1]
+            try:
+                await store.set(session_id, session)
+            except Exception as exc:
+                log_invocation_failure(logger, "Failed to persist invocation session")
+                if failure is None:
+                    raise
+                if isinstance(failure, Exception):
+                    raise RuntimeError(
+                        f"Invocation failed: {str(failure) or type(failure).__name__}; "
+                        f"session persistence also failed: {str(exc) or type(exc).__name__}"
+                    ) from exc
+
+    async def _parse(self, request: Request) -> ParsedHostedAgentRequest[Any]:
+        if self._parse_input is not None:
+            parsed = await parse_agent_turn(self._parse_input, request)
+        else:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("The invocation must be a JSON object.")
+            body = cast(Mapping[str, Any], payload)
+            if "messages" not in body:
+                raise ValueError("messages is required.")
+            stream = body.get("stream", False)
+            background = body.get("background", False)
+            if not isinstance(stream, bool):
+                raise ValueError("stream must be a boolean.")
+            if not isinstance(background, bool):
+                raise ValueError("background must be a boolean.")
+            apply_extra_fields_policy(
+                self._extra_fields,
+                (key for key in body if key not in INVOCATIONS_ALLOWED_REQUEST_FIELDS),
+                protocol="Invocations",
+            )
+            parsed = ParsedHostedAgentRequest(
+                messages=_default_messages(body["messages"]), options={}, stream=stream, background=background
+            )
+        if parsed.background:
+            raise ValueError("Invocations agent hosting does not support background execution.")
+        return parsed
+
+    @staticmethod
+    def _agent_kwargs(options: dict[str, Any]) -> dict[str, Any]:
+        if not options:
+            return {}
+        return {"options": options}
+
+    @staticmethod
+    async def _close_interrupted_stream(stream: object) -> None:
+        if isinstance(stream, ResponseStream):
+            close = getattr(cast(object, stream), "close", None)
+            if close is None:
+                logger.warning("The installed core cannot close an interrupted agent stream.")
+                return
+        else:
+            close = getattr(stream, "aclose", None)
+        if close is not None:
+            await close()
+
+    async def _handle_invoke(self, request: Request) -> Response:
+        """Invoke the configured agent with a trusted request."""
+        context = get_request_context()
+        try:
+            hosted_scope = invocation_request_scope(self.config, request, context)
+            partition_key = invocation_partition_key(self.config, context=context, scope=hosted_scope)
+        except RuntimeError as exc:
+            logger.error("Failed to resolve Invocations session: %s", exc)
+            return JSONResponse({"error": str(exc)}, status_code=500)
+
+        try:
+            parsed = await self._parse(request)
+            options = dict(parsed.options)
+        except _InputParserFailure as exc:
+            logger.error(
+                "Invocations input parser failed (error_type=%s).",
+                type(exc.__cause__).__name__ if exc.__cause__ is not None else "unknown",
+            )
+            return JSONResponse({"error": "Failed to prepare invocation request."}, status_code=500)
+        except InvalidHostedRequest as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (TypeError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except Exception:
+            log_invocation_failure(logger, "Failed to prepare Invocations request")
+            return JSONResponse({"error": "Failed to prepare invocation request."}, status_code=500)
+
+        if parsed.stream:
+
+            async def stream_response() -> AsyncGenerator[str]:
+                token: Token[FoundryAgentRequestContext] | None = set_request_context(context)
+                try:
+                    lock = self._session_locks.setdefault(partition_key, asyncio.Lock())
+                    async with lock, self._request_agent(request) as agent:
+                        run_kwargs = self._agent_kwargs(options)
+                        async with self._request_session(partition_key, context, hosted_scope=hosted_scope) as session:
+                            stream = agent.run(parsed.messages, session=session, stream=True, **run_kwargs)
+                            completed = False
+                            message_text: list[str] = []
+                            text_run: list[str] = []
+                            text_run_kind: object = _NO_TEXT_RUN
+                            message_started = False
+                            message_id: str | None = None
+                            author_name: str | None = None
+                            role = "assistant"
+                            try:
+                                async for update in stream:
+                                    new_message = (
+                                        not message_started
+                                        or (update.message_id and message_id and update.message_id != message_id)
+                                        or (update.author_name and author_name and update.author_name != author_name)
+                                        or (update.role and update.role != role)
+                                    )
+                                    if new_message:
+                                        message_text.clear()
+                                        text_run.clear()
+                                        text_run_kind = _NO_TEXT_RUN
+                                        message_id = None
+                                        author_name = None
+                                        role = "assistant"
+                                    message_started = True
+                                    if update.message_id:
+                                        message_id = update.message_id
+                                    if update.author_name is not None:
+                                        author_name = update.author_name
+                                    if update.role is not None:
+                                        role = update.role
+
+                                    if update.merge_mode == "replace":
+                                        snapshot, snapshot_run, snapshot_run_kind = _normalize_text_snapshot(
+                                            update.contents
+                                        )
+                                        previous = "".join(message_text)
+                                        if not snapshot.startswith(previous):
+                                            raise RuntimeError(
+                                                "Cannot project a divergent replacement text snapshot "
+                                                "onto an append-only Invocations stream."
+                                            )
+                                        delta = snapshot[len(previous) :]
+                                        message_text[:] = [snapshot]
+                                        if snapshot_run is None:
+                                            text_run.clear()
+                                            text_run_kind = _NO_TEXT_RUN
+                                        else:
+                                            text_run[:] = snapshot_run
+                                            text_run_kind = snapshot_run_kind
+                                    else:
+                                        delta_parts: list[str] = []
+                                        for output_kind, run in _text_content_runs(update.contents):
+                                            if run is None:
+                                                text_run.clear()
+                                                text_run_kind = _NO_TEXT_RUN
+                                                continue
+                                            if text_run_kind is _NO_TEXT_RUN or output_kind != text_run_kind:
+                                                text_run.clear()
+                                                text_run_kind = output_kind
+                                            if any(content.merge_mode == "replace" for content in run):
+                                                text = _normalize_text_run(run)
+                                                previous = "".join(text_run)
+                                                if not text.startswith(previous):
+                                                    raise RuntimeError(
+                                                        "Cannot project a divergent replacement text snapshot "
+                                                        "onto an append-only Invocations stream."
+                                                    )
+                                                delta = text[len(previous) :]
+                                                text_run[:] = [text]
+                                                if delta:
+                                                    delta_parts.append(delta)
+                                                    message_text.append(delta)
+                                            else:
+                                                for content in run:
+                                                    if content.text is None:
+                                                        continue
+                                                    delta_parts.append(content.text)
+                                                    message_text.append(content.text)
+                                                    text_run.append(content.text)
+                                        delta = "".join(delta_parts)
+                                    if not delta:
+                                        continue
+                                    frame = _sse("delta", {"text": delta})
+                                    # The SDK may close a suspended generator from another task.
+                                    reset_request_context(token)
+                                    token = None
+                                    yield frame
+                                    token = set_request_context(context)
+                                if isinstance(stream, ResponseStream):
+                                    await stream.get_final_response()
+                                completed = True
+                            finally:
+                                if not completed:
+                                    if token is None:
+                                        token = set_request_context(context)
+                                    try:
+                                        await self._close_interrupted_stream(stream)
+                                    except Exception:
+                                        log_invocation_failure(
+                                            logger, "Failed to close interrupted Invocations agent stream"
+                                        )
+                    session_id = partition_key[0] if isinstance(partition_key, tuple) else partition_key
+                    if token is not None:
+                        reset_request_context(token)
+                        token = None
+                    yield _sse("done", {"session_id": session_id})
+                except Exception as exc:
+                    log_invocation_failure(logger, "Invocations agent stream failed")
+                    message, status, code = _invocation_failure(exc)
+                    if token is not None:
+                        reset_request_context(token)
+                        token = None
+                    yield _sse("error", {"message": message, "code": code, "status": status})
+                finally:
+                    if token is not None:
+                        reset_request_context(token)
+
+            return _InvocationStreamingResponse(stream_response())
+
+        try:
+            lock = self._session_locks.setdefault(partition_key, asyncio.Lock())
+            async with lock, self._request_agent(request) as agent:
+                run_kwargs = self._agent_kwargs(options)
+                async with self._request_session(partition_key, context, hosted_scope=hosted_scope) as session:
+                    response = await agent.run(parsed.messages, session=session, **run_kwargs)
+            return JSONResponse({"response": response.text})
+        except Exception as exc:
+            log_invocation_failure(logger, "Invocations agent request failed")
+            message, status, _ = _invocation_failure(exc)
+            return JSONResponse({"error": message}, status_code=status)

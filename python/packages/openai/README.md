@@ -36,6 +36,15 @@ without repeating text that was already streamed. Annotation-added and completio
 by item, content part, and annotation position, so separate references to the same source remain distinct.
 Foundry clients that inherit the Responses parser receive the same behavior.
 
+## Native search history
+
+File-search and web-search calls remain native search content in responses and saved framework history.
+Without service-side continuation, replay combines each call and result into one provider item. If file-search
+results are unavailable (missing or `None`), the client instead sends the known search metadata as JSON in
+assistant text. This avoids a lookup of a provider item that was never stored, without inventing empty results.
+Known-empty or populated file-search results and web-search actions retain their native replay form.
+Service-side continuation does not resend these search items.
+
 ## Hosted function results
 
 `OpenAIChatClient` parses hosted `function_call_output` items in both streaming and non-streaming responses.

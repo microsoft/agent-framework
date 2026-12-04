@@ -65,7 +65,8 @@ For `ghmcpoauth`, create an OAuth2-based connection to the GitHub MCP server:
 azd ai connection create ghmcpoauth --kind remote-tool --target https://api.githubcopilot.com/mcp --auth-type oauth2 --connector-name foundrygithubmcp -p https://<account>.services.ai.azure.com/api/projects/<project>
 ```
 
-> This sample uses `ghmcppat` by default, but you can switch to `ghmcpoauth` in the `toolbox.yaml` file.
+> This sample uses `ghmcppat` by default. To use `ghmcpoauth`, update `toolbox.yaml` for a manually created
+> toolbox, or the connection and toolbox services in `azure.yaml` for an azd-managed deployment.
 
 For `langmcpconn`, create an agent-identity-based connection to the Azure Language MCP server:
 
@@ -108,7 +109,7 @@ not retain an earlier caller's `x-agent-foundry-call-id`.
 The sample client closes only its own model/project transports and credential,
 including when MCP entry fails or the request is cancelled. Local authentication
 uses `AzureCliCredential`; deployed authentication uses managed identity.
-`history_source="agent_server"` reconstructs the outer Responses transcript and
+`history_source="host_managed"` reconstructs the outer Responses transcript and
 disables inner model storage. Caller `store=false` prevents host-managed state,
 not external tool side effects.
 
@@ -126,7 +127,7 @@ Native code-interpreter file citations are a separate tracked behavior
 
 #### Prerequisites
 
-1. **Azure Developer CLI (`azd`)** — [Install azd](https://learn.microsoft.com/en-us/azure/developer/azure-developer-cli/install-azd) (1.34.2 or later)
+1. **Azure Developer CLI (`azd`)** — [Install azd](https://learn.microsoft.com/en-us/azure/developer/azure-developer-cli/install-azd) (1.36.0 or later)
 2. Install the unified Foundry CLI extension bundle (provides `azd ai agent`, `connection`, `inspector`, `project`, `routine`, `skill`, and `toolbox`):
    ```bash
    # If you previously installed individual extensions, uninstall them first:
@@ -134,7 +135,7 @@ Native code-interpreter file citations are a separate tracked behavior
    #   azd ext uninstall azure.ai.toolboxes
    azd ext install microsoft.foundry
    ```
-   Requires `azure.ai.agents` 1.0.0-beta.19 or later for `-t`.
+   Requires `azure.ai.agents` 1.0.0-beta.20 or later and `azure.ai.projects` 1.0.0-beta.14 or later.
 3. Authenticate:
    ```bash
    azd auth login
@@ -143,15 +144,17 @@ Native code-interpreter file citations are a separate tracked behavior
 
 #### Initialize the agent project
 
-No cloning required. Create a new folder and initialize from the manifest:
+No cloning required. Create an empty folder and initialize from this sample's `azure.yaml`:
 
 ```bash
 mkdir my-toolbox-agent && cd my-toolbox-agent
 
-azd ai agent init -t https://github.com/microsoft-foundry/foundry-samples/blob/main/samples/python/hosted-agents/agent-framework/responses/04-foundry-toolbox/azure.yaml
+azd ai agent init -t https://github.com/microsoft/agent-framework/blob/main/python/samples/04-hosting/foundry-hosted-agents/responses/foundry_toolbox/azure.yaml --src .
 ```
 
-Follow the prompts to configure your Foundry project. If you don't have an existing Foundry project, `azd ai agent init` will guide you through creating one. Initializing also sets the selected project as the active project for the `azd ai` commands that follow.
+Follow the prompts to configure your Foundry project. To reuse an existing model deployment, add
+`--model-deployment <deployment-name>` and select its project. Initializing also sets the selected project as
+the active project for the `azd ai` commands that follow.
 
 Run every subsequent command from the initialized project directory containing `azure.yaml`. If initialization reports a different output directory, change to that directory first.
 
@@ -163,14 +166,14 @@ Run every subsequent command from the initialized project directory containing `
 > - [Toolbox overview](https://github.com/microsoft/GitHub-Copilot-for-Azure/blob/main/plugins/azure-skills/skills/microsoft-foundry/foundry-agent/toolbox/toolbox.md) — toolbox concept, API shape and schema, versions, endpoints, and MCP protocol.
 > - [Use toolbox in a hosted agent](https://github.com/microsoft/GitHub-Copilot-for-Azure/blob/main/plugins/azure-skills/skills/microsoft-foundry/foundry-agent/create/references/use-toolbox-in-hosted-agent.md) — endpoint resolution, env-var contract, payload shape, code integration patterns, and tracing.
 
-The agent reads the toolbox's MCP endpoint from `TOOLBOX_ENDPOINT`. The initialized `azure.yaml` declares the toolbox and its connections. `azd deploy --all` below creates them. If you entered the correct dependency values during initialization, skip these commands. Use them only to correct or replace those values:
+The agent reads the toolbox's MCP endpoint from `TOOLBOX_ENDPOINT`. The initialized `azure.yaml` declares the toolbox and its connections. `azd provision` below creates the connections; `azd deploy --all` creates the toolbox and agent. If you entered the correct dependency values during initialization, skip these commands. Use them only to correct or replace those values:
 
 ```bash
 azd env set GITHUB_MCP_PAT "<your-GitHub-MCP-PAT>"
 azd env set AZURE_LANGUAGE_MCP_ENDPOINT "https://<language-service>.cognitiveservices.azure.com/language/mcp?api-version=2025-11-15-preview"
 ```
 
-The first version becomes the default automatically. Use `azd ai toolbox list`, `azd ai toolbox show agent-tools`, and `azd ai toolbox version list agent-tools` to inspect, and `azd ai toolbox delete agent-tools --force` to remove it.
+After deployment, the first version becomes the default automatically. Use `azd ai toolbox list`, `azd ai toolbox show agent-tools`, and `azd ai toolbox version list agent-tools` to inspect, and `azd ai toolbox delete agent-tools --force` to remove it.
 
 To stage incremental changes safely, use `azd ai toolbox connection add/remove` and `azd ai toolbox skill add/list/remove`; each creates a new toolbox version that carries forward existing connections and skills but **doesn't** change the default. Promote a version with `azd ai toolbox publish agent-tools <version>` when you're ready to make it active.
 
@@ -235,7 +238,7 @@ azd ai agent invoke "What tools do you have?"
 #### Create the project
 
 1. Open the Command Palette (`Ctrl+Shift+P`) and run **Foundry Toolkit: Create Hosted Agent**.
-2. Select this sample from the gallery. The extension scaffolds the project into a new workspace and generates `agent.yaml`, `.env`, and `.vscode/tasks.json` + `launch.json` automatically.
+2. Select this sample from the gallery and follow the extension's project setup instructions.
 3. Complete the **Foundry Project Setup** to pick the subscription and Foundry project (or create a new one).
 
 #### Run and debug the agent
@@ -249,7 +252,7 @@ Press **F5** to start the agent in debug mode. The agent host will start on `htt
 
 #### Deploy to Foundry
 
-1. Open the Command Palette (`Ctrl+Shift+P`) and run **Foundry Toolkit: Deploy Hosted Agent**. The extension opens a **Deploy Hosted Agent** wizard and reads `agent.yaml` to auto-populate settings.
+1. Open the Command Palette (`Ctrl+Shift+P`) and run **Foundry Toolkit: Deploy Hosted Agent**. Review the configuration in the deployment wizard.
 2. If prompted, complete **Foundry Project Setup** to select subscription and project.
 3. On the **Basics** tab, choose deployment method (**Code** or **Container**) and confirm the agent name.
 4. On **Review + Deploy**, confirm runtime details, pick **CPU and Memory** size, and click **Deploy**.

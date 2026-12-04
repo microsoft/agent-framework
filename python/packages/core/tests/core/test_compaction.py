@@ -239,6 +239,126 @@ def test_group_annotations_include_reasoning_in_tool_call_group() -> None:
     assert _group_kind(messages[0]) == "tool_call"
 
 
+def test_group_annotations_keep_native_search_call_and_result_atomic() -> None:
+    messages = [
+        Message(role="user", contents=["older turn"]),
+        Message(role="assistant", contents=[Content.from_text_reasoning(id="rs_1", text="thinking")]),
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_call("fs_1", tool_name="file_search", arguments={"queries": ["x"]})],
+        ),
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_result("fs_1", tool_name="file_search", result={"results": []})],
+        ),
+        Message(role="user", contents=["next turn"]),
+    ]
+
+    annotate_message_groups(messages)
+
+    search_group = _group_id(messages[1])
+    assert search_group is not None
+    assert [_group_id(message) for message in messages[1:4]] == [search_group] * 3
+    assert _group_kind(messages[3]) == "tool_call"
+    assert _group_has_reasoning(messages[3]) is True
+    assert _group_id(messages[0]) != search_group
+    assert _group_id(messages[4]) != search_group
+
+
+def test_group_annotations_keep_search_results_unpaired_when_call_id_is_ambiguous() -> None:
+    messages = [
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_call("fs_1", tool_name="file_search", arguments={"queries": ["x"]})],
+        ),
+        Message(role="assistant", contents=["between declarations"]),
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_call("fs_1", tool_name="file_search", arguments={"queries": ["x"]})],
+        ),
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_result("fs_1", tool_name="file_search", result={"results": []})],
+        ),
+    ]
+
+    annotate_message_groups(messages)
+
+    result_group = _group_id(messages[3])
+    assert result_group != _group_id(messages[0])
+    assert result_group != _group_id(messages[2])
+
+
+def test_extend_compaction_messages_pairs_native_search_result_with_prior_call() -> None:
+    messages = [
+        Message(role="assistant", contents=[Content.from_text_reasoning(id="rs_1", text="thinking")]),
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_call("fs_1", tool_name="file_search", arguments={"queries": ["x"]})],
+        ),
+    ]
+    annotate_message_groups(messages)
+    search_group = _group_id(messages[0])
+
+    extend_compaction_messages(
+        messages,
+        [
+            Message(
+                role="assistant",
+                contents=[Content.from_search_tool_result("fs_1", tool_name="file_search", result={"results": []})],
+            )
+        ],
+    )
+
+    assert search_group is not None
+    assert _group_id(messages[2]) == search_group
+    assert _group_kind(messages[2]) == "tool_call"
+    assert _group_has_reasoning(messages[2]) is True
+
+
+async def test_incremental_annotation_keeps_interleaved_search_pairs_atomic() -> None:
+    messages = [
+        Message(role="assistant", contents=[Content.from_text_reasoning(id="rs_A", text="reasoning A")]),
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_call("fs_A", tool_name="file_search", arguments={"queries": ["A"]})],
+        ),
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_call("fs_B", tool_name="file_search", arguments={"queries": ["B"]})],
+        ),
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_result("fs_A", tool_name="file_search", result={"results": []})],
+        ),
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_result("fs_B", tool_name="file_search", result={"results": []})],
+        ),
+    ]
+    annotate_message_groups(messages)
+    first_group = _group_id(messages[0])
+    second_group = _group_id(messages[2])
+
+    messages.append(Message(role="user", contents=["next turn"]))
+    annotate_message_groups(messages, from_index=5)
+
+    assert first_group is not None
+    assert second_group is not None
+    assert first_group != second_group
+    assert [_group_id(messages[index]) for index in (0, 1, 3)] == [first_group] * 3
+    assert [_group_id(messages[index]) for index in (2, 4)] == [second_group] * 2
+    assert _group_has_reasoning(messages[3]) is True
+
+    await SlidingWindowStrategy(keep_last_groups=2)(messages)
+
+    assert messages[0].additional_properties[EXCLUDED_KEY] is True
+    assert messages[1].additional_properties[EXCLUDED_KEY] is True
+    assert messages[3].additional_properties[EXCLUDED_KEY] is True
+    assert messages[2].additional_properties[EXCLUDED_KEY] is False
+    assert messages[4].additional_properties[EXCLUDED_KEY] is False
+
+
 def test_group_annotations_handle_same_message_reasoning_and_function_calls() -> None:
     messages = [
         Message(role="user", contents=["hello"]),
