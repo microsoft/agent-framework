@@ -5,8 +5,9 @@
 `ResponsesHostServer` has no separate hook around the response event stream. Instead, a request-aware
 factory builds the agent for each request and reads the request context: forwarded `x-client-*`
 headers and whether the response is being recovered after a crash. Agent middleware then wraps the
-run. The host always runs the agent with streaming, so the middleware registers hooks on the
-`ResponseStream`: one transform for each update and one for the final response.
+run. Normal agent runs use a `ResponseStream`: the middleware registers one transform for each
+update and one for the final response. Provider-background submission and polls use non-streaming
+agent runs, so middleware handles each `AgentResponse` directly. A poll can be intermediate.
 
 An exception raised by the middleware or by one of its hooks fails the run; the host then returns
 `response.failed`.
@@ -54,7 +55,7 @@ def create_agent(*, request: ResponsesRequest) -> Agent:
 
         def record(response: AgentResponse) -> AgentResponse:
             logger.info(
-                "Response %s for tenant %s finished after %d updates; usage: %s.",
+                "Response %s for tenant %s produced an agent result after %d streaming updates; usage: %s.",
                 request.response_id,
                 tenant,
                 update_count,

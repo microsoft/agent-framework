@@ -734,7 +734,11 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             tracker = _OutputItemTracker(stream, self._allowed_origins)
 
             async def flush(
-                checkpoint_id: str | None, *, final_answer: bool = False, final_if_idle: bool = False
+                checkpoint_id: str | None,
+                *,
+                final_answer: bool = False,
+                final_if_idle: bool = False,
+                finalize_search: bool = False,
             ) -> list[ResponseStreamEvent]:
                 nonlocal stream, tracker, aliases
                 checkpoint = await run.get_checkpoint(checkpoint_id) if run.stored else None
@@ -780,7 +784,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                     )
                     if final_answer and index == final_index:
                         events.extend(next_tracker.close(final_answer=True))
-                events.extend(next_tracker.close())
+                events.extend(next_tracker.close(finalize_search=finalize_search))
                 if final_answer:
                     next_tracker.discard_pending_citations()
                 _hosted_internal_metadata(draft)[_HOSTED_PROVIDER_USAGE_KEY] = next_tracker.usage_details
@@ -895,8 +899,8 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 await abort()
                 return
             phase = "final output persistence"
-            if buffered:
-                for event in await flush(run.checkpoint_id, final_answer=True):
+            if buffered or tracker.has_pending_search_calls:
+                for event in await flush(run.checkpoint_id, final_answer=True, finalize_search=True):
                     yield wire(event)
             if not run.pending_requests:
                 tracker.discard_pending_citations()
@@ -935,6 +939,11 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             if tracker is not None:
                 # The failed superstep's outputs are withheld, but their tokens were consumed.
                 _record_buffered_usage(tracker, buffered)
+                try:
+                    for event in tracker.close(finalize_search=True):
+                        yield wire(event)
+                except Exception as close_error:
+                    logger.error("Native workflow failed-output cleanup failed (%s).", type(close_error).__name__)
             yield wire(
                 stream.emit_failed(
                     message=message,

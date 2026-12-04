@@ -123,10 +123,14 @@ SDK first drains in-flight responses, then the handlers run in order, then the a
 failing handler is logged and does not prevent later handlers or host cleanup.
 
 The hosts do not expose a separate hook to wrap the response event stream. To observe or change a run, build the
-agent in a request-aware factory and add agent middleware. The host always runs the agent with streaming, so
-`context.result` after `call_next()` is a `ResponseStream`. Register `with_update_transform` to see or change each
-update, `with_result_transform` to act on the final `AgentResponse`, and `with_cleanup_hook` for work that must run
-however the stream ends:
+agent in a request-aware factory and add agent middleware. Normal runs use streaming regardless of the outer
+Responses `stream` setting. After `call_next()`, `context.result` is a `ResponseStream`: register
+`with_update_transform` to see or change each update, `with_result_transform` to act on the final `AgentResponse`,
+and `with_cleanup_hook` for work that must run however the stream ends.
+
+With `background_source="inference_service"`, provider-background submission and polling use non-streaming agent
+runs. Middleware receives an `AgentResponse` for each run, potentially once per poll. Stream update and cleanup hooks
+are not available, and a result may represent an intermediate poll rather than the completed outer response:
 
 ```python
 from agent_framework import Agent, AgentContext, AgentResponse, ResponseStream
