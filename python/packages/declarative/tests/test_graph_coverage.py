@@ -2971,6 +2971,116 @@ class TestAgentExecutorExternalLoop:
         assert agents["B"].run.await_count == 2
         assert mock_context.request_info.call_args[0][0].agent_name == "B"
 
+    @staticmethod
+    def _legacy_loop_state(agent_name: str, **overrides: Any) -> Any:
+        from agent_framework_declarative._workflows._executors_agents import ExternalLoopState
+
+        fields: dict[str, Any] = {
+            "agent_name": agent_name,
+            "iteration": 1,
+            "external_loop_when": "true",
+            "messages_var": None,
+            "response_obj_var": None,
+            "result_property": None,
+            "auto_send": True,
+            "messages_path": f"System.conversations.conv-{agent_name}.messages",
+        }
+        fields.update(overrides)
+        return ExternalLoopState(**fields)
+
+    async def test_legacy_loop_state_resumes_matching_request(
+        self, mock_context: MagicMock, mock_state: MagicMock
+    ) -> None:
+        """Loop state saved under the pre-request-scoped key resumes the loop it provably belongs to."""
+        from agent_framework_declarative._workflows._executors_agents import (
+            EXTERNAL_LOOP_STATE_KEY,
+            AgentExternalInputRequest,
+            AgentExternalInputResponse,
+            InvokeAzureAgentExecutor,
+        )
+
+        state = DeclarativeWorkflowState(mock_state)
+        state.initialize()
+        mock_state._data[EXTERNAL_LOOP_STATE_KEY] = self._legacy_loop_state("A")
+
+        agent = MagicMock(run=AsyncMock(return_value="A-out"))
+        executor = InvokeAzureAgentExecutor(
+            {
+                "kind": "InvokeAzureAgent",
+                "agent": "A",
+                "conversationId": "conv-A",
+                "input": {"externalLoop": {"when": "true"}},
+            },
+            agents={"A": agent},
+        )
+        request = AgentExternalInputRequest(request_id="req-A", agent_name="A", agent_response="", iteration=0)
+
+        await executor.handle_external_input_response(
+            request, AgentExternalInputResponse(user_input="reply-A"), mock_context
+        )
+
+        assert agent.run.await_count == 1
+        assert "reply-A" in [m.text for m in state.get("System.conversations.conv-A.messages")]
+        assert EXTERNAL_LOOP_STATE_KEY not in mock_state._data
+        next_request = mock_context.request_info.call_args[0][0]
+        assert set(k for k in mock_state._data if k.startswith(EXTERNAL_LOOP_STATE_KEY)) == {
+            f"{EXTERNAL_LOOP_STATE_KEY}:{next_request.request_id}"
+        }
+
+    @pytest.mark.parametrize(
+        ("legacy_owner", "legacy_overrides", "conversation_id"),
+        [
+            pytest.param("B", {}, "conv-A", id="other-loop"),
+            pytest.param("A", {"iteration": 3}, "conv-A", id="other-iteration"),
+            pytest.param("A", {"result_property": "Local.other"}, "conv-A", id="other-output"),
+            pytest.param("A", {}, "=Local.conversation", id="expression-conversation"),
+        ],
+    )
+    async def test_legacy_loop_state_not_adopted_without_full_match(
+        self,
+        mock_context: MagicMock,
+        mock_state: MagicMock,
+        legacy_owner: str,
+        legacy_overrides: dict[str, Any],
+        conversation_id: str,
+    ) -> None:
+        """A legacy continuation that cannot be proven to belong to this request is never resumed."""
+        from agent_framework_declarative._workflows import ActionComplete
+        from agent_framework_declarative._workflows._executors_agents import (
+            EXTERNAL_LOOP_STATE_KEY,
+            AgentExternalInputRequest,
+            AgentExternalInputResponse,
+            InvokeAzureAgentExecutor,
+        )
+
+        state = DeclarativeWorkflowState(mock_state)
+        state.initialize()
+        state.set("Local.conversation", "conv-A")
+        legacy_state = self._legacy_loop_state(legacy_owner, **legacy_overrides)
+        mock_state._data[EXTERNAL_LOOP_STATE_KEY] = legacy_state
+
+        agents = {name: MagicMock(run=AsyncMock(return_value=f"{name}-out")) for name in ("A", "B")}
+        executor = InvokeAzureAgentExecutor(
+            {
+                "kind": "InvokeAzureAgent",
+                "agent": "A",
+                "conversationId": conversation_id,
+                "input": {"externalLoop": {"when": "true"}},
+            },
+            agents=agents,
+        )
+        request = AgentExternalInputRequest(request_id="req-A", agent_name="A", agent_response="", iteration=0)
+
+        await executor.handle_external_input_response(
+            request, AgentExternalInputResponse(user_input="reply-A"), mock_context
+        )
+
+        agents["A"].run.assert_not_awaited()
+        agents["B"].run.assert_not_awaited()
+        mock_context.request_info.assert_not_called()
+        assert isinstance(mock_context.send_message.call_args[0][0], ActionComplete)
+        assert mock_state._data[EXTERNAL_LOOP_STATE_KEY] is legacy_state
+
 
 class TestBuilderValidation:
     """Tests for builder validation features (P1 fixes)."""
