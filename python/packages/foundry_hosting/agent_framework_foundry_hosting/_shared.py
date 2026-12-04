@@ -2314,26 +2314,38 @@ class HostedWorkflowRun:
                 function_invocation_kwargs if function_invocation_kwargs is not None else self._function_kwargs
             ),
         )
-        unfinished_executors: set[str | None] = set()
+        unfinished_executors: set[tuple[str | None, str | None]] = set()
+        nested_executors = {
+            executor_id
+            for executor_id, executor in self.workflow.executors.items()
+            if isinstance(executor, WorkflowExecutor)
+        }
         try:
             async for event in stream:
                 data = event.data
                 if isinstance(data, (AgentResponseUpdate, ChatResponseUpdate)):
                     # Foreground providers also emit resumable progress; only the final state is authoritative.
                     operation_state = _get_operation_state(data)
+                    continuation_key = (event.executor_id, data.response_id)
                     if operation_state == "terminal" or (operation_state is None and data.continuation_token is None):
-                        unfinished_executors.discard(event.executor_id)
+                        # Nested workflows flatten child IDs, so require a response ID to clear their state.
+                        if event.executor_id not in nested_executors or data.response_id is not None:
+                            unfinished_executors.discard(continuation_key)
                     elif data.continuation_token is not None:
                         if operation_state is None:
                             raise RuntimeError(
                                 "Native workflows cannot checkpoint unfinished provider background output."
                             )
-                        unfinished_executors.add(event.executor_id)
+                        unfinished_executors.add(continuation_key)
                 elif isinstance(data, (AgentResponse, ChatResponse)):
                     if data.continuation_token is not None:
                         raise RuntimeError("Native workflows cannot checkpoint unfinished provider background output.")
-                    unfinished_executors.discard(event.executor_id)
-                if (event.type == "executor_completed" and event.executor_id in unfinished_executors) or (
+                    if event.executor_id not in nested_executors or data.response_id is not None:
+                        unfinished_executors.discard((event.executor_id, data.response_id))
+                if (
+                    event.type == "executor_completed"
+                    and any(executor_id == event.executor_id for executor_id, _ in unfinished_executors)
+                ) or (
                     event.type == "superstep_completed" and unfinished_executors
                 ):
                     raise RuntimeError("Native workflows cannot checkpoint unfinished provider background output.")
@@ -2341,6 +2353,13 @@ class HostedWorkflowRun:
                     validate_workflow_provider_state(self.workflow)
                 if event.type == "request_info" and not self.stored:
                     raise ValueError("Approval and user-input continuation requires store=true.")
+                if (
+                    event.type == "intermediate"
+                    and isinstance(data, (AgentResponseUpdate, ChatResponseUpdate))
+                    and not data.contents
+                    and _get_operation_state(data) == "terminal"
+                ):
+                    continue
                 yield event
             if unfinished_executors:
                 raise RuntimeError("Native workflows cannot checkpoint unfinished provider background output.")

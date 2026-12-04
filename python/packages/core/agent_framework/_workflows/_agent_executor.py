@@ -27,10 +27,13 @@ from .._types import (
     Message,
     ResponseStream,
     _CumulativeUsageProjector,  # pyright: ignore[reportPrivateUsage]
+    _get_operation_state,  # pyright: ignore[reportPrivateUsage]
+    _set_operation_state,  # pyright: ignore[reportPrivateUsage]
 )
 from ..exceptions import AgentInvalidResponseException, WorkflowCheckpointException
 from ._agent_utils import prepare_agent_run_args, resolve_agent_id, resolve_executor_kwargs
 from ._const import INTERNAL_SOURCE_ID, RESOLVED_WORKFLOW_RUN_KWARGS_KEY, WORKFLOW_RUN_KWARGS_KEY
+from ._events import WorkflowEvent, _framework_event_origin  # pyright: ignore[reportPrivateUsage]
 from ._executor import Executor, handler
 from ._message_utils import normalize_messages_input
 from ._request_info_mixin import response_handler
@@ -920,6 +923,7 @@ class AgentExecutor(Executor):
         updates: list[AgentResponseUpdate] = []
         deferred_computer_updates: list[AgentResponseUpdate] = []
         awaiting_computer_finalization = False
+        terminal_state_emitted = False
         run_agent_stream = cast(Callable[..., ResponseStream[AgentResponseUpdate, AgentResponse[Any]]], self._agent.run)
         run_kwargs: dict[str, Any] = {
             "stream": True,
@@ -955,6 +959,7 @@ class AgentExecutor(Executor):
                 # This is to avoid emitting two events of different types ('output' and 'request_info')
                 # that carry the same payload.
                 await ctx.yield_output(usage_projector.project(update))
+                terminal_state_emitted = terminal_state_emitted or _get_operation_state(update) == "terminal"
 
         # Prefer stream finalization when available so result hooks run
         # (e.g., thread conversation updates). Fall back to reconstructing from updates
@@ -994,11 +999,22 @@ class AgentExecutor(Executor):
                     output_update = copy.copy(update)
                     output_update.contents = output_contents
                     await ctx.yield_output(usage_projector.project(output_update))
+                terminal_state_emitted = terminal_state_emitted or _get_operation_state(update) == "terminal"
         usage_projector.complete_inner_stream()
 
         # The finalized response is authoritative: streamed calls can have been
         # satisfied by later output items in the same turn.
         if response.user_input_requests:
+            if (
+                _get_operation_state(response) == "terminal"
+                and not terminal_state_emitted
+                and any(update.continuation_token is not None for update in updates)
+            ):
+                # Preserve terminal state without publishing an empty response update.
+                terminal_update = AgentResponseUpdate(response_id=response.response_id)
+                _set_operation_state(terminal_update, "terminal")
+                with _framework_event_origin():
+                    await ctx.add_event(WorkflowEvent("intermediate", executor_id=self.id, data=terminal_update))
             await self._register_user_input_requests(response.user_input_requests, ctx, response=response)
             return None
 

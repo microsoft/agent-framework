@@ -29,6 +29,7 @@ from agent_framework._workflows._const import (
     RAW_CLIENT_KWARGS_KEY,
     RAW_FUNCTION_INVOCATION_KWARGS_KEY,
 )
+from agent_framework._types import _get_operation_state, _set_operation_state
 
 
 class _CountingAgent(BaseAgent):
@@ -152,6 +153,58 @@ async def test_agent_executor_streaming_finalizes_stream_and_runs_result_hooks()
 
     assert output_events
     assert agent.result_hook_called
+
+
+async def test_agent_executor_preserves_terminal_state_for_deferred_computer_request() -> None:
+    class PausedComputerAgent(BaseAgent):
+        def run(  # type: ignore[override]
+            self,
+            messages: AgentRunInputs | None = None,
+            *,
+            stream: bool = False,
+            session: AgentSession | None = None,
+            **kwargs: Any,
+        ) -> ResponseStream[AgentResponseUpdate, AgentResponse[Any]]:
+            request = Content.from_computer_tool_call(
+                id="computer-item",
+                call_id="computer-call",
+                actions=[{"type": "click", "x": 1, "y": 2}],
+                pending_safety_checks=[{"id": "safety-check", "message": "Review before clicking."}],
+            )
+
+            async def updates() -> AsyncIterable[AgentResponseUpdate]:
+                progress = AgentResponseUpdate(
+                    contents=[request],
+                    role="assistant",
+                    response_id="computer-response",
+                    continuation_token={"resume": "token"},
+                )
+                _set_operation_state(progress, "in_progress")
+                yield progress
+                terminal = AgentResponseUpdate(response_id="computer-response")
+                _set_operation_state(terminal, "terminal")
+                yield terminal
+
+            return ResponseStream(updates(), finalizer=AgentResponse.from_updates)
+
+    workflow = WorkflowBuilder(start_executor=AgentExecutor(PausedComputerAgent(), id="computer")).build()
+    events = [event async for event in workflow.run("Use the computer", stream=True)]
+
+    terminal_markers = [
+        event.data
+        for event in events
+        if event.type == "intermediate"
+        and isinstance(event.data, AgentResponseUpdate)
+        and _get_operation_state(event.data) == "terminal"
+    ]
+    assert len(terminal_markers) == 1
+    assert terminal_markers[0].response_id == "computer-response"
+    assert not terminal_markers[0].contents
+    assert any(event.type == "request_info" for event in events)
+    assert not any(
+        event.type == "output" and isinstance(event.data, AgentResponseUpdate) and not event.data.contents
+        for event in events
+    )
 
 
 class _ReplaceUsageAgent(BaseAgent):

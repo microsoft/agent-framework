@@ -39,6 +39,7 @@ from agent_framework import (
     WorkflowBuilder,
     WorkflowContext,
     WorkflowEvent,
+    WorkflowExecutor,
     handler,
     response_handler,
     tool,
@@ -1051,6 +1052,109 @@ class TestNativeWorkflowConcurrency:
 
 
 class TestNativeWorkflowAgentExecutors:
+    @pytest.mark.parametrize(
+        ("first_response_id", "second_response_id"),
+        [(None, None), ("child-a-response", "child-b-response")],
+    )
+    async def test_nested_child_continuation_is_not_cleared_by_sibling_response(
+        self, first_response_id: str | None, second_response_id: str | None
+    ) -> None:
+        class Continue(Executor):
+            @handler
+            async def handle(self, message: str, ctx: WorkflowContext[None, object]) -> None:
+                update = AgentResponseUpdate(
+                    role="assistant",
+                    contents=[Content.from_text("working")],
+                    response_id=first_response_id,
+                    continuation_token={"resume": "token"},
+                )
+                _set_operation_state(update, "in_progress")
+                await ctx.yield_output(update)
+                await ctx.send_message(message)
+
+        class Finish(Executor):
+            @handler
+            async def handle(self, message: str, ctx: WorkflowContext[None, object]) -> None:
+                await ctx.yield_output(
+                    AgentResponse(
+                        messages=[Message("assistant", ["finished"])],
+                        response_id=second_response_id,
+                    )
+                )
+
+        def factory(_request: Request) -> Workflow:
+            first = Continue("child-a")
+            second = Finish("child-b")
+            child = (
+                WorkflowBuilder(name="nested-continuation", start_executor=first, output_from=[first, second])
+                .add_edge(first, second)
+                .build()
+            )
+            wrapper = WorkflowExecutor(child, id="nested", allow_direct_output=True)
+            return WorkflowBuilder(name="nested-continuation-host", start_executor=wrapper).build()
+
+        response, events = await _invoke(
+            _host(factory, parser=lambda _: WorkflowTurn(input="hello")), {}, call_id="nested-continuation"
+        )
+
+        assert response.status_code == 500
+        assert events[-1]["event"] == "error"
+        assert not any(event["event"] == "done" for event in events)
+
+    async def test_terminal_computer_use_pause_clears_foreground_continuation(self) -> None:
+        class PausedComputerClient(_ContextClient):
+            def _inner_get_response(
+                self,
+                *,
+                messages: Sequence[Message],
+                stream: bool,
+                options: Mapping[str, Any],
+                **kwargs: Any,
+            ) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+                self.round += 1
+                request = Content.from_computer_tool_call(
+                    id="computer-item",
+                    call_id="computer-call",
+                    actions=[{"type": "click", "x": 1, "y": 2}],
+                    pending_safety_checks=[{"id": "safety-check", "message": "Review before clicking."}],
+                )
+
+                async def updates() -> AsyncIterator[ChatResponseUpdate]:
+                    progress = ChatResponseUpdate(
+                        contents=[request],
+                        role="assistant",
+                        response_id="computer-response",
+                        continuation_token={"resume": "token"},
+                    )
+                    _set_operation_state(progress, "in_progress")
+                    yield progress
+                    terminal = ChatResponseUpdate(response_id="computer-response")
+                    _set_operation_state(terminal, "terminal")
+                    yield terminal
+
+                return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
+
+        def factory(_request: Request) -> Workflow:
+            agent = Agent(
+                client=PausedComputerClient([], []),
+                name="computer-agent",
+                default_options={"store": False},
+            )
+            return WorkflowBuilder(
+                name="computer-pause", start_executor=AgentExecutor(agent, id="computer")
+            ).build()
+
+        response, events = await _invoke(
+            _host(factory, parser=lambda _: WorkflowTurn(input="Use the computer")),
+            {},
+            call_id="computer-pause",
+        )
+
+        assert response.status_code == 200, events
+        assert any(event["event"] == "request_info" for event in events)
+        assert not any(event["event"] == "error" for event in events)
+        assert not any(event["event"] == "output" for event in events)
+
     async def test_token_free_full_response_clears_in_progress_continuation(self) -> None:
         class ProgressThenResponse(Executor):
             @handler
