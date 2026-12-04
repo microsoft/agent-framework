@@ -25,6 +25,7 @@ from azure.ai.agentserver.core import (
 from azure.ai.agentserver.invocations import InvocationAgentServerHost
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from typing_extensions import Sentinel
 
 from ._feature_usage import FeatureIndex
 from ._invocations_shared import (
@@ -57,7 +58,7 @@ from ._shared import (
 
 logger = logging.getLogger(__name__)
 
-_NO_TEXT_RUN = object()
+_NO_TEXT_RUN = Sentinel("_NO_TEXT_RUN")
 
 
 def _model_output_kind(content: Content) -> object:
