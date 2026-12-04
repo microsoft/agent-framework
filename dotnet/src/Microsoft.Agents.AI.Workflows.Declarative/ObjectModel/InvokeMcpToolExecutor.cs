@@ -108,6 +108,7 @@ internal sealed class InvokeMcpToolExecutor(
                 arguments,
                 headers,
                 connectionName,
+                conversationId,
                 autoSend,
                 cancellationToken).ConfigureAwait(false);
             return default;
@@ -176,7 +177,7 @@ internal sealed class InvokeMcpToolExecutor(
         if (snapshot.ConnectionName is not null && !snapshot.ConnectionNameValidated)
         {
             this.RemoveApprovalSnapshot(approvalResponse.RequestId);
-            await this.RequestApprovalAsync(context, snapshot.AutoSend, cancellationToken).ConfigureAwait(false);
+            await this.RequestApprovalAsync(context, snapshot, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -192,7 +193,7 @@ internal sealed class InvokeMcpToolExecutor(
             {
                 // Legacy checkpoints have no fingerprint, so obtain fresh consent instead of trusting their headers.
                 this.RemoveApprovalSnapshot(approvalResponse.RequestId);
-                await this.RequestApprovalAsync(context, snapshot.AutoSend, cancellationToken).ConfigureAwait(false);
+                await this.RequestApprovalAsync(context, snapshot, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -215,7 +216,7 @@ internal sealed class InvokeMcpToolExecutor(
             {
                 // Changed transport credentials invalidate the old consent, so request approval again.
                 this.RemoveApprovalSnapshot(approvalResponse.RequestId);
-                await this.RequestApprovalAsync(context, snapshot.AutoSend, cancellationToken).ConfigureAwait(false);
+                await this.RequestApprovalAsync(context, snapshot, cancellationToken).ConfigureAwait(false);
                 return;
             }
         }
@@ -242,13 +243,16 @@ internal sealed class InvokeMcpToolExecutor(
                 snapshot.Arguments,
                 headers,
                 snapshot.ConnectionName,
+                this.GetConversationId(snapshot),
                 snapshot.AutoSend ?? this.GetAutoSendValue(),
                 cancellationToken,
                 reapprovalNotice).ConfigureAwait(false);
             return;
         }
 
-        string? conversationId = this.GetConversationId();
+        // The current expression is still validated, but the result goes to the conversation resolved with the request.
+        string? currentConversationId = this.GetConversationId();
+        string? conversationId = snapshot.ConversationIdCaptured ? snapshot.ConversationId : currentConversationId;
         if (!string.Equals(snapshot.ToolName, ListToolsToolName, StringComparison.Ordinal))
         {
             ToolDefinitionSnapshot currentToolDefinition = await this.GetToolDefinitionSnapshotAsync(
@@ -276,6 +280,7 @@ internal sealed class InvokeMcpToolExecutor(
                     snapshot.Arguments,
                     headers,
                     snapshot.ConnectionName,
+                    conversationId,
                     snapshot.AutoSend ?? this.GetAutoSendValue(),
                     cancellationToken,
                     reapprovalNotice,
@@ -359,7 +364,7 @@ internal sealed class InvokeMcpToolExecutor(
         }
     }
 
-    private ValueTask RequestApprovalAsync(IWorkflowContext context, bool? autoSend, CancellationToken cancellationToken)
+    private ValueTask RequestApprovalAsync(IWorkflowContext context, ApprovalSnapshot previous, CancellationToken cancellationToken)
     {
         return this.RequestApprovalAsync(
             context,
@@ -369,7 +374,8 @@ internal sealed class InvokeMcpToolExecutor(
             this.GetArguments(),
             this.GetHeaders(),
             this.GetConnectionName(),
-            autoSend ?? this.GetAutoSendValue(),
+            this.GetConversationId(previous),
+            previous.AutoSend ?? this.GetAutoSendValue(),
             cancellationToken);
     }
 
@@ -381,6 +387,7 @@ internal sealed class InvokeMcpToolExecutor(
         Dictionary<string, object?>? arguments,
         Dictionary<string, string>? headers,
         string? connectionName,
+        string? conversationId,
         bool autoSend,
         CancellationToken cancellationToken,
         string? reapprovalNotice = null,
@@ -400,6 +407,8 @@ internal sealed class InvokeMcpToolExecutor(
             HeaderFingerprintKeyId = requiresHeaderFingerprint ? this._approvalFingerprinter.ComputeHeaderFingerprint(this.Id, requestId, headers: null, keyIdentifier: true) : null,
             HeaderFingerprint = requiresHeaderFingerprint ? this._approvalFingerprinter.ComputeHeaderFingerprint(this.Id, requestId, headers, keyIdentifier: false) : null,
             AutoSend = autoSend,
+            ConversationId = conversationId,
+            ConversationIdCaptured = true,
             ToolDefinitionFingerprint = toolDefinitionFingerprint,
             ToolDefinitionJson = toolDefinitionJson,
             IsDiscoveryApproval = isDiscoveryApproval,
@@ -653,6 +662,10 @@ internal sealed class InvokeMcpToolExecutor(
         return value.Length == 0 ? null : value;
     }
 
+    // Snapshots from older checkpoints did not record the conversation, so fall back to the current value for those.
+    private string? GetConversationId(ApprovalSnapshot snapshot) =>
+        snapshot.ConversationIdCaptured ? snapshot.ConversationId : this.GetConversationId();
+
     private bool GetRequireApproval()
     {
         if (this.Model.RequireApproval is null)
@@ -752,6 +765,10 @@ internal sealed class InvokeMcpToolExecutor(
         string? ConnectionName)
     {
         public bool? AutoSend { get; init; }
+
+        public string? ConversationId { get; init; }
+
+        public bool ConversationIdCaptured { get; init; }
 
         public bool ConnectionNameValidated { get; init; }
 
