@@ -2825,11 +2825,11 @@ class TestAgentExecutorExternalLoop:
         from agent_framework.exceptions import AgentInvalidRequestException
 
         from agent_framework_declarative._workflows._executors_agents import (
-            EXTERNAL_LOOP_STATE_KEY,
             AgentExternalInputRequest,
             AgentExternalInputResponse,
             ExternalLoopState,
             InvokeAzureAgentExecutor,
+            _external_loop_state_key,
         )
 
         # Set up loop state with always true condition (literal)
@@ -2843,7 +2843,7 @@ class TestAgentExecutorExternalLoop:
             auto_send=True,
             messages_path="Conversation.messages",
         )
-        mock_state._data[EXTERNAL_LOOP_STATE_KEY] = loop_state
+        mock_state._data[_external_loop_state_key("req-1")] = loop_state
 
         # Initialize declarative state with simple value
         state = DeclarativeWorkflowState(mock_state)
@@ -2864,6 +2864,112 @@ class TestAgentExecutorExternalLoop:
 
         assert "NonExistentAgent" in str(exc_info.value)
         assert "not found during loop resumption" in str(exc_info.value)
+
+    @pytest.mark.parametrize("resume_order", [("A", "B"), ("B", "A")])
+    async def test_concurrent_external_loops_resume_own_continuation(
+        self, mock_context: MagicMock, mock_state: MagicMock, resume_order: tuple[str, str]
+    ) -> None:
+        """Each pending external loop resumes only the continuation of its own request."""
+        from agent_framework_declarative._workflows._executors_agents import (
+            AgentExternalInputResponse,
+            InvokeAzureAgentExecutor,
+        )
+
+        state = DeclarativeWorkflowState(mock_state)
+        state.initialize()
+
+        agents = {name: MagicMock(run=AsyncMock(return_value=f"{name}-out")) for name in ("A", "B")}
+        executors = {
+            name: InvokeAzureAgentExecutor(
+                {
+                    "kind": "InvokeAzureAgent",
+                    "agent": name,
+                    "conversationId": f"conv-{name}",
+                    "input": {"externalLoop": {"when": "true"}},
+                },
+                id=f"executor-{name}",
+                agents=agents,
+            )
+            for name in ("A", "B")
+        }
+
+        requests = {}
+        for name in ("A", "B"):
+            await executors[name].handle_action(ActionTrigger(), mock_context)
+            requests[name] = mock_context.request_info.call_args[0][0]
+        assert requests["A"].request_id != requests["B"].request_id
+
+        for name in resume_order:
+            mock_context.yield_output.reset_mock()
+            mock_context.request_info.reset_mock()
+
+            await executors[name].handle_external_input_response(
+                requests[name], AgentExternalInputResponse(user_input=f"reply-{name}"), mock_context
+            )
+
+            other = "B" if name == "A" else "A"
+            assert agents[name].run.await_count == 2
+            mock_context.yield_output.assert_awaited_once_with(f"{name}-out")
+            texts = [m.text for m in state.get(f"System.conversations.conv-{name}.messages")]
+            assert f"reply-{name}" in texts
+            assert f"reply-{name}" not in [m.text for m in state.get(f"System.conversations.conv-{other}.messages")]
+            next_request = mock_context.request_info.call_args[0][0]
+            assert next_request.agent_name == name
+            assert next_request.request_id != requests[name].request_id
+            requests[name] = next_request
+
+        assert agents["A"].run.await_count == 2
+        assert agents["B"].run.await_count == 2
+        pending_keys = {key for key in mock_state._data if key.startswith("_external_loop_state")}
+        assert pending_keys == {f"_external_loop_state:{requests[name].request_id}" for name in ("A", "B")}
+
+    @_requires_powerfx
+    async def test_external_loop_exit_cleans_up_only_own_continuation(
+        self, mock_context: MagicMock, mock_state: MagicMock
+    ) -> None:
+        """Exiting one external loop keeps another pending loop resumable."""
+        from agent_framework_declarative._workflows._executors_agents import (
+            AgentExternalInputResponse,
+            InvokeAzureAgentExecutor,
+        )
+
+        state = DeclarativeWorkflowState(mock_state)
+        state.initialize()
+        state.set("Local.keepGoing", True)
+
+        agents = {name: MagicMock(run=AsyncMock(return_value=f"{name}-out")) for name in ("A", "B")}
+        executors = {
+            name: InvokeAzureAgentExecutor(
+                {
+                    "kind": "InvokeAzureAgent",
+                    "agent": name,
+                    "input": {"externalLoop": {"when": "=Local.keepGoing"}},
+                },
+                id=f"executor-{name}",
+                agents=agents,
+            )
+            for name in ("A", "B")
+        }
+
+        requests = {}
+        for name in ("A", "B"):
+            await executors[name].handle_action(ActionTrigger(), mock_context)
+            requests[name] = mock_context.request_info.call_args[0][0]
+
+        state.set("Local.keepGoing", False)
+        await executors["A"].handle_external_input_response(
+            requests["A"], AgentExternalInputResponse(user_input="done"), mock_context
+        )
+        assert agents["A"].run.await_count == 1
+
+        state.set("Local.keepGoing", True)
+        mock_context.request_info.reset_mock()
+        await executors["B"].handle_external_input_response(
+            requests["B"], AgentExternalInputResponse(user_input="reply-B"), mock_context
+        )
+
+        assert agents["B"].run.await_count == 2
+        assert mock_context.request_info.call_args[0][0].agent_name == "B"
 
 
 class TestBuilderValidation:

@@ -12,7 +12,6 @@ Aligned with .NET's InvokeAzureAgentExecutor behavior including:
 - AutoSend behavior control
 """
 
-import contextlib
 import json
 import logging
 import uuid
@@ -373,8 +372,13 @@ def _validate_conversation_history(messages: list[Message], agent_name: str) -> 
 # Keys for agent-related state
 AGENT_REGISTRY_KEY = "_agent_registry"
 TOOL_REGISTRY_KEY = "_tool_registry"
-# Key to store external loop state for resumption
+# Prefix for per-request external loop state used for resumption
 EXTERNAL_LOOP_STATE_KEY = "_external_loop_state"
+
+
+def _external_loop_state_key(request_id: str) -> str:
+    """Return the state key holding the continuation for one pending external input request."""
+    return f"{EXTERNAL_LOOP_STATE_KEY}:{request_id}"
 
 
 @dataclass
@@ -469,8 +473,8 @@ class AgentExternalInputResponse:
 class ExternalLoopState:
     """State saved for external loop resumption.
 
-    Stored in workflow state to allow the response_handler to
-    continue the loop with the same configuration.
+    Stored in workflow state under a key derived from the pending request's ID so
+    that the response_handler continues only the loop that issued that request.
     """
 
     agent_name: str
@@ -1006,7 +1010,6 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
                     messages_path=messages_path,
                     max_iterations=max_iterations,
                 )
-                ctx.state.set(EXTERNAL_LOOP_STATE_KEY, loop_state)
 
                 # Emit request for external input - workflow will yield here
                 request = AgentExternalInputRequest(
@@ -1017,6 +1020,7 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
                     messages=all_messages,
                     function_calls=tool_calls,
                 )
+                ctx.state.set(_external_loop_state_key(request.request_id), loop_state)
                 logger.info(f"InvokeAzureAgent: yielding for external input (iteration {iteration})")
                 await ctx.request_info(request, AgentExternalInputResponse)
                 # Return without sending ActionComplete - workflow yields
@@ -1043,12 +1047,14 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
         )
         state = self._get_state(ctx.state)
 
-        # Retrieve saved loop state
-        loop_state: ExternalLoopState | None = ctx.state.get(EXTERNAL_LOOP_STATE_KEY)
+        # Retrieve the loop state saved for this specific request
+        loop_state_key = _external_loop_state_key(original_request.request_id)
+        loop_state: ExternalLoopState | None = ctx.state.get(loop_state_key)
         if loop_state is None:
             logger.error("InvokeAzureAgent: external loop state not found, cannot resume")
             await ctx.send_message(ActionComplete())
             return
+        ctx.state.delete(loop_state_key)
 
         agent_name = loop_state.agent_name
         iteration = loop_state.iteration
@@ -1081,9 +1087,7 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
         )
 
         if not should_continue:
-            # User input caused loop to exit - clean up and complete
-            with contextlib.suppress(KeyError):
-                ctx.state.delete(EXTERNAL_LOOP_STATE_KEY)
+            # User input caused loop to exit - complete
             await ctx.send_message(ActionComplete())
             return
 
@@ -1141,8 +1145,6 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
                 "InvokeAzureAgent: external loop exited due to condition=false "
                 "(sending ActionComplete to continue workflow)"
             )
-            with contextlib.suppress(KeyError):
-                ctx.state.delete(EXTERNAL_LOOP_STATE_KEY)
             await ctx.send_message(ActionComplete())
             return
 
@@ -1150,7 +1152,6 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
         if iteration < max_iterations:
             # Update loop state for next iteration
             loop_state.iteration = iteration + 1
-            ctx.state.set(EXTERNAL_LOOP_STATE_KEY, loop_state)
 
             # Emit another request for external input
             request = AgentExternalInputRequest(
@@ -1161,15 +1162,12 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
                 messages=all_messages,
                 function_calls=tool_calls,
             )
+            ctx.state.set(_external_loop_state_key(request.request_id), loop_state)
             logger.info(f"InvokeAzureAgent: yielding for external input (iteration {iteration})")
             await ctx.request_info(request, AgentExternalInputResponse)
             return
 
         logger.warning(f"InvokeAzureAgent: external loop exceeded max iterations ({max_iterations})")
-
-        # Loop complete - clean up and send completion
-        with contextlib.suppress(KeyError):
-            ctx.state.delete(EXTERNAL_LOOP_STATE_KEY)
 
         await ctx.send_message(ActionComplete())
 
