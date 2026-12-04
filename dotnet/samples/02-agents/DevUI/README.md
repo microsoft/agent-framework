@@ -36,7 +36,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddChatClient(chatClient);
 
 // Register your agents
-builder.AddAIAgent("my-agent", "You are a helpful assistant.");
+builder.AddChatClientAgent("my-agent", "You are a helpful assistant.");
 
 // Register services for OpenAI responses and conversations (also required for DevUI)
 builder.Services.AddOpenAIResponses();

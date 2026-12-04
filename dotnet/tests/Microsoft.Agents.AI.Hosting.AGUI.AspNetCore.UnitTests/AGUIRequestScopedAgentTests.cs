@@ -68,11 +68,11 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task MapAGUIServer_WithHostedAgentBuilder_ResolvesTransientAgentPerRequestAsync()
+    public async Task MapAGUIServer_WithAgentHostBuilder_ResolvesTransientAgentPerRequestAsync()
     {
         // Arrange
         int createdAgents = 0;
-        IHostedAgentBuilder? agentBuilder = null;
+        IAgentHostBuilder? agentBuilder = null;
         await this.StartAsync(
             services =>
             {
@@ -98,11 +98,11 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task MapAGUIServer_WithSingletonHostedAgentBuilder_ResolvesAgentOnceAtMapTimeAsync()
+    public async Task MapAGUIServer_WithSingletonAgentHostBuilder_ReusesAgentAcrossRequestsAsync()
     {
         // Arrange
         int createdAgents = 0;
-        IHostedAgentBuilder? agentBuilder = null;
+        IAgentHostBuilder? agentBuilder = null;
         await this.StartAsync(
             services =>
             {
@@ -115,11 +115,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
                     })
                     .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
             },
-            app =>
-            {
-                app.MapAGUIServer(agentBuilder!, "/ag-ui");
-                Assert.Equal(1, createdAgents);
-            });
+            app => app.MapAGUIServer(agentBuilder!, "/ag-ui"));
 
         // Act
         await this.PostRunAsync("/ag-ui", "thread-1");
@@ -163,7 +159,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
             services =>
             {
                 services.AddHttpContextAccessor();
-                services.AddScoped<AgentIsolationKeyProvider, HeaderIsolationKeyProvider>();
+                services.AddScoped<IsolationKeyProvider, HeaderIsolationKeyProvider>();
                 services.AddKeyedSingleton<AgentSessionStore>("assistant", new InMemoryAgentSessionStore());
             },
             app => app.MapAGUIServer("/ag-ui", agent));
@@ -402,7 +398,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
     }
 
     [SuppressMessage("Performance", "CA1812:Avoid uninstantiated internal classes", Justification = "Instantiated via dependency injection")]
-    private sealed class HeaderIsolationKeyProvider(IHttpContextAccessor httpContextAccessor) : AgentIsolationKeyProvider
+    private sealed class HeaderIsolationKeyProvider(IHttpContextAccessor httpContextAccessor) : IsolationKeyProvider
     {
         public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default) =>
             new(httpContextAccessor.HttpContext?.Request.Headers[IsolationKeyHeader].ToString() is { Length: > 0 } key ? key : null);

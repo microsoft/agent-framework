@@ -201,7 +201,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient chatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", chatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         agentBuilder.AddA2AServer();
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
@@ -241,7 +241,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
 
         // Act & Assert
         ArgumentNullException exception = Assert.Throws<ArgumentNullException>(() =>
@@ -260,10 +260,10 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
-        IHostedAgentBuilder agentBuilder = null!;
+        IAgentHostBuilder agentBuilder = null!;
 
         // Act & Assert
         ArgumentNullException exception = Assert.Throws<ArgumentNullException>(() =>
@@ -282,7 +282,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         agentBuilder.AddA2AServer();
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
@@ -312,7 +312,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         builder.Services.AddA2AServer("agent");
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
@@ -323,7 +323,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that MapA2AJsonRpc with IHostedAgentBuilder correctly maps the agent.
+    /// Verifies that MapA2AJsonRpc with IAgentHostBuilder correctly maps the agent.
     /// </summary>
     [Fact]
     public void MapA2AJsonRpc_WithAgentBuilder_DefaultConfiguration_Succeeds()
@@ -332,7 +332,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         agentBuilder.AddA2AServer();
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
@@ -352,7 +352,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         builder.Services.AddA2AServer("agent");
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
@@ -372,7 +372,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         agentBuilder.AddA2AServer();
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
@@ -394,8 +394,8 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agent1Builder = builder.AddAIAgent("agent1", "Instructions1", chatClientServiceKey: "chat-client");
-        IHostedAgentBuilder agent2Builder = builder.AddAIAgent("agent2", "Instructions2", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agent1Builder = builder.AddChatClientAgent("agent1", "Instructions1", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agent2Builder = builder.AddChatClientAgent("agent2", "Instructions2", chatClientServiceKey: "chat-client");
         agent1Builder.AddA2AServer();
         agent2Builder.AddA2AServer();
         builder.Services.AddLogging();
@@ -417,7 +417,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         agentBuilder.AddA2AServer();
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
@@ -437,7 +437,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         agentBuilder.AddA2AServer(options => options.ServerOptions = new A2AServerOptions { SupportsStreaming = false });
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
@@ -525,7 +525,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         agentBuilder.AddA2AServer();
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
@@ -545,7 +545,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         agentBuilder.AddA2AServer();
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
@@ -604,13 +604,13 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that AddA2AServer on IHostedAgentBuilder throws ArgumentNullException for null builder.
+    /// Verifies that AddA2AServer on IAgentHostBuilder throws ArgumentNullException for null builder.
     /// </summary>
     [Fact]
     public void AddA2AServer_NullAgentBuilder_ThrowsArgumentNullException()
     {
         // Arrange
-        IHostedAgentBuilder agentBuilder = null!;
+        IAgentHostBuilder agentBuilder = null!;
 
         // Act & Assert
         ArgumentNullException exception = Assert.Throws<ArgumentNullException>(() =>
@@ -748,7 +748,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
 
@@ -771,7 +771,7 @@ public sealed class A2AEndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new DummyChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         builder.Services.AddLogging();
         using WebApplication app = builder.Build();
 

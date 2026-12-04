@@ -18,7 +18,7 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI;
 /// </remarks>
 internal sealed class IsolationKeyResolver
 {
-    private readonly AgentIsolationKeyProvider? _keyProvider;
+    private readonly IsolationKeyProvider? _keyProvider;
     private readonly bool _strict;
 
     /// <summary>
@@ -26,7 +26,7 @@ internal sealed class IsolationKeyResolver
     /// </summary>
     /// <param name="keyProvider">The provider used to resolve the isolation key, or <see langword="null"/> when isolation is not configured.</param>
     /// <param name="strict">When <see langword="true"/>, an <see cref="InvalidOperationException"/> is thrown if the key cannot be determined.</param>
-    public IsolationKeyResolver(AgentIsolationKeyProvider? keyProvider, bool strict)
+    public IsolationKeyResolver(IsolationKeyProvider? keyProvider, bool strict)
     {
         this._keyProvider = keyProvider;
         this._strict = strict;
@@ -47,7 +47,7 @@ internal sealed class IsolationKeyResolver
         if (this._strict && key is null)
         {
             throw new InvalidOperationException(
-                "Agent isolation key is required but was not provided by the configured AgentIsolationKeyProvider. " +
+                "Agent isolation key is required but was not provided by the configured IsolationKeyProvider. " +
                 "Ensure the endpoints require an authenticated caller (for example by calling RequireAuthorization()) " +
                 "and that the configured claim type is present on that caller.");
         }

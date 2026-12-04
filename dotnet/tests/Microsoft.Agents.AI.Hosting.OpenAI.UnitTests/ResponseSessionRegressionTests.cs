@@ -126,7 +126,7 @@ public sealed class ResponseSessionRegressionTests
     {
         // Arrange
         WebApplicationBuilder builder = CreateBuilder(validateScopes: true);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent(
+        IAgentHostBuilder agentBuilder = builder.AddAIAgent(
             AgentName,
             (_, name) => new ChatClientAgent(new TestHelpers.SimpleMockChatClient(), name: name),
             ServiceLifetime.Scoped);
