@@ -61,6 +61,7 @@ from agent_framework import (
     WorkflowInvocationKwargs,
     WorkflowRunState,
 )
+from agent_framework._types import _get_operation_state  # pyright: ignore[reportPrivateUsage]
 from agent_framework._workflows._agent_executor import (
     _validate_computer_tool_result,  # pyright: ignore[reportPrivateUsage]
 )
@@ -2313,12 +2314,25 @@ class HostedWorkflowRun:
                 function_invocation_kwargs if function_invocation_kwargs is not None else self._function_kwargs
             ),
         )
+        unfinished_executors: set[str | None] = set()
         try:
             async for event in stream:
                 data = event.data
-                if (
-                    isinstance(data, (AgentResponse, AgentResponseUpdate, ChatResponse, ChatResponseUpdate))
-                    and data.continuation_token is not None
+                if isinstance(data, (AgentResponseUpdate, ChatResponseUpdate)):
+                    # Foreground providers also emit resumable progress; only the final state is authoritative.
+                    operation_state = _get_operation_state(data)
+                    if operation_state == "terminal" or (operation_state is None and data.continuation_token is None):
+                        unfinished_executors.discard(event.executor_id)
+                    elif data.continuation_token is not None:
+                        if operation_state is None:
+                            raise RuntimeError(
+                                "Native workflows cannot checkpoint unfinished provider background output."
+                            )
+                        unfinished_executors.add(event.executor_id)
+                elif isinstance(data, (AgentResponse, ChatResponse)) and data.continuation_token is not None:
+                    raise RuntimeError("Native workflows cannot checkpoint unfinished provider background output.")
+                if (event.type == "executor_completed" and event.executor_id in unfinished_executors) or (
+                    event.type == "superstep_completed" and unfinished_executors
                 ):
                     raise RuntimeError("Native workflows cannot checkpoint unfinished provider background output.")
                 if event.type == "superstep_completed":
@@ -2326,6 +2340,8 @@ class HostedWorkflowRun:
                 if event.type == "request_info" and not self.stored:
                     raise ValueError("Approval and user-input continuation requires store=true.")
                 yield event
+            if unfinished_executors:
+                raise RuntimeError("Native workflows cannot checkpoint unfinished provider background output.")
             result = await stream.get_final_response()
             if result.get_final_state() not in (WorkflowRunState.IDLE, WorkflowRunState.IDLE_WITH_PENDING_REQUESTS):
                 raise RuntimeError("The workflow did not finalize successfully.")

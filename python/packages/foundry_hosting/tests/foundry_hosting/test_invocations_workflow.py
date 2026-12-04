@@ -43,6 +43,7 @@ from agent_framework import (
     response_handler,
     tool,
 )
+from agent_framework._types import _set_operation_state
 from azure.ai.agentserver.core import (
     FoundryAgentRequestContext,
     get_request_context,
@@ -67,6 +68,10 @@ from agent_framework_foundry_hosting._invocations_shared import (
     _WorkflowOutputError,
 )
 from agent_framework_foundry_hosting._shared import FoundryCheckpointStore, FoundryWorkflowBindingStore, WorkflowHead
+
+from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    continuation_workflow,
+)
 
 
 @dataclass(frozen=True)
@@ -1046,6 +1051,52 @@ class TestNativeWorkflowConcurrency:
 
 
 class TestNativeWorkflowAgentExecutors:
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("restart", [False, True])
+    @pytest.mark.parametrize("bare_raw", [False, True])
+    async def test_hitl_foreground_provider_progress_completes_and_persists(
+        self, stream: bool, restart: bool, bare_raw: bool
+    ) -> None:
+        calls: list[dict[str, Any]] = []
+
+        def create(request: Request) -> Workflow:
+            return continuation_workflow(calls, bare_raw=bare_raw)
+
+        async def parse(request: Request) -> WorkflowTurn[Any]:
+            payload = await request.json()
+            return WorkflowTurn(
+                input=payload.get("input"),
+                responses=payload.get("responses"),
+                stream=payload.get("stream", False),
+            )
+
+        server = _host(create, parser=parse)
+        response, events = await _invoke(server, {"input": "review"}, call_id="pause")
+        assert response.status_code == 200
+        request_ids = [event["request_id"] for event in events if event["event"] == "request_info"]
+        assert len(set(request_ids)) == 2
+        assert not calls
+        if restart:
+            server = _host(create, parser=parse)
+        payload = {
+            "responses": dict(zip(request_ids, ("approved", "confirmed"))),
+            "stream": stream,
+        }
+        response, events = await _invoke(server, payload, call_id="complete")
+        assert response.status_code == 200
+        assert not [event for event in events if event["event"] in ("error", "request_info")]
+        assert any("APPROVED" in json.dumps(event) for event in events)
+        if stream:
+            assert events[-1]["event"] == "done"
+        assert len(calls) == 1
+        assert "continuation_token" not in json.dumps(events)
+        _, replayed = await _invoke(_host(create, parser=parse), payload, call_id="complete")
+        assert replayed == events
+        assert len(calls) == 1
+        _, stale = await _invoke(server, payload, call_id="stale")
+        assert [event["event"] for event in stale] == ["error"]
+        assert len(calls) == 1
+
     async def test_registry_backed_agent_resources_are_owned_and_reuse_is_rejected(self) -> None:
         resources: list[tuple[str, str | None]] = []
 
@@ -1117,17 +1168,25 @@ class TestNativeWorkflowAgentExecutors:
 
     @pytest.mark.parametrize("bare_raw", [False, True])
     @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("progress", [False, True])
     async def test_unfinished_provider_tokens_are_not_published_or_committed(
-        self, bare_raw: bool, stream: bool
+        self, bare_raw: bool, stream: bool, progress: bool
     ) -> None:
         class BackgroundClient(_ContextClient):
             def _inner_get_response(
                 self, *, messages: Sequence[Message], stream: bool, options: Mapping[str, Any], **kwargs: Any
             ) -> Any:
                 async def updates() -> AsyncIterator[ChatResponseUpdate]:
-                    yield ChatResponseUpdate(
+                    update = ChatResponseUpdate(
                         role="assistant", contents=[Content.from_text("unfinished")], continuation_token={}
                     )
+                    if progress:
+                        _set_operation_state(update, "in_progress")
+                    yield update
+                    if progress:
+                        tokenless = ChatResponseUpdate(role="assistant")
+                        _set_operation_state(tokenless, "in_progress")
+                        yield tokenless
 
                 async def complete() -> ChatResponse:
                     return ChatResponse(messages=[Message("assistant", ["unfinished"])], continuation_token={})
@@ -1140,12 +1199,18 @@ class TestNativeWorkflowAgentExecutors:
             agent = agent_type(client=BackgroundClient([], []), default_options=options)
             return WorkflowBuilder(name="background", start_executor=AgentExecutor(agent, id="responder")).build()
 
-        response, events = await _invoke(
-            _host(factory, parser=lambda _: WorkflowTurn(input="hello", stream=stream)), {}
-        )
+        server = _host(factory, parser=lambda _: WorkflowTurn(input="hello", stream=stream))
+        response, events = await _invoke(server, {}, call_id="unfinished")
         assert response.status_code == (200 if stream else 500)
-        assert [event["event"] for event in events] == ["error"]
+        assert events[-1]["event"] == "error"
+        assert not any(event["event"] == "done" for event in events)
+        if not progress:
+            assert [event["event"] for event in events] == ["error"]
         assert "continuation_token" not in json.dumps(events)
+        record, _ = await FoundryWorkflowBindingStore(FoundryRequestScope("session", None, None, False)).get_response(
+            "unfinished"
+        )
+        assert record is not None and record.status == "blocked"
 
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("bare_raw", [False, True])
