@@ -147,7 +147,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that when an AgentIsolationKeyProvider is registered, task operations
+    /// Verifies that when an IsolationKeyProvider is registered, task operations
     /// use scoped identifiers (DI wiring test).
     /// </summary>
     [Fact]
@@ -168,7 +168,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
             .ReturnsAsync(new AgentTask { Id = TaskId, ContextId = $"{IsolationKey}::ctx-1", Status = new global::A2A.TaskStatus { State = TaskState.Completed } });
         services.AddKeyedSingleton(AgentName, mockTaskStore.Object);
 
-        var mockKeyProvider = new Mock<AgentIsolationKeyProvider>();
+        var mockKeyProvider = new Mock<IsolationKeyProvider>();
         mockKeyProvider
             .Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(IsolationKey);
@@ -206,7 +206,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
             .Setup(s => s.GetTaskAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new AgentTask { Id = TaskId, ContextId = $"{IsolationKey}::ctx-1", Status = new global::A2A.TaskStatus { State = TaskState.Completed } });
 
-        var mockKeyProvider = new Mock<AgentIsolationKeyProvider>();
+        var mockKeyProvider = new Mock<IsolationKeyProvider>();
         mockKeyProvider
             .Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(IsolationKey);

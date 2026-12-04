@@ -193,7 +193,7 @@ parsing a structured payload into a typed record), without coupling the holder t
 - Authorize and bind the candidate id to the authenticated principal/tenant before using it as an
   `AgentSessionStore` key or a workflow checkpoint session id.
 - Multi-user hosts must add a trusted identity partition, for example the caller key from
-  `AgentIsolationKeyProvider`, added with `AgentSessionStoreKey.WithPartition(...)`.
+  `IsolationKeyProvider`, added with `AgentSessionStoreKey.WithPartition(...)`.
 - Persist session/checkpoint state only after the run or stream has completed.
 
 ## E2E Code Samples

@@ -34,7 +34,7 @@ namespace Microsoft.Agents.AI.Hosting;
 /// </para>
 /// <para>
 /// <strong>Multi-user warning.</strong> Multi-user hosts must add a trusted caller partition to every key.
-/// Hosting endpoints add the key from the registered <see cref="AgentIsolationKeyProvider"/> (typically
+/// Hosting endpoints add the key from the registered <see cref="IsolationKeyProvider"/> (typically
 /// registered by calling <c>UseClaimsBasedAgentIsolation(...)</c> from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>).
 /// Keys without such a partition are shared by every caller, which is only appropriate for single-user
 /// applications and local development.

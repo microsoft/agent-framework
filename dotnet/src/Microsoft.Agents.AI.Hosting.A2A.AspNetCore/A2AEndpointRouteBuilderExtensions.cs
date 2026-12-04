@@ -72,7 +72,7 @@ public static class A2AEndpointRouteBuilderExtensions
     /// This method does not require authorization automatically. Configure authentication and enforce
     /// endpoint authorization, for example with <c>RequireAuthorization()</c> on the returned builder.
     /// The default server rejects task operations and requires no task store registration.
-    /// Multi-user hosts need an <see cref="AgentIsolationKeyProvider"/> to isolate retained sessions
+    /// Multi-user hosts need an <see cref="IsolationKeyProvider"/> to isolate retained sessions
     /// and any tasks produced by a custom handler. For claims-based isolation, register
     /// <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c> from
     /// <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>, using a claim that uniquely identifies the caller.
