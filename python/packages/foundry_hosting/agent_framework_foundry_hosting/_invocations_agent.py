@@ -67,29 +67,51 @@ def _model_output_kind(content: Content) -> object:
     return None
 
 
-def _normalize_text_snapshot(contents: Sequence[Content]) -> tuple[str, list[str] | None, object]:
-    runs: list[list[str]] = []
+def _text_content_runs(contents: Sequence[Content]) -> list[tuple[object, list[Content] | None]]:
+    runs: list[tuple[object, list[Content] | None]] = []
     active_kind: object = _NO_TEXT_RUN
-    active_run: list[str] | None = None
+    active_run: list[Content] | None = None
     for content in contents:
         if content.type == "usage":
             continue
         if content.type != "text":
             active_kind = _NO_TEXT_RUN
             active_run = None
+            runs.append((_NO_TEXT_RUN, None))
             continue
 
         output_kind = _model_output_kind(content)
         if active_run is None or output_kind != active_kind:
             active_kind = output_kind
             active_run = []
-            runs.append(active_run)
-        if content.merge_mode == "replace":
-            active_run[:] = [content.text or ""]
-        elif content.text is not None:
-            active_run.append(content.text)
+            runs.append((output_kind, active_run))
+        active_run.append(content)
+    return runs
 
-    return "".join("".join(run) for run in runs), active_run, active_kind
+
+def _normalize_text_run(contents: Sequence[Content]) -> str:
+    parts: list[str] = []
+    for content in contents:
+        if content.merge_mode == "replace":
+            parts[:] = [content.text or ""]
+        elif content.text is not None:
+            parts.append(content.text)
+    return "".join(parts)
+
+
+def _normalize_text_snapshot(contents: Sequence[Content]) -> tuple[str, str | None, object]:
+    snapshot_parts: list[str] = []
+    active_run: str | None = None
+    active_kind: object = _NO_TEXT_RUN
+    for output_kind, run in _text_content_runs(contents):
+        if run is None:
+            active_run = None
+            active_kind = _NO_TEXT_RUN
+            continue
+        active_run = _normalize_text_run(run)
+        active_kind = output_kind
+        snapshot_parts.append(active_run)
+    return "".join(snapshot_parts), active_run, active_kind
 
 
 def _validate_invocations_agent_defaults(agent: SupportsAgentRun) -> None:
@@ -427,21 +449,16 @@ class InvocationsHostServer(InvocationAgentServerHost):
                                             text_run_kind = snapshot_run_kind
                                     else:
                                         delta_parts: list[str] = []
-                                        for content in update.contents:
-                                            if content.type == "usage":
-                                                continue
-                                            if content.type != "text":
+                                        for output_kind, run in _text_content_runs(update.contents):
+                                            if run is None:
                                                 text_run.clear()
                                                 text_run_kind = _NO_TEXT_RUN
                                                 continue
-                                            if content.text is None and content.merge_mode != "replace":
-                                                continue
-                                            output_kind = _model_output_kind(content)
                                             if text_run_kind is _NO_TEXT_RUN or output_kind != text_run_kind:
                                                 text_run.clear()
                                                 text_run_kind = output_kind
-                                            text = content.text or ""
-                                            if content.merge_mode == "replace":
+                                            if any(content.merge_mode == "replace" for content in run):
+                                                text = _normalize_text_run(run)
                                                 previous = "".join(text_run)
                                                 if not text.startswith(previous):
                                                     raise RuntimeError(
@@ -450,12 +467,16 @@ class InvocationsHostServer(InvocationAgentServerHost):
                                                     )
                                                 delta = text[len(previous) :]
                                                 text_run[:] = [text]
+                                                if delta:
+                                                    delta_parts.append(delta)
+                                                    message_text.append(delta)
                                             else:
-                                                delta = text
-                                                text_run.append(text)
-                                            if delta:
-                                                delta_parts.append(delta)
-                                                message_text.append(delta)
+                                                for content in run:
+                                                    if content.text is None:
+                                                        continue
+                                                    delta_parts.append(content.text)
+                                                    message_text.append(content.text)
+                                                    text_run.append(content.text)
                                         delta = "".join(delta_parts)
                                     if not delta:
                                         continue

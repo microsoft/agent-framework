@@ -2282,6 +2282,29 @@ class TestHandleInvoke:
             ("done", {"session_id": "sess-1"}),
         ]
 
+    async def test_streaming_content_replacement_normalizes_multipart_run(self) -> None:
+        agent = _FakeAgent(
+            stream_updates=[
+                AgentResponseUpdate(contents=[Content.from_text("Hello")]),
+                AgentResponseUpdate(contents=[Content.from_text(" world")]),
+                AgentResponseUpdate(
+                    contents=[
+                        Content.from_text("Hello", merge_mode="replace"),
+                        Content.from_text(" world"),
+                    ]
+                ),
+            ]
+        )
+        server = InvocationsHostServer(agent)
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        assert _parse_sse_events(await _collect_stream(response)) == [
+            ("delta", {"text": "Hello"}),
+            ("delta", {"text": " world"}),
+            ("done", {"session_id": "sess-1"}),
+        ]
+
     async def test_streaming_message_replacement_is_idempotent_without_content_replace(self) -> None:
         agent = _FakeAgent(
             stream_updates=[
