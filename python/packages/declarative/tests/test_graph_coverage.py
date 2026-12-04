@@ -2975,8 +2975,9 @@ class TestAgentExecutorExternalLoop:
     async def test_legacy_loop_state_is_never_resumed(
         self, mock_context: MagicMock, mock_state: MagicMock, legacy_owner: str
     ) -> None:
-        """Request-agnostic state from older versions cannot be tied to a request, so it is never resumed."""
-        from agent_framework_declarative._workflows import ActionComplete
+        """Request-agnostic state from older versions cannot be tied to a request, so resuming fails."""
+        from agent_framework.exceptions import AgentInvalidRequestException
+
         from agent_framework_declarative._workflows._executors_agents import (
             EXTERNAL_LOOP_STATE_KEY,
             AgentExternalInputRequest,
@@ -3011,14 +3012,15 @@ class TestAgentExecutorExternalLoop:
         )
         request = AgentExternalInputRequest(request_id="req-A", agent_name="A", agent_response="", iteration=0)
 
-        await executor.handle_external_input_response(
-            request, AgentExternalInputResponse(user_input="reply-A"), mock_context
-        )
+        with pytest.raises(AgentInvalidRequestException, match="saved by an older version"):
+            await executor.handle_external_input_response(
+                request, AgentExternalInputResponse(user_input="reply-A"), mock_context
+            )
 
         agents["A"].run.assert_not_awaited()
         agents["B"].run.assert_not_awaited()
         mock_context.request_info.assert_not_called()
-        assert isinstance(mock_context.send_message.call_args[0][0], ActionComplete)
+        mock_context.send_message.assert_not_called()
         assert mock_state._data[EXTERNAL_LOOP_STATE_KEY] is legacy_state
 
 

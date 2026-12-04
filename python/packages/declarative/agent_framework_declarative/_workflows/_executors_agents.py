@@ -373,7 +373,7 @@ def _validate_conversation_history(messages: list[Message], agent_name: str) -> 
 AGENT_REGISTRY_KEY = "_agent_registry"
 TOOL_REGISTRY_KEY = "_tool_registry"
 # Prefix for per-request external loop state used for resumption. Older versions stored a single
-# continuation under this exact key, which is never resumed because it has no request association.
+# continuation under this exact key; it has no request association, so resuming from it fails.
 EXTERNAL_LOOP_STATE_KEY = "_external_loop_state"
 
 
@@ -1054,13 +1054,14 @@ class InvokeAzureAgentExecutor(DeclarativeActionExecutor):
         if loop_state is None:
             if ctx.state.get(EXTERNAL_LOOP_STATE_KEY) is not None:
                 # State saved by older versions does not record which request it belongs to, so it
-                # is never resumed here and is left in place.
-                logger.error(
-                    "InvokeAzureAgent: external loop state saved by an older version cannot be "
-                    "associated with this request; the pending turn will not be resumed"
+                # cannot be resumed safely. Fail instead of completing, so downstream actions do not
+                # proceed without this input, and leave the state in place.
+                raise AgentInvalidRequestException(
+                    f"Agent '{original_request.agent_name}' external loop cannot be resumed: its state was "
+                    "saved by an older version and cannot be associated with this request. Restart the "
+                    "workflow run."
                 )
-            else:
-                logger.error("InvokeAzureAgent: external loop state not found, cannot resume")
+            logger.error("InvokeAzureAgent: external loop state not found, cannot resume")
             await ctx.send_message(ActionComplete())
             return
         ctx.state.delete(loop_state_key)
