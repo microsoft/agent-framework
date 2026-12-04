@@ -137,7 +137,7 @@ public sealed class DockerShellExecutorTests : IDisposable
     public async Task BuildRunArgvStateless_PreservesWorkspaceAndEnvironmentAsync()
     {
         // Arrange
-        string hostWorkdir = Path.Combine(Path.GetTempPath(), "workspace with spaces");
+        string hostWorkdir = Path.Join(Path.GetTempPath(), "workspace with spaces");
         await using var executor = new DockerShellExecutor(this._dockerBinaryPath, new()
         {
             Mode = ShellMode.Stateless,

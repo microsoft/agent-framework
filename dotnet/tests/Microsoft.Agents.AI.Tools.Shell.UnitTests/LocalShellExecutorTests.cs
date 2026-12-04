@@ -24,7 +24,8 @@ public sealed class LocalShellExecutorTests
         string binaryName, ShellMode mode, string shellDescription, string? syntaxDescription, int timeoutSeconds)
     {
         // Arrange
-        string shell = Path.GetFullPath(Path.Combine(Path.GetTempPath(), binaryName));
+        Assert.Equal(binaryName, Path.GetFileName(binaryName));
+        string shell = Path.GetFullPath(Path.Join(Path.GetTempPath(), binaryName));
         await using LocalShellExecutor executor = new(new LocalShellExecutorOptions
         {
             Shell = shell,

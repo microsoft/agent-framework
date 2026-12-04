@@ -59,6 +59,7 @@ public class PerServiceCallChatHistoryPersistingChatClientTests
             {
                 await foreach (var _ in client.GetStreamingResponseAsync(messages))
                 {
+                    // Enumerate the stream to observe the deferred exception.
                 }
             }
             else

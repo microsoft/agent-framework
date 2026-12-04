@@ -37,15 +37,16 @@ public sealed class FileMountHelperTests
     public void CaptureWrittenFiles_LabelsNestedArtifacts(string fileName, string mediaType)
     {
         // Arrange
+        Assert.Equal(fileName, Path.GetFileName(fileName));
         var root = Directory.CreateTempSubdirectory("fmh-artifacts-");
         try
         {
             var mount = FileMountHelper.Normalize(new FileMount(root.FullName, "/output", FileMountMode.ReadWrite));
             DirectoryInfo nested = root.CreateSubdirectory("nested");
-            File.WriteAllText(Path.Combine(nested.FullName, "unchanged.txt"), "Old");
+            File.WriteAllText(Path.Join(nested.FullName, "unchanged.txt"), "Old");
             var before = FileMountHelper.SnapshotWritableMounts([mount]);
             byte[] expected = [1, 2, 3];
-            File.WriteAllBytes(Path.Combine(nested.FullName, fileName), expected);
+            File.WriteAllBytes(Path.Join(nested.FullName, fileName), expected);
 
             // Act
             var captured = FileMountHelper.CaptureWrittenFiles([mount], before, new ProcessExecutionLimits());
@@ -72,13 +73,13 @@ public sealed class FileMountHelperTests
         try
         {
             var readOnly = new FileMount(root.CreateSubdirectory("static").FullName, "/input", FileMountMode.ReadOnly);
-            var created = new FileMount(Path.Combine(root.FullName, "created"), "/output", FileMountMode.ReadWrite);
-            var absent = new FileMount(Path.Combine(root.FullName, "missing"), "/missing", FileMountMode.ReadWrite);
+            var created = new FileMount(Path.Join(root.FullName, "created"), "/output", FileMountMode.ReadWrite);
+            var absent = new FileMount(Path.Join(root.FullName, "missing"), "/missing", FileMountMode.ReadWrite);
             FileMount[] mounts = [readOnly, created, absent];
             var before = FileMountHelper.SnapshotWritableMounts(mounts);
             Directory.CreateDirectory(created.HostPath);
-            File.WriteAllText(Path.Combine(created.HostPath, "result.txt"), "Ready");
-            File.WriteAllText(Path.Combine(readOnly.HostPath, "input.txt"), "Reference");
+            File.WriteAllText(Path.Join(created.HostPath, "result.txt"), "Ready");
+            File.WriteAllText(Path.Join(readOnly.HostPath, "input.txt"), "Reference");
 
             // Act
             var captured = FileMountHelper.CaptureWrittenFiles(mounts, before, new ProcessExecutionLimits());

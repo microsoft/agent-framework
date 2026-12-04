@@ -91,7 +91,7 @@ public class ShellResolverTests
     public void PowerShellArgv_PreservesPrefixAndCommandBoundariesInBothModes()
     {
         // Arrange
-        string binary = Path.Combine(Path.GetTempPath(), "powershell.exe");
+        string binary = Path.Join(Path.GetTempPath(), "powershell.exe");
         string workingDirectory = Path.Combine(Path.GetTempPath(), "working directory");
         const string Command = "Write-Output 'hello world'";
         string[] prefix = ["-WorkingDirectory", workingDirectory];
