@@ -12332,9 +12332,9 @@ class TestFunctionApprovalRoundTrip:
         class CrashBeforeProviderOutputStore(SessionStore):
             crashed = False
 
-            async def set(self, session_id: str, stored_session: AgentSession) -> None:
-                await super().set(session_id, AgentSession.from_dict(stored_session.to_dict()))
-                provider_state = stored_session.state.get("_foundry_provider_background", {})
+            async def set(self, session_id: str, session: AgentSession) -> None:
+                await super().set(session_id, AgentSession.from_dict(session.to_dict()))
+                provider_state = session.state.get("_foundry_provider_background", {})
                 if provider_state.get("outputs") and not self.crashed:
                     self.crashed = True
                     raise ResponseExitForRecovery
@@ -12380,7 +12380,7 @@ class TestFunctionApprovalRoundTrip:
             continuation_token=OpenAIContinuationToken(response_id="private-provider-token"),
         )
         completed = AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("done")])])
-        agent = Agent(client=_ServiceStorageRecordingClient())
+        agent: Any = Agent(client=_ServiceStorageRecordingClient())
         agent.create_session = MagicMock(return_value=session)
         agent.run = AsyncMock(side_effect=[first, completed])
         server = _make_server(
@@ -13640,7 +13640,8 @@ class TestShutdownHandlers:
 
         server = _make_server(agent, on_shutdown=on_shutdown)
         sdk_drain = AsyncMock(side_effect=lambda: calls.append("sdk"))
-        server._shutdown_chain._sdk_handler = sdk_drain  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+        assert server._shutdown_chain is not None  # pyright: ignore[reportPrivateUsage]
+        server._shutdown_chain._sdk_handler = sdk_drain  # pyright: ignore[reportPrivateUsage]
 
         @server.shutdown_handler
         async def registered() -> None:

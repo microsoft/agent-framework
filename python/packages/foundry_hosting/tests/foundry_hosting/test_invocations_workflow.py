@@ -1073,12 +1073,12 @@ class TestNativeWorkflowAgentExecutors:
     ) -> None:
         class Continue(Executor):
             @handler
-            async def handle(self, message: str, ctx: WorkflowContext[None, object]) -> None:
+            async def handle(self, message: str, ctx: WorkflowContext[str, object]) -> None:
                 update = AgentResponseUpdate(
                     role="assistant",
                     contents=[Content.from_text("working")],
                     response_id=first_response_id,
-                    continuation_token={"resume": "token"},
+                    continuation_token=cast(Any, {"resume": "token"}),
                 )
                 _set_operation_state(update, "in_progress")
                 await ctx.yield_output(update)
@@ -1136,7 +1136,7 @@ class TestNativeWorkflowAgentExecutors:
                         contents=[request],
                         role="assistant",
                         response_id="computer-response",
-                        continuation_token={"resume": "token"},
+                        continuation_token=cast(Any, {"resume": "token"}),
                     )
                     _set_operation_state(progress, "in_progress")
                     yield progress
@@ -1150,7 +1150,7 @@ class TestNativeWorkflowAgentExecutors:
             agent = Agent(
                 client=PausedComputerClient([], []),
                 name="computer-agent",
-                default_options={"store": False},
+                default_options=cast(Any, {"store": False}),
             )
             return WorkflowBuilder(name="computer-pause", start_executor=AgentExecutor(agent, id="computer")).build()
 
@@ -1178,7 +1178,7 @@ class TestNativeWorkflowAgentExecutors:
                         role="assistant",
                         contents=[Content.from_text("working")],
                         response_id=response_id,
-                        continuation_token={"resume": "token"},
+                        continuation_token=cast(Any, {"resume": "token"}),
                     )
                     _set_operation_state(update, "in_progress")
                     return update
@@ -1221,7 +1221,9 @@ class TestNativeWorkflowAgentExecutors:
             @handler
             async def handle(self, message: str, ctx: WorkflowContext[None, object]) -> None:
                 update = AgentResponseUpdate(
-                    role="assistant", contents=[Content.from_text("working")], continuation_token={"resume": "token"}
+                    role="assistant",
+                    contents=[Content.from_text("working")],
+                    continuation_token=cast(Any, {"resume": "token"}),
                 )
                 _set_operation_state(update, "in_progress")
                 await ctx.yield_output(update)

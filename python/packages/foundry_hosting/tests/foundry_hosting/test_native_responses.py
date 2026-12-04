@@ -1266,7 +1266,8 @@ async def test_shutdown_hooks_chain_with_sdk_drain() -> None:
         calls.append("on_shutdown")
 
     server = _server(on_shutdown=on_shutdown)
-    server._shutdown_chain._sdk_handler = AsyncMock(side_effect=lambda: calls.append("sdk"))  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+    assert server._shutdown_chain is not None  # pyright: ignore[reportPrivateUsage]
+    server._shutdown_chain._sdk_handler = AsyncMock(side_effect=lambda: calls.append("sdk"))  # pyright: ignore[reportPrivateUsage]
     server.shutdown_handler(AsyncMock(side_effect=lambda: calls.append("registered")))
 
     await server._dispatch_shutdown()  # pyright: ignore[reportPrivateUsage]

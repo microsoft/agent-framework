@@ -605,6 +605,7 @@ async def test_agent_session_provider_reuses_hosted_store_client_across_requests
             await storage.set("session", AgentSession(session_id="session"))
 
         get_or_create.assert_awaited_once()
+        assert get_or_create.await_args is not None
         assert get_or_create.await_args.args[0] == "agent_sessions"
         assert [call.kwargs["call_id"] for call in store.get_item.call_args_list] == ["call-1", "call-2"]
         store.__aenter__.assert_not_awaited()
@@ -618,6 +619,7 @@ async def test_agent_session_provider_reuses_hosted_store_client_across_requests
         assert await storage.get("session") is None
 
     assert get_or_create.await_count == 2
+    assert get_or_create.await_args is not None
     assert get_or_create.await_args.args == ("agent_sessions",)
     store.__aenter__.assert_awaited_once()
     credential, session = hosted_store_resources

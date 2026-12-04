@@ -4,7 +4,7 @@
 
 from collections.abc import AsyncIterable, Awaitable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, Never, overload
+from typing import Any, Literal, Never, cast, overload
 
 import pytest
 
@@ -968,7 +968,7 @@ async def test_agent_executor_keeps_trailing_metadata_with_computer_request_oper
                     contents=[Content.from_text("Checking the screen.")],
                     role="assistant",
                     response_id="computer-response",
-                    continuation_token={"resume": "foreground"},
+                    continuation_token=cast(Any, {"resume": "foreground"}),
                 )
                 _set_operation_state(progress, "in_progress")
                 yield progress

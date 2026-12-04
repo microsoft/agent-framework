@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 from importlib import import_module
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 from agent_framework import (
@@ -67,7 +67,7 @@ def continuation_workflow(calls: list[dict[str, Any]], *, bare_raw: bool = False
             "store": False,
             "background": False,
         }
-        events = [
+        events: list[dict[str, Any]] = [
             {"type": "response.created", "response": response},
             {"type": "response.in_progress", "response": response},
             {"type": "response.output_item.added", "output_index": 0, "item": {**output, "content": []}},
@@ -99,7 +99,8 @@ def continuation_workflow(calls: list[dict[str, Any]], *, bare_raw: bool = False
     agent_type = RawAgent if bare_raw else Agent
     model = AgentExecutor(
         agent_type(
-            client=FoundryChatClient(project_client=project, model="test-model"), default_options={"store": False}
+            client=FoundryChatClient(project_client=project, model="test-model"),
+            default_options=cast(Any, {"store": False}),
         ),
         id="model",
     )

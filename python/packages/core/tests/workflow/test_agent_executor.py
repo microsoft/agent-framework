@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 from collections.abc import AsyncIterable, Awaitable
-from typing import Any, Literal, overload
+from typing import Any, Literal, cast, overload
 
 import pytest
 
@@ -184,7 +184,7 @@ async def test_agent_executor_preserves_terminal_state_for_deferred_computer_req
                     contents=[request],
                     role="assistant",
                     response_id="computer-response",
-                    continuation_token={"resume": "token"},
+                    continuation_token=cast(Any, {"resume": "token"}),
                 )
                 _set_operation_state(progress, "in_progress")
                 yield progress
@@ -241,7 +241,7 @@ async def test_agent_executor_preserves_terminal_state_after_computer_call_compl
                     contents=[request],
                     role="assistant",
                     response_id="computer-response",
-                    continuation_token={"resume": "token"},
+                    continuation_token=cast(Any, {"resume": "token"}),
                 )
                 _set_operation_state(progress, "in_progress")
                 yield progress
