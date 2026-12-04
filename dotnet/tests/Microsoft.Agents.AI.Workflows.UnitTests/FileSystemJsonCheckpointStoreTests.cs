@@ -88,7 +88,7 @@ public sealed class FileSystemJsonCheckpointStoreTests
     {
         // Arrange
         using TempDirectory tempDirectory = new();
-        DirectoryInfo checkpointDirectory = new($"{tempDirectory.FullName}{Path.DirectorySeparatorChar}checkpoints");
+        DirectoryInfo checkpointDirectory = new(Path.Combine(tempDirectory.FullName, "checkpoints"));
         Assert.False(checkpointDirectory.Exists);
         const string SessionId = "durable-session";
 

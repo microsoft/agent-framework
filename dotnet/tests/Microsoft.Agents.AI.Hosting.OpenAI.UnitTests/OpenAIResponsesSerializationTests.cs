@@ -19,6 +19,61 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI.UnitTests;
 /// </summary>
 public sealed class OpenAIResponsesSerializationTests : ConformanceTestBase
 {
+    /// <summary>Responses usage preserves provider token details and defaults unreported counts to zero.</summary>
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData(7, null)]
+    [InlineData(null, 3)]
+    [InlineData(7, 3)]
+    public void ToResponseUsage_MapsCachedAndReasoningTokens(int? cached, int? reasoning)
+    {
+        // Arrange
+        UsageDetails usage = new() { InputTokenCount = 20, OutputTokenCount = 8, TotalTokenCount = 28, AdditionalCounts = new() };
+        if (cached is int cachedCount)
+        {
+            usage.AdditionalCounts["InputTokenDetails.CachedTokenCount"] = cachedCount;
+        }
+
+        if (reasoning is int reasoningCount)
+        {
+            usage.AdditionalCounts["OutputTokenDetails.ReasoningTokenCount"] = reasoningCount;
+        }
+
+        // Act
+        var result = ResponsesAgentResponseExtensions.ToResponseUsage(usage);
+
+        // Assert
+        Assert.Equal(20, result.InputTokens);
+        Assert.Equal(8, result.OutputTokens);
+        Assert.Equal(28, result.TotalTokens);
+        Assert.Equal(cached ?? 0, result.InputTokensDetails.CachedTokens);
+        Assert.Equal(reasoning ?? 0, result.OutputTokensDetails.ReasoningTokens);
+    }
+
+    /// <summary>A completed tool item keeps the call ID and distinguishes missing output from a tool error.</summary>
+    [Theory]
+    [InlineData(false, null, "(null)")]
+    [InlineData(false, "forecast", "forecast")]
+    [InlineData(true, "partial forecast", "InvalidOperationException(\"Service offline\")")]
+    public void ToFunctionToolCallOutputItemResource_PreservesResultOrDiagnostic(bool failed, string? result, string expected)
+    {
+        // Arrange
+        FunctionResultContent content = new("call_forecast", result);
+        if (failed)
+        {
+            content.Exception = new InvalidOperationException("Service offline");
+        }
+
+        // Act
+        var item = ResponsesAgentResponseExtensions.ToFunctionToolCallOutputItemResource(content, "item_forecast");
+
+        // Assert
+        Assert.Equal("item_forecast", item.Id);
+        Assert.Equal("call_forecast", item.CallId);
+        Assert.Equal(FunctionToolCallOutputItemResourceStatus.Completed, item.Status);
+        Assert.Equal(expected, item.Output);
+    }
+
     /// <summary>Verifies request reasoning reserves its own output item without replacing the assistant message.</summary>
     [Theory]
     [InlineData(true)]
@@ -66,6 +121,7 @@ public sealed class OpenAIResponsesSerializationTests : ConformanceTestBase
     [InlineData("flac", "audio/flac", "flac")]
     [InlineData("pcm16", "audio/pcm", "pcm16")]
     [InlineData("mp3", "audio/mpeg", "mp3")]
+    [InlineData("unrecognized", "audio/*", "mp3")]
     public void AudioItem_ConvertsToAgentContentAndBack(string inputFormat, string mediaType, string outputFormat)
     {
         // Arrange

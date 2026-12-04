@@ -26,6 +26,26 @@ public sealed class JsonDocumentExtensionsTests
         Assert.Equal("inventory", record["label"]);
     }
 
+    /// <summary>A parsed response retains nested primitive lists and the explicit null field in a record.</summary>
+    [Fact]
+    public void ParseJsonValue_PreservesNestedListsAndExplicitNull()
+    {
+        // Arrange
+        const string Json = """{"measurements":[[1,2],[],[3]],"notes":null}""";
+        using var document = JsonDocument.Parse(Json);
+
+        // Act
+        var result = document.ParseJsonValue(Json);
+
+        // Assert
+        var record = Assert.IsType<Dictionary<string, object?>>(result);
+        Assert.Null(record["notes"]);
+        Assert.Collection(Assert.IsType<List<object?>>(record["measurements"]),
+            row => Assert.Equal(new object?[] { 1m, 2m }, Assert.IsType<List<object?>>(row)),
+            row => Assert.Empty(Assert.IsType<List<object?>>(row)),
+            row => Assert.Equal(3m, Assert.Single(Assert.IsType<List<object?>>(row))));
+    }
+
     /// <summary>Invalid input values are reported with the name of the workflow field that failed conversion.</summary>
     [Theory]
     [InlineData("""{"scheduled":"not-a-date"}""", "scheduled", typeof(DateTime))]

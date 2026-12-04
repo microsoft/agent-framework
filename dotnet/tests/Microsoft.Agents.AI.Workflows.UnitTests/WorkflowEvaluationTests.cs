@@ -12,6 +12,49 @@ namespace Microsoft.Agents.AI.Workflows.UnitTests;
 /// </summary>
 public sealed class WorkflowEvaluationTests
 {
+    /// <summary>Implicit evaluation queries are inferred from the invocation shape without losing the response.</summary>
+    [Theory]
+    [InlineData("message", "What's next?")]
+    [InlineData("no-user", "")]
+    [InlineData("number", "42")]
+    [InlineData("no-invocation", "")]
+    public void BuildOverallItem_InfersQueryFromInvocationPayload(string shape, string expectedQuery)
+    {
+        // Arrange
+        const string ExecutorId = "planner";
+        var reply = new ChatMessage(ChatRole.Assistant, "Review the agenda.");
+        object? invocation = shape switch
+        {
+            "message" => new ChatMessage(ChatRole.User, expectedQuery),
+            "no-user" => new[] { new ChatMessage(ChatRole.System, "Plan the meeting.") },
+            "number" => 42,
+            _ => null,
+        };
+        List<WorkflowEvent> events = [];
+        if (invocation is not null)
+        {
+            events.Add(new ExecutorInvokedEvent(ExecutorId, invocation));
+        }
+
+        events.Add(new ExecutorCompletedEvent(ExecutorId, reply));
+
+        // Act
+        var item = WorkflowEvaluationExtensions.BuildOverallItem(events, ConversationSplitters.LastTurn, "Review.");
+
+        // Assert
+        Assert.NotNull(item);
+        Assert.Equal(expectedQuery, item.Query);
+        Assert.Equal("Review the agenda.", item.Response);
+        Assert.Equal("Review.", item.ExpectedOutput);
+        Assert.Collection(item.Conversation,
+            message =>
+            {
+                Assert.Equal(ChatRole.User, message.Role);
+                Assert.Equal(expectedQuery, message.Text);
+            },
+            message => Assert.Same(reply, message));
+    }
+
     [Fact]
     public void ExtractAgentData_EmptyEvents_ReturnsEmpty()
     {
@@ -197,6 +240,41 @@ public sealed class WorkflowEvaluationTests
 
         Assert.Single(result);
         Assert.Equal("Follow-up question", result["agent-1"][0].Query);
+    }
+
+    /// <summary>
+    /// Verifies that a system-only invocation is evaluated without treating instructions as a user query.
+    /// </summary>
+    [Fact]
+    public void ExtractAgentData_SystemOnlyInvocationUsesEmptyQuery()
+    {
+        // Arrange
+        const string ExecutorId = "scheduler";
+        ChatMessage[] messages = [new(ChatRole.System, "Prepare the daily report.")];
+        List<WorkflowEvent> events =
+        [
+            new ExecutorInvokedEvent(ExecutorId, messages),
+            new ExecutorCompletedEvent(ExecutorId, "Report prepared."),
+        ];
+
+        // Act
+        var result = WorkflowEvaluationExtensions.ExtractAgentData(events, splitter: null);
+
+        // Assert
+        var item = Assert.Single(result[ExecutorId]);
+        Assert.Equal(string.Empty, item.Query);
+        Assert.Equal("Report prepared.", item.Response);
+        Assert.Collection(item.Conversation,
+            message =>
+            {
+                Assert.Equal(ChatRole.User, message.Role);
+                Assert.Equal(string.Empty, message.Text);
+            },
+            message =>
+            {
+                Assert.Equal(ChatRole.Assistant, message.Role);
+                Assert.Equal("Report prepared.", message.Text);
+            });
     }
 
     [Fact]

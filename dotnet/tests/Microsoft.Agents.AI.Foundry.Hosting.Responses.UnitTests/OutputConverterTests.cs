@@ -547,6 +547,20 @@ public class OutputConverterTests
         Assert.Equal("""{"city":"Е"}""", System.Text.Json.JsonSerializer.Deserialize<string>(payload));
     }
 
+    /// <summary>A document-backed string tool result must not acquire an extra layer of JSON quoting.</summary>
+    [Fact]
+    public void EncodeFunctionResultAsJsonStringPayload_UnwrapsDocumentString()
+    {
+        // Arrange
+        using System.Text.Json.JsonDocument document = System.Text.Json.JsonDocument.Parse("\"Stock: 3\\nReserved: 1\"");
+
+        // Act
+        string payload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(document);
+
+        // Assert
+        Assert.Equal("Stock: 3\nReserved: 1", System.Text.Json.JsonSerializer.Deserialize<string>(payload));
+    }
+
     // G-04
     [Fact]
     public async Task ConvertUpdatesToEventsAsync_FunctionCallWithEmptyCallId_DoesNotEmitWireItemAsync()
@@ -2696,6 +2710,37 @@ public class OutputConverterTests
         {
             MessageId = "msg_1",
             Contents = [new AIContent { Annotations = rawAnnotations.Select(raw => (AIAnnotation)new CitationAnnotation { RawRepresentation = raw }).ToList() }],
+        };
+    }
+
+    /// <summary>Container citations that differ in only one field must survive deduplication.</summary>
+    [Theory]
+    [InlineData("container_456", "file_123", 4, 9, "report.pdf")]
+    [InlineData("container_123", "file_456", 4, 9, "report.pdf")]
+    [InlineData("container_123", "file_123", 5, 9, "report.pdf")]
+    [InlineData("container_123", "file_123", 4, 10, "report.pdf")]
+    [InlineData("container_123", "file_123", 4, 9, "appendix.pdf")]
+    public async Task ConvertUpdatesToEventsAsync_KeepsDistinctContainerCitationsAsync(string containerId, string fileId, int start, int end, string filename)
+    {
+        // Arrange
+        var (stream, _) = CreateTestStream();
+        var text = new AgentResponseUpdate { MessageId = "msg_1", Contents = [new MeaiTextContent("See the attached reports.")] };
+        var first = Update("container_123", "file_123", 4, 9, "report.pdf");
+        var second = Update(containerId, fileId, start, end, filename);
+
+        // Act
+        var events = await CollectAsync(stream, text, first, second);
+
+        // Assert
+        var citations = events.OfType<ResponseOutputTextAnnotationAddedEvent>().Select(e => Assert.IsType<ContainerFileCitationBody>(e.Annotation));
+        Assert.Equal(
+            [("container_123", "file_123", 4L, 9L, "report.pdf"), (containerId, fileId, start, end, filename)],
+            citations.Select(c => (c.ContainerId, c.FileId, c.StartIndex, c.EndIndex, c.Filename)));
+
+        static AgentResponseUpdate Update(string container, string file, int firstIndex, int lastIndex, string name) => new()
+        {
+            MessageId = "msg_1",
+            Contents = [new AIContent { Annotations = [new CitationAnnotation { RawRepresentation = new ContainerFileCitationMessageAnnotation(container, file, firstIndex, lastIndex, name) }] }],
         };
     }
 

@@ -2,6 +2,7 @@
 
 using System;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
@@ -22,6 +23,169 @@ namespace Microsoft.Agents.AI.Foundry.UnitTests.Memory;
 /// </remarks>
 public sealed class FoundryMemoryProviderTests
 {
+    /// <summary>A provider without pending updates does not poll Foundry.</summary>
+    [Fact]
+    public async Task WhenUpdatesCompletedAsync_WithoutPendingUpdateDoesNotPollAsync()
+    {
+        // Arrange
+        using TestableAIProjectClient testClient = new();
+        FoundryMemoryProvider sut = new(testClient.Client, "store", _ => new(new FoundryMemoryProviderScope("notebook")));
+
+        // Act
+        await sut.WhenUpdatesCompletedAsync();
+
+        // Assert
+        Assert.Null(testClient.Handler.LastRequestUri);
+    }
+
+    /// <summary>Polling waits through transient statuses and stops after the update reaches a terminal success status.</summary>
+    [Theory]
+    [InlineData("completed")]
+    [InlineData("superseded")]
+    public async Task WhenUpdatesCompletedAsync_PollsUntilSuccessfulThenClearsPendingUpdateAsync(string terminalStatus)
+    {
+        // Arrange
+        using TestableAIProjectClient testClient = new();
+        FoundryMemoryProvider sut = new(testClient.Client, "store", _ => new(new FoundryMemoryProviderScope("notebook")));
+        await sut.InvokedAsync(CreateMemoryUpdateContext());
+        testClient.Handler.UpdateResultResponses.Enqueue("""{"update_id":"test-update-id","status":"queued"}""");
+        testClient.Handler.UpdateResultResponses.Enqueue("""{"update_id":"test-update-id","status":"in_progress"}""");
+        testClient.Handler.UpdateResultResponses.Enqueue($$"""{"update_id":"test-update-id","status":"{{terminalStatus}}"}""");
+
+        // Act
+        await sut.WhenUpdatesCompletedAsync(TimeSpan.Zero);
+        await sut.WhenUpdatesCompletedAsync(TimeSpan.Zero);
+
+        // Assert
+        Assert.Empty(testClient.Handler.UpdateResultResponses);
+        Assert.NotNull(testClient.Handler.LastRequestUri);
+        Assert.Equal("/api/projects/test-project/memory_stores/store/updates/test-update-id", new Uri(testClient.Handler.LastRequestUri).AbsolutePath);
+    }
+
+    /// <summary>A polling failure identifies the pending update and leaves it available for a later poll.</summary>
+    [Fact]
+    public async Task WhenUpdatesCompletedAsync_ReportsFailureAndKeepsPendingUpdateAsync()
+    {
+        // Arrange
+        using TestableAIProjectClient testClient = new();
+        FoundryMemoryProvider sut = new(testClient.Client, "store", _ => new(new FoundryMemoryProviderScope("notebook")));
+        await sut.InvokedAsync(CreateMemoryUpdateContext());
+        testClient.Handler.UpdateResultResponses.Enqueue("""{"update_id":"test-update-id","status":"failed"}""");
+        testClient.Handler.UpdateResultResponses.Enqueue("""{"update_id":"test-update-id","status":"completed"}""");
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => sut.WhenUpdatesCompletedAsync(TimeSpan.Zero));
+        await sut.WhenUpdatesCompletedAsync(TimeSpan.Zero);
+
+        // Assert
+        Assert.Contains("Memory update operation 'test-update-id' failed", exception.Message, StringComparison.Ordinal);
+        Assert.Empty(testClient.Handler.UpdateResultResponses);
+    }
+
+    /// <summary>A canceled wait does not poll Foundry or discard the pending update.</summary>
+    [Fact]
+    public async Task WhenUpdatesCompletedAsync_HonorsCancellationBeforePollingAsync()
+    {
+        // Arrange
+        using TestableAIProjectClient testClient = new();
+        FoundryMemoryProvider sut = new(testClient.Client, "store", _ => new(new FoundryMemoryProviderScope("notebook")));
+        await sut.InvokedAsync(CreateMemoryUpdateContext());
+        testClient.Handler.UpdateResultResponses.Enqueue("""{"update_id":"test-update-id","status":"completed"}""");
+        CancellationToken cancellationToken = new(canceled: true);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<OperationCanceledException>(
+            () => sut.WhenUpdatesCompletedAsync(TimeSpan.Zero, cancellationToken));
+
+        // Assert
+        Assert.Equal(cancellationToken, exception.CancellationToken);
+        Assert.Equal(System.Net.Http.HttpMethod.Post, testClient.Handler.LastRequestMethod);
+        Assert.Single(testClient.Handler.UpdateResultResponses);
+        await sut.WhenUpdatesCompletedAsync(TimeSpan.Zero);
+        Assert.Empty(testClient.Handler.UpdateResultResponses);
+    }
+
+    private static AIContextProvider.InvokedContext CreateMemoryUpdateContext()
+    {
+        var invocation = CreateInvokingContext();
+        return new(invocation.Agent, invocation.Session,
+            [new ChatMessage(ChatRole.User, "Find a notebook")],
+            [new ChatMessage(ChatRole.Assistant, "Found a notebook")]);
+    }
+
+    /// <summary>Memory updates keep the text conversation in order and omit blank or tool messages.</summary>
+    [Fact]
+    public async Task InvokedAsync_SendsOnlySupportedNonBlankMessagesAsync()
+    {
+        // Arrange
+        using TestableAIProjectClient testClient = new();
+        FoundryMemoryProvider sut = new(testClient.Client, "store", _ => new(new FoundryMemoryProviderScope("notebook")));
+        var invocation = CreateInvokingContext();
+        var context = new AIContextProvider.InvokedContext(
+            invocation.Agent,
+            invocation.Session,
+            [new ChatMessage(ChatRole.System, "Catalog instructions"), new ChatMessage(ChatRole.User, "Find a notebook"), new ChatMessage(ChatRole.User, " ")],
+            [new ChatMessage(ChatRole.Tool, "Inventory payload"), new ChatMessage(ChatRole.Assistant, "Found a blue notebook")]);
+
+        // Act
+        await sut.InvokedAsync(context);
+
+        // Assert
+        Assert.NotNull(testClient.Handler.LastRequestUri);
+        Assert.EndsWith(":update_memories", new Uri(testClient.Handler.LastRequestUri).AbsolutePath, StringComparison.Ordinal);
+        Assert.NotNull(testClient.Handler.LastRequestBody);
+        using var request = JsonDocument.Parse(testClient.Handler.LastRequestBody);
+        Assert.Equal("notebook", request.RootElement.GetProperty("scope").GetString());
+        Assert.Collection(request.RootElement.GetProperty("items").EnumerateArray(),
+            item => AssertMessage(item, "system", "Catalog instructions"),
+            item => AssertMessage(item, "user", "Find a notebook"),
+            item => AssertMessage(item, "assistant", "Found a blue notebook"));
+
+        static void AssertMessage(JsonElement item, string role, string text)
+        {
+            Assert.Equal(role, item.GetProperty("role").GetString());
+            Assert.Contains(text, item.GetProperty("content").GetRawText(), StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>An invocation without conversational text does not produce a memory update.</summary>
+    [Fact]
+    public async Task InvokedAsync_SkipsUpdateWhenNoMessagesCanBeStoredAsync()
+    {
+        // Arrange
+        using TestableAIProjectClient testClient = new();
+        FoundryMemoryProvider sut = new(testClient.Client, "store", _ => new(new FoundryMemoryProviderScope("notebook")));
+        var invocation = CreateInvokingContext();
+        var context = new AIContextProvider.InvokedContext(
+            invocation.Agent,
+            invocation.Session,
+            [new ChatMessage(ChatRole.User, " ")],
+            [new ChatMessage(ChatRole.Tool, "Inventory payload")]);
+
+        // Act
+        await sut.InvokedAsync(context);
+
+        // Assert
+        Assert.Null(testClient.Handler.LastRequestUri);
+    }
+
+    /// <summary>A missing session state fails before issuing a search request.</summary>
+    [Fact]
+    public async Task InvokingAsync_RejectsNullStateFromInitializerAsync()
+    {
+        // Arrange
+        using TestableAIProjectClient testClient = new();
+        FoundryMemoryProvider sut = new(testClient.Client, "store", _ => null!);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => sut.InvokingAsync(CreateInvokingContext()).AsTask());
+
+        // Assert
+        Assert.Contains("State initializer must return a non-null state", exception.Message, StringComparison.Ordinal);
+        Assert.Null(testClient.Handler.LastRequestUri);
+    }
+
     [Theory]
     [InlineData("""{"memories":[]}""")]
     [InlineData("""{"memories":[{"memory_item":{"content":""}},{"memory_item":{"content":"   "}}]}""")]
