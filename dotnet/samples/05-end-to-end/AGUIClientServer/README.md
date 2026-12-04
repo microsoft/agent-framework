@@ -147,10 +147,9 @@ builder
         ChatOptions = new ChatOptions
         {
             Instructions = "You are a helpful assistant.",
-            Tools = services.GetKeyedServices<AITool>(name).ToList(),
+            Tools = [new HostedWebSearchTool()],
         },
     }, services: services))
-    .WithAITool(new HostedWebSearchTool())
     .WithInMemorySessionStore();
 
 app.MapAGUIServer("AGUIAssistant", "/");

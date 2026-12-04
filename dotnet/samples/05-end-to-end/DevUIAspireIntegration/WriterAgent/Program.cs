@@ -18,7 +18,7 @@ builder.AddAzureOpenAIClient(connectionName: "foundry",
         })
     .AddChatClient("gpt41");
 
-builder.AddAIAgent("writer", "You write short stories (300 words or less) about the specified topic.");
+builder.AddChatClientAgent("writer", "You write short stories (300 words or less) about the specified topic.");
 
 // Register services for OpenAI responses and conversations
 builder.Services.AddOpenAIResponses();

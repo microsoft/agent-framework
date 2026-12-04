@@ -49,13 +49,16 @@ builder.AddOpenAIResponses();
 // To enable multi-turn conversations, register a session store explicitly, e.g.:
 // agentBuilder.WithInMemorySessionStore();
 
-var pirateAgentBuilder = builder.AddAIAgent(
-    "pirate",
-    instructions: "You are a pirate. Speak like a pirate",
-    description: "An agent that speaks like a pirate.",
-    chatClientServiceKey: "chat-model")
-    .WithAITool(new CustomAITool())
-    .WithAITool(new CustomFunctionTool());
+var pirateAgentBuilder = builder.AddAIAgent("pirate", (sp, name) =>
+{
+    return new ChatClientAgent(
+        name: name,
+        description: "An agent that speaks like a pirate.",
+        instructions: "You are a pirate. Speak like a pirate",
+        tools: [new CustomAITool(), new CustomFunctionTool()],
+        chatClient: sp.GetRequiredKeyedService<IChatClient>("chat-model"),
+        services: sp);
+});
 
 // Set both environment variables to replace development-only in-memory storage with Azure Blob Storage.
 string? blobConnectionString = Environment.GetEnvironmentVariable("AZURE_STORAGE_BLOB_CONNECTION_STRING");
@@ -112,45 +115,45 @@ var knightsKnavesAgentBuilder = builder.AddAIAgent("knights-and-knaves", (sp, ke
 });
 
 // Workflow consisting of multiple specialized agents
-var chemistryAgent = builder.AddAIAgent("chemist",
+var chemistryAgent = builder.AddChatClientAgent("chemist",
     instructions: "You are a chemistry expert. Answer thinking from the chemistry perspective",
     description: "An agent that helps with chemistry.",
     chatClientServiceKey: "chat-model");
 
-var mathsAgent = builder.AddAIAgent("mathematician",
+var mathsAgent = builder.AddChatClientAgent("mathematician",
     instructions: "You are a mathematics expert. Answer thinking from the maths perspective",
     description: "An agent that helps with mathematics.",
     chatClientServiceKey: "chat-model");
 
-var literatureAgent = builder.AddAIAgent("literator",
+var literatureAgent = builder.AddChatClientAgent("literator",
     instructions: "You are a literature expert. Answer thinking from the literature perspective",
     description: "An agent that helps with literature.",
     chatClientServiceKey: "chat-model");
 
 var scienceSequentialWorkflow = builder.AddWorkflow("science-sequential-workflow", (sp, key) =>
 {
-    List<IHostedAgentBuilder> usedAgents = [chemistryAgent, mathsAgent, literatureAgent];
+    List<IAgentHostBuilder> usedAgents = [chemistryAgent, mathsAgent, literatureAgent];
     var agents = usedAgents.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
     return AgentWorkflowBuilder.BuildSequential(workflowName: key, agents: agents);
 }).AddAsAIAgent();
 
 var scienceConcurrentWorkflow = builder.AddWorkflow("science-concurrent-workflow", (sp, key) =>
 {
-    List<IHostedAgentBuilder> usedAgents = [chemistryAgent, mathsAgent, literatureAgent];
+    List<IAgentHostBuilder> usedAgents = [chemistryAgent, mathsAgent, literatureAgent];
     var agents = usedAgents.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
     return AgentWorkflowBuilder.BuildConcurrent(workflowName: key, agents: agents);
 }).AddAsAIAgent();
 
 builder.AddWorkflow("nonAgentWorkflow", (sp, key) =>
 {
-    List<IHostedAgentBuilder> usedAgents = [pirateAgentBuilder, chemistryAgent];
+    List<IAgentHostBuilder> usedAgents = [pirateAgentBuilder, chemistryAgent];
     var agents = usedAgents.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
     return AgentWorkflowBuilder.BuildSequential(workflowName: key, agents: agents);
 });
 
 builder.Services.AddKeyedSingleton("NonAgentAndNonmatchingDINameWorkflow", (sp, key) =>
 {
-    List<IHostedAgentBuilder> usedAgents = [pirateAgentBuilder, chemistryAgent];
+    List<IAgentHostBuilder> usedAgents = [pirateAgentBuilder, chemistryAgent];
     var agents = usedAgents.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
     return AgentWorkflowBuilder.BuildSequential(workflowName: "random-name", agents: agents);
 });
