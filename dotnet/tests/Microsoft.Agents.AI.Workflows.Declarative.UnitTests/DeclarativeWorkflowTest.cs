@@ -833,7 +833,7 @@ public sealed class DeclarativeWorkflowTest(ITestOutputHelper output) : Workflow
         handler.Setup(h => h.InvokeToolAsync(
                 ServerUrl, null, ToolName,
                 It.Is<IDictionary<string, object?>?>(args => args != null && args.Count == 1 &&
-                    args.ContainsKey("item") && Equals("notebook", args["item"])),
+                    args.TryGetValue("item", out object? item) && Equals("notebook", item)),
                 It.IsAny<IDictionary<string, string>?>(), null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new McpServerToolResultContent("lookup-result") { Outputs = [new TextContent("in stock")] });
         Workflow workflow = DeclarativeWorkflowBuilder.Build<string>(reader,
