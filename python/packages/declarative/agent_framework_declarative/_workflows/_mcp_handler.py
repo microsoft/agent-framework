@@ -191,10 +191,10 @@ class DefaultMCPToolHandler:
         outputs = [Content.from_text(raw)] if isinstance(raw, str) else list(raw)
         return MCPToolResult(outputs=outputs)
 
-    @staticmethod
-    async def _invoke_list_tools(tool: MCPStreamableHTTPTool) -> MCPToolResult:
+    async def _invoke_list_tools(self, tool: MCPStreamableHTTPTool) -> MCPToolResult:
         """Preserve the catalog shape and pagination used by workflow expressions."""
         from agent_framework import Content
+        from agent_framework.exceptions import ToolExecutionException
         from mcp import types as mcp_types
 
         require_connection: Any = getattr(tool, "_require_connection", None)
@@ -210,6 +210,7 @@ class DefaultMCPToolHandler:
 
         collected: list[Any] = []
         params: mcp_types.PaginatedRequestParams | None = None
+        pages_loaded = 0
         while True:
             if connection is not None:
                 tool_list = await connection.list_tools_page(params)
@@ -217,10 +218,23 @@ class DefaultMCPToolHandler:
                 tool_list = await session.list_tools(params=params)
             else:  # pragma: no cover - guarded before entering the loop
                 raise RuntimeError("MCP connection became unavailable while listing tools.")
+            pages_loaded += 1
             collected.extend(tool_list.tools)
+            if self._max_discovery_items is not None and len(collected) > self._max_discovery_items:
+                raise ToolExecutionException(
+                    f"MCP tool discovery exceeded max_discovery_items={self._max_discovery_items}; "
+                    f"the server returned {len(collected)} tools. Increase max_discovery_items, "
+                    "or set it to None only for a trusted MCP server."
+                )
             next_cursor = getattr(tool_list, "next_cursor", getattr(tool_list, "nextCursor", None))
             if not next_cursor:
                 break
+            if self._max_discovery_pages is not None and pages_loaded >= self._max_discovery_pages:
+                raise ToolExecutionException(
+                    f"MCP tool discovery exceeded max_discovery_pages={self._max_discovery_pages}; "
+                    f"the server returned a continuation cursor after page {pages_loaded}. "
+                    "Increase max_discovery_pages, or set it to None only for a trusted MCP server."
+                )
             params = mcp_types.PaginatedRequestParams(cursor=next_cursor)
 
         payload = {
