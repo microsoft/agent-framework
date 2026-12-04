@@ -184,11 +184,11 @@ public sealed class SetVariableExecutorTest(ITestOutputHelper output) : Workflow
     }
 
     [Theory]
-    [InlineData(true, "Len(Local.Decision)")]
-    [InlineData(false, "Len(Local.Decision)")]
-    [InlineData(true, "Local.Decision.a")]
-    [InlineData(false, "Local.Decision.a")]
-    public async Task SetExpressionOverConditionalAssignmentContinuesAsync(bool value, string expression)
+    [InlineData(true, "Len(Local.Decision)", null)]
+    [InlineData(false, "Len(Local.Decision)", 0)]
+    [InlineData(true, "Local.Decision.a", 1)]
+    [InlineData(false, "Local.Decision.a", null)]
+    public async Task SetExpressionOverConditionalAssignmentContinuesAsync(bool value, string expression, int? expectedResult)
     {
         // Arrange
         this.State.Set("Setting", FormulaValue.New(value), VariableScopeNames.Environment, SensitivityLevel.Sensitive);
@@ -218,6 +218,23 @@ public sealed class SetVariableExecutorTest(ITestOutputHelper output) : Workflow
         Assert.True(continued);
         Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("Decision"));
         Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("Result"));
+        if (expectedResult is int expected)
+        {
+            this.VerifyState("Result", FormulaValue.New(expected));
+        }
+        else
+        {
+            Assert.IsType<BlankValue>(this.State.Get("Result"));
+        }
+
+        if (value)
+        {
+            Assert.IsType<RecordValue>(this.State.Get("Decision"), exactMatch: false);
+        }
+        else
+        {
+            Assert.IsType<BlankValue>(this.State.Get("Decision"));
+        }
     }
 
     private Task ExecuteTestAsync(
