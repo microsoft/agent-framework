@@ -9,7 +9,7 @@ import json
 import logging
 import sys
 import weakref
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from contextvars import Token
 from typing import Any, Literal, cast
@@ -25,6 +25,7 @@ from azure.ai.agentserver.core import (
 from azure.ai.agentserver.invocations import InvocationAgentServerHost
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from typing_extensions import Sentinel
 
 from ._feature_usage import FeatureIndex
 from ._invocations_shared import (
@@ -56,6 +57,62 @@ from ._shared import (
 )
 
 logger = logging.getLogger(__name__)
+
+_NO_TEXT_RUN = Sentinel("_NO_TEXT_RUN")
+
+
+def _model_output_kind(content: Content) -> object:
+    core_properties = content.additional_properties.get("core")
+    if isinstance(core_properties, Mapping):
+        return cast(Mapping[str, Any], core_properties).get("model_output_kind")
+    return None
+
+
+def _text_content_runs(contents: Sequence[Content]) -> list[tuple[object, list[Content] | None]]:
+    runs: list[tuple[object, list[Content] | None]] = []
+    active_kind: object = _NO_TEXT_RUN
+    active_run: list[Content] | None = None
+    for content in contents:
+        if content.type == "usage":
+            continue
+        if content.type != "text":
+            active_kind = _NO_TEXT_RUN
+            active_run = None
+            runs.append((_NO_TEXT_RUN, None))
+            continue
+
+        output_kind = _model_output_kind(content)
+        if active_run is None or output_kind != active_kind:
+            active_kind = output_kind
+            active_run = []
+            runs.append((output_kind, active_run))
+        active_run.append(content)
+    return runs
+
+
+def _normalize_text_run(contents: Sequence[Content]) -> str:
+    parts: list[str] = []
+    for content in contents:
+        if content.merge_mode == "replace":
+            parts[:] = [content.text or ""]
+        elif content.text is not None:
+            parts.append(content.text)
+    return "".join(parts)
+
+
+def _normalize_text_snapshot(contents: Sequence[Content]) -> tuple[str, str | None, object]:
+    snapshot_parts: list[str] = []
+    active_run: str | None = None
+    active_kind: object = _NO_TEXT_RUN
+    for output_kind, run in _text_content_runs(contents):
+        if run is None:
+            active_run = None
+            active_kind = _NO_TEXT_RUN
+            continue
+        active_run = _normalize_text_run(run)
+        active_kind = output_kind
+        snapshot_parts.append(active_run)
+    return "".join(snapshot_parts), active_run, active_kind
 
 
 def _validate_invocations_agent_defaults(agent: SupportsAgentRun) -> None:
@@ -343,15 +400,93 @@ class InvocationsHostServer(InvocationAgentServerHost):
                         async with self._request_session(partition_key, context, hosted_scope=hosted_scope) as session:
                             stream = agent.run(parsed.messages, session=session, stream=True, **run_kwargs)
                             completed = False
+                            message_text: list[str] = []
+                            text_run: list[str] = []
+                            text_run_kind: object = _NO_TEXT_RUN
+                            message_started = False
+                            message_id: str | None = None
+                            author_name: str | None = None
+                            role = "assistant"
                             try:
                                 async for update in stream:
-                                    if update.text:
-                                        frame = _sse("delta", {"text": update.text})
-                                        # The SDK may close a suspended generator from another task.
-                                        reset_request_context(token)
-                                        token = None
-                                        yield frame
-                                        token = set_request_context(context)
+                                    new_message = (
+                                        not message_started
+                                        or (update.message_id and message_id and update.message_id != message_id)
+                                        or (update.author_name and author_name and update.author_name != author_name)
+                                        or (update.role and update.role != role)
+                                    )
+                                    if new_message:
+                                        message_text.clear()
+                                        text_run.clear()
+                                        text_run_kind = _NO_TEXT_RUN
+                                        message_id = None
+                                        author_name = None
+                                        role = "assistant"
+                                    message_started = True
+                                    if update.message_id:
+                                        message_id = update.message_id
+                                    if update.author_name is not None:
+                                        author_name = update.author_name
+                                    if update.role is not None:
+                                        role = update.role
+
+                                    if update.merge_mode == "replace":
+                                        snapshot, snapshot_run, snapshot_run_kind = _normalize_text_snapshot(
+                                            update.contents
+                                        )
+                                        previous = "".join(message_text)
+                                        if not snapshot.startswith(previous):
+                                            raise RuntimeError(
+                                                "Cannot project a divergent replacement text snapshot "
+                                                "onto an append-only Invocations stream."
+                                            )
+                                        delta = snapshot[len(previous) :]
+                                        message_text[:] = [snapshot]
+                                        if snapshot_run is None:
+                                            text_run.clear()
+                                            text_run_kind = _NO_TEXT_RUN
+                                        else:
+                                            text_run[:] = snapshot_run
+                                            text_run_kind = snapshot_run_kind
+                                    else:
+                                        delta_parts: list[str] = []
+                                        for output_kind, run in _text_content_runs(update.contents):
+                                            if run is None:
+                                                text_run.clear()
+                                                text_run_kind = _NO_TEXT_RUN
+                                                continue
+                                            if text_run_kind is _NO_TEXT_RUN or output_kind != text_run_kind:
+                                                text_run.clear()
+                                                text_run_kind = output_kind
+                                            if any(content.merge_mode == "replace" for content in run):
+                                                text = _normalize_text_run(run)
+                                                previous = "".join(text_run)
+                                                if not text.startswith(previous):
+                                                    raise RuntimeError(
+                                                        "Cannot project a divergent replacement text snapshot "
+                                                        "onto an append-only Invocations stream."
+                                                    )
+                                                delta = text[len(previous) :]
+                                                text_run[:] = [text]
+                                                if delta:
+                                                    delta_parts.append(delta)
+                                                    message_text.append(delta)
+                                            else:
+                                                for content in run:
+                                                    if content.text is None:
+                                                        continue
+                                                    delta_parts.append(content.text)
+                                                    message_text.append(content.text)
+                                                    text_run.append(content.text)
+                                        delta = "".join(delta_parts)
+                                    if not delta:
+                                        continue
+                                    frame = _sse("delta", {"text": delta})
+                                    # The SDK may close a suspended generator from another task.
+                                    reset_request_context(token)
+                                    token = None
+                                    yield frame
+                                    token = set_request_context(context)
                                 if isinstance(stream, ResponseStream):
                                     await stream.get_final_response()
                                 completed = True

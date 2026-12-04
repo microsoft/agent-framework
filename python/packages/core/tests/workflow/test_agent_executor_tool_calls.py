@@ -27,6 +27,7 @@ from agent_framework import (
     InMemoryCheckpointStorage,
     InMemoryHistoryProvider,
     Message,
+    RawAgent,
     ResponseStream,
     WorkflowBuilder,
     WorkflowContext,
@@ -37,6 +38,7 @@ from agent_framework import (
 )
 from agent_framework._clients import BaseChatClient
 from agent_framework._tools import FunctionInvocationLayer
+from agent_framework._types import _get_operation_state, _set_operation_state
 from agent_framework.exceptions import AgentInvalidResponseException
 
 
@@ -946,6 +948,72 @@ class ComputerUseMockChatClient(BaseChatClient[Any]):
             return ChatResponse(messages=Message(role="assistant", contents=contents))
 
         return response()
+
+
+@pytest.mark.parametrize("agent_type", [Agent, RawAgent])
+async def test_agent_executor_keeps_trailing_metadata_with_computer_request_operation(
+    agent_type: type[RawAgent],
+) -> None:
+    class ForegroundComputerPauseClient(BaseChatClient[Any]):
+        def _inner_get_response(
+            self,
+            *,
+            messages: Sequence[Message],
+            stream: bool,
+            options: Mapping[str, Any],
+            **kwargs: Any,
+        ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+            async def updates() -> AsyncIterable[ChatResponseUpdate]:
+                progress = ChatResponseUpdate(
+                    contents=[Content.from_text("Checking the screen.")],
+                    role="assistant",
+                    response_id="computer-response",
+                    continuation_token={"resume": "foreground"},
+                )
+                _set_operation_state(progress, "in_progress")
+                yield progress
+
+                request = Content.from_computer_tool_call(
+                    id="computer-item",
+                    call_id="computer-call",
+                    actions=[{"type": "click", "x": 1, "y": 2}],
+                )
+                computer_request = ChatResponseUpdate(
+                    contents=[request],
+                    role="assistant",
+                    response_id="computer-response",
+                )
+                _set_operation_state(computer_request, "in_progress")
+                yield computer_request
+
+                terminal = ChatResponseUpdate(response_id="computer-response")
+                _set_operation_state(terminal, "terminal")
+                yield terminal
+
+            return self._build_response_stream(updates())
+
+    workflow = WorkflowBuilder(
+        start_executor=agent_type(
+            client=ForegroundComputerPauseClient(),
+            name="ComputerAgent",
+        )
+    ).build()
+    events = [event async for event in workflow.run("Use the computer", stream=True)]
+
+    terminal_markers = [
+        event.data
+        for event in events
+        if event.type == "intermediate"
+        and isinstance(event.data, AgentResponseUpdate)
+        and _get_operation_state(event.data) == "terminal"
+    ]
+    assert len(terminal_markers) == 1
+    assert terminal_markers[0].response_id == "computer-response"
+    assert any(event.type == "request_info" for event in events)
+    assert not any(
+        event.type == "output" and isinstance(event.data, AgentResponseUpdate) and not event.data.contents
+        for event in events
+    )
 
 
 class MixedComputerFunctionClient(FunctionInvocationLayer[Any], BaseChatClient[Any]):

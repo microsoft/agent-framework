@@ -2091,6 +2091,310 @@ class TestHandleInvoke:
         assert agent.calls[0]["messages"] == "Hi"
         assert agent.calls[0]["stream"] is True
 
+    @pytest.mark.parametrize(
+        ("parts", "expected_deltas"),
+        [
+            (
+                [('{"sum":', "append"), ("43}", "append"), ('{"sum":43}', "replace")],
+                ['{"sum":', "43}"],
+            ),
+            ([('{"sum":', "append"), ('{"sum":43}', "replace")], ['{"sum":', "43}"]),
+            ([('{"sum":43}', "replace")], ['{"sum":43}']),
+            (
+                [('{"sum":', "replace"), ('{"sum":43', "replace"), ("}", "append"), ('{"sum":43}', "replace")],
+                ['{"sum":', "43", "}"],
+            ),
+        ],
+    )
+    async def test_streaming_text_snapshots_emit_only_missing_receipt_text(
+        self, parts: list[tuple[str, Literal["append", "replace"]]], expected_deltas: list[str]
+    ) -> None:
+        agent = _FakeAgent(
+            stream_updates=[
+                AgentResponseUpdate(contents=[Content.from_text(text, merge_mode=mode)], message_id="answer")
+                for text, mode in parts
+            ]
+        )
+        server = InvocationsHostServer(agent)
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        events = _parse_sse_events(await _collect_stream(response))
+        deltas = [data["text"] for event, data in events if event == "delta"]
+        assert deltas == expected_deltas
+        assert json.loads("".join(deltas)) == {"sum": 43}
+        assert events[-1] == ("done", {"session_id": "sess-1"})
+
+    @pytest.mark.parametrize("replacement", ["Goodbye", "Hello", ""])
+    async def test_streaming_divergent_or_shrinking_snapshot_fails(self, replacement: str) -> None:
+        agent = _FakeAgent(
+            stream_updates=[
+                AgentResponseUpdate(contents=[Content.from_text("Hello world")]),
+                AgentResponseUpdate(contents=[Content.from_text(replacement, merge_mode="replace")]),
+            ]
+        )
+        server = InvocationsHostServer(agent)
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        assert _parse_sse_events(await _collect_stream(response)) == [
+            ("delta", {"text": "Hello world"}),
+            ("error", {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500}),
+        ]
+
+    @pytest.mark.parametrize("boundary", ["message", "function_call"])
+    async def test_streaming_independent_text_runs_keep_identical_answers(self, boundary: str) -> None:
+        updates = [
+            AgentResponseUpdate(contents=[Content.from_text("Hello")], message_id="answer"),
+            AgentResponseUpdate(contents=[Content.from_text("Hello", merge_mode="replace")], message_id="answer"),
+        ]
+        if boundary == "function_call":
+            updates.append(
+                AgentResponseUpdate(
+                    contents=[Content.from_function_call("call-1", "lookup", arguments="{}")],
+                    message_id="answer",
+                )
+            )
+            message_id = "answer"
+        else:
+            message_id = "next-answer"
+        updates.extend([
+            AgentResponseUpdate(contents=[Content.from_text("Hello", merge_mode="replace")], message_id=message_id),
+            AgentResponseUpdate(contents=[Content.from_text("Hello", merge_mode="replace")], message_id=message_id),
+        ])
+        server = InvocationsHostServer(_FakeAgent(stream_updates=updates))
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        assert _parse_sse_events(await _collect_stream(response)) == [
+            ("delta", {"text": "Hello"}),
+            ("delta", {"text": "Hello"}),
+            ("done", {"session_id": "sess-1"}),
+        ]
+
+    @pytest.mark.parametrize("late_metadata", ["message_id", "author_name"])
+    async def test_streaming_late_message_metadata_does_not_repeat_existing_text(self, late_metadata: str) -> None:
+        late_update = (
+            AgentResponseUpdate(
+                contents=[Content.from_text("Hello", merge_mode="replace")],
+                message_id="answer",
+            )
+            if late_metadata == "message_id"
+            else AgentResponseUpdate(
+                contents=[Content.from_text("Hello", merge_mode="replace")],
+                author_name="answer",
+            )
+        )
+        agent = _FakeAgent(
+            stream_updates=[
+                AgentResponseUpdate(contents=[Content.from_text("Hello")]),
+                late_update,
+            ]
+        )
+        server = InvocationsHostServer(agent)
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        assert _parse_sse_events(await _collect_stream(response)) == [
+            ("delta", {"text": "Hello"}),
+            ("done", {"session_id": "sess-1"}),
+        ]
+
+    @pytest.mark.parametrize("boundary", ["message_id", "author_name", "role"])
+    async def test_streaming_resets_text_on_message_metadata_boundary(self, boundary: str) -> None:
+        next_message_id = "next-answer" if boundary == "message_id" else "answer"
+        next_author_name = "B" if boundary == "author_name" else "A"
+        next_role = "user" if boundary == "role" else "assistant"
+        updates = [
+            AgentResponseUpdate(
+                contents=[Content.from_text("Hello")],
+                message_id="answer",
+                author_name="A",
+                role="assistant",
+            ),
+            AgentResponseUpdate(contents=[Content.from_text("!")]),
+            AgentResponseUpdate(
+                contents=[Content.from_text("Hello", merge_mode="replace")],
+                message_id=next_message_id,
+                author_name=next_author_name,
+                role=next_role,
+            ),
+        ]
+        server = InvocationsHostServer(_FakeAgent(stream_updates=updates))
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        assert _parse_sse_events(await _collect_stream(response)) == [
+            ("delta", {"text": "Hello"}),
+            ("delta", {"text": "!"}),
+            ("delta", {"text": "Hello"}),
+            ("done", {"session_id": "sess-1"}),
+        ]
+
+    async def test_streaming_refusal_replacement_is_scoped_to_its_output_kind(self) -> None:
+        refusal = {"core": {"model_output_kind": "refusal"}}
+        agent = _FakeAgent(
+            stream_updates=[
+                AgentResponseUpdate(contents=[Content.from_text("Hello")]),
+                AgentResponseUpdate(contents=[Content.from_text("I cannot", additional_properties=refusal)]),
+                AgentResponseUpdate(
+                    contents=[
+                        Content.from_text(
+                            "I cannot help",
+                            merge_mode="replace",
+                            additional_properties=refusal,
+                        )
+                    ]
+                ),
+            ]
+        )
+        server = InvocationsHostServer(agent)
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        assert _parse_sse_events(await _collect_stream(response)) == [
+            ("delta", {"text": "Hello"}),
+            ("delta", {"text": "I cannot"}),
+            ("delta", {"text": " help"}),
+            ("done", {"session_id": "sess-1"}),
+        ]
+
+    async def test_streaming_message_replacement_normalizes_multipart_snapshot(self) -> None:
+        agent = _FakeAgent(
+            stream_updates=[
+                AgentResponseUpdate(contents=[Content.from_text("Hello")]),
+                AgentResponseUpdate(
+                    contents=[
+                        Content.from_text("Hello", merge_mode="replace"),
+                        Content.from_text(" world"),
+                    ],
+                    merge_mode="replace",
+                ),
+            ]
+        )
+        server = InvocationsHostServer(agent)
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        assert _parse_sse_events(await _collect_stream(response)) == [
+            ("delta", {"text": "Hello"}),
+            ("delta", {"text": " world"}),
+            ("done", {"session_id": "sess-1"}),
+        ]
+
+    async def test_streaming_content_replacement_normalizes_multipart_run(self) -> None:
+        agent = _FakeAgent(
+            stream_updates=[
+                AgentResponseUpdate(contents=[Content.from_text("Hello")]),
+                AgentResponseUpdate(contents=[Content.from_text(" world")]),
+                AgentResponseUpdate(
+                    contents=[
+                        Content.from_text("Hello", merge_mode="replace"),
+                        Content.from_text(" world"),
+                    ]
+                ),
+            ]
+        )
+        server = InvocationsHostServer(agent)
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        assert _parse_sse_events(await _collect_stream(response)) == [
+            ("delta", {"text": "Hello"}),
+            ("delta", {"text": " world"}),
+            ("done", {"session_id": "sess-1"}),
+        ]
+
+    async def test_streaming_message_replacement_is_idempotent_without_content_replace(self) -> None:
+        agent = _FakeAgent(
+            stream_updates=[
+                AgentResponseUpdate(contents=[Content.from_text("Hello")]),
+                AgentResponseUpdate(
+                    contents=[Content.from_text("Hello")],
+                    merge_mode="replace",
+                ),
+            ]
+        )
+        server = InvocationsHostServer(agent)
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        assert _parse_sse_events(await _collect_stream(response)) == [
+            ("delta", {"text": "Hello"}),
+            ("done", {"session_id": "sess-1"}),
+        ]
+
+    async def test_streaming_message_replacement_rejects_empty_snapshot(self) -> None:
+        agent = _FakeAgent(
+            stream_updates=[
+                AgentResponseUpdate(contents=[Content.from_text("Hello")]),
+                AgentResponseUpdate(contents=[], merge_mode="replace"),
+            ]
+        )
+        server = InvocationsHostServer(agent)
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        assert _parse_sse_events(await _collect_stream(response)) == [
+            ("delta", {"text": "Hello"}),
+            ("error", {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500}),
+        ]
+
+    async def test_streaming_empty_replacement_without_prior_text_completes(self) -> None:
+        agent = _FakeAgent(stream_updates=[AgentResponseUpdate(contents=[], merge_mode="replace")])
+        server = InvocationsHostServer(agent)
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        assert _parse_sse_events(await _collect_stream(response)) == [("done", {"session_id": "sess-1"})]
+
+    async def test_streaming_mixed_output_message_replacement_is_idempotent(self) -> None:
+        refusal = {"core": {"model_output_kind": "refusal"}}
+        agent = _FakeAgent(
+            stream_updates=[
+                AgentResponseUpdate(contents=[Content.from_text("Hello")]),
+                AgentResponseUpdate(contents=[Content.from_text("I cannot", additional_properties=refusal)]),
+                AgentResponseUpdate(
+                    contents=[
+                        Content.from_text("Hello", merge_mode="replace"),
+                        Content.from_text("I cannot", merge_mode="replace", additional_properties=refusal),
+                    ],
+                    merge_mode="replace",
+                ),
+            ]
+        )
+        server = InvocationsHostServer(agent)
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        assert _parse_sse_events(await _collect_stream(response)) == [
+            ("delta", {"text": "Hello"}),
+            ("delta", {"text": "I cannot"}),
+            ("done", {"session_id": "sess-1"}),
+        ]
+
+    async def test_streaming_usage_does_not_split_text_snapshot(self) -> None:
+        agent = _FakeAgent(
+            stream_updates=[
+                AgentResponseUpdate(
+                    contents=[
+                        Content.from_text("Hello "),
+                        Content.from_usage({"input_token_count": 1}),
+                        Content.from_text("world"),
+                    ]
+                ),
+                AgentResponseUpdate(contents=[Content.from_usage({"output_token_count": 2})]),
+                AgentResponseUpdate(contents=[Content.from_text("Hello world", merge_mode="replace")]),
+            ]
+        )
+        server = InvocationsHostServer(agent)
+        with _request_context(session_id="sess-1"):
+            response = await server._handle_invoke(_make_request({"messages": "Hi", "stream": True}))
+        assert isinstance(response, StreamingResponse)
+        events = _parse_sse_events(await _collect_stream(response))
+        assert "".join(data["text"] for event, data in events if event == "delta") == "Hello world"
+        assert events[-1] == ("done", {"session_id": "sess-1"})
+
     async def test_session_state_is_restored_across_requests_and_hosts(self) -> None:
         def update_session(session: AgentSession) -> None:
             session.state["turn"] = session.state.get("turn", 0) + 1

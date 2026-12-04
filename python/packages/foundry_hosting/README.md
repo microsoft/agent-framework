@@ -863,6 +863,8 @@ report a client input error; other parser exceptions are internal failures.
 
 Non-streaming success is JSON `{"response": "..."}`. Streaming success is real SSE
 `event: delta` with `{"text": "..."}`, followed by `event: done` with the platform sandbox `session_id`.
+Text replacement snapshots emit only the suffix not already streamed; identical snapshots emit no extra delta.
+A snapshot that rewrites or removes already-streamed text fails with an SSE `error`, since deltas cannot retract text.
 The `done` event is sent only after the final MAF `ResponseStream` is finalized and the session is persisted.
 Client validation errors return JSON HTTP 400 before streaming where possible. Provider errors are logged and
 sanitized as JSON HTTP 500 or an SSE `error`; a cross-process ETag conflict is JSON HTTP 409 or an SSE `error`

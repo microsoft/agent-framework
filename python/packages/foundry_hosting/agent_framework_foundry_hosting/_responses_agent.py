@@ -95,6 +95,7 @@ from ._responses_shared import (
     _check_input_file_size,  # pyright: ignore[reportPrivateUsage]
     _create_response_event_stream,  # pyright: ignore[reportPrivateUsage]
     _encode_native_approval_id,  # pyright: ignore[reportPrivateUsage]
+    _has_token_usage,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
     _InvalidPromptFailure,  # pyright: ignore[reportPrivateUsage]
     _items_to_messages,  # pyright: ignore[reportPrivateUsage]
@@ -2183,9 +2184,13 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             updates: _SignalledIterator[AgentResponseUpdate] | None = None
             deferred_updates: list[AgentResponseUpdate] = []
             deferred_bytes = 0
+            streamed_usage = False
 
             async def publish_updates(
-                update_batch: Sequence[AgentResponseUpdate], *, complete_message: bool = False
+                update_batch: Sequence[AgentResponseUpdate],
+                *,
+                complete_message: bool = False,
+                usage_already_recorded: bool = False,
             ) -> AsyncGenerator[ResponseStreamEvent]:
                 projected_updates = list(update_batch)
                 approval_wire_ids: dict[str, str] = {}
@@ -2278,13 +2283,16 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                         complete_message=complete_message,
                         approval_session_id=session.session_id,
                         approval_wire_ids=approval_wire_ids or None,
+                        usage_already_recorded=usage_already_recorded,
                     ):
                         yield event
 
             async def publish_update(
                 update: AgentResponseUpdate, *, complete_message: bool = False
             ) -> AsyncGenerator[ResponseStreamEvent]:
-                async for event in publish_updates([update], complete_message=complete_message):
+                async for event in publish_updates(
+                    [update], complete_message=complete_message, usage_already_recorded=True
+                ):
                     yield event
 
             if provider_background:
@@ -2328,6 +2336,10 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 updates = _SignalledIterator(inner_stream, context.shutdown, cancellation_signal)
                 async with aclosing(updates):
                     async for update in updates:
+                        for content in update.contents:
+                            if content.type == "usage" and _has_token_usage(content.usage_details):
+                                tracker.record_usage(content)
+                                streamed_usage = True
                         if not stored and any(
                             content.type in ("function_approval_request", "oauth_consent_request")
                             or content.user_input_request
@@ -2363,13 +2375,15 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                                 yield event
             if inner_stream is not None and isinstance(updates, _SignalledIterator) and not updates.signalled:
                 final = await inner_stream.get_final_response()
+                if not streamed_usage and final.usage_details is not None and _has_token_usage(final.usage_details):
+                    tracker.record_usage(Content.from_usage(final.usage_details))
                 if final.continuation_token is not None and final.finish_reason is None:
                     raise RuntimeError(
                         "The inner agent returned an unfinished provider response; "
                         "configure background_source='inference_service' with history_source='inference_service' "
                         "to resume it."
                     )
-                async for event in publish_updates(deferred_updates):
+                async for event in publish_updates(deferred_updates, usage_already_recorded=True):
                     yield event
         except (asyncio.CancelledError, GeneratorExit):
             request_interrupted = True
