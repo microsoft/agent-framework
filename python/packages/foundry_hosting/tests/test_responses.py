@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -55,6 +56,7 @@ from agent_framework import (
     ServiceSessionId,
     SessionStore,
     SupportsAgentRun,
+    UsageDetails,
     WorkflowAgent,
     tool,
 )
@@ -131,6 +133,10 @@ from agent_framework_foundry_hosting._toolbox import (
     consent_url_from_error,
 )
 
+from .foundry_hosting.usage_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    create_stream_with_restored_usage,
+    yield_updates,
+)
 from .foundry_hosting.web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     _DOCS_SOURCE_URL,
     _expected_source_citations,
@@ -3067,6 +3073,55 @@ class TestAgentSessionPersistence:
         assert len(updates) == 1
         assert updates[0].contents == []
         assert updates[0].finish_reason == "content_filter"
+
+    @pytest.mark.parametrize(
+        ("total", "expected"),
+        [
+            ({"input_token_count": 9}, 9),
+            ({"input_token_count": 0}, 0),
+            ({}, 4),
+            ({"provider_call_count": 1}, 4),
+            (None, 4),
+        ],
+        ids=["total", "zero-total", "empty-total", "provider-only-total", "message-only"],
+    )
+    async def test_provider_background_uses_response_total_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, total: UsageDetails | None, expected: int
+    ) -> None:
+        message = Message(
+            role="assistant",
+            contents=[Content.from_text("done"), Content.from_usage({"input_token_count": 4})],
+        )
+        response = AgentResponse(messages=[message], usage_details=total)
+        original = response.to_dict()
+        agent = Agent(client=_ServiceStorageRecordingClient())
+
+        async def run(messages: Any = None, *, session: AgentSession, **kwargs: Any) -> AgentResponse:
+            del messages, kwargs
+            session.service_session_id = "private-service-conversation"
+            return response
+
+        monkeypatch.setattr(agent, "run", MagicMock(side_effect=run))
+        server = _make_server(
+            agent,
+            session_store=SessionStore(),
+            history_source="inference_service",
+            background_source="inference_service",
+            resilient_background=True,
+            response_store=FileResponseStore(storage_dir=tmp_path),
+        )
+        request = CreateResponse(input="hello", store=True, background=True)
+        context = ResponseContext(response_id="outer-response", mode_flags=MagicMock())
+        with patch.object(ResponseContext, "get_input_items", new=AsyncMock(return_value=[])):
+            events = [event async for event in server._handle_response(request, context, asyncio.Event())]
+
+        completed = next(
+            event["response"]
+            for event in events
+            if isinstance(event, Mapping) and event["type"] == "response.completed"
+        )
+        assert completed["usage"]["input_tokens"] == expected
+        assert response.to_dict() == original
 
     @pytest.mark.parametrize("annotate_prefix", [False, True])
     async def test_provider_background_preserves_completed_text_part_citation_offsets(
@@ -6618,6 +6673,149 @@ class TestStreaming:
         assert resp.status_code == 200
         usage = _parse_sse_events(resp.text)[-1]["data"]["response"]["usage"]
         assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (*expected, sum(expected))
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        ("streamed_usage", "final_usage", "expected"),
+        [
+            pytest.param(None, {"input_token_count": 8, "output_token_count": 3}, (8, 3), id="final-only"),
+            pytest.param({}, {"input_token_count": 8, "output_token_count": 3}, (8, 3), id="empty-stream"),
+            pytest.param(
+                {"input_token_count": None},
+                {"input_token_count": 8, "output_token_count": 3},
+                (8, 3),
+                id="none-only-stream",
+            ),
+            pytest.param(
+                {"input_token_count": True},
+                {"input_token_count": 8, "output_token_count": 3},
+                (8, 3),
+                id="boolean-only-stream",
+            ),
+            pytest.param(
+                {"provider_call_count": 1},
+                {"input_token_count": 8, "output_token_count": 3},
+                (8, 3),
+                id="provider-only-stream",
+            ),
+            pytest.param(
+                {"input_token_count": 0, "output_token_count": 0},
+                {"input_token_count": 8, "output_token_count": 3},
+                (0, 0),
+                id="zero-stream",
+            ),
+            pytest.param(
+                {"input_token_count": 4, "output_token_count": 1},
+                {"input_token_count": 8, "output_token_count": 3},
+                (4, 1),
+                id="stream-wins",
+            ),
+            pytest.param({}, None, None, id="empty-stream-no-final"),
+            pytest.param({"input_token_count": None}, None, None, id="none-only-stream-no-final"),
+            pytest.param({"provider_call_count": 1}, None, None, id="provider-only-stream-no-final"),
+            pytest.param(None, {}, None, id="empty-final"),
+            pytest.param(None, None, None, id="no-usage"),
+        ],
+    )
+    async def test_regular_agent_uses_final_usage_only_as_fallback(
+        self,
+        stream: bool,
+        streamed_usage: UsageDetails | None,
+        final_usage: UsageDetails | None,
+        expected: tuple[int, int] | None,
+    ) -> None:
+        contents = [Content.from_text("hello")]
+        if streamed_usage is not None:
+            contents.append(Content.from_usage(streamed_usage))
+        updates = [AgentResponseUpdate(role="assistant", contents=contents)]
+        original_updates = [update.to_dict() for update in updates]
+        final = AgentResponse(messages=[Message("assistant", "hello")], usage_details=final_usage)
+        agent = _make_agent()
+        agent.run.side_effect = lambda **_kwargs: ResponseStream(yield_updates(updates), finalizer=lambda _: final)
+
+        resp = await _post(_make_server(agent), stream=stream)
+
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.text) if stream else []
+        body = events[-1]["data"]["response"] if stream else resp.json()
+        assert body["status"] == "completed", body
+        assert body["output"][0]["content"][0]["text"] == "hello"
+        if expected is None:
+            assert body.get("usage") is None
+        else:
+            usage = body["usage"]
+            assert (usage["input_tokens"], usage["output_tokens"]) == expected
+        assert [update.to_dict() for update in updates] == original_updates
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("empty_usage", [{}, {"input_token_count": None}], ids=["empty", "none-only"])
+    async def test_empty_usage_snapshot_does_not_replace_usable_streamed_usage(
+        self, stream: bool, empty_usage: UsageDetails
+    ) -> None:
+        updates = [
+            AgentResponseUpdate(contents=[Content.from_usage({"input_token_count": 4, "output_token_count": 1})]),
+            AgentResponseUpdate(contents=[Content.from_usage(empty_usage, merge_mode="replace")]),
+        ]
+        final = AgentResponse(usage_details={"input_token_count": 8, "output_token_count": 3})
+        agent = _make_agent()
+        agent.run.side_effect = lambda **_kwargs: ResponseStream(yield_updates(updates), finalizer=lambda _: final)
+
+        response = await _post(_make_server(agent), stream=stream)
+
+        body = _parse_sse_events(response.text)[-1]["data"]["response"] if stream else response.json()
+        assert body["status"] == "completed", body
+        assert (body["usage"]["input_tokens"], body["usage"]["output_tokens"]) == (4, 1)
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_unfinished_agent_response_keeps_final_usage(self, stream: bool) -> None:
+        final = AgentResponse(
+            usage_details={"input_token_count": 8, "output_token_count": 3},
+            continuation_token=OpenAIContinuationToken(response_id="private-provider-token"),
+        )
+        agent = _make_agent()
+        agent.run.side_effect = lambda **_kwargs: ResponseStream(yield_updates([]), finalizer=lambda _: final)
+
+        response = await _post(_make_server(agent), stream=stream)
+
+        body = _parse_sse_events(response.text)[-1]["data"]["response"] if stream else response.json()
+        assert body["status"] == "failed", body
+        assert (body["usage"]["input_tokens"], body["usage"]["output_tokens"]) == (8, 3)
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        ("streamed_usage", "expected"),
+        [
+            (None, (15, 4)),
+            ({"input_token_count": 4, "output_token_count": 1}, (11, 2)),
+            ({"input_token_count": 0, "output_token_count": 0}, (7, 1)),
+        ],
+        ids=["final-fallback", "streamed", "zero-streamed"],
+    )
+    async def test_restored_usage_does_not_suppress_current_run_fallback(
+        self,
+        stream: bool,
+        streamed_usage: UsageDetails | None,
+        expected: tuple[int, int],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(
+            "agent_framework_foundry_hosting._responses_agent._create_response_event_stream",
+            partial(create_stream_with_restored_usage, usage=UsageDetails(input_token_count=7, output_token_count=1)),
+        )
+        updates = (
+            [AgentResponseUpdate(contents=[Content.from_usage(streamed_usage, merge_mode="replace")])]
+            if streamed_usage is not None
+            else []
+        )
+        final = AgentResponse(usage_details={"input_token_count": 8, "output_token_count": 3})
+        agent = _make_agent()
+        agent.run.side_effect = lambda **_kwargs: ResponseStream(yield_updates(updates), finalizer=lambda _: final)
+
+        response = await _post(_make_server(agent), stream=stream)
+
+        body = _parse_sse_events(response.text)[-1]["data"]["response"] if stream else response.json()
+        assert body["status"] == "completed", body
+        assert (body["usage"]["input_tokens"], body["usage"]["output_tokens"]) == expected
 
     async def test_function_call_streaming(self) -> None:
         agent = _make_agent(
@@ -10327,6 +10525,112 @@ class TestFunctionApprovalRoundTrip:
         assert decisions[0].function_call.arguments == restored_arguments
 
     @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("failure", ["agent", "storage", "count", "bytes", "serialization"])
+    async def test_deferred_approval_failure_keeps_observed_usage(
+        self,
+        stream: bool,
+        failure: str,
+        deferred_approval_agent: Callable[
+            [Sequence[AgentResponseUpdate], bool],
+            tuple[MagicMock, list[AgentResponseUpdate], asyncio.Event],
+        ],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        later_contents = [Content.from_usage({"input_token_count": 5, "output_token_count": 3})]
+        if failure == "serialization":
+            later_contents.insert(0, Content.from_text("invalid", additional_properties={"invalid": float("nan")}))
+        agent, updates, closed = deferred_approval_agent(
+            [AgentResponseUpdate(role="assistant", contents=later_contents)], False
+        )
+        updates[0].contents.append(Content.from_usage({"input_token_count": 2, "output_token_count": 1}))
+        original_updates = [update.to_json() for update in updates]
+        if failure == "agent":
+            agent.run.side_effect = lambda **_kwargs: ResponseStream(
+                _raising_updates("agent failed", initial_updates=updates), finalizer=AgentResponse.from_updates
+            )
+        elif failure == "storage":
+            raw_agent = _make_agent()
+            raw_agent.create_session.side_effect = agent.create_session.side_effect
+            raw_agent.run.side_effect = agent.run.side_effect
+            agent = raw_agent
+        elif failure == "count":
+            monkeypatch.setattr("agent_framework_foundry_hosting._responses_agent._MAX_DEFERRED_APPROVAL_UPDATES", 1)
+        elif failure == "bytes":
+            first_size = len(
+                updates[0].to_json(ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            )
+            monkeypatch.setattr(
+                "agent_framework_foundry_hosting._responses_agent._MAX_DEFERRED_APPROVAL_BYTES", first_size
+            )
+
+        response = await _post(
+            _make_server(agent, session_store=SessionStore(), history_source="agent_managed"),
+            stream=stream,
+            store=False if failure == "storage" else None,
+        )
+
+        assert response.status_code == 200
+        events = _parse_sse_events(response.text) if stream else []
+        body = events[-1]["data"]["response"] if stream else response.json()
+        assert body["status"] == "failed", body
+        assert agent.run.call_count == 1
+        usage = body.get("usage")
+        assert usage is not None, body
+        expected = (2, 1) if failure == "storage" else (7, 4)
+        assert (usage["input_tokens"], usage["output_tokens"]) == expected
+        assert not any(item["type"] == "mcp_approval_request" for item in body["output"])
+        assert not any(event["data"].get("item", {}).get("type") == "mcp_approval_request" for event in events)
+        if failure != "agent":
+            assert closed.is_set()
+        assert [update.to_json() for update in updates] == original_updates
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_partial_deferred_publication_counts_usage_once(
+        self,
+        stream: bool,
+        deferred_approval_agent: Callable[
+            [Sequence[AgentResponseUpdate], bool],
+            tuple[MagicMock, list[AgentResponseUpdate], asyncio.Event],
+        ],
+    ) -> None:
+        agent, updates, _ = deferred_approval_agent(
+            [
+                AgentResponseUpdate(
+                    role="assistant",
+                    contents=[
+                        Content.from_text("first"),
+                        Content.from_usage({"input_token_count": 5, "output_token_count": 2}),
+                    ],
+                ),
+                AgentResponseUpdate(
+                    role="assistant",
+                    contents=[
+                        Content.from_text("different", merge_mode="replace"),
+                        Content.from_usage({"input_token_count": 7, "output_token_count": 3}),
+                    ],
+                ),
+            ],
+            False,
+        )
+        updates[0].contents.append(Content.from_usage({"input_token_count": 2, "output_token_count": 1}))
+        original_updates = [update.to_dict() for update in updates]
+        agent.run.side_effect = lambda **_kwargs: ResponseStream(
+            yield_updates(updates), finalizer=lambda _: AgentResponse()
+        )
+
+        response = await _post(
+            _make_server(agent, session_store=SessionStore(), history_source="agent_managed"), stream=stream
+        )
+
+        assert response.status_code == 200
+        events = _parse_sse_events(response.text) if stream else []
+        body = events[-1]["data"]["response"] if stream else response.json()
+        assert body["status"] == "failed", body
+        assert "divergent replacement text snapshot" in body["error"]["message"]
+        assert (body["usage"]["input_tokens"], body["usage"]["output_tokens"]) == (14, 6)
+        assert [update.to_dict() for update in updates] == original_updates
+
+    @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("limit", ["count", "bytes"])
     @pytest.mark.parametrize("overflow", [False, True], ids=["exact-limit", "over-limit"])
     async def test_deferred_approval_output_has_count_and_byte_limits(
@@ -10595,6 +10899,69 @@ class TestFunctionApprovalRoundTrip:
         _assert_failed_in_stream(replay, "The stored approval does not match the current native pending request.")
         assert executions == (["/safe"] if approved else [])
         assert len(calls) == 3
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("history_source", ["host_managed", "agent_managed"])
+    @pytest.mark.parametrize("approved", [False, True])
+    @pytest.mark.parametrize(
+        "native_approval_agent",
+        [{"paths": ("/safe",), "usage": True}],
+        indirect=True,
+    )
+    async def test_native_approval_usage_preserves_resume_and_history(
+        self,
+        stream: bool,
+        history_source: str,
+        approved: bool,
+        native_approval_agent: tuple[Agent, list[str], list[list[Message]]],
+    ) -> None:
+        from agent_framework._tools import _load_pending_approval_requests
+
+        agent, executions, calls = native_approval_agent
+        store = SessionStore()
+        server = _make_server(agent, session_store=store, history_source=history_source)
+        first = await _post(server, stream=stream)
+        first_body = _parse_sse_events(first.text)[-1]["data"]["response"] if stream else first.json()
+        assert first_body["status"] == "completed", first_body
+        assert (first_body["usage"]["input_tokens"], first_body["usage"]["output_tokens"]) == (10, 1)
+        assert [item["type"] for item in first_body["output"]] == ["function_call", "mcp_approval_request"]
+        wire_id = next(item["id"] for item in first_body["output"] if item["type"] == "mcp_approval_request")
+        session = await store.get(first_body["id"])
+        assert session is not None and set(_load_pending_approval_requests(session)) == {"native-call"}
+        assert executions == []
+        await store.set(first_body["id"], AgentSession.from_dict(json.loads(json.dumps(session.to_dict()))))
+
+        decision = {"type": "mcp_approval_response", "approval_request_id": wire_id, "approve": approved}
+        second = await _post_json(
+            server, {"input": [decision], "previous_response_id": first_body["id"], "stream": stream}
+        )
+        second_body = _parse_sse_events(second.text)[-1]["data"]["response"] if stream else second.json()
+        assert second_body["status"] == "completed", second_body
+        assert (second_body["usage"]["input_tokens"], second_body["usage"]["output_tokens"]) == (20, 2)
+        assert [item["type"] for item in second_body["output"]] == ["function_call_output", "message"]
+        assert first_body["output"][0]["call_id"] == second_body["output"][0]["call_id"] == "provider-call"
+        assert executions == (["/safe"] if approved else [])
+        paired = [
+            (content.type, content.call_id)
+            for message in calls[-1]
+            for content in message.contents
+            if content.type in ("function_call", "function_result")
+        ]
+        assert paired == [("function_call", "provider-call"), ("function_result", "provider-call")]
+        saved = await store.get(second_body["id"])
+        assert saved is not None and not _load_pending_approval_requests(saved)
+
+        third = await _post_json(server, {"input": "continue", "previous_response_id": second_body["id"]})
+        assert third.json()["status"] == "completed", third.json()
+        assert executions == (["/safe"] if approved else [])
+        assert not any(
+            content.type in ("function_approval_request", "function_approval_response")
+            for message in calls[-1]
+            for content in message.contents
+        )
+        replay = await _post_json(server, {"input": [decision], "previous_response_id": second_body["id"]})
+        _assert_failed_in_stream(replay, "The stored approval does not match the current native pending request.")
+        assert executions == (["/safe"] if approved else []) and len(calls) == 3
 
     @pytest.mark.parametrize("stream", [False, True])
     async def test_wire_correlation_cannot_cross_native_sessions(
