@@ -44,6 +44,8 @@ class MCPToolInvocation:
     ``arguments`` contains JSON-serialisable tool arguments; ``headers`` contains
     evaluated outbound headers. ``connection_name`` is available to custom
     handlers and client providers that resolve host-owned connections.
+    ``approved`` is true only when a user affirmatively approved this exact
+    ``arguments`` map; handlers should then send it without modification.
     """
 
     server_url: str
@@ -52,6 +54,7 @@ class MCPToolInvocation:
     arguments: dict[str, Any] = field(default_factory=dict)  # type: ignore[reportUnknownVariableType]
     headers: dict[str, str] = field(default_factory=dict)  # type: ignore[reportUnknownVariableType]
     connection_name: str | None = None
+    approved: bool = False
 
 
 @dataclass
@@ -99,6 +102,12 @@ class DefaultMCPToolHandler:
     Implicit server-side state does not survive later calls, approval waits, or
     checkpoint resumes. Use a custom scoped handler or explicit remote state
     handles when continuity is required.
+
+    Arguments are filtered to the tool's discovered ``inputSchema`` properties,
+    except for approved invocations: their reviewed ``arguments`` are sent
+    unchanged on every attempt, including names the server's current schema no
+    longer declares. The reserved ``_meta`` key is always sent as MCP request
+    metadata rather than as a tool argument.
 
     This handler performs no URL filtering or SSRF protection.
 
@@ -159,6 +168,9 @@ class DefaultMCPToolHandler:
                 load_prompts=False,
                 http_client=client,
                 static_headers=dict(invocation.headers),
+                # A reviewed argument map must not be re-projected onto the schema advertised by
+                # this session's (or a reconnect's) discovery.
+                additional_tool_argument_names=list(invocation.arguments) if invocation.approved else None,
                 max_discovery_pages=self._max_discovery_pages,
                 max_discovery_items=self._max_discovery_items,
             )
