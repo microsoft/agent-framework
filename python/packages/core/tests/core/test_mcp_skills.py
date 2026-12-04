@@ -852,7 +852,7 @@ class TestListedMCPSkill:
 
     def test_dynamic_manifest_is_rejected(self, descriptor: MCPListedSkill, client: AsyncMock) -> None:
         descriptor.resources = "dynamic"
-        with pytest.raises(ValueError, match="static resource manifest"):
+        with pytest.raises(ValueError, match="directoryRead"):
             _ListedMCPSkill(descriptor, server_name="origin", client=client)
         client.read_resource.assert_not_awaited()
 
@@ -1225,6 +1225,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
         *,
         advertise: bool = True,
         list_skills: Callable[..., Any] | None = None,
+        read_directory: Callable[..., Any] | None = None,
+        extra_resources: Mapping[str, str] | None = None,
     ) -> tuple[Any, list[str]]:
         from mcp.server.mcpserver import MCPServer
         from mcp.server.skills import Skills as ServerSkills
@@ -1240,7 +1242,15 @@ class TestMCPSkillsSourceExtensionDiscovery:
             return GetSkillResult(skill=listed)
 
         extensions = (
-            [ServerSkills(list_skills=list_skills or default_list_skills, get_skill=get_skill)] if advertise else []
+            [
+                ServerSkills(
+                    list_skills=list_skills or default_list_skills,
+                    get_skill=get_skill,
+                    read_directory=read_directory,
+                )
+            ]
+            if advertise
+            else []
         )
         server = MCPServer("catalog", extensions=extensions)
 
@@ -1253,6 +1263,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
         register("skill://index.json", SAMPLE_SKILL_INDEX)
         register("skill://unit-converter/SKILL.md", SAMPLE_SKILL_MD)
         register(cls._CHECKLIST_URI, "Checklist")
+        for uri, text in (extra_resources or {}).items():
+            register(uri, text)
         return server, reads
 
     async def test_negotiated_extension_lists_skills_without_reading_index(self) -> None:
@@ -1276,6 +1288,113 @@ class TestMCPSkillsSourceExtensionDiscovery:
             assert await skill.get_resource("references/other.md") is None
 
         assert reads == ["skill://unit-converter/SKILL.md", self._CHECKLIST_URI]
+
+    async def test_skills_catalog_is_paged_and_identical_cross_page_entries_are_deduplicated(self) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult
+
+        calls: list[str | None] = []
+        first = self._listed_skill()
+        second = self._listed_skill("another-skill")
+
+        async def list_skills(_ctx: Any, params: Any) -> ListSkillsResult:
+            calls.append(params.cursor)
+            if params.cursor is None:
+                return ListSkillsResult(skills=[first], next_cursor="next")
+            return ListSkillsResult(skills=[first, second])
+
+        server, reads = self._server(list_skills=list_skills)
+        async with Client(server, extensions=[Skills()]) as client:
+            skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+
+        assert [skill.frontmatter.name for skill in skills] == ["unit-converter", "another-skill"]
+        assert calls == [None, "next"]
+        assert reads == []
+
+    async def test_conflicting_cross_page_skill_descriptors_fail_without_fallback(self) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult
+
+        calls = 0
+        original = self._listed_skill()
+        conflicting = self._listed_skill()
+        conflicting.frontmatter["description"] = "A changed description."
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            nonlocal calls
+            calls += 1
+            return ListSkillsResult(
+                skills=[original if calls == 1 else conflicting],
+                next_cursor="next" if calls == 1 else None,
+            )
+
+        server, reads = self._server(list_skills=list_skills)
+        async with Client(server, extensions=[Skills()]) as client:
+            with pytest.raises(ValueError, match="conflicting descriptors"):
+                await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+
+        assert calls == 2
+        assert reads == []
+
+    @pytest.mark.parametrize(
+        ("limit_name", "limit", "entries", "expected_error"),
+        [
+            pytest.param("max_discovery_pages", 1, 1, "max_discovery_pages=1", id="page-limit"),
+            pytest.param("max_discovery_items", 1, 2, "max_discovery_items=1", id="item-limit"),
+        ],
+    )
+    async def test_skills_catalog_limits_fail_without_partial_results(
+        self, limit_name: str, limit: int, entries: int, expected_error: str
+    ) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult
+
+        async def list_skills(_ctx: Any, params: Any) -> ListSkillsResult:
+            if params.cursor is not None:
+                return ListSkillsResult(skills=[self._listed_skill("another-skill")])
+            skills = [self._listed_skill(f"skill-{index}") for index in range(entries)]
+            return ListSkillsResult(skills=skills, next_cursor="next" if limit_name == "max_discovery_pages" else None)
+
+        server, reads = self._server(list_skills=list_skills)
+        async with Client(server, extensions=[Skills()]) as client:
+            with pytest.raises(ValueError, match=expected_error):
+                await MCPSkillsSource(client=client, **{limit_name: limit}).get_skills(_SOURCE_CTX)
+
+        assert reads == []
+
+    async def test_repeated_skills_cursor_fails(self) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=[self._listed_skill()], next_cursor="")
+
+        server, reads = self._server(list_skills=list_skills)
+        async with Client(server, extensions=[Skills()]) as client:
+            with pytest.raises(ValueError, match="repeated pagination cursor"):
+                await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+
+        assert reads == []
+
+    async def test_mid_pagination_error_does_not_publish_catalog(self) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult
+
+        calls: list[str | None] = []
+
+        async def list_skills(_ctx: Any, params: Any) -> ListSkillsResult:
+            calls.append(params.cursor)
+            if params.cursor is None:
+                return ListSkillsResult(skills=[self._listed_skill()], next_cursor="next")
+            raise MCPError(INVALID_PARAMS, "second page failed")
+
+        server, reads = self._server(list_skills=list_skills)
+        async with Client(server, extensions=[Skills()]) as client:
+            with pytest.raises(MCPError, match="second page failed"):
+                await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+
+        assert calls == [None, "next"]
+        assert reads == []
 
     @pytest.mark.parametrize(
         ("client_opts_in", "server_advertises"),
@@ -1334,7 +1453,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
     async def test_non_conformant_listed_skill_propagates_without_partial_catalog(
         self, span_exporter: Any, enable_sensitive_data: bool, caplog: pytest.LogCaptureFixture
     ) -> None:
-        from mcp.client.extensions.skills import Skills, SkillsClient
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult
 
         malformed = MCPListedSkill.model_construct(
             uri="skill://Bad_Name/SKILL.md",
@@ -1342,17 +1462,17 @@ class TestMCPSkillsSourceExtensionDiscovery:
             resources=[MCPListedSkillResource(uri="skill://Bad_Name/SKILL.md", digest="sha256:" + "0" * 64, size=1)],
         )
         server, reads = self._server()
-        list_skills = AsyncMock(return_value=[self._listed_skill(), malformed])
+        page = ListSkillsResult.model_construct(skills=[self._listed_skill(), malformed], next_cursor=None)
         async with Client(server, extensions=[Skills()]) as client:
             source = MCPSkillsSource(client=client)
             with (
-                patch.object(SkillsClient, "list_skills", list_skills),
+                patch.object(client.session, "send_request", AsyncMock(return_value=page)) as send_request,
                 caplog.at_level("WARNING"),
                 pytest.raises(ValueError, match="Bad_Name"),
             ):
                 await source.get_skills(_SOURCE_CTX)
 
-        list_skills.assert_awaited_once()
+        send_request.assert_awaited_once()
         assert reads == []
         assert ("Bad_Name" in caplog.text) is enable_sensitive_data
         if not enable_sensitive_data:
@@ -1367,7 +1487,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert [type(skill) for skill in skills] == [MCPSkill]
         assert reads == ["skill://index.json"]
 
-    async def test_dynamic_manifest_is_skipped(self) -> None:
+    async def test_dynamic_manifest_is_skipped_without_directory_read(self, caplog: pytest.LogCaptureFixture) -> None:
         from mcp.client.extensions.skills import Skills
         from mcp.shared.skills import ListSkillsResult
 
@@ -1376,10 +1496,102 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         server, reads = self._server(list_skills=list_skills)
         async with Client(server, extensions=[Skills()]) as client:
-            skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+            with caplog.at_level("WARNING"):
+                skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
 
         assert [skill.frontmatter.name for skill in skills] == ["unit-converter"]
         assert reads == []
+        assert "does not advertise directoryRead" in caplog.text
+
+    async def test_dynamic_manifest_uses_bounded_directory_allowlist(self) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult, ReadDirectoryResult
+        from mcp.types import Resource
+
+        skill_md_uri = "skill://dynamic-skill/SKILL.md"
+        nested_resource_uri = "skill://dynamic-skill/references/checklist.md"
+        directory_calls: list[str] = []
+        dynamic_skill = self._listed_skill("dynamic-skill", dynamic=True)
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=[dynamic_skill])
+
+        async def read_directory(_ctx: Any, params: Any) -> ReadDirectoryResult:
+            uri = str(params.uri)
+            directory_calls.append(uri)
+            if uri == "skill://dynamic-skill":
+                return ReadDirectoryResult(
+                    resources=[
+                        Resource(uri=skill_md_uri, name="SKILL.md", mime_type="text/markdown"),
+                        Resource(
+                            uri="skill://dynamic-skill/references", name="references", mime_type="inode/directory"
+                        ),
+                    ]
+                )
+            if uri == "skill://dynamic-skill/references":
+                return ReadDirectoryResult(
+                    resources=[Resource(uri=nested_resource_uri, name="checklist.md", mime_type="text/markdown")]
+                )
+            raise AssertionError(f"Unexpected directory URI: {uri}")
+
+        server, reads = self._server(
+            list_skills=list_skills,
+            read_directory=read_directory,
+            extra_resources={skill_md_uri: SAMPLE_SKILL_MD, nested_resource_uri: "Checklist"},
+        )
+        async with Client(server, extensions=[Skills()]) as client:
+            skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+            assert len(skills) == 1
+            skill = skills[0]
+            assert isinstance(skill, _ListedMCPSkill)
+            assert directory_calls == []
+            assert await skill.get_content() == SAMPLE_SKILL_MD
+            assert directory_calls == []
+
+            resource = await skill.get_resource("references/checklist.md")
+            assert resource is not None
+            assert await resource.read() == "Checklist"
+            assert await skill.get_resource("not-listed.md") is None
+
+        assert directory_calls == ["skill://dynamic-skill", "skill://dynamic-skill/references"]
+        assert reads == [skill_md_uri, nested_resource_uri]
+
+    async def test_dynamic_manifest_directory_item_limit_fails_closed(self) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult, ReadDirectoryResult
+        from mcp.types import Resource
+
+        skill_md_uri = "skill://dynamic-skill/SKILL.md"
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=[self._listed_skill("dynamic-skill", dynamic=True)])
+
+        async def read_directory(_ctx: Any, _params: Any) -> ReadDirectoryResult:
+            return ReadDirectoryResult(
+                resources=[
+                    Resource(uri=skill_md_uri, name="SKILL.md", mime_type="text/markdown"),
+                    Resource(uri="skill://dynamic-skill/reference.md", name="reference.md", mime_type="text/markdown"),
+                ]
+            )
+
+        server, reads = self._server(list_skills=list_skills, read_directory=read_directory)
+        async with Client(server, extensions=[Skills()]) as client:
+            skill = (await MCPSkillsSource(client=client, max_discovery_items=1).get_skills(_SOURCE_CTX))[0]
+            with pytest.raises(ValueError, match="max_discovery_items=1"):
+                await skill.get_resource("reference.md")
+
+        assert reads == []
+
+    @pytest.mark.parametrize(
+        ("option", "value", "message"),
+        [
+            ("max_discovery_pages", 0, "max_discovery_pages must be positive or None"),
+            ("max_discovery_items", -1, "max_discovery_items must be positive or None"),
+        ],
+    )
+    def test_discovery_limits_must_be_positive_or_none(self, option: str, value: int, message: str) -> None:
+        with pytest.raises(ValueError, match=message):
+            MCPSkillsSource(client=AsyncMock(), **{option: value})
 
 
 # ---------------------------------------------------------------------------
