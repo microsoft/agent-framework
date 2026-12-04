@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import importlib
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from enum import Enum
 from time import perf_counter, time_ns
+from types import ModuleType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -40,7 +42,6 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from opentelemetry import metrics, trace
-from opentelemetry._logs import get_logger as get_otel_logger
 from typing_extensions import Sentinel
 
 from . import __version__ as version_info
@@ -55,6 +56,7 @@ else:
     from typing_extensions import TypeVar  # pragma: no cover
 
 if TYPE_CHECKING:  # pragma: no cover
+    from opentelemetry._logs import Logger
     from opentelemetry.sdk._logs.export import LogRecordExporter
     from opentelemetry.sdk.metrics.export import MetricExporter
     from opentelemetry.sdk.metrics.view import View
@@ -115,8 +117,25 @@ AgentT = TypeVar("AgentT", bound="SupportsAgentRun")
 ChatClientT = TypeVar("ChatClientT", bound="SupportsChatGetResponse[Any]")
 
 
+def _import_otel_logs(module_name: str) -> ModuleType:
+    """Import public OTel logs modules, falling back for SDKs older than 1.46."""
+    try:
+        return importlib.import_module(module_name)
+    except ModuleNotFoundError as ex:
+        if ex.name not in {"opentelemetry.logs", "opentelemetry.sdk.logs", "opentelemetry.sdk.logs.export"} or not (
+            module_name == ex.name or module_name.startswith(f"{ex.name}.")
+        ):
+            raise
+        return importlib.import_module(module_name.replace(".logs", "._logs"))
+
+
 logger = logging.getLogger("agent_framework")
-otel_event_logger = get_otel_logger("agent_framework", version_info)
+_otel_logs = _import_otel_logs("opentelemetry.logs")
+otel_event_logger: Logger = (
+    _otel_logs.get_logger("agent_framework", version=version_info)
+    if _otel_logs.__name__ == "opentelemetry.logs"
+    else _otel_logs.get_logger("agent_framework", instrumenting_library_version=version_info)
+)
 
 
 INNER_RESPONSE_TELEMETRY_CAPTURED_FIELDS: Final[contextvars.ContextVar[set[str] | None]] = contextvars.ContextVar(
@@ -1274,13 +1293,13 @@ class ObservabilitySettings:
 
         # 3. Add console exporters if explicitly enabled
         if self.enable_console_exporters:
-            from opentelemetry.sdk._logs.export import ConsoleLogRecordExporter
             from opentelemetry.sdk.metrics.export import ConsoleMetricExporter
             from opentelemetry.sdk.trace.export import ConsoleSpanExporter
 
+            logs_export = _import_otel_logs("opentelemetry.sdk.logs.export")
             exporters.extend([
                 ConsoleSpanExporter(),
-                ConsoleLogRecordExporter(),
+                logs_export.ConsoleLogRecordExporter(),
                 ConsoleMetricExporter(),
             ])
 
@@ -1305,12 +1324,8 @@ class ObservabilitySettings:
             views: Optional list of OpenTelemetry views for metrics. Default is empty list.
         """
         try:
-            from opentelemetry._logs import set_logger_provider
-            from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-            from opentelemetry.sdk._logs.export import (
-                BatchLogRecordProcessor,
-                LogRecordExporter,
-            )
+            otel_sdk_logs = _import_otel_logs("opentelemetry.sdk.logs")
+            logs_export = _import_otel_logs("opentelemetry.sdk.logs.export")
             from opentelemetry.sdk.metrics import MeterProvider
             from opentelemetry.sdk.metrics.export import (
                 MetricExporter,
@@ -1319,6 +1334,8 @@ class ObservabilitySettings:
             from opentelemetry.sdk.trace import TracerProvider
             from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
         except ModuleNotFoundError as ex:
+            if ex.name is not None and not ex.name.startswith("opentelemetry.sdk"):
+                raise
             raise ModuleNotFoundError(
                 "`opentelemetry-sdk` is required to use `configure_otel_providers()`. "
                 "Please install `opentelemetry-sdk` and update your dependencies."
@@ -1337,10 +1354,27 @@ class ObservabilitySettings:
         for exp in exporters:
             if isinstance(exp, SpanExporter):
                 span_exporters.append(exp)
-            if isinstance(exp, LogRecordExporter):
-                log_exporters.append(exp)
+            if isinstance(exp, logs_export.LogRecordExporter):
+                log_exporters.append(cast("LogRecordExporter", exp))
             if isinstance(exp, MetricExporter):
                 metric_exporters.append(exp)
+
+        handler_module = otel_sdk_logs
+        if log_exporters and not hasattr(handler_module, "LoggingHandler"):
+            try:
+                handler_module = importlib.import_module("opentelemetry.instrumentation.logging.handler")
+            except ModuleNotFoundError as ex:
+                if ex.name not in {
+                    "opentelemetry.instrumentation",
+                    "opentelemetry.instrumentation.logging",
+                    "opentelemetry.instrumentation.logging.handler",
+                }:
+                    raise
+                raise ModuleNotFoundError(
+                    "With OpenTelemetry SDK 1.46 or later, `opentelemetry-instrumentation-logging` "
+                    "is required to export Python logs with `configure_otel_providers()`. "
+                    "Please install `opentelemetry-instrumentation-logging`."
+                ) from ex
 
         # Tracing
         if span_exporters:
@@ -1351,13 +1385,14 @@ class ObservabilitySettings:
 
         # Logging
         if log_exporters:
-            logger_provider = LoggerProvider(resource=resource)
+            logger_provider = otel_sdk_logs.LoggerProvider(resource=resource)
+            handler_options = {} if handler_module is otel_sdk_logs else {"log_code_attributes": True}
+            handler = handler_module.LoggingHandler(logger_provider=logger_provider, **handler_options)
             for log_exporter in log_exporters:
-                logger_provider.add_log_record_processor(BatchLogRecordProcessor(log_exporter))
+                logger_provider.add_log_record_processor(logs_export.BatchLogRecordProcessor(log_exporter))
             # Attach a handler with the provider to the agent_framework logger
-            handler = LoggingHandler(logger_provider=logger_provider)
             logger.addHandler(handler)
-            set_logger_provider(logger_provider)
+            _otel_logs.set_logger_provider(logger_provider)
 
         # metrics
         if metric_exporters:
@@ -1656,6 +1691,9 @@ def configure_otel_providers(
         when they need custom providers, filters, propagation, or exporters. See
         `python/samples/02-agents/observability/advanced_manual_setup_console_output.py` for a manual
         setup example.
+
+        With OpenTelemetry SDK 1.46 or later, exporting Python logs also requires
+        `opentelemetry-instrumentation-logging`, which provides the logging handler.
 
     Note:
         By default, the Agent Framework emits metrics with the prefixes `agent_framework`

@@ -1,14 +1,35 @@
 # Copyright (c) Microsoft. All rights reserved.
 
+from __future__ import annotations
+
 import asyncio
 import logging
+import sys
 from collections.abc import AsyncIterable, Awaitable, Mapping, Sequence
-from typing import Any, Self, cast
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, Self, cast
 from unittest.mock import Mock, patch
 
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
+
+if TYPE_CHECKING:
+    import opentelemetry._logs as otel_logs
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+else:
+    try:
+        import opentelemetry.logs as otel_logs
+    except ModuleNotFoundError:
+        import opentelemetry._logs as otel_logs
+
+    try:
+        from opentelemetry.sdk.logs import LoggerProvider
+        from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+    except ModuleNotFoundError:
+        from opentelemetry.sdk._logs import LoggerProvider
+        from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
 from agent_framework import (
     AGENT_FRAMEWORK_USER_AGENT,
@@ -38,6 +59,7 @@ from agent_framework.observability import (
     _capture_message_events_v1_36,
     _capture_message_span_attributes_latest_experimental,
     _get_instructions_from_options,
+    _import_otel_logs,
     _to_otel_choice_v1_36,
     _to_otel_input_events_v1_36,
     get_function_span,
@@ -50,6 +72,49 @@ def _span_attributes(span: Any) -> dict[str, Any]:
 
 
 # region Test constants
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    ["opentelemetry.logs", "opentelemetry.sdk.logs", "opentelemetry.sdk.logs.export"],
+)
+def test_import_otel_logs_prefers_public_module(module_name: str) -> None:
+    expected = ModuleType(module_name)
+    with patch("agent_framework.observability.importlib.import_module", return_value=expected) as import_module:
+        assert _import_otel_logs(module_name) is expected
+    import_module.assert_called_once_with(module_name)
+
+
+@pytest.mark.parametrize(
+    ("module_name", "missing_name"),
+    [
+        ("opentelemetry.logs", "opentelemetry.logs"),
+        ("opentelemetry.sdk.logs", "opentelemetry.sdk.logs"),
+        ("opentelemetry.sdk.logs.export", "opentelemetry.sdk.logs"),
+        ("opentelemetry.sdk.logs.export", "opentelemetry.sdk.logs.export"),
+    ],
+)
+def test_import_otel_logs_falls_back_to_legacy_module(module_name: str, missing_name: str) -> None:
+    legacy_name = module_name.replace(".logs", "._logs")
+    expected = ModuleType(legacy_name)
+    with patch(
+        "agent_framework.observability.importlib.import_module",
+        side_effect=[ModuleNotFoundError(name=missing_name), expected],
+    ) as import_module:
+        assert _import_otel_logs(module_name) is expected
+    assert [call.args[0] for call in import_module.call_args_list] == [module_name, legacy_name]
+
+
+@pytest.mark.parametrize("module_name", ["opentelemetry.logs", "opentelemetry.sdk.logs.export"])
+def test_import_otel_logs_does_not_hide_missing_dependencies(module_name: str) -> None:
+    error = ModuleNotFoundError(name="missing_dependency")
+    with (
+        patch("agent_framework.observability.importlib.import_module", side_effect=error) as import_module,
+        pytest.raises(ModuleNotFoundError) as raised,
+    ):
+        _import_otel_logs(module_name)
+    assert raised.value is error
+    import_module.assert_called_once_with(module_name)
 
 
 def test_role_event_map():
@@ -2049,21 +2114,20 @@ def test_enable_instrumentation_message_events_preserves_providers(
     monkeypatch, span_exporter, log_record_exporter, is_setup: bool
 ) -> None:
     from opentelemetry import metrics, trace
-    from opentelemetry._logs import get_logger_provider
 
     import agent_framework.observability as observability
 
     settings = observability.OBSERVABILITY_SETTINGS
     monkeypatch.setattr(settings, "enable_console_exporters", True)
     monkeypatch.setattr(settings, "_executed_setup", is_setup)
-    providers = (trace.get_tracer_provider(), get_logger_provider(), metrics.get_meter_provider())
+    providers = (trace.get_tracer_provider(), otel_logs.get_logger_provider(), metrics.get_meter_provider())
     with patch.object(settings, "_configure") as configure:
         for message_events in [False, True, None]:
             observability.enable_instrumentation(enable_message_events=message_events)
             assert settings.is_setup is is_setup
             assert settings.enable_console_exporters is True
             assert trace.get_tracer_provider() is providers[0]
-            assert get_logger_provider() is providers[1]
+            assert otel_logs.get_logger_provider() is providers[1]
             assert metrics.get_meter_provider() is providers[2]
         configure.assert_not_called()
 
@@ -4257,9 +4321,6 @@ def test_capture_messages_preserves_custom_finish_reason(span_exporter: InMemory
 def test_capture_messages_exports_native_otel_event(span_exporter: InMemorySpanExporter, monkeypatch):
     """The SDK receives a native body, dedicated event name, and current span context."""
     from opentelemetry import trace
-    from opentelemetry._logs import get_logger
-    from opentelemetry.sdk._logs import LoggerProvider
-    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
     import agent_framework.observability as observability
 
@@ -4270,7 +4331,7 @@ def test_capture_messages_exports_native_otel_event(span_exporter: InMemorySpanE
     monkeypatch.setattr(
         observability,
         "otel_event_logger",
-        get_logger("agent_framework.test", logger_provider=logger_provider),
+        otel_logs.get_logger("agent_framework.test", logger_provider=logger_provider),
     )
     tracer = trace.get_tracer("test")
 
@@ -4506,9 +4567,28 @@ async def test_agent_streaming_when_disabled(span_exporter: InMemorySpanExporter
 # region Test _configure_providers
 
 
+def test_configure_log_export_requires_logging_instrumentation_with_new_sdk(monkeypatch) -> None:
+    import agent_framework.observability as observability
+
+    sdk_logs = _import_otel_logs("opentelemetry.sdk.logs")
+    monkeypatch.delattr(sdk_logs, "LoggingHandler", raising=False)
+    monkeypatch.setitem(sys.modules, "opentelemetry.instrumentation.logging.handler", None)
+    settings = observability.ObservabilitySettings()
+
+    with (
+        patch("opentelemetry.trace.set_tracer_provider") as set_tracer,
+        patch.object(otel_logs, "set_logger_provider") as set_logger,
+        patch("opentelemetry.metrics.set_meter_provider") as set_meter,
+        pytest.raises(ModuleNotFoundError, match="Please install `opentelemetry-instrumentation-logging`"),
+    ):
+        settings._configure_providers([InMemoryLogRecordExporter(), InMemorySpanExporter()])
+    set_tracer.assert_not_called()
+    set_logger.assert_not_called()
+    set_meter.assert_not_called()
+
+
 def test_configure_providers_share_agent_framework_resource() -> None:
     """Exported logs, spans, and metrics carry the same marked resource."""
-    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
     from opentelemetry.sdk.metrics.export import InMemoryMetricReader, MetricExporter
 
     from agent_framework.observability import ObservabilitySettings
@@ -4524,10 +4604,10 @@ def test_configure_providers_share_agent_framework_resource() -> None:
 
     with (
         patch("opentelemetry.trace.set_tracer_provider") as set_tracer,
-        patch("opentelemetry._logs.set_logger_provider") as set_logger,
+        patch.object(otel_logs, "set_logger_provider") as set_logger,
         patch("opentelemetry.metrics.set_meter_provider") as set_meter,
         patch("opentelemetry.sdk.metrics.export.PeriodicExportingMetricReader", return_value=metric_reader),
-        patch("agent_framework.observability.logger.addHandler"),
+        patch("agent_framework.observability.logger.addHandler") as add_handler,
     ):
         settings._configure_providers([span_exporter, log_exporter, metric_exporter])
 
@@ -4537,11 +4617,13 @@ def test_configure_providers_share_agent_framework_resource() -> None:
     try:
         with tracer_provider.get_tracer("test").start_as_current_span("test"):
             pass
-        logger_provider.get_logger("test").emit(body="test log")
+        handler = add_handler.call_args.args[0]
+        handler.handle(logging.LogRecord("agent_framework", logging.WARNING, __file__, 1, "test log", (), None))
         meter_provider.get_meter("test").create_counter("test_counter").add(1)
         tracer_provider.force_flush()
         logger_provider.force_flush()
 
+        assert log_exporter.get_finished_logs()[0].log_record.body == "test log"
         metrics_data = metric_reader.get_metrics_data()
         assert metrics_data is not None
         resources = [
