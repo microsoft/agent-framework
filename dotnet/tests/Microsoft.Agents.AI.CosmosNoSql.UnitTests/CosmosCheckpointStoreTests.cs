@@ -25,7 +25,7 @@ namespace Microsoft.Agents.AI.CosmosNoSql.UnitTests;
 /// Database: AgentFrameworkTests
 /// Container: Checkpoints
 /// </summary>
-[Collection("CosmosDB")]
+[Collection(nameof(FeatureUsageTestGroup))]
 public class CosmosCheckpointStoreTests : IAsyncLifetime, IDisposable
 {
     // Cosmos DB Emulator connection settings (can be overridden via COSMOSDB_ENDPOINT and COSMOSDB_KEY environment variables)

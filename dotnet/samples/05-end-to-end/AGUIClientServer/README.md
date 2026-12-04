@@ -147,10 +147,9 @@ builder
         ChatOptions = new ChatOptions
         {
             Instructions = "You are a helpful assistant.",
-            Tools = services.GetKeyedServices<AITool>(name).ToList(),
+            Tools = [new HostedWebSearchTool()],
         },
     }, services: services))
-    .WithAITool(new HostedWebSearchTool())
     .WithInMemorySessionStore();
 
 app.MapAGUIServer("AGUIAssistant", "/");
@@ -170,7 +169,7 @@ The client result carries the original call ID and returns on a continuation req
 
 Both bypassing and session persistence are required for this flow. `AGUIDojoServer` configures the same behavior for `PredictiveStateUpdatesAgent`, which combines server-side `write_document` with client-side `confirm_changes`. Session stores must be keyed by the agent's name.
 
-In-memory storage is for demonstration: it loses sessions on restart and has no size limit or eviction. Production hosts should use a persistent store and an `AgentIsolationKeyProvider` to isolate sessions by authenticated user. The `WithInMemorySessionStore()` helper uses strict isolation by default, so the main server requires a valid isolation key to use that store. Registering an in-memory store alone does not supply caller identity; see the [configuration example](../../02-agents/AGUI/README.md#configure-a-multi-user-host).
+In-memory storage is for demonstration: it loses sessions on restart and has no size limit or eviction. Production hosts should use a persistent store and an `IsolationKeyProvider` to isolate sessions by authenticated user. The `WithInMemorySessionStore()` helper requires an isolation key by default, so the main server requires a valid isolation key to use that store. Registering an in-memory store alone does not supply caller identity; see the [configuration example](../../02-agents/AGUI/README.md#configure-a-multi-user-host).
 
 ### Client Side
 

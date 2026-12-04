@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
 
 namespace Microsoft.Agents.AI.Tools.Shell.UnitTests;
@@ -82,7 +83,47 @@ public class ShellResolverTests
         var resolved = ShellResolver.Resolve();
 
         // Assert
-        Assert.True(System.IO.Path.IsPathFullyQualified(resolved.Binary), resolved.Binary);
+        Assert.True(Path.IsPathFullyQualified(resolved.Binary), resolved.Binary);
+    }
+
+    /// <summary>Explicit PowerShell arguments precede the mode arguments, with command text kept in a single argument.</summary>
+    [Fact]
+    public void PowerShellArgv_PreservesPrefixAndCommandBoundariesInBothModes()
+    {
+        // Arrange
+        string binary = Path.Join(Path.GetTempPath(), "powershell.exe");
+        string workingDirectory = Path.Combine(Path.GetTempPath(), "working directory");
+        const string Command = "Write-Output 'hello world'";
+        string[] prefix = ["-WorkingDirectory", workingDirectory];
+        var resolved = ShellResolver.ResolveArgv([binary, .. prefix]);
+
+        // Act
+        var stateless = resolved.StatelessArgvForCommand(Command);
+        var persistent = resolved.PersistentArgv();
+
+        // Assert
+        Assert.Equal(binary, resolved.Binary);
+        Assert.Equal(ShellKind.PowerShell, resolved.Kind);
+        Assert.Equal([.. prefix, "-NoProfile", "-NoLogo", "-NonInteractive", "-Command", Command], stateless);
+        Assert.Equal([.. prefix, "-NoProfile", "-NoLogo", "-NonInteractive", "-Command", "-"], persistent);
+    }
+
+    /// <summary>cmd supports single commands but reports that an interactive persistent session is unsupported.</summary>
+    [Fact]
+    public void CmdArgv_UsesCommandSwitchesAndRejectsPersistentMode()
+    {
+        // Arrange
+        const string Command = "echo hello world";
+        var resolved = ShellResolver.ResolveArgv([Path.Combine(Path.GetTempPath(), "cmd.exe")]);
+
+        // Act
+        var stateless = resolved.StatelessArgvForCommand(Command);
+        var exception = Assert.Throws<NotSupportedException>(() => resolved.PersistentArgv());
+
+        // Assert
+        Assert.Equal(ShellKind.Cmd, resolved.Kind);
+        Assert.Equal(["/d", "/c", Command], stateless);
+        Assert.Contains("cmd.exe", exception.Message, StringComparison.Ordinal);
     }
 
     [Theory]

@@ -18,6 +18,77 @@ namespace Microsoft.Agents.AI.Workflows.UnitTests;
 
 public class JsonSerializationTests
 {
+    /// <summary>Checkpoint payloads supplied as objects can be restored using their runtime type.</summary>
+    [Fact]
+    public void JsonMarshaller_RuntimeTypeRoundTripsRegisteredCheckpointPayload()
+    {
+        // Arrange
+        JsonMarshaller marshaller = new(TestCustomSerializedJsonOptions);
+        object payload = new TestJsonSerializable { Id = 17, Name = "checkpoint" };
+        Type type = typeof(TestJsonSerializable);
+
+        // Act
+        JsonElement element = marshaller.Marshal(payload, type);
+        object restored = marshaller.Marshal(type, element);
+
+        // Assert
+        Assert.Equal(payload, Assert.IsType<TestJsonSerializable>(restored));
+    }
+
+    /// <summary>A null stored payload is not treated as a restored checkpoint value.</summary>
+    [Fact]
+    public void JsonMarshaller_RejectsNullCheckpointPayloadForEitherReadPath()
+    {
+        // Arrange
+        JsonMarshaller marshaller = new(TestCustomSerializedJsonOptions);
+        using JsonDocument document = JsonDocument.Parse("null");
+
+        // Act
+        var typed = Assert.Throws<InvalidOperationException>(() => marshaller.Marshal<TestJsonSerializable>(document.RootElement));
+        var runtime = Assert.Throws<InvalidOperationException>(() => marshaller.Marshal(typeof(TestJsonSerializable), document.RootElement));
+
+        // Assert
+        Assert.Contains(nameof(TestJsonSerializable), typed.Message, StringComparison.Ordinal);
+        Assert.Equal(typed.Message, runtime.Message);
+    }
+
+    /// <summary>Checkpoint property names keep escaped delimiters distinct from scope and key separators.</summary>
+    [Fact]
+    public void JsonMarshaller_RoundTripsNamedScopeKeyContainingDelimiters()
+    {
+        // Arrange
+        ScopeKey scoped = new("reader|writer", "batch|one", "draft|final");
+        Dictionary<ScopeKey, PortableValue> state = new()
+        {
+            [scoped] = new("scoped copy"),
+        };
+        JsonMarshaller marshaller = new();
+
+        // Act
+        JsonElement element = marshaller.Marshal(state);
+        var restored = marshaller.Marshal<Dictionary<ScopeKey, PortableValue>>(element);
+
+        // Assert
+        Assert.Single(restored);
+        Assert.Equal("scoped copy", Assert.Contains(scoped, restored).As<string>());
+    }
+
+    /// <summary>Corrupt checkpoint state fails with the offending serialized key.</summary>
+    [Fact]
+    public void JsonMarshaller_ReportsInvalidStateDictionaryKey()
+    {
+        // Arrange
+        JsonMarshaller marshaller = new();
+        using JsonDocument document = JsonDocument.Parse("""{"unstructured-key":null}""");
+
+        // Act
+        var error = Assert.Throws<JsonException>(() => marshaller.Marshal<Dictionary<ScopeKey, PortableValue>>(document.RootElement));
+
+        // Assert
+        Assert.Contains("Invalid ScopeKey property name format", error.Message, StringComparison.Ordinal);
+        Assert.Contains("unstructured-key", error.Message, StringComparison.Ordinal);
+    }
+
     private static JsonSerializerOptions TestCustomSerializedJsonOptions
     {
         get

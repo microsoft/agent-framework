@@ -12,6 +12,49 @@ public class MagenticProgressLedgerTests
     public record KVPair(string key);
     public record AnswerReasonPair(bool answer, string reason);
 
+    /// <summary>Missing or malformed explanations do not invalidate an otherwise usable answer.</summary>
+    [Theory]
+    [InlineData("{}", null)]
+    [InlineData("""{"next_speaker":null}""", null)]
+    [InlineData("""{"next_speaker":{"answer":"CodeExecutor"}}""", "CodeExecutor")]
+    [InlineData("""{"next_speaker":{"answer":"CodeExecutor","reason":null}}""", "CodeExecutor")]
+    [InlineData("""{"next_speaker":{"answer":"CodeExecutor","reason":42}}""", "CodeExecutor")]
+    public void NextSpeakerSlot_IgnoresMissingOrMalformedReasons(string json, string? expectedAnswer)
+    {
+        // Arrange
+        MagenticProgressLedger ledger = new(TestTeamNames, []);
+        using JsonDocument document = JsonDocument.Parse(json);
+
+        // Act
+        bool hasReason = ledger.NextSpeakerSlot.TryGetReasonFrom(document.RootElement, out string? reason);
+        bool hasAnswer = ledger.NextSpeakerSlot.TryGetValueFrom(document.RootElement, out string? answer);
+
+        // Assert
+        Assert.False(hasReason);
+        Assert.Null(reason);
+        Assert.Equal(expectedAnswer is not null, hasAnswer);
+        Assert.Equal(expectedAnswer, answer);
+    }
+
+    /// <summary>Prompt formatting indents multiline questions and keeps custom guidance in the answer schema.</summary>
+    [Fact]
+    public void FormatQuestions_PreservesMultilineGuidanceAcrossCalls()
+    {
+        // Arrange
+        StringProgressLedgerSlot slot = new("next_action", "Choose the action.  \r\n\r\nUse the most recent result.", "short phrase");
+        MagenticProgressLedger ledger = new(TestTeamNames, [slot]);
+
+        // Act
+        var formatted = ledger.FormatQuestions();
+        var repeated = ledger.FormatQuestions();
+
+        // Assert
+        Assert.Contains("    - Choose the action.\n      Use the most recent result.", formatted.QuestionBlock, StringComparison.Ordinal);
+        Assert.Contains("\"next_action\": {", formatted.AnswerSchema, StringComparison.Ordinal);
+        Assert.Contains("\"answer\": string(short phrase)", formatted.AnswerSchema, StringComparison.Ordinal);
+        Assert.Equal(formatted, repeated);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -181,6 +224,52 @@ public class MagenticProgressLedgerTests
         // Act
         Assert.False(ledger.TryUpdateState(element));
         Assert.Null(ledger.State);
+    }
+
+    /// <summary>
+    /// An invalid prediction must not replace the last usable plan or prevent a later update.
+    /// </summary>
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"answer":null}""")]
+    [InlineData("""{"answer":42}""")]
+    public void Test_ProgressLedgerState_PreservesLastValidStateUntilNextValidUpdate(string invalidSpeaker)
+    {
+        // Arrange
+        TestProgressLedgerState previous = TestProgressLedgerState.Default;
+        JsonElement previousState = previous.ToJson();
+        MagenticProgressLedger ledger = new(TestTeamNames, [], previousState);
+        using JsonDocument invalid = JsonDocument.Parse($$"""
+            {
+                "is_request_satisfied": {"answer": true},
+                "is_in_loop": {"answer": true},
+                "is_progress_being_made": {"answer": true},
+                "instruction_or_question": {"answer": "Discard this plan"},
+                "next_speaker": {{invalidSpeaker}}
+            }
+            """);
+
+        // Act
+        bool updated = ledger.TryUpdateState(invalid.RootElement);
+
+        // Assert
+        Assert.False(updated);
+        Assert.Equal(previousState, ledger.State);
+        previous.Validate(ledger);
+
+        TestProgressLedgerState next = previous with
+        {
+            next_speaker = new("CodeExecutor", "Ready to execute"),
+            instruction_or_question = new("Run the next step", "A valid plan"),
+            is_progress_being_made = new(true, "Ready")
+        };
+        JsonElement nextState = next.ToJson();
+        Assert.True(ledger.TryUpdateState(nextState));
+        Assert.Equal(nextState, ledger.State);
+        next.Validate(ledger);
+        Assert.True(ledger.NextSpeakerSlot.TryGetReasonFrom(nextState, out string? reason));
+        Assert.Equal("Ready to execute", reason);
     }
 
     [Theory]

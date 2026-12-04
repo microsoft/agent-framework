@@ -375,6 +375,26 @@ public sealed class ObservabilityTests : IDisposable
         Assert.Contains(Tags.WorkflowDefinition, tags);
     }
 
+    /// <summary>A build span carries the configured workflow description for diagnostics.</summary>
+    [Fact]
+    public void WorkflowBuildActivity_ReportsConfiguredDescription()
+    {
+        // Arrange
+        const string Description = "Prepares an inventory summary.";
+        using var root = new Activity("WorkflowBuildDescriptionTest").Start();
+        Func<string, string> echo = text => text;
+        var start = echo.BindAsExecutor("inventory");
+        var builder = new WorkflowBuilder(start).WithDescription(Description).WithOpenTelemetry();
+
+        // Act
+        _ = builder.Build();
+
+        // Assert
+        var build = Assert.Single(this._capturedActivities, activity => activity.RootId == root.RootId &&
+            activity.OperationName == ActivityNames.WorkflowBuild);
+        Assert.Equal(Description, build.GetTagItem(Tags.WorkflowDescription));
+    }
+
     [Fact]
     public async Task TelemetryDisabledByDefault_CreatesNoActivitiesAsync()
     {

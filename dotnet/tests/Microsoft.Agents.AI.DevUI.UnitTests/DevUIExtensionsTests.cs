@@ -2,8 +2,11 @@
 
 using System;
 using Microsoft.Agents.AI.Workflows;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 using Moq;
 
 namespace Microsoft.Agents.AI.DevUI.UnitTests;
@@ -14,6 +17,31 @@ namespace Microsoft.Agents.AI.DevUI.UnitTests;
 /// </summary>
 public class DevUIExtensionsTests
 {
+    /// <summary>
+    /// Verifies that both host-builder overloads register DevUI and apply any endpoint configuration.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AddDevUI_OnHostBuilder_RegistersConfiguredOptions(bool configure)
+    {
+        // Arrange
+        var builder = Host.CreateApplicationBuilder();
+        static void ConfigureEndpoints(IEndpointConventionBuilder _) { }
+
+        // Act
+        var result = configure
+            ? builder.AddDevUI(options => options.ConfigureEndpoints = ConfigureEndpoints)
+            : builder.AddDevUI();
+        using var host = builder.Build();
+
+        // Assert
+        Assert.Same(builder, result);
+        Assert.Contains(builder.Services, descriptor => descriptor.ServiceType == typeof(DevUIRequestValidator));
+        var options = host.Services.GetRequiredService<IOptions<DevUIOptions>>().Value;
+        Assert.Equal<Action<IEndpointConventionBuilder>?>(configure ? ConfigureEndpoints : null, options.ConfigureEndpoints);
+    }
+
     /// <summary>
     /// Verifies that AddDevUI throws ArgumentNullException when services collection is null.
     /// </summary>

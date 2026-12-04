@@ -34,6 +34,7 @@ column records whether `pip install agent-framework` installs the workspace pack
 | `agent-framework-bedrock` | `python/packages/bedrock` | `beta` | `yes` |
 | `agent-framework-chatkit` | `python/packages/chatkit` | `beta` | `yes` |
 | `agent-framework-claude` | `python/packages/claude` | `beta` | `yes` |
+| `agent-framework-cohere` | `python/packages/cohere` | `alpha` | `no` |
 | `agent-framework-copilotstudio` | `python/packages/copilotstudio` | `beta` | `yes` |
 | `agent-framework-core` | `python/packages/core` | `released` | `yes` |
 | `agent-framework-declarative` | `python/packages/declarative` | `released` | `yes` |

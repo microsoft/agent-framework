@@ -103,7 +103,7 @@ public class ClaimsIdentityAgentIsolationKeyProviderTests
         using ServiceProvider serviceProvider = services.BuildServiceProvider();
 
         // Act
-        var exception = Assert.Throws<InvalidOperationException>(() => serviceProvider.GetRequiredService<AgentIsolationKeyProvider>());
+        var exception = Assert.Throws<InvalidOperationException>(() => serviceProvider.GetRequiredService<IsolationKeyProvider>());
 
         // Assert
         Assert.Contains(typeof(IHttpContextAccessor).FullName!, exception.Message, StringComparison.Ordinal);
@@ -202,13 +202,16 @@ public class ClaimsIdentityAgentIsolationKeyProviderTests
     }
 
     /// <summary>
-    /// Verify behavior when HttpContextAccessor returns null HttpContext.
+    /// Verify that GetIsolationKeyAsync returns null without an HTTP context or a primary identity.
     /// </summary>
-    [Fact]
-    public async Task GetIsolationKeyAsyncReturnsNullWhenHttpContextNullAsync()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetIsolationKeyAsyncReturnsNullWhenHttpContextOrIdentityMissingAsync(bool hasHttpContext)
     {
         // Arrange
-        this._httpContextAccessorMock.Setup(x => x.HttpContext).Returns((HttpContext?)null);
+        HttpContext? httpContext = hasHttpContext ? new DefaultHttpContext { User = new ClaimsPrincipal() } : null;
+        this._httpContextAccessorMock.Setup(x => x.HttpContext).Returns(httpContext);
         var provider = new ClaimsIdentityAgentIsolationKeyProvider(this._httpContextAccessorMock.Object);
 
         // Act

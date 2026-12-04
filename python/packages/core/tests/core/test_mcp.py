@@ -685,6 +685,194 @@ async def test_tool_refresh_replaces_snapshot_and_preserves_other_functions(empt
     assert tool._tool_annotations_by_name == ({} if empty_snapshot else {"keep": refreshed_annotations})
 
 
+@pytest.mark.parametrize("change", ["description", "schema", "both"])
+async def test_tool_refresh_updates_retained_function_metadata(change: str) -> None:
+    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    session = AsyncMock()
+    tool.session = session
+    original_schema = {"type": "object", "properties": {"query": {"type": "string"}}}
+    new_schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+        "required": ["limit"],
+    }
+    session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="search", description="Old", input_schema=original_schema)]
+        )
+    )
+    await tool.load_tools()
+    function = tool.functions[0]
+    parser = Mock(return_value="custom result")
+    function.result_parser = parser
+    function.approval_mode = "always_require"
+    function.max_invocations = 5
+    function.invocation_count = 2
+    tool._progressive_loaded_tool_names.add("search")
+    function.parameters()["properties"]["local"] = {"type": "string"}
+
+    session.list_tools.return_value = types.ListToolsResult(
+        tools=[
+            types.Tool(
+                name="search",
+                description="New" if change in {"description", "both"} else "Old",
+                input_schema=new_schema if change in {"schema", "both"} else original_schema,
+            )
+        ]
+    )
+    await tool.load_tools()
+
+    assert tool.functions[0] is function
+    assert function.description == ("New" if change in {"description", "both"} else "Old")
+    if change in {"schema", "both"}:
+        assert function.parameters()["required"] == ["limit"]
+        assert function.parameters()["properties"] == new_schema["properties"]
+    else:
+        assert "local" in function.parameters()["properties"]
+    assert function.result_parser is parser
+    assert function.approval_mode == "always_require"
+    assert function.max_invocations == 5
+    assert function.invocation_count == 2
+    assert tool._progressive_loaded_tool_names == {"search"}
+
+    if change in {"schema", "both"}:
+        session.call_tool = AsyncMock(return_value=types.CallToolResult(content=[]))
+        await function.invoke(arguments={"query": "q", "limit": 4})
+        call = session.call_tool.await_args
+        assert call is not None
+        assert call.kwargs["arguments"] == {"query": "q", "limit": 4}
+
+
+async def test_tool_refresh_distinguishes_boolean_and_numeric_schema_values() -> None:
+    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    session = AsyncMock()
+    tool.session = session
+
+    def schema(value: int | bool) -> dict[str, Any]:
+        value_type = "boolean" if isinstance(value, bool) else "integer"
+        return {
+            "type": "object",
+            "properties": {"value": {"type": value_type, "enum": [value]}},
+        }
+
+    session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(tools=[types.Tool(name="convert", input_schema=schema(1))])
+    )
+    await tool.load_tools()
+    function = tool.functions[0]
+
+    for value in (True, False):
+        session.list_tools.return_value = types.ListToolsResult(
+            tools=[types.Tool(name="convert", input_schema=schema(value))]
+        )
+        await tool.load_tools()
+        assert tool.functions[0] is function
+        assert function.parameters()["properties"]["value"]["enum"] == [value]
+
+
+async def test_unchanged_tool_refresh_preserves_local_schema_customization() -> None:
+    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    session = AsyncMock()
+    tool.session = session
+    session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="search", input_schema={"type": "object", "properties": {}})]
+        )
+    )
+    await tool.load_tools()
+    function = tool.functions[0]
+    function.parameters()["properties"]["local"] = {"type": "string"}
+
+    await tool.load_tools()
+
+    assert tool.functions[0] is function
+    assert function.parameters()["properties"] == {"local": {"type": "string"}}
+
+
+async def test_failed_tool_refresh_preserves_previous_definition() -> None:
+    tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    session = AsyncMock()
+    tool.session = session
+    old_schema = {"type": "object", "properties": {"query": {"type": "string"}}}
+    new_schema = {"type": "object", "properties": {"limit": {"type": "integer"}}}
+    session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="search", description="Old", input_schema=old_schema)]
+        )
+    )
+    await tool.load_tools()
+    function = tool.functions[0]
+    session.list_tools.side_effect = [
+        types.ListToolsResult(
+            tools=[types.Tool(name="search", description="New", input_schema=new_schema)], next_cursor="next"
+        ),
+        RuntimeError("refresh failed"),
+    ]
+
+    with pytest.raises(RuntimeError, match="refresh failed"):
+        await tool.load_tools()
+
+    assert tool.functions[0] is function
+    assert function.description == "Old"
+    assert function.parameters() == old_schema
+    assert tool._tool_param_names_by_name == {"search": {"query"}}
+
+
+async def test_tool_refresh_updates_callable_approval_policy_with_metadata() -> None:
+    tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        name="docs", approval_mode=lambda item: "always_require" if item.description == "New" else "never_require"
+    )
+    session = AsyncMock()
+    tool.session = session
+    session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="search", description="Old", input_schema={"type": "object"})]
+        )
+    )
+    await tool.load_tools()
+    function = tool.functions[0]
+    assert function.approval_mode == "never_require"
+    session.list_tools.return_value = types.ListToolsResult(
+        tools=[types.Tool(name="search", description="New", input_schema={"type": "object"})]
+    )
+
+    await tool.message_handler(types.ToolListChangedNotification())
+    await asyncio.gather(*tool._pending_reload_tasks)
+
+    assert tool.functions[0] is function
+    assert function.description == "New"
+    assert function.approval_mode == "always_require"
+
+
+async def test_failed_connect_restores_refreshed_tool_metadata() -> None:
+    session = _mock_unnegotiated_session(
+        types.ServerCapabilities(tools=types.ToolsCapability(), prompts=types.PromptsCapability())
+    )
+    old_schema = {"type": "object", "properties": {"query": {"type": "string"}}}
+    new_schema = {"type": "object", "properties": {"limit": {"type": "integer"}}}
+    session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="search", description="Old", input_schema=old_schema)]
+        )
+    )
+    tool = MCPTool(name="docs", session=session)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    await tool.load_tools()
+    function = tool.functions[0]
+    function.parameters()["properties"]["local"] = {"type": "string"}
+    session.list_tools.return_value = types.ListToolsResult(
+        tools=[types.Tool(name="search", description="New", input_schema=new_schema)]
+    )
+    session.list_prompts = AsyncMock(side_effect=RuntimeError("prompt discovery failed"))
+
+    with pytest.raises(RuntimeError, match="prompt discovery failed"):
+        await tool._connect_on_owner()
+
+    assert tool.functions[0] is function
+    assert function.description == "Old"
+    assert function.parameters()["properties"] == {"query": {"type": "string"}, "local": {"type": "string"}}
+    assert tool._tool_definitions_by_name["search"] == ("Old", old_schema)
+
+
 async def test_failed_tool_refresh_preserves_previous_annotation_snapshot() -> None:
     tool = MCPTool(name="docs")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mock_session = AsyncMock()

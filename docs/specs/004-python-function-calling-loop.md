@@ -487,7 +487,14 @@ that manually replay messages own the equivalent rule: do not resend an approval
 
 ### Approval request and resume
 
-- A tool that requires approval does not execute before an approved response.
+- A call classified as requiring approval does not execute before an approved response.
+- With an authoritative `AgentSession`, known local calls initially classified as not requiring approval in a mixed
+  approval batch are recorded as implicitly allowed and deferred until that batch's required responses arrive.
+  This classification occurs when the loop first processes the complete function-call batch, not when the outgoing
+  model request starts. Changing a tool's `approval_mode` before resume does not revoke the recorded allowance.
+  The allowance is limited to that recorded call; newly classified calls use current tool policy.
+- Recorded implicit allowances do not bypass invocation-time function or security middleware checks. Local calls
+  deferred only for Host input, without an approval batch, are reclassified against current tool policy on resume.
 - With an `AgentSession`, every surfaced local or hosted approval request is stored as an immutable snapshot in one
   active model batch. A new surfaced batch replaces an abandoned batch instead of accumulating session state.
 - Initial local approval request IDs use the recorded `function_call.id` occurrence identity. A policy replacement
@@ -810,6 +817,7 @@ These scenarios are required but are not fully covered by merged tests on `main`
 | Gap | Tracking |
 |---|---|
 | Service-owned `previous_response_id` continuation cannot execute a terminal approval again on a later turn. | #6851 |
+| A session-backed mixed approval batch retains a recorded implicit allowance across an `approval_mode` change before resume, including approved and rejected visible siblings and session serialization. | Dedicated regression not yet mapped. |
 
 Do not mark these rows covered by nearby tests; each needs a dedicated regression at the owning layer.
 

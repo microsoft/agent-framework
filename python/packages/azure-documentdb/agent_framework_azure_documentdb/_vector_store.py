@@ -32,6 +32,8 @@ from agent_framework._vectors import (
 from agent_framework.exceptions import IntegrationException, IntegrationInvalidResponseException
 from bson import BSON
 from bson.errors import InvalidDocument
+from bson.int64 import Int64
+from bson.raw_bson import RawBSONDocument
 from pymongo import AsyncMongoClient, ReplaceOne
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.asynchronous.database import AsyncDatabase
@@ -42,9 +44,9 @@ KeyT = TypeVar("KeyT", default=Any)
 ModelT = TypeVar("ModelT", default=Any)
 
 _Document = dict[str, Any]
-_ClientType = AsyncMongoClient[_Document]
-_DatabaseType = AsyncDatabase[_Document]
-_CollectionType = AsyncCollection[_Document]
+_ClientType = AsyncMongoClient[_Document] | AsyncMongoClient[RawBSONDocument]
+_DatabaseType = AsyncDatabase[_Document] | AsyncDatabase[RawBSONDocument]
+_CollectionType = AsyncCollection[_Document] | AsyncCollection[RawBSONDocument]
 
 _MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
 _MAX_ID_BYTES = 2 * 1024
@@ -245,6 +247,17 @@ def _prepare_key(value: Any, expected_type: str | None) -> str | int:
             raise ValueError(f"Azure DocumentDB string keys cannot exceed {_MAX_ID_BYTES} UTF-8 bytes.")
     elif not -(2**63) <= value < 2**63:
         raise ValueError("Azure DocumentDB integer keys must fit a signed 64-bit BSON integer.")
+    return value
+
+
+def _normalize_returned_ints(value: Any) -> Any:
+    """Convert returned mappings to dicts and BSON ``Int64`` values to plain ints."""
+    if isinstance(value, Int64):
+        return int(value)
+    if isinstance(value, Mapping):
+        return {key: _normalize_returned_ints(item) for key, item in cast(Mapping[Any, Any], value).items()}
+    if isinstance(value, list):
+        return [_normalize_returned_ints(item) for item in cast(list[Any], value)]
     return value
 
 
@@ -879,7 +892,7 @@ class AzureDocumentDBCollection(
         for item in records:
             if not isinstance(item, Mapping):
                 raise IntegrationInvalidResponseException("Azure DocumentDB returned a non-document record.")
-            document = dict(cast(Mapping[str, Any], item))
+            document = cast(dict[str, Any], _normalize_returned_ints(dict(cast(Mapping[str, Any], item))))
             if "_id" not in document:
                 raise IntegrationInvalidResponseException("Azure DocumentDB returned a document without '_id'.")
             document[key_name] = _prepare_key(document.pop("_id"), self.definition.key_field.type_)
@@ -925,7 +938,8 @@ class AzureDocumentDBCollection(
         try:
             for start in range(0, len(documents), _MAX_WRITES_PER_BATCH):
                 batch = documents[start : start + _MAX_WRITES_PER_BATCH]
-                await self.collection.bulk_write(
+                # PyMongo accepts dict replacements even when the collection decodes raw documents.
+                await cast(AsyncCollection[_Document], self.collection).bulk_write(
                     [ReplaceOne({"_id": document["_id"]}, document, upsert=True) for document in batch],
                     ordered=True,
                 )
@@ -947,7 +961,7 @@ class AzureDocumentDBCollection(
         order_by: Mapping[str, bool] | None = None,
         include_vectors: bool = False,
         operation_options: Mapping[str, Any] | None = None,
-    ) -> Sequence[_Document]:
+    ) -> Sequence[Mapping[str, Any]]:
         _validate_operation_options(operation_options)
         self._client.ensure_open()
         if order_by:
@@ -962,7 +976,7 @@ class AzureDocumentDBCollection(
         prepared_keys = [_prepare_key(key, self.definition.key_field.type_) for key in keys]
         if not prepared_keys:
             return []
-        documents: list[_Document] = []
+        documents: list[Mapping[str, Any]] = []
         for start in range(0, len(prepared_keys), _KEY_BATCH_SIZE):
             cursor = self.collection.find(
                 {"_id": {"$in": prepared_keys[start : start + _KEY_BATCH_SIZE]}},

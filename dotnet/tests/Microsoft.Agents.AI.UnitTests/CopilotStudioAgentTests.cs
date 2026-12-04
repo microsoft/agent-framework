@@ -2,15 +2,23 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.CopilotStudio;
 using Microsoft.Agents.CopilotStudio.Client;
 using Microsoft.Agents.Core.Models;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using Moq.Protected;
 
 namespace Microsoft.Agents.AI.UnitTests;
 
@@ -183,6 +191,167 @@ public class CopilotStudioAgentTests
 
     #endregion
 
+    /// <summary>
+    /// A persisted session retains its service conversation ID and arbitrary state.
+    /// </summary>
+    [Fact]
+    public async Task SerializeAndDeserializeSession_RestoresConversationAndStateAsync()
+    {
+        // Arrange
+        var agent = new CopilotStudioAgent(CreateTestCopilotClient());
+        var session = await agent.CreateSessionAsync("conversation-42");
+        session.StateBag.SetValue("bookmark", "chapter <3>");
+
+        // Act
+        var serialized = await agent.SerializeSessionAsync(session);
+        var restored = Assert.IsType<CopilotStudioAgentSession>(await agent.DeserializeSessionAsync(serialized));
+
+        // Assert
+        Assert.Equal("conversation-42", serialized.GetProperty("serviceSessionId").GetString());
+        Assert.Equal(JsonValueKind.Object, serialized.GetProperty("stateBag").ValueKind);
+        Assert.Equal("conversation-42", restored.ConversationId);
+        Assert.Equal("chapter <3>", restored.StateBag.GetValue<string>("bookmark"));
+        Assert.NotSame(session.StateBag, restored.StateBag);
+    }
+
+    /// <summary>
+    /// Older snapshots without a state bag restore a usable session; supplied JSON options govern the wire format.
+    /// </summary>
+    [Fact]
+    public async Task DeserializeAndSerializeSession_WithCustomOptions_HonorsOptionsAsync()
+    {
+        // Arrange
+        var agent = new CopilotStudioAgent(CreateTestCopilotClient());
+        using var snapshot = JsonDocument.Parse("""{"ServiceSessionId":"previous-conversation"}""");
+        var options = new JsonSerializerOptions(CopilotStudioJsonUtilities.DefaultOptions)
+        {
+            PropertyNameCaseInsensitive = false,
+            DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+        };
+
+        // Act
+        var resumed = Assert.IsType<CopilotStudioAgentSession>(await agent.DeserializeSessionAsync(snapshot.RootElement));
+        var fresh = Assert.IsType<CopilotStudioAgentSession>(await agent.DeserializeSessionAsync(snapshot.RootElement, options));
+        var serialized = await agent.SerializeSessionAsync(fresh, options);
+
+        // Assert
+        Assert.Equal("previous-conversation", resumed.ConversationId);
+        Assert.Equal(0, resumed.StateBag.Count);
+        Assert.Null(fresh.ConversationId);
+        Assert.Equal(JsonValueKind.Null, serialized.GetProperty("serviceSessionId").ValueKind);
+    }
+
+    /// <summary>
+    /// Session deserialization rejects JSON values that cannot represent a session object.
+    /// </summary>
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("\"conversation-42\"")]
+    public async Task DeserializeSession_NonObjectState_ThrowsArgumentExceptionAsync(string json)
+    {
+        // Arrange
+        var agent = new CopilotStudioAgent(CreateTestCopilotClient());
+        using var snapshot = JsonDocument.Parse(json);
+
+        // Act and Assert
+        await Assert.ThrowsAsync<ArgumentException>("serializedState", async () => await agent.DeserializeSessionAsync(snapshot.RootElement));
+    }
+
+    /// <summary>
+    /// Sessions owned by another implementation cannot be persisted or used for Copilot Studio runs.
+    /// </summary>
+    [Fact]
+    public async Task IncompatibleSession_IsRejectedBeforeContactingServiceAsync()
+    {
+        // Arrange
+        var agent = new CopilotStudioAgent(CreateTestCopilotClient());
+        var session = new ForeignSession();
+
+        // Act
+        var serializationError = await Assert.ThrowsAsync<InvalidOperationException>(async () => await agent.SerializeSessionAsync(session));
+        var runError = await Assert.ThrowsAsync<InvalidOperationException>(() => agent.RunAsync("hello", session));
+        var streamingError = await Assert.ThrowsAsync<InvalidOperationException>(() => CollectAsync(agent.RunStreamingAsync("hello", session)));
+
+        // Assert
+        Assert.Contains(nameof(ForeignSession), serializationError.Message, StringComparison.Ordinal);
+        Assert.Contains(nameof(ForeignSession), runError.Message, StringComparison.Ordinal);
+        Assert.Contains(nameof(ForeignSession), streamingError.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Both run modes start a conversation only once and reuse it for subsequent turns.
+    /// </summary>
+    [Theory]
+    [InlineData(false, "message")]
+    [InlineData(true, "typing")]
+    public async Task Run_StartsAndReusesConversationAsync(bool streaming, string activityType)
+    {
+        // Arrange
+        using var start = CreateActivityResponse("""{"type":"event","conversation":{"id":"conversation-42"}}""");
+        using var answer = CreateTurnResponse(activityType, "first answer", "answer-1");
+        using var followUp = CreateTurnResponse(activityType, "second answer", "answer-2");
+        var responses = new Queue<HttpResponseMessage>([start, answer, followUp]);
+        var requests = new List<(Uri Uri, string Body)>();
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected()
+            .Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns(async (HttpRequestMessage request, CancellationToken cancellationToken) =>
+            {
+#if NET
+                var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+#else
+                var body = await request.Content!.ReadAsStringAsync();
+#endif
+                requests.Add((request.RequestUri!, body));
+                return responses.Dequeue();
+            });
+        using var httpClient = new HttpClient(handler.Object, disposeHandler: false);
+        var factory = new Mock<IHttpClientFactory>();
+        factory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(httpClient);
+        var settings = new ConnectionSettings { DirectConnectUrl = "https://copilot.example.test" };
+        var agent = new CopilotStudioAgent(new CopilotClient(settings, factory.Object, NullLogger.Instance, "test-client"));
+        var session = Assert.IsType<CopilotStudioAgentSession>(await agent.CreateSessionAsync());
+        ChatMessage[] messages = [new(ChatRole.User, "first line"), new(ChatRole.User, "second line")];
+
+        // Act
+        var first = await RunTurnAsync(agent, session, messages, streaming);
+        var second = await RunTurnAsync(agent, session, [new ChatMessage(ChatRole.User, "follow up")], streaming);
+
+        // Assert
+        Assert.Equal(("first answer", "answer-1", ChatFinishReason.Stop), first);
+        Assert.Equal(("second answer", "answer-2", ChatFinishReason.Stop), second);
+        Assert.Equal("conversation-42", session.ConversationId);
+        Assert.Equal(3, requests.Count);
+        Assert.Contains("conversation-42", requests[1].Uri.AbsolutePath, StringComparison.Ordinal);
+        Assert.Equal(requests[1].Uri, requests[2].Uri);
+        Assert.Contains("first line\\nsecond line", requests[1].Body, StringComparison.Ordinal);
+        Assert.Contains("follow up", requests[2].Body, StringComparison.Ordinal);
+    }
+
+    private static HttpResponseMessage CreateTurnResponse(string type, string text, string id) =>
+        CreateActivityResponse($$$"""{"type":"{{{type}}}","text":"{{{text}}}","id":"{{{id}}}","conversation":{"id":"conversation-42"}}""");
+
+    private static HttpResponseMessage CreateActivityResponse(string json)
+    {
+        var content = new ByteArrayContent(Encoding.UTF8.GetBytes($"event: activity\ndata: {json}\n\n"));
+        content.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+    }
+
+    private static async Task<(string Text, string? ResponseId, ChatFinishReason? FinishReason)> RunTurnAsync(
+        CopilotStudioAgent agent, AgentSession session, IEnumerable<ChatMessage> messages, bool streaming)
+    {
+        if (streaming)
+        {
+            var update = Assert.Single(await CollectAsync(agent.RunStreamingAsync(messages, session)));
+            return (update.Text, update.ResponseId, update.FinishReason);
+        }
+
+        var response = await agent.RunAsync(messages, session);
+        return (response.Text, response.ResponseId, response.FinishReason);
+    }
+
     #region Metadata Mapping Tests
 
     /// <summary>
@@ -227,6 +396,43 @@ public class CopilotStudioAgentTests
         // Assert
         var message = Assert.Single(messages);
         Assert.Null(message.AdditionalProperties);
+    }
+
+    /// <summary>
+    /// Only text from the expected activity type is forwarded; nonblank unexpected activities are logged.
+    /// </summary>
+    [Theory]
+    [InlineData(false, true, "message", "typing")]
+    [InlineData(true, false, "typing", "message")]
+    public async Task ProcessActivity_FiltersActivitiesAndWarnsWhenEnabledAsync(bool streaming, bool warningsEnabled, string acceptedType, string ignoredType)
+    {
+        // Arrange
+        var log = new Mock<ILogger>();
+        log.Setup(l => l.IsEnabled(LogLevel.Warning)).Returns(warningsEnabled);
+        var activities = ToAsyncEnumerableAsync<IActivity>(
+            new Activity { Type = acceptedType, Text = " \t" },
+            new Activity { Type = ignoredType, Text = "other mode" },
+            new Activity { Type = acceptedType, Text = "answer", Properties = new Dictionary<string, JsonElement>() });
+
+        // Act
+        var messages = await CollectAsync(ActivityProcessor.ProcessActivityAsync(activities, streaming, log.Object));
+
+        // Assert
+        var message = Assert.Single(messages);
+        Assert.Equal("answer", message.Text);
+        Assert.Null(message.AuthorName);
+        Assert.Null(message.AdditionalProperties);
+        var logEntries = log.Invocations.Where(i => string.Equals(i.Method.Name, nameof(ILogger.Log), StringComparison.Ordinal));
+        if (warningsEnabled)
+        {
+            var entry = Assert.Single(logEntries);
+            Assert.Equal(LogLevel.Warning, entry.Arguments[0]);
+            Assert.Equal($"Unknown activity type '{ignoredType}' received.", entry.Arguments[2]?.ToString());
+        }
+        else
+        {
+            Assert.Empty(logEntries);
+        }
     }
 
     /// <summary>
@@ -364,6 +570,33 @@ public class CopilotStudioAgentTests
     }
 
     /// <summary>
+    /// Verifies that a cleanup error cannot mask the original read error and still surfaces on its own.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CreateAgentResponseUpdates_WhenSourceDisposalFails_PropagatesPrimaryFailureAsync(bool readFails)
+    {
+        // Arrange
+        var readFailure = new InvalidOperationException("reading the stream failed");
+        var disposalFailure = new InvalidOperationException("closing the stream failed");
+        var enumerator = new Mock<IAsyncEnumerator<ChatMessage>>(MockBehavior.Strict);
+        enumerator.Setup(e => e.MoveNextAsync())
+            .Returns(() => readFails ? new ValueTask<bool>(Task.FromException<bool>(readFailure)) : new ValueTask<bool>(false));
+        enumerator.Setup(e => e.DisposeAsync()).Returns(new ValueTask(Task.FromException(disposalFailure)));
+        var source = new Mock<IAsyncEnumerable<ChatMessage>>(MockBehavior.Strict);
+        source.Setup(s => s.GetAsyncEnumerator(It.IsAny<CancellationToken>())).Returns(enumerator.Object);
+
+        // Act
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => CollectAsync(CopilotStudioAgent.CreateAgentResponseUpdatesAsync(source.Object, "agent-1")));
+
+        // Assert
+        Assert.Same(readFails ? readFailure : disposalFailure, thrown);
+        enumerator.Verify(e => e.DisposeAsync(), Times.Once);
+    }
+
+    /// <summary>
     /// Verify that a single streaming update is treated as the terminal update.
     /// </summary>
     [Fact]
@@ -419,6 +652,8 @@ public class CopilotStudioAgentTests
 
         return items;
     }
+
+    private sealed class ForeignSession : AgentSession;
 
     #endregion
 }

@@ -130,7 +130,11 @@ class AgentMCPTool(Generic[AgentT]):
         )
 
     def mcp_from_run(self, result: AgentResponse[Any] | Message) -> list[types.ContentBlock]:
-        """Convert Agent Framework output into this tool's MCP result content."""
+        """Convert Agent Framework output into this tool's MCP result content.
+
+        Raises:
+            ValueError: If the output requires user input or contains invalid data content.
+        """
         return mcp_from_run(result)
 
     async def call_tool(
@@ -155,7 +159,7 @@ class AgentMCPTool(Generic[AgentT]):
 
         Returns:
             Native MCP ``CallToolResult`` for the completed tool result. If
-            target resolution, the agent run, or the session store fails, the
+            target resolution, the agent run, result conversion, or the session store fails, the
             result has ``is_error=True`` and a generic message; the exception is
             logged, not sent to the client.
 

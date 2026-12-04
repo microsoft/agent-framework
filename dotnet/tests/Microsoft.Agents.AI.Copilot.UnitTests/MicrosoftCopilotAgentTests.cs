@@ -13,6 +13,7 @@ using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Copilot;
@@ -102,6 +103,72 @@ public sealed class MicrosoftCopilotAgentTests
         Assert.NotNull(session);
         var typedSession = Assert.IsType<MicrosoftCopilotAgentSession>(session);
         Assert.Equal(TestSessionId, typedSession.SessionId);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("existing-session")]
+    public async Task SerializeAndDeserializeSessionAsync_RestoresSessionIdAndStateAsync(string? sessionId)
+    {
+        // Arrange
+        await using CopilotClient client = CreateCopilotClient();
+        await using var agent = new MicrosoftCopilotAgent(client, tools: null);
+        AgentSession session = sessionId is null ? await agent.CreateSessionAsync() : await agent.CreateSessionAsync(sessionId);
+        session.StateBag.SetValue("topic", "weather");
+
+        // Act
+        JsonElement saved = await agent.SerializeSessionAsync(session);
+        var restored = await agent.DeserializeSessionAsync(saved);
+
+        // Assert
+        var typedSession = Assert.IsType<MicrosoftCopilotAgentSession>(restored);
+        Assert.Equal(sessionId, typedSession.SessionId);
+        Assert.Equal("weather", typedSession.StateBag.GetValue<string>("topic"));
+        typedSession.StateBag.SetValue("topic", "calendar");
+        Assert.Equal("weather", session.StateBag.GetValue<string>("topic"));
+    }
+
+    /// <summary>Custom persistence options are honored for both saving and restoring a local Copilot session.</summary>
+    [Fact]
+    public async Task SerializeAndDeserializeSessionAsync_RespectsCustomJsonOptionsAsync()
+    {
+        // Arrange
+        await using CopilotClient client = CreateCopilotClient();
+        await using var agent = new MicrosoftCopilotAgent(client, tools: null);
+        var options = new JsonSerializerOptions(MicrosoftCopilotJsonUtilities.DefaultOptions)
+        {
+            DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+            PropertyNameCaseInsensitive = true,
+        };
+        var session = await agent.CreateSessionAsync();
+        using var stored = JsonDocument.Parse("""{"SESSIONID":"saved-conversation"}""");
+
+        // Act
+        var serialized = await agent.SerializeSessionAsync(session, options);
+        var restored = await agent.DeserializeSessionAsync(stored.RootElement, options);
+
+        // Assert
+        Assert.Equal(JsonValueKind.Null, serialized.GetProperty("sessionId").ValueKind);
+        Assert.Equal("saved-conversation", Assert.IsType<MicrosoftCopilotAgentSession>(restored).SessionId);
+    }
+
+    [Fact]
+    public async Task DeserializeSessionAsync_WithOnlySessionId_CreatesUsableStateBagAsync()
+    {
+        // Arrange
+        await using CopilotClient client = CreateCopilotClient();
+        await using var agent = new MicrosoftCopilotAgent(client, tools: null);
+        using JsonDocument saved = JsonDocument.Parse("""{"sessionId":"existing-session"}""");
+
+        // Act
+        var restored = await agent.DeserializeSessionAsync(saved.RootElement);
+
+        // Assert
+        var typedSession = Assert.IsType<MicrosoftCopilotAgentSession>(restored);
+        Assert.Equal("existing-session", typedSession.SessionId);
+        Assert.Equal(0, typedSession.StateBag.Count);
+        typedSession.StateBag.SetValue("topic", "weather");
+        Assert.Equal("weather", typedSession.StateBag.GetValue<string>("topic"));
     }
 
     [Fact]
@@ -543,6 +610,88 @@ public sealed class MicrosoftCopilotAgentTests
         Assert.DoesNotContain(result.Contents, c => c is TextContent);
     }
 
+    /// <summary>A sparse SDK delta contributes no text but retains the event metadata that is available.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConvertToAgentResponseUpdate_SparseAssistantDeltaKeepsAvailableMetadataAsync(bool includeMessageId)
+    {
+        // Arrange
+        await using CopilotClient client = CreateCopilotClient();
+        await using var agent = new MicrosoftCopilotAgent(client, id: "agent", tools: null);
+        const string MessageId = "pending-message";
+        var delta = new AssistantMessageDeltaEvent
+        {
+            Data = includeMessageId ? new AssistantMessageDeltaData { MessageId = MessageId, DeltaContent = null! } : null!,
+            Timestamp = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero),
+        };
+
+        // Act
+        var update = agent.ConvertToAgentResponseUpdate(delta);
+
+        // Assert
+        Assert.Empty(update.Text);
+        Assert.Equal(includeMessageId ? MessageId : null, update.MessageId);
+        Assert.Equal(delta.Timestamp, update.CreatedAt);
+        Assert.Same(delta, Assert.IsType<TextContent>(Assert.Single(update.Contents)).RawRepresentation);
+    }
+
+    [Fact]
+    public async Task StreamedAssistantEvents_AggregateTextAndUsageWithoutDuplicatingFinalMessageAsync()
+    {
+        // Arrange
+        await using CopilotClient client = CreateCopilotClient();
+        await using var agent = new MicrosoftCopilotAgent(client, id: "agent", tools: null);
+        const string MessageId = "message";
+        const string ResponseText = "Good morning";
+        var secondDelta = new AssistantMessageDeltaEvent
+        {
+            Data = new AssistantMessageDeltaData { MessageId = MessageId, DeltaContent = " morning" },
+            Timestamp = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero),
+        };
+        var finalMessage = new AssistantMessageEvent
+        {
+            Data = new AssistantMessageData { MessageId = MessageId, Content = ResponseText },
+        };
+        var usageEvent = new AssistantUsageEvent
+        {
+            Data = new AssistantUsageData
+            {
+                Model = "test-model",
+                InputTokens = 12,
+                OutputTokens = 2,
+                CacheWriteTokens = 4,
+                Cost = 3,
+                Duration = TimeSpan.FromMilliseconds(125),
+            },
+        };
+        // Act
+        AgentResponseUpdate first = agent.ConvertToAgentResponseUpdate(new AssistantMessageDeltaEvent
+        {
+            Data = new AssistantMessageDeltaData { MessageId = MessageId, DeltaContent = "Good" },
+        });
+        AgentResponseUpdate second = agent.ConvertToAgentResponseUpdate(secondDelta);
+        AgentResponseUpdate final = agent.ConvertToAgentResponseUpdate(finalMessage, isStreaming: true);
+        AgentResponseUpdate usage = agent.ConvertToAgentResponseUpdate(usageEvent);
+        AgentResponse response = await new[] { first, second, final, usage }.ToAsyncEnumerable().ToAgentResponseAsync();
+
+        // Assert
+        Assert.Equal(" morning", second.Text);
+        Assert.Equal(MessageId, second.MessageId);
+        Assert.Equal(secondDelta.Timestamp, second.CreatedAt);
+        Assert.Same(secondDelta, Assert.Single(second.Contents).RawRepresentation);
+        Assert.Equal("agent", response.AgentId);
+        Assert.Equal(MessageId, response.ResponseId);
+        Assert.Equal(ResponseText, response.Text);
+        Assert.Equal(ChatRole.Assistant, Assert.Single(response.Messages, message => message.Text.Length > 0).Role);
+        Assert.NotNull(response.Usage);
+        Assert.Equal(14, response.Usage.TotalTokenCount);
+        Assert.NotNull(response.Usage.AdditionalCounts);
+        Assert.Equal(4, response.Usage.AdditionalCounts[nameof(AssistantUsageData.CacheWriteTokens)]);
+        Assert.Equal(3, response.Usage.AdditionalCounts[nameof(AssistantUsageData.Cost)]);
+        Assert.Equal(125, response.Usage.AdditionalCounts[nameof(AssistantUsageData.Duration)]);
+    }
+
     [Fact]
     public void ConvertToAgentResponseUpdate_AssistantMessageEventWhenNotStreaming_EmitsTextContent()
     {
@@ -638,13 +787,8 @@ public sealed class MicrosoftCopilotAgentTests
                 ReasoningTokens = reasoningTokens
             } : null!
         };
-        MethodInfo method = typeof(MicrosoftCopilotAgent).GetMethod(
-            "ConvertToAgentResponseUpdate",
-            BindingFlags.Instance | BindingFlags.NonPublic,
-            [typeof(AssistantUsageEvent)])!;
-
         // Act
-        var result = (AgentResponseUpdate)method.Invoke(agent, [usageEvent])!;
+        var result = agent.ConvertToAgentResponseUpdate(usageEvent);
 
         // Assert
         UsageContent usage = Assert.IsType<UsageContent>(Assert.Single(result.Contents));
@@ -653,6 +797,38 @@ public sealed class MicrosoftCopilotAgentTests
         Assert.Equal(hasUsageData ? 50L : null, usage.Details.OutputTokenCount);
         Assert.Equal(hasUsageData ? 25L : null, usage.Details.CachedInputTokenCount);
         Assert.Equal(hasUsageData ? 150L : 0L, usage.Details.TotalTokenCount);
+    }
+
+    /// <summary>
+    /// Verifies that optional cost and timing data are carried alongside cache usage.
+    /// </summary>
+    [Fact]
+    public void ConvertToAgentResponseUpdate_AssistantUsageEvent_PreservesAdditionalUsageCounts()
+    {
+        // Arrange
+        var agent = new MicrosoftCopilotAgent(CreateCopilotClient(), ownsClient: false, tools: null);
+        var usageEvent = new AssistantUsageEvent
+        {
+            Data = new AssistantUsageData
+            {
+                Model = "test-model",
+                CacheWriteTokens = 8,
+                Cost = 3,
+                Duration = TimeSpan.FromMilliseconds(1250),
+            },
+        };
+
+        // Act
+        var result = agent.ConvertToAgentResponseUpdate(usageEvent);
+
+        // Assert
+        var usage = Assert.IsType<UsageContent>(Assert.Single(result.Contents));
+        var counts = usage.Details.AdditionalCounts;
+        Assert.NotNull(counts);
+        Assert.Equal(8L, counts[nameof(AssistantUsageData.CacheWriteTokens)]);
+        Assert.Equal(3L, counts[nameof(AssistantUsageData.Cost)]);
+        Assert.Equal(1250L, counts[nameof(AssistantUsageData.Duration)]);
+        Assert.Same(usageEvent, usage.RawRepresentation);
     }
 
     [Fact]

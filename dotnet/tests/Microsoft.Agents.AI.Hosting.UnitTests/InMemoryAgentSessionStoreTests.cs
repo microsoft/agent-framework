@@ -84,31 +84,26 @@ public class InMemoryAgentSessionStoreTests
     }
 
     [Fact]
-    public async Task GetSessionAsync_SharedStorageIdentity_RestoresAcrossDifferentAgentInstancesAsync()
+    public async Task GetSessionAsync_SameAgentIdPartition_RestoresAcrossDifferentAgentInstancesAsync()
     {
         // Arrange
         var store = new InMemoryAgentSessionStore();
-        var firstAgent = new AIHostAgent(
-            new ChatClientAgent(new NotInvokedChatClient(), name: "first-instance"),
-            store,
-            sessionStorageIdentity: "registered-agent");
-        var secondAgent = new AIHostAgent(
-            new ChatClientAgent(new NotInvokedChatClient(), name: "second-instance"),
-            store,
-            sessionStorageIdentity: "registered-agent");
-        var key = new AgentSessionStoreKey("session-1");
+        var firstAgent = new ChatClientAgent(new NotInvokedChatClient(), name: "first-instance");
+        var secondAgent = new ChatClientAgent(new NotInvokedChatClient(), name: "second-instance");
+        var key = new AgentSessionStoreKey("session-1").WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "registered-agent");
         AgentSession session = await firstAgent.CreateSessionAsync();
         session.StateBag.SetValue("marker", "persisted");
-        await firstAgent.SaveSessionAsync(key, session);
+        await store.SaveSessionAsync(firstAgent, key, session);
 
         // Act
-        AgentSession restored = await secondAgent.GetOrCreateSessionAsync(key);
+        AgentSession restored = await store.GetOrCreateSessionAsync(secondAgent, key);
+        AgentSession? otherAgent = await store.GetSessionAsync(
+            secondAgent,
+            new AgentSessionStoreKey("session-1").WithPartition(AgentSessionStoreKey.AgentIdPartitionName, "other-agent"));
 
         // Assert
-        Assert.NotEqual(firstAgent.Id, secondAgent.Id);
-        Assert.NotEqual(firstAgent.Name, secondAgent.Name);
-        Assert.Equal(firstAgent.SessionStorageIdentity, secondAgent.SessionStorageIdentity);
         Assert.Equal("persisted", restored.StateBag.GetValue<string>("marker"));
+        Assert.Null(otherAgent);
     }
 
     [Fact]

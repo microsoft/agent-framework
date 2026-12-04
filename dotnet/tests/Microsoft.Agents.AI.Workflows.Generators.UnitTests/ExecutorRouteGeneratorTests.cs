@@ -2,6 +2,8 @@
 
 using System;
 using System.Linq;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 
 namespace Microsoft.Agents.AI.Workflows.Generators.UnitTests;
 
@@ -134,6 +136,214 @@ public class ExecutorRouteGeneratorTests
 
     #endregion
 
+    [Theory]
+    [InlineData("Task")]
+    [InlineData("Task<int>")]
+    public void MixedHandlers_ReportsTaskReturnAndStillGeneratesValidRoute(string returnType)
+    {
+        // Arrange
+        var source = $$"""
+            using System.Threading.Tasks;
+            using Microsoft.Agents.AI.Workflows;
+
+            public partial class TestExecutor : Executor
+            {
+                public TestExecutor() : base("test") { }
+
+                [MessageHandler]
+                private {{returnType}} UnsupportedAsync(int message, IWorkflowContext context) => throw new System.NotImplementedException();
+
+                [MessageHandler]
+                private ValueTask HandleAsync(string message, IWorkflowContext context) => default;
+            }
+            """;
+        var tree = CSharpSyntaxTree.ParseText(source, path: "TestExecutor.cs");
+        var compilation = GeneratorTestHelper.CreateCompilation(tree);
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(new ExecutorRouteGenerator());
+
+        // Act
+        driver = driver.RunGeneratorsAndUpdateCompilation(compilation, out var outputCompilation, out var diagnostics);
+
+        // Assert
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal("MAFGENWF002", diagnostic.Id);
+        Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
+        Assert.Equal(tree.FilePath, diagnostic.Location.GetLineSpan().Path);
+        Assert.Equal("UnsupportedAsync", tree.GetText().ToString(diagnostic.Location.SourceSpan));
+
+        var generated = Assert.Single(driver.GetRunResult().GeneratedTrees).ToString();
+        Assert.Contains(".AddHandler<string>(this.HandleAsync)", generated);
+        Assert.DoesNotContain("UnsupportedAsync", generated);
+        Assert.DoesNotContain(outputCompilation.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error);
+    }
+
+    [Fact]
+    public void InheritedProtocol_SyncResultHandlerAddsRouteAndPreservesBaseProtocol()
+    {
+        // Arrange
+        var source = """
+            using Microsoft.Agents.AI.Workflows;
+
+            public abstract class BaseExecutor : Executor
+            {
+                protected BaseExecutor() : base("test") { }
+
+                protected override ProtocolBuilder ConfigureProtocol(ProtocolBuilder protocolBuilder)
+                    => protocolBuilder.SendsMessage<long>();
+            }
+
+            public abstract class IntermediateExecutor : BaseExecutor { }
+
+            public partial class TestExecutor : IntermediateExecutor
+            {
+                [MessageHandler]
+                private int Handle(string message, IWorkflowContext context) => message.Length;
+            }
+            """;
+
+        // Act
+        var result = GeneratorTestHelper.RunGenerator(source);
+
+        // Assert
+        Assert.Empty(result.Diagnostics);
+        var generated = Assert.Single(result.RunResult.GeneratedTrees).ToString();
+        Assert.Contains("return base.ConfigureProtocol(protocolBuilder)", generated);
+        Assert.Contains(".AddHandler<string, int>(this.Handle)", generated);
+        Assert.DoesNotContain(result.OutputCompilation.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error);
+    }
+
+    [Fact]
+    public void IncrementalRun_ReorderedSendTypesKeepOutputButReplacementUpdatesIt()
+    {
+        // Arrange
+        var source = """
+            using Microsoft.Agents.AI.Workflows;
+
+            public partial class TestExecutor : Executor
+            {
+                public TestExecutor() : base("test") { }
+
+                [MessageHandler(Send = new[] { typeof(string), typeof(int) }, Yield = null)]
+                private void Handle(bool message, IWorkflowContext context) { }
+            }
+            """;
+        var tree = CSharpSyntaxTree.ParseText(source);
+        var compilation = GeneratorTestHelper.CreateCompilation(tree);
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(
+            [new ExecutorRouteGenerator().AsSourceGenerator()],
+            driverOptions: new GeneratorDriverOptions(default, trackIncrementalGeneratorSteps: true));
+        driver = driver.RunGenerators(compilation);
+        var initial = Assert.Single(driver.GetRunResult().GeneratedTrees).ToString();
+
+        // Act
+        var reorderedSource = source.Replace("typeof(string), typeof(int)", "typeof(int), typeof(string)", StringComparison.Ordinal);
+        var reorderedTree = CSharpSyntaxTree.ParseText(reorderedSource);
+        var reorderedCompilation = compilation.ReplaceSyntaxTree(tree, reorderedTree);
+        driver = driver.RunGenerators(reorderedCompilation);
+        var reordered = driver.GetRunResult();
+
+        var changedTree = CSharpSyntaxTree.ParseText(reorderedSource.Replace("typeof(int)", "typeof(uint)", StringComparison.Ordinal));
+        driver = driver.RunGeneratorsAndUpdateCompilation(
+            reorderedCompilation.ReplaceSyntaxTree(reorderedTree, changedTree), out var outputCompilation, out var diagnostics);
+
+        // Assert
+        Assert.Contains(".SendsMessage<int>()", initial);
+        Assert.Contains(".SendsMessage<string>()", initial);
+        Assert.DoesNotContain(".YieldsOutput<", initial);
+        Assert.Equal(initial, Assert.Single(reordered.GeneratedTrees).ToString());
+        var reorderedOutput = Assert.Single(Assert.Single(reordered.Results).TrackedOutputSteps.Values
+            .SelectMany(steps => steps)
+            .SelectMany(step => step.Outputs));
+        Assert.Equal(IncrementalStepRunReason.Cached, reorderedOutput.Reason);
+
+        var changed = Assert.Single(driver.GetRunResult().GeneratedTrees).ToString();
+        Assert.Contains(".SendsMessage<uint>()", changed);
+        Assert.Contains(".SendsMessage<string>()", changed);
+        Assert.DoesNotContain(".SendsMessage<int>()", changed);
+        Assert.Empty(diagnostics);
+        Assert.DoesNotContain(outputCompilation.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error);
+    }
+
+    /// <summary>
+    /// Moving an invalid handler updates its diagnostic location without dropping valid routes.
+    /// </summary>
+    [Fact]
+    public void IncrementalRun_MovedHandlerDiagnosticTracksNewLocation()
+    {
+        // Arrange
+        const string Source = """
+            using Microsoft.Agents.AI.Workflows;
+
+            public partial class TestExecutor : Executor
+            {
+                public TestExecutor() : base("test") { }
+
+                [System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage]
+                [MessageHandler(Send = new[] { typeof(int) })]
+                private void Valid(string message, IWorkflowContext context) { }
+
+                [MessageHandler]
+                private static void Invalid(bool message, IWorkflowContext context) { }
+            }
+            """;
+        var tree = CSharpSyntaxTree.ParseText(Source, path: "Original.cs");
+        var compilation = GeneratorTestHelper.CreateCompilation(tree);
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(new ExecutorRouteGenerator()).RunGenerators(compilation);
+        var initial = driver.GetRunResult();
+        var originalSpan = Assert.Single(initial.Diagnostics).Location.GetLineSpan();
+
+        // Act
+        var movedTree = CSharpSyntaxTree.ParseText("\n\n" + Source, path: "Moved.cs");
+        driver = driver.RunGeneratorsAndUpdateCompilation(
+            compilation.ReplaceSyntaxTree(tree, movedTree), out var outputCompilation, out var diagnostics);
+
+        // Assert
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal("MAFGENWF007", diagnostic.Id);
+        Assert.Contains("Invalid", diagnostic.GetMessage(), StringComparison.Ordinal);
+        var movedSpan = diagnostic.Location.GetLineSpan();
+        Assert.Equal("Original.cs", originalSpan.Path);
+        Assert.Equal("Moved.cs", movedSpan.Path);
+        Assert.Equal(originalSpan.StartLinePosition.Line + 2, movedSpan.StartLinePosition.Line);
+        Assert.Equal(originalSpan.StartLinePosition.Character, movedSpan.StartLinePosition.Character);
+        var generated = Assert.Single(driver.GetRunResult().GeneratedTrees).ToString();
+        Assert.Equal(Assert.Single(initial.GeneratedTrees).ToString(), generated);
+        Assert.Contains(".AddHandler<string>(this.Valid)", generated, StringComparison.Ordinal);
+        Assert.Contains(".SendsMessage<int>()", generated, StringComparison.Ordinal);
+        Assert.DoesNotContain("this.Invalid", generated, StringComparison.Ordinal);
+        Assert.DoesNotContain(outputCompilation.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error);
+    }
+
+    /// <summary>
+    /// An incomplete attribute edit must not cause the generator to omit the executor's message route.
+    /// </summary>
+    [Fact]
+    public void InvalidSendAttributeArgumentDoesNotSuppressMessageRoute()
+    {
+        // Arrange
+        const string Source = """
+            using Microsoft.Agents.AI.Workflows;
+
+            public partial class TestExecutor : Executor
+            {
+                public TestExecutor() : base("test") { }
+
+                [MessageHandler(Send = typeof(int))]
+                private void Handle(string message, IWorkflowContext context) { }
+            }
+            """;
+
+        // Act
+        var result = GeneratorTestHelper.RunGenerator(Source);
+
+        // Assert
+        Assert.Empty(result.Diagnostics);
+        Assert.Contains(result.OutputCompilation.GetDiagnostics(), diagnostic => diagnostic.Id == "CS0029");
+        var generated = Assert.Single(result.RunResult.GeneratedTrees).ToString();
+        Assert.Contains(".AddHandler<string>(this.Handle)", generated, StringComparison.Ordinal);
+        Assert.DoesNotContain(".SendsMessage<", generated, StringComparison.Ordinal);
+    }
+
     #region Multiple Handler Tests
 
     [Fact]
@@ -237,6 +447,36 @@ public class ExecutorRouteGeneratorTests
 
         var generated = result.RunResult.GeneratedTrees[0];
         SyntaxTreeAssert.RegisterSentMessageType(generated, "global::TestNamespace.SendMessage");
+    }
+
+    /// <summary>
+    /// Verifies that unrelated method annotations and omitted protocol types do not suppress a valid handler.
+    /// </summary>
+    [Fact]
+    public void Handler_WithOtherAttributeAndNullProtocolTypes_StillRegistersRoute()
+    {
+        // Arrange
+        const string Source = """
+            using System;
+            using Microsoft.Agents.AI.Workflows;
+
+            public partial class TestExecutor : Executor
+            {
+                public TestExecutor() : base("test") { }
+
+                [Obsolete("Use the new handler for new deployments.")]
+                [MessageHandler(Yield = null, Send = null)]
+                private void HandleMessage(string message, IWorkflowContext context) { }
+            }
+            """;
+
+        // Act
+        var result = GeneratorTestHelper.RunGenerator(Source);
+
+        // Assert
+        var generated = Assert.Single(result.RunResult.GeneratedTrees);
+        Assert.Empty(result.RunResult.Diagnostics);
+        SyntaxTreeAssert.AddHandler(generated, "this.HandleMessage", "string");
     }
 
     [Fact]
@@ -482,7 +722,7 @@ public class ExecutorRouteGeneratorTests
 
         // Check that the combined compilation (source + generated) has no errors
         var compilationDiagnostics = result.OutputCompilation.GetDiagnostics()
-            .Where(d => d.Severity == CodeAnalysis.DiagnosticSeverity.Error)
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
             .ToList();
 
         Assert.Empty(compilationDiagnostics ?? []);
@@ -594,7 +834,7 @@ public class ExecutorRouteGeneratorTests
 
         // Verify the generated code compiles with all three partials combined
         var compilationErrors = result.OutputCompilation.GetDiagnostics()
-            .Where(d => d.Severity == CodeAnalysis.DiagnosticSeverity.Error)
+            .Where(d => d.Severity == DiagnosticSeverity.Error)
             .ToList();
 
         Assert.Empty(compilationErrors ?? []);
@@ -1161,6 +1401,41 @@ public class ExecutorRouteGeneratorTests
         // Executor's ConfigureProtocol is abstract — no base call needed.
         Assert.Contains("return protocolBuilder", generated);
         Assert.DoesNotContain("base.ConfigureProtocol", generated);
+    }
+
+    /// <summary>A protocol-only executor implements an abstract inherited protocol without calling it.</summary>
+    [Fact]
+    public void ProtocolOnly_InheritsAbstractProtocol_ImplementsItInGlobalNamespace()
+    {
+        // Arrange
+        const string Source = """
+            using Microsoft.Agents.AI.Workflows;
+
+            public abstract class AbstractExecutor : Executor
+            {
+                protected AbstractExecutor() : base("abstract") { }
+
+                protected abstract override ProtocolBuilder ConfigureProtocol(ProtocolBuilder protocolBuilder);
+            }
+
+            public sealed class DispatchNotice { }
+
+            [SendsMessage(typeof(DispatchNotice))]
+            [YieldsOutput(typeof(string))]
+            public partial class DispatchExecutor : AbstractExecutor { }
+            """;
+
+        // Act
+        var result = GeneratorTestHelper.RunGenerator(Source);
+
+        // Assert
+        Assert.Empty(result.Diagnostics);
+        var generated = Assert.Single(result.RunResult.GeneratedTrees);
+        SyntaxTreeAssert.HaveHierarchy(generated, "DispatchExecutor");
+        SyntaxTreeAssert.RegisterSentMessageType(generated, "global::DispatchNotice");
+        Assert.Contains(".YieldsOutput<string>()", generated.ToString());
+        Assert.DoesNotContain("base.ConfigureProtocol", generated.ToString());
+        Assert.DoesNotContain(result.OutputCompilation.GetDiagnostics(), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
     }
 
     #endregion

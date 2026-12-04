@@ -1,5 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System.Collections.Generic;
 using Microsoft.Agents.AI.Workflows.Execution;
 
 namespace Microsoft.Agents.AI.Workflows.UnitTests;
@@ -24,6 +25,60 @@ public class StateKeyObjectTests
         Assert.Equal(sharedScope1, sharedScope2);
         Assert.NotEqual(sharedScope1, new ScopeId("executor1", "differentScope"));
         Assert.NotEqual(sharedScope1, privateScope1);
+    }
+
+    /// <summary>
+    /// Verifies that sharing a scope name merges executor views without merging private scopes.
+    /// </summary>
+    [Fact]
+    public void ScopeId_CollapsesOnlySharedExecutorViewsInASet()
+    {
+        // Arrange
+        ScopeId firstPrivate = new("first");
+        ScopeId secondPrivate = new("second");
+        ScopeId firstShared = new("first", "shared");
+        ScopeId secondShared = new("second", "shared");
+
+        // Act
+        HashSet<ScopeId> scopes = [firstPrivate, secondPrivate, firstShared, secondShared];
+
+        // Assert
+        Assert.Equal(3, scopes.Count);
+        Assert.Contains(new ScopeId("third", "shared"), scopes);
+        Assert.DoesNotContain(new ScopeId("third"), scopes);
+        Assert.False(firstPrivate.Equals(firstShared));
+    }
+
+    /// <summary>Untyped equality rejects null and values of unrelated types.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("first")]
+    public void ScopeId_DoesNotEqualNullOrExecutorName(object? other)
+    {
+        // Arrange
+        ScopeId scope = new("first");
+
+        // Act
+        bool matches = scope.Equals(other);
+
+        // Assert
+        Assert.False(matches);
+    }
+
+    /// <summary>Scope comparisons distinguish absent scopes from named scopes in either operand order.</summary>
+    [Fact]
+    public void ScopeId_ComparisonOperatorsHandleAbsentScopes()
+    {
+        // Arrange
+        ScopeId? absent = null;
+        ScopeId first = new("reader", "shared");
+        ScopeId second = new("writer", "shared");
+
+        // Act & Assert
+        Assert.True(absent == null);
+        Assert.True(absent != first);
+        Assert.True(first != absent);
+        Assert.True(first == second);
     }
 
     [Fact]

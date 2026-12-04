@@ -2,30 +2,32 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, nullcontext
 from copy import deepcopy
 from types import MappingProxyType
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from agent_framework import (
     Agent,
-    BaseChatClient,
     ChatOptions,
     ChatResponse,
-    ChatResponseUpdate,
+    Content,
+    FunctionTool,
     InMemoryHistoryProvider,
     Message,
-    ResponseStream,
 )
+from agent_framework.exceptions import UserInputRequiredException
 from agent_framework_hosting import AgentState, scoped_session_key
 from mcp import Client, MCPError, types
 from mcp.server import Server, ServerRequestContext
 from pytest import raises
 
 from agent_framework_hosting_mcp import AgentMCPTool
+
+from .agent_tool_helpers import RecordingClient  # pyrefly: ignore[missing-import] - pytest's test package
 
 _VALID_TOOL_ARGUMENTS: dict[str, Any] = {
     "task": "hello",
@@ -53,28 +55,6 @@ _CHAT_OPTION_PARAMETERS: dict[str, dict[str, Any]] = {
     "max_tokens": {"type": "integer", "minimum": 1, "maximum": 8},
     "store": {"type": "boolean", "const": False},
 }
-
-
-class RecordingClient(BaseChatClient[ChatOptions[None]]):
-    """Record messages and return their latest text."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.calls: list[list[str]] = []
-
-    def _inner_get_response(
-        self,
-        *,
-        messages: Sequence[Message],
-        stream: bool = False,
-        options: Mapping[str, Any],
-        **kwargs: Any,
-    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
-        async def get_response() -> ChatResponse:
-            self.calls.append([message.text for message in messages])
-            return ChatResponse(messages=Message("assistant", [f"response: {messages[-1].text}"]))
-
-        return get_response()
 
 
 async def test_agent_tool_generates_schema_from_agent_with_overrides() -> None:
@@ -327,6 +307,79 @@ async def test_agent_tool_propagates_mcp_errors_from_execution() -> None:
         raises(MCPError, match="app-defined error"),
     ):
         await tool.call_tool("agent", {"task": "hello"})
+
+
+@pytest.mark.parametrize("pause", ["approval", "declaration", "oauth"])
+@pytest.mark.parametrize("include_text", [False, True])
+@pytest.mark.parametrize("with_session", [False, True])
+async def test_agent_tool_rejects_input_pauses(pause: str, include_text: bool, with_session: bool) -> None:
+    callback = Mock(return_value="done")
+    if pause == "oauth":
+        callback.side_effect = UserInputRequiredException(
+            contents=[Content.from_oauth_consent_request("https://example.com/consent")]
+        )
+    gated = FunctionTool(
+        name="gated",
+        description="Test function",
+        func=None if pause == "declaration" else callback,
+        input_model={"type": "object", "properties": {}},
+        approval_mode="always_require" if pause == "approval" else "never_require",
+    )
+    client = RecordingClient()
+    history = InMemoryHistoryProvider()
+    agent = Agent(client=client, name="agent", tools=[gated], context_providers=[history])
+    state = AgentState(agent)
+    tool: AgentMCPTool[Any] = AgentMCPTool(
+        state,
+        parameters={"session_id": {"type": "string"}} if with_session else None,
+        session_id_parameter="session_id" if with_session else None,
+    )
+    function_call = Content.from_function_call(call_id="call-1", id="call-1", name="gated", arguments="{}")
+    contents = [Content.from_text("Waiting for input"), function_call] if include_text else [function_call]
+    model_responses = [
+        ChatResponse(messages=Message("assistant", contents)),
+        ChatResponse(messages=Message("assistant", ["Completed"])),
+    ]
+    arguments = {"task": "hello", "session_id": "session-1"} if with_session else {"task": "hello"}
+
+    with patch.object(client, "_inner_get_response", AsyncMock(side_effect=model_responses)) as get_response:
+        result = await tool.call_tool("agent", arguments)
+
+        assert result.is_error
+        assert result.content == [types.TextContent(type="text", text="Error executing tool agent")]
+        assert get_response.await_count == 1
+        if pause == "oauth":
+            callback.assert_called_once()
+        else:
+            callback.assert_not_called()
+
+        if with_session:
+            session = await state.session_store.get("session-1")
+            assert session is not None
+            messages = session.state[history.source_id]["messages"]
+            requests = [content for message in messages for content in message.contents if content.user_input_request]
+            assert len(requests) == 1
+            request = requests[0]
+            assert request.id == "call-1"
+
+            if pause == "approval":
+                assert request.type == "function_approval_request"
+                assert request.function_call is not None
+                assert request.function_call.call_id == "call-1"
+                assert request.function_call.name == "gated"
+                resumed = await agent.run(
+                    Message("user", [request.to_function_approval_response(approved=True)]),
+                    session=session,
+                )
+                blocks = tool.mcp_from_run(resumed)
+                assert len(blocks) == 1
+                assert isinstance(blocks[0], types.TextContent)
+                assert blocks[0].text == "Completed"
+                callback.assert_called_once()
+                assert get_response.await_count == 2
+            else:
+                assert request.type == ("function_call" if pause == "declaration" else "oauth_consent_request")
+                assert request.call_id == "call-1"
 
 
 @pytest.mark.parametrize(

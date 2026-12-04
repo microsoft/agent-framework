@@ -455,6 +455,41 @@ public sealed class ContentTypeEventGeneratorTests : ConformanceTestBase
 
     #region FileContent Tests
 
+    /// <summary>Streaming routes attachments by media type and preserves their order in the completed response.</summary>
+    [Theory]
+    [InlineData("image/png", "input_image")]
+    [InlineData("audio/wav", "input_audio")]
+    public async Task FileContent_FollowedByMediaPreservesAttachmentTypesAsync(string mediaType, string expectedType)
+    {
+        // Arrange
+        const string AgentName = "mixed-attachments-agent";
+        const string FileData = "data:text/plain;base64,SGVsbG8=";
+        string mediaData = $"data:{mediaType};base64,AQI=";
+        HttpClient client = await this.CreateTestServerAsync(AgentName, "Return the attachments.", "Result", _ =>
+        [
+            new DataContent(FileData) { Name = "notes.txt" },
+            new DataContent(mediaData),
+        ]);
+
+        // Act
+        using HttpResponseMessage response = await this.SendResponsesRequestAsync(client, AgentName, StreamingRequestJson);
+        var events = ParseSseEvents(await response.Content.ReadAsStringAsync());
+
+        // Assert
+        response.EnsureSuccessStatusCode();
+        var completed = Assert.Single(events, e => e.GetProperty("type").GetString() == "response.completed");
+        var output = completed.GetProperty("response").GetProperty("output");
+        Assert.Collection(output.EnumerateArray(),
+            item =>
+            {
+                var part = Assert.Single(item.GetProperty("content").EnumerateArray());
+                Assert.Equal("input_file", part.GetProperty("type").GetString());
+                Assert.Equal("notes.txt", part.GetProperty("filename").GetString());
+                Assert.Equal(FileData, part.GetProperty("file_data").GetString());
+            },
+            item => Assert.Equal(expectedType, Assert.Single(item.GetProperty("content").EnumerateArray()).GetProperty("type").GetString()));
+    }
+
     [Fact]
     public async Task FileContent_WithDataUri_GeneratesFileItem_SuccessAsync()
     {
@@ -507,6 +542,41 @@ public sealed class ContentTypeEventGeneratorTests : ConformanceTestBase
     #endregion
 
     #region Mixed Content Tests
+
+    /// <summary>Image payloads remain in order when inline and linked images are followed by audio or text.</summary>
+    [Fact]
+    public async Task MixedContent_ImagesAndAudioKeepTheirPayloadsAsync()
+    {
+        // Arrange
+        const string AgentName = "mixed-image-audio-agent";
+        const string ImageUrl = "https://example.com/image.jpg";
+        var image = new DataContent(new byte[] { 1, 2, 3 }, "image/png");
+        var audio = new DataContent(new byte[] { 4, 5, 6 }, "audio/wav");
+        using HttpClient client = await this.CreateTestServerAsync(AgentName, "Describe the media.", "Summary.", _ =>
+        [
+            new UriContent(new Uri(ImageUrl), "image/jpeg"),
+            image,
+            audio,
+            new UriContent(new Uri(ImageUrl), "image/jpeg"),
+            new UriContent(new Uri("https://example.com/notes.txt"), "text/plain"),
+            new TextContent("Summary."),
+        ]);
+
+        // Act
+        using HttpResponseMessage response = await this.SendResponsesRequestAsync(client, AgentName, StreamingRequestJson);
+        var events = ParseSseEvents(await response.Content.ReadAsStringAsync());
+
+        // Assert
+        response.EnsureSuccessStatusCode();
+        var parts = events.Where(item => item.GetProperty("type").GetString() == "response.output_item.done")
+            .Select(item => Assert.Single(item.GetProperty("item").GetProperty("content").EnumerateArray()));
+        Assert.Collection(parts,
+            part => Assert.Equal(ImageUrl, part.GetProperty("image_url").GetString()),
+            part => Assert.Equal(image.Uri, part.GetProperty("image_url").GetString()),
+            part => Assert.Equal(audio.Uri, part.GetProperty("data").GetString()),
+            part => Assert.Equal(ImageUrl, part.GetProperty("image_url").GetString()),
+            part => Assert.Equal("Summary.", part.GetProperty("text").GetString()));
+    }
 
     [Fact]
     public async Task MixedContent_TextAndImage_GeneratesMultipleItems_SuccessAsync()

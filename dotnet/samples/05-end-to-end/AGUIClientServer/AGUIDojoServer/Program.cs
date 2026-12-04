@@ -36,7 +36,7 @@ builder.Services.AddAGUIServer();
 builder.Services.AddKeyedSingleton<AgentSessionStore>("PredictiveStateUpdatesAgent", new InMemoryAgentSessionStore());
 
 // WARNING: When session persistence is enabled, in a multi-user deployment you must also register an
-// AgentIsolationKeyProvider to scope sessions by principal, e.g.:
+// IsolationKeyProvider to scope sessions by principal, e.g.:
 // builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = ClaimTypes.NameIdentifier });
 //
 // This sample does not authenticate AG-UI callers. Multi-user hosts must configure authentication

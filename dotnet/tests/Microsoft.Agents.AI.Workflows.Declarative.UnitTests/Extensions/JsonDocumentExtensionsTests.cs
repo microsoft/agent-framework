@@ -10,6 +10,61 @@ namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.Extensions;
 
 public sealed class JsonDocumentExtensionsTests
 {
+    /// <summary>An empty nested table is retained as a list, not confused with an absent value.</summary>
+    [Fact]
+    public void ParseRecord_PreservesAnExplicitlyEmptyNestedTable()
+    {
+        // Arrange
+        using var document = JsonDocument.Parse("""{"items":[],"label":"inventory"}""");
+        var schema = VariableType.Record([("items", VariableType.ListType), ("label", typeof(string))]);
+
+        // Act
+        var record = document.ParseRecord(schema);
+
+        // Assert
+        Assert.Empty(Assert.IsType<List<object?>>(record["items"]));
+        Assert.Equal("inventory", record["label"]);
+    }
+
+    /// <summary>A parsed response retains nested primitive lists and the explicit null field in a record.</summary>
+    [Fact]
+    public void ParseJsonValue_PreservesNestedListsAndExplicitNull()
+    {
+        // Arrange
+        const string Json = """{"measurements":[[1,2],[],[3]],"notes":null}""";
+        using var document = JsonDocument.Parse(Json);
+
+        // Act
+        var result = document.ParseJsonValue(Json);
+
+        // Assert
+        var record = Assert.IsType<Dictionary<string, object?>>(result);
+        Assert.Null(record["notes"]);
+        Assert.Collection(Assert.IsType<List<object?>>(record["measurements"]),
+            row => Assert.Equal(new object?[] { 1m, 2m }, Assert.IsType<List<object?>>(row)),
+            row => Assert.Empty(Assert.IsType<List<object?>>(row)),
+            row => Assert.Equal(3m, Assert.Single(Assert.IsType<List<object?>>(row))));
+    }
+
+    /// <summary>Invalid input values are reported with the name of the workflow field that failed conversion.</summary>
+    [Theory]
+    [InlineData("""{"scheduled":"not-a-date"}""", "scheduled", typeof(DateTime))]
+    [InlineData("""{"quantity":null}""", "quantity", typeof(int))]
+    [InlineData("""{"items":[{"name":"pen"},42]}""", "items", typeof(object[]))]
+    public void ParseRecord_ReportsInvalidTypedField(string json, string field, Type fieldType)
+    {
+        // Arrange
+        using var document = JsonDocument.Parse(json);
+        VariableType valueType = fieldType == typeof(object[]) ? VariableType.ListType : fieldType;
+        var schema = VariableType.Record([(field, valueType)]);
+
+        // Act
+        var exception = Assert.Throws<DeclarativeActionException>(() => document.ParseRecord(schema));
+
+        // Assert
+        Assert.Contains($"for property '{field}'", exception.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ParseRecord_Object_PrimitiveFields_Succeeds()
     {
@@ -287,6 +342,45 @@ public sealed class JsonDocumentExtensionsTests
         Assert.Single(result);
         Dictionary<string, object?> element = Assert.IsType<Dictionary<string, object?>>(result);
         Assert.Null(element["required"]);
+    }
+
+    /// <summary>
+    /// A single object can populate a record list and keeps only fields declared in the schema.
+    /// </summary>
+    [Fact]
+    public void ParseList_ObjectUsesRecordSchema()
+    {
+        // Arrange
+        using JsonDocument document = JsonDocument.Parse("""{"count":2147483648,"label":null,"ignored":true}""");
+        VariableType target = VariableType.List([("count", typeof(long)), ("label", typeof(string))]);
+
+        // Act
+        List<object?> result = document.ParseList(target);
+
+        // Assert
+        var row = Assert.IsType<Dictionary<string, object?>>(Assert.Single(result));
+        Assert.Equal(2147483648L, Assert.IsType<long>(row["count"]));
+        Assert.Null(row["label"]);
+        Assert.DoesNotContain("ignored", row.Keys);
+    }
+
+    /// <summary>
+    /// A required numeric field cannot be null or exceed its requested integer range.
+    /// </summary>
+    [Theory]
+    [InlineData("""{"count":null}""")]
+    [InlineData("""{"count":2147483648}""")]
+    public void ParseRecord_RejectsIncompatibleRequiredNumericField(string json)
+    {
+        // Arrange
+        using JsonDocument document = JsonDocument.Parse(json);
+        VariableType target = VariableType.Record([("count", typeof(int))]);
+
+        // Act
+        var exception = Assert.Throws<DeclarativeActionException>(() => document.ParseRecord(target));
+
+        // Assert
+        Assert.Contains("'count'", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]

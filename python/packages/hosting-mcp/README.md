@@ -114,6 +114,17 @@ names the failing JSON path and schema keyword, not the submitted value. Valid
 exposed chat options still override the agent's defaults. The adapter's
 `mcp_to_run(...)` method remains a conversion helper, not a schema validator.
 
+If the agent output contains content marked as requiring user input,
+`mcp_from_run(...)` raises `ValueError`, and `AgentMCPTool.call_tool(...)`
+returns an error result (`is_error=True`) instead of a successful MCP result.
+This includes function approvals,
+caller-executed function calls, and consent requests, even when the output also
+contains text. Applications own the continuation contract and protocol error
+translation. Conversion expects current-run output, not replayed conversation
+history. With a configured session parameter, the adapter stores the updated
+session before conversion fails; the error does not roll back the run or any
+side effects that preceded the input request.
+
 Treat `parameters` and `chat_option_parameters` as trusted application
 configuration, not client-supplied schemas. Validation runs synchronously on
 the server event loop and has no execution timeout. JSON Schema `pattern` and

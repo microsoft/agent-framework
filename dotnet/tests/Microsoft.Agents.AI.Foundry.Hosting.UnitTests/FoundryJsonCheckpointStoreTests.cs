@@ -425,6 +425,31 @@ public sealed class FoundryJsonCheckpointStoreTests
         Assert.DoesNotContain(logs.Entries, entry => entry.Level >= LogLevel.Warning);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("{}")]
+    [InlineData("""[null, {}, {"id":null}, {"id":""}]""")]
+    public async Task CreateCheckpointAsync_UnusableStoredIndex_IndexesNewCheckpointAsync(string entries)
+    {
+        // Arrange
+        const string SessionId = "session-with-unusable-index";
+        var backing = new FakeCheckpointStateStore();
+        var store = NewStore(backing);
+        await backing.CreateItemAsync(FoundryJsonCheckpointStore.BuildIndexKey(SessionId), new Dictionary<string, BinaryData>
+        {
+            ["entries"] = BinaryData.FromString(entries),
+        });
+
+        // Act
+        var checkpoint = await store.CreateCheckpointAsync(SessionId, Json("""{"step":1}"""));
+        var index = await store.RetrieveIndexAsync(SessionId);
+        var payload = await store.RetrieveCheckpointAsync(SessionId, checkpoint);
+
+        // Assert
+        Assert.Equal(checkpoint, Assert.Single(index));
+        Assert.Equal(1, payload.GetProperty("step").GetInt32());
+    }
+
     [Fact]
     public void BuildCheckpointKey_DifferentSessionsNeverShareAKey()
     {

@@ -62,6 +62,7 @@ jobs:
             # changed. Keep this list in sync with $hashedDirs in scripts/it-build-image.ps1.
             foundryHosting:
               - 'dotnet/src/Microsoft.Agents.AI.Foundry.Hosting/**'
+              - 'dotnet/src/Microsoft.Agents.AI.Foundry.Hosting.Responses/**'
               - 'dotnet/src/Microsoft.Agents.AI.Foundry/**'
               - 'dotnet/src/Microsoft.Agents.AI/**'
               - 'dotnet/src/Microsoft.Agents.AI.Abstractions/**'
@@ -507,6 +508,33 @@ jobs:
     runs-on: ${{ matrix.os }}
     environment: integration
     steps: *dotnet-test-steps
+
+  # Advisory only; do not add this job to the required dotnet-build-and-test-check.
+  dotnet-change-coverage:
+    needs: [paths-filter, dotnet-test]
+    # dotnet-test can fail its coverage gate after uploading a usable report.
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.paths-filter.outputs.dotnetChanges == 'true' }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Match the merge checkout used by dotnet-test. Its parents include the PR base.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Download merged unit-test coverage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: CoverageReport-ubuntu-latest-${{ env.COVERAGE_FRAMEWORK }}-Release
+          path: ./TestResults/Reports
+      - name: Compare changed lines with global .NET coverage
+        shell: pwsh
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: ./dotnet/eng/scripts/Measure-DotnetChangeCoverage.ps1 -ReportPath ./TestResults/Reports/Cobertura.xml -BaseRef $env:PR_BASE_SHA
 
   dotnet-upload-coverage:
     needs: [paths-filter, dotnet-test]

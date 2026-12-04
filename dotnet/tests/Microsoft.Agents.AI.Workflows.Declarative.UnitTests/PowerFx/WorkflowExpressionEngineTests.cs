@@ -692,6 +692,22 @@ public class WorkflowExpressionEngineTests : RecalcEngineTest
             EnumExpression<VariablesToClearWrapper>.Expression(@"""ConversationScoped"" & ""Variables"""),
             expectedValue: VariablesToClear.ConversationScopedVariables);
 
+    /// <summary>
+    /// Verifies that a numeric enum value supplied by workflow state resolves to the corresponding option.
+    /// </summary>
+    [Fact]
+    public void EnumExpressionGetValueForNumericVariable()
+    {
+        // Arrange
+        const VariablesToClear Expected = VariablesToClear.ConversationScopedVariables;
+        this.State.Set(Variables.EnumValue, FormulaValue.New((double)Expected));
+        this.State.Bind();
+        var expression = EnumExpression<VariablesToClearWrapper>.Variable(PropertyPath.TopicVariable(Variables.EnumValue));
+
+        // Act & Assert
+        this.EvaluateExpression(expression, VariablesToClearWrapper.Get(Expected));
+    }
+
     #endregion
 
     #region ObjectExpression Tests
