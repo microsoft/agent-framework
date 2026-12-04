@@ -774,6 +774,103 @@ public sealed class DeclarativeWorkflowTest(ITestOutputHelper output) : Workflow
         this.AssertMessage("Availability: in stock");
     }
 
+    /// <summary>A declarative action that needs a host handler fails during graph construction when none is configured.</summary>
+    [Theory]
+    [InlineData("HttpRequestAction", "url: https://inventory.example.test/items\n      method: GET", nameof(DeclarativeWorkflowOptions.HttpRequestHandler))]
+    [InlineData("InvokeMcpTool", "serverUrl: https://inventory.example.test/mcp\n      toolName: lookup_stock", nameof(DeclarativeWorkflowOptions.McpToolHandler))]
+    public void BuildReportsMissingHostHandler(string actionKind, string actionProperties, string optionName)
+    {
+        // Arrange
+        using StringReader reader = new($$"""
+            kind: Workflow
+            trigger:
+              kind: OnConversationStart
+              id: inventory_workflow
+              actions:
+                - kind: {{actionKind}}
+                  id: lookup
+                  {{actionProperties}}
+            """);
+        DeclarativeWorkflowOptions options = new(new MockAgentProvider().Object);
+
+        // Act
+        var exception = Assert.Throws<DeclarativeModelException>(() => DeclarativeWorkflowBuilder.Build<string>(reader, options));
+
+        // Assert
+        Assert.Contains(optionName, exception.Message, StringComparison.Ordinal);
+        Assert.Contains(actionKind, exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A mocked inventory lookup completes inline or, if approval is declined, resumes without invoking the handler.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task McpToolRoutesToFollowingActionAfterCompletionAsync(bool requireApproval)
+    {
+        // Arrange
+        const string ServerUrl = "https://inventory.example.test/mcp";
+        const string ToolName = "lookup_stock";
+        using StringReader reader = new($$"""
+            kind: Workflow
+            trigger:
+              kind: OnConversationStart
+              id: inventory_workflow
+              actions:
+                - kind: InvokeMcpTool
+                  id: lookup
+                  serverUrl: {{ServerUrl}}
+                  toolName: {{ToolName}}
+                  requireApproval: {{(requireApproval ? "true" : "false")}}
+                  arguments:
+                    item: notebook
+                  output:
+                    autoSend: false
+                - kind: SendActivity
+                  id: report_completion
+                  activity: "Lookup finished"
+            """);
+        Mock<IMcpToolHandler> handler = new(MockBehavior.Strict);
+        handler.Setup(h => h.InvokeToolAsync(
+                ServerUrl, null, ToolName,
+                It.Is<IDictionary<string, object?>?>(args => args != null && args.Count == 1 &&
+                    args.ContainsKey("item") && Equals("notebook", args["item"])),
+                It.IsAny<IDictionary<string, string>?>(), null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new McpServerToolResultContent("lookup-result") { Outputs = [new TextContent("in stock")] });
+        Workflow workflow = DeclarativeWorkflowBuilder.Build<string>(reader,
+            new(new MockAgentProvider().Object) { McpToolHandler = handler.Object });
+
+        // Act
+        await using StreamingRun run = await InProcessExecution.RunStreamingAsync(workflow, "start");
+        await foreach (WorkflowEvent workflowEvent in run.WatchStreamAsync(blockOnPendingRequest: false))
+        {
+            this.WorkflowEvents.Add(workflowEvent);
+        }
+
+        if (requireApproval)
+        {
+            RequestInfoEvent request = Assert.Single(this.WorkflowEvents.OfType<RequestInfoEvent>());
+            Assert.Empty(this.WorkflowEvents.OfType<MessageActivityEvent>());
+            ExternalInputRequest input = Assert.IsType<ExternalInputRequest>(request.Request.Data.As<ExternalInputRequest>());
+            ToolApprovalRequestContent approval = Assert.Single(input.AgentResponse.Messages
+                .SelectMany(message => message.Contents).OfType<ToolApprovalRequestContent>());
+            ChatMessage denial = new(ChatRole.User, [approval.CreateResponse(approved: false)]);
+            await run.SendResponseAsync(request.Request.CreateResponse(new ExternalInputResponse(denial)));
+            await foreach (WorkflowEvent workflowEvent in run.WatchStreamAsync(blockOnPendingRequest: false))
+            {
+                this.WorkflowEvents.Add(workflowEvent);
+            }
+        }
+
+        // Assert
+        Assert.DoesNotContain(this.WorkflowEvents, evt => evt is WorkflowErrorEvent or ExecutorFailedEvent);
+        Assert.Contains(this.WorkflowEvents.OfType<DeclarativeActionCompletedEvent>(),
+            evt => string.Equals(evt.ActionId, "lookup", StringComparison.Ordinal));
+        Assert.Equal(requireApproval ? 1 : 0, this.WorkflowEvents.OfType<RequestInfoEvent>().Count());
+        Assert.Single(this.WorkflowEvents.OfType<MessageActivityEvent>());
+        this.AssertMessage("Lookup finished");
+        Assert.Equal(requireApproval ? 0 : 1, handler.Invocations.Count);
+    }
+
     [Theory]
     [InlineData(typeof(ActivateExternalTrigger.Builder))]
     [InlineData(typeof(AdaptiveCardPrompt.Builder))]
