@@ -163,7 +163,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
             services =>
             {
                 services.AddHttpContextAccessor();
-                services.AddScoped<AgentIsolationKeyProvider, HeaderIsolationKeyProvider>();
+                services.AddScoped<IsolationKeyProvider, HeaderIsolationKeyProvider>();
                 services.AddKeyedSingleton<AgentSessionStore>("assistant", new InMemoryAgentSessionStore());
             },
             app => app.MapAGUIServer("/ag-ui", agent));
@@ -402,7 +402,7 @@ public sealed class AGUIRequestScopedAgentTests : IAsyncDisposable
     }
 
     [SuppressMessage("Performance", "CA1812:Avoid uninstantiated internal classes", Justification = "Instantiated via dependency injection")]
-    private sealed class HeaderIsolationKeyProvider(IHttpContextAccessor httpContextAccessor) : AgentIsolationKeyProvider
+    private sealed class HeaderIsolationKeyProvider(IHttpContextAccessor httpContextAccessor) : IsolationKeyProvider
     {
         public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default) =>
             new(httpContextAccessor.HttpContext?.Request.Headers[IsolationKeyHeader].ToString() is { Length: > 0 } key ? key : null);

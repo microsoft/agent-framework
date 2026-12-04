@@ -69,7 +69,7 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
     /// <c>RequireAuthorization()</c> on the returned builder. This method does not apply authorization
     /// automatically. The adapter does not itself persist conversations across requests, but callers
     /// can still consume model resources and invoke exposed tools. Any additional application-owned
-    /// memory or storage must be isolated separately; registering an <c>AgentIsolationKeyProvider</c>
+    /// memory or storage must be isolated separately; registering an <c>IsolationKeyProvider</c>
     /// does not automatically partition arbitrary agent or tool state.
     /// </remarks>
     public static IEndpointConventionBuilder MapOpenAIChatCompletions(

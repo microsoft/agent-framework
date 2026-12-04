@@ -45,7 +45,7 @@ public static class MicrosoftAgentAIHostingOpenAIServiceCollectionExtensions
     /// <returns>The <see cref="IServiceCollection"/> for method chaining.</returns>
     /// <remarks>
     /// Response and conversation identifiers are scoped by the registered
-    /// <see cref="AgentIsolationKeyProvider"/>. Hosts serving multiple callers should register a provider,
+    /// <see cref="IsolationKeyProvider"/>. Hosts serving multiple callers should register a provider,
     /// require authentication on the mapped endpoints, and use a stable claim that uniquely identifies the caller.
     /// Without a provider, all callers share the same in-memory namespace.
     /// <para>
@@ -79,7 +79,7 @@ public static class MicrosoftAgentAIHostingOpenAIServiceCollectionExtensions
             var executor = sp.GetRequiredService<IResponseExecutor>();
             var options = sp.GetRequiredService<InMemoryStorageOptions>();
             var conversationStorage = sp.GetService<IConversationStorage>();
-            var isolationKeyProvider = sp.GetService<AgentIsolationKeyProvider>();
+            var isolationKeyProvider = sp.GetService<IsolationKeyProvider>();
             var isolationKeyResolver = new IsolationKeyResolver(isolationKeyProvider, strict: isolationKeyProvider is not null);
             return new InMemoryResponsesService(executor, options, conversationStorage, isolationKeyResolver);
         });
@@ -96,7 +96,7 @@ public static class MicrosoftAgentAIHostingOpenAIServiceCollectionExtensions
     /// <returns>The service collection for chaining.</returns>
     /// <remarks>
     /// This registers storage, not authentication or endpoint authorization. Multi-user hosts must
-    /// register an <see cref="AgentIsolationKeyProvider"/> and protect the mapped Conversations endpoints.
+    /// register an <see cref="IsolationKeyProvider"/> and protect the mapped Conversations endpoints.
     /// An agent session store is not required for this conversation storage to retain caller data.
     /// </remarks>
     public static IServiceCollection AddOpenAIConversations(this IServiceCollection services)

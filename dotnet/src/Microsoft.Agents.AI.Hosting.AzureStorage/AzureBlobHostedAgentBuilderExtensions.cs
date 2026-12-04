@@ -26,7 +26,7 @@ public static class AzureBlobHostedAgentBuilderExtensions
     /// </param>
     /// <returns>The supplied <paramref name="builder"/>.</returns>
     /// <remarks>
-    /// By default, isolation requires an <see cref="AgentIsolationKeyProvider"/> that
+    /// By default, isolation requires an <see cref="IsolationKeyProvider"/> that
     /// supplies a trusted caller key. See <see cref="AgentSessionIsolationOptions"/>. Blob Storage credentials authorize the host's storage access, not the
     /// caller's access to a session. The host must separately authenticate and authorize its callers.
     /// </remarks>
@@ -61,7 +61,7 @@ public static class AzureBlobHostedAgentBuilderExtensions
     /// </param>
     /// <returns>The supplied <paramref name="builder"/>.</returns>
     /// <remarks>
-    /// By default, isolation requires an <see cref="AgentIsolationKeyProvider"/> that
+    /// By default, isolation requires an <see cref="IsolationKeyProvider"/> that
     /// supplies a trusted caller key. See <see cref="AgentSessionIsolationOptions"/>. Blob Storage credentials authorize the host's storage access, not the
     /// caller's access to a session. The host must separately authenticate and authorize its callers.
     /// </remarks>
