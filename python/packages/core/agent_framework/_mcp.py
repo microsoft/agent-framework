@@ -35,6 +35,7 @@ from ._feature_stage import (
     ExperimentalFeature,
     ExperimentalWarning,
     _warn_on_feature_use,  # pyright: ignore[reportPrivateUsage]
+    experimental,
 )
 from ._serialization import make_json_safe
 from ._telemetry import FeatureIndex, mark_feature_used
@@ -937,6 +938,16 @@ class MCPTaskOptions:
         del args, kwargs
 
 
+@experimental(feature_id=ExperimentalFeature.MCP_SKILLS)
+class MCPExtension:
+    """Base type for MCP extensions enabled on framework-created MCP Clients."""
+
+
+@experimental(feature_id=ExperimentalFeature.MCP_SKILLS)
+class MCPSkillsExtension(MCPExtension):
+    """Enables the MCP SDK ``Skills`` extension on framework-created MCP Clients."""
+
+
 def _normalize_additional_tool_argument_names(
     additional_tool_argument_names: Sequence[str] | Mapping[str, Sequence[str]] | None,
 ) -> tuple[set[str], dict[str, set[str]]]:
@@ -1276,6 +1287,10 @@ class MCPTool:
         those approvals when trust changes. Server-declared parameters can receive values from
         ``function_invocation_kwargs``, so do not pass secrets there to untrusted servers.
 
+    Extensions:
+        None are enabled by default; pass e.g. ``extensions=[MCPSkillsExtension()]``. Callers supplying
+        their own ``mcp_client`` must register the MCP SDK extensions on it themselves.
+
     Examples:
         See the subclass documentation for usage examples:
 
@@ -1316,6 +1331,7 @@ class MCPTool:
         max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
         max_host_payload_size_bytes: int | None = _DEFAULT_MCP_HOST_PAYLOAD_SIZE_BYTES,
         tool_result_content: MCPToolResultContentMode = "structured_first",
+        extensions: Sequence[MCPExtension] = (),
     ) -> None:
         """Initialize the MCP Tool base.
 
@@ -1388,6 +1404,11 @@ class MCPTool:
 
         if mcp_client is not None and session is not None:
             raise ValueError("`mcp_client` and `session` are mutually exclusive. If possible, prefer `mcp_client`.")
+        if extensions and (mcp_client is not None or session is not None):
+            raise ValueError("`extensions` cannot be combined with `mcp_client` or `session`.")
+        if any(type(extension) is not MCPSkillsExtension for extension in extensions):
+            raise TypeError("Only `MCPSkillsExtension` is currently supported in `extensions`.")
+        self._extensions = tuple(extensions)
         if mcp_client is not None:
             self._connection = _ClientMCPConnection(mcp_client, is_framework_owned=False)
         elif session is not None:
@@ -2662,6 +2683,12 @@ class MCPTool:
             try:
                 try:
                     from mcp import Client, types
+
+                    sdk_extensions: list[Any] = []
+                    if self._extensions:
+                        from mcp.client.extensions.skills import Skills
+
+                        sdk_extensions = [Skills() for _ in self._extensions]
                 except ModuleNotFoundError as ex:
                     await self._safe_close_exit_stack()
                     raise _mcp_tool_exception(
@@ -2677,6 +2704,7 @@ class MCPTool:
                 mcp_client = await self._exit_stack.enter_async_context(
                     Client(
                         server=self.get_mcp_client(),
+                        extensions=sdk_extensions,
                         read_timeout_seconds=self.request_timeout,
                         message_handler=self.message_handler,
                         logging_callback=self.logging_callback,
@@ -4176,6 +4204,7 @@ class MCPStdioTool(MCPTool):
         max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
         max_host_payload_size_bytes: int | None = _DEFAULT_MCP_HOST_PAYLOAD_SIZE_BYTES,
         tool_result_content: MCPToolResultContentMode = "structured_first",
+        extensions: Sequence[MCPExtension] = (),
         **kwargs: Any,
     ) -> None:
         """Initialize the MCP stdio tool.
@@ -4301,6 +4330,7 @@ class MCPStdioTool(MCPTool):
                 transports. ``None`` disables the limit.
             tool_result_content: How to choose model-visible text when both ``content`` and
                 ``structuredContent`` are present. See :data:`MCPToolResultContentMode`.
+            extensions: MCP extensions, such as :class:`MCPSkillsExtension`, to enable on framework-created Clients.
             kwargs: Additional arguments for framework-owned ``StdioServerParameters`` construction.
         """
         if mcp_client is not None and session is not None:
@@ -4359,6 +4389,7 @@ class MCPStdioTool(MCPTool):
             max_discovery_items=max_discovery_items,
             max_host_payload_size_bytes=max_host_payload_size_bytes,
             tool_result_content=tool_result_content,
+            extensions=extensions,
         )
         self.command = command
         self.args = args or []
@@ -4461,6 +4492,7 @@ class MCPStreamableHTTPTool(MCPTool):
         max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
         max_host_payload_size_bytes: int | None = _DEFAULT_MCP_HOST_PAYLOAD_SIZE_BYTES,
         tool_result_content: MCPToolResultContentMode = "structured_first",
+        extensions: Sequence[MCPExtension] = (),
         **kwargs: Any,
     ) -> None:
         """Initialize the MCP streamable HTTP tool.
@@ -4660,6 +4692,7 @@ class MCPStreamableHTTPTool(MCPTool):
                 transports. ``None`` disables the limit.
             tool_result_content: How to choose model-visible text when both ``content`` and
                 ``structuredContent`` are present. See :data:`MCPToolResultContentMode`.
+            extensions: MCP extensions, such as :class:`MCPSkillsExtension`, to enable on framework-created Clients.
             kwargs: Additional keyword arguments (accepted for backward compatibility but not used).
         """
         if mcp_client is not None and session is not None:
@@ -4718,6 +4751,7 @@ class MCPStreamableHTTPTool(MCPTool):
             max_discovery_items=max_discovery_items,
             max_host_payload_size_bytes=max_host_payload_size_bytes,
             tool_result_content=tool_result_content,
+            extensions=extensions,
         )
         self.url = url
         self.terminate_on_close = terminate_on_close

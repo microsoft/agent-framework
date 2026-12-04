@@ -5500,6 +5500,15 @@ class MCPSkillsSource(SkillsSource):
     A caller-supplied ``ClientSession`` remains uncached. This wire-response cache
     is separate from :class:`CachingSkillsSource`, which caches the parsed skill list.
 
+    Connection ownership:
+        Caller-created Clients must register ``mcp.client.extensions.skills.Skills()``
+        at construction to opt into the Skills extension; this source never modifies
+        their extension registration. MCP tools register it when created with
+        ``extensions=[MCPSkillsExtension()]``.
+        Caller-owned ``ClientSession`` connections remain legacy-only
+        (``skill://index.json``). Discovery in this source currently uses that legacy
+        resource for all connections; extension-based discovery is not yet implemented.
+
     Archive digests:
         An archive entry's non-null ``digest`` must be ``sha256:`` followed by
         64 lowercase hexadecimal characters. It is verified against the decoded
@@ -5537,8 +5546,9 @@ class MCPSkillsSource(SkillsSource):
         .. code-block:: python
 
             from mcp import Client
+            from mcp.client.extensions.skills import Skills
 
-            async with Client("https://example.com/mcp") as client:
+            async with Client("https://example.com/mcp", extensions=[Skills()]) as client:
                 source = MCPSkillsSource(client=client)
                 # `context` is normally supplied by SkillsProvider at runtime.
                 context = SkillsSourceContext(agent=agent)
