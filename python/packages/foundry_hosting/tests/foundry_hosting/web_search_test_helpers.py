@@ -119,6 +119,19 @@ def _native_search_provider_transport(
 
     def handle(request: Any) -> httpx.Response:
         requests.append(json.loads(request.content))
+        payload = requests[-1]
+        if payload.get("store") is False and any(
+            item.get("type") == "file_search_call" and item.get("results") is None for item in payload["input"]
+        ):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Search item not found. Items are not persisted when store is set to false.",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
         events: list[dict[str, Any]] = []
         if len(requests) == 1:
             added = dict(item)

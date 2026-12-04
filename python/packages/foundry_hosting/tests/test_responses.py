@@ -5716,9 +5716,18 @@ class TestNonStreaming:
         assert body["output"] == []
 
     @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
-    @pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
+    @pytest.mark.parametrize(
+        ("tool_name", "result_shape"),
+        [
+            ("file_search", "missing"),
+            ("file_search", "null"),
+            ("file_search", "empty"),
+            ("file_search", "populated"),
+            ("web_search", "missing"),
+        ],
+    )
     async def test_native_search_survives_previous_response_history(
-        self, stream: bool, tool_name: Literal["file_search", "web_search"]
+        self, stream: bool, tool_name: Literal["file_search", "web_search"], result_shape: str
     ) -> None:
         outbound: list[dict[str, Any]] = []
         item: dict[str, Any]
@@ -5728,8 +5737,11 @@ class TestNonStreaming:
                 "id": _FILE_SEARCH_ID,
                 "status": "completed",
                 "queries": ["kestrel"],
-                "results": [_FILE_SEARCH_RESULT],
             }
+            if result_shape != "missing":
+                item["results"] = (
+                    None if result_shape == "null" else [] if result_shape == "empty" else [_FILE_SEARCH_RESULT]
+                )
         else:
             item = {
                 "type": "web_search_call",
@@ -5760,16 +5772,24 @@ class TestNonStreaming:
                 second_body = next(
                     event["data"]["response"]
                     for event in _parse_sse_events(second.text)
-                    if event["event"] == "response.completed"
+                    if event["event"] in ("response.completed", "response.failed")
                 )
             else:
                 second_body = second.json()
 
-        assert first_body["status"] == second_body["status"] == "completed"
-        assert _wire_item(first_body["output"][0]) == item
+        assert first_body["status"] == second_body["status"] == "completed", second_body
+        expected = {key: value for key, value in item.items() if value is not None}
+        assert _wire_item(first_body["output"][0]) == expected
         replay = [entry for entry in outbound[1]["input"] if entry["type"] == item["type"]]
-        assert replay == [item]
-        TypeAdapter(ResponseInputItemParam).validate_python(replay[0])
+        if tool_name == "file_search" and result_shape in ("missing", "null"):
+            assert replay == []
+            messages = [entry for entry in outbound[1]["input"] if entry.get("role") == "assistant"]
+            assert len(messages) == 1
+            assert json.loads(messages[0]["content"]) == expected
+            TypeAdapter(ResponseInputItemParam).validate_python(messages[0])
+        else:
+            assert replay == [item]
+            TypeAdapter(ResponseInputItemParam).validate_python(replay[0])
         assert not any(entry["type"] == "function_call" for entry in outbound[1]["input"])
         assert outbound[1]["store"] is False
 

@@ -1960,7 +1960,7 @@ class RawOpenAIChatClient(
         return output
 
     def _prepare_search_item_for_openai(self, call: Content | None, result: Content | None) -> dict[str, Any]:
-        """Reconstruct a single native search input from its canonical contents."""
+        """Reconstruct search history without requiring a stored provider item."""
         source = result or call
         if source is None or not source.call_id or source.tool_name not in _SEARCH_ITEM_TYPES:
             raise ChatClientInvalidRequestException("Native search replay requires a tool name and call ID.")
@@ -2020,6 +2020,14 @@ class RawOpenAIChatClient(
                 item["results"] = result_payload["results"]
             elif "results" in raw_item:
                 item["results"] = raw_item["results"]
+            if item.get("results") is None:
+                # Without results, the provider treats this native item as a stored-item lookup.
+                # Retain the known metadata as context rather than inventing empty search results.
+                return {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": json.dumps(item),
+                }
         else:
             action: Any = result_payload.get("action") or raw_item.get("action") or call_payload
             if not isinstance(action, Mapping):

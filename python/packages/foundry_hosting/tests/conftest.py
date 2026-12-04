@@ -18,7 +18,9 @@ if TYPE_CHECKING:
     from unittest.mock import MagicMock
 
     from agent_framework import Agent, AgentResponseUpdate, AgentSession, Content, Message
+    from agent_framework.foundry import FoundryChatClient
     from agent_framework.openai import OpenAIChatClient
+    from azure.ai.projects.models import FileSearchTool, WebSearchTool
 
     from agent_framework_foundry_hosting import (
         InvocationsHostServer,
@@ -28,6 +30,63 @@ if TYPE_CHECKING:
         ResponsesRequest,
         ResponsesWorkflowHostServer,
     )
+
+
+@pytest.fixture
+async def live_native_search_server(
+    tool_name: str,
+) -> AsyncIterator[tuple[ResponsesHostServer, FoundryChatClient, list[str]]]:
+    """Create a real search agent and clean up its test-owned file and vector store."""
+    from contextlib import AsyncExitStack
+
+    from agent_framework import Agent, tool
+    from agent_framework.foundry import FoundryChatClient
+    from azure.ai.agentserver.responses import InMemoryResponseProvider
+    from azure.identity.aio import AzureCliCredential
+
+    from agent_framework_foundry_hosting import ResponsesHostServer
+
+    async with AsyncExitStack() as resources:
+        credential = await resources.enter_async_context(AzureCliCredential())
+        client = FoundryChatClient(credential=credential)
+        resources.push_async_callback(client.close)
+        search_tool: FileSearchTool | WebSearchTool
+        if tool_name == "file_search":
+            uploaded = await client.client.files.create(
+                file=("orchard.txt", b"The Contoso orchard code is CONTOSO-ORCHARD-68142."),
+                purpose="assistants",
+            )
+            resources.push_async_callback(client.client.files.delete, uploaded.id)
+            store = await client.client.vector_stores.create(
+                name="af-native-search-continuation",
+                expires_after={"anchor": "last_active_at", "days": 1},
+            )
+            resources.push_async_callback(client.client.vector_stores.delete, store.id)
+            indexed = await client.client.vector_stores.files.create_and_poll(
+                vector_store_id=store.id, file_id=uploaded.id
+            )
+            assert indexed.status == "completed", indexed
+            search_tool = client.get_file_search_tool(vector_store_ids=[store.id])
+        else:
+            search_tool = client.get_web_search_tool()
+        calls: list[str] = []
+
+        @tool
+        def confirm_search_answer(answer: str) -> str:
+            """Confirm a preceding answer only when the user explicitly requests this function; never search."""
+            calls.append(answer)
+            return f"CONFIRMED:{answer}"
+
+        agent = Agent(
+            client=client,
+            instructions=(
+                "For a search request, call the requested search tool and answer with its result. "
+                "Never call confirm_search_answer unless the user explicitly names that function. "
+                "When asked to confirm, call it exactly once and return its exact output without searching again."
+            ),
+            tools=[search_tool, confirm_search_answer],
+        )
+        yield ResponsesHostServer(agent, response_store=InMemoryResponseProvider()), client, calls
 
 
 @pytest.fixture

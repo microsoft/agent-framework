@@ -4172,12 +4172,17 @@ async def test_stateless_reasoning_group_with_native_search_requires_replayable_
     create.assert_not_awaited()
 
 
-@pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
-def test_stateless_native_search_replays_with_its_protected_reasoning(tool_name: str) -> None:
+@pytest.mark.parametrize(
+    ("tool_name", "result_shape"),
+    [("file_search", "missing"), ("file_search", "null"), ("file_search", "empty"), ("web_search", "missing")],
+)
+def test_stateless_native_search_replays_with_its_protected_reasoning(tool_name: str, result_shape: str) -> None:
     client = OpenAIChatClient(model="test-model", api_key="test-key")
     action = {"type": "search", "query": "kestrel"}
     arguments = {"queries": ["kestrel"]} if tool_name == "file_search" else action
-    result: dict[str, Any] = {"results": []} if tool_name == "file_search" else {"action": action}
+    result: dict[str, Any] = {"action": action} if tool_name == "web_search" else {}
+    if tool_name == "file_search" and result_shape != "missing":
+        result["results"] = None if result_shape == "null" else []
     messages = [
         Message("assistant", [Content.from_text_reasoning(id="rs_1", text="reasoning", protected_data="encrypted")]),
         Message(
@@ -4189,12 +4194,26 @@ def test_stateless_native_search_replays_with_its_protected_reasoning(tool_name:
         ),
     ]
 
-    replay = client._prepare_messages_for_openai(messages, request_uses_service_side_storage=False)
+    original = [message.to_dict() for message in messages]
+    restored = [Message.from_dict(message) for message in original]
+    replay = client._prepare_messages_for_openai(restored, request_uses_service_side_storage=False)
 
-    assert [item["type"] for item in replay] == ["reasoning", f"{tool_name}_call"]
+    informational = tool_name == "file_search" and result_shape in ("missing", "null")
+    assert [item["type"] for item in replay] == ["reasoning", "message" if informational else f"{tool_name}_call"]
     assert replay[0]["encrypted_content"] == "encrypted"
+    if informational:
+        assert replay[1]["role"] == "assistant"
+        context = json.loads(replay[1]["content"])
+        assert context == {
+            "type": "file_search_call",
+            "id": "search_1",
+            "status": "completed",
+            "queries": ["kestrel"],
+            **result,
+        }
     for item in replay:
         TypeAdapter(ResponseInputItemParam).validate_python(item)
+    assert [message.to_dict() for message in restored] == original
 
 
 def test_native_search_replay_rejects_missing_queries_and_ambiguous_calls() -> None:

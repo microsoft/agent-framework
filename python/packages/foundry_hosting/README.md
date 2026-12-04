@@ -415,6 +415,10 @@ For example, suppose the first stored response answers **"My name is Ada"**, the
   default `store=False`, the provider adds earlier messages from the saved MAF session; with agent
   default `store=True`, the downstream service owns the prior transcript instead.
 
+Native search output remains native for callers. For stateless model history, the OpenAI/Foundry client replays
+file searches with unavailable results as informational assistant text, not as references to unstored provider
+items. This does not enable inner storage or replace unavailable results with an empty result list.
+
 All three still return **outer** Responses IDs for retrieval and background polling. `store=False`
 requests are one-shot: they do not write host-managed state or ask the inner client to store, so
 they cannot establish a persistent provider thread. Neither an outer `response.id` nor
