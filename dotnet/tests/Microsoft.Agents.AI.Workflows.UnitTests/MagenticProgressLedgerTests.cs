@@ -183,6 +183,52 @@ public class MagenticProgressLedgerTests
         Assert.Null(ledger.State);
     }
 
+    /// <summary>
+    /// An invalid prediction must not replace the last usable plan or prevent a later update.
+    /// </summary>
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"answer":null}""")]
+    [InlineData("""{"answer":42}""")]
+    public void Test_ProgressLedgerState_PreservesLastValidStateUntilNextValidUpdate(string invalidSpeaker)
+    {
+        // Arrange
+        TestProgressLedgerState previous = TestProgressLedgerState.Default;
+        JsonElement previousState = previous.ToJson();
+        MagenticProgressLedger ledger = new(TestTeamNames, [], previousState);
+        using JsonDocument invalid = JsonDocument.Parse($$"""
+            {
+                "is_request_satisfied": {"answer": true},
+                "is_in_loop": {"answer": true},
+                "is_progress_being_made": {"answer": true},
+                "instruction_or_question": {"answer": "Discard this plan"},
+                "next_speaker": {{invalidSpeaker}}
+            }
+            """);
+
+        // Act
+        bool updated = ledger.TryUpdateState(invalid.RootElement);
+
+        // Assert
+        Assert.False(updated);
+        Assert.Equal(previousState, ledger.State);
+        previous.Validate(ledger);
+
+        TestProgressLedgerState next = previous with
+        {
+            next_speaker = new("CodeExecutor", "Ready to execute"),
+            instruction_or_question = new("Run the next step", "A valid plan"),
+            is_progress_being_made = new(true, "Ready")
+        };
+        JsonElement nextState = next.ToJson();
+        Assert.True(ledger.TryUpdateState(nextState));
+        Assert.Equal(nextState, ledger.State);
+        next.Validate(ledger);
+        Assert.True(ledger.NextSpeakerSlot.TryGetReasonFrom(nextState, out string? reason));
+        Assert.Equal("Ready to execute", reason);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

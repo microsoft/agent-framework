@@ -17,19 +17,18 @@ namespace Microsoft.Agents.AI.Foundry.UnitTests.Hosting;
 public sealed class FoundryAgentSessionStoreTests
 {
     [Fact]
-    public async Task SaveAndGetSessionAsync_NullAndEmptyPartitions_UseSameStoredSessionAsync()
+    public async Task SaveAndGetSessionAsync_AgentIdOnlyKey_UsesAgentComponentWithoutPartitionsAsync()
     {
-        // Arrange
+        // Arrange: the agentId partition becomes the agent component, so the encoding matches earlier releases.
         var backing = new FakeStateStore();
         var store = NewStore(backing);
         var agent = new TestAgent("{\"foo\":7}", name: "Concierge");
-        var nullPartitions = new AgentSessionStoreKey("conv-1", partitions: null);
-        var emptyPartitions = new AgentSessionStoreKey("conv-1", new Dictionary<string, string>());
+        var key = Key("conv-1");
 
         // Act
-        await store.SaveSessionAsync(agent, nullPartitions, new TestSession());
-        var session = await store.GetSessionAsync(agent, emptyPartitions);
-        var partitionedSession = await store.GetSessionAsync(agent, nullPartitions.WithPartition("user", "alice"));
+        await store.SaveSessionAsync(agent, key, new TestSession());
+        var session = await store.GetSessionAsync(agent, key);
+        var partitionedSession = await store.GetSessionAsync(agent, key.WithPartition("user", "alice"));
 
         // Assert
         Assert.NotNull(session);
@@ -132,11 +131,10 @@ public sealed class FoundryAgentSessionStoreTests
         var store = NewStore(backing);
         var concierge = new TestAgent("{\"owner\":\"concierge\"}", name: "Concierge");
         var researcher = new TestAgent(name: "Researcher");
-        var key = Key("shared-conv", "user", "alice");
-        await store.SaveSessionAsync(concierge, key, new TestSession());
+        await store.SaveSessionAsync(concierge, Key("shared-conv", "user", "alice"), new TestSession());
 
         // Act
-        var otherSession = await store.GetSessionAsync(researcher, key);
+        var otherSession = await store.GetSessionAsync(researcher, Key("shared-conv", "user", "alice", "name:Researcher"));
 
         // Assert
         Assert.Null(otherSession);
@@ -144,21 +142,18 @@ public sealed class FoundryAgentSessionStoreTests
     }
 
     [Fact]
-    public async Task GetSessionAsync_DifferentKeyedRegistration_DoesNotReadAnotherAgentsSessionAsync()
+    public async Task GetSessionAsync_DifferentAgentIdPartition_DoesNotReadAnotherAgentsSessionAsync()
     {
-        // Arrange: both agents are unnamed, so their keyed DI registrations are the only stable
-        // identities that can separate their sessions.
+        // Arrange: both agents are unnamed, so the agentId partition on the key is the only thing that
+        // separates their sessions.
         var backing = new FakeStateStore();
         var store = NewStore(backing);
-        var billingLeaf = new TestAgent("{\"owner\":\"billing\"}");
+        var billing = new TestAgent("{\"owner\":\"billing\"}");
         var support = new TestAgent();
-        AIAgent billing = new FoundryHostingAgent(billingLeaf, "key:billing");
-        AIAgent hostedSupport = new FoundryHostingAgent(support, "key:support");
-        var key = Key("shared-conv", "user", "alice");
-        await store.SaveSessionAsync(billing, key, new TestSession());
+        await store.SaveSessionAsync(billing, Key("shared-conv", "user", "alice", "key:billing"), new TestSession());
 
         // Act
-        var supportSession = await store.GetSessionAsync(hostedSupport, key);
+        var supportSession = await store.GetSessionAsync(support, Key("shared-conv", "user", "alice", "key:support"));
 
         // Assert
         Assert.Null(supportSession);
@@ -174,7 +169,7 @@ public sealed class FoundryAgentSessionStoreTests
         var legacyAgent = new TestAgent("{\"owner\":\"legacy\"}", name: "Concierge");
         var agent = new TestAgent(name: "Concierge");
         var key = Key("conv-1", "user", "alice");
-        await store.SaveSessionAsync(new FoundryHostingAgent(legacyAgent, "key:Concierge"), key, new TestSession());
+        await store.SaveSessionAsync(legacyAgent, LegacyKey(key, "key:Concierge"), new TestSession());
 
         // Act
         var session = await store.GetSessionAsync(agent, key);
@@ -192,8 +187,8 @@ public sealed class FoundryAgentSessionStoreTests
         var store = NewStore(backing);
         var key = Key("conv-1", "user", "alice");
         await store.SaveSessionAsync(
-            new FoundryHostingAgent(new TestAgent("{\"owner\":\"legacy\"}", name: "Concierge"), "key:Concierge"),
-            key,
+            new TestAgent("{\"owner\":\"legacy\"}", name: "Concierge"),
+            LegacyKey(key, "key:Concierge"),
             new TestSession());
         await store.SaveSessionAsync(new TestAgent("{\"owner\":\"current\"}", name: "Concierge"), key, new TestSession());
         var agent = new TestAgent(name: "Concierge");
@@ -213,8 +208,8 @@ public sealed class FoundryAgentSessionStoreTests
         // Arrange: the legacy read-through keeps the user partition of the request.
         var store = NewStore(new FakeStateStore());
         await store.SaveSessionAsync(
-            new FoundryHostingAgent(new TestAgent(name: "Concierge"), "key:Concierge"),
-            Key("shared-conv", "user", "alice"),
+            new TestAgent(name: "Concierge"),
+            Key("shared-conv", "user", "alice", "key:Concierge"),
             new TestSession());
         var agent = new TestAgent(name: "Concierge");
 
@@ -233,8 +228,8 @@ public sealed class FoundryAgentSessionStoreTests
         var store = NewStore(new FakeStateStore());
         var key = Key("conv-1", "user", "alice");
         await store.SaveSessionAsync(
-            new FoundryHostingAgent(new TestAgent(name: "Billing"), "key:Billing"),
-            key,
+            new TestAgent(name: "Billing"),
+            LegacyKey(key, "key:Billing"),
             new TestSession());
         var agent = new TestAgent(name: "Concierge");
 
@@ -256,7 +251,7 @@ public sealed class FoundryAgentSessionStoreTests
         var leaf = new TestAgent(name: "Concierge");
 
         // Act
-        var session = await store.GetSessionAsync(new FoundryHostingAgent(leaf, "key:Concierge"), key);
+        var session = await store.GetSessionAsync(leaf, LegacyKey(key, "key:Concierge"));
 
         // Assert
         Assert.Null(session);
@@ -271,8 +266,8 @@ public sealed class FoundryAgentSessionStoreTests
         var store = NewStore(new FakeStateStore(), logs);
         var key = Key("conv-1", "user", "alice");
         await store.SaveSessionAsync(
-            new FoundryHostingAgent(new TestAgent(name: "Concierge"), "key:Concierge"),
-            key,
+            new TestAgent(name: "Concierge"),
+            LegacyKey(key, "key:Concierge"),
             new TestSession());
 
         // Act
@@ -294,8 +289,8 @@ public sealed class FoundryAgentSessionStoreTests
         var store = NewStore(backing);
         var key = Key("conv-1", "user", "alice");
         await store.SaveSessionAsync(
-            new FoundryHostingAgent(new TestAgent(name: "Concierge"), "key:Concierge"),
-            key,
+            new TestAgent(name: "Concierge"),
+            LegacyKey(key, "key:Concierge"),
             new TestSession());
         var agent = new TestAgent(name: "Concierge");
         var session = await store.GetSessionAsync(agent, key);
@@ -318,8 +313,8 @@ public sealed class FoundryAgentSessionStoreTests
         var store = NewStore(backing, logs);
         var key = Key("conv-1", "user", "alice");
         await store.SaveSessionAsync(
-            new FoundryHostingAgent(new TestAgent(name: "Concierge"), "key:Concierge"),
-            key,
+            new TestAgent(name: "Concierge"),
+            LegacyKey(key, "key:Concierge"),
             new TestSession());
         var agent = new TestAgent(name: "Concierge");
         await store.SaveSessionAsync(agent, key, new TestSession());
@@ -341,8 +336,8 @@ public sealed class FoundryAgentSessionStoreTests
         var store = NewStore(backing);
         var key = Key("conv-1", "user", "alice");
         await store.SaveSessionAsync(
-            new FoundryHostingAgent(new TestAgent(name: "Concierge"), "key:Concierge"),
-            key,
+            new TestAgent(name: "Concierge"),
+            LegacyKey(key, "key:Concierge"),
             new TestSession());
         var agent = new TestAgent(name: "Concierge");
 
@@ -363,8 +358,8 @@ public sealed class FoundryAgentSessionStoreTests
         var store = NewStore(backing);
         var key = Key("conv-1", "user", "alice");
         await store.SaveSessionAsync(
-            new FoundryHostingAgent(new TestAgent("{\"owner\":\"legacy\"}", name: "Concierge"), "key:Concierge"),
-            key,
+            new TestAgent("{\"owner\":\"legacy\"}", name: "Concierge"),
+            LegacyKey(key, "key:Concierge"),
             new TestSession());
         var agent = new TestAgent("{\"owner\":\"current\"}", name: "Concierge");
         await store.SaveSessionAsync(agent, key, new TestSession());
@@ -386,8 +381,8 @@ public sealed class FoundryAgentSessionStoreTests
         var backing = new FakeStateStore();
         var store = NewStore(backing);
         await store.SaveSessionAsync(
-            new FoundryHostingAgent(new TestAgent(name: "Concierge"), "key:Concierge"),
-            Key("shared-conv", "user", "bob"),
+            new TestAgent(name: "Concierge"),
+            Key("shared-conv", "user", "bob", "key:Concierge"),
             new TestSession());
 
         // Act
@@ -404,17 +399,17 @@ public sealed class FoundryAgentSessionStoreTests
     [InlineData("key:Concierge", null)]
     [InlineData("default", null)]
     [InlineData("id:123", null)]
-    public void GetLegacySessionStorageIdentity_OnlyANameIdentityHasALegacyCounterpart(string identity, string? expected)
+    public void GetLegacy_OnlyANameIdentityHasALegacyCounterpart(string identity, string? expected)
     {
         // Act
-        string? legacy = FoundryHostingAgent.GetLegacySessionStorageIdentity(identity);
+        string? legacy = FoundrySessionIdentity.GetLegacy(identity);
 
         // Assert
         Assert.Equal(expected, legacy);
     }
 
     [Fact]
-    public async Task SaveSessionAsync_UnnamedAgent_ThrowsAsync()
+    public async Task SaveSessionAsync_KeyWithoutAgentId_ThrowsAsync()
     {
         // Arrange
         var store = NewStore(new FakeStateStore());
@@ -422,14 +417,14 @@ public sealed class FoundryAgentSessionStoreTests
 
         // Act
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-            async () => await store.SaveSessionAsync(agent, Key("conv-1", "user", "alice"), new TestSession()));
+            async () => await store.SaveSessionAsync(agent, UnscopedKey(), new TestSession()));
 
         // Assert
-        Assert.Contains(nameof(AIAgent.Name), exception.Message, StringComparison.Ordinal);
+        Assert.Contains(AgentSessionStoreKey.AgentIdPartitionName, exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task GetSessionAsync_UnnamedAgent_ThrowsAsync()
+    public async Task GetSessionAsync_KeyWithoutAgentId_ThrowsAsync()
     {
         // Arrange
         var store = NewStore(new FakeStateStore());
@@ -437,10 +432,10 @@ public sealed class FoundryAgentSessionStoreTests
 
         // Act
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-            async () => await store.GetSessionAsync(agent, Key("conv-1", "user", "alice")));
+            async () => await store.GetSessionAsync(agent, UnscopedKey()));
 
         // Assert
-        Assert.Contains(nameof(AIAgent.Name), exception.Message, StringComparison.Ordinal);
+        Assert.Contains(AgentSessionStoreKey.AgentIdPartitionName, exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -655,7 +650,7 @@ public sealed class FoundryAgentSessionStoreTests
         string expected)
     {
         // Act
-        string key = FoundryAgentSessionKeyEncoder.BuildLogicalKey(agentIdentity, Key(sessionId));
+        string key = FoundryAgentSessionKeyEncoder.BuildLogicalKey(Key(sessionId, agentId: agentIdentity));
 
         // Assert
         Assert.Equal(expected, key);
@@ -665,12 +660,8 @@ public sealed class FoundryAgentSessionStoreTests
     public void BuildLogicalKey_DelimitersInsideComponents_DoNotCollide()
     {
         // Act
-        string first = FoundryAgentSessionKeyEncoder.BuildLogicalKey(
-            "name:Concierge",
-            Key("x:c-y", "user", "alice"));
-        string second = FoundryAgentSessionKeyEncoder.BuildLogicalKey(
-            "name:Concierge",
-            Key("y", "user", "alice:c-x"));
+        string first = FoundryAgentSessionKeyEncoder.BuildLogicalKey(Key("x:c-y", "user", "alice"));
+        string second = FoundryAgentSessionKeyEncoder.BuildLogicalKey(Key("y", "user", "alice:c-x"));
 
         // Assert
         Assert.NotEqual(first, second);
@@ -684,8 +675,7 @@ public sealed class FoundryAgentSessionStoreTests
     {
         // Arrange
         var logicalKey = FoundryAgentSessionKeyEncoder.BuildLogicalKey(
-            $"name:{new string('a', 200)}",
-            Key(new string('s', 200), "user", new string('u', 200)));
+            Key(new string('s', 200), "user", new string('u', 200), $"name:{new string('a', 200)}"));
 
         // Act
         var itemKey = FoundryAgentSessionKeyEncoder.BuildStorageKey(logicalKey);
@@ -705,6 +695,29 @@ public sealed class FoundryAgentSessionStoreTests
         // Assert
         Assert.Equal(first, same);
         Assert.NotEqual(first, other);
+    }
+
+    [Fact]
+    public void BuildItemKey_UnicodeIdentityAndSessionId_PreservePersistedKeyFormat()
+    {
+        // Arrange
+        string logicalKey = FoundryAgentSessionKeyEncoder.BuildLogicalKey(Key("café-14", agentId: "agent-\U0001F9EA"));
+
+        // Act
+        string itemKey = FoundryAgentSessionKeyEncoder.BuildStorageKey(logicalKey);
+
+        // Assert
+        Assert.Equal("s-tmIDWsqj08Al9C8AxGGuML_-vdfC5nYlvcKeCcgxPHQ", itemKey);
+    }
+
+    [Fact]
+    public void BuildItemKey_IncompleteUnicodeCharacter_IsRejected()
+    {
+        // Arrange
+        string logicalKey = FoundryAgentSessionKeyEncoder.BuildLogicalKey(Key("session-\uD83D", agentId: "default"));
+
+        // Act and assert
+        Assert.Throws<ArgumentException>("logicalKey", () => FoundryAgentSessionKeyEncoder.BuildStorageKey(logicalKey));
     }
 
     [Fact]
@@ -740,10 +753,18 @@ public sealed class FoundryAgentSessionStoreTests
     private static AgentSessionStoreKey Key(
         string sessionId,
         string? partitionName = null,
-        string? partitionValue = null)
-        => partitionName is null
-            ? new AgentSessionStoreKey(sessionId)
-            : new AgentSessionStoreKey(sessionId).WithPartition(partitionName, partitionValue!);
+        string? partitionValue = null,
+        string agentId = "name:Concierge")
+    {
+        var key = new AgentSessionStoreKey(sessionId).WithPartition(AgentSessionStoreKey.AgentIdPartitionName, agentId);
+        return partitionName is null ? key : key.WithPartition(partitionName, partitionValue!);
+    }
+
+    private static AgentSessionStoreKey LegacyKey(AgentSessionStoreKey key, string agentId)
+        => key.WithPartition(AgentSessionStoreKey.AgentIdPartitionName, agentId);
+
+    private static AgentSessionStoreKey UnscopedKey()
+        => new AgentSessionStoreKey("conv-1").WithPartition("user", "alice");
 
     /// <summary>
     /// An in-memory stand-in for the platform state store. <see cref="FoundryStateStore"/> exposes a

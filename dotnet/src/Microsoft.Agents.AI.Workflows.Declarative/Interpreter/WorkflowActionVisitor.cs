@@ -586,6 +586,14 @@ internal sealed class WorkflowActionVisitor : DialogActionVisitor
 
     protected override void Visit(VoiceAuthenticate item) => this.NotSupported(item);
 
+    protected override void Visit(VoiceAuthBiometricStep item) => this.NotSupported(item);
+
+    protected override void Visit(VoiceAuthConsentStep item) => this.NotSupported(item);
+
+    protected override void Visit(VoiceAuthOtpCollectStep item) => this.NotSupported(item);
+
+    protected override void Visit(VoiceAuthOtpNotifyStep item) => this.NotSupported(item);
+
     protected override void Visit(BeginDialog item) => this.NotSupported(item);
 
     protected override void Visit(UnknownDialogAction item) => this.NotSupported(item);

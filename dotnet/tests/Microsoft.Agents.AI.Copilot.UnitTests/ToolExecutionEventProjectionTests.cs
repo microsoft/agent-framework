@@ -286,6 +286,46 @@ public sealed class ToolExecutionEventProjectionTests
         Assert.Empty(functionCall.Arguments!);
     }
 
+    /// <summary>
+    /// Verifies tool-call projection for JSON arguments without named properties.
+    /// </summary>
+    [Theory]
+    [InlineData("null", null)]
+    [InlineData("\"north\"", "north")]
+    [InlineData("[1,2]", "[1,2]")]
+    public void ConvertToAgentResponseUpdate_NonObjectJsonArguments_PreservesValueWhenPresent(string json, string? expectedValue)
+    {
+        // Arrange
+        var agent = CreateAgent();
+        using var document = JsonDocument.Parse(json);
+        var startEvent = new ToolExecutionStartEvent
+        {
+            Data = new ToolExecutionStartData
+            {
+                ToolCallId = "call-1",
+                ToolName = "summarize",
+                Arguments = document.RootElement,
+            },
+        };
+
+        // Act
+        AgentResponseUpdate update = agent.ConvertToAgentResponseUpdate(startEvent);
+
+        // Assert
+        var call = Assert.IsType<FunctionCallContent>(Assert.Single(update.Contents));
+        if (expectedValue is null)
+        {
+            Assert.Null(call.Arguments);
+        }
+        else
+        {
+            Assert.NotNull(call.Arguments);
+            var argument = Assert.Single(call.Arguments);
+            Assert.Equal("value", argument.Key);
+            Assert.Equal(expectedValue, argument.Value);
+        }
+    }
+
     [Fact]
     public void ConvertToAgentResponseUpdate_ToolExecutionStartEvent_WithNestedJsonArguments_ParsesTopLevel()
     {

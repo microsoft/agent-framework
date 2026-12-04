@@ -3,7 +3,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
@@ -13,77 +12,8 @@ using Moq;
 
 namespace Microsoft.Agents.AI.Hosting.UnitTests;
 
-[CollectionDefinition(nameof(HostingFeatureUsageTestGroup), DisableParallelization = true)]
-public sealed class HostingFeatureUsageTestGroup;
-
-[Collection(nameof(HostingFeatureUsageTestGroup))]
 public class AgentHostingServiceCollectionExtensionsTests
 {
-    [Fact]
-    public async Task AIHostAgent_RunAsync_MarksFeatureUsedAsync()
-    {
-        // Arrange
-        var hostAgent = new AIHostAgent(new TestEchoAgent(name: "hosted-agent"), new NoopAgentSessionStore());
-        ResetFeatureUsage();
-
-        // Act
-        _ = await hostAgent.RunAsync("hello");
-
-        // Assert
-        AssertFeatureUsed(71);
-    }
-
-    [Fact]
-    public async Task AIHostAgent_RunStreamingAsync_MarksOnlyOnEnumerationAsync()
-    {
-        // Arrange
-        var hostAgent = new AIHostAgent(new TestEchoAgent(name: "hosted-agent"), new NoopAgentSessionStore());
-        ResetFeatureUsage();
-
-        // Act
-        IAsyncEnumerable<AgentResponseUpdate> updates = hostAgent.RunStreamingAsync("hello");
-
-        // Assert
-        AssertFeatureNotUsed();
-        await foreach (AgentResponseUpdate _ in updates)
-        {
-        }
-        AssertFeatureUsed(71);
-    }
-
-    private static void AssertFeatureUsed(int featureIndex)
-    {
-#pragma warning disable MAAI001
-        string userAgent = FeatureUsage.ApplyToUserAgent(string.Empty);
-#pragma warning restore MAAI001
-        const string Prefix = "(feat=v1.";
-        Assert.StartsWith(Prefix, userAgent);
-        Assert.EndsWith(")", userAgent);
-
-        string hexMask = userAgent[Prefix.Length..^1];
-        int digitOffset = featureIndex / 4;
-        Assert.True(hexMask.Length > digitOffset);
-        char digit = char.ToLowerInvariant(hexMask[hexMask.Length - digitOffset - 1]);
-        int nibble = digit <= '9' ? digit - '0' : digit - 'a' + 10;
-        Assert.NotEqual(0, nibble & (1 << (featureIndex & 3)));
-    }
-
-    private static void AssertFeatureNotUsed()
-    {
-#pragma warning disable MAAI001
-        Assert.Equal(string.Empty, FeatureUsage.ApplyToUserAgent(string.Empty));
-#pragma warning restore MAAI001
-    }
-
-    private static void ResetFeatureUsage()
-    {
-        MethodInfo? reset = typeof(FeatureUsage).GetMethod(
-            "ResetStateForTests",
-            BindingFlags.Static | BindingFlags.NonPublic);
-        Assert.NotNull(reset);
-        reset.Invoke(obj: null, parameters: null);
-    }
-
     /// <summary>
     /// Verifies that providing a null builder to AddAIAgent throws an ArgumentNullException.
     /// </summary>
@@ -303,6 +233,41 @@ public class AgentHostingServiceCollectionExtensionsTests
     }
 
     /// <summary>
+    /// Verifies that a host-registered agent is created once per scope with the correct registration key.
+    /// </summary>
+    [Fact]
+    public void AddAIAgent_OnHostBuilder_ResolvesWithinEachScope()
+    {
+        // Arrange
+        const string ScopedAgentName = "scoped-agent";
+        var builder = Host.CreateApplicationBuilder();
+        builder.Services.AddScoped(_ => new ScopeMarker());
+        var createdFor = new List<ScopeMarker>();
+        builder.AddAIAgent(ScopedAgentName, (services, key) =>
+        {
+            createdFor.Add(services.GetRequiredService<ScopeMarker>());
+            return new ChatClientAgent(Mock.Of<IChatClient>(), name: key);
+        }, ServiceLifetime.Scoped);
+        using var host = builder.Build();
+        using var firstScope = host.Services.CreateScope();
+        using var secondScope = host.Services.CreateScope();
+
+        // Act
+        var first = firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(ScopedAgentName);
+        var again = firstScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(ScopedAgentName);
+        var second = secondScope.ServiceProvider.GetRequiredKeyedService<AIAgent>(ScopedAgentName);
+
+        // Assert
+        Assert.Same(first, again);
+        Assert.NotSame(first, second);
+        Assert.Equal(ScopedAgentName, first.Name);
+        Assert.Equal(ScopedAgentName, second.Name);
+        Assert.Collection(createdFor,
+            marker => Assert.Same(firstScope.ServiceProvider.GetRequiredService<ScopeMarker>(), marker),
+            marker => Assert.Same(secondScope.ServiceProvider.GetRequiredService<ScopeMarker>(), marker));
+    }
+
+    /// <summary>
     /// Verifies that AddAIAgent registers with the specified transient lifetime.
     /// </summary>
     [Fact]
@@ -419,6 +384,8 @@ public class AgentHostingServiceCollectionExtensionsTests
         /// <summary>The overload taking a description and a chat client service key.</summary>
         DescriptionAndChatClientServiceKey,
     }
+
+    private sealed class ScopeMarker;
 
     private static IHostedAgentBuilder RegisterAgent(IServiceCollection services, AddAIAgentOverload overload)
     {

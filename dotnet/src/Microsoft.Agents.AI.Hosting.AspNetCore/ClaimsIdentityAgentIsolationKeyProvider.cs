@@ -11,7 +11,7 @@ using Microsoft.Shared.Diagnostics;
 namespace Microsoft.Agents.AI.Hosting;
 
 /// <summary>
-/// An <see cref="AgentIsolationKeyProvider"/> that extracts an isolation key for agent-owned resources
+/// An <see cref="IsolationKeyProvider"/> that extracts an isolation key for agent-owned resources
 /// from a claim in the current user's identity, as provided by ASP.NET Core's <see cref="IHttpContextAccessor"/>.
 /// </summary>
 /// <remarks>
@@ -45,7 +45,7 @@ namespace Microsoft.Agents.AI.Hosting;
 /// to provide access to the current <see cref="HttpContext"/>.
 /// </para>
 /// </remarks>
-public sealed class ClaimsIdentityAgentIsolationKeyProvider : AgentIsolationKeyProvider
+public sealed class ClaimsIdentityAgentIsolationKeyProvider : IsolationKeyProvider
 {
     private readonly IHttpContextAccessor _httpContextAccessor;
     private readonly string _claimType;

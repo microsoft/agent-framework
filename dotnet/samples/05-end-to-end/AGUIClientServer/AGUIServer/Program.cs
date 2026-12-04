@@ -34,7 +34,7 @@ IChatClient chatClient = new OpenAIClient(
     .AsIChatClientWithStoredOutputDisabled(model: deploymentName);
 
 // WARNING: When adding session persistence (e.g., WithInMemorySessionStore), or running in production,
-// make sure to also register an AgentIsolationKeyProvider to scope sessions by principal in multi-user
+// make sure to also register an IsolationKeyProvider to scope sessions by principal in multi-user
 // deployments, e.g.:
 // builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = ClaimTypes.NameIdentifier });
 //
@@ -86,10 +86,11 @@ builder
             name: "get_server_weather_forecast",
             description: "Gets the forecast for a specific location and date",
             AGUIServerSerializerContext.Default.Options))
-    // This sample is a single-user local demo with no isolation provider, so the builder's default strict
-    // isolation wrapper would reject every request. Skipping it here lets MapAGUIServer add its own isolation
-    // wrapper, which is strict only when an AgentIsolationKeyProvider is registered (see the warning above).
-    .WithInMemorySessionStore(withIsolation: false);
+    // By default, the session store requires an isolation key and rejects every request without one. This sample is a
+    // single-user local demo with no IsolationKeyProvider, so it allows requests without a key. Once a provider is
+    // registered (see the warning above), its keys still keep each caller's sessions separate. For multi-user hosting,
+    // remove AllowMissingIsolationKey so requests without a key are rejected.
+    .WithInMemorySessionStore(configureIsolation: o => o.AllowMissingIsolationKey = true);
 
 WebApplication app = builder.Build();
 

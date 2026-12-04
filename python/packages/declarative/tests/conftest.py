@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -105,6 +106,13 @@ def validated_function_tool(request: pytest.FixtureRequest) -> tuple[FunctionToo
 def fresh_feature_warnings(monkeypatch: pytest.MonkeyPatch) -> None:
     """Isolate once-per-feature warnings from other tests."""
     monkeypatch.setattr(_feature_stage, "_WARNED_FEATURES", set())
+
+
+def pytest_configure() -> None:
+    """Ensure the declarative test directory is on sys.path so helper modules can be imported by name."""
+    test_dir = str(Path(__file__).resolve().parent / "declarative")
+    if test_dir not in sys.path:
+        sys.path.insert(0, test_dir)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

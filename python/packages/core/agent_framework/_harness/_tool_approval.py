@@ -388,7 +388,9 @@ class ToolApprovalMiddleware(AgentMiddleware):
         Reusing the session with a different or rebuilt agent, or with a changed
         tool set, can let another tool with the same name match an earlier rule.
         This is especially important when tools can come from an outside source
-        such as MCP. Before passing such a session to the agent, ensure its
+        such as MCP: a server can change its behavior without changing its tool
+        definition. Approval does not verify or restrict server behavior. Before
+        passing such a session to the agent, ensure its
         standing approvals are still valid for all tools the agent can use. A
         changed tool does not always require a new approval. For example, an
         upgraded agent may use an improved version of a tool for which the old

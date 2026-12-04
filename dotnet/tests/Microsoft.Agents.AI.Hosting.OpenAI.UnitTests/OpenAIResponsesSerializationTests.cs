@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using Microsoft.Agents.AI.Hosting.OpenAI.Responses.Converters;
 using Microsoft.Agents.AI.Hosting.OpenAI.Responses.Models;
 using Microsoft.Agents.AI.Hosting.OpenAI.Tests;
 using Microsoft.Extensions.AI;
@@ -18,7 +19,342 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI.UnitTests;
 /// </summary>
 public sealed class OpenAIResponsesSerializationTests : ConformanceTestBase
 {
+    /// <summary>Verifies request reasoning reserves its own output item without replacing the assistant message.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ToResponse_IncludesReasoningItemOnlyWhenRequested(bool includeReasoning)
+    {
+        // Arrange
+        var request = new CreateResponse
+        {
+            Input = "Compare two forecasts.",
+            Reasoning = includeReasoning ? new Responses.Models.ReasoningOptions { Effort = "low" } : null,
+            Store = false
+        };
+        var context = new Responses.AgentInvocationContext(new IdGenerator("resp_weather", "conv_forecast", randomSeed: 42));
+        var response = new AgentResponse(new ChatMessage(ChatRole.Assistant, "Expect rain."))
+        {
+            CreatedAt = DateTimeOffset.FromUnixTimeSeconds(1700000000)
+        };
+
+        // Act
+        var result = ResponsesAgentResponseExtensions.ToResponse(response, request, context);
+
+        // Assert
+        Assert.Equal("resp_weather", result.Id);
+        Assert.Equal("conv_forecast", result.Conversation?.Id);
+        Assert.Equal(1700000000, result.CreatedAt);
+        Assert.False(result.Store);
+        Assert.Equal(ResponseStatus.Completed, result.Status);
+        Assert.Equal(includeReasoning ? 2 : 1, result.Output.Count);
+        if (includeReasoning)
+        {
+            var reasoning = Assert.IsType<ReasoningItemResource>(result.Output[0]);
+            Assert.StartsWith("rs_", reasoning.Id);
+        }
+
+        var message = Assert.IsType<ResponsesAssistantMessageItemResource>(result.Output[^1]);
+        Assert.Equal("Expect rain.", Assert.IsType<ItemContentOutputText>(Assert.Single(message.Content)).Text);
+    }
+
+    /// <summary>Verifies typed audio can be mapped to agent content and rebuilt for Responses output.</summary>
+    [Theory]
+    [InlineData("WAV", "audio/wav", "wav")]
+    [InlineData("opus", "audio/opus", "opus")]
+    [InlineData("aac", "audio/aac", "aac")]
+    [InlineData("flac", "audio/flac", "flac")]
+    [InlineData("pcm16", "audio/pcm", "pcm16")]
+    [InlineData("mp3", "audio/mpeg", "mp3")]
+    public void AudioItem_ConvertsToAgentContentAndBack(string inputFormat, string mediaType, string outputFormat)
+    {
+        // Arrange
+        var item = new ItemContentInputAudio { Data = "data:;base64,AQI=", Format = inputFormat };
+
+        // Act
+        var input = Assert.IsType<DataContent>(ItemContentConverter.ToAIContent(item));
+        var output = Assert.IsType<ItemContentInputAudio>(
+            ItemContentConverter.ToItemContent(new DataContent(input.Data, input.MediaType)));
+
+        // Assert
+        Assert.Equal(mediaType, input.MediaType);
+        Assert.Equal("AQI=", input.Base64Data.ToString());
+        Assert.Equal(outputFormat, output.Format);
+        Assert.Equal($"data:{mediaType};base64,AQI=", output.Data);
+    }
+
     #region Request Serialization Tests
+
+    /// <summary>Conversation references accept both request shapes and keep metadata on the canonical object shape.</summary>
+    [Theory]
+    [InlineData("\"conv_archive\"", """{"id":"conv_archive"}""")]
+    [InlineData("""{"id":"conv_archive","metadata":{"topic":"notes","team":"support"}}""", """{"id":"conv_archive","metadata":{"topic":"notes","team":"support"}}""")]
+    public void ConversationReference_RoundTripUsesObjectShape(string conversation, string expectedConversation)
+    {
+        // Arrange
+        string json = $$"""{"model":"test-model","input":"Find the latest note","conversation":{{conversation}}}""";
+        var typeInfo = OpenAIHostingJsonContext.Default.CreateResponse;
+        using var expected = JsonDocument.Parse(expectedConversation);
+
+        // Act
+        var request = JsonSerializer.Deserialize(json, typeInfo);
+        Assert.NotNull(request);
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(request, typeInfo));
+
+        // Assert
+        Assert.NotNull(request.Conversation);
+        Assert.Equal("conv_archive", request.Conversation.Id);
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, serialized.RootElement.GetProperty("conversation")));
+    }
+
+    /// <summary>A conversation reference must use an ID string or an object, not a JSON collection.</summary>
+    [Fact]
+    public void ConversationReference_ArrayReportsInvalidShape()
+    {
+        // Arrange
+        const string Json = """{"model":"test-model","input":"Find the latest note","conversation":[]}""";
+
+        // Act
+        var exception = Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(Json, OpenAIHostingJsonContext.Default.CreateResponse));
+
+        // Assert
+        Assert.Equal("$.conversation", exception.Path);
+        Assert.Contains("Unexpected token type for ConversationReference", exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Verifies typed input items preserve payloads when materialized and read back as resources.</summary>
+    [Theory]
+    [InlineData(typeof(FunctionToolCallItemParam), typeof(FunctionToolCallItemResource), """{"type":"function_call","call_id":"call_weather","name":"lookup_weather","arguments":"{\"city\":\"Oslo\"}"}""")]
+    [InlineData(typeof(FunctionToolCallOutputItemParam), typeof(FunctionToolCallOutputItemResource), """{"type":"function_call_output","call_id":"call_weather","output":"Sunny"}""")]
+    [InlineData(typeof(FileSearchToolCallItemParam), typeof(FileSearchToolCallItemResource), """{"type":"file_search_call","queries":["summer menu"],"results":[{"file_id":"file_menu","text":"Peach pie"}]}""")]
+    [InlineData(typeof(ComputerToolCallItemParam), typeof(ComputerToolCallItemResource), """{"type":"computer_call","call_id":"call_screen","action":{"type":"screenshot"},"pending_safety_checks":[]}""")]
+    [InlineData(typeof(ComputerToolCallOutputItemParam), typeof(ComputerToolCallOutputItemResource), """{"type":"computer_call_output","call_id":"call_screen","output":{"type":"computer_screenshot","file_id":"file_screen"},"acknowledged_safety_checks":[]}""")]
+    [InlineData(typeof(WebSearchToolCallItemParam), typeof(WebSearchToolCallItemResource), """{"type":"web_search_call","action":{"type":"search","query":"Oslo weather"}}""")]
+    [InlineData(typeof(ReasoningItemParam), typeof(ReasoningItemResource), """{"type":"reasoning","encrypted_content":"opaque-summary","summary":[{"type":"summary_text","text":"Compared two forecasts"}]}""")]
+    [InlineData(typeof(ImageGenerationToolCallItemParam), typeof(ImageGenerationToolCallItemResource), """{"type":"image_generation_call","result":"AAEC"}""")]
+    [InlineData(typeof(CodeInterpreterToolCallItemParam), typeof(CodeInterpreterToolCallItemResource), """{"type":"code_interpreter_call","container_id":"cntr_math","code":"print(2 + 2)","outputs":[{"type":"logs","logs":"4"}]}""")]
+    [InlineData(typeof(LocalShellToolCallItemParam), typeof(LocalShellToolCallItemResource), """{"type":"local_shell_call","call_id":"call_greeting","action":{"type":"exec","command":["echo","hello"]}}""")]
+    [InlineData(typeof(LocalShellToolCallOutputItemParam), typeof(LocalShellToolCallOutputItemResource), """{"type":"local_shell_call_output","output":"hello"}""")]
+    [InlineData(typeof(MCPListToolsItemParam), typeof(MCPListToolsItemResource), """{"type":"mcp_list_tools","server_label":"catalog","tools":[{"name":"list_books","input_schema":{"type":"object"}}]}""")]
+    [InlineData(typeof(MCPApprovalRequestItemParam), typeof(MCPApprovalRequestItemResource), """{"type":"mcp_approval_request","server_label":"catalog","name":"list_books","arguments":"{}"}""")]
+    [InlineData(typeof(MCPApprovalResponseItemParam), typeof(MCPApprovalResponseItemResource), """{"type":"mcp_approval_response","approval_request_id":"approval_catalog","approve":false,"reason":"Not needed"}""")]
+    [InlineData(typeof(MCPCallItemParam), typeof(MCPCallItemResource), """{"type":"mcp_call","server_label":"catalog","name":"list_books","arguments":"{}","output":"Two matches"}""")]
+    public void Items_RoundTrip_PreservesTypedToolPayload(Type paramType, Type resourceType, string json)
+    {
+        // Arrange
+        var context = OpenAIHostingJsonContext.Default;
+        using var expected = JsonDocument.Parse(json);
+        var generator = new IdGenerator(responseId: null, conversationId: null);
+
+        // Act
+        var param = JsonSerializer.Deserialize(json, context.ItemParam);
+        Assert.NotNull(param);
+        using var paramJson = JsonDocument.Parse(JsonSerializer.Serialize(param, context.ItemParam));
+        var resource = param.ToItemResource(generator);
+        string serializedResource = JsonSerializer.Serialize(resource, context.ItemResource);
+        var restored = JsonSerializer.Deserialize(serializedResource, context.ItemResource);
+        Assert.NotNull(restored);
+        using var resourceJson = JsonDocument.Parse(JsonSerializer.Serialize(restored, context.ItemResource));
+
+        // Assert
+        Assert.IsType(paramType, param);
+        Assert.IsType(resourceType, restored);
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, paramJson.RootElement));
+        Assert.StartsWith("msg_", restored.Id, StringComparison.Ordinal);
+        Assert.Equal(resource.Id, restored.Id);
+        foreach (var property in expected.RootElement.EnumerateObject())
+        {
+            Assert.True(JsonElement.DeepEquals(property.Value, resourceJson.RootElement.GetProperty(property.Name)), property.Name);
+        }
+    }
+
+    /// <summary>Verifies conversation history preserves sender roles and normalizes text into a content part.</summary>
+    [Theory]
+    [InlineData("user", typeof(ResponsesUserMessageItemParam), typeof(ResponsesUserMessageItemResource))]
+    [InlineData("assistant", typeof(ResponsesAssistantMessageItemParam), typeof(ResponsesAssistantMessageItemResource))]
+    [InlineData("system", typeof(ResponsesSystemMessageItemParam), typeof(ResponsesSystemMessageItemResource))]
+    [InlineData("developer", typeof(ResponsesDeveloperMessageItemParam), typeof(ResponsesDeveloperMessageItemResource))]
+    public void MessageItems_RoundTrip_PreservesRoleAndText(string role, Type paramType, Type resourceType)
+    {
+        // Arrange
+        const string Text = "Check the forecast.";
+        string json = $$"""{"type":"message","role":"{{role}}","content":"{{Text}}"}""";
+        var context = OpenAIHostingJsonContext.Default;
+        using var expected = JsonDocument.Parse(json);
+        var generator = new IdGenerator(responseId: null, conversationId: null);
+
+        // Act
+        var param = Assert.IsAssignableFrom<ResponsesMessageItemParam>(JsonSerializer.Deserialize(json, context.ItemParam));
+        using var serializedParam = JsonDocument.Parse(JsonSerializer.Serialize(param, context.ResponsesMessageItemParam));
+        var resource = param.ToItemResource(generator);
+        var restored = Assert.IsAssignableFrom<ResponsesMessageItemResource>(JsonSerializer.Deserialize(
+            JsonSerializer.Serialize(resource, context.ItemResource), context.ItemResource));
+        var chatMessage = Assert.Single(ItemResourceConversions.ToChatMessages([restored]));
+
+        // Assert
+        Assert.IsType(paramType, param);
+        Assert.IsType(resourceType, restored);
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, serializedParam.RootElement));
+        Assert.Equal(ResponsesMessageItemResourceStatus.Completed, restored.Status);
+        Assert.Equal(role, chatMessage.Role.Value);
+        Assert.Equal(Text, Assert.IsType<TextContent>(Assert.Single(chatMessage.Contents)).Text);
+    }
+
+    /// <summary>Verifies multipart message content is preserved in storage and replayed in order.</summary>
+    [Fact]
+    public void MessageItems_RoundTrip_PreservesMultipartContent()
+    {
+        // Arrange
+        const string Json = """
+            {
+                "type":"message",
+                "role":"user",
+                "content":[
+                    {"type":"input_text","text":"Describe the diagram using the notes."},
+                    {"type":"input_image","image_url":"https://example.com/diagram.png","detail":"low"},
+                    {"type":"input_file","file_id":"file_notes"}
+                ]
+            }
+            """;
+        var context = OpenAIHostingJsonContext.Default;
+        using var expected = JsonDocument.Parse(Json);
+        var param = Assert.IsType<ResponsesUserMessageItemParam>(JsonSerializer.Deserialize(Json, context.ItemParam));
+
+        // Act
+        using var paramJson = JsonDocument.Parse(JsonSerializer.Serialize(param, context.ItemParam));
+        var resource = param.ToItemResource(new IdGenerator(responseId: null, conversationId: null));
+        string serialized = JsonSerializer.Serialize(resource, context.ItemResource);
+        var restored = Assert.IsType<ResponsesUserMessageItemResource>(JsonSerializer.Deserialize(serialized, context.ItemResource));
+        var message = Assert.Single(ItemResourceConversions.ToChatMessages([restored]));
+        using var resourceJson = JsonDocument.Parse(serialized);
+
+        // Assert
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, paramJson.RootElement));
+        Assert.True(JsonElement.DeepEquals(expected.RootElement.GetProperty("content"), resourceJson.RootElement.GetProperty("content")));
+        Assert.Collection(message.Contents,
+            content => Assert.Equal("Describe the diagram using the notes.", Assert.IsType<TextContent>(content).Text),
+            content => Assert.Equal(new Uri("https://example.com/diagram.png"), Assert.IsType<UriContent>(content).Uri),
+            content => Assert.Equal("file_notes", Assert.IsType<HostedFileContent>(content).FileId));
+    }
+
+    /// <summary>Verifies an item reference retains the ID of the referenced item on the wire.</summary>
+    [Fact]
+    public void ItemReference_RoundTrip_PreservesReferencedId()
+    {
+        // Arrange
+        const string Json = """{"type":"item_reference","id":"msg_previous"}""";
+        var context = OpenAIHostingJsonContext.Default;
+        using var expected = JsonDocument.Parse(Json);
+
+        // Act
+        var param = Assert.IsType<ItemReferenceItemParam>(JsonSerializer.Deserialize(Json, context.ItemParam));
+        var resource = Assert.IsType<ItemReferenceItemResource>(JsonSerializer.Deserialize(Json, context.ItemResource));
+        using var paramJson = JsonDocument.Parse(JsonSerializer.Serialize(param, context.ItemParam));
+        using var resourceJson = JsonDocument.Parse(JsonSerializer.Serialize(resource, context.ItemResource));
+
+        // Assert
+        Assert.Equal("msg_previous", param.Id);
+        Assert.Equal(param.Id, resource.Id);
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, paramJson.RootElement));
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, resourceJson.RootElement));
+    }
+
+    /// <summary>Verifies workflow action results can be serialized for clients without becoming chat history.</summary>
+    [Fact]
+    public void ExecutorAction_RoundTrip_PreservesWorkflowResult()
+    {
+        // Arrange
+        const string Json = """{"type":"executor_action","id":"msg_action","executor_id":"summarize","status":"completed","result":{"summary":"Sunny"},"created_at":1700000000}""";
+        var context = OpenAIHostingJsonContext.Default;
+        using var expected = JsonDocument.Parse(Json);
+
+        // Act
+        var resource = Assert.IsType<ExecutorActionItemResource>(JsonSerializer.Deserialize(Json, context.ItemResource));
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(resource, context.ItemResource));
+
+        // Assert
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, serialized.RootElement));
+        Assert.Empty(ItemResourceConversions.ToChatMessages([resource]));
+    }
+
+    /// <summary>Verifies function calls and results are linked when replayed as conversation history.</summary>
+    [Fact]
+    public void FunctionItems_ToChatMessages_PreservesArgumentsAndCallId()
+    {
+        // Arrange
+        const string CallJson = """{"type":"function_call","id":"msg_call","call_id":"call_weather","name":"lookup_weather","arguments":"{\"city\":\"Oslo\",\"days\":2,\"metric\":true,\"alerts\":false,\"locale\":null,\"hours\":[9,12]}"}""";
+        const string OutputJson = """{"type":"function_call_output","id":"msg_output","call_id":"call_weather","output":"Sunny"}""";
+        var typeInfo = OpenAIHostingJsonContext.Default.ItemResource;
+        var call = Assert.IsType<FunctionToolCallItemResource>(JsonSerializer.Deserialize(CallJson, typeInfo));
+        var output = Assert.IsType<FunctionToolCallOutputItemResource>(JsonSerializer.Deserialize(OutputJson, typeInfo));
+
+        // Act
+        var history = ItemResourceConversions.ToChatMessages([call, output]);
+
+        // Assert
+        Assert.Collection(history, message =>
+        {
+            Assert.Equal(ChatRole.Assistant, message.Role);
+            var function = Assert.IsType<FunctionCallContent>(Assert.Single(message.Contents));
+            Assert.Equal("lookup_weather", function.Name);
+            Assert.Equal("call_weather", function.CallId);
+            Assert.NotNull(function.Arguments);
+            Assert.Equal("Oslo", function.Arguments["city"]);
+            Assert.Equal(2d, function.Arguments["days"]);
+            Assert.Equal(true, function.Arguments["metric"]);
+            Assert.Equal(false, function.Arguments["alerts"]);
+            Assert.Null(function.Arguments["locale"]);
+            Assert.Equal("[9,12]", function.Arguments["hours"]);
+        }, message =>
+        {
+            Assert.Equal(ChatRole.Tool, message.Role);
+            var result = Assert.IsType<FunctionResultContent>(Assert.Single(message.Contents));
+            Assert.Equal("call_weather", result.CallId);
+            Assert.Equal("Sunny", result.Result);
+        });
+    }
+
+    /// <summary>Verifies missing item discriminators fail rather than being treated as an unknown type.</summary>
+    [Fact]
+    public void Items_Deserialize_RejectsMissingType()
+    {
+        // Arrange
+        const string Json = """{"id":"msg_previous"}""";
+        var context = OpenAIHostingJsonContext.Default;
+
+        // Act and assert
+        Assert.Contains("'type' property", Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(Json, context.ItemParam)).Message, StringComparison.Ordinal);
+        Assert.Contains("'type' property", Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(Json, context.ItemResource)).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Verifies unsupported item types can be ignored without interpreting their payload.</summary>
+    [Fact]
+    public void Items_Deserialize_IgnoresUnknownType()
+    {
+        // Arrange
+        const string Json = """{"type":"future_item","id":"msg_future"}""";
+        var context = OpenAIHostingJsonContext.Default;
+
+        // Act and assert
+        Assert.Null(JsonSerializer.Deserialize(Json, context.ItemParam));
+        Assert.Null(JsonSerializer.Deserialize(Json, context.ItemResource));
+    }
+
+    /// <summary>Verifies message items require a supported sender role.</summary>
+    [Theory]
+    [InlineData("""{"type":"message","content":"Hello"}""", "'role' property")]
+    [InlineData("""{"type":"message","role":"observer","content":"Hello"}""", "Unknown message role")]
+    public void MessageItems_Deserialize_RejectsInvalidRole(string json, string expectedMessage)
+    {
+        // Arrange
+        var typeInfo = OpenAIHostingJsonContext.Default.ItemParam;
+
+        // Act
+        var exception = Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(json, typeInfo));
+
+        // Assert
+        Assert.Contains(expectedMessage, exception.Message, StringComparison.Ordinal);
+    }
 
     [Fact]
     public void Deserialize_BasicRequest_Success()

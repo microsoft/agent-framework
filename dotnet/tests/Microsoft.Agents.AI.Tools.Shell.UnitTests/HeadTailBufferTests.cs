@@ -151,4 +151,21 @@ public sealed class HeadTailBufferTests
         Assert.EndsWith("🔥🔥x\n", text, System.StringComparison.Ordinal);
         Assert.DoesNotContain("\uFFFD", text);
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void Append_NoOutputCapacity_ReportsDroppedBytes(int capacity)
+    {
+        // Arrange
+        var buffer = new HeadTailBuffer(capacity);
+
+        // Act
+        buffer.AppendLine("hello");
+        var (text, truncated) = buffer.ToFinalString();
+
+        // Assert
+        Assert.True(truncated);
+        Assert.Equal("\n[... truncated 6 bytes ...]\n", text);
+    }
 }

@@ -325,9 +325,9 @@ public sealed class IsolationKeyScopedTaskStoreTests
         Assert.Throws<ArgumentNullException>(() => new IsolationKeyScopedTaskStore(null!, null, strict: false));
     }
 
-    private static AgentIsolationKeyProvider CreateKeyProvider(string? key)
+    private static IsolationKeyProvider CreateKeyProvider(string? key)
     {
-        var mock = new Mock<AgentIsolationKeyProvider>();
+        var mock = new Mock<IsolationKeyProvider>();
         mock.Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(key);
         return mock.Object;

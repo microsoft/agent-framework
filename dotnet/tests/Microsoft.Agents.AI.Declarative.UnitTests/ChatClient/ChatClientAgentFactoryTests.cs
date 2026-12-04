@@ -92,6 +92,39 @@ public sealed class ChatClientAgentFactoryTests
         Assert.Equal("customValue", chatClientAgent?.ChatOptions?.AdditionalProperties?["customProperty"]);
     }
 
+    [Theory]
+    [InlineData("none")]
+    [InlineData("require_any")]
+    [InlineData("Lookup")]
+    public async Task GetChatOptionsAsync_MapsToolModeWithoutLeakingItIntoAdditionalPropertiesAsync(string mode)
+    {
+        // Arrange
+        var definition = AgentBotElementYaml.FromYaml($"""
+            kind: Prompt
+            name: Review
+            model:
+              id: local-test
+              options:
+                chatToolMode: {mode}
+            """);
+
+        // Act
+        var options = await definition.GetChatOptionsAsync(null, null, TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.NotNull(options);
+        Assert.Null(options.AdditionalProperties);
+        if (string.Equals(mode, "none", StringComparison.Ordinal))
+        {
+            Assert.Equal(ChatToolMode.None, options.ToolMode);
+        }
+        else
+        {
+            var required = Assert.IsType<RequiredChatToolMode>(options.ToolMode);
+            Assert.Equal(string.Equals(mode, "require_any", StringComparison.Ordinal) ? null : "Lookup", required.RequiredFunctionName);
+        }
+    }
+
     [Fact]
     public async Task TryCreateAsync_Creates_ToolsAsync()
     {
@@ -222,14 +255,16 @@ public sealed class ChatClientAgentFactoryTests
         Assert.Contains("Name isn't valid. 'Temperature' isn't recognized.", exception.Message);
     }
 
-    [Fact]
-    public async Task TryCreateAsync_OnlyLoadsAllowedReferencedConfigurationAsync()
+    [Theory]
+    [InlineData("0.9", "0.9")]
+    [InlineData(null, "")]
+    public async Task TryCreateAsync_OnlyLoadsAllowedReferencedConfigurationAsync(string? configuredTemperature, string expectedTemperature)
     {
         // Arrange
         IConfiguration configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["Temperature"] = "0.9",
+                ["Temperature"] = configuredTemperature,
                 ["TopP"] = "0.8",
             })
             .Build();
@@ -241,7 +276,7 @@ public sealed class ChatClientAgentFactoryTests
 
         // Assert
         StringValue temperature = Assert.IsType<StringValue>(await factory.EvaluateAsync("Temperature"));
-        Assert.Equal("0.9", temperature.Value);
+        Assert.Equal(expectedTemperature, temperature.Value);
         Assert.False(factory.CanEvaluate("TopP"));
     }
 
