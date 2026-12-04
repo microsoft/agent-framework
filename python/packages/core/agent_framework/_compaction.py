@@ -997,7 +997,12 @@ def annotate_message_groups(
         start_index = min(candidate_starts)
 
     start_index = _reannotation_start(messages, start_index)
-    start_index = _tool_pair_reannotation_start(messages, start_index)
+    while True:
+        expanded_start = _tool_pair_reannotation_start(messages, start_index)
+        if expanded_start >= start_index:
+            break
+        # Expanding for one interleaved pair can expose an earlier result/call pair.
+        start_index = expanded_start
 
     # Linked groups can be non-contiguous, so the last prefix message does not
     # necessarily carry the highest group index.

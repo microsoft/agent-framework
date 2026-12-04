@@ -316,6 +316,49 @@ def test_extend_compaction_messages_pairs_native_search_result_with_prior_call()
     assert _group_has_reasoning(messages[2]) is True
 
 
+async def test_incremental_annotation_keeps_interleaved_search_pairs_atomic() -> None:
+    messages = [
+        Message(role="assistant", contents=[Content.from_text_reasoning(id="rs_A", text="reasoning A")]),
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_call("fs_A", tool_name="file_search", arguments={"queries": ["A"]})],
+        ),
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_call("fs_B", tool_name="file_search", arguments={"queries": ["B"]})],
+        ),
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_result("fs_A", tool_name="file_search", result={"results": []})],
+        ),
+        Message(
+            role="assistant",
+            contents=[Content.from_search_tool_result("fs_B", tool_name="file_search", result={"results": []})],
+        ),
+    ]
+    annotate_message_groups(messages)
+    first_group = _group_id(messages[0])
+    second_group = _group_id(messages[2])
+
+    messages.append(Message(role="user", contents=["next turn"]))
+    annotate_message_groups(messages, from_index=5)
+
+    assert first_group is not None
+    assert second_group is not None
+    assert first_group != second_group
+    assert [_group_id(messages[index]) for index in (0, 1, 3)] == [first_group] * 3
+    assert [_group_id(messages[index]) for index in (2, 4)] == [second_group] * 2
+    assert _group_has_reasoning(messages[3]) is True
+
+    await SlidingWindowStrategy(keep_last_groups=2)(messages)
+
+    assert messages[0].additional_properties[EXCLUDED_KEY] is True
+    assert messages[1].additional_properties[EXCLUDED_KEY] is True
+    assert messages[3].additional_properties[EXCLUDED_KEY] is True
+    assert messages[2].additional_properties[EXCLUDED_KEY] is False
+    assert messages[4].additional_properties[EXCLUDED_KEY] is False
+
+
 def test_group_annotations_handle_same_message_reasoning_and_function_calls() -> None:
     messages = [
         Message(role="user", contents=["hello"]),
