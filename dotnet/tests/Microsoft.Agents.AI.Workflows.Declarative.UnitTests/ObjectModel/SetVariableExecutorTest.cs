@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System.Threading.Tasks;
+using Microsoft.Agents.AI.Workflows.Declarative.Interpreter;
 using Microsoft.Agents.AI.Workflows.Declarative.ObjectModel;
 using Microsoft.Agents.ObjectModel;
 using Microsoft.PowerFx.Types;
@@ -180,6 +181,43 @@ public sealed class SetVariableExecutorTest(ITestOutputHelper output) : Workflow
         {
             this.VerifyState("Result", FormulaValue.New(1));
         }
+    }
+
+    [Theory]
+    [InlineData(true, "Len(Local.Decision)")]
+    [InlineData(false, "Len(Local.Decision)")]
+    [InlineData(true, "Local.Decision.a")]
+    [InlineData(false, "Local.Decision.a")]
+    public async Task SetExpressionOverConditionalAssignmentContinuesAsync(bool value, string expression)
+    {
+        // Arrange
+        this.State.Set("Setting", FormulaValue.New(value), VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        SetVariableExecutor assignAction = new(
+            this.CreateModel(
+                nameof(SetExpressionOverConditionalAssignmentContinuesAsync),
+                FormatVariablePath("Decision"),
+                new ValueExpression.Builder(ValueExpression.Expression("If(Env.Setting, {a: 1}, Blank())"))),
+            this.State);
+        SetVariableExecutor readAction = new(
+            this.CreateModel(
+                nameof(SetExpressionOverConditionalAssignmentContinuesAsync),
+                FormatVariablePath("Result"),
+                new ValueExpression.Builder(ValueExpression.Expression(expression))),
+            this.State);
+        bool continued = false;
+        DelegateActionExecutor nextAction = new("next_action", this.State, (context, message, cancellationToken) =>
+        {
+            continued = true;
+            return default;
+        });
+
+        // Act
+        await this.ExecuteAsync(new Executor[] { assignAction, readAction, nextAction }, isDiscrete: false);
+
+        // Assert
+        Assert.True(continued);
+        Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("Decision"));
+        Assert.Equal(SensitivityLevel.Sensitive, this.State.GetSensitivity("Result"));
     }
 
     private Task ExecuteTestAsync(
