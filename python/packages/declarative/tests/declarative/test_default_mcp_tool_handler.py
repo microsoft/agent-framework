@@ -372,6 +372,53 @@ async def test_list_tools_preserves_catalog_and_pagination(
     mcp_tool.close.assert_awaited_once()
 
 
+async def test_list_tools_stops_before_fetching_past_page_limit(
+    mcp_tool: MagicMock, mcp_tool_constructor: MagicMock
+) -> None:
+    list_page = mcp_tool._require_connection.return_value.list_tools_page
+    list_page.return_value = types.ListToolsResult(tools=[], next_cursor="again")
+    with pytest.raises(ToolExecutionException, match="max_discovery_pages=2"):
+        await DefaultMCPToolHandler(max_discovery_pages=2).invoke_tool(
+            MCPToolInvocation("https://mcp.example/api", "tools/list")
+        )
+    assert list_page.await_count == 2
+    mcp_tool.close.assert_awaited_once()
+
+
+async def test_list_tools_rejects_catalog_over_item_limit(mcp_tool: MagicMock, mcp_tool_constructor: MagicMock) -> None:
+    list_page = mcp_tool._require_connection.return_value.list_tools_page
+    list_page.side_effect = [
+        types.ListToolsResult(tools=[types.Tool(name="a", input_schema={"type": "object"})], next_cursor="next"),
+        types.ListToolsResult(
+            tools=[types.Tool(name=name, input_schema={"type": "object"}) for name in ("b", "c")],
+            next_cursor="more",
+        ),
+    ]
+    with pytest.raises(ToolExecutionException, match="max_discovery_items=2"):
+        await DefaultMCPToolHandler(max_discovery_items=2).invoke_tool(
+            MCPToolInvocation("https://mcp.example/api", "tools/list")
+        )
+    assert list_page.await_count == 2
+    mcp_tool.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("limit", [2, None])
+async def test_list_tools_accepts_catalog_within_limits(
+    mcp_tool: MagicMock, mcp_tool_constructor: MagicMock, limit: int | None
+) -> None:
+    list_page = mcp_tool._require_connection.return_value.list_tools_page
+    list_page.side_effect = [
+        types.ListToolsResult(tools=[types.Tool(name="a", input_schema={"type": "object"})], next_cursor="next"),
+        types.ListToolsResult(tools=[types.Tool(name="b", input_schema={"type": "object"})]),
+    ]
+    result = await DefaultMCPToolHandler(max_discovery_pages=limit, max_discovery_items=limit).invoke_tool(
+        MCPToolInvocation("https://mcp.example/api", "tools/list")
+    )
+    text = result.outputs[0].text
+    assert text is not None
+    assert [tool["name"] for tool in json.loads(text)["tools"]] == ["a", "b"]
+
+
 async def test_list_tools_disconnected_error(mcp_tool: MagicMock, mcp_tool_constructor: MagicMock) -> None:
     mcp_tool._require_connection.side_effect = RuntimeError("disconnected")
     with pytest.raises(RuntimeError, match="disconnected"):
