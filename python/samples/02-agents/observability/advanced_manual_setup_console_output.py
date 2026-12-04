@@ -1,19 +1,19 @@
 # Copyright (c) Microsoft. All rights reserved.
 
+from __future__ import annotations
+
 import asyncio
 import logging
+from collections.abc import Mapping, Sequence
 from random import randint
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 from agent_framework import Message, tool
 from agent_framework.foundry import FoundryChatClient
 from agent_framework.observability import enable_sensitive_telemetry
 from azure.identity import AzureCliCredential
 from dotenv import load_dotenv
-from opentelemetry._logs import set_logger_provider
 from opentelemetry.metrics import set_meter_provider
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, ConsoleLogRecordExporter
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import ConsoleMetricExporter, PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
@@ -22,6 +22,27 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExport
 from opentelemetry.semconv._incubating.attributes.service_attributes import SERVICE_NAME
 from opentelemetry.trace import set_tracer_provider
 from pydantic import Field
+
+if TYPE_CHECKING:
+    import opentelemetry.sdk._logs as sdk_logs
+    from opentelemetry._logs import LogRecord, set_logger_provider
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, ConsoleLogRecordExporter
+else:
+    try:
+        from opentelemetry.logs import set_logger_provider
+    except ModuleNotFoundError as ex:
+        if ex.name != "opentelemetry.logs":
+            raise
+        from opentelemetry._logs import set_logger_provider
+
+    try:
+        import opentelemetry.sdk.logs as sdk_logs
+        from opentelemetry.sdk.logs.export import BatchLogRecordProcessor, ConsoleLogRecordExporter
+    except ModuleNotFoundError as ex:
+        if ex.name not in {"opentelemetry.sdk.logs", "opentelemetry.sdk.logs.export"}:
+            raise
+        import opentelemetry.sdk._logs as sdk_logs
+        from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, ConsoleLogRecordExporter
 
 # Load environment variables from .env file
 load_dotenv()
@@ -36,13 +57,30 @@ resource = Resource.create({SERVICE_NAME: "ManualSetup"})
 
 def setup_logging():
     # Create and set a global logger provider for the application.
-    logger_provider = LoggerProvider(resource=resource)
+    logger_provider = sdk_logs.LoggerProvider(resource=resource)
     # Log processors are initialized with an exporter which is responsible
     logger_provider.add_log_record_processor(BatchLogRecordProcessor(ConsoleLogRecordExporter()))
     # Sets the global default logger provider
     set_logger_provider(logger_provider)
     # Create a logging handler to write logging records, in OTLP format, to the exporter.
-    handler = LoggingHandler()
+    if hasattr(sdk_logs, "LoggingHandler"):
+        handler = sdk_logs.LoggingHandler(logger_provider=logger_provider)
+    else:
+        # SDK 1.46 moved the handler to opentelemetry-instrumentation-logging.
+        from opentelemetry.instrumentation.logging.handler import LoggingHandler as BaseLoggingHandler
+
+        class NativeBodyLoggingHandler(BaseLoggingHandler):
+            def _translate(self, record: logging.LogRecord) -> LogRecord:
+                translated = super()._translate(record)
+                if (
+                    not self.formatter
+                    and not record.args
+                    and isinstance(record.msg, (type(None), bool, bytes, int, float, str, Sequence, Mapping))
+                ):
+                    translated.body = record.msg
+                return translated
+
+        handler = NativeBodyLoggingHandler(logger_provider=logger_provider, log_code_attributes=True)
     # Attach the handler to the root logger. `getLogger()` with no arguments returns the root logger.
     # Events from all child loggers will be processed by this handler.
     logger = logging.getLogger()
