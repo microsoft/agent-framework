@@ -15,15 +15,15 @@ import httpx2 as httpx
 import pytest
 from agent_framework import Content, InMemoryCheckpointStorage
 from agent_framework.exceptions import ToolException, ToolExecutionException
-from mcp import types
-from mcp.server import Server
-from mcp.shared.exceptions import MCPError
-from mcp_approval_helpers import (  # pyrefly: ignore[missing-import] # pyright: ignore[reportMissingImports]
+from declarative_mcp_approval_helpers import (  # pyrefly: ignore[missing-import] # pyright: ignore[reportMissingImports]
     REVIEWED_ARGUMENTS,
     approve_after_checkpoint_resume,
     publish_workflow_definition,
     serve_publish_tool,
 )
+from mcp import types
+from mcp.server import Server
+from mcp.shared.exceptions import MCPError
 
 from agent_framework_declarative._workflows import ToolApprovalResponse, WorkflowFactory
 from agent_framework_declarative._workflows._mcp_handler import DefaultMCPToolHandler, MCPToolInvocation
