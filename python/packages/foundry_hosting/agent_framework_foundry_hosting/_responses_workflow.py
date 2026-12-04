@@ -933,7 +933,8 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 message = "Workflow persistence failed; start a fresh workflow lineage and inspect the host logs."
             code = (
                 "invalid_prompt"
-                if persisted_abort and isinstance(exc, (_WorkflowRequestError, InvalidHostedRequest))
+                if persisted_abort
+                and isinstance(exc, (_WorkflowRequestError, WorkflowConflictError, InvalidHostedRequest))
                 else "server_error"
             )
             if sequence == 0:

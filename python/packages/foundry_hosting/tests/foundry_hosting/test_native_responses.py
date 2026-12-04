@@ -62,7 +62,11 @@ from agent_framework_foundry_hosting import (
 )
 from agent_framework_foundry_hosting._responses_shared import _OutputItemTracker, _SignalledIterator
 from agent_framework_foundry_hosting._responses_workflow import _record_buffered_usage, _validate_reply_part
-from agent_framework_foundry_hosting._shared import FoundryWorkflowBindingStore, HostedWorkflowRun
+from agent_framework_foundry_hosting._shared import (
+    FoundryWorkflowBindingStore,
+    HostedWorkflowRun,
+    WorkflowConflictError,
+)
 
 from .usage_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     UsageOutputExecutor,
@@ -160,8 +164,9 @@ class _TypedCounter(Executor):
 
 
 class _Review(Executor):
-    def __init__(self) -> None:
+    def __init__(self, decisions: list[bool] | None = None) -> None:
         super().__init__("review")
+        self.decisions = decisions
 
     @handler
     async def start(self, message: str, ctx: WorkflowContext[str, str]) -> None:
@@ -170,6 +175,8 @@ class _Review(Executor):
 
     @response_handler
     async def decide(self, request: str, response: bool, ctx: WorkflowContext[str, str]) -> None:
+        if self.decisions is not None:
+            self.decisions.append(response)
         await ctx.yield_output(f"{request}:{response}")
 
 
@@ -713,20 +720,30 @@ def test_workflow_failure_does_not_count_executor_input_usage() -> None:
 
 
 @pytest.mark.parametrize("abort_fails", [False, True])
-async def test_invalid_workflow_request_code_requires_persisted_abort(abort_fails: bool) -> None:
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("error_type", [InvalidHostedRequest, WorkflowConflictError])
+async def test_invalid_workflow_request_code_requires_persisted_abort(
+    abort_fails: bool, stream: bool, error_type: type[Exception]
+) -> None:
     def parse_invalid(_request: ResponsesRequest) -> WorkflowTurn[str]:
-        raise InvalidHostedRequest("prompt must be a string")
+        raise error_type("prompt must be a string")
 
     server = _server(lambda request: _build(), parser=parse_invalid)
     if abort_fails:
         with patch.object(HostedWorkflowRun, "abort", new=AsyncMock(side_effect=RuntimeError("storage unavailable"))):
-            response = await _post(server, "bad")
+            response = await _post_raw(server, "bad", stream=stream)
     else:
-        response = await _post(server, "bad")
+        response = await _post_raw(server, "bad", stream=stream)
 
-    assert response["status"] == "failed", response
+    assert response.status_code == 200
+    body = (
+        [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")][-1]["response"]
+        if stream
+        else response.json()
+    )
+    assert body["status"] == "failed", body
     expected_code = "server_error" if abort_fails else "invalid_prompt"
-    assert response["error"]["code"] == expected_code, response
+    assert body["error"]["code"] == expected_code, body
 
 
 class _ReplaceUsageClient(BaseChatClient):
@@ -770,8 +787,10 @@ async def test_workflow_usage_keeps_each_agent_run_within_one_executor_invocatio
     assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (10 + 20, 1 + 2)
 
 
-async def test_generic_pending_replies_are_complete_and_consumed_once() -> None:
-    server = _server(lambda request: _build(_Review()), parser=_parse_text)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_generic_pending_replies_are_complete_and_consumed_once(stream: bool) -> None:
+    decisions: list[bool] = []
+    server = _server(lambda request: _build(_Review(decisions)), parser=_parse_text)
     first = await _post(server, "review")
     assert first["status"] == "completed", first
     call_ids = [item["call_id"] for item in first["output"]]
@@ -793,9 +812,23 @@ async def test_generic_pending_replies_are_complete_and_consumed_once() -> None:
     completed = await _post(server, full, previous_response_id=first["id"])
     assert completed["status"] == "completed", completed
     assert _texts(completed) == ["review:True", "review:False"]
-    replay = await _post(server, full, previous_response_id=first["id"])
-    assert replay["status"] == "failed"
-    assert not replay["output"]
+    replay = await _post_raw(server, full, previous_response_id=first["id"], stream=stream)
+    _assert_failed_in_stream(replay, "stale or forked")
+    body = (
+        [json.loads(line[6:]) for line in replay.text.splitlines() if line.startswith("data: ")][-1]["response"]
+        if stream
+        else replay.json()
+    )
+    assert not body["output"]
+    assert decisions == [True, False]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+        retrieved = await client.get(
+            f"/responses/{completed['id']}",
+            params={"agent_session_id": "sandbox"},
+            headers={"x-agent-user-id": "user", "x-agent-foundry-call-id": "call"},
+        )
+    assert retrieved.status_code == 200
+    assert retrieved.json() == completed
 
 
 @pytest.mark.parametrize("stream", [False, True])
