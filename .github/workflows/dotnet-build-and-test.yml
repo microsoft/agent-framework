@@ -48,6 +48,7 @@ jobs:
             dotnet:
               - 'dotnet/**'
               - '.github/workflows/dotnet-build-and-test.yml'
+              - '.github/scripts/check_nuget_package_age.py'
             cosmosdb:
               - 'dotnet/src/Microsoft.Agents.AI.CosmosNoSql/**'
             azurestorage:
@@ -130,15 +131,27 @@ jobs:
         with:
           global-json-file: ${{ github.workspace }}/dotnet/global.json
 
+      - name: Restore dotnet solutions
+        shell: bash
+        run: |
+          # Keep the isolated cache under /mnt/nuget on Linux, as set by the disk-space action.
+          export NUGET_PACKAGES="${NUGET_PACKAGES:-$RUNNER_TEMP}/dotnet-build-packages"
+          echo "NUGET_PACKAGES=$NUGET_PACKAGES" >> "$GITHUB_ENV"
+          while IFS= read -r -d '' solution; do
+            dotnet restore "$solution" -p:Configuration=${{ matrix.configuration }} -p:CopilotSkipCliDownload=true --warnaserror
+          done < <(find ./dotnet/ -type f -name '*.slnx' -print0)
+
+      - name: Check NuGet package publish age
+        run: python .github/scripts/check_nuget_package_age.py
+
       - name: Build dotnet solutions
         shell: bash
         run: |
-          export SOLUTIONS=$(find ./dotnet/ -type f -name "*.slnx" | tr '\n' ' ')
-          for solution in $SOLUTIONS; do
+          while IFS= read -r -d '' solution; do
             # Skip Copilot CLI binary downloads in compile-only CI builds (the binary is never executed here,
             # and MSBuild DownloadFile has zero retries against transient GitHub Releases HTTP 618 errors).
-            dotnet build $solution -c ${{ matrix.configuration }} -p:CopilotSkipCliDownload=true --warnaserror
-          done
+            dotnet build "$solution" -c ${{ matrix.configuration }} -p:CopilotSkipCliDownload=true --warnaserror --no-restore
+          done < <(find ./dotnet/ -type f -name '*.slnx' -print0)
       - name: Package install check
         shell: bash
         # All frameworks are only built for the release configuration, so we only run this step for the release configuration
