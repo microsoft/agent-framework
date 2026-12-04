@@ -2329,8 +2329,10 @@ class HostedWorkflowRun:
                                 "Native workflows cannot checkpoint unfinished provider background output."
                             )
                         unfinished_executors.add(event.executor_id)
-                elif isinstance(data, (AgentResponse, ChatResponse)) and data.continuation_token is not None:
-                    raise RuntimeError("Native workflows cannot checkpoint unfinished provider background output.")
+                elif isinstance(data, (AgentResponse, ChatResponse)):
+                    if data.continuation_token is not None:
+                        raise RuntimeError("Native workflows cannot checkpoint unfinished provider background output.")
+                    unfinished_executors.discard(event.executor_id)
                 if (event.type == "executor_completed" and event.executor_id in unfinished_executors) or (
                     event.type == "superstep_completed" and unfinished_executors
                 ):

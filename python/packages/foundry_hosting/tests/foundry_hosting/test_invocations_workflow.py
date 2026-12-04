@@ -1051,6 +1051,30 @@ class TestNativeWorkflowConcurrency:
 
 
 class TestNativeWorkflowAgentExecutors:
+    async def test_token_free_full_response_clears_in_progress_continuation(self) -> None:
+        class ProgressThenResponse(Executor):
+            @handler
+            async def handle(self, message: str, ctx: WorkflowContext[None, object]) -> None:
+                update = AgentResponseUpdate(
+                    role="assistant", contents=[Content.from_text("working")], continuation_token={"resume": "token"}
+                )
+                _set_operation_state(update, "in_progress")
+                await ctx.yield_output(update)
+                await ctx.yield_output(AgentResponse(messages=[Message("assistant", ["finished"])]))
+
+        def factory(_request: Request) -> Workflow:
+            return WorkflowBuilder(
+                name="foreground-full-response", start_executor=ProgressThenResponse("response")
+            ).build()
+
+        response, events = await _invoke(
+            _host(factory, parser=lambda _: WorkflowTurn(input="hello")), {}, call_id="full-response"
+        )
+
+        assert response.status_code == 200
+        assert not [event for event in events if event["event"] == "error"]
+        assert any("finished" in json.dumps(event) for event in events)
+
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("restart", [False, True])
     @pytest.mark.parametrize("bare_raw", [False, True])
