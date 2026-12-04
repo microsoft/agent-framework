@@ -1348,7 +1348,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert calls == [None, "next"]
         assert reads == []
 
-    async def test_conflicting_cross_page_skill_descriptors_fail_without_fallback(self) -> None:
+    async def test_conflicting_cross_page_skill_descriptors_keep_first_copy(self) -> None:
         from mcp.client.extensions.skills import Skills
         from mcp.shared.skills import ListSkillsResult
 
@@ -1367,36 +1367,32 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         server, reads = self._server(list_skills=list_skills)
         async with Client(server, extensions=[Skills()]) as client:
-            with pytest.raises(ValueError, match="conflicting descriptors"):
-                await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+            skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
 
+        assert len(skills) == 1
+        assert isinstance(skills[0], _ListedMCPSkill)
+        assert skills[0].advertised_skill == original
         assert calls == 2
         assert reads == []
 
-    @pytest.mark.parametrize(
-        ("limit_name", "limit", "entries", "expected_error"),
-        [
-            pytest.param("max_discovery_pages", 1, 1, "max_discovery_pages=1", id="page-limit"),
-            pytest.param("max_discovery_items", 1, 2, "max_discovery_items=1", id="item-limit"),
-        ],
-    )
-    async def test_skills_catalog_limits_fail_without_partial_results(
-        self, limit_name: str, limit: int, entries: int, expected_error: str
+    async def test_skills_catalog_item_limit_publishes_first_entries_with_warning(
+        self, caplog: pytest.LogCaptureFixture
     ) -> None:
         from mcp.client.extensions.skills import Skills
         from mcp.shared.skills import ListSkillsResult
 
         async def list_skills(_ctx: Any, params: Any) -> ListSkillsResult:
-            if params.cursor is not None:
-                return ListSkillsResult(skills=[self._listed_skill("another-skill")])
-            skills = [self._listed_skill(f"skill-{index}") for index in range(entries)]
-            return ListSkillsResult(skills=skills, next_cursor="next" if limit_name == "max_discovery_pages" else None)
+            if params.cursor is None:
+                return ListSkillsResult(skills=[self._listed_skill("skill-0")], next_cursor="next")
+            return ListSkillsResult(skills=[self._listed_skill("skill-1"), self._listed_skill("skill-2")])
 
         server, reads = self._server(list_skills=list_skills)
         async with Client(server, extensions=[Skills()]) as client:
-            with pytest.raises(ValueError, match=expected_error):
-                await MCPSkillsSource(client=client, **{limit_name: limit}).get_skills(_SOURCE_CTX)
+            with caplog.at_level("WARNING"):
+                skills = await MCPSkillsSource(client=client, max_discovery_items=2).get_skills(_SOURCE_CTX)
 
+        assert [skill.frontmatter.name for skill in skills] == ["skill-0", "skill-1"]
+        assert "max_discovery_items" in caplog.text
         assert reads == []
 
     async def test_repeated_skills_cursor_fails(self) -> None:
@@ -1408,7 +1404,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         server, reads = self._server(list_skills=list_skills)
         async with Client(server, extensions=[Skills()]) as client:
-            with pytest.raises(ValueError, match="repeated pagination cursor"):
+            with pytest.raises(ValueError, match="repeated skills/list pagination cursor"):
                 await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
 
         assert reads == []
@@ -1606,7 +1602,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert directory_calls == ["skill://dynamic-skill", "skill://dynamic-skill/references"]
         assert reads == [skill_md_uri, nested_resource_uri]
 
-    async def test_dynamic_manifest_directory_item_limit_fails_closed(self) -> None:
+    async def test_dynamic_manifest_directory_item_limit_fails_closed(self, caplog: pytest.LogCaptureFixture) -> None:
         from mcp.client.extensions.skills import Skills
         from mcp.shared.skills import ListSkillsResult, ReadDirectoryResult
         from mcp.types import Resource
@@ -1627,21 +1623,16 @@ class TestMCPSkillsSourceExtensionDiscovery:
         server, reads = self._server(list_skills=list_skills, read_directory=read_directory)
         async with Client(server, extensions=[Skills()]) as client:
             skill = (await MCPSkillsSource(client=client, max_discovery_items=1).get_skills(_SOURCE_CTX))[0]
-            with pytest.raises(ValueError, match="max_discovery_items=1"):
-                await skill.get_resource("reference.md")
+            with caplog.at_level("WARNING"):
+                assert await skill.get_resource("reference.md") is None
 
+        assert "max_discovery_items=1" in caplog.text
         assert reads == []
 
-    @pytest.mark.parametrize(
-        ("option", "value", "message"),
-        [
-            ("max_discovery_pages", 0, "max_discovery_pages must be positive or None"),
-            ("max_discovery_items", -1, "max_discovery_items must be positive or None"),
-        ],
-    )
-    def test_discovery_limits_must_be_positive_or_none(self, option: str, value: int, message: str) -> None:
-        with pytest.raises(ValueError, match=message):
-            MCPSkillsSource(client=AsyncMock(), **{option: value})
+    @pytest.mark.parametrize("value", [0, -1])
+    def test_discovery_item_limit_must_be_positive_or_none(self, value: int) -> None:
+        with pytest.raises(ValueError, match="max_discovery_items must be positive or None"):
+            MCPSkillsSource(client=AsyncMock(), max_discovery_items=value)
 
 
 # ---------------------------------------------------------------------------

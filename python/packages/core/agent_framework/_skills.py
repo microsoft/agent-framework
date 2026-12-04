@@ -90,7 +90,6 @@ from ._feature_stage import ExperimentalFeature, experimental
 from ._filesystem import _is_link_or_reparse_point  # pyright: ignore[reportPrivateUsage]
 from ._mcp import (
     _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
-    _DEFAULT_MCP_DISCOVERY_MAX_PAGES,
     _as_mcp_connection,
     _log_mcp_exception,
     _MCPConnection,
@@ -5025,7 +5024,6 @@ class _ListedMCPSkill(MCPSkill):
         server_name: str | None,
         client: Client,
         directory_read_enabled: bool = False,
-        max_discovery_pages: int | None = _DEFAULT_MCP_DISCOVERY_MAX_PAGES,
         max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
     ) -> None:
@@ -5040,7 +5038,6 @@ class _ListedMCPSkill(MCPSkill):
             None if self._dynamic_resources else frozenset(resource.uri for resource in resources)
         )
         self._directory_read_enabled = directory_read_enabled
-        self._max_discovery_pages = max_discovery_pages
         self._max_discovery_items = max_discovery_items
         self._directory_discovery_lock = asyncio.Lock() if self._dynamic_resources else None
         super().__init__(
@@ -5121,85 +5118,54 @@ class _ListedMCPSkill(MCPSkill):
             if self._resource_uris is not None:
                 return self._resource_uris
 
-            from mcp.shared.skills import (
-                ReadDirectoryParams,
-                ReadDirectoryRequest,
-                ReadDirectoryResult,
-                validate_directory_result,
-            )
+            from mcp.client.extensions.skills import Skills
 
             client = self._connection_provider().client
             if client is None:
                 raise RuntimeError("Listed MCP skills require their originating high-level Client.")
+            skills_client = client.extension(Skills)
 
-            root_uri = self._skill_root_uri.rstrip("/")
-            pending_directories: list[tuple[str, int]] = [(root_uri, 0)]
-            seen_directories = {root_uri}
-            seen_resources: dict[str, Any] = {}
-            allowed_uris: set[str] = set()
-            pages_loaded = 0
-            items_loaded = 0
-            directory_index = 0
-
-            while directory_index < len(pending_directories):
-                directory_uri, depth = pending_directories[directory_index]
-                directory_index += 1
-                cursor: str | None = None
-                seen_cursors: set[str] = set()
-
-                while True:
-                    if self._max_discovery_pages is not None and pages_loaded >= self._max_discovery_pages:
-                        raise ValueError(
-                            "MCP skill resource discovery exceeded "
-                            f"max_discovery_pages={self._max_discovery_pages}; "
-                            "increase the limit or set it to None only for a trusted MCP server."
-                        )
-
-                    page = await client.session.send_request(
-                        ReadDirectoryRequest(params=ReadDirectoryParams(uri=directory_uri, cursor=cursor)),
-                        ReadDirectoryResult,
-                    )
-                    pages_loaded += 1
-                    validate_directory_result(directory_uri, page)
-                    items_loaded += len(page.resources)
-                    if self._max_discovery_items is not None and items_loaded > self._max_discovery_items:
-                        raise ValueError(
-                            "MCP skill resource discovery exceeded "
-                            f"max_discovery_items={self._max_discovery_items}; "
-                            "increase the limit or set it to None only for a trusted MCP server."
-                        )
-
-                    for resource in page.resources:
-                        existing = seen_resources.get(resource.uri)
-                        if existing is not None:
-                            if existing != resource:
-                                raise ValueError(
-                                    f"Directory discovery returned conflicting entries for {resource.uri!r}."
-                                )
-                            continue
-                        seen_resources[resource.uri] = resource
-                        if resource.mime_type == "inode/directory":
-                            if depth >= _MAX_MCP_SKILLS_DIRECTORY_DEPTH:
-                                raise ValueError(
-                                    "MCP skill resource discovery exceeded "
-                                    f"the maximum directory depth of {_MAX_MCP_SKILLS_DIRECTORY_DEPTH}."
-                                )
-                            if resource.uri not in seen_directories:
-                                seen_directories.add(resource.uri)
-                                pending_directories.append((resource.uri, depth + 1))
-                        else:
-                            allowed_uris.add(resource.uri)
-
-                    next_cursor = page.next_cursor
-                    if next_cursor is None:
-                        break
-                    if next_cursor in seen_cursors:
-                        raise ValueError("The resources/directory/read result contains a repeated pagination cursor.")
-                    seen_cursors.add(next_cursor)
-                    cursor = next_cursor
-
-            self._resource_uris = frozenset(allowed_uris)
+            self._resource_uris = frozenset(await self._walk_resource_directories(skills_client))
             return self._resource_uris
+
+    async def _walk_resource_directories(self, skills_client: SkillsClient) -> set[str]:
+        """Walk the skill directory tree breadth-first, collecting non-directory resource URIs.
+
+        The SDK follows each directory's pagination and validates its listing; this walk only
+        descends into child directories and applies the depth and item caps.
+        """
+        root_uri = self._skill_root_uri.rstrip("/")
+        pending_directories: list[tuple[str, int]] = [(root_uri, 0)]
+        seen_directories = {root_uri}
+        allowed_uris: set[str] = set()
+        items_loaded = 0
+        directory_index = 0
+
+        while directory_index < len(pending_directories):
+            directory_uri, depth = pending_directories[directory_index]
+            directory_index += 1
+            for resource in await skills_client.read_directory(directory_uri):
+                if self._max_discovery_items is not None and items_loaded >= self._max_discovery_items:
+                    logger.warning(
+                        "MCP skill resource discovery reached max_discovery_items=%d; "
+                        "resources beyond the limit are not readable.",
+                        self._max_discovery_items,
+                    )
+                    return allowed_uris
+                items_loaded += 1
+                if resource.mime_type == "inode/directory":
+                    if depth >= _MAX_MCP_SKILLS_DIRECTORY_DEPTH:
+                        raise ValueError(
+                            "MCP skill resource discovery exceeded "
+                            f"the maximum directory depth of {_MAX_MCP_SKILLS_DIRECTORY_DEPTH}."
+                        )
+                    if resource.uri not in seen_directories:
+                        seen_directories.add(resource.uri)
+                        pending_directories.append((resource.uri, depth + 1))
+                else:
+                    allowed_uris.add(resource.uri)
+
+        return allowed_uris
 
 
 _DEFAULT_ARCHIVE_MAX_FILE_COUNT: Final[int] = 20
@@ -5809,7 +5775,6 @@ class MCPSkillsSource(SkillsSource):
         *,
         session_provider: Callable[[], Client | ClientSession] | None = None,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
-        max_discovery_pages: int | None = _DEFAULT_MCP_DISCOVERY_MAX_PAGES,
         max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
         archive_resource_extensions: tuple[str, ...] | None = None,
         archive_resource_search_depth: int = DEFAULT_SEARCH_DEPTH,
@@ -5836,13 +5801,12 @@ class MCPSkillsSource(SkillsSource):
                 or closes it.
             _result_adapter_factory: Private factory for adapting successful
                 MCP resource reads at the built-in skill tool boundary.
-            max_discovery_pages: Maximum pages accepted per skills catalog fetch,
-                and per dynamic skill's complete directory traversal. Defaults to
-                100; ``None`` disables the page limit.
-            max_discovery_items: Maximum entries accepted per skills catalog fetch,
-                and per dynamic skill's complete directory traversal. Defaults to
-                1,000; ``None`` disables the item limit. Limits apply after parsing
-                each page and do not bound encoded response size.
+            max_discovery_items: Maximum entries published per skills catalog
+                fetch, and per dynamic skill's complete directory traversal.
+                Defaults to 1,000; ``None`` disables the limit. The MCP SDK
+                fetches every page before the limit applies, so it bounds what
+                is published, not network traffic. Entries beyond the limit are
+                dropped with a warning.
             archive_resource_extensions: Allowed file extensions for resources discovered
                 in ``archive``-type skills. When ``None`` (the default), the file-source
                 default set (``.md``, ``.json``, ``.yaml``, ``.yml``, ``.csv``, ``.xml``,
@@ -5862,16 +5826,13 @@ class MCPSkillsSource(SkillsSource):
 
         Raises:
             ValueError: If both or neither of *client* and *session_provider* are provided.
-                Also raised if either discovery limit is non-positive and not ``None``.
+                Also raised if *max_discovery_items* is non-positive and not ``None``.
         """
-        if max_discovery_pages is not None and max_discovery_pages <= 0:
-            raise ValueError("max_discovery_pages must be positive or None.")
         if max_discovery_items is not None and max_discovery_items <= 0:
             raise ValueError("max_discovery_items must be positive or None.")
 
         self._connection_provider = _resolve_mcp_connection_provider(client, session_provider)
         self._result_adapter_factory = _result_adapter_factory
-        self._max_discovery_pages = max_discovery_pages
         self._max_discovery_items = max_discovery_items
         self._archive_loader = _ArchiveEntryLoader(
             resource_extensions=archive_resource_extensions,
@@ -5983,7 +5944,6 @@ class MCPSkillsSource(SkillsSource):
                     server_name=server_name,
                     client=client,
                     directory_read_enabled=directory_read_enabled,
-                    max_discovery_pages=self._max_discovery_pages,
                     max_discovery_items=self._max_discovery_items,
                     _result_adapter_factory=self._result_adapter_factory,
                 )
@@ -6005,51 +5965,22 @@ class MCPSkillsSource(SkillsSource):
         return skills
 
     async def _list_skills_pages(self, client: Client) -> list[MCPListedSkill]:
-        """Fetch and validate the complete skills catalog before publishing any entries."""
-        from mcp.shared.skills import ListSkillsParams, ListSkillsRequest, ListSkillsResult
+        """Fetch the complete skills catalog through the SDK, then apply the publication cap.
 
-        cursor: str | None = None
-        seen_cursors: set[str] = set()
-        skills_by_uri: dict[str, MCPListedSkill] = {}
-        pages_loaded = 0
-        items_loaded = 0
+        The SDK follows every page, rejects repeated cursors, and keeps the first copy of a
+        duplicate URI; it returns the whole catalog or raises, so no partial catalog is published.
+        """
+        from mcp.client.extensions.skills import Skills
 
-        while True:
-            if self._max_discovery_pages is not None and pages_loaded >= self._max_discovery_pages:
-                raise ValueError(
-                    f"MCP skills discovery exceeded max_discovery_pages={self._max_discovery_pages}; "
-                    f"the server returned a continuation cursor after page {pages_loaded}. "
-                    "Increase max_discovery_pages, or set it to None only for a trusted MCP server."
-                )
-
-            page = await client.session.send_request(
-                ListSkillsRequest(params=ListSkillsParams(cursor=cursor)),
-                ListSkillsResult,
+        skills = await client.extension(Skills).list_skills()
+        if self._max_discovery_items is not None and len(skills) > self._max_discovery_items:
+            logger.warning(
+                "MCP skills discovery returned %d skills; publishing the first %d (max_discovery_items).",
+                len(skills),
+                self._max_discovery_items,
             )
-            pages_loaded += 1
-            items_loaded += len(page.skills)
-            if self._max_discovery_items is not None and items_loaded > self._max_discovery_items:
-                raise ValueError(
-                    f"MCP skills discovery exceeded max_discovery_items={self._max_discovery_items}; "
-                    f"the server returned {items_loaded} skills. "
-                    "Increase max_discovery_items, or set it to None only for a trusted MCP server."
-                )
-
-            for advertised_skill in page.skills:
-                existing = skills_by_uri.get(advertised_skill.uri)
-                if existing is not None:
-                    if existing != advertised_skill:
-                        raise ValueError(f"skills/list returned conflicting descriptors for {advertised_skill.uri!r}.")
-                    continue
-                skills_by_uri[advertised_skill.uri] = advertised_skill
-
-            next_cursor = page.next_cursor
-            if next_cursor is None:
-                return list(skills_by_uri.values())
-            if next_cursor in seen_cursors:
-                raise ValueError("The skills/list result contains a repeated pagination cursor.")
-            seen_cursors.add(next_cursor)
-            cursor = next_cursor
+            skills = skills[: self._max_discovery_items]
+        return skills
 
     async def _try_read_index(self, connection: _MCPConnection) -> _McpSkillIndex | None:
         """Attempt to read and parse the deprecated ``skill://index.json`` from the MCP server.
