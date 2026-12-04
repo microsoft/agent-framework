@@ -1309,6 +1309,52 @@ async def test_output_item_tracker_pairs_parallel_search_calls_and_remaps_invali
     assert "Remapping file_search_call item id 'fs_short'" in caplog.text
 
 
+async def test_output_item_tracker_remaps_search_id_matching_existing_reasoning_item(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    call, result = _file_search_contents()
+    reasoning = Content.from_text_reasoning(id=_FILE_SEARCH_ID, text="thinking")
+
+    with caplog.at_level(logging.WARNING):
+        events, stream = await _tracker_events([reasoning, call, result])
+
+    output = stream.response["output"]
+    search_item = next(item for item in _done_items(events) if item["type"] == "file_search_call")
+    assert output[0]["type"] == "reasoning"
+    assert output[1]["type"] == "file_search_call"
+    assert output[0]["id"] == _FILE_SEARCH_ID
+    assert output[1]["id"] != _FILE_SEARCH_ID
+    assert output[1]["id"] == search_item["id"]
+    assert "Remapping file_search_call item id" in caplog.text
+
+
+async def test_output_item_tracker_remaps_search_id_matching_restored_output_item() -> None:
+    stream = ResponseEventStream(response_id="resp_search")
+    stream.emit_created()
+    stream.emit_in_progress()
+    tracker = _OutputItemTracker(stream)
+    reasoning = Content.from_text_reasoning(id=_FILE_SEARCH_ID, text="thinking")
+    assert [event async for event in tracker.handle(reasoning)]
+    assert list(tracker.close(final_answer=True))
+
+    restored = ResponseEventStream(response_id="resp_search", response=cast(ResponseObject, _snapshot(stream)))
+    restored.emit_created()
+    restored.emit_in_progress()
+    tracker = _OutputItemTracker(restored)
+    call, result = _file_search_contents()
+    events = [event async for event in tracker.handle(call)]
+    events.extend([event async for event in tracker.handle(result)])
+    events.extend(tracker.close(finalize_search=True))
+
+    output = restored.response["output"]
+    output_ids = [item["id"] for item in output]
+    assert output[0]["type"] == "reasoning"
+    assert output[1]["type"] == "file_search_call"
+    assert output[0]["id"] == _FILE_SEARCH_ID
+    assert output[1]["id"] != _FILE_SEARCH_ID
+    assert len(output_ids) == len(set(output_ids))
+
+
 async def test_output_item_tracker_scopes_replace_usage_to_its_source() -> None:
     stream = ResponseEventStream(response_id="resp_usage")
     stream.emit_created()

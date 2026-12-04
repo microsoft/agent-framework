@@ -1449,7 +1449,19 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 raise ValueError("Native web search output requires a valid provider action.")
 
         item_id = source.call_id
-        if not item_id or item_id in self._search_item_ids or not IdGenerator.is_valid(item_id)[0]:
+        existing_output_ids: set[str] = set()
+        for existing_item in self._stream.response.get("output", []):
+            if not isinstance(existing_item, Mapping):
+                continue
+            existing_id = cast(Mapping[str, Any], existing_item).get("id")
+            if isinstance(existing_id, str):
+                existing_output_ids.add(existing_id)
+        if (
+            not item_id
+            or item_id in self._search_item_ids
+            or item_id in existing_output_ids
+            or not IdGenerator.is_valid(item_id)[0]
+        ):
             if item_id:
                 logger.warning("Remapping %s item id %r to an AgentServer id.", item_type, item_id)
             response_id = str(self._stream.response["id"])

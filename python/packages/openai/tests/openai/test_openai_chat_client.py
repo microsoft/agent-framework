@@ -29,6 +29,7 @@ from agent_framework import (
     FunctionTool,
     Message,
     ResponseStream,
+    SlidingWindowStrategy,
     SupportsChatGetResponse,
     SupportsCodeInterpreterTool,
     SupportsFileSearchTool,
@@ -38,6 +39,8 @@ from agent_framework import (
     TextSpanRegion,
     TruncationStrategy,
     WorkflowBuilder,
+    annotate_message_groups,
+    included_messages,
     tool,
 )
 from agent_framework._sessions import (
@@ -4214,6 +4217,33 @@ def test_stateless_native_search_replays_with_its_protected_reasoning(tool_name:
     for item in replay:
         TypeAdapter(ResponseInputItemParam).validate_python(item)
     assert [message.to_dict() for message in restored] == original
+
+
+async def test_stateless_search_replay_keeps_search_pair_after_sliding_window_compaction() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    messages = [
+        Message("user", "older turn"),
+        Message("assistant", [Content.from_text_reasoning(id="rs_1", text="thinking", protected_data="encrypted")]),
+        Message(
+            "assistant",
+            [Content.from_search_tool_call("fs_1", tool_name="file_search", arguments={"queries": ["kestrel"]})],
+        ),
+        Message(
+            "assistant",
+            [Content.from_search_tool_result("fs_1", tool_name="file_search", result={"results": []})],
+        ),
+        Message("user", "next turn"),
+    ]
+    annotate_message_groups(messages)
+
+    await SlidingWindowStrategy(keep_last_groups=2, preserve_system=False)(messages)
+
+    replay = client._prepare_messages_for_openai(included_messages(messages), request_uses_service_side_storage=False)
+
+    assert [message.role for message in included_messages(messages)] == ["assistant", "assistant", "assistant", "user"]
+    assert [item["type"] for item in replay] == ["reasoning", "file_search_call", "message"]
+    assert replay[0]["encrypted_content"] == "encrypted"
+    assert replay[1]["id"] == "fs_1"
 
 
 def test_native_search_replay_rejects_missing_queries_and_ambiguous_calls() -> None:
