@@ -75,6 +75,7 @@ def setup_logging():
                 if (
                     not self.formatter
                     and not record.args
+                    and not isinstance(record.msg, str)
                     and isinstance(record.msg, (type(None), bool, bytes, int, float, str, Sequence, Mapping))
                 ):
                     translated.body = record.msg

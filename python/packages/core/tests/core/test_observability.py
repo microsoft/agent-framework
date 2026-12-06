@@ -46,6 +46,7 @@ from agent_framework import (
     ResponseStream,
     SupportsAgentRun,
     UsageDetails,
+    WorkflowRunState,
     prepend_agent_framework_to_user_agent,
     tool,
 )
@@ -4587,17 +4588,30 @@ def test_configure_log_export_requires_logging_instrumentation_with_new_sdk(monk
     set_meter.assert_not_called()
 
 
+@pytest.mark.parametrize("handler_path", ["sdk", "relocated"])
 @pytest.mark.parametrize(
     ("body", "args", "formatter", "expected_body"),
     [
         ({"status": "ok"}, (), None, {"status": "ok"}),
         (["ok", 1], (), None, ["ok", 1]),
+        (WorkflowRunState.FAILED, (), None, "WorkflowRunState.FAILED"),
         ("status=%s", ("ok",), None, "status=ok"),
         ({"status": "ok"}, (), "formatted: %(message)s", "formatted: {'status': 'ok'}"),
     ],
 )
-def test_configure_providers_preserves_log_bodies(body, args, formatter, expected_body) -> None:
+def test_configure_providers_preserves_log_bodies(
+    body, args, formatter, expected_body, handler_path, monkeypatch
+) -> None:
     from agent_framework.observability import ObservabilitySettings
+
+    sdk_logs = _import_otel_logs("opentelemetry.sdk.logs")
+    if handler_path == "relocated":
+        pytest.importorskip(
+            "opentelemetry.instrumentation.logging.handler", reason="The relocated logging handler is not installed."
+        )
+        monkeypatch.delattr(sdk_logs, "LoggingHandler", raising=False)
+    elif not hasattr(sdk_logs, "LoggingHandler"):
+        pytest.skip("This SDK no longer provides a logging handler.")
 
     exporter = InMemoryLogRecordExporter()
     with (
@@ -4611,9 +4625,16 @@ def test_configure_providers_preserves_log_bodies(body, args, formatter, expecte
     try:
         if formatter:
             handler.setFormatter(logging.Formatter(formatter))
-        handler.handle(logging.LogRecord("agent_framework", logging.WARNING, __file__, 1, body, args, None))
+        handler.handle(
+            logging.LogRecord("agent_framework", logging.WARNING, __file__, 1, body, args, None, func="test_function")
+        )
         provider.force_flush()
-        assert exporter.get_finished_logs()[0].log_record.body == expected_body
+        log_record = exporter.get_finished_logs()[0].log_record
+        assert log_record.body == expected_body
+        assert log_record.attributes is not None
+        assert log_record.attributes["code.file.path"] == __file__
+        assert log_record.attributes["code.function.name"] == "test_function"
+        assert log_record.attributes["code.line.number"] == 1
     finally:
         handler.close()
         provider.shutdown()
