@@ -5804,9 +5804,14 @@ class MCPSkillsSource(SkillsSource):
         skills: list[Skill] = []
         for advertised_skill in advertised_skills:
             if advertised_skill.resources == "dynamic":
-                logger.warning(
-                    "Skipping MCP skill '%s': dynamic resource manifests are not supported.", advertised_skill.uri
-                )
+                from .observability import OBSERVABILITY_SETTINGS
+
+                if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
+                    logger.warning(
+                        "Skipping MCP skill '%s': dynamic resource manifests are not supported.", advertised_skill.uri
+                    )
+                else:
+                    logger.warning("Skipping an MCP skill: dynamic resource manifests are not supported.")
                 continue
             try:
                 skill = _ListedMCPSkill(

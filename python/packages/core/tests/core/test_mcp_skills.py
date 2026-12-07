@@ -1367,7 +1367,10 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert [type(skill) for skill in skills] == [MCPSkill]
         assert reads == ["skill://index.json"]
 
-    async def test_dynamic_manifest_is_skipped(self) -> None:
+    @pytest.mark.parametrize("enable_sensitive_data", [True, False], indirect=True)
+    async def test_dynamic_manifest_is_skipped(
+        self, span_exporter: Any, enable_sensitive_data: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
         from mcp.client.extensions.skills import Skills
         from mcp.shared.skills import ListSkillsResult
 
@@ -1375,11 +1378,14 @@ class TestMCPSkillsSourceExtensionDiscovery:
             return ListSkillsResult(skills=[self._listed_skill(), self._listed_skill("dynamic-skill", dynamic=True)])
 
         server, reads = self._server(list_skills=list_skills)
-        async with Client(server, extensions=[Skills()]) as client:
-            skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+        with caplog.at_level("WARNING"):
+            async with Client(server, extensions=[Skills()]) as client:
+                skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
 
         assert [skill.frontmatter.name for skill in skills] == ["unit-converter"]
         assert reads == []
+        assert "dynamic resource manifests are not supported" in caplog.text
+        assert ("dynamic-skill" in caplog.text) is enable_sensitive_data
 
 
 # ---------------------------------------------------------------------------
