@@ -3,7 +3,7 @@
   <PropertyGroup>
     <TargetFrameworks>$(TestTargetFrameworksCore)</TargetFrameworks>
     <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
-    <NoWarn>$(NoWarn);NU1605;NU1903</NoWarn>
+    <NoWarn>$(NoWarn);NU1605;NU1903;OPENAI001;AAIP002</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>

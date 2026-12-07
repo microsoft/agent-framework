@@ -6,10 +6,12 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
-using Azure.AI.AgentServer.Responses.Models;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using OpenAI.Responses;
+
+#pragma warning disable OPENAI001 // Experimental Responses API surfaces
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
 
@@ -19,8 +21,8 @@ namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
 /// </summary>
 internal sealed class TestResponsesProvider : ResponsesProvider
 {
-    private readonly ConcurrentDictionary<string, ResponseObject> _responses = new();
-    private readonly ConcurrentDictionary<string, IReadOnlyList<OutputItem>> _inputItems = new();
+    private readonly ConcurrentDictionary<string, ResponseResult> _responses = new();
+    private readonly ConcurrentDictionary<string, IReadOnlyList<ResponseItem>> _inputItems = new();
 
     /// <summary>
     /// Configures a local <see cref="WebApplicationBuilder"/> test host to persist responses in memory
@@ -42,7 +44,7 @@ internal sealed class TestResponsesProvider : ResponsesProvider
     }
 
     public override Task CreateResponseAsync(
-        CreateResponseRequest request,
+        CreateResponsePersistRequest request,
         PlatformContext context,
         CancellationToken cancellationToken = default)
     {
@@ -51,12 +53,12 @@ internal sealed class TestResponsesProvider : ResponsesProvider
         return Task.CompletedTask;
     }
 
-    public override Task<ResponseObject> GetResponseAsync(
+    public override Task<ResponseResult> GetResponseAsync(
         string responseId,
         PlatformContext context,
         CancellationToken cancellationToken = default)
     {
-        if (!this._responses.TryGetValue(responseId, out ResponseObject? response))
+        if (!this._responses.TryGetValue(responseId, out ResponseResult? response))
         {
             throw new ResourceNotFoundException($"Response '{responseId}' not found.");
         }
@@ -65,7 +67,7 @@ internal sealed class TestResponsesProvider : ResponsesProvider
     }
 
     public override Task UpdateResponseAsync(
-        ResponseObject response,
+        ResponseResult response,
         PlatformContext context,
         CancellationToken cancellationToken = default)
     {
@@ -92,7 +94,7 @@ internal sealed class TestResponsesProvider : ResponsesProvider
         return Task.CompletedTask;
     }
 
-    public override Task<AgentsPagedResultOutputItem> GetInputItemsAsync(
+    public override Task<ResponseItemCollectionPage> GetInputItemsAsync(
         string responseId,
         PlatformContext context,
         int limit = 20,
@@ -101,19 +103,25 @@ internal sealed class TestResponsesProvider : ResponsesProvider
         string? before = null,
         CancellationToken cancellationToken = default)
     {
-        if (!this._inputItems.TryGetValue(responseId, out IReadOnlyList<OutputItem>? items))
+        if (!this._inputItems.TryGetValue(responseId, out IReadOnlyList<ResponseItem>? items))
         {
             throw new ResourceNotFoundException($"Response '{responseId}' not found.");
         }
 
-        return Task.FromResult(ResponsesModelFactory.AgentsPagedResultOutputItem(items));
+        var page = new ResponseItemCollectionPage();
+        foreach (ResponseItem item in items)
+        {
+            page.Data.Add(item);
+        }
+
+        return Task.FromResult(page);
     }
 
-    public override Task<IEnumerable<OutputItem?>> GetItemsAsync(
+    public override Task<IEnumerable<ResponseItem?>> GetItemsAsync(
         IEnumerable<string> itemIds,
         PlatformContext context,
         CancellationToken cancellationToken = default)
-        => Task.FromResult(itemIds.Select(static _ => (OutputItem?)null));
+        => Task.FromResult(itemIds.Select(static _ => (ResponseItem?)null));
 
     public override Task<IEnumerable<string>> GetHistoryItemIdsAsync(
         string? previousResponseId,

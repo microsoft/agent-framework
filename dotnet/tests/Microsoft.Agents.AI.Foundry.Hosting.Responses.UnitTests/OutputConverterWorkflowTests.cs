@@ -5,10 +5,10 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
-using Azure.AI.AgentServer.Responses.Models;
 using Microsoft.Agents.AI.Workflows;
 using Microsoft.Extensions.AI;
 using Moq;
+using OpenAI.Responses;
 using MeaiTextContent = Microsoft.Extensions.AI.TextContent;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
@@ -48,19 +48,20 @@ public class OutputConverterWorkflowTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync([update]), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        var citation = Assert.IsType<UrlCitationBody>(Assert.Single(events.OfType<ResponseOutputTextAnnotationAddedEvent>()).Annotation);
+        var citation = Assert.IsType<UriCitationMessageAnnotation>(Assert.Single(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>()).Annotation);
         Assert.Equal(6, citation.StartIndex);
         Assert.Equal(11, citation.EndIndex);
-        var donePart = Assert.IsType<OutputContentOutputTextContent>(Assert.Single(events.OfType<ResponseContentPartDoneEvent>()).Part);
+        var donePart = Assert.Single(events.OfType<StreamingResponseContentPartDoneUpdate>()).Part;
+        Assert.Equal(ResponseContentPartKind.OutputText, donePart.Kind);
         Assert.Equal("First world", donePart.Text);
-        Assert.Same(citation, Assert.Single(donePart.Annotations));
+        Assert.Same(citation, Assert.Single(donePart.OutputTextAnnotations));
     }
 
     [Fact]
@@ -111,16 +112,16 @@ public class OutputConverterWorkflowTests
             new AgentResponseUpdate { RawRepresentation = new SuperStepCompletedEvent(2) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // 4 workflow action items + 2 text messages = 6 output items
-        Assert.Equal(6, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.Equal(2, events.OfType<ResponseTextDeltaEvent>().Count());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(6, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.Equal(2, events.OfType<StreamingResponseOutputTextDeltaUpdate>().Count());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     [Fact]
@@ -147,16 +148,16 @@ public class OutputConverterWorkflowTests
             new AgentResponseUpdate { RawRepresentation = new SuperStepCompletedEvent(3) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // 6 workflow actions + 3 text messages = 9 output items
-        Assert.Equal(9, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.Equal(3, events.OfType<ResponseTextDeltaEvent>().Count());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(9, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.Equal(3, events.OfType<StreamingResponseOutputTextDeltaUpdate>().Count());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     [Fact]
@@ -179,16 +180,16 @@ public class OutputConverterWorkflowTests
             new AgentResponseUpdate { RawRepresentation = new SuperStepCompletedEvent(2) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // 4 workflow actions + 1 text message = 5 output items
-        Assert.Equal(5, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.Single(events.OfType<ResponseTextDeltaEvent>());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(5, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.Single(events.OfType<StreamingResponseOutputTextDeltaUpdate>());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     [Fact]
@@ -209,16 +210,16 @@ public class OutputConverterWorkflowTests
             new AgentResponseUpdate { RawRepresentation = new SuperStepCompletedEvent(1) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // 2 workflow actions + 1 text message = 3 output items
-        Assert.Equal(3, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.Single(events.OfType<ResponseTextDeltaEvent>());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(3, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.Single(events.OfType<StreamingResponseOutputTextDeltaUpdate>());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     [Fact]
@@ -249,7 +250,7 @@ public class OutputConverterWorkflowTests
             new AgentResponseUpdate { RawRepresentation = new ExecutorCompletedEvent("writer", null) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
@@ -258,16 +259,16 @@ public class OutputConverterWorkflowTests
         // Workflow actions: 4 (2 invoked + 2 completed)
         // Content: 1 reasoning + 1 function_call (lone FCC = HITL request) + 1 text = 3
         // Total: 7 output items
-        Assert.Equal(7, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.Single(events.OfType<ResponseFunctionCallArgumentsDoneEvent>());
-        Assert.Equal(2, events.OfType<ResponseTextDeltaEvent>().Count());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(7, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.Single(events.OfType<StreamingResponseFunctionCallArgumentsDoneUpdate>());
+        Assert.Equal(2, events.OfType<StreamingResponseOutputTextDeltaUpdate>().Count());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     private static (ResponseEventStream stream, Mock<ResponseContext> mockContext) CreateTestStream()
     {
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
-        var request = new CreateResponse { Model = "test-model" };
+        var request = new CreateResponseOptions { Model = "test-model" };
         var stream = new ResponseEventStream(mockContext.Object, request);
         return (stream, mockContext);
     }

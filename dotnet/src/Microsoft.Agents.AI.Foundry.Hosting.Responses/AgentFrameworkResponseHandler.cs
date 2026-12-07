@@ -9,19 +9,13 @@ using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
 using Azure.AI.AgentServer.Responses.Models;
+using Azure.AI.Extensions.OpenAI;
 using Microsoft.Agents.AI.Workflows;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Shared.Diagnostics;
-
-// The terminal stream events are named the same in two namespaces this file pulls in, and the short
-// name binds to the one the event objects are not. Naming them here keeps `is` checks against the
-// types the response stream actually produces.
-using ResponseCompletedEvent = Azure.AI.AgentServer.Responses.Models.ResponseCompletedEvent;
-using ResponseFailedEvent = Azure.AI.AgentServer.Responses.Models.ResponseFailedEvent;
-using ResponseIncompleteEvent = Azure.AI.AgentServer.Responses.Models.ResponseIncompleteEvent;
-using ResponseOutputItemDoneEvent = Azure.AI.AgentServer.Responses.Models.ResponseOutputItemDoneEvent;
+using OpenAI.Responses;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting;
 #pragma warning disable SYSLIB1006 // Preserve the legacy EventId 0 for every migrated log message.
@@ -101,8 +95,8 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
     }
 
     /// <inheritdoc/>
-    public override async IAsyncEnumerable<ResponseStreamEvent> CreateAsync(
-        CreateResponse request,
+    public override async IAsyncEnumerable<StreamingResponseUpdate> CreateAsync(
+        CreateResponseOptions request,
         ResponseContext context,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
@@ -218,7 +212,9 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
                 // signals either a cross-user session leak or in-process tampering of the
                 // persisted identity. Reject the request hard.
                 throw new ResponsesApiException(
-                    new Error("hosted_user_identity_mismatch", "Hosted user identity mismatch"),
+                    ResponsesModelFactory.ResponseErrorInfo(
+                        new ResponseErrorCode("hosted_user_identity_mismatch"),
+                        "Hosted user identity mismatch"),
                     403);
             }
         }
@@ -406,7 +402,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
         bool turnFailed = false;
 
         // A successful terminal event, held until the run is wound up and the session can be checked.
-        ResponseStreamEvent? completedEvent = null;
+        StreamingResponseUpdate? completedEvent = null;
         bool steeringDetected = false;
         bool deferredForRecovery = false;
 
@@ -416,15 +412,15 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
             session?.StateBag,
             localMcpFunctions,
             cancellationToken: cancellationToken).GetAsyncEnumerator(cancellationToken);
-        var pendingEvents = new Queue<ResponseStreamEvent>();
+        var pendingEvents = new Queue<StreamingResponseUpdate>();
         try
         {
             while (true)
             {
                 bool shutdownDetected = false;
                 IReadOnlyList<McpConsentInfo>? pendingConsents = null;
-                ResponseStreamEvent? failedEvent = null;
-                ResponseStreamEvent? evt = null;
+                StreamingResponseUpdate? failedEvent = null;
+                StreamingResponseUpdate? evt = null;
                 try
                 {
                     if (!pendingEvents.TryDequeue(out evt))
@@ -452,7 +448,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
                                 break;
 
                             case OutputConverterItem.WorkflowCheckpoint workflowCheckpoint:
-                                ResponseStreamEvent? checkpointStateEvent =
+                                StreamingResponseUpdate? checkpointStateEvent =
                                     await PersistWorkflowCheckpointAsync(
                                         workflowCheckpoint.Checkpoint,
                                         cancellationToken).ConfigureAwait(false);
@@ -473,7 +469,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
                         }
                     }
 
-                    if (evt is ResponseCompletedEvent)
+                    if (evt is StreamingResponseCompletedUpdate)
                     {
                         consentCts.Token.ThrowIfCancellationRequested();
                         var consents = consentState.GetPendingConsents();
@@ -510,11 +506,11 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
 
                 if (pendingConsents is not null)
                 {
-                    if (evt is ResponseCompletedEvent completed)
+                    if (evt is StreamingResponseCompletedUpdate completed)
                     {
                         foreach (var skippedResultEvent in EmitConsentInterruptedToolResults(
                             stream,
-                            completed.Response.Output,
+                            completed.Response.OutputItems,
                             consentState.InterruptedToolResult))
                         {
                             yield return skippedResultEvent;
@@ -531,7 +527,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
                     {
                         // Mark the failure before yielding it, so the finally block below does not keep
                         // the session even when the caller stops reading at the failed event.
-                        turnFailed |= consentEvent is ResponseFailedEvent;
+                        turnFailed |= consentEvent is StreamingResponseFailedUpdate;
                         yield return consentEvent;
                     }
 
@@ -590,7 +586,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
                 // conversation the agent's own service kept only lands on the session once the run is
                 // fully wound up, which is after this point, so sending the event now could tell the
                 // caller the turn finished and then hand them a failure for the very same turn.
-                if (evt is ResponseCompletedEvent)
+                if (evt is StreamingResponseCompletedUpdate)
                 {
                     completedEvent = evt;
                     emittedTerminal = true;
@@ -610,7 +606,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
                 // cursor cannot advance independently of the response snapshot. The final save below
                 // remains authoritative for a turn that reaches normal completion.
                 if (isResilientTurn
-                    && evt is ResponseOutputItemDoneEvent
+                    && evt is StreamingResponseOutputItemDoneUpdate
                     && session is not null
                     && session.GetService<WorkflowSessionCheckpointRecovery>() is null
                     && agentSessionKey is not null
@@ -626,7 +622,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
                     }
                 }
 
-                if (evt is ResponseFailedEvent or ResponseIncompleteEvent)
+                if (evt is StreamingResponseFailedUpdate or StreamingResponseIncompleteUpdate)
                 {
                     emittedTerminal = true;
                 }
@@ -676,7 +672,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
             yield return completedEvent;
         }
 
-        async ValueTask<ResponseStreamEvent?> PersistWorkflowCheckpointAsync(
+        async ValueTask<StreamingResponseUpdate?> PersistWorkflowCheckpointAsync(
             CheckpointInfo checkpoint,
             CancellationToken checkpointCancellationToken)
         {
@@ -730,7 +726,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
     /// </summary>
     /// <remarks>
     /// This is the canonical platform surface for a per-user OAuth/toolbox consent prompt: the
-    /// Foundry platform heads (Bot/Teams, A2A) natively render an <see cref="OAuthConsentRequestOutputItem"/>
+    /// Foundry platform heads (Bot/Teams, A2A) natively render an <see cref="OAuthConsentRequestResponseItem"/>
     /// as an "open consent link + resume" experience, and the item round-trips through history. It is
     /// distinct from <c>mcp_approval_request</c>, which is the generic approve/deny tool gate that
     /// expects an approval response. OAuth consent needs no reply: the user signs in out of band and
@@ -745,7 +741,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
     /// </param>
     /// <returns>An enumerable of events: <c>output_item.added</c> → <c>output_item.done</c>.</returns>
     /// <exception cref="InvalidOperationException">The consent link does not satisfy the policy.</exception>
-    internal static IEnumerable<ResponseStreamEvent> EmitOAuthConsentRequest(
+    internal static IEnumerable<StreamingResponseUpdate> EmitOAuthConsentRequest(
         ResponseEventStream stream,
         string serverLabel,
         string consentUrl,
@@ -758,8 +754,11 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
             throw new InvalidOperationException(ConsentLinkRejectedMessage);
         }
 
-        var item = new OAuthConsentRequestOutputItem(NewOAuthConsentItemId(), consentUrl, serverLabel);
-        var builder = stream.AddOutputItem<OAuthConsentRequestOutputItem>(item.Id);
+        var item = new OAuthConsentRequestResponseItem(consentUrl, serverLabel)
+        {
+            Id = NewOAuthConsentItemId(),
+        };
+        var builder = stream.AddOutputItem<OAuthConsentRequestResponseItem>(item.Id);
         yield return builder.EmitAdded(item);
         yield return builder.EmitDone(item);
     }
@@ -820,7 +819,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
     /// no link from that turn is surfaced. Every later response opens the toolbox again, so it discovers
     /// the tools once the caller has consented.
     /// </remarks>
-    private IEnumerable<ResponseStreamEvent> EmitConsentRequiredResponse(
+    private IEnumerable<StreamingResponseUpdate> EmitConsentRequiredResponse(
         ResponseEventStream stream,
         IReadOnlyList<McpConsentInfo> consents,
         string responseId)
@@ -850,13 +849,13 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
     /// Emits explicit not-executed results for function calls left unmatched when OAuth consent
     /// terminates a sequential function batch.
     /// </summary>
-    private static IEnumerable<ResponseStreamEvent> EmitConsentInterruptedToolResults(
+    private static IEnumerable<StreamingResponseUpdate> EmitConsentInterruptedToolResults(
         ResponseEventStream stream,
-        IList<OutputItem> output,
+        IList<ResponseItem> output,
         string interruptedToolResult)
     {
         HashSet<string>? completedCallIds = null;
-        foreach (var result in output.OfType<OutputItemFunctionToolCallOutput>())
+        foreach (var result in output.OfType<FunctionCallOutputResponseItem>())
         {
             (completedCallIds ??= new(StringComparer.Ordinal)).Add(result.CallId);
         }
@@ -864,7 +863,7 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
         List<string>? missingCallIds = null;
         foreach (var item in output)
         {
-            if (item is OutputItemFunctionToolCall call &&
+            if (item is FunctionCallResponseItem call &&
                 completedCallIds?.Contains(call.CallId) is not true)
             {
                 (missingCallIds ??= []).Add(call.CallId);
@@ -931,8 +930,8 @@ internal sealed partial class AgentFrameworkResponseHandler : ResponseHandler, I
     /// default of true. When any part is false, the request runs exactly as it does on a non-resilient
     /// host (the recovery path is gated separately on <c>ResponseContext.IsRecovery</c>).
     /// </summary>
-    private bool ShouldPersistForResilience(CreateResponse request)
-        => this._options.ResilientBackground && request.Background == true && request.Store != false;
+    private bool ShouldPersistForResilience(CreateResponseOptions request)
+        => this._options.ResilientBackground && request.BackgroundModeEnabled == true && request.StoredOutputEnabled != false;
 
     /// <inheritdoc/>
     public void Dispose()

@@ -3,7 +3,7 @@
   <PropertyGroup>
     <TargetFrameworks>$(TargetFrameworksCore)</TargetFrameworks>
     <RootNamespace>Microsoft.Agents.AI.Foundry.Hosting</RootNamespace>
-    <VersionSuffix>preview</VersionSuffix>
+    <IsReleaseCandidate>true</IsReleaseCandidate>
     <Title>Microsoft Agent Framework for Foundry Hosted Agents</Title>
     <Description>Provides the protocol-neutral Microsoft Agent Framework services for Foundry Hosted Agents: hosted agent registration, Foundry session and workflow checkpoint storage, and Foundry Toolbox integration. Add a protocol package, such as Microsoft.Agents.AI.Foundry.Hosting.Responses, to serve the agent.</Description>
     <PackageReleaseNotes>Breaking change: the Responses protocol integration (AddFoundryResponses, MapFoundryResponses, FoundryResponsesServerOptions) moved to Microsoft.Agents.AI.Foundry.Hosting.Responses. Reference that package to keep hosting over the Responses protocol; the types keep the Microsoft.Agents.AI.Foundry.Hosting namespace. See docs/decisions/0057-dotnet-foundry-hosting-package-split.md.</PackageReleaseNotes>
@@ -15,16 +15,15 @@
     <InjectSharedRedaction>true</InjectSharedRedaction>
     <InjectSharedOriginPinning>true</InjectSharedOriginPinning>
     <InjectSharedMcpResponseLimit>true</InjectSharedMcpResponseLimit>
-    <NoWarn>$(NoWarn);OPENAI001;MEAI001;MAAI001</NoWarn>
+    <NoWarn>$(NoWarn);OPENAI001;MEAI001;MAAI001;AAAS004</NoWarn>
     <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
   </PropertyGroup>
 
   <Import Project="$(RepoRoot)/dotnet/nuget/nuget-package.props" />
 
-  <!-- Disable package validation baseline until the first release -->
   <PropertyGroup>
-    <PackageValidationBaselineVersion />
-    <EnablePackageValidation>false</EnablePackageValidation>
+    <EnablePackageValidation>true</EnablePackageValidation>
+    <PackageValidationBaselineVersion>1.28.0-preview.261106.1</PackageValidationBaselineVersion>
   </PropertyGroup>
 
   <ItemGroup>

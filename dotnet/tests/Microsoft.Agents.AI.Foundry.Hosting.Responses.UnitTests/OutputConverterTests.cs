@@ -11,16 +11,9 @@ using Azure.AI.AgentServer.Responses.Models;
 using Microsoft.Agents.AI.Workflows;
 using Microsoft.Extensions.AI;
 using Moq;
-using ContainerFileCitationMessageAnnotation = OpenAI.Responses.ContainerFileCitationMessageAnnotation;
-using FileCitationMessageAnnotation = OpenAI.Responses.FileCitationMessageAnnotation;
-using FilePathMessageAnnotation = OpenAI.Responses.FilePathMessageAnnotation;
+using OpenAI.Responses;
 using MeaiTextContent = Microsoft.Extensions.AI.TextContent;
-using OpenAIComputerCallOutputResponseItem = OpenAI.Responses.ComputerCallOutputResponseItem;
-using OpenAIComputerCallResponseItem = OpenAI.Responses.ComputerCallResponseItem;
-using OpenAIResponseItem = OpenAI.Responses.ResponseItem;
-using OpenAIStreamingResponseOutputItemDoneUpdate = OpenAI.Responses.StreamingResponseOutputItemDoneUpdate;
-using OpenAIStreamingResponseOutputTextAnnotationAddedUpdate = OpenAI.Responses.StreamingResponseOutputTextAnnotationAddedUpdate;
-using OpenAIStreamingResponseOutputTextDeltaUpdate = OpenAI.Responses.StreamingResponseOutputTextDeltaUpdate;
+using OpenAIContext = OpenAI.OpenAIContext;
 
 #pragma warning disable OPENAI001 // Experimental Responses API surfaces
 
@@ -31,7 +24,7 @@ public class OutputConverterTests
     private static (ResponseEventStream stream, Mock<ResponseContext> mockContext) CreateTestStream()
     {
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
-        var request = new CreateResponse { Model = "test-model" };
+        var request = new CreateResponseOptions { Model = "test-model" };
         var stream = new ResponseEventStream(mockContext.Object, request);
         return (stream, mockContext);
     }
@@ -42,14 +35,14 @@ public class OutputConverterTests
         var (stream, _) = CreateTestStream();
         var updates = ToAsync(Array.Empty<AgentResponseUpdate>());
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(updates, stream))
         {
             events.Add(evt);
         }
 
         Assert.Single(events);
-        Assert.IsType<ResponseCompletedEvent>(events[0]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[0]);
     }
 
     [Fact]
@@ -62,7 +55,7 @@ public class OutputConverterTests
             Contents = [new MeaiTextContent("Hello, world!")]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
@@ -70,8 +63,8 @@ public class OutputConverterTests
 
         // Expected: MessageAdded, TextAdded, TextDelta, TextDone, ContentDone, MessageDone, Completed
         Assert.True(events.Count >= 5, $"Expected at least 5 events, got {events.Count}");
-        Assert.IsType<ResponseOutputItemAddedEvent>(events[0]);
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.IsType<StreamingResponseOutputItemAddedUpdate>(events[0]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     [Fact]
@@ -84,7 +77,7 @@ public class OutputConverterTests
             new AgentResponseUpdate { MessageId = "msg_1", Contents = [new MeaiTextContent("world!")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
@@ -92,7 +85,7 @@ public class OutputConverterTests
 
         // Should have two text delta events among the others
         Assert.True(events.Count >= 6, $"Expected at least 6 events, got {events.Count}");
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     [Fact]
@@ -105,7 +98,7 @@ public class OutputConverterTests
                 new Dictionary<string, object?> { ["city"] = "Seattle" })]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
@@ -114,9 +107,9 @@ public class OutputConverterTests
         // A lone FunctionCallContent (no paired FunctionResultContent) is the
         // OpenAI Responses encoding of a HITL request: the caller is expected to
         // resume with a function_call_output for this call_id.
-        Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
-        Assert.Single(events.OfType<ResponseFunctionCallArgumentsDoneEvent>());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
+        Assert.Single(events.OfType<StreamingResponseFunctionCallArgumentsDoneUpdate>());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     [Fact]
@@ -128,13 +121,13 @@ public class OutputConverterTests
             Contents = [new ErrorContent("Something went wrong")]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.IsType<ResponseFailedEvent>(events[^1]);
+        Assert.IsType<StreamingResponseFailedUpdate>(events[^1]);
     }
 
     [Fact]
@@ -146,13 +139,13 @@ public class OutputConverterTests
             Contents = [new ErrorContent("Failure")]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.DoesNotContain(events, e => e is ResponseCompletedEvent);
+        Assert.DoesNotContain(events, e => e is StreamingResponseCompletedUpdate);
     }
 
     [Fact]
@@ -177,13 +170,13 @@ public class OutputConverterTests
             }
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
-        var completedEvent = events.OfType<ResponseCompletedEvent>().SingleOrDefault();
+        var completedEvent = events.OfType<StreamingResponseCompletedUpdate>().SingleOrDefault();
         Assert.NotNull(completedEvent);
     }
 
@@ -222,20 +215,20 @@ public class OutputConverterTests
         var updates = new[] { new AgentResponseUpdate { Contents = [new UsageContent(details)] } };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        var completed = Assert.Single(events.OfType<ResponseCompletedEvent>());
-        var usage = Assert.IsType<ResponseUsage>(completed.Response.Usage);
-        Assert.Equal(34847, usage.InputTokens);
-        Assert.Equal(1000, usage.OutputTokens);
-        Assert.Equal(35847, usage.TotalTokens);
-        Assert.Equal(expectedCachedTokens, usage.InputTokensDetails.CachedTokens);
-        Assert.Equal(expectedReasoningTokens, usage.OutputTokensDetails.ReasoningTokens);
+        var completed = Assert.Single(events.OfType<StreamingResponseCompletedUpdate>());
+        var usage = Assert.IsType<ResponseTokenUsage>(completed.Response.Usage);
+        Assert.Equal(34847, usage.InputTokenCount);
+        Assert.Equal(1000, usage.OutputTokenCount);
+        Assert.Equal(35847, usage.TotalTokenCount);
+        Assert.Equal(expectedCachedTokens, usage.InputTokenDetails.CachedTokenCount);
+        Assert.Equal(expectedReasoningTokens, usage.OutputTokenDetails.ReasoningTokenCount);
     }
 
     [Theory]
@@ -270,7 +263,7 @@ public class OutputConverterTests
         }
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
@@ -278,14 +271,14 @@ public class OutputConverterTests
 
         // Assert
         var terminal = Assert.Single(events);
-        var usage = Assert.IsType<ResponseUsage>(fail
-            ? Assert.IsType<ResponseFailedEvent>(terminal).Response.Usage
-            : Assert.IsType<ResponseCompletedEvent>(terminal).Response.Usage);
-        Assert.Equal(300, usage.InputTokens);
-        Assert.Equal(30, usage.OutputTokens);
-        Assert.Equal(330, usage.TotalTokens);
-        Assert.Equal(192, usage.InputTokensDetails.CachedTokens);
-        Assert.Equal(6, usage.OutputTokensDetails.ReasoningTokens);
+        var usage = Assert.IsType<ResponseTokenUsage>(fail
+            ? Assert.IsType<StreamingResponseFailedUpdate>(terminal).Response.Usage
+            : Assert.IsType<StreamingResponseCompletedUpdate>(terminal).Response.Usage);
+        Assert.Equal(300, usage.InputTokenCount);
+        Assert.Equal(30, usage.OutputTokenCount);
+        Assert.Equal(330, usage.TotalTokenCount);
+        Assert.Equal(192, usage.InputTokenDetails.CachedTokenCount);
+        Assert.Equal(6, usage.OutputTokenDetails.ReasoningTokenCount);
     }
 
     [Fact]
@@ -297,7 +290,7 @@ public class OutputConverterTests
             Contents = [new TextReasoningContent("Let me think about this...")]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
@@ -305,7 +298,7 @@ public class OutputConverterTests
 
         // Should have: ReasoningAdded, SummaryPartAdded, TextDelta, TextDone, SummaryDone, ReasoningDone, Completed
         Assert.True(events.Count >= 5, $"Expected at least 5 events for reasoning, got {events.Count}");
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     [Fact]
@@ -333,14 +326,14 @@ public class OutputConverterTests
         var (stream, _) = CreateTestStream();
         var update = new AgentResponseUpdate { MessageId = "msg_1", Contents = [new MeaiTextContent("")] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.DoesNotContain(events, e => e is ResponseTextDeltaEvent);
-        Assert.Contains(events, e => e is ResponseCompletedEvent);
+        Assert.DoesNotContain(events, e => e is StreamingResponseOutputTextDeltaUpdate);
+        Assert.Contains(events, e => e is StreamingResponseCompletedUpdate);
     }
 
     // F-04
@@ -350,14 +343,14 @@ public class OutputConverterTests
         var (stream, _) = CreateTestStream();
         var update = new AgentResponseUpdate { MessageId = "msg_1", Contents = [new MeaiTextContent(null!)] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.DoesNotContain(events, e => e is ResponseTextDeltaEvent);
-        Assert.Contains(events, e => e is ResponseCompletedEvent);
+        Assert.DoesNotContain(events, e => e is StreamingResponseOutputTextDeltaUpdate);
+        Assert.Contains(events, e => e is StreamingResponseCompletedUpdate);
     }
 
     // F-07
@@ -371,13 +364,13 @@ public class OutputConverterTests
             new AgentResponseUpdate { MessageId = "msg_2", Contents = [new MeaiTextContent("Second")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Equal(2, events.OfType<ResponseOutputItemAddedEvent>().Count());
+        Assert.Equal(2, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
     }
 
     // F-08
@@ -391,13 +384,13 @@ public class OutputConverterTests
             new AgentResponseUpdate { MessageId = null, Contents = [new MeaiTextContent("Second")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
+        Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
     }
 
     // G-02
@@ -411,7 +404,7 @@ public class OutputConverterTests
             new AgentResponseUpdate { Contents = [new FunctionCallContent("call_1", "search", new Dictionary<string, object?> { ["q"] = "test" })] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
@@ -419,9 +412,9 @@ public class OutputConverterTests
 
         // FCC closes any in-flight assistant message, then emits its own function_call
         // wire item. Result: 2 output items (text message + function_call).
-        Assert.Equal(2, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.Equal(2, events.OfType<ResponseOutputItemDoneEvent>().Count());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(2, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.Equal(2, events.OfType<StreamingResponseOutputItemDoneUpdate>().Count());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // G-03
@@ -434,13 +427,13 @@ public class OutputConverterTests
             Contents = [new FunctionCallContent("call_1", "do_something", null)]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     [Fact]
@@ -454,15 +447,15 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        var done = Assert.Single(events.OfType<ResponseFunctionCallArgumentsDoneEvent>());
-        Assert.Equal("""{"location":"Ереван"}""", done.Arguments);
+        var done = Assert.Single(events.OfType<StreamingResponseFunctionCallArgumentsDoneUpdate>());
+        Assert.Equal("""{"location":"Ереван"}""", done.FunctionArguments.ToString());
     }
 
     [Fact]
@@ -476,15 +469,15 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        var done = Assert.Single(events.OfType<ResponseFunctionCallArgumentsDoneEvent>());
-        Assert.Equal("""{"query":"\u003Ctag\u003E\u0026"}""", done.Arguments);
+        var done = Assert.Single(events.OfType<StreamingResponseFunctionCallArgumentsDoneUpdate>());
+        Assert.Equal("""{"query":"\u003Ctag\u003E\u0026"}""", done.FunctionArguments.ToString());
     }
 
     [Fact]
@@ -496,16 +489,16 @@ public class OutputConverterTests
         var update = new AgentResponseUpdate { Contents = [new ToolApprovalRequestContent("af_request_1", functionCall)] };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream, new AgentSessionStateBag()))
         {
             events.Add(evt);
         }
 
         // Assert
-        var added = Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
-        var item = Assert.IsType<OutputItemMcpApprovalRequest>(added.Item);
-        Assert.Equal("""{"location":"Ереван"}""", item.Arguments);
+        var added = Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
+        var item = Assert.IsType<McpToolCallApprovalRequestItem>(added.Item);
+        Assert.Equal("""{"location":"Ереван"}""", item.ToolArguments.ToString());
     }
 
     [Fact]
@@ -571,15 +564,15 @@ public class OutputConverterTests
             Contents = [new FunctionCallContent("", "do_something", new Dictionary<string, object?> { ["x"] = 1 })]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
         // Empty CallId is invalid for the wire format; emission is skipped.
-        Assert.DoesNotContain(events, e => e is ResponseOutputItemAddedEvent);
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.DoesNotContain(events, e => e is StreamingResponseOutputItemAddedUpdate);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // G-05
@@ -593,16 +586,16 @@ public class OutputConverterTests
             new AgentResponseUpdate { Contents = [new FunctionCallContent("call_2", "func_b", new Dictionary<string, object?> { ["b"] = 2 })] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Each lone FCC surfaces as its own function_call wire item (HITL request shape).
-        Assert.Equal(2, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.Equal(2, events.OfType<ResponseFunctionCallArgumentsDoneEvent>().Count());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(2, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.Equal(2, events.OfType<StreamingResponseFunctionCallArgumentsDoneUpdate>().Count());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // H-02
@@ -612,14 +605,14 @@ public class OutputConverterTests
         var (stream, _) = CreateTestStream();
         var update = new AgentResponseUpdate { Contents = [new TextReasoningContent(null)] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
         Assert.True(events.Count >= 5, $"Expected at least 5 events, got {events.Count}");
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // H-03
@@ -633,13 +626,13 @@ public class OutputConverterTests
             new AgentResponseUpdate { Contents = [new TextReasoningContent("thinking")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Equal(2, events.OfType<ResponseOutputItemAddedEvent>().Count());
+        Assert.Equal(2, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
     }
 
     // I-02
@@ -649,13 +642,13 @@ public class OutputConverterTests
         var (stream, _) = CreateTestStream();
         var update = new AgentResponseUpdate { Contents = [new ErrorContent(null!)] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Contains(events, e => e is ResponseFailedEvent);
+        Assert.Contains(events, e => e is StreamingResponseFailedUpdate);
     }
 
     // I-03
@@ -669,14 +662,14 @@ public class OutputConverterTests
             new AgentResponseUpdate { Contents = [new ErrorContent("Something broke")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
-        Assert.True(events.OfType<ResponseOutputItemDoneEvent>().Any());
-        Assert.IsType<ResponseFailedEvent>(events[^1]);
+        Assert.True(events.OfType<StreamingResponseOutputItemDoneUpdate>().Any());
+        Assert.IsType<StreamingResponseFailedUpdate>(events[^1]);
     }
 
     // I-06
@@ -690,15 +683,15 @@ public class OutputConverterTests
             new AgentResponseUpdate { Contents = [new ErrorContent("Unexpected error")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
-        Assert.True(events.OfType<ResponseOutputItemDoneEvent>().Any());
-        Assert.IsType<ResponseFailedEvent>(events[^1]);
-        Assert.DoesNotContain(events, e => e is ResponseCompletedEvent);
+        Assert.True(events.OfType<StreamingResponseOutputItemDoneUpdate>().Any());
+        Assert.IsType<StreamingResponseFailedUpdate>(events[^1]);
+        Assert.DoesNotContain(events, e => e is StreamingResponseCompletedUpdate);
     }
 
     // J-02
@@ -713,13 +706,13 @@ public class OutputConverterTests
             new AgentResponseUpdate { Contents = [new UsageContent(new UsageDetails { InputTokenCount = 20, OutputTokenCount = 10, TotalTokenCount = 30 })] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Contains(events, e => e is ResponseCompletedEvent);
+        Assert.Contains(events, e => e is StreamingResponseCompletedUpdate);
     }
 
     // J-03
@@ -732,13 +725,13 @@ public class OutputConverterTests
             Contents = [new UsageContent(new UsageDetails { InputTokenCount = 0, OutputTokenCount = 0, TotalTokenCount = 0 })]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Contains(events, e => e is ResponseCompletedEvent);
+        Assert.Contains(events, e => e is StreamingResponseCompletedUpdate);
     }
 
     // K-01
@@ -748,14 +741,14 @@ public class OutputConverterTests
         var (stream, _) = CreateTestStream();
         var update = new AgentResponseUpdate { Contents = [new DataContent("data:image/png;base64,aWNv", "image/png")] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
         Assert.Single(events);
-        Assert.IsType<ResponseCompletedEvent>(events[0]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[0]);
     }
 
     // K-02
@@ -765,14 +758,14 @@ public class OutputConverterTests
         var (stream, _) = CreateTestStream();
         var update = new AgentResponseUpdate { Contents = [new UriContent("https://example.com/file.txt", "text/plain")] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
         Assert.Single(events);
-        Assert.IsType<ResponseCompletedEvent>(events[0]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[0]);
     }
 
     // K-03
@@ -782,7 +775,7 @@ public class OutputConverterTests
         var (stream, _) = CreateTestStream();
         var update = new AgentResponseUpdate { Contents = [new FunctionResultContent("call_1", "result data")] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
@@ -790,9 +783,9 @@ public class OutputConverterTests
 
         // A FunctionResultContent always emits a function_call_output wire item; pairing
         // with a function_call (if any) is established by call_id at the wire layer.
-        Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
-        Assert.Single(events.OfType<ResponseOutputItemDoneEvent>());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
+        Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // K-04
@@ -806,7 +799,7 @@ public class OutputConverterTests
             new AgentResponseUpdate { Contents = [new FunctionResultContent("call_1", "sunny")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
@@ -815,10 +808,10 @@ public class OutputConverterTests
         // Issue #5662: function_call and function_call_output must both surface as
         // wire items so Azure's stored conversation has a paired call+output and
         // resume via previous_response_id works.
-        Assert.Equal(2, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.Equal(2, events.OfType<ResponseOutputItemDoneEvent>().Count());
-        Assert.Single(events.OfType<ResponseFunctionCallArgumentsDoneEvent>());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(2, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.Equal(2, events.OfType<StreamingResponseOutputItemDoneUpdate>().Count());
+        Assert.Single(events.OfType<StreamingResponseFunctionCallArgumentsDoneUpdate>());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     [Fact]
@@ -844,7 +837,7 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(
             ToAsync(updates),
             stream,
@@ -855,30 +848,77 @@ public class OutputConverterTests
         }
 
         // Assert
-        Assert.Single(events.OfType<ResponseMCPCallInProgressEvent>());
-        Assert.Single(events.OfType<ResponseMCPCallArgumentsDeltaEvent>());
-        Assert.Single(events.OfType<ResponseMCPCallArgumentsDoneEvent>());
-        Assert.Single(events.OfType<ResponseMCPCallCompletedEvent>());
+        Assert.Single(events.OfType<StreamingResponseMcpCallInProgressUpdate>());
+        Assert.Single(events.OfType<StreamingResponseMcpCallArgumentsDeltaUpdate>());
+        Assert.Single(events.OfType<StreamingResponseMcpCallArgumentsDoneUpdate>());
+        Assert.Single(events.OfType<StreamingResponseMcpCallCompletedUpdate>());
         Assert.DoesNotContain(
-            events.OfType<ResponseOutputItemAddedEvent>(),
-            e => e.Item is OutputItemFunctionToolCall or OutputItemFunctionToolCallOutput);
+            events.OfType<StreamingResponseOutputItemAddedUpdate>(),
+            e => e.Item is FunctionCallResponseItem or FunctionCallOutputResponseItem);
 
-        var added = Assert.IsType<OutputItemMcpToolCall>(
-            Assert.Single(events.OfType<ResponseOutputItemAddedEvent>()).Item);
-        var done = Assert.IsType<OutputItemMcpToolCall>(
-            Assert.Single(events.OfType<ResponseOutputItemDoneEvent>()).Item);
+        var added = Assert.IsType<McpToolCallItem>(
+            Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>()).Item);
+        var done = Assert.IsType<McpToolCallItem>(
+            Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>()).Item);
         Assert.Equal(added.Id, done.Id);
         Assert.Equal("agent-tools", done.ServerLabel);
-        Assert.Equal("search", done.Name);
-        Assert.Equal("{\"q\":\"weather\"}", done.Arguments);
-        Assert.Equal("sunny", done.Output);
-        Assert.Equal(MCPToolCallStatus.Completed, done.Status);
+        Assert.Equal("search", done.ToolName);
+        Assert.Equal("{\"q\":\"weather\"}", done.ToolArguments.ToString());
+        Assert.Equal("sunny", done.ToolOutput);
+        Assert.Equal(McpToolCallStatus.Completed, done.Status);
 
         var mapping = Assert.IsType<LocalMcpCallIdMap.CallEntry>(
             LocalMcpCallIdMap.ResolveEntry(stateBag, done.Id));
         Assert.Equal("call_toolbox", mapping.CallId);
         Assert.Equal("search", mapping.FunctionName);
         Assert.Equal("search", mapping.ToolName);
+    }
+
+    [Fact]
+    public async Task ConvertUpdatesToEventsAsync_FailedToolboxCall_EmitsMcpCallWithErrorPayloadAsync()
+    {
+        // Arrange
+        var (stream, _) = CreateTestStream();
+        var stateBag = new AgentSessionStateBag();
+        var localMcpFunctions = new Dictionary<string, LocalMcpExecutionContract>(StringComparer.Ordinal)
+        {
+            ["search"] = new("agent-tools", "search", RequiresApproval: false),
+        };
+        var updates = new[]
+        {
+            new AgentResponseUpdate
+            {
+                Contents = [new FunctionCallContent("call_toolbox_fail", "search")]
+            },
+            new AgentResponseUpdate
+            {
+                Contents = [new FunctionResultContent("call_toolbox_fail", null) { Exception = new InvalidOperationException("tool exploded") }]
+            },
+        };
+
+        // Act
+        var events = new List<StreamingResponseUpdate>();
+        await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(
+            ToAsync(updates),
+            stream,
+            stateBag,
+            localMcpFunctions))
+        {
+            events.Add(evt);
+        }
+
+        // Assert
+        var done = Assert.IsType<McpToolCallItem>(
+            Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>()).Item);
+        Assert.Equal(McpToolCallStatus.Failed, done.Status);
+        Assert.NotNull(done.Error);
+        using var errorDoc = System.Text.Json.JsonDocument.Parse(done.Error);
+        Assert.Equal("tool exploded", errorDoc.RootElement.GetProperty("message").GetString());
+
+        var replayed = InputConverter.ConvertOutputItemsToMessages([done], stateBag);
+        var replayedResult = Assert.IsType<FunctionResultContent>(Assert.Single(replayed[1].Contents));
+        Assert.NotNull(replayedResult.Exception);
+        Assert.Contains("tool exploded", replayedResult.Exception!.Message, StringComparison.Ordinal);
     }
 
     /// <summary>A native MCP call and its result stay paired even without a session mapping.</summary>
@@ -915,7 +955,7 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(
             ToAsync(updates),
             stream,
@@ -925,17 +965,17 @@ public class OutputConverterTests
         }
 
         // Assert
-        Assert.Single(events.OfType<ResponseMCPCallInProgressEvent>());
-        Assert.Single(events.OfType<ResponseMCPCallCompletedEvent>());
-        var done = Assert.IsType<OutputItemMcpToolCall>(
-            Assert.Single(events.OfType<ResponseOutputItemDoneEvent>()).Item);
+        Assert.Single(events.OfType<StreamingResponseMcpCallInProgressUpdate>());
+        Assert.Single(events.OfType<StreamingResponseMcpCallCompletedUpdate>());
+        var done = Assert.IsType<McpToolCallItem>(
+            Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>()).Item);
         Assert.Equal("remote-server", done.ServerLabel);
-        Assert.Equal("search", done.Name);
-        Assert.Equal("""{"q":"Ереван"}""", done.Arguments);
-        Assert.Equal("sunny", done.Output);
+        Assert.Equal("search", done.ToolName);
+        Assert.Equal("""{"q":"Ереван"}""", done.ToolArguments.ToString());
+        Assert.Equal("sunny", done.ToolOutput);
         Assert.DoesNotContain(
-            events.OfType<ResponseOutputItemAddedEvent>(),
-            e => e.Item is OutputItemFunctionToolCall or OutputItemFunctionToolCallOutput);
+            events.OfType<StreamingResponseOutputItemAddedUpdate>(),
+            e => e.Item is FunctionCallResponseItem or FunctionCallOutputResponseItem);
 
         var replayMessages = InputConverter.ConvertOutputItemsToMessages([done], stateBag);
         string replayCallId = hasSession ? "mcp_call_1" : done.Id;
@@ -993,7 +1033,7 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(
             ToAsync(updates),
             stream,
@@ -1004,16 +1044,16 @@ public class OutputConverterTests
 
         // Assert
         var doneItems = events
-            .OfType<ResponseOutputItemDoneEvent>()
-            .Select(e => Assert.IsType<OutputItemMcpToolCall>(e.Item))
+            .OfType<StreamingResponseOutputItemDoneUpdate>()
+            .Select(e => Assert.IsType<McpToolCallItem>(e.Item))
             .ToArray();
         Assert.Equal(2, doneItems.Length);
         Assert.Equal(
             [("lookup", "record 42"), ("search", "sunny")],
-            doneItems.Select(item => (item.Name, item.Output)).ToArray());
+            doneItems.Select(item => (item.ToolName, item.ToolOutput)).ToArray());
         Assert.DoesNotContain(
-            events.OfType<ResponseOutputItemAddedEvent>(),
-            e => e.Item is OutputItemFunctionToolCall or OutputItemFunctionToolCallOutput);
+            events.OfType<StreamingResponseOutputItemAddedUpdate>(),
+            e => e.Item is FunctionCallResponseItem or FunctionCallOutputResponseItem);
     }
 
     [Fact]
@@ -1080,7 +1120,7 @@ public class OutputConverterTests
         ToolApprovalIdMap.RecordDecision(stateBag, wireId, approved: true);
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(
             ToAsync([new AgentResponseUpdate
             {
@@ -1093,14 +1133,14 @@ public class OutputConverterTests
         }
 
         // Assert
-        var done = Assert.IsType<OutputItemMcpToolCall>(
-            Assert.Single(events.OfType<ResponseOutputItemDoneEvent>()).Item);
+        var done = Assert.IsType<McpToolCallItem>(
+            Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>()).Item);
         Assert.Equal("agent-tools", done.ServerLabel);
-        Assert.Equal("search", done.Name);
-        Assert.Equal("sunny", done.Output);
+        Assert.Equal("search", done.ToolName);
+        Assert.Equal("sunny", done.ToolOutput);
         Assert.DoesNotContain(
-            events.OfType<ResponseOutputItemAddedEvent>(),
-            e => e.Item is OutputItemFunctionToolCallOutput);
+            events.OfType<StreamingResponseOutputItemAddedUpdate>(),
+            e => e.Item is FunctionCallOutputResponseItem);
     }
 
     [Fact]
@@ -1168,7 +1208,7 @@ public class OutputConverterTests
         ToolApprovalIdMap.RecordDecision(stateBag, wireId, approved: false);
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(
             ToAsync([new AgentResponseUpdate
             {
@@ -1181,8 +1221,8 @@ public class OutputConverterTests
         }
 
         // Assert
-        Assert.DoesNotContain(events, e => e is ResponseOutputItemAddedEvent or ResponseOutputItemDoneEvent);
-        Assert.IsType<ResponseCompletedEvent>(Assert.Single(events));
+        Assert.DoesNotContain(events, e => e is StreamingResponseOutputItemAddedUpdate or StreamingResponseOutputItemDoneUpdate);
+        Assert.IsType<StreamingResponseCompletedUpdate>(Assert.Single(events));
     }
 
     [Theory]
@@ -1239,7 +1279,7 @@ public class OutputConverterTests
         }
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(
             ToAsync([new AgentResponseUpdate
             {
@@ -1252,11 +1292,11 @@ public class OutputConverterTests
         }
 
         // Assert
-        var done = Assert.IsType<OutputItemMcpToolCall>(
-            Assert.Single(events.OfType<ResponseOutputItemDoneEvent>()).Item);
+        var done = Assert.IsType<McpToolCallItem>(
+            Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>()).Item);
         Assert.Equal("current-server", done.ServerLabel);
-        Assert.Equal("current_search", done.Name);
-        Assert.Equal("sunny", done.Output);
+        Assert.Equal("current_search", done.ToolName);
+        Assert.Equal("sunny", done.ToolOutput);
     }
 
     // K-05: An FCC with an empty CallId is dropped without disturbing in-flight text.
@@ -1271,7 +1311,7 @@ public class OutputConverterTests
             new AgentResponseUpdate { MessageId = "msg_1", Contents = [new MeaiTextContent("world!")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
@@ -1280,9 +1320,9 @@ public class OutputConverterTests
         // The FCC is skipped (no CallId), and because we now validate CallId before
         // closing the in-flight assistant message, both text deltas land in the same
         // output item — only one message-added event is emitted.
-        Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
-        Assert.Equal(2, events.OfType<ResponseTextDeltaEvent>().Count());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
+        Assert.Equal(2, events.OfType<StreamingResponseOutputTextDeltaUpdate>().Count());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // K-06: FRC payloads are wrapped as JSON string literals on the wire so the field is
@@ -1293,20 +1333,21 @@ public class OutputConverterTests
         var (stream, _) = CreateTestStream();
         var update = new AgentResponseUpdate { Contents = [new FunctionResultContent("call_1", "sunny")] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        var added = Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
-        var output = Assert.IsType<OutputItemFunctionToolCallOutput>(added.Item);
-        // The wire payload is a JSON string literal — `"sunny"`, not the bare bytes `sunny`.
-        Assert.Equal("\"sunny\"", output.Output.ToString());
+        var added = Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
+        var output = Assert.IsType<FunctionCallOutputResponseItem>(added.Item);
+        Assert.Equal("sunny", output.FunctionOutput);
+        string wireJson = ModelReaderWriter.Write(output, ModelReaderWriterOptions.Json, OpenAIContext.Default).ToString();
+        Assert.Contains("\"output\":\"sunny\"", wireJson);
     }
 
     // K-06b: List/object FRC payloads must be JSON-stringified into a JSON string value
-    // so the OpenAI .NET client (FunctionCallOutputResponseItem.Output: string) can parse them.
+    // so the OpenAI .NET client (FunctionCallOutputResponseItem.FunctionOutput: string) can parse them.
     [Fact]
     public async Task ConvertUpdatesToEventsAsync_FunctionResultObjectPayload_EmittedAsJsonStringAsync()
     {
@@ -1314,21 +1355,15 @@ public class OutputConverterTests
         var todoList = new[] { new { id = 1, text = "Buy milk" } };
         var update = new AgentResponseUpdate { Contents = [new FunctionResultContent("call_1", todoList)] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        var added = Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
-        var output = Assert.IsType<OutputItemFunctionToolCallOutput>(added.Item);
-        // The wire payload must be a quoted JSON string containing the JSON-serialized object.
-        var raw = output.Output.ToString();
-        Assert.StartsWith("\"", raw);
-        Assert.EndsWith("\"", raw);
-        // The unwrapped value must round-trip back to the original JSON.
-        var inner = System.Text.Json.JsonSerializer.Deserialize<string>(raw);
-        Assert.Equal("[{\"id\":1,\"text\":\"Buy milk\"}]", inner);
+        var added = Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
+        var output = Assert.IsType<FunctionCallOutputResponseItem>(added.Item);
+        Assert.Equal("[{\"id\":1,\"text\":\"Buy milk\"}]", output.FunctionOutput);
     }
 
     // K-06c: A JsonElement of kind String must not be double-encoded.
@@ -1339,16 +1374,15 @@ public class OutputConverterTests
         using var doc = System.Text.Json.JsonDocument.Parse("\"sunny\"");
         var update = new AgentResponseUpdate { Contents = [new FunctionResultContent("call_1", doc.RootElement.Clone())] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        var added = Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
-        var output = Assert.IsType<OutputItemFunctionToolCallOutput>(added.Item);
-        // Must be `"sunny"`, not `"\"sunny\""`.
-        Assert.Equal("\"sunny\"", output.Output.ToString());
+        var added = Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
+        var output = Assert.IsType<FunctionCallOutputResponseItem>(added.Item);
+        Assert.Equal("sunny", output.FunctionOutput);
     }
 
     // K-06d: A JsonElement of non-string kind (e.g. array) must be JSON-stringified, not
@@ -1360,17 +1394,15 @@ public class OutputConverterTests
         using var doc = System.Text.Json.JsonDocument.Parse("[{\"id\":1}]");
         var update = new AgentResponseUpdate { Contents = [new FunctionResultContent("call_1", doc.RootElement.Clone())] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        var added = Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
-        var output = Assert.IsType<OutputItemFunctionToolCallOutput>(added.Item);
-        var raw = output.Output.ToString();
-        var inner = System.Text.Json.JsonSerializer.Deserialize<string>(raw);
-        Assert.Equal("[{\"id\":1}]", inner);
+        var added = Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
+        var output = Assert.IsType<FunctionCallOutputResponseItem>(added.Item);
+        Assert.Equal("[{\"id\":1}]", output.FunctionOutput);
     }
 
     /// <summary>An absent function result does not become the literal JSON value null on the wire.</summary>
@@ -1391,15 +1423,15 @@ public class OutputConverterTests
         var events = await CollectAsync(stream, update);
 
         // Assert
-        var output = Assert.IsType<OutputItemFunctionToolCallOutput>(Assert.Single(events.OfType<ResponseOutputItemDoneEvent>()).Item);
-        Assert.Equal(System.Text.Json.JsonSerializer.Serialize(expected), output.Output.ToString());
+        var output = Assert.IsType<FunctionCallOutputResponseItem>(Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>()).Item);
+        Assert.Equal(expected, output.FunctionOutput);
         var message = Assert.Single(InputConverter.ConvertOutputItemsToMessages([output]));
         var replayedResult = Assert.IsType<FunctionResultContent>(Assert.Single(message.Contents));
         Assert.Equal("call_inventory", replayedResult.CallId);
         Assert.Equal(expected, Assert.IsType<string>(replayedResult.Result));
     }
 
-    // K-06e: Regression — the OutputItemFunctionToolCallOutput must have a populated Id
+    // K-06e: Regression — the FunctionCallOutputResponseItem must have a populated Id
     // and a matching wire id on the added/done events. The Foundry storage layer extracts
     // a partition id from this field and throws "ID cannot be null or empty (Parameter 'id')"
     // when it is missing.
@@ -1409,17 +1441,17 @@ public class OutputConverterTests
         var (stream, _) = CreateTestStream();
         var update = new AgentResponseUpdate { Contents = [new FunctionResultContent("call_1", "sunny")] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        var added = Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
-        var done = Assert.Single(events.OfType<ResponseOutputItemDoneEvent>());
+        var added = Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
+        var done = Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>());
 
-        var addedOutput = Assert.IsType<OutputItemFunctionToolCallOutput>(added.Item);
-        var doneOutput = Assert.IsType<OutputItemFunctionToolCallOutput>(done.Item);
+        var addedOutput = Assert.IsType<FunctionCallOutputResponseItem>(added.Item);
+        var doneOutput = Assert.IsType<FunctionCallOutputResponseItem>(done.Item);
 
         Assert.False(string.IsNullOrEmpty(addedOutput.Id));
         Assert.False(string.IsNullOrEmpty(doneOutput.Id));
@@ -1435,15 +1467,15 @@ public class OutputConverterTests
         var (stream, _) = CreateTestStream();
         var update = new AgentResponseUpdate { RawRepresentation = new ExecutorInvokedEvent("executor_1", "invoked") };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Contains(events, e => e is ResponseOutputItemAddedEvent);
-        Assert.Contains(events, e => e is ResponseOutputItemDoneEvent);
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Contains(events, e => e is StreamingResponseOutputItemAddedUpdate);
+        Assert.Contains(events, e => e is StreamingResponseOutputItemDoneUpdate);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // L-02
@@ -1453,15 +1485,15 @@ public class OutputConverterTests
         var (stream, _) = CreateTestStream();
         var update = new AgentResponseUpdate { RawRepresentation = new ExecutorCompletedEvent("executor_1", null) };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Contains(events, e => e is ResponseOutputItemAddedEvent);
-        Assert.Contains(events, e => e is ResponseOutputItemDoneEvent);
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Contains(events, e => e is StreamingResponseOutputItemAddedUpdate);
+        Assert.Contains(events, e => e is StreamingResponseOutputItemDoneUpdate);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // L-03
@@ -1471,15 +1503,15 @@ public class OutputConverterTests
         var (stream, _) = CreateTestStream();
         var update = new AgentResponseUpdate { RawRepresentation = new ExecutorFailedEvent("executor_1", new InvalidOperationException("test error")) };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Contains(events, e => e is ResponseOutputItemAddedEvent);
-        Assert.Contains(events, e => e is ResponseOutputItemDoneEvent);
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Contains(events, e => e is StreamingResponseOutputItemAddedUpdate);
+        Assert.Contains(events, e => e is StreamingResponseOutputItemDoneUpdate);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // L-04
@@ -1493,13 +1525,13 @@ public class OutputConverterTests
             new AgentResponseUpdate { RawRepresentation = new ExecutorInvokedEvent("exec_1", "invoked") },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Equal(2, events.OfType<ResponseOutputItemAddedEvent>().Count());
+        Assert.Equal(2, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
     }
 
     // L-06
@@ -1514,14 +1546,14 @@ public class OutputConverterTests
             new AgentResponseUpdate { RawRepresentation = new ExecutorCompletedEvent("exec_1", null) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Equal(3, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(3, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // M-01
@@ -1536,14 +1568,14 @@ public class OutputConverterTests
             new AgentResponseUpdate { MessageId = "msg_2", Contents = [new MeaiTextContent("Here are the results")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // text(msg_1) → function_call(call_1) → text(msg_2): three output items.
-        Assert.Equal(3, events.OfType<ResponseOutputItemAddedEvent>().Count());
+        Assert.Equal(3, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
     }
 
     // M-02
@@ -1557,13 +1589,13 @@ public class OutputConverterTests
             new AgentResponseUpdate { MessageId = "msg_1", Contents = [new MeaiTextContent("The answer is 42")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Equal(2, events.OfType<ResponseOutputItemAddedEvent>().Count());
+        Assert.Equal(2, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
     }
 
     // M-03
@@ -1577,15 +1609,15 @@ public class OutputConverterTests
             new AgentResponseUpdate { Contents = [new ErrorContent("Unexpected error")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
-        Assert.IsType<ResponseFailedEvent>(events[^1]);
-        Assert.DoesNotContain(events, e => e is ResponseCompletedEvent);
-        Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
+        Assert.IsType<StreamingResponseFailedUpdate>(events[^1]);
+        Assert.DoesNotContain(events, e => e is StreamingResponseCompletedUpdate);
+        Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
     }
 
     // M-04
@@ -1600,14 +1632,14 @@ public class OutputConverterTests
             new AgentResponseUpdate { Contents = [new FunctionCallContent("call_2", "func_b", new Dictionary<string, object?> { ["b"] = 2 })] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Three output items: function_call(call_1), text(msg_1), function_call(call_2).
-        Assert.Equal(3, events.OfType<ResponseOutputItemAddedEvent>().Count());
+        Assert.Equal(3, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
     }
 
     // ===== Workflow content flow tests (W series) =====
@@ -1635,17 +1667,17 @@ public class OutputConverterTests
             new AgentResponseUpdate { RawRepresentation = new ExecutorCompletedEvent("agent_2", null) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // 2 workflow action items (invoked) + 1 text message + 2 workflow action items (completed) + 1 text message = 6 output items
-        Assert.Equal(6, events.OfType<ResponseOutputItemAddedEvent>().Count());
+        Assert.Equal(6, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
         // 2 text deltas (one per agent)
-        Assert.Equal(2, events.OfType<ResponseTextDeltaEvent>().Count());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(2, events.OfType<StreamingResponseOutputTextDeltaUpdate>().Count());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // W-02: Workflow error via ErrorContent (as produced by WorkflowSession for WorkflowErrorEvent)
@@ -1661,16 +1693,16 @@ public class OutputConverterTests
             new AgentResponseUpdate { Contents = [new ErrorContent("Workflow execution failed")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Should close the open message, then emit failed
-        Assert.True(events.OfType<ResponseOutputItemDoneEvent>().Any());
-        Assert.IsType<ResponseFailedEvent>(events[^1]);
-        Assert.DoesNotContain(events, e => e is ResponseCompletedEvent);
+        Assert.True(events.OfType<StreamingResponseOutputItemDoneUpdate>().Any());
+        Assert.IsType<StreamingResponseFailedUpdate>(events[^1]);
+        Assert.DoesNotContain(events, e => e is StreamingResponseCompletedUpdate);
     }
 
     // W-03: Function call from workflow executor (e.g. handoff agent calling transfer_to_agent)
@@ -1693,7 +1725,7 @@ public class OutputConverterTests
             new AgentResponseUpdate { RawRepresentation = new ExecutorCompletedEvent("code_expert", null) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
@@ -1701,10 +1733,10 @@ public class OutputConverterTests
 
         // Workflow actions: 4. Lone FCC: 1 (function_call wire item).
         // Text message: 1. Total output items: 6.
-        Assert.Equal(6, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.Single(events.OfType<ResponseFunctionCallArgumentsDoneEvent>());
-        Assert.Contains(events, e => e is ResponseTextDeltaEvent);
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(6, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.Single(events.OfType<StreamingResponseFunctionCallArgumentsDoneUpdate>());
+        Assert.Contains(events, e => e is StreamingResponseOutputTextDeltaUpdate);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // W-04: Informational events (superstep, workflow started) are silently skipped
@@ -1720,16 +1752,16 @@ public class OutputConverterTests
             new AgentResponseUpdate { RawRepresentation = new SuperStepCompletedEvent(1) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Only one output item (the text message), no workflow action items for informational events
-        Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
-        Assert.Contains(events, e => e is ResponseTextDeltaEvent);
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
+        Assert.Contains(events, e => e is StreamingResponseOutputTextDeltaUpdate);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // W-05: Warning events are silently skipped
@@ -1743,14 +1775,14 @@ public class OutputConverterTests
             new AgentResponseUpdate { MessageId = "msg_1", Contents = [new MeaiTextContent("Done")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // W-06: Streaming text from multiple workflow turns (same executor, different message IDs)
@@ -1769,15 +1801,15 @@ public class OutputConverterTests
             new AgentResponseUpdate { RawRepresentation = new ExecutorCompletedEvent("agent_1", null) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // 4 workflow action items + 2 text messages = 6 output items
-        Assert.Equal(6, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.Equal(2, events.OfType<ResponseTextDeltaEvent>().Count());
+        Assert.Equal(6, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.Equal(2, events.OfType<StreamingResponseOutputTextDeltaUpdate>().Count());
     }
 
     // W-07: Executor failure mid-stream with partial text
@@ -1792,17 +1824,17 @@ public class OutputConverterTests
             new AgentResponseUpdate { RawRepresentation = new ExecutorFailedEvent("agent_1", new InvalidOperationException("Agent crashed")) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Text message should be closed before the failed workflow action item
-        Assert.True(events.OfType<ResponseOutputItemDoneEvent>().Any());
+        Assert.True(events.OfType<StreamingResponseOutputItemDoneUpdate>().Any());
         // Workflow action items: invoked + failed = 2, plus text message = 3
-        Assert.Equal(3, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(3, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // W-08: Full handoff pattern — triage → function call → target agent text
@@ -1833,7 +1865,7 @@ public class OutputConverterTests
             new AgentResponseUpdate { RawRepresentation = new SuperStepCompletedEvent(2) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
@@ -1841,11 +1873,11 @@ public class OutputConverterTests
 
         // Workflow actions: 4. Lone FCC: 1 (function_call wire item).
         // Text message: 1. Total output items: 6.
-        Assert.Equal(6, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.Single(events.OfType<ResponseFunctionCallArgumentsDoneEvent>());
+        Assert.Equal(6, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.Single(events.OfType<StreamingResponseFunctionCallArgumentsDoneUpdate>());
         // Two text deltas for the two streaming chunks
-        Assert.Equal(2, events.OfType<ResponseTextDeltaEvent>().Count());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(2, events.OfType<StreamingResponseOutputTextDeltaUpdate>().Count());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // W-09: SubworkflowErrorEvent treated as informational (error content comes separately)
@@ -1859,15 +1891,15 @@ public class OutputConverterTests
             new AgentResponseUpdate { MessageId = "msg_1", Contents = [new MeaiTextContent("Recovered")] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // SubworkflowErrorEvent extends WorkflowErrorEvent which falls through to default skip
-        Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // W-10: Mixed content types from workflow — reasoning + text
@@ -1885,15 +1917,15 @@ public class OutputConverterTests
             new AgentResponseUpdate { RawRepresentation = new ExecutorCompletedEvent("thinking_agent", null) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Workflow actions: 2 (invoked + completed), reasoning: 1, text message: 1 = 4 output items
-        Assert.Equal(4, events.OfType<ResponseOutputItemAddedEvent>().Count());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(4, events.OfType<StreamingResponseOutputItemAddedUpdate>().Count());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // W-11: Usage content accumulated across workflow executors
@@ -1913,14 +1945,14 @@ public class OutputConverterTests
             new AgentResponseUpdate { RawRepresentation = new ExecutorCompletedEvent("agent_2", null) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Usage should be accumulated in the completed event
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     // W-12: Empty workflow — only lifecycle events, no content
@@ -1935,7 +1967,7 @@ public class OutputConverterTests
             new AgentResponseUpdate { RawRepresentation = new SuperStepCompletedEvent(1) },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
@@ -1943,7 +1975,7 @@ public class OutputConverterTests
 
         // Only the terminal completed event
         Assert.Single(events);
-        Assert.IsType<ResponseCompletedEvent>(events[0]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[0]);
     }
 
     // === Tool-approval (HITL) wire-format coverage ===
@@ -1960,17 +1992,17 @@ public class OutputConverterTests
 
         var update = new AgentResponseUpdate { Contents = [approval] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream, stateBag))
         {
             events.Add(evt);
         }
 
-        var added = Assert.Single(events.OfType<ResponseOutputItemAddedEvent>());
-        var item = Assert.IsType<OutputItemMcpApprovalRequest>(added.Item);
+        var added = Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>());
+        var item = Assert.IsType<McpToolCallApprovalRequestItem>(added.Item);
         Assert.Equal("agent_framework", item.ServerLabel);
-        Assert.Equal("delete_resource", item.Name);
-        Assert.Contains("\"target\":\"db\"", item.Arguments);
+        Assert.Equal("delete_resource", item.ToolName);
+        Assert.Contains("\"target\":\"db\"", item.ToolArguments.ToString());
         Assert.StartsWith("mcpr_", item.Id);
 
         // Mapping persisted to state bag.
@@ -2001,7 +2033,7 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(
             ToAsync([update]),
             stream,
@@ -2012,13 +2044,13 @@ public class OutputConverterTests
         }
 
         // Assert
-        var item = Assert.IsType<OutputItemMcpApprovalRequest>(
-            Assert.Single(events.OfType<ResponseOutputItemAddedEvent>()).Item);
+        var item = Assert.IsType<McpToolCallApprovalRequestItem>(
+            Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>()).Item);
         Assert.Equal("agent-tools", item.ServerLabel);
-        Assert.Equal("delete_resource", item.Name);
+        Assert.Equal("delete_resource", item.ToolName);
         Assert.DoesNotContain(
-            events.OfType<ResponseOutputItemAddedEvent>(),
-            e => e.Item is OutputItemMcpToolCall or OutputItemFunctionToolCall);
+            events.OfType<StreamingResponseOutputItemAddedUpdate>(),
+            e => e.Item is McpToolCallItem or FunctionCallResponseItem);
 
         var mapping = Assert.IsType<ToolApprovalIdMap.ApprovalEntry>(
             ToolApprovalIdMap.ResolveEntry(stateBag, item.Id));
@@ -2044,7 +2076,7 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(
             ToAsync([update]),
             stream,
@@ -2054,14 +2086,14 @@ public class OutputConverterTests
         }
 
         // Assert
-        var item = Assert.IsType<OutputItemMcpApprovalRequest>(
-            Assert.Single(events.OfType<ResponseOutputItemAddedEvent>()).Item);
+        var item = Assert.IsType<McpToolCallApprovalRequestItem>(
+            Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>()).Item);
         Assert.Equal("remote-server", item.ServerLabel);
-        Assert.Equal("delete_resource", item.Name);
-        Assert.Equal("""{"target":"Ереван"}""", item.Arguments);
+        Assert.Equal("delete_resource", item.ToolName);
+        Assert.Equal("""{"target":"Ереван"}""", item.ToolArguments.ToString());
 
         var messages = InputConverter.ConvertItemsToMessages(
-            [new MCPApprovalResponse(item.Id, approve: true)],
+            [new McpToolCallApprovalResponseItem(item.Id, approved: true)],
             stateBag);
         var response = Assert.IsType<ToolApprovalResponseContent>(Assert.Single(messages[0].Contents));
         var replayedCall = Assert.IsType<McpServerToolCallContent>(response.ToolCall);
@@ -2076,7 +2108,7 @@ public class OutputConverterTests
             Outputs = hasOutputs ? [new MeaiTextContent("Done"), new DataContent(ImageData, "image/png"), new UriContent(reportUri, "text/plain")] : [],
         };
         var (resultStream, _) = CreateTestStream();
-        var resultEvents = new List<ResponseStreamEvent>();
+        var resultEvents = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(
             ToAsync([new AgentResponseUpdate { Contents = [result] }]),
             resultStream,
@@ -2085,13 +2117,13 @@ public class OutputConverterTests
             resultEvents.Add(evt);
         }
 
-        var done = Assert.IsType<OutputItemMcpToolCall>(Assert.Single(resultEvents.OfType<ResponseOutputItemDoneEvent>()).Item);
-        Assert.Equal(MCPToolCallStatus.Completed, done.Status);
+        var done = Assert.IsType<McpToolCallItem>(Assert.Single(resultEvents.OfType<StreamingResponseOutputItemDoneUpdate>()).Item);
+        Assert.Equal(McpToolCallStatus.Completed, done.Status);
         Assert.Equal(item.ServerLabel, done.ServerLabel);
-        Assert.Equal(item.Name, done.Name);
-        Assert.Equal(item.Arguments, done.Arguments);
+        Assert.Equal(item.ToolName, done.ToolName);
+        Assert.Equal(item.ToolArguments.ToString(), done.ToolArguments.ToString());
         string expectedOutput = hasOutputs ? $"Done\n{ImageData}\n{reportUri}" : string.Empty;
-        Assert.Equal(expectedOutput, done.Output);
+        Assert.Equal(expectedOutput, done.ToolOutput);
         var replay = InputConverter.ConvertOutputItemsToMessages([done], stateBag);
         Assert.Collection(
             replay,
@@ -2115,20 +2147,20 @@ public class OutputConverterTests
 
         var update = new AgentResponseUpdate { Contents = [approval] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.DoesNotContain(events.OfType<ResponseOutputItemAddedEvent>(),
-            e => e.Item is OutputItemMcpApprovalRequest);
+        Assert.DoesNotContain(events.OfType<StreamingResponseOutputItemAddedUpdate>(),
+            e => e.Item is McpToolCallApprovalRequestItem);
 
-        // Defense in depth: only the terminal ResponseCompletedEvent should be emitted.
+        // Defense in depth: only the terminal StreamingResponseCompletedUpdate should be emitted.
         // No spurious output-item-added/output-item-done events should leak for the
         // unsupported tool-call shape.
         Assert.Single(events);
-        Assert.IsType<ResponseCompletedEvent>(events[0]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[0]);
     }
 
     [Fact]
@@ -2140,7 +2172,7 @@ public class OutputConverterTests
 
         var update = new AgentResponseUpdate { Contents = [response] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
@@ -2149,7 +2181,7 @@ public class OutputConverterTests
         // Approval responses are inbound-only; output side should silently drop them
         // and emit only the terminal completed event.
         Assert.Single(events);
-        Assert.IsType<ResponseCompletedEvent>(events[0]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[0]);
     }
 
     // D1: WorkflowEvent in RawRepresentation but Contents is non-empty → fall through to content path.
@@ -2164,15 +2196,15 @@ public class OutputConverterTests
             Contents = [new MeaiTextContent("payload from workflow event")],
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
         // Content path must have been taken: a text-delta event must be emitted from the payload.
-        Assert.Contains(events, e => e is ResponseTextDeltaEvent);
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Contains(events, e => e is StreamingResponseOutputTextDeltaUpdate);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     [Fact]
@@ -2185,19 +2217,19 @@ public class OutputConverterTests
             Contents = [new ErrorContent("boom")],
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
         // ErrorContent should drive a failed event rather than being swallowed by the workflow branch.
-        Assert.Contains(events, e => e is ResponseFailedEvent);
+        Assert.Contains(events, e => e is StreamingResponseFailedUpdate);
     }
 
     #region url_citation annotation coverage
 
-    /// <summary>A <see cref="MeaiTextContent"/> with a url_citation annotation emits a <see cref="ResponseOutputTextAnnotationAddedEvent"/>.</summary>
+    /// <summary>A <see cref="MeaiTextContent"/> with a url_citation annotation emits a <see cref="StreamingResponseOutputTextAnnotationAddedUpdate"/>.</summary>
     [Fact]
     public async Task ConvertUpdatesToEventsAsync_TextWithUrlCitationAnnotation_EmitsAnnotationEventAsync()
     {
@@ -2211,19 +2243,19 @@ public class OutputConverterTests
         var textContent = new MeaiTextContent("Hello") { Annotations = [annotation] };
         var update = new AgentResponseUpdate { MessageId = "msg_1", Contents = [textContent] };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        var annotationEvent = Assert.Single(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
-        var urlCitation = Assert.IsType<UrlCitationBody>(annotationEvent.Annotation);
-        Assert.Equal(new Uri("https://example.com/doc"), urlCitation.Url);
+        var annotationEvent = Assert.Single(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
+        var urlCitation = Assert.IsType<UriCitationMessageAnnotation>(annotationEvent.Annotation);
+        Assert.Equal(new Uri("https://example.com/doc"), urlCitation.Uri);
         Assert.Equal("Example Document", urlCitation.Title);
-        Assert.Equal(0L, urlCitation.StartIndex);
-        Assert.Equal(5L, urlCitation.EndIndex);
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Equal(0, urlCitation.StartIndex);
+        Assert.Equal(5, urlCitation.EndIndex);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     /// <summary>An annotation-only update following text for the same message emits a url_citation event.</summary>
@@ -2253,28 +2285,30 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        var annotationEvent = Assert.Single(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
-        var urlCitation = Assert.IsType<UrlCitationBody>(annotationEvent.Annotation);
-        Assert.Equal(new Uri("https://example.com/doc"), urlCitation.Url);
+        var annotationEvent = Assert.Single(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
+        var urlCitation = Assert.IsType<UriCitationMessageAnnotation>(annotationEvent.Annotation);
+        Assert.Equal(new Uri("https://example.com/doc"), urlCitation.Uri);
         Assert.Equal("Example Document", urlCitation.Title);
-        Assert.Equal(0L, urlCitation.StartIndex);
-        Assert.Equal(5L, urlCitation.EndIndex);
+        Assert.Equal(0, urlCitation.StartIndex);
+        Assert.Equal(5, urlCitation.EndIndex);
 
-        var contentPartDone = Assert.Single(events.OfType<ResponseContentPartDoneEvent>());
-        var donePart = Assert.IsType<OutputContentOutputTextContent>(contentPartDone.Part);
-        Assert.IsType<UrlCitationBody>(Assert.Single(donePart.Annotations));
+        var contentPartDone = Assert.Single(events.OfType<StreamingResponseContentPartDoneUpdate>());
+        var donePart = contentPartDone.Part;
+        Assert.Equal(ResponseContentPartKind.OutputText, donePart.Kind);
+        Assert.IsType<UriCitationMessageAnnotation>(Assert.Single(donePart.OutputTextAnnotations));
 
-        var outputItemDone = Assert.Single(events.OfType<ResponseOutputItemDoneEvent>());
-        var doneMessage = Assert.IsType<OutputItemMessage>(outputItemDone.Item);
-        var doneText = Assert.IsType<MessageContentOutputTextContent>(Assert.Single(doneMessage.Content));
-        Assert.IsType<UrlCitationBody>(Assert.Single(doneText.Annotations));
+        var outputItemDone = Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>());
+        var doneMessage = Assert.IsAssignableFrom<MessageResponseItem>(outputItemDone.Item);
+        var doneText = Assert.Single(doneMessage.Content);
+        Assert.Equal(ResponseContentPartKind.OutputText, doneText.Kind);
+        Assert.IsType<UriCitationMessageAnnotation>(Assert.Single(doneText.OutputTextAnnotations));
     }
 
     /// <summary>The same citation attached to text and a later annotation-only update is emitted once.</summary>
@@ -2304,14 +2338,14 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        Assert.Single(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
+        Assert.Single(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
     }
 
     /// <summary>An annotation-only update for a different message is not attached to the open message.</summary>
@@ -2341,14 +2375,14 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        Assert.Empty(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
+        Assert.Empty(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
     }
 
     /// <summary>An annotation-only update without a message ID is not attached to the open message.</summary>
@@ -2377,14 +2411,14 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        Assert.Empty(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
+        Assert.Empty(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
     }
 
     /// <summary>Generic updates without message IDs can attach annotations to the only open message.</summary>
@@ -2412,14 +2446,14 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        Assert.Single(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
+        Assert.Single(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
     }
 
     /// <summary>OpenAI item IDs recover correlation when flattened message IDs are absent.</summary>
@@ -2434,7 +2468,7 @@ public class OutputConverterTests
             Title = "Example Document",
             AnnotatedRegions = [new TextSpanAnnotatedRegion { StartIndex = 0, EndIndex = 5 }]
         };
-        var completedMessage = OpenAIResponseItem.CreateAssistantMessageItem("Hello");
+        var completedMessage = ResponseItem.CreateAssistantMessageItem("Hello");
         completedMessage.Id = "msg_raw";
         var updates = new[]
         {
@@ -2443,7 +2477,7 @@ public class OutputConverterTests
                 Contents = [new MeaiTextContent("Hello")],
                 RawRepresentation = new ChatResponseUpdate
                 {
-                    RawRepresentation = new OpenAIStreamingResponseOutputTextDeltaUpdate
+                    RawRepresentation = new StreamingResponseOutputTextDeltaUpdate
                     {
                         ItemId = "msg_raw"
                     }
@@ -2454,7 +2488,7 @@ public class OutputConverterTests
                 Contents = [new AIContent { Annotations = [annotation] }],
                 RawRepresentation = new ChatResponseUpdate
                 {
-                    RawRepresentation = new OpenAIStreamingResponseOutputItemDoneUpdate
+                    RawRepresentation = new StreamingResponseOutputItemDoneUpdate
                     {
                         Item = completedMessage
                     }
@@ -2463,14 +2497,14 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        Assert.Single(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
+        Assert.Single(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
     }
 
     /// <summary>The OpenAI annotation event item ID correlates annotation content when the flattened ID is absent.</summary>
@@ -2497,7 +2531,7 @@ public class OutputConverterTests
                 Contents = [new AIContent { Annotations = [annotation] }],
                 RawRepresentation = new ChatResponseUpdate
                 {
-                    RawRepresentation = new OpenAIStreamingResponseOutputTextAnnotationAddedUpdate
+                    RawRepresentation = new StreamingResponseOutputTextAnnotationAddedUpdate
                     {
                         ItemId = "msg_raw"
                     }
@@ -2506,14 +2540,14 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        Assert.Single(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
+        Assert.Single(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
     }
 
     /// <summary>An annotation on non-text content is not attached to the open text message.</summary>
@@ -2549,14 +2583,14 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        Assert.Empty(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
+        Assert.Empty(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
     }
 
     /// <summary>An annotation-only update without an open text message does not create a message.</summary>
@@ -2578,7 +2612,7 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync([update]), stream))
         {
             events.Add(evt);
@@ -2586,7 +2620,7 @@ public class OutputConverterTests
 
         // Assert
         Assert.Single(events);
-        Assert.IsType<ResponseCompletedEvent>(events[0]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[0]);
     }
 
     /// <summary>An annotation-only file citation is emitted with its file metadata.</summary>
@@ -2616,15 +2650,15 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        var annotationEvent = Assert.Single(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
-        var fileCitation = Assert.IsType<FileCitationBody>(annotationEvent.Annotation);
+        var annotationEvent = Assert.Single(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
+        var fileCitation = Assert.IsType<FileCitationMessageAnnotation>(annotationEvent.Annotation);
         Assert.Equal("file_123", fileCitation.FileId);
         Assert.Equal(2L, fileCitation.Index);
         Assert.Equal("report.pdf", fileCitation.Filename);
@@ -2656,15 +2690,15 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        var annotationEvent = Assert.Single(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
-        var filePath = Assert.IsType<FilePath>(annotationEvent.Annotation);
+        var annotationEvent = Assert.Single(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
+        var filePath = Assert.IsType<FilePathMessageAnnotation>(annotationEvent.Annotation);
         Assert.Equal("file_123", filePath.FileId);
         Assert.Equal(3L, filePath.Index);
     }
@@ -2702,15 +2736,15 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        var annotationEvent = Assert.Single(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
-        var containerCitation = Assert.IsType<ContainerFileCitationBody>(annotationEvent.Annotation);
+        var annotationEvent = Assert.Single(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
+        var containerCitation = Assert.IsType<ContainerFileCitationMessageAnnotation>(annotationEvent.Annotation);
         Assert.Equal("container_123", containerCitation.ContainerId);
         Assert.Equal("file_123", containerCitation.FileId);
         Assert.Equal(4L, containerCitation.StartIndex);
@@ -2744,20 +2778,20 @@ public class OutputConverterTests
 
         // Assert
         Assert.Collection(
-            events.OfType<ResponseOutputTextAnnotationAddedEvent>().Select(e => e.Annotation),
-            annotation => Assert.Equal(2L, Assert.IsType<FileCitationBody>(annotation).Index),
-            annotation => Assert.Equal("container_123", Assert.IsType<ContainerFileCitationBody>(annotation).ContainerId),
-            annotation => Assert.Equal(3L, Assert.IsType<FilePath>(annotation).Index),
-            annotation => Assert.Equal(7L, Assert.IsType<FileCitationBody>(annotation).Index),
+            events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>().Select(e => e.Annotation),
+            annotation => Assert.Equal(2L, Assert.IsType<FileCitationMessageAnnotation>(annotation).Index),
+            annotation => Assert.Equal("container_123", Assert.IsType<ContainerFileCitationMessageAnnotation>(annotation).ContainerId),
+            annotation => Assert.Equal(3L, Assert.IsType<FilePathMessageAnnotation>(annotation).Index),
+            annotation => Assert.Equal(7L, Assert.IsType<FileCitationMessageAnnotation>(annotation).Index),
             annotation =>
             {
-                var filePath = Assert.IsType<FilePath>(annotation);
+                var filePath = Assert.IsType<FilePathMessageAnnotation>(annotation);
                 Assert.Equal(FileId, filePath.FileId);
                 Assert.Equal(6L, filePath.Index);
             },
             annotation =>
             {
-                var filePath = Assert.IsType<FilePath>(annotation);
+                var filePath = Assert.IsType<FilePathMessageAnnotation>(annotation);
                 Assert.Equal("file_456", filePath.FileId);
                 Assert.Equal(3L, filePath.Index);
             });
@@ -2788,9 +2822,9 @@ public class OutputConverterTests
         var events = await CollectAsync(stream, text, first, second);
 
         // Assert
-        var citations = events.OfType<ResponseOutputTextAnnotationAddedEvent>().Select(e => Assert.IsType<ContainerFileCitationBody>(e.Annotation));
+        var citations = events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>().Select(e => Assert.IsType<ContainerFileCitationMessageAnnotation>(e.Annotation));
         Assert.Equal(
-            [("container_123", "file_123", 4L, 9L, "report.pdf"), (containerId, fileId, start, end, filename)],
+            [("container_123", "file_123", 4, 9, "report.pdf"), (containerId, fileId, start, end, filename)],
             citations.Select(c => (c.ContainerId, c.FileId, c.StartIndex, c.EndIndex, c.Filename)));
 
         static AgentResponseUpdate Update(string container, string file, int firstIndex, int lastIndex, string name) => new()
@@ -2817,25 +2851,27 @@ public class OutputConverterTests
             Contents = [new MeaiTextContent("Hello") { Annotations = [annotation] }]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
         // content_part.done must serialize the annotation, not an empty array.
-        var contentPartDone = Assert.Single(events.OfType<ResponseContentPartDoneEvent>());
-        var donePart = Assert.IsType<OutputContentOutputTextContent>(contentPartDone.Part);
-        var donePartCitation = Assert.IsType<UrlCitationBody>(Assert.Single(donePart.Annotations));
-        Assert.Equal(new Uri("https://example.com/doc"), donePartCitation.Url);
+        var contentPartDone = Assert.Single(events.OfType<StreamingResponseContentPartDoneUpdate>());
+        var donePart = contentPartDone.Part;
+        Assert.Equal(ResponseContentPartKind.OutputText, donePart.Kind);
+        var donePartCitation = Assert.IsType<UriCitationMessageAnnotation>(Assert.Single(donePart.OutputTextAnnotations));
+        Assert.Equal(new Uri("https://example.com/doc"), donePartCitation.Uri);
         Assert.Equal("Example Document", donePartCitation.Title);
 
         // output_item.done message content must also carry the annotation.
-        var outputItemDone = Assert.Single(events.OfType<ResponseOutputItemDoneEvent>());
-        var doneMessage = Assert.IsType<OutputItemMessage>(outputItemDone.Item);
-        var doneText = Assert.IsType<MessageContentOutputTextContent>(Assert.Single(doneMessage.Content));
-        var doneTextCitation = Assert.IsType<UrlCitationBody>(Assert.Single(doneText.Annotations));
-        Assert.Equal(new Uri("https://example.com/doc"), doneTextCitation.Url);
+        var outputItemDone = Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>());
+        var doneMessage = Assert.IsAssignableFrom<MessageResponseItem>(outputItemDone.Item);
+        var doneText = Assert.Single(doneMessage.Content);
+        Assert.Equal(ResponseContentPartKind.OutputText, doneText.Kind);
+        var doneTextCitation = Assert.IsType<UriCitationMessageAnnotation>(Assert.Single(doneText.OutputTextAnnotations));
+        Assert.Equal(new Uri("https://example.com/doc"), doneTextCitation.Uri);
         Assert.Equal("Example Document", doneTextCitation.Title);
     }
 
@@ -2856,18 +2892,18 @@ public class OutputConverterTests
             Contents = [new MeaiTextContent("text with citation") { Annotations = [annotation] }]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        var lastDeltaIdx = events.FindLastIndex(e => e is ResponseTextDeltaEvent);
-        var annotationIdx = events.FindIndex(e => e is ResponseOutputTextAnnotationAddedEvent);
-        var messageDoneIdx = events.FindIndex(e => e is ResponseOutputItemDoneEvent);
+        var lastDeltaIdx = events.FindLastIndex(e => e is StreamingResponseOutputTextDeltaUpdate);
+        var annotationIdx = events.FindIndex(e => e is StreamingResponseOutputTextAnnotationAddedUpdate);
+        var messageDoneIdx = events.FindIndex(e => e is StreamingResponseOutputItemDoneUpdate);
 
-        Assert.True(annotationIdx >= 0, "Expected ResponseOutputTextAnnotationAddedEvent");
-        Assert.True(messageDoneIdx >= 0, "Expected ResponseOutputItemDoneEvent");
+        Assert.True(annotationIdx >= 0, "Expected StreamingResponseOutputTextAnnotationAddedUpdate");
+        Assert.True(messageDoneIdx >= 0, "Expected StreamingResponseOutputItemDoneUpdate");
         Assert.True(lastDeltaIdx < annotationIdx, "Annotation must come after last text delta");
         Assert.True(annotationIdx < messageDoneIdx, "Annotation must come before output_item.done");
     }
@@ -2895,19 +2931,19 @@ public class OutputConverterTests
             Contents = [new MeaiTextContent("text") { Annotations = [ann1, ann2] }]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        var annotationEvents = events.OfType<ResponseOutputTextAnnotationAddedEvent>().ToList();
+        var annotationEvents = events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>().ToList();
         Assert.Equal(2, annotationEvents.Count);
-        var first = Assert.IsType<UrlCitationBody>(annotationEvents[0].Annotation);
+        var first = Assert.IsType<UriCitationMessageAnnotation>(annotationEvents[0].Annotation);
         Assert.Equal("A", first.Title);
-        var second = Assert.IsType<UrlCitationBody>(annotationEvents[1].Annotation);
+        var second = Assert.IsType<UriCitationMessageAnnotation>(annotationEvents[1].Annotation);
         Assert.Equal("B", second.Title);
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     /// <summary>Annotations on a <see cref="MeaiTextContent"/> across multiple streaming updates are all accumulated.</summary>
@@ -2933,15 +2969,15 @@ public class OutputConverterTests
             new AgentResponseUpdate { MessageId = "msg_1", Contents = [new MeaiTextContent(" world") { Annotations = [ann2] }] },
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
-        var annotationEvents = events.OfType<ResponseOutputTextAnnotationAddedEvent>().ToList();
+        var annotationEvents = events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>().ToList();
         Assert.Equal(2, annotationEvents.Count);
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     [Theory]
@@ -2968,30 +3004,31 @@ public class OutputConverterTests
         { MessageId = "msg_1" });
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(response.ToAgentResponseUpdates()), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        var citations = events.OfType<ResponseOutputTextAnnotationAddedEvent>()
-            .Select(evt => Assert.IsType<UrlCitationBody>(evt.Annotation)).ToList();
+        var citations = events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>()
+            .Select(evt => Assert.IsType<UriCitationMessageAnnotation>(evt.Annotation)).ToList();
         Assert.Equal(4, citations.Count);
-        var donePart = Assert.IsType<OutputContentOutputTextContent>(Assert.Single(events.OfType<ResponseContentPartDoneEvent>()).Part);
+        var donePart = Assert.Single(events.OfType<StreamingResponseContentPartDoneUpdate>()).Part;
+        Assert.Equal(ResponseContentPartKind.OutputText, donePart.Kind);
         Assert.Equal(prefix + "Hello worldHello world", donePart.Text);
-        Assert.Equal(4, donePart.Annotations.Count);
+        Assert.Equal(4, donePart.OutputTextAnnotations.Count);
         for (int i = 0; i < citations.Count; i++)
         {
             int expectedStart = prefix.Length + (i / 2 * text.Text.Length) + (i % 2 * 6);
             Assert.Equal(expectedStart, citations[i].StartIndex);
             Assert.Equal(expectedStart + 5, citations[i].EndIndex);
             Assert.Equal(i % 2 == 0 ? "Hello" : "world",
-                donePart.Text.Substring((int)citations[i].StartIndex, (int)(citations[i].EndIndex - citations[i].StartIndex)));
+                donePart.Text.Substring(citations[i].StartIndex, citations[i].EndIndex - citations[i].StartIndex));
         }
 
-        var doneMessage = Assert.IsType<OutputItemMessage>(Assert.Single(events.OfType<ResponseOutputItemDoneEvent>()).Item);
-        Assert.Equal(4, Assert.IsType<MessageContentOutputTextContent>(Assert.Single(doneMessage.Content)).Annotations.Count);
+        var doneMessage = Assert.IsAssignableFrom<MessageResponseItem>(Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>()).Item);
+        Assert.Equal(4, Assert.Single(doneMessage.Content).OutputTextAnnotations.Count);
         Assert.Equal(0, Assert.IsType<TextSpanAnnotatedRegion>(annotation.AnnotatedRegions![0]).StartIndex);
         Assert.Equal(6, Assert.IsType<TextSpanAnnotatedRegion>(annotation.AnnotatedRegions[1]).StartIndex);
     }
@@ -3023,14 +3060,14 @@ public class OutputConverterTests
         }
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        var citation = Assert.IsType<UrlCitationBody>(Assert.Single(events.OfType<ResponseOutputTextAnnotationAddedEvent>()).Annotation);
+        var citation = Assert.IsType<UriCitationMessageAnnotation>(Assert.Single(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>()).Annotation);
         Assert.Equal(6, citation.StartIndex);
         Assert.Equal(11, citation.EndIndex);
     }
@@ -3047,7 +3084,7 @@ public class OutputConverterTests
             Url = new Uri("https://example.com/doc"),
             AnnotatedRegions = [new TextSpanAnnotatedRegion { StartIndex = 6, EndIndex = 11 }]
         };
-        var rawUpdate = new OpenAIStreamingResponseOutputTextDeltaUpdate
+        var rawUpdate = new StreamingResponseOutputTextDeltaUpdate
         {
             ItemId = "msg_1",
             Delta = "Hello world",
@@ -3062,14 +3099,14 @@ public class OutputConverterTests
         };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
         // Assert
-        var citation = Assert.IsType<UrlCitationBody>(Assert.Single(events.OfType<ResponseOutputTextAnnotationAddedEvent>()).Annotation);
+        var citation = Assert.IsType<UriCitationMessageAnnotation>(Assert.Single(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>()).Annotation);
         Assert.Equal(6, citation.StartIndex);
         Assert.Equal(11, citation.EndIndex);
     }
@@ -3091,14 +3128,14 @@ public class OutputConverterTests
             Contents = [new MeaiTextContent("text") { Annotations = [annotation] }]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Empty(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Empty(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     /// <summary>A <see cref="CitationAnnotation"/> without a <see cref="TextSpanAnnotatedRegion"/> is skipped.</summary>
@@ -3118,14 +3155,14 @@ public class OutputConverterTests
             Contents = [new MeaiTextContent("text") { Annotations = [annotation] }]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Empty(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Empty(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     /// <summary>A non-<see cref="CitationAnnotation"/> in Annotations is silently skipped.</summary>
@@ -3140,14 +3177,14 @@ public class OutputConverterTests
             Contents = [new MeaiTextContent("text") { Annotations = [rawAnnotation] }]
         };
 
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(new[] { update }), stream))
         {
             events.Add(evt);
         }
 
-        Assert.Empty(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.Empty(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
     }
 
     #endregion
@@ -3173,8 +3210,8 @@ public class OutputConverterTests
         var events = await CollectAsync(stream, update);
 
         // Assert
-        var added = Assert.IsType<OutputItemComputerToolCall>(Assert.Single(events.OfType<ResponseOutputItemAddedEvent>()).Item);
-        var done = Assert.IsType<OutputItemComputerToolCall>(Assert.Single(events.OfType<ResponseOutputItemDoneEvent>()).Item);
+        var added = Assert.IsAssignableFrom<ComputerCallResponseItem>(Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>()).Item);
+        var done = Assert.IsAssignableFrom<ComputerCallResponseItem>(Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>()).Item);
 
         // AgentServer requires its own item id format and does not stamp one on EmitAdded, so the builder id is used
         // while the model's call_id is kept for the caller to answer with.
@@ -3182,14 +3219,36 @@ public class OutputConverterTests
         Assert.StartsWith("cu_", done.Id, StringComparison.Ordinal);
         Assert.NotEqual(ModelComputerCallId, done.Id);
         Assert.Equal("call_cu_1", done.CallId);
-        Assert.Equal(2, done.Actions.Count);
         Assert.Null(done.Action);
-        Assert.Equal(ItemComputerToolCallStatus.Completed, done.Status);
+        Assert.Equal(ComputerCallStatus.Completed, done.Status);
 
-        string json = ModelReaderWriter.Write(done, ModelReaderWriterOptions.Json).ToString();
+        string json = ModelReaderWriter.Write(done, ModelReaderWriterOptions.Json, OpenAIContext.Default).ToString();
         Assert.Contains("\"actions\":[{\"type\":\"click\"", json);
         Assert.DoesNotContain("\"action\":", json);
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
+    }
+
+    [Fact]
+    public async Task ConvertUpdatesToEventsAsync_GaComputerCallWithAgentReference_PreservesAutoStampsAsync()
+    {
+        // Arrange
+        var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
+        var request = new CreateResponseOptions { Model = "test-model" };
+        request.AgentReference = new Azure.AI.Extensions.OpenAI.AgentReference("ga-computer-agent");
+        var stream = new ResponseEventStream(mockContext.Object, request);
+        var update = new AgentResponseUpdate { Contents = [ModelComputerCall(GaComputerCallJson)] };
+
+        // Act
+        var events = await CollectAsync(stream, update);
+
+        // Assert
+        var done = Assert.IsAssignableFrom<ComputerCallResponseItem>(Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>()).Item);
+        using var doc = System.Text.Json.JsonDocument.Parse(
+            ModelReaderWriter.Write(done, ModelReaderWriterOptions.Json, OpenAIContext.Default).ToString());
+        Assert.Equal("resp_" + new string('0', 46), doc.RootElement.GetProperty("response_id").GetString());
+        Assert.Equal("ga-computer-agent", doc.RootElement.GetProperty("agent_reference").GetProperty("name").GetString());
+        Assert.False(doc.RootElement.TryGetProperty("action", out _));
+        Assert.True(doc.RootElement.TryGetProperty("actions", out _));
     }
 
     [Fact]
@@ -3212,11 +3271,12 @@ public class OutputConverterTests
         var events = await CollectAsync(stream, update);
 
         // Assert
-        var done = Assert.IsType<OutputItemComputerToolCall>(Assert.Single(events.OfType<ResponseOutputItemDoneEvent>()).Item);
+        var done = Assert.IsType<ComputerCallResponseItem>(Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>()).Item);
         Assert.Equal("call_preview_1", done.CallId);
         Assert.NotNull(done.Action);
-        Assert.Empty(done.Actions);
-        Assert.Contains("\"action\":{\"type\":\"click\"", ModelReaderWriter.Write(done, ModelReaderWriterOptions.Json).ToString());
+        string doneJson = ModelReaderWriter.Write(done, ModelReaderWriterOptions.Json, OpenAIContext.Default).ToString();
+        Assert.Contains("\"action\":{\"type\":\"click\"", doneJson);
+        Assert.DoesNotContain("\"actions\"", doneJson);
     }
 
     [Fact]
@@ -3234,8 +3294,8 @@ public class OutputConverterTests
         var events = await CollectAsync(stream, updates);
 
         // Assert: the message is completed before the computer call starts.
-        int messageDone = events.FindIndex(e => e is ResponseOutputItemDoneEvent { Item: OutputItemMessage });
-        int computerAdded = events.FindIndex(e => e is ResponseOutputItemAddedEvent { Item: OutputItemComputerToolCall });
+        int messageDone = events.FindIndex(e => e is StreamingResponseOutputItemDoneUpdate { Item: MessageResponseItem });
+        int computerAdded = events.FindIndex(e => e is StreamingResponseOutputItemAddedUpdate { Item: ComputerCallResponseItem });
         Assert.True(messageDone >= 0, "The open message was not closed.");
         Assert.True(computerAdded > messageDone, "The computer call must start after the open message is closed.");
     }
@@ -3245,7 +3305,7 @@ public class OutputConverterTests
     {
         // Arrange: an agent that runs the actions itself yields the output alongside the call.
         var (stream, _) = CreateTestStream();
-        var output = Assert.IsType<OpenAIComputerCallOutputResponseItem>(ReadOpenAIItem(
+        var output = Assert.IsType<ComputerCallOutputResponseItem>(ReadOpenAIItem(
             "{\"type\":\"computer_call_output\",\"call_id\":\"call_cu_1\"," +
             "\"output\":{\"type\":\"computer_screenshot\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\",\"detail\":\"original\"}}"));
         var update = new AgentResponseUpdate { Contents = [new ToolResultContent("call_cu_1") { RawRepresentation = output }] };
@@ -3254,13 +3314,15 @@ public class OutputConverterTests
         var events = await CollectAsync(stream, update);
 
         // Assert
-        var added = Assert.IsType<OutputItemComputerToolCallOutput>(Assert.Single(events.OfType<ResponseOutputItemAddedEvent>()).Item);
-        var done = Assert.IsType<OutputItemComputerToolCallOutput>(Assert.Single(events.OfType<ResponseOutputItemDoneEvent>()).Item);
+        var added = Assert.IsType<ComputerCallOutputResponseItem>(Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>()).Item);
+        var done = Assert.IsType<ComputerCallOutputResponseItem>(Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>()).Item);
         Assert.Equal(added.Id, done.Id);
         Assert.False(string.IsNullOrEmpty(done.Id));
         Assert.Equal("call_cu_1", done.CallId);
-        Assert.Equal("data:image/png;base64,iVBORw0KGgo=", done.Output.ImageUrl?.ToString());
-        Assert.Contains("\"detail\":\"original\"", ModelReaderWriter.Write(done, ModelReaderWriterOptions.Json).ToString());
+        string doneJson = ModelReaderWriter.Write(done, ModelReaderWriterOptions.Json, OpenAIContext.Default).ToString();
+        Assert.Contains("\"type\":\"computer_screenshot\"", doneJson);
+        Assert.Contains("\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"", doneJson);
+        Assert.Contains("\"detail\":\"original\"", doneJson);
     }
 
     [Fact]
@@ -3276,7 +3338,7 @@ public class OutputConverterTests
 
         // Assert: same rule as function calls, a call without an id cannot be answered.
         Assert.Single(events);
-        Assert.IsType<ResponseCompletedEvent>(events[0]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[0]);
     }
 
     [Fact]
@@ -3291,22 +3353,22 @@ public class OutputConverterTests
 
         // Assert: only computer calls are mapped; other hosted tool calls keep being skipped.
         Assert.Single(events);
-        Assert.IsType<ResponseCompletedEvent>(events[0]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[0]);
     }
 
     private static ToolCallContent ModelComputerCall(string json)
     {
         // Mirrors what the MEAI OpenAI Responses client yields for a streamed computer_call.
-        var item = Assert.IsType<OpenAIComputerCallResponseItem>(ReadOpenAIItem(json));
+        var item = Assert.IsType<ComputerCallResponseItem>(ReadOpenAIItem(json));
         return new ToolCallContent(item.CallId) { RawRepresentation = item };
     }
 
-    private static OpenAIResponseItem ReadOpenAIItem(string json) =>
-        ModelReaderWriter.Read<OpenAIResponseItem>(BinaryData.FromString(json), ModelReaderWriterOptions.Json)!;
+    private static ResponseItem ReadOpenAIItem(string json) =>
+        ModelReaderWriter.Read<ResponseItem>(BinaryData.FromString(json), ModelReaderWriterOptions.Json)!;
 
-    private static async Task<List<ResponseStreamEvent>> CollectAsync(ResponseEventStream stream, params AgentResponseUpdate[] updates)
+    private static async Task<List<StreamingResponseUpdate>> CollectAsync(ResponseEventStream stream, params AgentResponseUpdate[] updates)
     {
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream))
         {
             events.Add(evt);
