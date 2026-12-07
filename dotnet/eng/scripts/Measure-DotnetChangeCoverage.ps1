@@ -18,6 +18,10 @@ function Write-CoverageSummary([string]$Message) {
     }
 }
 
+function Get-ProjectPath([string]$Path) {
+    return $Path -replace '^(dotnet/src/[^/]+)/.*$', '$1'
+}
+
 $root = git -C $PSScriptRoot rev-parse --show-toplevel
 $base = git -C $root merge-base -- $BaseRef HEAD
 $diffArgs = @('-C', $root, 'diff', '--find-renames', '--no-ext-diff', '--no-textconv', '--no-color')
@@ -82,8 +86,15 @@ foreach ($record in $coverage.SelectNodes('/coverage/packages/package/classes/cl
     }
 }
 
+# A file absent from an instrumented project has no executable lines, e.g. only auto-properties.
+# Treat it as missing only when its whole project is absent from the report.
+$reportedProjects = [System.Collections.Generic.HashSet[string]]::new(
+    [string[]]@($files.Keys | ForEach-Object { Get-ProjectPath $_ }), [StringComparer]::Ordinal)
+
 $globalLines = $globalCovered = $changedLines = $changedCovered = 0
-$missing = @($changed.Keys | Where-Object { -not $files.ContainsKey($_) } | Sort-Object)
+$missing = @($changed.Keys | Where-Object {
+    -not $files.ContainsKey($_) -and -not $reportedProjects.Contains((Get-ProjectPath $_))
+} | Sort-Object)
 foreach ($path in $files.Keys) {
     foreach ($line in $files[$path].GetEnumerator()) {
         $globalLines++
