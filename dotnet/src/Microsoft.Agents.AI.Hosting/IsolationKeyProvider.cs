@@ -10,8 +10,7 @@ namespace Microsoft.Agents.AI.Hosting;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The <c>Agent</c> prefix identifies the hosting API domain; it does not mean that agent instances
-/// themselves are isolated. The returned key scopes agent-owned resources, such as sessions and A2A
+/// The returned key scopes agent-owned resources, such as sessions and A2A
 /// tasks, to a logical partition (e.g., user ID, tenant ID, or composite key). Other agent resources,
 /// such as memory or retrieval data, can use the same key when they require the same isolation boundary.
 /// Derived classes implement the key resolution logic appropriate to their hosting environment.
@@ -29,7 +28,7 @@ namespace Microsoft.Agents.AI.Hosting;
 /// storage based on their configuration.
 /// </para>
 /// </remarks>
-public abstract class AgentIsolationKeyProvider
+public abstract class IsolationKeyProvider
 {
     /// <summary>
     /// Asynchronously retrieves the isolation key for agent-owned resources in the current request or execution context.

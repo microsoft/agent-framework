@@ -344,6 +344,7 @@ class InvokeMcpToolActionExecutor(DeclarativeActionExecutor):
             arguments=original_request.arguments,
             headers=self._evaluate_headers(state, self._action_def.get("headers")),
             connection_name=getattr(original_request, "connection_name", None),
+            approved=True,
         )
         if invocation.headers or original_request.header_names:
             binding = getattr(original_request, "header_binding", None)

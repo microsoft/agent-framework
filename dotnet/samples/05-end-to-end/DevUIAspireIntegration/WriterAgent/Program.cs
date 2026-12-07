@@ -7,18 +7,18 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
 
-builder.AddAzureChatCompletionsClient(connectionName: "foundry",
+builder.AddAzureOpenAIClient(connectionName: "foundry",
     configureSettings: settings =>
         {
             // WARNING: DefaultAzureCredential is convenient for development but requires careful consideration in production.
             // In production, consider using a specific credential (e.g., ManagedIdentityCredential) to avoid
             // latency issues, unintended credential probing, and potential security risks from fallback mechanisms.
-            settings.TokenCredential = new DefaultAzureCredential();
+            settings.Credential = new DefaultAzureCredential();
             settings.EnableSensitiveTelemetryData = builder.Environment.IsDevelopment();
         })
     .AddChatClient("gpt41");
 
-builder.AddAIAgent("writer", "You write short stories (300 words or less) about the specified topic.");
+builder.AddChatClientAgent("writer", "You write short stories (300 words or less) about the specified topic.");
 
 // Register services for OpenAI responses and conversations
 builder.Services.AddOpenAIResponses();

@@ -117,7 +117,7 @@ public class IsolationKeyScopedAgentSessionStoreFactoryTests
         // Arrange
         var keyProvider = new TestAgentIsolationKeyProvider("alice");
         var serviceCollection = new ServiceCollection();
-        serviceCollection.AddSingleton<AgentIsolationKeyProvider>(keyProvider);
+        serviceCollection.AddSingleton<IsolationKeyProvider>(keyProvider);
         serviceCollection.AddAIAgent("agent", (_, _) => new TestEchoAgent(name: "agent"))
             .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
         using ServiceProvider services = serviceCollection.BuildServiceProvider();
@@ -150,12 +150,12 @@ public class IsolationKeyScopedAgentSessionStoreFactoryTests
             IsolationKeyScopedAgentSessionStoreFactory.Create(services, "strict").CreateStore(inner, isolationKey: null));
     }
 
-    private static ServiceProvider CreateServices(AgentIsolationKeyProvider keyProvider)
+    private static ServiceProvider CreateServices(IsolationKeyProvider keyProvider)
         => new ServiceCollection()
             .AddSingleton(keyProvider)
             .BuildServiceProvider();
 
-    private sealed class TestAgentIsolationKeyProvider(string? key) : AgentIsolationKeyProvider
+    private sealed class TestAgentIsolationKeyProvider(string? key) : IsolationKeyProvider
     {
         public int CallCount { get; private set; }
 

@@ -169,6 +169,76 @@ public class WorkflowHostingExtensionsTests
         Assert.Null(recovery);
     }
 
+    /// <summary>Recovery without an explicit ID requires a saved checkpoint and reuses it when present.</summary>
+    [Fact]
+    public async Task CheckpointRecovery_UsesTheCurrentCheckpointWhenNoIdIsGivenAsync()
+    {
+        // Arrange
+        AIAgent agent = BuildWorkflowAgent(executionEnvironment: null);
+        AgentSession session = await agent.CreateSessionAsync();
+        var recovery = session.GetService<WorkflowSessionCheckpointRecovery>();
+        Assert.NotNull(recovery);
+
+        // Act
+        bool preparedWithoutCheckpoint = recovery.TryPrepare(null);
+        bool preparedWithId = recovery.TryPrepare("saved-checkpoint");
+        var selectedCheckpoint = recovery.CurrentCheckpoint;
+        bool preparedWithCurrentCheckpoint = recovery.TryPrepare(null);
+
+        // Assert
+        Assert.False(preparedWithoutCheckpoint);
+        Assert.True(preparedWithId);
+        Assert.NotNull(selectedCheckpoint);
+        Assert.Equal("saved-checkpoint", selectedCheckpoint.CheckpointId);
+        Assert.True(preparedWithCurrentCheckpoint);
+        Assert.Same(selectedCheckpoint, recovery.CurrentCheckpoint);
+    }
+
+    /// <summary>A session with embedded checkpoints cannot silently resume against a different checkpoint store.</summary>
+    [Fact]
+    public async Task DeserializeSession_RejectsSwitchingFromEmbeddedToExternalCheckpointsAsync()
+    {
+        // Arrange
+        AIAgent original = BuildWorkflowAgent(executionEnvironment: null);
+        AgentSession session = await original.CreateSessionAsync();
+        var saved = await original.SerializeSessionAsync(session);
+        AIAgent redirected = original.WithCheckpointing(CheckpointManager.CreateInMemory());
+
+        // Act
+        var error = await Assert.ThrowsAsync<ArgumentException>(async () => await redirected.DeserializeSessionAsync(saved));
+
+        // Assert
+        Assert.Equal("executionEnvironment", error.ParamName);
+        Assert.Contains("saved with an externalized checkpoint manager", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Restoring a session managed by an external store preserves its checkpoint reference.</summary>
+    [Fact]
+    public async Task DeserializeSession_PreservesExternalCheckpointReferenceAsync()
+    {
+        // Arrange
+        var environment = InProcessExecution.Lockstep.WithCheckpointing(CheckpointManager.CreateInMemory());
+        AIAgent agent = BuildWorkflowAgent(environment);
+        AgentSession session = await agent.CreateSessionAsync();
+        var originalRecovery = session.GetService<WorkflowSessionCheckpointRecovery>();
+        Assert.NotNull(originalRecovery);
+        Assert.True(originalRecovery.TryPrepare("stored-checkpoint"));
+        var originalCheckpoint = originalRecovery.CurrentCheckpoint;
+        Assert.NotNull(originalCheckpoint);
+        var saved = await agent.SerializeSessionAsync(session);
+
+        // Act
+        var restored = await agent.DeserializeSessionAsync(saved);
+
+        // Assert
+        var restoredRecovery = restored.GetService<WorkflowSessionCheckpointRecovery>();
+        Assert.NotNull(restoredRecovery);
+        var restoredCheckpoint = restoredRecovery.CurrentCheckpoint;
+        Assert.NotNull(restoredCheckpoint);
+        Assert.Equal(originalCheckpoint.SessionId, restoredCheckpoint.SessionId);
+        Assert.Equal("stored-checkpoint", restoredCheckpoint.CheckpointId);
+    }
+
     [Fact]
     public void GetService_WorkflowAgentBehindAWrapper_IsStillFound()
     {

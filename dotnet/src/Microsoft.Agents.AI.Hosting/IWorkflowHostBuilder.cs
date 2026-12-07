@@ -1,13 +1,16 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Shared.DiagnosticIds;
 
 namespace Microsoft.Agents.AI.Hosting;
 
 /// <summary>
-/// Represents a builder for configuring workflows within a hosting environment.
+/// Represents a builder for a workflow registered in a hosting environment.
 /// </summary>
-public interface IHostedWorkflowBuilder
+[Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
+public interface IWorkflowHostBuilder
 {
     /// <summary>
     /// Gets the name of the workflow being configured.

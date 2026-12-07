@@ -719,6 +719,61 @@ public sealed class DeclarativeWorkflowTest(ITestOutputHelper output) : Workflow
         this.AssertMessage("Received notebook");
     }
 
+    /// <summary>Routes a declarative function call to the caller and resumes the workflow with its result.</summary>
+    [Fact]
+    public async Task FunctionToolResumesWithCapturedResultAsync()
+    {
+        // Arrange
+        using StringReader reader = new("""
+            kind: Workflow
+            trigger:
+              kind: OnConversationStart
+              id: inventory_workflow
+              actions:
+                - kind: InvokeFunctionTool
+                  id: lookup_stock
+                  functionName: lookup_stock
+                  conversationId: =System.ConversationId
+                  arguments:
+                    item: notebook
+                  output:
+                    autoSend: false
+                    result: Local.Availability
+                - kind: SendActivity
+                  id: report_availability
+                  activity: "Availability: {Local.Availability}"
+            """);
+        Workflow workflow = DeclarativeWorkflowBuilder.Build<string>(reader, new(new MockAgentProvider().Object));
+
+        // Act
+        await using StreamingRun run = await InProcessExecution.RunStreamingAsync(workflow, "start");
+        await foreach (WorkflowEvent workflowEvent in run.WatchStreamAsync(blockOnPendingRequest: false))
+        {
+            this.WorkflowEvents.Add(workflowEvent);
+        }
+
+        var request = Assert.Single(this.WorkflowEvents.OfType<RequestInfoEvent>());
+        var input = Assert.IsType<ExternalInputRequest>(request.Request.Data.As<ExternalInputRequest>());
+        var call = Assert.IsType<FunctionCallContent>(Assert.Single(Assert.Single(input.AgentResponse.Messages).Contents));
+        Assert.Equal("lookup_stock", call.Name);
+        Assert.NotNull(call.Arguments);
+        Assert.Equal("notebook", call.Arguments["item"].NormalizePortableValue());
+        Assert.Empty(this.WorkflowEvents.OfType<MessageActivityEvent>());
+
+        var result = new ChatMessage(ChatRole.Tool, [new FunctionResultContent(call.CallId, "in stock")]);
+        await run.SendResponseAsync(request.Request.CreateResponse(new ExternalInputResponse(result)));
+        await foreach (WorkflowEvent workflowEvent in run.WatchStreamAsync(blockOnPendingRequest: false))
+        {
+            this.WorkflowEvents.Add(workflowEvent);
+        }
+
+        // Assert
+        Assert.DoesNotContain(this.WorkflowEvents, evt => evt is WorkflowErrorEvent or ExecutorFailedEvent);
+        Assert.Single(this.WorkflowEvents.OfType<RequestInfoEvent>());
+        this.AssertExecuted("report_availability");
+        this.AssertMessage("Availability: in stock");
+    }
+
     [Theory]
     [InlineData(typeof(ActivateExternalTrigger.Builder))]
     [InlineData(typeof(AdaptiveCardPrompt.Builder))]

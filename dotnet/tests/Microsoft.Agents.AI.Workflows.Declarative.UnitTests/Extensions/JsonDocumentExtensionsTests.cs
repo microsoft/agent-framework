@@ -10,6 +10,94 @@ namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.Extensions;
 
 public sealed class JsonDocumentExtensionsTests
 {
+    /// <summary>An empty nested table is retained as a list, not confused with an absent value.</summary>
+    [Fact]
+    public void ParseRecord_PreservesAnExplicitlyEmptyNestedTable()
+    {
+        // Arrange
+        using var document = JsonDocument.Parse("""{"items":[],"label":"inventory"}""");
+        var schema = VariableType.Record([("items", VariableType.ListType), ("label", typeof(string))]);
+
+        // Act
+        var record = document.ParseRecord(schema);
+
+        // Assert
+        Assert.Empty(Assert.IsType<List<object?>>(record["items"]));
+        Assert.Equal("inventory", record["label"]);
+    }
+
+    /// <summary>A parsed response retains nested primitive lists and the explicit null field in a record.</summary>
+    [Fact]
+    public void ParseJsonValue_PreservesNestedListsAndExplicitNull()
+    {
+        // Arrange
+        const string Json = """{"measurements":[[1,2],[],[3]],"notes":null}""";
+        using var document = JsonDocument.Parse(Json);
+
+        // Act
+        var result = document.ParseJsonValue(Json);
+
+        // Assert
+        var record = Assert.IsType<Dictionary<string, object?>>(result);
+        Assert.Null(record["notes"]);
+        Assert.Collection(Assert.IsType<List<object?>>(record["measurements"]),
+            row => Assert.Equal(new object?[] { 1m, 2m }, Assert.IsType<List<object?>>(row)),
+            row => Assert.Empty(Assert.IsType<List<object?>>(row)),
+            row => Assert.Equal(3m, Assert.Single(Assert.IsType<List<object?>>(row))));
+    }
+
+    /// <summary>Without a declared schema, a nested object retains its own names and native scalar values.</summary>
+    [Fact]
+    public void ParseRecord_PreservesNestedObjectWithoutSchema()
+    {
+        // Arrange
+        using var document = JsonDocument.Parse("""{"item":{"sku":"P-20","count":4,"note":null}}""");
+
+        // Act
+        var record = document.ParseRecord(VariableType.RecordType);
+
+        // Assert
+        var item = Assert.IsType<Dictionary<string, object?>>(record["item"]);
+        Assert.Equal("P-20", Assert.IsType<string>(item["sku"]));
+        Assert.Equal(4, Assert.IsType<int>(item["count"]));
+        Assert.Null(item["note"]);
+    }
+
+    /// <summary>Typed arrays accept compatible null entries even when all entries are null.</summary>
+    [Fact]
+    public void ParseList_AllNullEntriesRequireADeclaredElementType()
+    {
+        // Arrange
+        using var document = JsonDocument.Parse("[null,null]");
+
+        // Act
+        var declared = document.ParseList(typeof(string[]));
+        var exception = Assert.Throws<DeclarativeActionException>(() => document.ParseList(VariableType.ListType));
+
+        // Assert
+        Assert.Collection(declared, Assert.Null, Assert.Null);
+        Assert.Contains("Unable to determine element type", exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Invalid input values are reported with the name of the workflow field that failed conversion.</summary>
+    [Theory]
+    [InlineData("""{"scheduled":"not-a-date"}""", "scheduled", typeof(DateTime))]
+    [InlineData("""{"quantity":null}""", "quantity", typeof(int))]
+    [InlineData("""{"items":[{"name":"pen"},42]}""", "items", typeof(object[]))]
+    public void ParseRecord_ReportsInvalidTypedField(string json, string field, Type fieldType)
+    {
+        // Arrange
+        using var document = JsonDocument.Parse(json);
+        VariableType valueType = fieldType == typeof(object[]) ? VariableType.ListType : fieldType;
+        var schema = VariableType.Record([(field, valueType)]);
+
+        // Act
+        var exception = Assert.Throws<DeclarativeActionException>(() => document.ParseRecord(schema));
+
+        // Assert
+        Assert.Contains($"for property '{field}'", exception.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ParseRecord_Object_PrimitiveFields_Succeeds()
     {

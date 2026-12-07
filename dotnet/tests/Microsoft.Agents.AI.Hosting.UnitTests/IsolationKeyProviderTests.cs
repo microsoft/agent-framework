@@ -6,9 +6,9 @@ using System.Threading.Tasks;
 namespace Microsoft.Agents.AI.Hosting.UnitTests;
 
 /// <summary>
-/// Unit tests for <see cref="AgentIsolationKeyProvider"/> and its contract.
+/// Unit tests for <see cref="IsolationKeyProvider"/> and its contract.
 /// </summary>
-public class AgentIsolationKeyProviderTests
+public class IsolationKeyProviderTests
 {
     /// <summary>
     /// Verify that a concrete provider can return a non-null isolation key.
@@ -18,7 +18,7 @@ public class AgentIsolationKeyProviderTests
     {
         // Arrange
         const string ExpectedKey = "test-key";
-        var provider = new TestAgentIsolationKeyProvider(ExpectedKey);
+        var provider = new TestIsolationKeyProvider(ExpectedKey);
 
         // Act
         string? result = await provider.GetIsolationKeyAsync();
@@ -34,7 +34,7 @@ public class AgentIsolationKeyProviderTests
     public async Task GetIsolationKeyAsyncReturnsNullWhenNoKeyAvailableAsync()
     {
         // Arrange
-        var provider = new TestAgentIsolationKeyProvider(null);
+        var provider = new TestIsolationKeyProvider(null);
 
         // Act
         string? result = await provider.GetIsolationKeyAsync();
@@ -50,7 +50,7 @@ public class AgentIsolationKeyProviderTests
     public async Task GetIsolationKeyAsyncPassesCancellationTokenAsync()
     {
         // Arrange
-        var provider = new TestCancellableAgentIsolationKeyProvider();
+        var provider = new TestCancellableIsolationKeyProvider();
         using var cts = new CancellationTokenSource();
         cts.Cancel();
 
@@ -62,13 +62,13 @@ public class AgentIsolationKeyProviderTests
     #region Test Implementations
 
     /// <summary>
-    /// Test implementation of <see cref="AgentIsolationKeyProvider"/> for testing purposes.
+    /// Test implementation of <see cref="IsolationKeyProvider"/> for testing purposes.
     /// </summary>
-    private sealed class TestAgentIsolationKeyProvider : AgentIsolationKeyProvider
+    private sealed class TestIsolationKeyProvider : IsolationKeyProvider
     {
         private readonly string? _key;
 
-        public TestAgentIsolationKeyProvider(string? key)
+        public TestIsolationKeyProvider(string? key)
         {
             this._key = key;
         }
@@ -82,7 +82,7 @@ public class AgentIsolationKeyProviderTests
     /// <summary>
     /// Test implementation that respects cancellation tokens.
     /// </summary>
-    private sealed class TestCancellableAgentIsolationKeyProvider : AgentIsolationKeyProvider
+    private sealed class TestCancellableIsolationKeyProvider : IsolationKeyProvider
     {
         public override async ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default)
         {

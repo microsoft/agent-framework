@@ -13,6 +13,7 @@ using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Copilot;
@@ -125,6 +126,30 @@ public sealed class MicrosoftCopilotAgentTests
         Assert.Equal("weather", typedSession.StateBag.GetValue<string>("topic"));
         typedSession.StateBag.SetValue("topic", "calendar");
         Assert.Equal("weather", session.StateBag.GetValue<string>("topic"));
+    }
+
+    /// <summary>Custom persistence options are honored for both saving and restoring a local Copilot session.</summary>
+    [Fact]
+    public async Task SerializeAndDeserializeSessionAsync_RespectsCustomJsonOptionsAsync()
+    {
+        // Arrange
+        await using CopilotClient client = CreateCopilotClient();
+        await using var agent = new MicrosoftCopilotAgent(client, tools: null);
+        var options = new JsonSerializerOptions(MicrosoftCopilotJsonUtilities.DefaultOptions)
+        {
+            DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+            PropertyNameCaseInsensitive = true,
+        };
+        var session = await agent.CreateSessionAsync();
+        using var stored = JsonDocument.Parse("""{"SESSIONID":"saved-conversation"}""");
+
+        // Act
+        var serialized = await agent.SerializeSessionAsync(session, options);
+        var restored = await agent.DeserializeSessionAsync(stored.RootElement, options);
+
+        // Assert
+        Assert.Equal(JsonValueKind.Null, serialized.GetProperty("sessionId").ValueKind);
+        Assert.Equal("saved-conversation", Assert.IsType<MicrosoftCopilotAgentSession>(restored).SessionId);
     }
 
     [Fact]
@@ -583,6 +608,32 @@ public sealed class MicrosoftCopilotAgentTests
         // result.Text should be empty because content was already delivered via delta events.
         Assert.Empty(result.Text);
         Assert.DoesNotContain(result.Contents, c => c is TextContent);
+    }
+
+    /// <summary>A sparse SDK delta contributes no text but retains the event metadata that is available.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConvertToAgentResponseUpdate_SparseAssistantDeltaKeepsAvailableMetadataAsync(bool includeMessageId)
+    {
+        // Arrange
+        await using CopilotClient client = CreateCopilotClient();
+        await using var agent = new MicrosoftCopilotAgent(client, id: "agent", tools: null);
+        const string MessageId = "pending-message";
+        var delta = new AssistantMessageDeltaEvent
+        {
+            Data = includeMessageId ? new AssistantMessageDeltaData { MessageId = MessageId, DeltaContent = null! } : null!,
+            Timestamp = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero),
+        };
+
+        // Act
+        var update = agent.ConvertToAgentResponseUpdate(delta);
+
+        // Assert
+        Assert.Empty(update.Text);
+        Assert.Equal(includeMessageId ? MessageId : null, update.MessageId);
+        Assert.Equal(delta.Timestamp, update.CreatedAt);
+        Assert.Same(delta, Assert.IsType<TextContent>(Assert.Single(update.Contents)).RawRepresentation);
     }
 
     [Fact]

@@ -19,6 +19,61 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI.UnitTests;
 /// </summary>
 public sealed class OpenAIResponsesSerializationTests : ConformanceTestBase
 {
+    /// <summary>Responses usage preserves provider token details and defaults unreported counts to zero.</summary>
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData(7, null)]
+    [InlineData(null, 3)]
+    [InlineData(7, 3)]
+    public void ToResponseUsage_MapsCachedAndReasoningTokens(int? cached, int? reasoning)
+    {
+        // Arrange
+        UsageDetails usage = new() { InputTokenCount = 20, OutputTokenCount = 8, TotalTokenCount = 28, AdditionalCounts = new() };
+        if (cached is int cachedCount)
+        {
+            usage.AdditionalCounts["InputTokenDetails.CachedTokenCount"] = cachedCount;
+        }
+
+        if (reasoning is int reasoningCount)
+        {
+            usage.AdditionalCounts["OutputTokenDetails.ReasoningTokenCount"] = reasoningCount;
+        }
+
+        // Act
+        var result = ResponsesAgentResponseExtensions.ToResponseUsage(usage);
+
+        // Assert
+        Assert.Equal(20, result.InputTokens);
+        Assert.Equal(8, result.OutputTokens);
+        Assert.Equal(28, result.TotalTokens);
+        Assert.Equal(cached ?? 0, result.InputTokensDetails.CachedTokens);
+        Assert.Equal(reasoning ?? 0, result.OutputTokensDetails.ReasoningTokens);
+    }
+
+    /// <summary>A completed tool item keeps the call ID and distinguishes missing output from a tool error.</summary>
+    [Theory]
+    [InlineData(false, null, "(null)")]
+    [InlineData(false, "forecast", "forecast")]
+    [InlineData(true, "partial forecast", "InvalidOperationException(\"Service offline\")")]
+    public void ToFunctionToolCallOutputItemResource_PreservesResultOrDiagnostic(bool failed, string? result, string expected)
+    {
+        // Arrange
+        FunctionResultContent content = new("call_forecast", result);
+        if (failed)
+        {
+            content.Exception = new InvalidOperationException("Service offline");
+        }
+
+        // Act
+        var item = ResponsesAgentResponseExtensions.ToFunctionToolCallOutputItemResource(content, "item_forecast");
+
+        // Assert
+        Assert.Equal("item_forecast", item.Id);
+        Assert.Equal("call_forecast", item.CallId);
+        Assert.Equal(FunctionToolCallOutputItemResourceStatus.Completed, item.Status);
+        Assert.Equal(expected, item.Output);
+    }
+
     /// <summary>Verifies request reasoning reserves its own output item without replacing the assistant message.</summary>
     [Theory]
     [InlineData(true)]
@@ -66,6 +121,7 @@ public sealed class OpenAIResponsesSerializationTests : ConformanceTestBase
     [InlineData("flac", "audio/flac", "flac")]
     [InlineData("pcm16", "audio/pcm", "pcm16")]
     [InlineData("mp3", "audio/mpeg", "mp3")]
+    [InlineData("unrecognized", "audio/*", "mp3")]
     public void AudioItem_ConvertsToAgentContentAndBack(string inputFormat, string mediaType, string outputFormat)
     {
         // Arrange
@@ -83,11 +139,81 @@ public sealed class OpenAIResponsesSerializationTests : ConformanceTestBase
         Assert.Equal($"data:{mediaType};base64,AQI=", output.Data);
     }
 
+    /// <summary>Inline images and files retain their bytes and original Responses wire metadata.</summary>
+    [Theory]
+    [InlineData(true, "image/png")]
+    [InlineData(false, "application/pdf")]
+    public void InlineAttachment_RoundTripPreservesBytesAndWireMetadata(bool isImage, string mediaType)
+    {
+        // Arrange
+        string uri = $"data:{mediaType};base64,AQI=";
+        ItemContent attachment = isImage
+            ? new ItemContentInputImage { ImageUrl = uri, Detail = "high" }
+            : new ItemContentInputFile { FileData = uri, Filename = "notes.pdf" };
+
+        // Act
+        var content = Assert.IsType<DataContent>(ItemContentConverter.ToAIContent(attachment));
+        var restored = ItemContentConverter.ToItemContent(content);
+
+        // Assert
+        Assert.Equal(new byte[] { 1, 2 }, content.Data.ToArray());
+        if (isImage)
+        {
+            Assert.NotNull(content.AdditionalProperties);
+            Assert.Equal("high", content.AdditionalProperties["detail"]);
+            var image = Assert.IsType<ItemContentInputImage>(restored);
+            Assert.Equal(uri, image.ImageUrl);
+            Assert.Equal("high", image.Detail);
+        }
+        else
+        {
+            var file = Assert.IsType<ItemContentInputFile>(restored);
+            Assert.Equal(uri, file.FileData);
+            Assert.Equal("notes.pdf", file.Filename);
+        }
+    }
+
     #region Request Serialization Tests
+
+    /// <summary>Unknown item kinds are ignored for forward compatibility in both wire directions.</summary>
+    [Theory]
+    [InlineData("""{"type":"future_item","id":"msg_future"}""")]
+    [InlineData("""{"type":null,"id":"msg_future"}""")]
+    public void Items_Deserialize_IgnoresUnrecognizedDiscriminator(string json)
+    {
+        // Arrange
+        var context = OpenAIHostingJsonContext.Default;
+
+        // Act
+        var param = JsonSerializer.Deserialize(json, context.ItemParam);
+        var resource = JsonSerializer.Deserialize(json, context.ItemResource);
+
+        // Assert
+        Assert.Null(param);
+        Assert.Null(resource);
+    }
+
+    /// <summary>Items without a discriminator report which wire model could not be read.</summary>
+    [Fact]
+    public void Items_Deserialize_RejectsMissingDiscriminator()
+    {
+        // Arrange
+        const string Json = """{"id":"msg_missing_type"}""";
+        var context = OpenAIHostingJsonContext.Default;
+
+        // Act
+        var paramError = Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(Json, context.ItemParam));
+        var resourceError = Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(Json, context.ItemResource));
+
+        // Assert
+        Assert.Contains("ItemParam must have a 'type' property", paramError.Message, StringComparison.Ordinal);
+        Assert.Contains("ItemResource must have a 'type' property", resourceError.Message, StringComparison.Ordinal);
+    }
 
     /// <summary>Conversation references accept both request shapes and keep metadata on the canonical object shape.</summary>
     [Theory]
     [InlineData("\"conv_archive\"", """{"id":"conv_archive"}""")]
+    [InlineData("""{"id":"conv_archive","metadata":null}""", """{"id":"conv_archive"}""")]
     [InlineData("""{"id":"conv_archive","metadata":{"topic":"notes","team":"support"}}""", """{"id":"conv_archive","metadata":{"topic":"notes","team":"support"}}""")]
     public void ConversationReference_RoundTripUsesObjectShape(string conversation, string expectedConversation)
     {

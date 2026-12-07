@@ -30,18 +30,17 @@ namespace Microsoft.Agents.AI.Hosting.AGUI.AspNetCore;
 public static class AGUIEndpointRouteBuilderExtensions
 {
     /// <summary>
-    /// Maps an AG-UI agent endpoint using an agent registered in dependency injection via <see cref="IHostedAgentBuilder"/>.
+    /// Maps an AG-UI agent endpoint using an agent registered in dependency injection via <see cref="IAgentHostBuilder"/>.
     /// </summary>
     /// <param name="endpoints">The endpoint route builder.</param>
-    /// <param name="agentBuilder">The hosted agent builder that identifies the agent registration.</param>
+    /// <param name="agentBuilder">The agent host builder that identifies the agent registration.</param>
     /// <param name="pattern">The URL pattern for the endpoint.</param>
     /// <returns>An <see cref="IEndpointConventionBuilder"/> for the mapped endpoint.</returns>
     /// <remarks>
     /// <para>
-    /// Singleton registrations are resolved once when the endpoint is mapped. Scoped and transient registrations are
-    /// resolved for each request as described in <see cref="MapAGUIServer(IEndpointRouteBuilder, string, string)"/>.
-    /// In both cases, the session store is resolved for each request and persisted sessions are partitioned by the
-    /// registration name.
+    /// The agent and its session store are resolved for each request as described in
+    /// <see cref="MapAGUIServer(IEndpointRouteBuilder, string, string)"/>, so the registered lifetime of the agent is
+    /// honored. Persisted sessions are partitioned by the registration name.
     /// </para>
     /// <para>
     /// See <see cref="MapAGUIServer(IEndpointRouteBuilder, string, AIAgent)"/> for authentication,
@@ -50,20 +49,13 @@ public static class AGUIEndpointRouteBuilderExtensions
     /// </remarks>
     public static IEndpointConventionBuilder MapAGUIServer(
         this IEndpointRouteBuilder endpoints,
-        IHostedAgentBuilder agentBuilder,
+        IAgentHostBuilder agentBuilder,
         [StringSyntax("route")] string pattern)
     {
         ArgumentNullException.ThrowIfNull(endpoints);
         ArgumentNullException.ThrowIfNull(agentBuilder);
 
-        if (agentBuilder.Lifetime != ServiceLifetime.Singleton)
-        {
-            return endpoints.MapAGUIServer(agentBuilder.Name, pattern);
-        }
-
-        string agentName = agentBuilder.Name;
-        var agent = endpoints.ServiceProvider.GetRequiredKeyedService<AIAgent>(agentName);
-        return MapAGUIServerCore(endpoints, pattern, _ => (agent, agentName));
+        return endpoints.MapAGUIServer(agentBuilder.Name, pattern);
     }
 
     /// <summary>
@@ -76,7 +68,7 @@ public static class AGUIEndpointRouteBuilderExtensions
     /// <remarks>
     /// <para>
     /// The keyed <see cref="AIAgent"/>, its keyed <see cref="AgentSessionStore"/>, and the
-    /// <see cref="AgentIsolationKeyProvider"/> are resolved from <see cref="HttpContext.RequestServices"/>
+    /// <see cref="IsolationKeyProvider"/> are resolved from <see cref="HttpContext.RequestServices"/>
     /// for each request, so the configured DI lifetime of the agent registration is honored.
     /// Persisted sessions are partitioned by <paramref name="agentName"/>, which remains stable across
     /// scoped or transient agent instances.
@@ -179,7 +171,7 @@ public static class AGUIEndpointRouteBuilderExtensions
     /// <para>
     /// <strong>Trust model.</strong> The AG-UI <c>RunAgentInput.ThreadId</c> arrives
     /// from the wire and is treated as a chain-resume identifier, not as an authorization
-    /// token. Multi-user hosts must register an <see cref="AgentIsolationKeyProvider"/> that
+    /// token. Multi-user hosts must register an <see cref="IsolationKeyProvider"/> that
     /// derives a stable, unique caller identity from trusted authentication, not from request
     /// fields such as <c>ThreadId</c>. For ASP.NET Core claims-based isolation, register
     /// <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c> from
