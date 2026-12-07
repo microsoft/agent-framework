@@ -263,7 +263,7 @@ internal static class ItemContentConverter
             : new FunctionCallContent(functionCall.Id, functionCall.Name, arguments);
     }
 
-    private static Dictionary<string, object?>? ToFunctionArguments(JsonElement arguments)
+    internal static Dictionary<string, object?>? ToFunctionArguments(JsonElement arguments)
     {
         if (arguments.ValueKind == JsonValueKind.Null)
         {

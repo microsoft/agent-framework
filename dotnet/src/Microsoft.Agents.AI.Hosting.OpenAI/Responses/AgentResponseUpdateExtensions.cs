@@ -159,15 +159,21 @@ internal static class AgentResponseUpdateExtensions
             }
             else if (!IsSameMessage(update, previousUpdate))
             {
-                // Finalize the current generator when moving to a new message.
-                foreach (var evt in generator?.Complete() ?? [])
+                // Finalize the current generator and advance outputIndex only when the previous
+                // message actually created an output item (for example, not when it only buffered
+                // an MCP call or carried usage-only updates).
+                if (generator is not null)
                 {
-                    OnEvent(evt);
-                    yield return evt;
+                    foreach (var evt in generator.Complete())
+                    {
+                        OnEvent(evt);
+                        yield return evt;
+                    }
+
+                    generator = null;
+                    outputIndex++;
                 }
 
-                generator = null;
-                outputIndex++;
                 previousUpdate = update;
             }
 
@@ -237,7 +243,7 @@ internal static class AgentResponseUpdateExtensions
                         FunctionCallContent => new FunctionCallEventGenerator(context.IdGenerator, seq, outputIndex, context.JsonSerializerOptions),
                         FunctionResultContent => new FunctionResultEventGenerator(context.IdGenerator, seq, outputIndex),
                         McpServerToolResultContent when pendingMcpCalls is not null => new McpCallEventGenerator(seq, outputIndex, context.JsonSerializerOptions, pendingMcpCalls),
-                        ToolApprovalRequestContent => new ToolApprovalRequestEventGenerator(context.IdGenerator, seq, outputIndex, context.JsonSerializerOptions),
+                        ToolApprovalRequestContent { ToolCall: FunctionCallContent or McpServerToolCallContent } => new ToolApprovalRequestEventGenerator(context.IdGenerator, seq, outputIndex, context.JsonSerializerOptions),
                         ToolApprovalResponseContent => new ToolApprovalResponseEventGenerator(context.IdGenerator, seq, outputIndex),
                         ErrorContent => new ErrorContentEventGenerator(context.IdGenerator, seq, outputIndex),
                         UriContent uriContent when uriContent.HasTopLevelMediaType("image") => new ImageContentEventGenerator(context.IdGenerator, seq, outputIndex),

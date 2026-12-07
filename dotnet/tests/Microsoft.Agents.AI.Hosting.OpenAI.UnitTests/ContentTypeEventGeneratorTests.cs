@@ -903,6 +903,7 @@ public sealed class ContentTypeEventGeneratorTests : ConformanceTestBase
             OpenAIHostingJsonUtilities.DefaultOptions);
         Assert.False(requestGenerator.IsSupported(new TextContent("x")));
         Assert.Throws<InvalidOperationException>(() => requestGenerator.ProcessContent(new TextContent("wrong")).ToList());
+        Assert.Empty(requestGenerator.ProcessContent(new ToolApprovalRequestContent("req-custom", new UnsupportedToolCallContent("call-custom"))));
 
         var responseGenerator = new ToolApprovalResponseEventGenerator(
             new IdGenerator(responseId: null, conversationId: null),
@@ -910,6 +911,151 @@ public sealed class ContentTypeEventGeneratorTests : ConformanceTestBase
             outputIndex: 0);
         Assert.False(responseGenerator.IsSupported(new TextContent("x")));
         Assert.Throws<InvalidOperationException>(() => responseGenerator.ProcessContent(new TextContent("wrong")).ToList());
+    }
+
+    [Fact]
+    public async Task McpCall_AcrossDistinctMessages_PreservesContiguousOutputIndexAsync()
+    {
+        // Arrange - call-only update (msg-a), result update (msg-b), text update (msg-c), unmatched call (msg-d)
+        const string AgentName = "mcp-distinct-messages-agent";
+        Mock<IChatClient> chatClient = new();
+        chatClient
+            .Setup(c => c.GetStreamingResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions?>(),
+                It.IsAny<CancellationToken>()))
+            .Returns((IEnumerable<ChatMessage> _, ChatOptions? _, CancellationToken _) =>
+                new ChatResponseUpdate[]
+                {
+                    new(ChatRole.Assistant, [new McpServerToolCallContent("mcp_cross_1", "docs_search", "microsoft_learn")])
+                    {
+                        MessageId = "msg-a"
+                    },
+                    new(ChatRole.Assistant, [new McpServerToolResultContent("mcp_cross_1") { Outputs = [new TextContent("Found docs")] }])
+                    {
+                        MessageId = "msg-b"
+                    },
+                    new(ChatRole.Assistant, [new TextContent("Here is the answer.")])
+                    {
+                        MessageId = "msg-c"
+                    },
+                    new(ChatRole.Assistant, [new McpServerToolCallContent("mcp_unmatched_d", "follow_up", "microsoft_learn")])
+                    {
+                        MessageId = "msg-d"
+                    }
+                }.ToAsyncEnumerable());
+
+        AIAgent agent = new ChatClientAgent(chatClient.Object, name: AgentName);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.AddAIAgent(AgentName, (_, _) => agent);
+        builder.AddOpenAIResponses();
+
+        await using WebApplication app = builder.Build();
+        app.MapOpenAIResponses(agent);
+        await app.StartAsync();
+        using HttpClient client = app.GetTestClient();
+
+        // Act
+        using HttpResponseMessage response = await this.SendResponsesRequestAsync(client, AgentName, StreamingRequestJson);
+        List<JsonElement> events = ParseSseEvents(await response.Content.ReadAsStringAsync());
+
+        // Assert - output_index values are contiguous 0, 1, 2 matching response.output positions
+        List<JsonElement> doneEvents = events
+            .Where(e => e.GetProperty("type").GetString() == "response.output_item.done")
+            .ToList();
+        Assert.Equal(3, doneEvents.Count);
+        Assert.Equal(0, doneEvents[0].GetProperty("output_index").GetInt32());
+        Assert.Equal("mcp_call", doneEvents[0].GetProperty("item").GetProperty("type").GetString());
+        Assert.Equal("mcp_cross_1", doneEvents[0].GetProperty("item").GetProperty("id").GetString());
+
+        Assert.Equal(1, doneEvents[1].GetProperty("output_index").GetInt32());
+        Assert.Equal("message", doneEvents[1].GetProperty("item").GetProperty("type").GetString());
+
+        Assert.Equal(2, doneEvents[2].GetProperty("output_index").GetInt32());
+        Assert.Equal("mcp_call", doneEvents[2].GetProperty("item").GetProperty("type").GetString());
+        Assert.Equal("mcp_unmatched_d", doneEvents[2].GetProperty("item").GetProperty("id").GetString());
+
+        JsonElement completedOutput = events.Last().GetProperty("response").GetProperty("output");
+        Assert.Equal(3, completedOutput.GetArrayLength());
+    }
+
+    [Fact]
+    public async Task McpCall_SeedFreshAgentSessionFromStoredConversation_OmitsHistoricalApprovalsAndPreservesMcpCallAsync()
+    {
+        // Arrange - pre-populate conversation storage with a completed approval + MCP call transcript,
+        // then run a fresh ChatClientAgent session (with default ApprovalResponseBindingChatClient).
+        const string AgentName = "mcp-fresh-session-seed-agent";
+        List<ChatMessage>? receivedMessages = null;
+        Mock<IChatClient> chatClient = new();
+        chatClient
+            .Setup(c => c.GetStreamingResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions?>(),
+                It.IsAny<CancellationToken>()))
+            .Returns((IEnumerable<ChatMessage> messages, ChatOptions? _, CancellationToken _) =>
+            {
+                receivedMessages = messages.ToList();
+                return new ChatResponse([new ChatMessage(ChatRole.Assistant, "Continued safely.")])
+                    .ToChatResponseUpdates()
+                    .ToAsyncEnumerable();
+            });
+
+        AIAgent agent = new ChatClientAgent(chatClient.Object, name: AgentName);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.AddAIAgent(AgentName, (_, _) => agent)
+            .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
+        builder.AddOpenAIResponses();
+        builder.AddOpenAIConversations();
+
+        await using WebApplication app = builder.Build();
+        app.MapOpenAIConversations();
+        app.MapOpenAIResponses(agent);
+        await app.StartAsync();
+        using HttpClient client = app.GetTestClient();
+
+        using StringContent createConvContent = new(
+            """
+            {
+              "items": [
+                { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Search Stream" }] },
+                { "type": "mcp_approval_request", "server_label": "microsoft_learn", "name": "docs_search", "arguments": "{\"query\":\"Stream\"}" },
+                { "type": "mcp_approval_response", "approval_request_id": "mcpr_1", "approve": true },
+                { "type": "mcp_call", "server_label": "microsoft_learn", "name": "docs_search", "arguments": "{\"query\":\"Stream\",\"limit\":9007199254740993}", "output": "Stream docs" },
+                { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Stream is abstract.", "annotations": [] }] }
+              ]
+            }
+            """,
+            Encoding.UTF8,
+            "application/json");
+        using HttpResponseMessage convResponse = await client.PostAsync(new Uri("/v1/conversations", UriKind.Relative), createConvContent);
+        convResponse.EnsureSuccessStatusCode();
+        using JsonDocument convDoc = JsonDocument.Parse(await convResponse.Content.ReadAsStringAsync());
+        string conversationId = convDoc.RootElement.GetProperty("id").GetString()!;
+
+        // Act - seed fresh session from conversation items
+        using StringContent followUp = new(
+            $$"""{"conversation":{{JsonSerializer.Serialize(conversationId)}},"input":"Tell me more","stream":false}""",
+            Encoding.UTF8,
+            "application/json");
+        using HttpResponseMessage response = await client.PostAsync(new Uri($"/{AgentName}/v1/responses", UriKind.Relative), followUp);
+
+        // Assert - ApprovalResponseBindingChatClient saw no orphaned approval request and kept the MCP call + result
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        Assert.NotNull(receivedMessages);
+        List<AIContent> allContents = receivedMessages!.SelectMany(m => m.Contents).ToList();
+        Assert.DoesNotContain(allContents, c => c is ToolApprovalRequestContent);
+        Assert.DoesNotContain(allContents, c => c is ToolApprovalResponseContent);
+
+        McpServerToolCallContent replayedCall = Assert.Single(allContents.OfType<McpServerToolCallContent>());
+        McpServerToolResultContent replayedResult = Assert.Single(allContents.OfType<McpServerToolResultContent>());
+        Assert.Equal("docs_search", replayedCall.Name);
+        Assert.Equal("microsoft_learn", replayedCall.ServerName);
+        Assert.Equal(9007199254740993L, Assert.IsType<JsonElement>(replayedCall.Arguments!["limit"]).GetInt64());
+        Assert.Equal("Stream docs", Assert.IsType<TextContent>(Assert.Single(replayedResult.Outputs!)).Text);
     }
 
     [Fact]
@@ -994,7 +1140,7 @@ public sealed class ContentTypeEventGeneratorTests : ConformanceTestBase
         Assert.Equal("mcp_turn1", replayedCall.CallId);
         Assert.Equal("docs_search", replayedCall.Name);
         Assert.Equal("microsoft_learn", replayedCall.ServerName);
-        Assert.Equal("Stream", replayedCall.Arguments?["query"]);
+        Assert.Equal("Stream", Assert.IsType<JsonElement>(replayedCall.Arguments!["query"]).GetString());
         Assert.Equal("mcp_turn1", replayedResult.CallId);
         Assert.Equal("Stream docs result", Assert.IsType<TextContent>(Assert.Single(replayedResult.Outputs!)).Text);
     }
@@ -1003,6 +1149,8 @@ public sealed class ContentTypeEventGeneratorTests : ConformanceTestBase
     {
         public override string ToString() => value;
     }
+
+    private sealed class UnsupportedToolCallContent(string callId) : ToolCallContent(callId);
 
     #endregion
 }
