@@ -67,22 +67,26 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from agent_framework import (
     Agent,
     AgentSession,
     ChatContext,
     ChatMiddleware,
+    ChatResponse,
+    ContextProvider,
     FileHistoryProvider,
-    MiddlewareTermination,
+    Message,
+    SessionContext,
+    SupportsAgentRun,
     UsageDetails,
     add_usage_details,
     tool,
 )
 from agent_framework.foundry import FoundryChatClient
 from agent_framework.tools import DockerShellTool
-from azure.identity import AzureCliCredential
+from azure.identity.aio import AzureCliCredential
 from dotenv import load_dotenv
 from freehand_scenario.create_scenario import create_scenario
 from pydantic import Field
@@ -128,9 +132,11 @@ How the runtime works:
 - Each turn, the runtime sends your context to the model and runs the tool calls you make.
   When you reply without calling a tool, the run ends and that reply is your final answer.
 - Your context is the JSON Lines file `{TRANSCRIPT}` in your working directory. Each line
-  is a message (role + contents). You may read, edit, shorten, or rewrite it at any time
-  with bash. The runtime loads your edited version before your next turn; the current turn
-  is appended after it. Nothing is removed from it unless you remove it.
+  is a message (role + contents). The assistant's tool-call message is saved before bash
+  runs. If you edit the transcript while a tool is running, that pending call is not added
+  back; preserve it so the tool result is not left without its call. When shortening the
+  transcript, keep unresolved tool calls and both sides of every retained call/result pair.
+  The runtime loads your edited version before the next model call.
 - Every tool result ends with a status line: turn number, context size in tokens against
   the context limit, cumulative input/output tokens, cost so far against the budget, and
   elapsed time. The run stops when the budget is used up, or before a model call whose
@@ -149,7 +155,9 @@ class Meter(ChatMiddleware):
         self.turn = 0
         self.context_tokens = 0
         self.usage = UsageDetails()
-        self.costs = dict(costs) if costs is not None else dict(DEFAULT_COSTS_PER_MILLION)
+        self.costs = (
+            dict(costs) if costs is not None else dict(DEFAULT_COSTS_PER_MILLION)
+        )
         self.costs.setdefault("default", DEFAULT_COSTS_PER_MILLION["default"])
 
     @property
@@ -170,15 +178,18 @@ class Meter(ChatMiddleware):
         cache_read = self.usage.get("cache_read_input_token_count") or 0
         reasoning = self.usage.get("reasoning_output_token_count") or 0
         billable_tokens = {
-            "input_token_count": max(0, self.input_tokens - cache_creation - cache_read),
+            "input_token_count": max(
+                0, self.input_tokens - cache_creation - cache_read
+            ),
             "output_token_count": max(0, self.output_tokens - reasoning),
             "cache_creation_input_token_count": cache_creation,
             "cache_read_input_token_count": cache_read,
             "reasoning_output_token_count": reasoning,
         }
-        return sum(count * self.costs.get(key, self.costs["default"]) for key, count in billable_tokens.items()) / (
-            1_000_000
-        )
+        return sum(
+            count * self.costs.get(key, self.costs["default"])
+            for key, count in billable_tokens.items()
+        ) / (1_000_000)
 
     def status_line(self) -> str:
         elapsed = int(time.monotonic() - self.started)
@@ -198,12 +209,25 @@ class Meter(ChatMiddleware):
         call_next: Callable[[], Awaitable[None]],
     ) -> None:
         if self.cost >= BUDGET_USD:
-            raise MiddlewareTermination("Budget used up.")
+            context.result = ChatResponse(
+                messages=[Message(role="assistant", contents=["Budget limit reached."])]
+            )
+            return
         # The exact size is only known after the call, so estimate the pending context
         # (about four characters per token) and stop before sending a call that is too large.
-        pending = str(context.options or {}) + "".join(str(message.to_dict()) for message in context.messages)
+        pending = str(context.options or {}) + "".join(
+            str(message.to_dict()) for message in context.messages
+        )
         if len(pending) // 4 > CONTEXT_LIMIT_TOKENS:
-            raise MiddlewareTermination("Context limit exceeded.")
+            context.result = ChatResponse(
+                messages=[
+                    Message(
+                        role="assistant",
+                        contents=["Context limit reached before the model call."],
+                    )
+                ]
+            )
+            return
 
         await call_next()
 
@@ -212,17 +236,39 @@ class Meter(ChatMiddleware):
         self.record_usage(usage)
 
 
+class MeterContextProvider(ContextProvider):
+    """Run the meter after local history is reconstructed for each model call."""
+
+    def __init__(self, meter: Meter) -> None:
+        super().__init__("freehand_meter")
+        self.meter = meter
+
+    async def before_run(
+        self,
+        *,
+        agent: SupportsAgentRun,
+        session: AgentSession,
+        context: SessionContext,
+        state: dict[str, Any],
+    ) -> None:
+        context.extend_middleware(self.source_id, self.meter)
+
+
 def make_bash_tool(shell: DockerShellTool, meter: Meter):  # type: ignore[no-untyped-def]
     """The only tool. The model sets the timeout; every result ends with the meter."""
 
     # Docker is the sandbox, so the model can run commands without console approval.
     @tool(approval_mode="never_require")
     async def bash(
-        command: Annotated[str, Field(description="The bash command or script to run.")],
+        command: Annotated[
+            str, Field(description="The bash command or script to run.")
+        ],
         timeout_s: Annotated[
             float | None,
             Field(
-                description=(f"Tool-call timeout in seconds. Default: {DEFAULT_TIMEOUT_S}; larger values are allowed.")
+                description=(
+                    f"Tool-call timeout in seconds. Default: {DEFAULT_TIMEOUT_S}; larger values are allowed."
+                )
             ),
         ] = None,
     ) -> str:
@@ -250,39 +296,44 @@ async def main() -> None:
         mount_readonly=False,  # the model must be able to edit its own transcript
         user=f"{os.getuid()}:{os.getgid()}",  # so the container can write the mounted folder
         timeout=DEFAULT_TIMEOUT_S,
-        unsafe_extra_run_args=["--cpus", "2"],  # a CPU limit; it does not weaken the sandbox
+        unsafe_extra_run_args=[
+            "--cpus",
+            "2",
+        ],  # a CPU limit; it does not weaken the sandbox
         max_stdout_bytes=OUTPUT_LIMIT_BYTES,
         max_stderr_bytes=OUTPUT_LIMIT_BYTES,
     )
 
-    client = FoundryChatClient(
-        project_endpoint=os.environ["FOUNDRY_PROJECT_ENDPOINT"],
-        model=os.environ["FOUNDRY_MODEL"],
-        credential=AzureCliCredential(),
-    )
-    # The default iteration cap forces the model to stop calling tools. Freehand lets the
-    # model decide when it is done, and stops on budget or context size instead.
-    client.function_invocation_configuration["max_iterations"] = 500
-
     # For one rate across all token types, pass only a default, e.g. Meter(costs={"default": 10.00}).
     meter = Meter()
-    agent = Agent(
-        client=client,
-        name="Freehand",
-        instructions=FREEHAND_PROMPT,
-        tools=[make_bash_tool(shell, meter)],
-        context_providers=[FileHistoryProvider(workspace)],
-        middleware=[meter],
-        # Reload history for every service call so edits from the previous tool call take effect.
-        require_per_service_call_history_persistence=True,
-        # store=False: the service must not keep its own copy of the conversation,
-        # otherwise the model's edits to the history file would have no effect.
-        default_options={"store": False},
-    )
-    session = AgentSession(session_id=TRANSCRIPT_SESSION_ID)
 
-    async with shell:
-        result = await agent.run(task, session=session)
+    async with shell, AzureCliCredential() as credential:
+        async with FoundryChatClient(
+            project_endpoint=os.environ["FOUNDRY_PROJECT_ENDPOINT"],
+            model=os.environ["FOUNDRY_MODEL"],
+            credential=credential,
+        ) as client:
+            # The default iteration cap forces the model to stop calling tools. Freehand lets the
+            # model decide when it is done, and stops on budget or context size instead.
+            client.function_invocation_configuration["max_iterations"] = 500
+
+            agent = Agent(
+                client=client,
+                name="Freehand",
+                instructions=FREEHAND_PROMPT,
+                tools=[make_bash_tool(shell, meter)],
+                context_providers=[
+                    FileHistoryProvider(workspace),
+                    MeterContextProvider(meter),
+                ],
+                # Reload history for every service call so edits from the previous tool call take effect.
+                require_per_service_call_history_persistence=True,
+                # store=False: the service must not keep its own copy of the conversation,
+                # otherwise the model's edits to the history file would have no effect.
+                default_options={"store": False},
+            )
+            session = AgentSession(session_id=TRANSCRIPT_SESSION_ID)
+            result = await agent.run(task, session=session)
 
     print(f"\nFreehand: {result.text}")
     print(meter.status_line())
