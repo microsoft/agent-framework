@@ -2255,23 +2255,42 @@ class TestResponsesHostServerInit:
         with pytest.raises(RuntimeError, match="Model defaults cannot supply Foundry platform identity"):
             _make_server(agent, history_source=history_source)
 
-    async def test_previous_response_requires_existing_agent_session(self) -> None:
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("path", ["stored", "unstored", "oauth"])
+    async def test_previous_response_requires_existing_agent_session(self, stream: bool, path: str) -> None:
         agent = _make_agent()
         server = _make_server(agent, session_store=SessionStore())
-        request = CreateResponse(model="m", input="hi", previous_response_id="response-missing")
-        context = ResponseContext(response_id="response-current", mode_flags=MagicMock())
+        previous_id = "caresp_" + "0" * 50
+        with patch.object(
+            server, "_ensure_agent_ready", side_effect=_make_consent_error() if path == "oauth" else None
+        ):
+            response = await _post(
+                server,
+                previous_response_id=previous_id,
+                stream=stream,
+                store=path != "unstored",
+            )
 
-        handler = server._handle_response(request, context, asyncio.Event())  # pyright: ignore[reportPrivateUsage]
-        events = [event async for event in handler]
+        _assert_failed_in_stream(
+            response, f"Cannot find an existing agent session for previous_response_id={previous_id}."
+        )
+        agent.run.assert_not_called()
+        if path != "unstored":
+            agent.create_session.assert_not_called()
 
-        failed_events = [
-            event for event in events if isinstance(event, Mapping) and event.get("type") == "response.failed"
-        ]
-        assert len(failed_events) == 1
-        failed_event = cast(Mapping[str, Any], failed_events[0])
-        response = cast(Mapping[str, Any], failed_event["response"])
-        error = cast(Mapping[str, Any], response["error"])
-        assert "Cannot find an existing agent session for previous_response_id=response-missing." in error["message"]
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_previous_response_storage_failure_remains_server_error(self, stream: bool) -> None:
+        agent = _make_agent()
+        store = SessionStore()
+        server = _make_server(agent, session_store=store)
+        with patch.object(store, "get", new=AsyncMock(side_effect=RuntimeError(_SESSION_STORAGE_ERROR_DETAIL))):
+            response = await _post(server, previous_response_id="caresp_" + "0" * 50, stream=stream)
+
+        assert response.status_code == 200
+        body = _parse_sse_events(response.text)[-1]["data"]["response"] if stream else response.json()
+        assert body["status"] == "failed"
+        assert body["error"]["code"] == "server_error"
+        assert _SESSION_STORAGE_ERROR_DETAIL not in response.text
         agent.run.assert_not_called()
         agent.create_session.assert_not_called()
 
@@ -2283,6 +2302,52 @@ class TestResponsesHostServerInit:
 
 
 class TestAgentSessionPersistence:
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("history_source", ["host_managed", "agent_managed", "inference_service"])
+    async def test_previous_response_cannot_cross_sandbox(self, stream: bool, history_source: str) -> None:
+        recording_client = _ServiceStorageRecordingClient()
+        server = _make_server(Agent(client=recording_client), history_source=history_source)
+        server.config.is_hosted = True
+        server.config.session_id = "sandbox-a"
+        headers = {"x-agent-user-id": "user-1", "x-agent-foundry-call-id": "call-1"}
+        first = await _post_json(
+            server,
+            {"input": "hello", "agent_session_id": "sandbox-a", "store": True},
+            headers=headers,
+            params={"agent_session_id": "sandbox-a"},
+        )
+        assert first.status_code == 200
+        original = first.json()
+        assert original["status"] == "completed", original
+
+        server.config.session_id = "sandbox-b"
+        for previous_id in (original["id"], "caresp_" + "0" * 50):
+            rejected = await _post_json(
+                server,
+                {
+                    "input": "continue",
+                    "agent_session_id": "sandbox-b",
+                    "previous_response_id": previous_id,
+                    "store": True,
+                    "stream": stream,
+                },
+                headers=headers,
+                params={"agent_session_id": "sandbox-b"},
+            )
+            _assert_failed_in_stream(
+                rejected, f"Cannot find an existing agent session for previous_response_id={previous_id}."
+            )
+            assert "recorded" not in rejected.text
+
+        assert len(recording_client.calls) == 1
+        server.config.session_id = "sandbox-a"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+            retrieved = await client.get(
+                f"/responses/{original['id']}", params={"agent_session_id": "sandbox-a"}, headers=headers
+            )
+        assert retrieved.status_code == 200
+        assert retrieved.json() == original
+
     @pytest.mark.parametrize(
         ("platform_session_id", "request_session_id", "call_id", "expected_error"),
         [
@@ -9209,11 +9274,12 @@ async def _post_json(
     payload: dict[str, Any],
     *,
     headers: Mapping[str, str] | None = None,
+    params: Mapping[str, str] | None = None,
 ) -> httpx.Response:
     """Send a POST /responses request with a raw JSON payload."""
     transport = httpx.ASGITransport(app=server)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        return await client.post("/responses", json=payload, headers=dict(headers or {}))
+        return await client.post("/responses", json=payload, headers=dict(headers or {}), params=params)
 
 
 def _assert_failed_in_stream(response: httpx.Response, message: str) -> None:
