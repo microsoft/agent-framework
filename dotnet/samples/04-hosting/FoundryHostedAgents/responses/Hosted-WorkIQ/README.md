@@ -37,7 +37,8 @@ Authentication is configured on the **Foundry project connections**, not in agen
 
 - **Agent-to-toolbox boundary:** the hosted agent authenticates to the Foundry Toolboxes MCP proxy with its Microsoft Entra identity (`DefaultAzureCredential` -> managed identity in Foundry, Azure CLI locally) and forwards the platform per-request call ID (`x-agent-foundry-call-id`).
 - **Tool-to-Work IQ boundary (`UserEntraToken`):** for the Microsoft-owned Work IQ Teams (`mcp_TeamsServer`) and Calendar (`mcp_CalendarTools`) connectors, `UserEntraToken` uses Foundry on-behalf-of-user delegation when requests arrive on the Foundry audience. Foundry exchanges the signed-in caller's Entra context without prompting for a separate in-conversation OAuth sign-in card.
-- **In-conversation OAuth (`OAuth2` / `AgentOnBehalfOfUser`):** if your toolbox instead includes an `OAuth2` connection (or targets the GA Work IQ MCP endpoint `https://workiq.svc.cloud.microsoft/mcp` with `AgentOnBehalfOfUser` / `OAuth2`), the hosting layer surfaces `oauth_consent_request` with `response.incomplete` on the first turn. Use [`Using-Samples/Hosted-Toolbox-AuthPaths-Client`](../Using-Samples/Hosted-Toolbox-AuthPaths-Client/) to complete consent and resume.
+- **In-conversation OAuth (`OAuth2`):** if your toolbox includes an `OAuth2` connection (such as a managed OAuth MCP connector or a custom BYO Entra app registration targeting Work IQ), the hosting layer surfaces `oauth_consent_request` with `response.incomplete` on the first turn. Use [`Using-Samples/Hosted-Toolbox-AuthPaths-Client`](../Using-Samples/Hosted-Toolbox-AuthPaths-Client/) (which authenticates to the Foundry audience) to complete consent and resume on the same conversation. Note that Foundry enumerates all tool sources in a single toolbox together during `tools/list`, so keep `OAuth2` tools in a separate toolbox if you do not want unconsented `OAuth2` tools to gate `UserEntraToken` tools.
+- **Agent identity on-behalf-of-user (`AgentOnBehalfOfUser`, preview):** when connecting to a tool that requires `AgentOnBehalfOfUser` (such as the GA Work IQ MCP endpoint `https://workiq.svc.cloud.microsoft/mcp` without custom `OAuth2`), the agent endpoint must be configured with the `AgentBlueprint` authorization scheme and called with a blueprint-audience token. [`Using-Samples/Hosted-Toolbox-AuthPaths-Client`](../Using-Samples/Hosted-Toolbox-AuthPaths-Client/) acquires a Foundry-audience (`https://ai.azure.com/.default`) token and cannot exercise `AgentOnBehalfOfUser` unchanged; see [Configure user delegation for tools in Microsoft Foundry](https://learn.microsoft.com/azure/foundry/agents/how-to/configure-user-delegation) for endpoint and client setup.
 
 For the full delegation matrix and supported Work IQ scopes, see:
 
@@ -94,9 +95,11 @@ AZURE_TOKEN_CREDENTIALS=dev
 > restricts it to developer credentials (Azure CLI, Visual Studio, `azd`) and skips that probe.
 > Only for local runs; the deployed agent uses the platform-injected managed identity.
 
-## Run and test locally
+## Run and test locally (hosting smoke test)
 
 Local runs use two terminals: one hosts the agent, the other sends Responses requests to it.
+
+> **Scope of local testing:** `SimpleAgent --local` sends requests directly to `http://localhost:8088` with a dummy API key and no Foundry caller context (`x-agent-foundry-call-id`). Locally, the host's `DefaultAzureCredential` authenticates to the Foundry Toolboxes MCP proxy as your own `az login` developer identity rather than delegating an incoming caller's identity. Use this step as a hosting and tool-discovery smoke test, and validate per-caller downstream user delegation (`UserEntraToken` / `OAuth2`) against the deployed Foundry hosted agent below.
 
 **Terminal 1 — host the agent:**
 
@@ -108,7 +111,7 @@ dotnet run
 
 The agent starts on `http://localhost:8088`.
 
-**Terminal 2 — chat with it (code-first REPL):**
+**Terminal 2 — smoke-test the local host:**
 
 PowerShell:
 
@@ -127,8 +130,9 @@ dotnet run -- --local
 ```
 
 Try:
-- `How many meetings do I have tomorrow?`
-- `List my recent Microsoft Teams chats.`
+- `List the Work IQ tools you have available.`
+
+To exercise end-to-end downstream user delegation with meeting and chat queries, deploy to Foundry and invoke the hosted agent in the next section.
 
 ## Deploy to Foundry (source / ZIP)
 
