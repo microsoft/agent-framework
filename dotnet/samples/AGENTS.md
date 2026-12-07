@@ -22,6 +22,7 @@ dotnet/samples/
 │   │   ├── azure/                     # Azure/OpenAI/Foundry model provider samples
 │   │   ├── custom/                    # Custom agent implementation sample
 │   │   ├── foundry/                   # Microsoft Foundry agent samples
+│   │   ├── foundry-local/             # Microsoft Foundry Local on-device sample
 │   │   ├── microsoft-copilot/         # Microsoft Copilot provider samples
 │   │   ├── google-gemini/             # Google Gemini provider sample
 │   │   ├── ollama/                    # Ollama provider sample

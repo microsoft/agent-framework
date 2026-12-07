@@ -138,6 +138,7 @@
     <PackageVersion Include="Hyperlight.HyperlightSandbox.Guest.Python" Version="0.10.0" />
     <!-- Inference SDKs -->
     <PackageVersion Include="Dapr.AI.Microsoft.Extensions" Version="1.19.1" />
+    <PackageVersion Include="Microsoft.AI.Foundry.Local" Version="2.5.0" />
     <PackageVersion Include="Microsoft.ML.OnnxRuntimeGenAI" Version="0.20.0" />
     <PackageVersion Include="Microsoft.ML.Tokenizers" Version="2.0.0" />
     <PackageVersion Include="OllamaSharp" Version="5.5.2" />
