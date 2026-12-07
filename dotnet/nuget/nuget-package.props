@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
     <!-- Central version prefix - applies to all nuget packages. -->
-    <VersionPrefix>1.30.0</VersionPrefix>
+    <VersionPrefix>1.29.0</VersionPrefix>
     <RCNumber>1</RCNumber>
     <DateSuffix>261207</DateSuffix>
     <PackageVersion Condition="'$(IsReleaseCandidate)' == 'true'">$(VersionPrefix)-rc$(RCNumber)</PackageVersion>
