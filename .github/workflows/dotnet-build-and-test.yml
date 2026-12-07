@@ -139,6 +139,21 @@ jobs:
             # and MSBuild DownloadFile has zero retries against transient GitHub Releases HTTP 618 errors).
             dotnet build $solution -c ${{ matrix.configuration }} -p:CopilotSkipCliDownload=true --warnaserror
           done
+
+      - name: Build file-based samples
+        working-directory: dotnet
+        shell: bash
+        run: |
+          shopt -s nullglob
+          samples=(samples/01-get-started/*.cs)
+          if [ ${#samples[@]} -eq 0 ]; then
+            echo "No file-based samples found under dotnet/samples/01-get-started/" >&2
+            exit 1
+          fi
+          for sample in "${samples[@]}"; do
+            echo "Building file-based sample $sample"
+            dotnet build "$sample" -c ${{ matrix.configuration }} -p:CopilotSkipCliDownload=true -p:TreatWarningsAsErrors=true
+          done
       - name: Package install check
         shell: bash
         # All frameworks are only built for the release configuration, so we only run this step for the release configuration

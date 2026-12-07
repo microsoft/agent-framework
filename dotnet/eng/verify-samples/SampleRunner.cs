@@ -19,21 +19,24 @@ internal sealed record SampleRunResult(
 internal static class SampleRunner
 {
     /// <summary>
-    /// Runs <c>dotnet run --framework net10.0</c> in the given project directory.
+    /// Runs a sample project (<c>dotnet run --framework net10.0</c>) or file-based app (<c>dotnet run --file</c>).
     /// When <paramref name="build"/> is false (the default), <c>--no-build</c> is passed
-    /// to skip building, assuming the project was pre-built.
+    /// to skip building, assuming the sample was pre-built.
     /// </summary>
     public static Task<SampleRunResult> RunAsync(
         string projectPath,
         TimeSpan timeout,
         bool build = false,
         CancellationToken cancellationToken = default)
-        => RunAsync(projectPath, DotnetRunArgs(build), timeout, inputs: null, inputDelayMs: 0, cancellationToken: cancellationToken);
+    {
+        var (workingDirectory, dotnetArgs) = ResolveInvocation(projectPath, build);
+        return RunAsync(workingDirectory, dotnetArgs, timeout, inputs: null, inputDelayMs: 0, cancellationToken: cancellationToken);
+    }
 
     /// <summary>
-    /// Runs <c>dotnet run --framework net10.0</c> with stdin inputs.
+    /// Runs a sample project (<c>dotnet run --framework net10.0</c>) or file-based app (<c>dotnet run --file</c>) with stdin inputs.
     /// When <paramref name="build"/> is false (the default), <c>--no-build</c> is passed
-    /// to skip building, assuming the project was pre-built.
+    /// to skip building, assuming the sample was pre-built.
     /// </summary>
     public static Task<SampleRunResult> RunAsync(
         string projectPath,
@@ -42,10 +45,24 @@ internal static class SampleRunner
         int inputDelayMs = 2000,
         bool build = false,
         CancellationToken cancellationToken = default)
-        => RunAsync(projectPath, DotnetRunArgs(build), timeout, inputs, inputDelayMs, cancellationToken);
+    {
+        var (workingDirectory, dotnetArgs) = ResolveInvocation(projectPath, build);
+        return RunAsync(workingDirectory, dotnetArgs, timeout, inputs, inputDelayMs, cancellationToken);
+    }
 
-    private static string DotnetRunArgs(bool build) =>
-        $"run {(build ? "" : "--no-build")} --framework net10.0";
+    private static (string WorkingDirectory, string DotnetArgs) ResolveInvocation(string projectPath, bool build)
+    {
+        var buildFlag = build ? "" : "--no-build ";
+        if (projectPath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+        {
+            var workingDirectory = Path.GetDirectoryName(projectPath)
+                ?? throw new InvalidOperationException($"Could not determine directory for file-based sample '{projectPath}'.");
+            var fileName = Path.GetFileName(projectPath);
+            return (workingDirectory, $"run {buildFlag}--file \"{fileName}\"");
+        }
+
+        return (projectPath, $"run {buildFlag}--framework net10.0");
+    }
 
     /// <summary>
     /// Runs an arbitrary <c>dotnet</c> command in the given working directory.

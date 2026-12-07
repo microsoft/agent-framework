@@ -10,11 +10,13 @@
     <Project Path="eng/verify-samples/verify-samples.csproj" />
   </Folder>
   <Folder Name="/Samples/01-get-started/">
-    <Project Path="samples/01-get-started/01_hello_agent/01_hello_agent.csproj" />
-    <Project Path="samples/01-get-started/02_add_tools/02_add_tools.csproj" />
-    <Project Path="samples/01-get-started/03_multi_turn/03_multi_turn.csproj" />
-    <Project Path="samples/01-get-started/04_memory/04_memory.csproj" />
-    <Project Path="samples/01-get-started/05_first_workflow/05_first_workflow.csproj" />
+    <File Path="samples/01-get-started/01_hello_agent.cs" />
+    <File Path="samples/01-get-started/02_add_tools.cs" />
+    <File Path="samples/01-get-started/03_multi_turn.cs" />
+    <File Path="samples/01-get-started/04_memory.cs" />
+    <File Path="samples/01-get-started/05_first_workflow.cs" />
+    <File Path="samples/01-get-started/Directory.Build.props" />
+    <File Path="samples/01-get-started/README.md" />
   </Folder>
   <Folder Name="/Samples/02-agents/">
     <File Path="samples/02-agents/README.md" />

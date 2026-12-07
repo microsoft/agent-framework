@@ -1,5 +1,8 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+#:project ../../src/Microsoft.Agents.AI.Foundry
+#:package Azure.Identity
+
 // This sample shows how to add a basic custom memory component to an agent.
 // The memory component subscribes to all messages added to the conversation and
 // extracts the user's name and age if provided.
