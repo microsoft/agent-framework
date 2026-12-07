@@ -465,6 +465,15 @@ public sealed class OpenAIResponsesSerializationTests : ConformanceTestBase
             },
             new MCPCallItemResource
             {
+                Id = "mcp_mixed_err",
+                ServerLabel = "microsoft_learn",
+                Name = "partial_tool",
+                Arguments = "{}",
+                Output = "Partial result",
+                Error = "Timed out"
+            },
+            new MCPCallItemResource
+            {
                 Id = "mcp_invalid_json",
                 ServerLabel = "microsoft_learn",
                 Name = "bad_json_tool",
@@ -522,6 +531,16 @@ public sealed class OpenAIResponsesSerializationTests : ConformanceTestBase
                 Assert.Equal(string.Empty, call.ServerName);
                 Assert.Null(call.Arguments);
                 Assert.Equal("Timeout", Assert.IsType<ErrorContent>(Assert.Single(result.Outputs!)).Message);
+            },
+            mixedErrMessage =>
+            {
+                Assert.Equal(ChatRole.Assistant, mixedErrMessage.Role);
+                McpServerToolCallContent call = Assert.IsType<McpServerToolCallContent>(mixedErrMessage.Contents[0]);
+                McpServerToolResultContent result = Assert.IsType<McpServerToolResultContent>(mixedErrMessage.Contents[1]);
+                Assert.Equal("mcp_mixed_err", call.CallId);
+                Assert.Equal(2, result.Outputs!.Count);
+                Assert.Equal("Partial result", Assert.IsType<TextContent>(result.Outputs[0]).Text);
+                Assert.Equal("Timed out", Assert.IsType<ErrorContent>(result.Outputs[1]).Message);
             },
             invalidJsonMessage =>
             {

@@ -1338,6 +1338,78 @@ public sealed class FunctionApprovalTests : ConformanceTestBase
         Assert.Equal(2, modelCalls);
     }
 
+    [Fact]
+    public async Task MixedLocalAndMcpApprovals_PreservesContiguousOutputIndexAsync()
+    {
+        // Arrange - local approval request (no output item) followed by MCP approval request,
+        // local approval response (no output item) in a new message, and an unmatched MCP call.
+        const string AgentName = "mixed-local-mcp-approval-agent";
+        Mock<IChatClient> chatClient = new();
+        chatClient
+            .Setup(c => c.GetStreamingResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions?>(),
+                It.IsAny<CancellationToken>()))
+            .Returns((IEnumerable<ChatMessage> _, ChatOptions? _, CancellationToken _) =>
+                new ChatResponseUpdate[]
+                {
+                    new(ChatRole.Assistant,
+                    [
+                        new ToolApprovalRequestContent("req_local", new FunctionCallContent("call_local", "get_weather")),
+                        new ToolApprovalRequestContent("mcpr_1", new McpServerToolCallContent("mcpr_1", "docs_search", "microsoft_learn"))
+                    ])
+                    {
+                        MessageId = "msg-1"
+                    },
+                    new(ChatRole.Assistant,
+                    [
+                        new ToolApprovalResponseContent("req_local", approved: false, new FunctionCallContent("call_local", "get_weather"))
+                    ])
+                    {
+                        MessageId = "msg-2"
+                    },
+                    new(ChatRole.Assistant,
+                    [
+                        new McpServerToolCallContent("mcp_unmatched", "follow_up", "microsoft_learn")
+                    ])
+                    {
+                        MessageId = "msg-3"
+                    }
+                }.ToAsyncEnumerable());
+
+        AIAgent agent = new ChatClientAgent(chatClient.Object, name: AgentName);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.AddAIAgent(AgentName, (_, _) => agent);
+        builder.AddOpenAIResponses();
+
+        await using WebApplication app = builder.Build();
+        app.MapOpenAIResponses(agent);
+        await app.StartAsync();
+        using HttpClient client = app.GetTestClient();
+
+        // Act
+        using HttpResponseMessage response = await this.SendResponsesRequestAsync(client, AgentName, StreamingRequestJson);
+        List<JsonElement> events = ParseSseEvents(await response.Content.ReadAsStringAsync());
+
+        // Assert - MCP output items occupy response.output[0] and response.output[1] with matching output_index values
+        List<JsonElement> doneEvents = events
+            .Where(e => e.GetProperty("type").GetString() == "response.output_item.done")
+            .ToList();
+        Assert.Equal(2, doneEvents.Count);
+        Assert.Equal(0, doneEvents[0].GetProperty("output_index").GetInt32());
+        Assert.Equal("mcp_approval_request", doneEvents[0].GetProperty("item").GetProperty("type").GetString());
+        Assert.Equal("mcpr_1", doneEvents[0].GetProperty("item").GetProperty("id").GetString());
+
+        Assert.Equal(1, doneEvents[1].GetProperty("output_index").GetInt32());
+        Assert.Equal("mcp_call", doneEvents[1].GetProperty("item").GetProperty("type").GetString());
+        Assert.Equal("mcp_unmatched", doneEvents[1].GetProperty("item").GetProperty("id").GetString());
+
+        JsonElement completedOutput = events.Last().GetProperty("response").GetProperty("output");
+        Assert.Equal(2, completedOutput.GetArrayLength());
+    }
+
     private sealed class CustomToolCallContent(string callId) : ToolCallContent(callId);
 
     #endregion

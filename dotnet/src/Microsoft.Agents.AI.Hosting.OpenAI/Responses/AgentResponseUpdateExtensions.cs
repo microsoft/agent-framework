@@ -159,9 +159,9 @@ internal static class AgentResponseUpdateExtensions
             }
             else if (!IsSameMessage(update, previousUpdate))
             {
-                // Finalize the current generator and advance outputIndex only when the previous
-                // message actually created an output item (for example, not when it only buffered
-                // an MCP call or carried usage-only updates).
+                // Finalize the current generator and derive outputIndex from completed output items
+                // so updates that emit no output item (buffered MCP calls, local DevUI approval events,
+                // or usage-only updates) do not create gaps against response.output.
                 if (generator is not null)
                 {
                     foreach (var evt in generator.Complete())
@@ -171,7 +171,7 @@ internal static class AgentResponseUpdateExtensions
                     }
 
                     generator = null;
-                    outputIndex++;
+                    outputIndex = items.Count;
                 }
 
                 previousUpdate = update;
@@ -229,10 +229,11 @@ internal static class AgentResponseUpdateExtensions
                         yield return evt;
                     }
 
-                    // Increment output index when switching generators
+                    // Derive the next output index from completed output items so generators that emit
+                    // only custom DevUI events (such as local function approvals) do not advance it.
                     if (generator is not null)
                     {
-                        outputIndex++;
+                        outputIndex = items.Count;
                     }
 
                     // Create a new generator based on the content type.
@@ -279,15 +280,9 @@ internal static class AgentResponseUpdateExtensions
         // Flush any MCP tool calls that reached stream completion without a matching result.
         if (pendingMcpCalls is { Count: > 0 })
         {
-            bool incrementBeforeNext = generator is not null;
             foreach (McpServerToolCallContent pendingCall in pendingMcpCalls.Values)
             {
-                if (incrementBeforeNext)
-                {
-                    outputIndex++;
-                }
-
-                incrementBeforeNext = true;
+                outputIndex = items.Count;
                 MCPCallItemResource mcpItem = McpCallEventGenerator.CreateItemResource(
                     pendingCall,
                     result: null,

@@ -790,6 +790,11 @@ public sealed class ContentTypeEventGeneratorTests : ConformanceTestBase
             {
                 Outputs = [new ErrorContent("Tool failed"), new ErrorContent(null)]
             },
+            new McpServerToolCallContent("mcp_mixed_err", "partial_tool", "server_a"),
+            new McpServerToolResultContent("mcp_mixed_err")
+            {
+                Outputs = [new TextContent("Partial result"), new ErrorContent("Timed out")]
+            },
             new McpServerToolCallContent("mcp_empty", "empty_tool", "server_a"),
             new McpServerToolResultContent("mcp_empty")
             {
@@ -801,11 +806,12 @@ public sealed class ContentTypeEventGeneratorTests : ConformanceTestBase
         HttpResponseMessage httpResponse = await this.SendResponsesRequestAsync(client, AgentName, StreamingRequestJson);
         List<JsonElement> events = ParseSseEvents(await httpResponse.Content.ReadAsStringAsync());
 
-        // Assert - two consecutive MCP calls receive distinct output_index values
+        // Assert - consecutive MCP calls receive distinct output_index values
         List<JsonElement> itemDoneEvents = events.Where(e => e.GetProperty("type").GetString() == "response.output_item.done").ToList();
-        Assert.Equal(2, itemDoneEvents.Count);
+        Assert.Equal(3, itemDoneEvents.Count);
         Assert.Equal(0, itemDoneEvents[0].GetProperty("output_index").GetInt32());
         Assert.Equal(1, itemDoneEvents[1].GetProperty("output_index").GetInt32());
+        Assert.Equal(2, itemDoneEvents[2].GetProperty("output_index").GetInt32());
 
         JsonElement errorItem = itemDoneEvents[0].GetProperty("item");
         Assert.Equal("mcp_err", errorItem.GetProperty("id").GetString());
@@ -814,7 +820,12 @@ public sealed class ContentTypeEventGeneratorTests : ConformanceTestBase
         Assert.Equal("Tool failed\n", errorItem.GetProperty("error").GetString());
         Assert.False(errorItem.TryGetProperty("output", out _));
 
-        JsonElement emptyItem = itemDoneEvents[1].GetProperty("item");
+        JsonElement mixedErrorItem = itemDoneEvents[1].GetProperty("item");
+        Assert.Equal("mcp_mixed_err", mixedErrorItem.GetProperty("id").GetString());
+        Assert.Equal("Partial result", mixedErrorItem.GetProperty("output").GetString());
+        Assert.Equal("Timed out", mixedErrorItem.GetProperty("error").GetString());
+
+        JsonElement emptyItem = itemDoneEvents[2].GetProperty("item");
         Assert.Equal("mcp_empty", emptyItem.GetProperty("id").GetString());
         Assert.Equal(string.Empty, emptyItem.GetProperty("output").GetString());
         Assert.False(emptyItem.TryGetProperty("error", out _));

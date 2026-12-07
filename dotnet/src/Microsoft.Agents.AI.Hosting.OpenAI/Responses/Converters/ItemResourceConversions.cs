@@ -82,14 +82,20 @@ internal static class ItemResourceConversions
 
                     if (mcpCall.Error is not null || mcpCall.Output is not null)
                     {
+                        List<AIContent> outputs = [];
+                        if (mcpCall.Output is not null)
+                        {
+                            outputs.Add(new TextContent(mcpCall.Output));
+                        }
+
+                        if (mcpCall.Error is not null)
+                        {
+                            outputs.Add(new ErrorContent(mcpCall.Error));
+                        }
+
                         mcpCallContents.Add(new McpServerToolResultContent(mcpCall.Id)
                         {
-                            Outputs =
-                            [
-                                mcpCall.Error is not null
-                                    ? new ErrorContent(mcpCall.Error)
-                                    : new TextContent(mcpCall.Output!)
-                            ]
+                            Outputs = outputs
                         });
                     }
 

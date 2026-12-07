@@ -63,13 +63,16 @@ internal sealed class McpCallEventGenerator(
         if (result is not null)
         {
             List<ErrorContent>? errors = result.Outputs?.OfType<ErrorContent>().ToList();
+            List<AIContent>? nonErrorOutputs = result.Outputs?.Where(static o => o is not ErrorContent).ToList();
+
             if (errors is { Count: > 0 })
             {
                 error = string.Join("\n", errors.Select(static e => e.Message ?? string.Empty));
+                output = nonErrorOutputs is { Count: > 0 } ? ConvertOutputsToText(nonErrorOutputs) : null;
             }
             else
             {
-                output = ConvertOutputsToText(result.Outputs);
+                output = ConvertOutputsToText(nonErrorOutputs);
             }
         }
 
