@@ -249,10 +249,37 @@ class Meter(ChatMiddleware):
 class FreehandContextProvider(ContextProvider):
     """Provide the bash tool and run the meter after local history is reconstructed."""
 
-    def __init__(self, meter: Meter, bash_tool: Any) -> None:
+    def __init__(self, shell: DockerShellTool, meter: Meter) -> None:
         super().__init__("freehand")
         self.meter = meter
-        self.bash_tool = bash_tool
+        self.bash_tool = self._create_bash_tool(shell)
+
+    def _create_bash_tool(self, shell: DockerShellTool) -> Any:
+        """Create the only tool; each result ends with the meter."""
+
+        # Docker is the sandbox, so the model can run commands without console approval.
+        @tool(approval_mode="never_require")
+        async def bash(
+            command: Annotated[
+                str, Field(description="The bash command or script to run.")
+            ],
+            timeout_s: Annotated[
+                float | None,
+                Field(
+                    description=(
+                        f"Tool-call timeout in seconds. Default: {DEFAULT_TIMEOUT_S}; larger values are allowed."
+                    )
+                ),
+            ] = None,
+        ) -> str:
+            """Run a command in a persistent bash shell in the working directory."""
+            print(f"\n$ {command}" + (f"   (timeout {timeout_s}s)" if timeout_s else ""))
+            result = await shell.run(command, timeout=timeout_s)
+            output = result.format_for_model()
+            print(output[:500] + ("..." if len(output) > 500 else ""))
+            return f"{output}\n{self.meter.status_line()}"
+
+        return bash
 
     async def before_run(
         self,
@@ -264,34 +291,6 @@ class FreehandContextProvider(ContextProvider):
     ) -> None:
         context.extend_tools(self.source_id, [self.bash_tool])
         context.extend_middleware(self.source_id, self.meter)
-
-
-def make_bash_tool(shell: DockerShellTool, meter: Meter):  # type: ignore[no-untyped-def]
-    """The only tool. The model sets the timeout; every result ends with the meter."""
-
-    # Docker is the sandbox, so the model can run commands without console approval.
-    @tool(approval_mode="never_require")
-    async def bash(
-        command: Annotated[
-            str, Field(description="The bash command or script to run.")
-        ],
-        timeout_s: Annotated[
-            float | None,
-            Field(
-                description=(
-                    f"Tool-call timeout in seconds. Default: {DEFAULT_TIMEOUT_S}; larger values are allowed."
-                )
-            ),
-        ] = None,
-    ) -> str:
-        """Run a command in a persistent bash shell in the working directory."""
-        print(f"\n$ {command}" + (f"   (timeout {timeout_s}s)" if timeout_s else ""))
-        result = await shell.run(command, timeout=timeout_s)
-        output = result.format_for_model()
-        print(output[:500] + ("..." if len(output) > 500 else ""))
-        return f"{output}\n{meter.status_line()}"
-
-    return bash
 
 
 async def main() -> None:
@@ -335,7 +334,7 @@ async def main() -> None:
                 instructions=FREEHAND_PROMPT,
                 context_providers=[
                     FileHistoryProvider(workspace),
-                    FreehandContextProvider(meter, make_bash_tool(shell, meter)),
+                    FreehandContextProvider(shell, meter),
                 ],
                 # Reload history for every service call so edits from the previous tool call take effect.
                 require_per_service_call_history_persistence=True,
