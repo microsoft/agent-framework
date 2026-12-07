@@ -58,6 +58,7 @@ import time
 import zipfile
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
@@ -135,6 +136,8 @@ logger = logging.getLogger(__name__)
 
 # Distinguish an omitted keyword from an explicit application ``context=None``.
 _UNSET_CONTEXT: Any = Sentinel("_UNSET_CONTEXT")
+
+_MCPSkillsOperationScope: TypeAlias = Callable[[], AbstractAsyncContextManager[None]]
 
 # region Models
 
@@ -4864,6 +4867,7 @@ class MCPSkill(Skill):
         session_provider: Callable[[], Client | ClientSession] | None = None,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
         _connection_provider: Callable[[], _MCPConnection] | None = None,
+        _operation_scope: _MCPSkillsOperationScope | None = None,
     ) -> None:
         """Initialize an MCPSkill.
 
@@ -4898,6 +4902,7 @@ class MCPSkill(Skill):
         self._skill_root_uri = self._compute_skill_root_uri(skill_md_uri)
         self._connection_provider = _resolve_mcp_connection_provider(client, session_provider, _connection_provider)
         self._result_adapter_factory = _result_adapter_factory
+        self._operation_scope = _operation_scope or nullcontext
         self._content: str | None = None
         self._result_adapter: _SkillResultAdapter | None = None
 
@@ -4922,7 +4927,8 @@ class MCPSkill(Skill):
         if self._content is not None:
             return self._content
 
-        result = await self._connection_provider().read_resource(self._skill_md_uri)
+        async with self._operation_scope():
+            result = await self._connection_provider().read_resource(self._skill_md_uri)
         text = _mcp_join_text(result)
         if not text:
             raise ValueError(f"The MCP server returned no text content for SKILL.md resource '{self._skill_md_uri}'.")
@@ -4958,7 +4964,8 @@ class MCPSkill(Skill):
     async def _read_resource(self, uri: str, name: str) -> SkillResource | None:
         """Read a resource URI and wrap its result."""
         try:
-            result = await self._connection_provider().read_resource(uri)
+            async with self._operation_scope():
+                result = await self._connection_provider().read_resource(uri)
         except Exception as ex:
             if _is_mcp_resource_not_found(ex):
                 _log_mcp_exception(
@@ -5261,6 +5268,7 @@ class _ListedMCPSkill(MCPSkill):
         max_skill_resources: int = _DEFAULT_MCP_SKILL_MAX_RESOURCES,
         max_skill_size_bytes: int = _DEFAULT_MCP_SKILL_MAX_TOTAL_BYTES,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
+        _operation_scope: _MCPSkillsOperationScope | None = None,
     ) -> None:
         self._advertised_skill = advertised_skill.model_copy(deep=True)
         self._listing_client = client
@@ -5291,6 +5299,7 @@ class _ListedMCPSkill(MCPSkill):
             skill_md_uri=self._advertised_skill.uri,
             client=client,
             _result_adapter_factory=_result_adapter_factory,
+            _operation_scope=_operation_scope,
         )
 
     @property
@@ -5437,10 +5446,11 @@ class _ListedMCPSkill(MCPSkill):
     async def _read_and_verify(
         self, uri: str, *, refresh: bool
     ) -> tuple[ReadResourceResult, str | bytes, _SkillResultAdapter | None]:
-        if refresh:
-            result = await self._listing_client.read_resource(uri, cache_mode="refresh")
-        else:
-            result = await self._connection_provider().read_resource(uri)
+        async with self._operation_scope():
+            if refresh:
+                result = await self._listing_client.read_resource(uri, cache_mode="refresh")
+            else:
+                result = await self._connection_provider().read_resource(uri)
         content, data = _decode_listed_mcp_resource(result, uri, self._max_skill_size_bytes)
         _verify_listed_mcp_resource(self._resource_metadata.get(uri), data)
         if self._is_instructions_resource(uri):
@@ -5696,8 +5706,10 @@ class _ArchiveEntryLoader:
         max_size_bytes: int,
         max_uncompressed_size_bytes: int,
         result_adapter_factory: _SkillResultAdapterFactory | None,
+        operation_scope: _MCPSkillsOperationScope,
     ) -> None:
         self._result_adapter_factory = result_adapter_factory
+        self._operation_scope = operation_scope
         self._resource_extensions: tuple[str, ...] = (
             resource_extensions if resource_extensions is not None else DEFAULT_RESOURCE_EXTENSIONS
         )
@@ -5780,7 +5792,8 @@ class _ArchiveEntryLoader:
                 while reading the archive resource is re-raised.
         """
         try:
-            result = await connection.read_resource(cast(str, entry.url))
+            async with self._operation_scope():
+                result = await connection.read_resource(cast(str, entry.url))
         except Exception as ex:
             if _is_mcp_resource_not_found(ex):
                 logger.debug("Archive resource '%s' for skill '%s' not available: %s", entry.url, entry.name, ex)
@@ -6200,6 +6213,7 @@ class MCPSkillsSource(SkillsSource):
         options: MCPSkillsSourceOptions | None = None,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
         _connection_provider: Callable[[], _MCPConnection] | None = None,
+        _operation_scope: _MCPSkillsOperationScope | None = None,
     ) -> None:
         """Initialize an MCPSkillsSource.
 
@@ -6237,6 +6251,7 @@ class MCPSkillsSource(SkillsSource):
         self._connection_provider = _resolve_mcp_connection_provider(client, session_provider, _connection_provider)
         self._server_label = server_label
         self._result_adapter_factory = _result_adapter_factory
+        self._operation_scope = _operation_scope or nullcontext
         self._archive_loader = _ArchiveEntryLoader(
             resource_extensions=self._options.archive_resource_extensions,
             resource_search_depth=self._options.archive_resource_search_depth,
@@ -6244,6 +6259,7 @@ class MCPSkillsSource(SkillsSource):
             max_size_bytes=self._options.archive_max_size_bytes,
             max_uncompressed_size_bytes=self._options.archive_max_uncompressed_size_bytes,
             result_adapter_factory=_result_adapter_factory,
+            operation_scope=self._operation_scope,
         )
 
     async def get_skills(self, context: SkillsSourceContext) -> list[Skill]:
@@ -6268,14 +6284,15 @@ class MCPSkillsSource(SkillsSource):
                 *mcp_skill_discovery_timeout*.
         """
         mark_feature_used(FeatureIndex.CORE_MCP_SKILLS_SOURCE)
-        connection = self._connection_provider()
-        skills_client = connection.skills_extension()
-        if skills_client is not None and connection.client is not None:
-            return await self._get_listed_skills(connection.client)
+        async with self._operation_scope():
+            connection = self._connection_provider()
+            skills_client = connection.skills_extension()
+            if skills_client is not None and connection.client is not None:
+                return await self._get_listed_skills(connection.client)
 
-        # Deprecated compatibility fallback; remove with ClientSession support in vNext.
-        # Reuse the connection that was checked for Skills so discovery stays on one server.
-        index = await self._try_read_index(connection)
+            # Deprecated compatibility fallback; remove with ClientSession support in vNext.
+            # Reuse the connection that was checked for Skills so discovery stays on one server.
+            index = await self._try_read_index(connection)
 
         skill_md_entries: list[_McpSkillIndexEntry] = []
         archive_entries: list[_McpSkillIndexEntry] = []
@@ -6340,6 +6357,7 @@ class MCPSkillsSource(SkillsSource):
                     max_skill_resources=self._options.max_skill_resources,
                     max_skill_size_bytes=self._options.max_skill_size_bytes,
                     _result_adapter_factory=self._result_adapter_factory,
+                    _operation_scope=self._operation_scope,
                 )
             except Exception as ex:
                 _log_mcp_exception(
@@ -6453,6 +6471,7 @@ class MCPSkillsSource(SkillsSource):
             skill_md_uri=entry.url,
             _connection_provider=self._connection_provider,
             _result_adapter_factory=self._result_adapter_factory,
+            _operation_scope=self._operation_scope,
         )
 
 

@@ -1,11 +1,11 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
+#     "agent-framework-core",
 #     "agent-framework-foundry",
+#     "agent-framework-foundry-hosting",
 #     "agent-framework-tools",
 #     "agent-framework-monty",
-#     "mcp",
-#     "httpx",
 #     "textual>=6.2.1",
 #     "rich>=13.7.1",
 #     "python-dotenv",
@@ -49,13 +49,11 @@ import asyncio
 import os
 import sys
 import uuid
-from collections.abc import Callable, Generator
 from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-import httpx
 from agent_framework import (
     Agent,
     AgentModeProvider,
@@ -64,19 +62,17 @@ from agent_framework import (
     FileAccessProvider,
     FileSkillsSource,
     FileSystemAgentFileStore,
-    MCPSkillsSource,
+    MCPSkillsExtension,
     SkillsProvider,
     SkillsSource,
     create_harness_agent,
     tool,
 )
-from agent_framework.foundry import FoundryChatClient
+from agent_framework.foundry import FoundryChatClient, FoundryToolbox
 from agent_framework.monty import MontyCodeActProvider
 from agent_framework.tools import LocalShellTool, ShellPolicy
-from azure.identity import AzureCliCredential, get_bearer_token_provider
+from azure.identity import AzureCliCredential
 from dotenv import load_dotenv
-from mcp.client.session import ClientSession
-from mcp.client.streamable_http import streamable_http_client
 from pydantic import Field
 
 # Reuse the shared harness console that lives in the parent ``harness/`` directory, and the local
@@ -193,42 +189,17 @@ async def _build_skills_provider(stack: AsyncExitStack) -> SkillsProvider:
 
     toolbox_url = os.environ.get("FOUNDRY_TOOLBOX_MCP_SERVER_URL")
     if toolbox_url:
-        session = await _connect_foundry_toolbox(stack, toolbox_url)
-        sources.append(MCPSkillsSource(client=session))
+        credential = stack.enter_context(AzureCliCredential())
+        toolbox = await stack.enter_async_context(
+            FoundryToolbox(credential, url=toolbox_url, load_tools=False, extensions=[MCPSkillsExtension()])
+        )
+        sources.append(toolbox.skills_source())
         print("Foundry skills enabled (Toolbox MCP).")
     else:
         print("Foundry skills disabled. Set FOUNDRY_TOOLBOX_MCP_SERVER_URL to enable them.")
 
     source: SkillsSource = sources[0] if len(sources) == 1 else AggregatingSkillsSource(sources)
     return SkillsProvider(DeduplicatingSkillsSource(source))
-
-
-class _ToolboxAuth(httpx.Auth):
-    """Attach a fresh Foundry bearer token to every request."""
-
-    def __init__(self, token_provider: Callable[[], str]):
-        self._get_token = token_provider
-
-    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
-        request.headers["Authorization"] = f"Bearer {self._get_token()}"
-        yield request
-
-
-async def _connect_foundry_toolbox(stack: AsyncExitStack, url: str) -> ClientSession:
-    """Open an MCP session against a Foundry Toolbox endpoint, tied to ``stack``'s lifetime."""
-    token_provider = get_bearer_token_provider(AzureCliCredential(), "https://ai.azure.com/.default")
-    http_client = await stack.enter_async_context(
-        httpx.AsyncClient(
-            auth=_ToolboxAuth(token_provider),
-            headers={"Foundry-Features": "Toolboxes=V1Preview"},
-            timeout=httpx.Timeout(30.0, read=300.0),
-            follow_redirects=True,
-        )
-    )
-    read, write, _ = await stack.enter_async_context(streamable_http_client(url=url, http_client=http_client))
-    session = await stack.enter_async_context(ClientSession(read, write))
-    await session.initialize()
-    return session
 
 
 # </skills>

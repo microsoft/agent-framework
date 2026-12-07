@@ -138,7 +138,9 @@ Makes the assistant *more capable* along four axes.
   `SKILL.md` files under `skills/`, which the agent loads on demand. The sample builds a
   `FileSkillsSource(..., script_runner=subprocess_script_runner)` so the skills' Python
   scripts can run. Optionally folds in centrally-managed **Foundry skills** served from a
-  Foundry Toolbox MCP endpoint via `MCPSkillsSource` (opt-in; see below).
+  Foundry Toolbox MCP endpoint via `toolbox.skills_source()` (opt-in; see below). The sample
+  registers the Skills extension and falls back to the legacy index when the server does not
+  advertise it. An MCP SDK build containing Skills is required; the workspace uses a development pin.
 - **Shell** — a `LocalShellTool` that starts each command in the trade-confirmation vault
   (`working/confirmations/`) lets the agent tidy the accumulated confirmation files (reorganize into
   `year/month`, rename to `YYYY-MM-DD_TICKER_BUY|SELL.txt`). By default the tool moves every

@@ -11,7 +11,7 @@ The `FoundryToolbox` is attached to the agent and its skills are exposed through
 1. **Advertise** — each skill's name and description are injected into the system prompt so the model knows what is available (~100 tokens per skill).
 2. **Load** — when the model decides a skill is relevant, it retrieves the full `SKILL.md` body on demand via `resources/read`.
 
-> The Agent Skills spec defines a third stage — **read resources** — where a skill fetches supplementary files (reference documents, assets) on demand. That stage requires a skill to bundle sibling resources, which Foundry serves as a `type: archive` (ZIP) skill. To keep this sample focused on the advertise + load flow, both skills are single-file `SKILL.md` skills (no bundled resources).
+> The Agent Skills spec defines a third stage — **read resources** — where a skill fetches supplementary files (reference documents, assets) on demand. To keep this sample focused on advertise + load, both skills are single-file `SKILL.md` skills (no bundled resources).
 
 ## Toolbox MCP skills
 
@@ -23,8 +23,8 @@ The `FoundryToolbox` is attached to the agent and its skills are exposed through
 
 [`main.py`](main.py) uses `FoundryChatClient` from the Agent Framework to create an OpenAI-compatible Responses client. It then:
 
-1. Constructs a `FoundryToolbox(credential, load_tools=False)`. The toolbox resolves its MCP endpoint from `TOOLBOX_ENDPOINT`, authenticates every request with the credential, and forwards the platform per-request call-id. `load_tools=False` keeps the toolbox's tools hidden so only its Agent Skills are surfaced.
-2. Calls `toolbox.as_skills_provider()`, which discovers skills from the well-known `skill://index.json` resource on the toolbox's MCP session and exposes them as an agent context provider.
+1. Constructs a `FoundryToolbox(credential, load_tools=False, extensions=[MCPSkillsExtension()])`. The toolbox resolves its MCP endpoint from `TOOLBOX_ENDPOINT`, authenticates every request with the credential, and forwards the platform per-request call-id. `load_tools=False` keeps the toolbox's tools hidden so only its Agent Skills are surfaced.
+2. Calls `toolbox.as_skills_provider()`, which uses the Skills extension when advertised by the server, otherwise reading the legacy `skill://index.json` resource.
 3. Passes the toolbox via `tools=` **and** the provider via `context_providers=`. The `tools=` wiring connects the MCP session (the connection the provider reads from); the `context_providers=` wiring runs the advertise/load logic over that session. Both are required — see [main.py](main.py) for the full implementation.
 
 ### Agent hosting
@@ -33,9 +33,10 @@ The agent is hosted with the `ResponsesHostServer`, which provisions a REST API 
 
 `agent=create_agent` builds a new Toolbox, skills provider/cache, credential and
 client for **each request**, giving those resources one deterministic owner and
-cleanup boundary. `FoundryToolbox` also scopes tool and skill-resource
-operations to the current platform call ID when an instance is reused, rebinding
-its MCP session when that identity changes. `tools=` still connects the Toolbox
+cleanup boundary. A per-request Toolbox is required for skills: a shared
+`FoundryToolbox` reconnects its MCP session when the platform call ID changes,
+and skills listed through the Skills extension stay bound to the session that
+listed them, so another request's reconnect would invalidate them. `tools=` still connects the Toolbox
 and `context_providers=` still reads skills from that same session; both are
 required. Only loading the vetted sample skill body is auto-approved, not
 arbitrary skill scripts or external actions.
@@ -66,6 +67,7 @@ Each file includes a unique `*-CANARY-*` token that the model is asked to echo, 
 ## Prerequisites
 
 - Python 3.12+
+- An MCP SDK build containing the Skills extension. The repository currently uses a development SDK pin; the sample requires that capability when run outside the workspace too.
 - A Microsoft Foundry project with a deployed model (e.g., `gpt-5`)
 - **Azure Developer CLI (`azd`)** 1.25+ with the unified Foundry extension bundle:
   ```bash
@@ -96,7 +98,7 @@ azd ai skill create support-style     --file ./skills/support-style/SKILL.md    
 azd ai skill create escalation-policy --file ./skills/escalation-policy/SKILL.md --no-prompt
 ```
 
-> **Why single files (not ZIPs)?** Uploading a skill as a `.zip` (to bundle supplementary resource files) makes Foundry serve it as `type: archive` in the toolbox's `skill://index.json`. This sample keeps each skill as a single `SKILL.md` to stay focused on the advertise + load flow; see the toolbox source's `archive_*` options if you want to serve archive skills with bundled resources.
+> **Why single files (not ZIPs)?** This sample keeps each skill as a single `SKILL.md` to focus on advertise + load. For legacy index entries served as archives, the toolbox source's `archive_*` options configure archive limits.
 
 > The `name:` in each `SKILL.md` front matter must equal the positional skill name you pass to `azd ai skill create`. To replace a skill after editing it, re-run with `--force` (this deletes the existing skill and all its versions, then uploads a fresh v1).
 

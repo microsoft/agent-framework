@@ -21,7 +21,7 @@ import os
 from contextlib import AsyncExitStack
 from types import TracebackType
 
-from agent_framework import Agent
+from agent_framework import Agent, MCPSkillsExtension
 from agent_framework.foundry import FoundryChatClient, FoundryToolbox
 from agent_framework_foundry_hosting import ResponsesHostServer
 from azure.ai.agentserver.core import AgentConfig, get_request_context
@@ -51,8 +51,10 @@ def create_agent() -> Agent:
                 cleanup.push_async_callback(self.project_client.close)
                 cleanup.push_async_callback(self.client.close)
 
+    # One Toolbox per request: listed skills stay bound to the MCP session that listed them, and a
+    # shared Toolbox reconnects when another request's call ID differs, invalidating those skills.
     # tools= connects the MCP session; context_providers= reads skills from that same session.
-    toolbox = FoundryToolbox(credential, load_tools=False)
+    toolbox = FoundryToolbox(credential, load_tools=False, extensions=[MCPSkillsExtension()])
     skills_provider = toolbox.as_skills_provider(disable_load_skill_approval=True)
     client = RequestClient(
         project_endpoint=endpoint,

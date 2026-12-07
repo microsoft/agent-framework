@@ -14,6 +14,7 @@ import logging
 import warnings
 import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, Mock, call, patch
@@ -2026,6 +2027,36 @@ class TestMCPSkillsSourceExtensionDiscovery:
             assert isinstance(skill, _ListedMCPSkill)
             assert skill.server_name == "docs"
 
+    async def test_operation_scope_reconciles_connection_before_discovery_and_reads(self) -> None:
+        from mcp.client.extensions.skills import Skills
+
+        old_server, _ = self._server(advertise=False)
+        new_server, reads = self._server()
+        async with Client(old_server) as old_client, Client(new_server, extensions=[Skills()]) as new_client:
+            current = [old_client]
+            scopes: list[str] = []
+
+            @asynccontextmanager
+            async def operation_scope():
+                scopes.append("enter")
+                current[0] = new_client
+                try:
+                    yield
+                finally:
+                    scopes.append("exit")
+
+            source = MCPSkillsSource(session_provider=lambda: current[0], _operation_scope=operation_scope)
+            skills = await source.get_skills(_SOURCE_CTX)
+            skill = skills[0]
+            assert isinstance(skill, _ListedMCPSkill)
+            assert skill.server_name == "catalog"
+            assert await skill.get_content() == SAMPLE_SKILL_MD
+            resource = await skill.get_resource("references/checklist.md")
+            assert resource is not None
+            assert await resource.read() == "Checklist"
+            assert scopes == ["enter", "exit"] * 3
+            assert reads == ["skill://unit-converter/SKILL.md", self._CHECKLIST_URI]
+
     async def test_resource_limits_abort_the_catalog_before_any_skill_is_published(self) -> None:
         from mcp.client.extensions.skills import Skills
         from mcp.shared.skills import ListSkillsResult
@@ -3275,6 +3306,25 @@ class TestMCPSkillsSourceArchive:
         assert skill.frontmatter.name == "packaged-skill"
         content = await skill.get_content()
         assert "Instructions from an archive." in content
+
+    async def test_archive_discovery_scopes_index_and_archive_reads(self) -> None:
+        url = "skill://archives/packaged-skill.zip"
+        index = _make_archive_index("packaged-skill", url)
+        archive = _make_zip({"SKILL.md": ARCHIVE_SKILL_MD.encode()})
+        client = _archive_client(index, url, archive, "application/zip")
+        scopes: list[str] = []
+
+        @asynccontextmanager
+        async def operation_scope():
+            scopes.append("enter")
+            try:
+                yield
+            finally:
+                scopes.append("exit")
+
+        skills = await MCPSkillsSource(client=client, _operation_scope=operation_scope).get_skills(_SOURCE_CTX)
+        assert skills[0].frontmatter.name == "packaged-skill"
+        assert scopes == ["enter", "exit"] * 2
 
     async def test_targz_archive_is_rejected(self) -> None:
         url = "skill://archives/packaged-skill.tar.gz"

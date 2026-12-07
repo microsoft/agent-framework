@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from ._skills import (
         MCPSkillsSource,
         MCPSkillsSourceOptions,
+        _MCPSkillsOperationScope,  # pyright: ignore[reportPrivateUsage]
         _SkillResultAdapterFactory,  # pyright: ignore[reportPrivateUsage]
     )
 
@@ -617,11 +618,7 @@ def _mcp_tool_result_meta(
 
 def _capture_mcp_result(owner: object, mcp_type: Any) -> None:
     runtime_context = _mcp_tool_runtime_context.get()
-    capture = (
-        runtime_context.result_capture
-        if runtime_context is not None and runtime_context.owner is owner
-        else None
-    )
+    capture = runtime_context.result_capture if runtime_context is not None and runtime_context.owner is owner else None
     if capture is not None:
         capture.record(mcp_type)
 
@@ -1578,7 +1575,11 @@ class MCPTool:
             options=options,
             _result_adapter_factory=result_adapter_factory,
             _connection_provider=self._current_skills_connection,
+            _operation_scope=self._skills_operation_scope(),
         )
+
+    def _skills_operation_scope(self) -> _MCPSkillsOperationScope | None:
+        return None
 
     def _current_skills_connection(self) -> _MCPConnection:
         connection = self._connection
@@ -1675,9 +1676,7 @@ class MCPTool:
 
         runtime_context = _mcp_tool_runtime_context.get()
         capture = (
-            runtime_context.result_capture
-            if runtime_context is not None and runtime_context.owner is self
-            else None
+            runtime_context.result_capture if runtime_context is not None and runtime_context.owner is self else None
         )
         if capture is not None:
             capture.prepare_security_meta(mcp_type)
@@ -5397,9 +5396,7 @@ class MCPStreamableHTTPTool(MCPTool):
         """
         runtime_context = _mcp_tool_runtime_context.get()
         header_kwargs = (
-            runtime_context.runtime_kwargs
-            if runtime_context is not None and runtime_context.owner is self
-            else kwargs
+            runtime_context.runtime_kwargs if runtime_context is not None and runtime_context.owner is self else kwargs
         )
         headers = self._effective_headers(header_kwargs)
         with self._http_headers(headers, header_kwargs):
