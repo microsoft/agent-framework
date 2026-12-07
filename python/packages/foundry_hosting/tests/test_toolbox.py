@@ -19,6 +19,7 @@ import pytest
 from agent_framework import (
     Agent,
     FunctionInvocationContext,
+    MCPSkillsSourceOptions,
     MCPStreamableHTTPTool,
     Message,
     SkillsProvider,
@@ -923,7 +924,7 @@ async def test_skills_source_uses_connected_session(monkeypatch: pytest.MonkeyPa
     await resource_session.read_resource(cast(str, second_uri))
     new_session.read_resource.assert_awaited_once_with(str(second_uri))
     # No archive options set -> MCPSkillsSource is constructed with defaults.
-    assert captured_kwargs == {}
+    assert captured_kwargs == {"options": None}
 
 
 async def test_skills_source_keeps_identity_adapter_when_high_level_client_changes(
@@ -941,7 +942,7 @@ async def test_skills_source_keeps_identity_adapter_when_high_level_client_chang
     captured: dict[str, Callable[[], object]] = {}
 
     class _StubSkillsSource:
-        def __init__(self, *, session_provider: Callable[[], object]) -> None:
+        def __init__(self, *, session_provider: Callable[[], object], options: object) -> None:
             captured["session_provider"] = session_provider
 
         async def get_skills(self, context: SkillsSourceContext) -> list[str]:
@@ -982,12 +983,13 @@ async def test_skills_source_forwards_archive_options(monkeypatch: pytest.Monkey
 
     source = _FoundryToolboxSkillsSource(
         toolbox,
-        archive_options={"archive_resource_search_depth": 3, "archive_max_file_count": 5},
+        options=MCPSkillsSourceOptions(archive_resource_search_depth=3, archive_max_file_count=5),
     )
     await source.get_skills(_source_context())
 
-    # Only the explicitly-set archive options are forwarded to MCPSkillsSource.
-    assert captured["kwargs"] == {"archive_resource_search_depth": 3, "archive_max_file_count": 5}
+    assert captured["kwargs"] == {
+        "options": MCPSkillsSourceOptions(archive_resource_search_depth=3, archive_max_file_count=5)
+    }
 
 
 async def test_skills_source_requires_connection_via_provider() -> None:
@@ -1021,8 +1023,9 @@ def _patch_counting_mcp_source(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     read_count = [0]
 
     class _CountingSkillsSource:
-        def __init__(self, *, session_provider: object) -> None:
+        def __init__(self, *, session_provider: object, options: MCPSkillsSourceOptions | None) -> None:
             self._session_provider = session_provider
+            self._options = options
 
         async def get_skills(self, context: SkillsSourceContext) -> list[_FakeSkill]:
             read_count[0] += 1
@@ -1117,7 +1120,7 @@ def test_as_skills_provider_forwards_only_set_archive_options() -> None:
         _FoundryToolboxSkillsSource,
         toolbox.as_skills_provider(disable_caching=True)._source,  # pyright: ignore[reportPrivateUsage]
     )
-    assert default_source._archive_options == {}  # pyright: ignore[reportPrivateUsage]
+    assert default_source._options == MCPSkillsSourceOptions()  # pyright: ignore[reportPrivateUsage]
 
     source = cast(
         _FoundryToolboxSkillsSource,
@@ -1127,10 +1130,10 @@ def test_as_skills_provider_forwards_only_set_archive_options() -> None:
             archive_resource_search_depth=1,
         )._source,  # pyright: ignore[reportPrivateUsage]
     )
-    assert source._archive_options == {  # pyright: ignore[reportPrivateUsage]
-        "archive_max_size_bytes": 2048,
-        "archive_resource_search_depth": 1,
-    }
+    assert source._options == MCPSkillsSourceOptions(  # pyright: ignore[reportPrivateUsage]
+        archive_max_size_bytes=2048,
+        archive_resource_search_depth=1,
+    )
 
 
 class TestFoundryToolboxReconnection:

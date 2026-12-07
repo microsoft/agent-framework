@@ -4712,19 +4712,23 @@ def _parse_mcp_skill_index(text: str) -> _McpSkillIndex:
 def _resolve_mcp_connection_provider(
     client: Client | ClientSession | None,
     session_provider: Callable[[], Client | ClientSession] | None,
+    connection_provider: Callable[[], _MCPConnection] | None = None,
 ) -> Callable[[], _MCPConnection]:
-    """Normalize the two MCP connection inputs into one connection provider.
+    """Normalize the MCP connection inputs into one connection provider.
 
-    Callers supply **exactly one** of a fixed ``client`` or a
-    ``session_provider`` callable. A fixed client is wrapped in a provider that
-    always returns it; a provider is resolved on every call so a reconnecting
-    owner can supply its current high-level Client or low-level ClientSession.
+    Callers supply **exactly one** of a fixed ``client``, a ``session_provider``
+    callable, or a private ``connection_provider`` that already returns the
+    normalized connection (used by framework owners such as ``MCPTool``). A fixed
+    client is wrapped in a provider that always returns it; a provider is resolved
+    on every call so a reconnecting owner can supply its current connection.
     The ``session_provider`` name is retained for compatibility.
 
     Args:
         client: A fixed MCP client or session, or ``None``.
         session_provider: A callable returning the current high-level Client or
             low-level ClientSession, or ``None``.
+        connection_provider: A callable returning the current normalized MCP
+            connection, or ``None``.
 
     Returns:
         A callable returning the normalized MCP connection used for resource reads.
@@ -4733,6 +4737,8 @@ def _resolve_mcp_connection_provider(
         ValueError: If both or neither of *client* and *session_provider* are
             provided.
     """
+    if connection_provider is not None:
+        return connection_provider
     if session_provider is not None:
         if client is not None:
             raise ValueError("Provide exactly one of 'client' or 'session_provider'.")
@@ -4857,6 +4863,7 @@ class MCPSkill(Skill):
         *,
         session_provider: Callable[[], Client | ClientSession] | None = None,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
+        _connection_provider: Callable[[], _MCPConnection] | None = None,
     ) -> None:
         """Initialize an MCPSkill.
 
@@ -4878,6 +4885,9 @@ class MCPSkill(Skill):
                 MCPSkill borrows each returned connection and never enters or closes it.
             _result_adapter_factory: Private factory for adapting each successful
                 MCP resource read at the built-in skill tool boundary.
+            _connection_provider: Private callable returning the owner's current
+                normalized MCP connection, used instead of *client* or
+                *session_provider* by framework owners.
 
         Raises:
             ValueError: If both or neither of *client* and *session_provider* are
@@ -4886,7 +4896,7 @@ class MCPSkill(Skill):
         self._frontmatter = frontmatter
         self._skill_md_uri = skill_md_uri
         self._skill_root_uri = self._compute_skill_root_uri(skill_md_uri)
-        self._connection_provider = _resolve_mcp_connection_provider(client, session_provider)
+        self._connection_provider = _resolve_mcp_connection_provider(client, session_provider, _connection_provider)
         self._result_adapter_factory = _result_adapter_factory
         self._content: str | None = None
         self._result_adapter: _SkillResultAdapter | None = None
@@ -5961,6 +5971,95 @@ class _ArchiveEntryLoader:
 
 
 @experimental(feature_id=ExperimentalFeature.MCP_SKILLS)
+@dataclass(frozen=True)
+class MCPSkillsSourceOptions:
+    """Settings for :class:`MCPSkillsSource`.
+
+    Pass an instance to :class:`MCPSkillsSource`, :meth:`MCPTool.skills_source`, or
+    :meth:`SecureMCPToolProxy.skills_source`. Every value is validated when the
+    options are created, so each of those entry points applies the same rules.
+
+    Attributes:
+        max_discovery_items: Maximum entries published per skills catalog fetch.
+            Defaults to 1,000; ``None`` disables the limit. The MCP SDK fetches
+            every page before the limit applies, so it bounds what is published,
+            not network traffic. Entries beyond the limit are dropped with a warning.
+        mcp_skill_discovery_timeout: Maximum time in whole seconds for the SDK to
+            fetch the complete ``skills/list`` catalog, including all pages. Defaults
+            to 10 seconds; ``None`` disables the timeout and should be used only with
+            trusted servers. This bounds elapsed time, not the size or number of
+            entries fetched.
+        max_skill_resources: Maximum number of resources per extension-listed skill,
+            including SKILL.md. Defaults to 512.
+        max_skill_size_bytes: Maximum combined declared or fetched resource size, in
+            bytes, per extension-listed skill. Defaults to 16 MiB. This does not limit
+            the encoded response received by the SDK.
+        archive_resource_extensions: Allowed file extensions for resources discovered
+            in ``archive``-type skills. When ``None`` (the default), the file-source
+            default set (``.md``, ``.json``, ``.yaml``, ``.yml``, ``.csv``, ``.xml``,
+            ``.txt``) is used. Files that would otherwise be scripts are never exposed
+            as runnable.
+        archive_resource_search_depth: Maximum depth to search for resource files
+            within each archive skill. ``1`` searches only the skill root; ``2`` (the
+            default) searches the root plus one level of subdirectories.
+        archive_max_file_count: Maximum number of files that may be extracted from a
+            single archive skill (excessive-file-count DoS guard). Defaults to ``20``.
+            An archive that exceeds the limit is skipped.
+        archive_max_size_bytes: Maximum size, in bytes, of a downloaded archive skill
+            resource. Defaults to 1 MiB. An archive that exceeds the limit is skipped.
+        archive_max_uncompressed_size_bytes: Maximum total uncompressed size, in bytes,
+            of all files extracted from a single archive skill (decompression-bomb
+            guard). Defaults to 1 MiB. An archive that exceeds the limit is skipped.
+
+    Raises:
+        ValueError: If *max_discovery_items* is non-positive and not ``None``, if
+            *mcp_skill_discovery_timeout* is not a positive integer or ``None``, if
+            *archive_resource_search_depth* is less than 1, or if any other limit is
+            non-positive.
+
+    Examples:
+        .. code-block:: python
+
+            from agent_framework import MCPSkillsSourceOptions, SkillsProvider
+
+            options = MCPSkillsSourceOptions(max_discovery_items=100, archive_max_file_count=10)
+            skills_provider = SkillsProvider(tool.skills_source(options))
+    """
+
+    max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS
+    mcp_skill_discovery_timeout: int | None = _DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS
+    max_skill_resources: int = _DEFAULT_MCP_SKILL_MAX_RESOURCES
+    max_skill_size_bytes: int = _DEFAULT_MCP_SKILL_MAX_TOTAL_BYTES
+    archive_resource_extensions: tuple[str, ...] | None = None
+    archive_resource_search_depth: int = DEFAULT_SEARCH_DEPTH
+    archive_max_file_count: int = _DEFAULT_ARCHIVE_MAX_FILE_COUNT
+    archive_max_size_bytes: int = _DEFAULT_ARCHIVE_MAX_SIZE_BYTES
+    archive_max_uncompressed_size_bytes: int = _DEFAULT_ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES
+
+    def __post_init__(self) -> None:
+        if self.max_discovery_items is not None and self.max_discovery_items <= 0:
+            raise ValueError("max_discovery_items must be positive or None.")
+        if self.mcp_skill_discovery_timeout is not None and (
+            isinstance(self.mcp_skill_discovery_timeout, bool)
+            or not isinstance(self.mcp_skill_discovery_timeout, int)
+            or self.mcp_skill_discovery_timeout <= 0
+        ):
+            raise ValueError("mcp_skill_discovery_timeout must be a positive integer or None.")
+        if self.max_skill_resources <= 0:
+            raise ValueError("max_skill_resources must be positive.")
+        if self.max_skill_size_bytes <= 0:
+            raise ValueError("max_skill_size_bytes must be positive.")
+        if self.archive_resource_search_depth < 1:
+            raise ValueError(f"archive_resource_search_depth must be >= 1, got {self.archive_resource_search_depth}.")
+        if self.archive_max_file_count <= 0:
+            raise ValueError("archive_max_file_count must be positive.")
+        if self.archive_max_size_bytes <= 0:
+            raise ValueError("archive_max_size_bytes must be positive.")
+        if self.archive_max_uncompressed_size_bytes <= 0:
+            raise ValueError("archive_max_uncompressed_size_bytes must be positive.")
+
+
+@experimental(feature_id=ExperimentalFeature.MCP_SKILLS)
 class MCPSkillsSource(SkillsSource):
     """A :class:`SkillsSource` that discovers Agent Skills served over MCP.
 
@@ -6011,8 +6110,8 @@ class MCPSkillsSource(SkillsSource):
     If ``skill://index.json`` is absent, unreadable, empty, or fails to
     parse, this source returns an empty list.
 
-    Archive extraction behavior is configured via the ``archive_*`` constructor
-    keyword arguments. Because Python's :class:`CachingSkillsSource` decorator
+    Archive extraction behavior is configured via the ``archive_*`` fields of
+    :class:`MCPSkillsSourceOptions`. Because Python's :class:`CachingSkillsSource` decorator
     already provides refresh/caching for any source, this source does not offer
     a separate refresh interval; wrap it in :class:`CachingSkillsSource` to cache.
 
@@ -6033,10 +6132,11 @@ class MCPSkillsSource(SkillsSource):
         Caller-created Clients must register ``mcp.client.extensions.skills.Skills()``
         at construction to opt into the Skills extension; this source never modifies
         their extension registration. MCP tools register it when created with
-        ``extensions=[MCPSkillsExtension()]``.
+        ``extensions=[MCPSkillsExtension()]``; use :meth:`MCPTool.skills_source`
+        to create a source from such a tool.
         Caller-owned ``ClientSession`` connections remain legacy-only
         (``skill://index.json``). Listed skills stay bound to the Client they
-        were listed on.
+        were listed on; after a reconnect, re-list them to use the new Client.
 
     Archive digests:
         An archive entry's non-null ``digest`` must be ``sha256:`` followed by
@@ -6097,16 +6197,9 @@ class MCPSkillsSource(SkillsSource):
         *,
         session_provider: Callable[[], Client | ClientSession] | None = None,
         server_label: str | None = None,
+        options: MCPSkillsSourceOptions | None = None,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
-        max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
-        mcp_skill_discovery_timeout: int | None = _DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS,
-        max_skill_resources: int = _DEFAULT_MCP_SKILL_MAX_RESOURCES,
-        max_skill_size_bytes: int = _DEFAULT_MCP_SKILL_MAX_TOTAL_BYTES,
-        archive_resource_extensions: tuple[str, ...] | None = None,
-        archive_resource_search_depth: int = DEFAULT_SEARCH_DEPTH,
-        archive_max_file_count: int = _DEFAULT_ARCHIVE_MAX_FILE_COUNT,
-        archive_max_size_bytes: int = _DEFAULT_ARCHIVE_MAX_SIZE_BYTES,
-        archive_max_uncompressed_size_bytes: int = _DEFAULT_ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES,
+        _connection_provider: Callable[[], _MCPConnection] | None = None,
     ) -> None:
         """Initialize an MCPSkillsSource.
 
@@ -6128,72 +6221,28 @@ class MCPSkillsSource(SkillsSource):
             server_label: Host-assigned label recorded as each extension-listed
                 skill's ``server_name``. When omitted, the server's self-reported
                 ``serverInfo.name`` is used; treat that fallback as untrusted.
+            options: Discovery, resource, and archive limits. Defaults to
+                ``MCPSkillsSourceOptions()``.
             _result_adapter_factory: Private factory for adapting successful
                 MCP resource reads at the built-in skill tool boundary.
-            max_discovery_items: Maximum entries published per skills catalog
-                fetch. Defaults to 1,000; ``None`` disables the limit. The MCP SDK
-                fetches every page before the limit applies, so it bounds what
-                is published, not network traffic. Entries beyond the limit are
-                dropped with a warning.
-            mcp_skill_discovery_timeout: Maximum time in whole seconds for the SDK to fetch
-                the complete ``skills/list`` catalog, including all pages. Defaults
-                to 10 seconds; ``None`` disables the timeout and should be used only
-                with trusted servers. This bounds elapsed time, not the size or
-                number of entries fetched.
-            max_skill_resources: Maximum number of resources per extension-listed skill,
-                including SKILL.md. Defaults to 512 and must be positive.
-            max_skill_size_bytes: Maximum combined declared or fetched resource size,
-                in bytes, per extension-listed skill. Defaults to 16 MiB and must be
-                positive. This does not limit the encoded response received by the SDK.
-            archive_resource_extensions: Allowed file extensions for resources discovered
-                in ``archive``-type skills. When ``None`` (the default), the file-source
-                default set (``.md``, ``.json``, ``.yaml``, ``.yml``, ``.csv``, ``.xml``,
-                ``.txt``) is used. Files that would otherwise be scripts are never exposed
-                as runnable.
-            archive_resource_search_depth: Maximum depth to search for resource files
-                within each archive skill. ``1`` searches only the skill root; ``2`` (the
-                default) searches the root plus one level of subdirectories. Must be >= 1.
-            archive_max_file_count: Maximum number of files that may be extracted from a
-                single archive skill (excessive-file-count DoS guard). Defaults to ``20``.
-                An archive that exceeds the limit is skipped.
-            archive_max_size_bytes: Maximum size, in bytes, of a downloaded archive skill
-                resource. Defaults to ``1 MB``. An archive that exceeds the limit is skipped.
-            archive_max_uncompressed_size_bytes: Maximum total uncompressed size, in bytes,
-                of all files extracted from a single archive skill (decompression-bomb
-                guard). Defaults to ``1 MB``. An archive that exceeds the limit is skipped.
+            _connection_provider: Private callable returning the owner's current
+                normalized MCP connection, used instead of *client* or
+                *session_provider* by framework owners such as
+                :meth:`MCPTool.skills_source`.
 
         Raises:
             ValueError: If both or neither of *client* and *session_provider* are provided.
-                Also raised if *max_discovery_items* is non-positive and not ``None``,
-                if *mcp_skill_discovery_timeout* is not a positive integer or ``None``,
-                or if an extension skill resource limit is non-positive.
         """
-        if max_discovery_items is not None and max_discovery_items <= 0:
-            raise ValueError("max_discovery_items must be positive or None.")
-        if mcp_skill_discovery_timeout is not None and (
-            isinstance(mcp_skill_discovery_timeout, bool)
-            or not isinstance(mcp_skill_discovery_timeout, int)
-            or mcp_skill_discovery_timeout <= 0
-        ):
-            raise ValueError("mcp_skill_discovery_timeout must be a positive integer or None.")
-        if max_skill_resources <= 0:
-            raise ValueError("max_skill_resources must be positive.")
-        if max_skill_size_bytes <= 0:
-            raise ValueError("max_skill_size_bytes must be positive.")
-
-        self._connection_provider = _resolve_mcp_connection_provider(client, session_provider)
+        self._options = options if options is not None else MCPSkillsSourceOptions()
+        self._connection_provider = _resolve_mcp_connection_provider(client, session_provider, _connection_provider)
         self._server_label = server_label
         self._result_adapter_factory = _result_adapter_factory
-        self._max_discovery_items = max_discovery_items
-        self._mcp_skill_discovery_timeout = mcp_skill_discovery_timeout
-        self._max_skill_resources = max_skill_resources
-        self._max_skill_size_bytes = max_skill_size_bytes
         self._archive_loader = _ArchiveEntryLoader(
-            resource_extensions=archive_resource_extensions,
-            resource_search_depth=archive_resource_search_depth,
-            max_file_count=archive_max_file_count,
-            max_size_bytes=archive_max_size_bytes,
-            max_uncompressed_size_bytes=archive_max_uncompressed_size_bytes,
+            resource_extensions=self._options.archive_resource_extensions,
+            resource_search_depth=self._options.archive_resource_search_depth,
+            max_file_count=self._options.archive_max_file_count,
+            max_size_bytes=self._options.archive_max_size_bytes,
+            max_uncompressed_size_bytes=self._options.archive_max_uncompressed_size_bytes,
             result_adapter_factory=_result_adapter_factory,
         )
 
@@ -6288,8 +6337,8 @@ class MCPSkillsSource(SkillsSource):
                     advertised_skill,
                     server_name=server_name,
                     client=client,
-                    max_skill_resources=self._max_skill_resources,
-                    max_skill_size_bytes=self._max_skill_size_bytes,
+                    max_skill_resources=self._options.max_skill_resources,
+                    max_skill_size_bytes=self._options.max_skill_size_bytes,
                     _result_adapter_factory=self._result_adapter_factory,
                 )
             except Exception as ex:
@@ -6319,23 +6368,23 @@ class MCPSkillsSource(SkillsSource):
         """
         from mcp.client.extensions.skills import Skills
 
-        timeout_scope = asyncio.timeout(self._mcp_skill_discovery_timeout)
+        timeout_scope = asyncio.timeout(self._options.mcp_skill_discovery_timeout)
         try:
             async with timeout_scope:
                 skills = await client.extension(Skills).list_skills()
         except TimeoutError as ex:
             if not timeout_scope.expired():
                 raise
-            timeout = self._mcp_skill_discovery_timeout
+            timeout = self._options.mcp_skill_discovery_timeout
             raise TimeoutError(f"MCP skills discovery exceeded mcp_skill_discovery_timeout={timeout} seconds.") from ex
 
-        if self._max_discovery_items is not None and len(skills) > self._max_discovery_items:
+        if self._options.max_discovery_items is not None and len(skills) > self._options.max_discovery_items:
             logger.warning(
                 "MCP skills discovery returned %d skills; publishing the first %d (max_discovery_items).",
                 len(skills),
-                self._max_discovery_items,
+                self._options.max_discovery_items,
             )
-            skills = skills[: self._max_discovery_items]
+            skills = skills[: self._options.max_discovery_items]
         return skills
 
     async def _try_read_index(self, connection: _MCPConnection) -> _McpSkillIndex | None:
@@ -6367,14 +6416,6 @@ class MCPSkillsSource(SkillsSource):
         except (json.JSONDecodeError, ValueError):
             logger.warning("Failed to parse skill://index.json JSON document.", exc_info=True)
             return None
-
-    def _current_connection_source(self) -> Client | ClientSession:
-        connection = self._connection_provider()
-        if connection.client is not None:
-            return connection.client
-        if connection.session is not None:
-            return connection.session
-        raise RuntimeError("MCP connection has neither a Client nor a ClientSession.")
 
     def _try_create_skill(self, entry: _McpSkillIndexEntry) -> MCPSkill | None:
         """Attempt to create an :class:`MCPSkill` from a ``skill-md`` index entry.
@@ -6410,7 +6451,7 @@ class MCPSkillsSource(SkillsSource):
         return MCPSkill(
             frontmatter=fm,
             skill_md_uri=entry.url,
-            session_provider=self._current_connection_source,
+            _connection_provider=self._connection_provider,
             _result_adapter_factory=self._result_adapter_factory,
         )
 

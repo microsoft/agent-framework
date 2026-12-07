@@ -79,7 +79,7 @@ from ._types import Content, Message
 if TYPE_CHECKING:
     from ._clients import SupportsChatGetResponse
     from ._mcp import MCPTool
-    from ._skills import SkillsSource
+    from ._skills import MCPSkillsSourceOptions, SkillsSource
 
 __all__ = [
     "PRINCIPAL_METADATA_KEY",
@@ -6717,37 +6717,28 @@ class SecureMCPToolProxy:
         """Access the underlying ``MCPTool`` instance."""
         return self._mcp_tool
 
-    def skills_source(self, **source_options: Any) -> SkillsSource:
+    def skills_source(self, options: MCPSkillsSourceOptions | None = None) -> SkillsSource:
         """Create an MCP Skills source using this proxy's connection and IFC policy.
 
-        The source resolves the proxy's current MCP connection for every
-        discovery and resource read, so it follows framework-owned reconnects.
-        Skill content and resources use the same ``default_integrity`` and
-        ``server_ifc_policy`` as MCP tools and prompts. Direct
-        :class:`MCPSkillsSource` construction remains unlabeled.
+        Builds on :meth:`MCPTool.skills_source`: the source resolves the wrapped
+        tool's current MCP connection on every discovery, and extension-listed
+        skills stay bound to the Client they were listed on. Skill content and
+        resources use the same ``default_integrity`` and ``server_ifc_policy`` as
+        MCP tools and prompts. Direct :class:`MCPSkillsSource` construction and
+        ``MCPTool.skills_source()`` remain unlabeled.
 
-        Keyword Args:
-            source_options: ``MCPSkillsSource`` options, including
-                ``mcp_skill_discovery_timeout`` and archive options such as
-                ``archive_resource_extensions`` and size limits. Connection
-                and result-adapter options are owned by this proxy.
+        Args:
+            options: Discovery, resource, and archive limits for the source. Defaults
+                to ``MCPSkillsSourceOptions()``. Connection, server label, and result
+                adapter are owned by this proxy.
 
         Returns:
             A configured ``MCPSkillsSource`` for use with ``SkillsProvider``.
 
         Raises:
-            TypeError: If a caller tries to replace proxy-owned connection or
-                result-adapter options.
             RuntimeError: When the source is read while the proxy is disconnected.
         """
         from ._mcp import _retain_mcp_result_security_meta  # pyright: ignore[reportPrivateUsage]
-        from ._skills import MCPSkillsSource
-
-        reserved = {"client", "session_provider", "_result_adapter_factory"}
-        invalid = reserved.intersection(source_options)
-        if invalid:
-            names = ", ".join(sorted(invalid))
-            raise TypeError(f"skills_source() owns these option(s): {names}.")
 
         local_label = ContentLabel(
             integrity=self._default_integrity,
@@ -6762,23 +6753,12 @@ class SecureMCPToolProxy:
                 server_ifc_policy,
             )
 
-        return MCPSkillsSource(
-            session_provider=self._current_skills_connection,
-            _result_adapter_factory=result_adapter_factory,
-            **source_options,
+        return self._mcp_tool._create_skills_source(  # pyright: ignore[reportPrivateUsage]
+            options,
+            result_adapter_factory=result_adapter_factory,
         )
 
     # -- Internal --
-
-    def _current_skills_connection(self) -> Any:
-        connection = self._mcp_tool._connection  # pyright: ignore[reportPrivateUsage]
-        if connection is None:
-            raise RuntimeError("SecureMCPToolProxy must be connected before reading MCP Skills.")
-        if connection.client is not None:
-            return connection.client
-        if connection.session is not None:
-            return connection.session
-        raise RuntimeError("The active MCP connection cannot read Skills resources.")
 
     def _bind_function_load_callback(self) -> bool:
         current = self._mcp_tool._function_load_callback  # pyright: ignore[reportPrivateUsage]
