@@ -95,6 +95,9 @@ uv run poe test
   packages during local iteration; reserve the workspace-wide form for CI or an intentional full audit. The same
   project task can drive repo-wide upper-bound automation by using `--package "*"` and omitting `--dependency`.
 - Prefer targeted lock updates with `uv lock --upgrade-package <dependency-name>` to reduce `uv.lock` merge conflicts.
+- The root workspace and standalone Lab project apply a seven-day `exclude-newer` cutoff to the public PyPI index.
+  This uses uv's `index-exclude-newer` preview feature. A proxy selected with `UV_DEFAULT_INDEX` does not inherit the
+  PyPI cutoff. Keep proxy registry and artifact URLs out of committed lockfiles.
 - Use `add-dependency-and-validate-bounds` for package-scoped dependency additions plus bound validation in one command.
 - Keep the test framework and Poe in the root `dev` group across Python
   versions. Put script-only libraries in `tool-runtime`. Put tools used by

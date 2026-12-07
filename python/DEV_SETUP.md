@@ -101,6 +101,46 @@ uv sync --all-extras --all-groups
 uv run poe test
 ```
 
+## Dependencies and lockfiles
+
+### What `uv.lock` is for
+
+`uv.lock` exists only to make development, CI, and release builds repeatable. It is not part of the published
+packages. After a package is built and published, the dependency ranges in its `pyproject.toml` are the source of
+truth: users get any versions in those ranges that their resolver selects, not the versions in `uv.lock`.
+
+So:
+
+- Declare the real supported range for every runtime dependency in the package's `pyproject.toml`. Do not rely on
+  the lockfile to keep users away from incompatible versions.
+- Do not pin a runtime dependency to a single version only because that version is in the lockfile.
+- In many cases, there is no need to update the lockfile when raising a dependency's upper bound. If the code starts
+  using a new API from that dependency, evaluate the new version and update the lockfile to test it.
+- Use the dependency bounds tasks (`validate-dependency-bounds-*` below) to check that the declared ranges work.
+
+### Package index and version holdoff
+
+The root workspace and standalone Lab project configure a seven-day `exclude-newer` cutoff on the public PyPI index.
+This setting uses uv's `index-exclude-newer` preview feature. It applies only when resolving packages from PyPI. If a
+command overrides the default index with the Microsoft package proxy, this PyPI cutoff does not apply; the proxy
+applies its own availability delay. The cutoff affects dependency resolution only. It does not change packages
+already recorded in a frozen lockfile. Isolated CI commands that do not load project configuration specify the same
+cutoff when using PyPI.
+
+The committed lockfiles use PyPI registry and artifact URLs. A lockfile generated through a proxy can contain proxy
+URLs; do not commit those URLs. If your network cannot access PyPI, use an environment that can, or ask a maintainer
+to refresh the lockfile.
+
+Run lock updates from the `python/` directory:
+
+```bash
+uv lock --upgrade-package <dependency-name>
+uv run poe install
+```
+
+The pre-commit checks verify that the root lockfile is current. Frozen installs download the URLs in the lockfile;
+setting `UV_DEFAULT_INDEX` alone does not redirect those downloads to a proxy.
+
 ## VSCode Setup
 
 Install the [Python extension](https://marketplace.visualstudio.com/items?itemName=ms-python.python) for VSCode.
@@ -279,6 +319,7 @@ and added only to commands that need them. Package-specific test fixtures use
 `test` groups. The standalone Lab project keeps its own development and
 feature groups, including `tau2`, under `packages/lab/pyproject.toml`.
 For intentional dependency upgrades, run `uv lock --upgrade-package <dependency-name>` and then run `uv run poe install`.
+See [Dependencies and lockfiles](#dependencies-and-lockfiles) before you raise a lower bound or pin a new release.
 
 For repo-wide development dependency refreshes, run `uv run poe upgrade-dev-dependencies` to repin exact
 dependencies in development groups and `tooling/`, refresh
