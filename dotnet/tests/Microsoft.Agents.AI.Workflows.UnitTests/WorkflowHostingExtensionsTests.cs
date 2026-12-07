@@ -7,11 +7,60 @@ using Microsoft.Agents.AI.Workflows.InProc;
 namespace Microsoft.Agents.AI.Workflows.UnitTests;
 
 /// <summary>
-/// Covers <see cref="WorkflowHostingExtensions.WithCheckpointing"/>, which lets a host redirect
-/// where an already-built workflow agent writes its checkpoints.
+/// Covers creating workflow agents and configuring where they write their checkpoints.
 /// </summary>
 public class WorkflowHostingExtensionsTests
 {
+    [Fact]
+    public void AsAIAgent_WithOptions_ReadsSettingsAtCreation()
+    {
+        // Arrange
+        Workflow workflow = new ConcurrentWorkflowBuilder(new OrchestrationTestHelpers.DoubleEchoAgent("inner")).Build();
+        var options = new WorkflowAgentOptions
+        {
+            Id = "custom-id",
+            Name = "custom-name",
+            Description = "Custom description",
+            ExecutionEnvironment = InProcessExecution.Concurrent.WithCheckpointing(CheckpointManager.CreateInMemory()),
+        };
+
+        // Act
+        AIAgent agent = workflow.AsAIAgent(options);
+        options.Id = null;
+        options.Name = null;
+        options.Description = null;
+        options.ExecutionEnvironment = null;
+
+        // Assert
+        Assert.Equal("custom-id", agent.Id);
+        Assert.Equal("custom-name", agent.Name);
+        Assert.Equal("Custom description", agent.Description);
+        Assert.True(agent.GetService<WorkflowAgentMetadata>()?.UsesOwnCheckpointStorage);
+    }
+
+    [Fact]
+    public void AsAIAgent_WithNullId_GeneratesAnId()
+    {
+        // Arrange
+        Workflow workflow = new ConcurrentWorkflowBuilder(new OrchestrationTestHelpers.DoubleEchoAgent("inner")).Build();
+
+        // Act
+        AIAgent agent = workflow.AsAIAgent(id: null);
+
+        // Assert
+        Assert.False(string.IsNullOrEmpty(agent.Id));
+    }
+
+    [Fact]
+    public void AsAIAgent_NullOptions_Throws()
+    {
+        // Arrange
+        Workflow workflow = new ConcurrentWorkflowBuilder(new OrchestrationTestHelpers.DoubleEchoAgent("inner")).Build();
+
+        // Act & Assert
+        Assert.Throws<ArgumentNullException>("options", () => workflow.AsAIAgent(options: null!));
+    }
+
     [Fact]
     public void WithCheckpointing_AgentThatDoesNotHostAWorkflow_IsLeftAlone()
     {
