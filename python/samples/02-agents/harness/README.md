@@ -28,6 +28,20 @@ File memory is enabled by default and uses `FileSystemAgentFileStore` rooted at
 `{cwd}/agent-file-memory`. Pass `file_memory_store` to provide a custom store, or
 set `disable_file_memory=True` to omit the file-memory provider.
 
+## Choosing a harness style
+
+The [Freehand paper](https://arxiv.org/abs/2612.02442) reports that model capability changes
+the trade-off between a preset harness and a minimal one:
+
+| Model tier in the paper's evaluation | Reported result | Pattern to consider |
+|--------------------------------------|-----------------|---------------------|
+| Lower-tier models | First-party harnesses led Freehand by 5.1-6.7 score points. | Try an opinionated harness such as `create_harness_agent` when built-in structure and workflow help guide the model. |
+| Frontier models | Freehand led first-party harnesses by 2.5-7.6 score points. | Try the Freehand sample when the model can benefit from choosing its own shell workflow and history. |
+
+These are results from the paper's benchmarks, not a direct comparison of Agent Framework's
+`create_harness_agent` with this sample. Treat model tier as a starting hypothesis, not a rule;
+evaluate accuracy, cost, and latency on your own tasks.
+
 ## Samples
 
 | File | Description |
