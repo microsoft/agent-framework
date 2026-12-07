@@ -84,7 +84,10 @@ are logged and ignored (`extra_fields="warn"`, the default); use `extra_fields="
 `ParsedHostedAgentRequest(messages, options)`. In [options.py](options.py), the parser forwards only `temperature`,
 so a caller's `max_output_tokens=300` is ignored and the model receives the agent's `max_tokens=256` default.
 The parser owns its options and should allowlist caller-controlled settings. The host does not filter option keys
-or inspect `extra_body`; developer-provided transport overrides can affect storage and history.
+or inspect `extra_body`; developer-provided transport overrides can affect storage and history. A custom parser
+also replaces the host's default input validation, so [options.py](options.py) calls
+`request.get_input_messages(allowed_roles={"user"})` to keep rejecting caller-supplied system, developer,
+assistant, and tool items.
 
 `history_source="host_managed"` and `history_source="agent_managed"` retain their existing meaning without a
 deprecation warning. For **stored** requests, `"agent_managed"` passes only new input to the agent, whose

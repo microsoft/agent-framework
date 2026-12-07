@@ -26,7 +26,11 @@ def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[FoundryCh
     temperature = request.options.get("temperature")
     if temperature is not None:
         options["temperature"] = temperature
-    return ParsedHostedAgentRequest[FoundryChatOptions](messages=request.get_input_messages(), options=options)
+    # A custom parser replaces the host's default input validation, so keep accepting only user messages.
+    return ParsedHostedAgentRequest[FoundryChatOptions](
+        messages=request.get_input_messages(allowed_roles={"user"}),
+        options=options,
+    )
 
 
 def main() -> None:
