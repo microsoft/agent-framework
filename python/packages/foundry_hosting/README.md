@@ -369,9 +369,10 @@ history or decode pending replies. `agent=workflow.as_agent()` is no longer supp
 Wrapper context providers, history, event projection, and request-info translation are
 not silently unwrapped. See [Migrate `WorkflowAgent` hosting](#migrate-workflowagent-hosting).
 
-With `background_recovery=True`, native workflows can recover through saved checkpoints. The application must also
-enable the AgentServer resilient task subsystem with `set_resilient_tasks_enabled(True)`; the host option does not
-enable it. SDK-specific persistence requirements still apply.
+With `background_recovery=True`, native workflows can recover through saved checkpoints. Responses hosts use this
+option independently. The public SDK function `azure.ai.agentserver.core.tasks.set_resilient_tasks_enabled`
+configures the process-wide Invocations task runtime, so MAF does not change it for Responses hosts. It is not
+required for Responses recovery. SDK-specific persistence requirements still apply.
 Host-owned checkpoint/output pairs
 recover emitted output and usage without selecting newer unpaired workflow
 state. This is not an exactly-once guarantee for external tools: make
@@ -500,8 +501,7 @@ version is assumed. Non-steerable agent background polling is unchanged.
 
 `background_source="inference_service"` requires `history_source="inference_service"`. Native workflow hosts run
 outer background in the host, reject `background` in constituent agent defaults and options, and recover only
-stored background responses with `background_recovery=True` and the separately enabled AgentServer resilient task
-subsystem.
+stored background responses with `background_recovery=True`.
 
 ### Responses input policy
 

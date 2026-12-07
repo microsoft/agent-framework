@@ -1,10 +1,10 @@
 # Resilient native Responses workflow
 
 This sample uses `ResponsesWorkflowHostServer` with a required request-aware factory
-and parser, runs a typed countdown as a native workflow, and opts into the
-AgentServer resilient task subsystem separately from the host's
-`background_recovery=True` option. The host option permits recovery of eligible
-stored background responses; it does not enable the task subsystem. Each acknowledged MAF checkpoint is paired
+and parser, and runs a typed countdown as a native workflow. The host's
+`background_recovery=True` option permits recovery of eligible stored background
+responses through the Responses host; no separate AgentServer task toggle is needed.
+Each acknowledged MAF checkpoint is paired
 with the exact caller-visible Responses output and usage produced from it.
 Recovery therefore resumes the same outer `response.id` from that pair rather
 than selecting an unrelated latest checkpoint.

@@ -44,7 +44,6 @@ from agent_framework import (
     tool,
 )
 from agent_framework.foundry import FoundryChatClient, FoundryChatOptions
-from azure.ai.agentserver.core.tasks import set_resilient_tasks_enabled
 from azure.ai.agentserver.responses import InMemoryResponseProvider
 from azure.identity import AzureCliCredential
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
@@ -1122,7 +1121,6 @@ def _run_resilient_server(
     os.dup2(log_file.fileno(), 1)
     os.dup2(log_file.fileno(), 2)
     os.environ["AGENTSERVER_STATE_ROOT"] = state_root
-    set_resilient_tasks_enabled(True)
 
     async def parse_input(request: ResponsesRequest) -> WorkflowTurn[list[Message]]:
         return WorkflowTurn(input=request.get_input_messages())

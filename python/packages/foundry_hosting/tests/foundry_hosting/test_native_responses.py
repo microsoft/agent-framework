@@ -1794,10 +1794,6 @@ async def test_native_workflow_does_not_cite_terminal_intermediate_output() -> N
 
 
 async def test_native_workflow_recovers_pending_sources(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    from azure.ai.agentserver.core.tasks import resilient_tasks_enabled, set_resilient_tasks_enabled
-
-    enabled = resilient_tasks_enabled()
-    set_resilient_tasks_enabled(True)
     monkeypatch.setenv("AGENTSERVER_SHUTDOWN_GRACE_SECONDS", "0.1")
     started, release, stopped, paired = (asyncio.Event() for _ in range(4))
 
@@ -1844,7 +1840,6 @@ async def test_native_workflow_recovers_pending_sources(tmp_path: Any, monkeypat
         assert messages[1]["content"][0]["annotations"] == _expected_source_citations("Final answer")
     finally:
         release.set()
-        set_resilient_tasks_enabled(enabled)
 
 
 @pytest.mark.parametrize("initial_step", [0, 1])
@@ -2584,10 +2579,6 @@ async def test_real_sdk_shutdown_and_restart_recovers_exact_background_output(
     monkeypatch: pytest.MonkeyPatch,
     outer_checkpoint_failure: bool,
 ) -> None:
-    from azure.ai.agentserver.core.tasks import resilient_tasks_enabled, set_resilient_tasks_enabled
-
-    enabled = resilient_tasks_enabled()
-    set_resilient_tasks_enabled(True)
     monkeypatch.setenv("AGENTSERVER_SHUTDOWN_GRACE_SECONDS", "0.1")
     started, release, stopped = (asyncio.Event() for _ in range(3))
 
@@ -2659,4 +2650,3 @@ async def test_real_sdk_shutdown_and_restart_recovers_exact_background_output(
         assert result["usage"]["total_tokens"] == 6
     finally:
         release.set()
-        set_resilient_tasks_enabled(enabled)

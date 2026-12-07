@@ -1016,7 +1016,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 defaulting to `False`. This does not start background execution or guarantee recovery or
                 exactly-once effects. Regular agents currently recover only saved inference-service
                 continuations, so this requires inference-service history and background. Native workflows
-                recover from checkpoints and also require the AgentServer resilient task subsystem.
+                recover from checkpoints using this Responses option. `set_resilient_tasks_enabled` configures
+                the process-wide Invocations task runtime; it is not required for Responses hosts, so MAF leaves
+                that setting unchanged.
             parse_input: Sync or async parser receiving the `ResponsesRequest` and returning `ParsedHostedAgentRequest`.
                 Without a parser, the host converts this turn's Responses `input` (including approval replies)
                 and passes no run options; request settings such as `temperature` or `tools` are not forwarded.

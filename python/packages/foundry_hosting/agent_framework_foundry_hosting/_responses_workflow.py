@@ -520,8 +520,9 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 A failing handler is logged and does not prevent later handlers.
             background_recovery: Permit SDK recovery of eligible stored background responses, defaulting
                 to `False`. Recovery resumes from workflow checkpoints; it does not enable inner provider
-                background or guarantee recovery or exactly-once effects. The AgentServer resilient task
-                subsystem must also be enabled separately. Framework-generated SDK options keep steering disabled.
+                background or guarantee recovery or exactly-once effects. The SDK's
+                `set_resilient_tasks_enabled` setting controls the process-wide Invocations task runtime;
+                Responses hosts use this option independently. Framework-generated SDK options keep steering disabled.
             log_level: Logging level forwarded unchanged to AgentServer. `None` preserves the SDK default.
             agent_server_kwargs: Caller-owned settings expanded into the AgentServer SDK constructor.
                 Hosting does not validate their contents or mutate the mapping. SDK errors propagate.
