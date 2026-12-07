@@ -318,32 +318,35 @@ async def main() -> None:
     # For one rate across all token types, pass only a default, e.g. Meter(costs={"default": 10.00}).
     meter = Meter()
 
-    async with shell, AzureCliCredential() as credential:
-        async with FoundryChatClient(
+    async with (
+        shell,
+        AzureCliCredential() as credential,
+        FoundryChatClient(
             project_endpoint=os.environ["FOUNDRY_PROJECT_ENDPOINT"],
             model=os.environ["FOUNDRY_MODEL"],
             credential=credential,
-        ) as client:
-            # The default iteration cap forces the model to stop calling tools. Freehand lets the
-            # model decide when it is done, and stops on budget or context size instead.
-            client.function_invocation_configuration["max_iterations"] = 500
+        ) as client,
+    ):
+        # The default iteration cap forces the model to stop calling tools. Freehand lets the
+        # model decide when it is done, and stops on budget or context size instead.
+        client.function_invocation_configuration["max_iterations"] = 500
 
-            agent = Agent(
-                client=client,
-                name="Freehand",
-                instructions=FREEHAND_PROMPT,
-                context_providers=[
-                    FileHistoryProvider(workspace),
-                    FreehandContextProvider(shell, meter),
-                ],
-                # Reload history for every service call so edits from the previous tool call take effect.
-                require_per_service_call_history_persistence=True,
-                # store=False: the service must not keep its own copy of the conversation,
-                # otherwise the model's edits to the history file would have no effect.
-                default_options={"store": False},
-            )
-            session = AgentSession(session_id=TRANSCRIPT_SESSION_ID)
-            result = await agent.run(task, session=session)
+        agent = Agent(
+            client=client,
+            name="Freehand",
+            instructions=FREEHAND_PROMPT,
+            context_providers=[
+                FileHistoryProvider(workspace),
+                FreehandContextProvider(shell, meter),
+            ],
+            # Reload history for every service call so edits from the previous tool call take effect.
+            require_per_service_call_history_persistence=True,
+            # store=False: the service must not keep its own copy of the conversation,
+            # otherwise the model's edits to the history file would have no effect.
+            default_options={"store": False},
+        )
+        session = AgentSession(session_id=TRANSCRIPT_SESSION_ID)
+        result = await agent.run(task, session=session)
 
     print(f"\nFreehand: {result.text}")
     print(meter.status_line())
