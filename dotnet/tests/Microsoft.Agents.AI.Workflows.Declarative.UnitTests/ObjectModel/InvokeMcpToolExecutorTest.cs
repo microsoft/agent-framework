@@ -2536,6 +2536,69 @@ public sealed class InvokeMcpToolExecutorTest(ITestOutputHelper output) : Workfl
     }
 
     /// <summary>
+    /// Verifies that changing the conversation variable while approval is pending does not change
+    /// the conversation that receives the tool result, with or without a checkpoint/restore cycle.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InvokeMcpToolCaptureResponseUsesInitialConversationIdNotMutatedAsync(bool restore)
+    {
+        // Arrange
+        const string InitialConversationId = "initial-conversation";
+        const string MutatedConversationId = "mutated-conversation";
+
+        this.State.Set("TargetConversation", FormulaValue.New(InitialConversationId));
+        this.State.InitializeSystem();
+        this.State.Bind();
+
+        InvokeMcpTool.Builder builder = new()
+        {
+            Id = this.CreateActionId(),
+            DisplayName = this.FormatDisplayName(nameof(InvokeMcpToolCaptureResponseUsesInitialConversationIdNotMutatedAsync)),
+            ServerUrl = new StringExpression.Builder(StringExpression.Literal(TestServerUrl)),
+            ToolName = new StringExpression.Builder(StringExpression.Literal(TestToolName)),
+            ConversationId = new StringExpression.Builder(
+                StringExpression.Variable(PropertyPath.TopicVariable("TargetConversation"))),
+            RequireApproval = new BoolExpression.Builder(BoolExpression.Literal(true)),
+        };
+        InvokeMcpTool model = AssignParent<InvokeMcpTool>(builder);
+        MockMcpToolProvider mockProvider = new();
+        MockAgentProvider mockAgentProvider = new();
+        InvokeMcpToolExecutor action = new(model, mockProvider.Object, mockAgentProvider.Object, this.State);
+        List<ExternalInputRequest> emittedRequests = [];
+        Mock<IWorkflowContext> mockContext = CreateMockWorkflowContextWithStateStore(emittedRequests);
+        await action.HandleAsync(new ActionExecutorResult(action.Id), mockContext.Object, CancellationToken.None);
+        if (restore)
+        {
+            await InvokeProtectedMethodAsync(action, "OnCheckpointingAsync", mockContext.Object, CancellationToken.None);
+            await action.ResetAsync();
+            await InvokeProtectedMethodAsync(action, "OnCheckpointRestoredAsync", mockContext.Object, CancellationToken.None);
+        }
+
+        this.State.Set("TargetConversation", FormulaValue.New(MutatedConversationId));
+        this.State.Bind();
+        ExternalInputResponse response = await ApproveDiscoveryAsync(action, mockContext.Object, emittedRequests);
+
+        // Act
+        await action.CaptureResponseAsync(mockContext.Object, response, CancellationToken.None);
+
+        // Assert
+        mockAgentProvider.Verify(
+            provider => provider.CreateMessageAsync(
+                InitialConversationId,
+                It.IsAny<ChatMessage>(),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        mockAgentProvider.Verify(
+            provider => provider.CreateMessageAsync(
+                MutatedConversationId,
+                It.IsAny<ChatMessage>(),
+                It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    /// <summary>
     /// Verifies that the approval snapshot survives a checkpoint/restore cycle.
     /// After restore, the originally-approved tool name must still be used even if state was mutated.
     /// </summary>
