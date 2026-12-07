@@ -1,6 +1,5 @@
 name: Feature Request
 description: Propose a new capability for Microsoft Agent Framework
-title: "[Feature]: "
 type: feature
 body:
   - type: markdown

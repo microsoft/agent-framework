@@ -273,7 +273,7 @@ Use the reviewed compiler/runtime version, currently `github/gh-aw` v1.0.1:
 ```bash
 gh extension install github/gh-aw --pin v1.0.1
 gh aw compile issue-routing --strict --validate --actionlint --shellcheck --no-check-update
-node --test .github/tests/issue-routing-prepare.test.js .github/tests/issue-routing-history.test.js .github/tests/issue-routing-artifacts.test.js .github/tests/issue-routing-evidence.test.js .github/tests/issue-routing-publish.test.js .github/tests/test_check_author_permission.js .github/tests/issue-routing-workflow.test.js .github/tests/test_issue_plan_workflow.js .github/tests/test_set_missing_issue_type.js
+node --test .github/tests/issue-routing-prepare.test.js .github/tests/issue-routing-history.test.js .github/tests/issue-routing-artifacts.test.js .github/tests/issue-routing-evidence.test.js .github/tests/issue-routing-publish.test.js .github/tests/test_check_author_permission.js .github/tests/issue-routing-workflow.test.js .github/tests/test_issue_plan_workflow.js
 ```
 
 CI also loads the exact pinned publisher and runs

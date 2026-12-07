@@ -8,7 +8,7 @@ const { it } = require('node:test');
 const issueWorkflow = readFileSync(path.join(__dirname, '../workflows/label-issues.yml'), 'utf8');
 const prWorkflow = readFileSync(path.join(__dirname, '../workflows/label-pr.yml'), 'utf8');
 const prTriggerWorkflow = readFileSync(path.join(__dirname, '../workflows/label-pr-trigger.yml'), 'utf8');
-const titleWorkflow = readFileSync(path.join(__dirname, '../workflows/label-title-prefix.yml'), 'utf8');
+const titleWorkflow = readFileSync(path.join(__dirname, '../workflows/pr-title.yml'), 'utf8');
 const apiWorkflow = readFileSync(path.join(__dirname, '../workflows/python-api-compatibility.yml'), 'utf8');
 const mutationJob = issueWorkflow.slice(issueWorkflow.indexOf('\n  apply_labels:'));
 const issueLabels = require('../scripts/issue_labels.js');
@@ -29,7 +29,8 @@ it('uses only job-scoped repository tokens for issue and PR writes', () => {
   assert.doesNotMatch(issueWorkflow, /check_team_membership|check_author_permission|DEVELOPER_TEAM/);
   assert.doesNotMatch(mutationJob, /pull-requests: write/);
   assert.doesNotMatch(prWorkflow, /issues: write/);
-  assert.doesNotMatch(titleWorkflow, /pull_request|pull-requests: write/);
+  assert.doesNotMatch(titleWorkflow, /: write|pull_request_target/);
+  assert.doesNotMatch(issueWorkflow, /title_prefix|set_missing_issue_type|issues\.update/);
 });
 
 it('keeps the pull_request trigger read-only and free of outputs', () => {
@@ -49,9 +50,7 @@ it('writes PR labels only from a default-branch workflow_run', () => {
   );
   assert.match(prWorkflow, /await inspectWorkflowRunPullRequests\(\{ github, context, core \}\)/);
   assert.match(prWorkflow, /pr-number: \$\{\{ matrix\.pr_number \}\}/);
-  assert.match(prWorkflow, /await syncPullRequestTitle\(\{ github, context, core, pullNumber: /);
-  assert.match(titleWorkflow, /await syncTitleFromLabels\(\{ github, context, core \}\)/);
-  assert.match(mutationJob, /await syncTitleFromLabels\(\{ github, context, core \}\)/);
+  assert.match(prWorkflow, /await syncPullRequestLabels\(\{ github, context, core, pullNumber: /);
   for (const workflow of [mutationJob, prWorkflow, titleWorkflow]) {
     assert.doesNotMatch(workflow, /createWorkflowDispatch|actions: write/);
   }
@@ -120,6 +119,15 @@ it('keeps triage when adding an optional label fails', async () => {
   assert.deepEqual(applied, ['triage']);
 });
 
+it('keeps the PR title check job name ignored by the merge gatekeeper', () => {
+  const gatekeeper = readFileSync(path.join(__dirname, '../workflows/merge-gatekeeper.yml'), 'utf8');
+  const jobName = titleWorkflow.match(/^    name: (.+)$/m)[1];
+  const ignored = gatekeeper.match(/IGNORED_NAMES: "([^"]+)"/)[1].split(',');
+  assert.ok(ignored.includes(jobName), `${jobName} must be in IGNORED_NAMES`);
+  assert.match(titleWorkflow, /^  merge_group:$/m);
+  assert.doesNotMatch(titleWorkflow, /^\s+paths:/m);
+});
+
 it('checks breaking-change titles without waiting for a label event', async () => {
   assert.match(apiWorkflow, /types: \[opened, synchronize, reopened, edited, labeled, unlabeled\]/);
   const step = apiWorkflow.slice(
@@ -130,16 +138,18 @@ it('checks breaking-change titles without waiting for a label event', async () =
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   for (const [title, labels, expected] of [
     ['[BREAKING] change', [], 'true'],
+    ['feat(python:core)!: drop old API', [], 'true'],
+    ['refactor!: rename everything', [], 'true'],
+    ['feat(python:core): add API!', [], 'false'],
     ['Python: [breaking] $(malicious)', [], 'true'],
     ['Normal change', [{ name: 'breaking change' }], 'true'],
     ['Normal [BREAKING] text', [], 'false'],
     ['Normal change', [], 'false'],
   ]) {
     let output;
-    await new AsyncFunction('context', 'core', 'require', script)(
+    await new AsyncFunction('context', 'core', script)(
       { payload: { pull_request: { title, labels } } },
       { setOutput: (name, value) => { assert.equal(name, 'acknowledged'); output = value; } },
-      () => require('../scripts/title_prefix.js'),
     );
     assert.equal(output, expected);
   }
