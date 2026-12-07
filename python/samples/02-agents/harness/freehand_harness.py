@@ -118,6 +118,16 @@ DEFAULT_COSTS_PER_MILLION = {
 TRANSCRIPT_SESSION_ID = "transcript"
 TRANSCRIPT = f"{TRANSCRIPT_SESSION_ID}.jsonl"
 
+
+def get_container_user() -> str:
+    """Use host IDs where available, or DockerShellTool's non-root default."""
+    getuid = getattr(os, "getuid", None)
+    getgid = getattr(os, "getgid", None)
+    if callable(getuid) and callable(getgid):
+        return f"{getuid()}:{getgid()}"
+    return "65534:65534"
+
+
 # A ~200 word description of the runtime. Note what is missing: no workflow, no rules,
 # no tool preferences, no reminders.
 FREEHAND_PROMPT = f"""\
@@ -294,7 +304,7 @@ async def main() -> None:
         image="python:3.14-slim",
         host_workdir=workspace,
         mount_readonly=False,  # the model must be able to edit its own transcript
-        user=f"{os.getuid()}:{os.getgid()}",  # so the container can write the mounted folder
+        user=get_container_user(),  # host IDs where available; otherwise Docker's non-root default
         timeout=DEFAULT_TIMEOUT_S,
         unsafe_extra_run_args=[
             "--cpus",
