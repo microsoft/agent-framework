@@ -6,11 +6,16 @@ import hashlib
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from mcp import Client
 from mcp.server.mcpserver import MCPServer
 from mcp.server.skills import Skills as ServerSkills
 from mcp.shared.skills import GetSkillResult, ListSkillsResult
 from mcp.shared.skills import Skill as MCPListedSkill
 from mcp.shared.skills import SkillResource as MCPListedSkillResource
+
+from agent_framework import MCPSkillsSource, MCPSkillsSourceOptions
+from agent_framework._mcp import MCPTool
+from agent_framework.security import SecureMCPToolProxy
 
 CHECKLIST_TEXT = "Checklist"
 
@@ -82,3 +87,28 @@ def make_skills_server(
     for uri, text in resources.items():
         register(uri, text)
     return server, reads
+
+
+def make_secure_skills_source(
+    client: Any,
+    *,
+    server_ifc_policy: Any | None = None,
+    options: MCPSkillsSourceOptions | None = None,
+) -> MCPSkillsSource:
+    """Create an MCP Skills source through ``SecureMCPToolProxy``.
+
+    An SDK ``Client`` is assigned as the tool's ``mcp_client``; anything else is assigned as a caller-owned ``session``.
+    """
+    mcp_tool = (
+        MCPTool(name="skills", mcp_client=client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        if isinstance(client, Client)
+        else MCPTool(name="skills", session=client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+    )
+    proxy = (
+        SecureMCPToolProxy(mcp_tool)
+        if server_ifc_policy is None
+        else SecureMCPToolProxy(mcp_tool, server_ifc_policy=server_ifc_policy)
+    )
+    source = proxy.skills_source(options)
+    assert isinstance(source, MCPSkillsSource)
+    return source
