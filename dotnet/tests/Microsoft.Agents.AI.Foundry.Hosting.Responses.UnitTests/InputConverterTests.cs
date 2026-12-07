@@ -307,6 +307,23 @@ public class InputConverterTests
         Assert.Equal(payload, Assert.IsType<string>(result.Result));
     }
 
+    /// <summary>A stored, incomplete tool result retains its correlation ID even when no payload was saved.</summary>
+    [Fact]
+    public void ConvertOutputItemsToMessages_FunctionToolCallOutputWithoutPayload_RestoresEmptyResult()
+    {
+        // Arrange
+        var output = ReadOutputItem("""{"type":"function_call_output","id":"fco_inventory","call_id":"call_inventory"}""");
+
+        // Act
+        var message = Assert.Single(InputConverter.ConvertOutputItemsToMessages([output]));
+
+        // Assert
+        Assert.Equal(ChatRole.Tool, message.Role);
+        var result = Assert.IsType<FunctionResultContent>(Assert.Single(message.Contents));
+        Assert.Equal("call_inventory", result.CallId);
+        Assert.Equal(string.Empty, Assert.IsType<string>(result.Result));
+    }
+
     [Fact]
     public void ConvertOutputItemsToMessages_LocalToolboxMcpCall_RestoresFunctionTranscript()
     {
@@ -344,11 +361,18 @@ public class InputConverterTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void ConvertOutputItemsToMessages_ProviderMcpCall_RestoresResultOnlyWhenComplete(bool completed)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void ConvertOutputItemsToMessages_ProviderMcpCall_RestoresResultOnlyWhenComplete(bool completed, bool hasSavedCalls)
     {
         // Arrange
+        var stateBag = hasSavedCalls ? new AgentSessionStateBag() : null;
+        if (stateBag is not null)
+        {
+            NativeMcpCallIdMap.Record(stateBag, "mcp_wire_other", "other_call", "lookup", "remote-server");
+        }
+
         var mcpCall = new OutputItemMcpToolCall(
             "mcp_wire_2",
             "remote-server",
@@ -360,7 +384,7 @@ public class InputConverterTests
         };
 
         // Act
-        var messages = InputConverter.ConvertOutputItemsToMessages([mcpCall]);
+        var messages = InputConverter.ConvertOutputItemsToMessages([mcpCall], stateBag);
 
         // Assert
         Assert.Equal(completed ? 2 : 1, messages.Count);
@@ -1041,19 +1065,23 @@ public class InputConverterTests
         Assert.Equal("Seattle", fc.Arguments!["city"]?.ToString());
     }
 
-    [Fact]
-    public void ConvertItemsToMessages_McpApprovalResponse_ThrowsWhenNoMapping()
+    /// <summary>A decision without a saved request lacks the tool metadata needed to restore the call.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ConvertItemsToMessages_McpApprovalResponse_ThrowsWhenNoMapping(bool hasSession)
     {
-        // Without a recorded ApprovalEntry the converter cannot reconstruct the original
-        // function call faithfully — any placeholder it produced would still fail downstream
-        // (FICC has no tool to invoke; Azure's stored function_call can't pair with the
-        // synthetic id). Fail fast with a clear error instead of continuing into a confusing
-        // HTTP 400 deep inside the agent loop.
+        // Arrange
         var wireId = "mcpr_" + new string('a', 50);
         var item = new MCPApprovalResponse(approvalRequestId: wireId, approve: true);
+        var stateBag = hasSession ? new AgentSessionStateBag() : null;
 
-        var ex = Assert.Throws<InvalidOperationException>(() => InputConverter.ConvertItemsToMessages([item]));
+        // Act
+        var ex = Assert.Throws<InvalidOperationException>(() => InputConverter.ConvertItemsToMessages([item], stateBag));
+
+        // Assert
         Assert.Contains(wireId, ex.Message);
+        Assert.Null(ToolApprovalIdMap.ResolveEntry(stateBag, wireId));
     }
 
     [Fact]
@@ -1309,6 +1337,82 @@ public class InputConverterTests
         Assert.Equal("delete_file", fcc.Name);
     }
 
+    /// <summary>History for a denied ordinary function contains the decision, not a synthetic MCP result.</summary>
+    [Fact]
+    public void ConvertOutputItemsToMessages_DeniedFunctionApproval_RestoresOnlyDecision()
+    {
+        // Arrange
+        const string RequestId = "ficc_call_catalog";
+        string wireId = ToolApprovalIdMap.ComputeWireId(RequestId);
+        var stateBag = new AgentSessionStateBag();
+        ToolApprovalIdMap.Record(stateBag, wireId, RequestId, "call_catalog", "search_catalog", "{}");
+        ToolApprovalIdMap.RecordDecision(stateBag, wireId, approved: false);
+        var response = new OutputItemMcpApprovalResponseResource("ar_history", wireId, approve: false);
+
+        // Act
+        var message = Assert.Single(InputConverter.ConvertOutputItemsToMessages([response], stateBag));
+
+        // Assert
+        Assert.Equal(ChatRole.User, message.Role);
+        var decision = Assert.IsType<ToolApprovalResponseContent>(Assert.Single(message.Contents));
+        Assert.Equal(RequestId, decision.RequestId);
+        Assert.False(decision.Approved);
+        var call = Assert.IsType<FunctionCallContent>(decision.ToolCall);
+        Assert.Equal("call_catalog", call.CallId);
+        Assert.Equal("search_catalog", call.Name);
+    }
+
+    /// <summary>Older native MCP approval entries can use their saved name without a separate public alias.</summary>
+    [Fact]
+    public void ConvertOutputItemsToMessages_NativeApprovalWithoutAlias_RestoresArgumentlessCall()
+    {
+        // Arrange
+        const string RequestId = "mstc_call_catalog_status";
+        const string CallId = "call_catalog_status";
+        const string ToolName = "catalog_status";
+        const string Server = "remote-catalog";
+        string wireId = ToolApprovalIdMap.ComputeWireId(RequestId);
+        var stateBag = new AgentSessionStateBag();
+        ToolApprovalIdMap.Record(stateBag, wireId, RequestId, CallId, ToolName, string.Empty, Server, isMcpToolCall: true);
+        ToolApprovalIdMap.RecordDecision(stateBag, wireId, approved: true);
+        OutputItem[] history =
+        [
+            new OutputItemMcpApprovalRequest(wireId, Server, ToolName, string.Empty),
+            new OutputItemMcpApprovalResponseResource("ar_history", wireId, approve: true),
+        ];
+
+        // Act
+        var messages = InputConverter.ConvertOutputItemsToMessages(history, stateBag);
+
+        // Assert
+        Assert.Collection(
+            messages,
+            message =>
+            {
+                Assert.Equal(ChatRole.Assistant, message.Role);
+                var request = Assert.IsType<ToolApprovalRequestContent>(Assert.Single(message.Contents));
+                Assert.Equal(RequestId, request.RequestId);
+                AssertCall(request.ToolCall);
+            },
+            message =>
+            {
+                Assert.Equal(ChatRole.User, message.Role);
+                var response = Assert.IsType<ToolApprovalResponseContent>(Assert.Single(message.Contents));
+                Assert.Equal(RequestId, response.RequestId);
+                Assert.True(response.Approved);
+                AssertCall(response.ToolCall);
+            });
+
+        static void AssertCall(ToolCallContent content)
+        {
+            var call = Assert.IsType<McpServerToolCallContent>(content);
+            Assert.Equal(CallId, call.CallId);
+            Assert.Equal(Server, call.ServerName);
+            Assert.Equal(ToolName, call.Name);
+            Assert.Null(call.Arguments);
+        }
+    }
+
     /// <summary>A denied tool call restores a rejection in the transcript appropriate to its tool type.</summary>
     [Theory]
     [InlineData(false)]
@@ -1511,22 +1615,22 @@ public class InputConverterTests
         Assert.IsType<DataContent>(Assert.Single(messages[0].Contents));
     }
 
+    /// <summary>A non-base64 inline attachment is preserved as data with its filename.</summary>
     [Fact]
-    public void ConvertInputToMessages_FileContentWithMalformedDataUri_FallsBackToDataContent()
+    public void ConvertInputToMessages_FileContentWithPlainDataUri_PreservesAttachment()
     {
-        // Missing ;base64, marker — TryDecodeTextDataUri should return false and the
-        // original payload survives as DataContent.
+        // Arrange
         var input = new[]
         {
             new
             {
                 type = "message",
-                id = "msg_bad_uri",
+                id = "msg_plain_uri",
                 status = "completed",
                 role = "user",
                 content = new[]
                 {
-                    new { type = "input_file", file_data = "data:text/plain,not-base64-payload" }
+                    new { type = "input_file", file_data = "data:text/plain,plain-text", filename = "notes.txt" }
                 }
             }
         };
@@ -1534,9 +1638,41 @@ public class InputConverterTests
         var request = new CreateResponse();
         request.Input = BinaryData.FromObjectAsJson(input);
 
-        var messages = InputConverter.ConvertInputToMessages(request);
+        // Act
+        var message = Assert.Single(InputConverter.ConvertInputToMessages(request));
 
-        Assert.IsType<DataContent>(Assert.Single(messages[0].Contents));
+        // Assert
+        var content = Assert.IsType<DataContent>(Assert.Single(message.Contents));
+        Assert.Equal("plain-text", System.Text.Encoding.UTF8.GetString(content.Data.ToArray()));
+        Assert.NotNull(content.AdditionalProperties);
+        Assert.Equal("notes.txt", content.AdditionalProperties["filename"]);
+    }
+
+    /// <summary>An inline attachment with invalid base64 fails conversion.</summary>
+    [Fact]
+    public void ConvertItemsToMessages_InvalidBase64FileData_Throws()
+    {
+        // Arrange
+        var attachment = new MessageContentInputFileContent { FileData = "data:text/plain;base64,not-valid-base64" };
+        var message = new ItemMessage(MessageRole.User, [attachment]);
+
+        // Act & Assert
+        Assert.Throws<UriFormatException>(() => InputConverter.ConvertItemsToMessages([message]));
+    }
+
+    /// <summary>A URL sent as inline file data is not treated as either inline text or a file URL.</summary>
+    [Fact]
+    public void ConvertItemsToMessages_UrlInInlineFileData_IsRejected()
+    {
+        // Arrange
+        var attachment = new MessageContentInputFileContent { FileData = "https://example.com/notes.txt" };
+        var message = new ItemMessage(MessageRole.User, [attachment]);
+
+        // Act
+        var exception = Assert.Throws<ArgumentException>(() => InputConverter.ConvertItemsToMessages([message]));
+
+        // Assert
+        Assert.Equal("uri", exception.ParamName);
     }
 
     [Fact]
@@ -1874,6 +2010,34 @@ public class InputConverterTests
         string json = ModelReaderWriter.Write(item, ModelReaderWriterOptions.Json).ToString();
         Assert.Contains("\"action\":{\"type\":\"click\"", json);
         Assert.DoesNotContain("\"actions\"", json);
+    }
+
+    /// <summary>A preview computer call in persisted history preserves both its action and pending checks.</summary>
+    [Fact]
+    public void ConvertOutputItemsToMessages_PreviewComputerCall_PreservesPendingSafetyChecks()
+    {
+        // Arrange
+        var history = ReadOutputItem("""
+            {
+                "type":"computer_call","id":"cu_preview_1","call_id":"call_preview_1","status":"completed",
+                "action":{"type":"click","button":"left","x":10,"y":20},
+                "pending_safety_checks":[{"id":"check_1","code":"confirmation","message":"Confirm the next step."}]
+            }
+            """);
+
+        // Act
+        var message = Assert.Single(InputConverter.ConvertOutputItemsToMessages([history]));
+
+        // Assert
+        Assert.Equal(ChatRole.Assistant, message.Role);
+        var toolCall = Assert.IsType<ToolCallContent>(Assert.Single(message.Contents));
+        Assert.Equal("call_preview_1", toolCall.CallId);
+        var item = Assert.IsAssignableFrom<OpenAIComputerCallResponseItem>(toolCall.RawRepresentation);
+        Assert.Equal(OpenAIComputerCallActionKind.Click, item.Action.Kind);
+        using var wire = JsonDocument.Parse(ModelReaderWriter.Write(item, ModelReaderWriterOptions.Json).ToString());
+        var check = Assert.Single(wire.RootElement.GetProperty("pending_safety_checks").EnumerateArray());
+        Assert.Equal("check_1", check.GetProperty("id").GetString());
+        Assert.Equal("Confirm the next step.", check.GetProperty("message").GetString());
     }
 
     [Fact]

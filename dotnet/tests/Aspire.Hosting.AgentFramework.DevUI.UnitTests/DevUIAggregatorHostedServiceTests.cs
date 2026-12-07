@@ -324,6 +324,27 @@ public class DevUIAggregatorHostedServiceTests
         Assert.Equal("http://localhost:5050", backends["writer-agent"]);
     }
 
+    /// <summary>A backend becomes discoverable under its configured prefix as soon as its endpoint is allocated.</summary>
+    [Fact]
+    public void ResolveBackends_LateEndpointAllocation_DiscoversBackend()
+    {
+        // Arrange
+        var devui = new DevUIResource("devui");
+        var service = new TestEndpointResource("writer-agent");
+        var endpoint = AddEndpoint(service, "http", "http");
+        devui.Annotations.Add(new AgentServiceAnnotation(service, entityIdPrefix: "writing"));
+        var aggregator = new DevUIAggregatorHostedService(devui, NullLogger.Instance);
+
+        // Act
+        var beforeAllocation = aggregator.ResolveBackends();
+        endpoint.AllocatedEndpoint = new AllocatedEndpoint(endpoint, "localhost", 5050);
+        var afterAllocation = aggregator.ResolveBackends();
+
+        // Assert
+        Assert.Empty(beforeAllocation);
+        Assert.Equal("http://localhost:5050", afterAllocation["writing"]);
+    }
+
     #endregion
 
     #region Entity ID Parsing Tests

@@ -131,11 +131,12 @@ public class WorkflowSessionTests
 
     /// <summary>A request envelope delivers context before the tool request and receives the reply under its original ID.</summary>
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task RequestEnvelope_RestoresOriginalToolIdentityAsync(bool approval, bool includeContext)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task RequestEnvelope_RestoresOriginalToolIdentityAsync(bool approval, bool includeContext, bool replyWithFunctionResult)
     {
         // Arrange
         List<ToolResponseEnvelope> received = [];
@@ -167,7 +168,9 @@ public class WorkflowSessionTests
         {
             var request = Assert.IsType<ToolApprovalRequestContent>(content);
             Assert.NotEqual("internal-approval", request.RequestId);
-            reply = request.CreateResponse(approved: true);
+            reply = replyWithFunctionResult
+                ? new FunctionResultContent(request.RequestId, 3)
+                : request.CreateResponse(approved: true);
         }
         else
         {
@@ -183,7 +186,7 @@ public class WorkflowSessionTests
         ChatMessage message = Assert.Single(Assert.Single(received).Messages);
         Assert.Equal(ChatRole.Tool, message.Role);
         AIContent result = Assert.Single(message.Contents);
-        if (approval)
+        if (approval && !replyWithFunctionResult)
         {
             var decision = Assert.IsType<ToolApprovalResponseContent>(result);
             Assert.Equal("internal-approval", decision.RequestId);
@@ -215,6 +218,23 @@ public class WorkflowSessionTests
 
         // Assert
         Assert.Contains(diagnostic, exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A session with its own checkpoint history cannot be restored into an externally checkpointed environment.</summary>
+    [Fact]
+    public void WorkflowSession_RestoreRejectsConflictingCheckpointManager()
+    {
+        // Arrange
+        Workflow workflow = new WorkflowBuilder(new QuantityRequestExecutor()).Build();
+        var saved = new WorkflowSession(workflow, "session", InProcessExecution.Lockstep).Serialize();
+        var environment = InProcessExecution.Lockstep.WithCheckpointing(CheckpointManager.CreateInMemory());
+
+        // Act
+        var exception = Assert.Throws<ArgumentException>(() => new WorkflowSession(workflow, saved, environment));
+
+        // Assert
+        Assert.Equal("executionEnvironment", exception.ParamName);
+        Assert.Contains("externalized checkpoint manager", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]

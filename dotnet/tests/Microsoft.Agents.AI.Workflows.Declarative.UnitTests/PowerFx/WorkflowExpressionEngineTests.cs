@@ -48,6 +48,58 @@ public class WorkflowExpressionEngineTests : RecalcEngineTest
         this.State.Bind();
     }
 
+    /// <summary>Rendering multiple lines keeps their order and the sensitivity of an interpolated value.</summary>
+    [Fact]
+    public void TemplateFormatPreservesLineOrderAndSensitivity()
+    {
+        // Arrange
+        this.State.Set("OrderCode", FormulaValue.New("R-17"), VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        this.State.Bind();
+        TemplateLine[] template =
+        [
+            new([TemplateSegment.FromText("Order "), new ExpressionSegment(ValueExpression.Expression("Env.OrderCode"))]),
+            TemplateLine.Parse(" is ready."),
+        ];
+
+        // Act
+        var result = this.State.Evaluator.Format(template);
+
+        // Assert
+        Assert.Equal("Order R-17 is ready.", result.Value);
+        Assert.Equal(SensitivityLevel.Sensitive, result.Sensitivity);
+    }
+
+    /// <summary>An omitted line or text value renders no text and adds no sensitivity.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TemplateFormatTreatsMissingTextAsEmpty(bool omitLine)
+    {
+        // Arrange
+        TemplateLine? line = omitLine ? null : new([new TextSegment.Builder { Value = null }.Build()]);
+
+        // Act
+        var result = this.State.Evaluator.Format(line);
+
+        // Assert
+        Assert.Empty(result.Value);
+        Assert.Equal(SensitivityLevel.None, result.Sensitivity);
+    }
+
+    /// <summary>A malformed expression segment is diagnosed instead of being silently dropped.</summary>
+    [Fact]
+    public void TemplateFormatReportsExpressionSegmentWithoutExpression()
+    {
+        // Arrange
+        TemplateLine line = new([new ExpressionSegment()]);
+
+        // Act
+        var exception = Assert.Throws<DeclarativeModelException>(() => this.State.Evaluator.Format(line));
+
+        // Assert
+        Assert.Contains(nameof(ExpressionSegment), exception.Message, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("Value(Env.Setting)", VariableScopeNames.Environment)]
     [InlineData("Error(Env.Setting)", VariableScopeNames.Environment)]

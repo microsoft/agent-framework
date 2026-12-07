@@ -1,5 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.IO;
 using System.Linq;
 using Microsoft.Agents.AI.LocalCodeAct.Internal;
@@ -14,6 +15,90 @@ namespace Microsoft.Agents.AI.LocalCodeAct.UnitTests;
 /// </summary>
 public sealed class FileMountHelperTests
 {
+    /// <summary>A regular host file retains its access settings and receives a canonical logical path.</summary>
+    [Fact]
+    public void Normalize_RetainsFileMountSettings()
+    {
+        // Arrange
+        var root = Directory.CreateTempSubdirectory("fmh-normalize-");
+        try
+        {
+            string hostFile = Path.Join(root.FullName, "notes.txt");
+            File.WriteAllText(hostFile, "Notes");
+            var input = new FileMount(hostFile, @" \input\.\notes.txt ", FileMountMode.ReadOnly, writeBytesLimit: 0);
+
+            // Act
+            var mount = FileMountHelper.Normalize(input);
+
+            // Assert
+            Assert.Equal(hostFile, mount.HostPath);
+            Assert.Equal("/input/notes.txt", mount.MountPath);
+            Assert.Equal(FileMountMode.ReadOnly, mount.Mode);
+            Assert.Equal(0L, mount.WriteBytesLimit);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>Missing host inputs and negative capture budgets fail during normalization.</summary>
+    [Fact]
+    public void Normalize_RejectsMissingHostAndNegativeBudget()
+    {
+        // Arrange
+        var root = Directory.CreateTempSubdirectory("fmh-invalid-");
+        try
+        {
+            string missing = Path.Join(root.FullName, "missing");
+            var missingHost = new FileMount(missing, "/input");
+            var negativeBudget = new FileMount(root.FullName, "/output", writeBytesLimit: -1);
+
+            // Act
+            var missingError = Assert.Throws<DirectoryNotFoundException>(() => FileMountHelper.Normalize(missingHost));
+            var budgetError = Assert.Throws<ArgumentException>("mount", () => FileMountHelper.Normalize(negativeBudget));
+
+            // Assert
+            Assert.Contains(missing, missingError.Message, StringComparison.Ordinal);
+            Assert.Contains("non-negative", budgetError.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>A changed file is captured even if its length has not changed since the snapshot.</summary>
+    [Fact]
+    public void CaptureWrittenFiles_IncludesSameLengthUpdate()
+    {
+        // Arrange
+        var root = Directory.CreateTempSubdirectory("fmh-updated-");
+        try
+        {
+            var mount = FileMountHelper.Normalize(new FileMount(root.FullName, "/output"));
+            string path = Path.Join(root.FullName, "notes.txt");
+            File.WriteAllBytes(path, [1, 2]);
+            File.SetLastWriteTimeUtc(path, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            var before = FileMountHelper.SnapshotWritableMounts([mount]);
+            byte[] updated = [3, 4];
+            File.WriteAllBytes(path, updated);
+
+            // Act
+            var captured = FileMountHelper.CaptureWrittenFiles([mount], before, new ProcessExecutionLimits());
+
+            // Assert
+            var file = Assert.IsType<DataContent>(Assert.Single(captured));
+            Assert.Equal(updated, file.Data.ToArray());
+            Assert.NotNull(file.AdditionalProperties);
+            Assert.Equal("/output/notes.txt", file.AdditionalProperties["path"]);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     /// <summary>Captured artifacts expose their media type, bytes, and mount-relative path.</summary>
     [Theory]
     [InlineData("notes.txt", "text/plain")]

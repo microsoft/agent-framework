@@ -2,12 +2,15 @@
 
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.Dynamic;
 using System.Linq;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
 using Microsoft.Agents.ObjectModel;
 using Microsoft.Extensions.AI;
+using Microsoft.PowerFx.Functions;
 using Microsoft.PowerFx.Types;
 
 namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.Extensions;
@@ -366,6 +369,76 @@ public class FormulaValueExtensionsTests
         VoidValue formulaValue = FormulaValue.NewVoid();
         Assert.Equal(DataType.Unspecified, formulaValue.GetDataType());
         Assert.IsType<BlankDataValue>(formulaValue.ToDataValue());
+        Assert.Empty(formulaValue.Format());
+    }
+
+    /// <summary>A missing formula schema and a typed unset variable produce distinct blanks.</summary>
+    [Fact]
+    public void BlankCreationPreservesDeclaredTypeAndCanBePersisted()
+    {
+        // Arrange
+        FormulaType? unknownSchema = null;
+        FormulaValue? missingValue = null;
+
+        // Act
+        FormulaValue untyped = unknownSchema.NewBlank();
+        FormulaValue typed = FormulaType.String.NewBlank();
+        object checkpoint = missingValue.AsPortable();
+
+        // Assert
+        Assert.Equal(FormulaType.Blank, Assert.IsType<BlankValue>(untyped).Type);
+        Assert.Equal(FormulaType.String, Assert.IsType<BlankValue>(typed).Type);
+        Assert.IsType<BlankValue>(new PortableValue(checkpoint).ToFormula());
+    }
+
+    /// <summary>Non-scalar formula values expose their schema even when they are not workflow literals.</summary>
+    [Fact]
+    public void SpecialFormulaValuesExposeSchemasAndRenderDiagnostics()
+    {
+        // Arrange
+        Color color = Color.FromArgb(20, 40, 60);
+        using var document = JsonDocument.Parse("""{"item":"notebook"}""");
+        FormulaValue colorValue = FormulaValue.New(color);
+        FormulaValue attachment = FormulaValue.NewBlob(new byte[] { 10, 20, 30 });
+        FormulaValue untyped = FormulaValue.New(new JsonUntypedObject(document.RootElement));
+
+        // Act
+        var schemas = new[] { colorValue, attachment, untyped }.Select(value => value.GetDataType()).ToArray();
+
+        // Assert
+        Assert.Equal(new DataType[] { DataType.Color, DataType.File, DataType.Any }, schemas);
+        Assert.Equal(color.ToString(), colorValue.Format());
+        Assert.Equal("[BlobValue]", attachment.Format());
+        Assert.Equal("[BlobValue]", attachment.ToJson().GetValue<string>());
+    }
+
+    /// <summary>An untyped sequence with no concrete first item does not infer a column.</summary>
+    [Fact]
+    public void NullOnlyUntypedSequenceHasNoInferredColumn()
+    {
+        // Arrange
+        object?[] source = [null];
+
+        // Act
+        var table = Assert.IsAssignableFrom<TableValue>(source.ToFormula());
+
+        // Assert
+        Assert.Empty(table.Rows);
+        Assert.Empty(table.Type.FieldNames);
+    }
+
+    /// <summary>Inferring the schema of a dynamic table requires a record, not a scalar row.</summary>
+    [Fact]
+    public void DynamicTableSchemaRejectsScalarRows()
+    {
+        // Arrange
+        object rows = new[] { 42 };
+
+        // Act
+        var exception = Assert.Throws<DeclarativeModelException>(() => rows.GetFormulaType());
+
+        // Assert
+        Assert.Contains(nameof(Int32), exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
