@@ -440,6 +440,187 @@ public sealed class OpenAIResponsesSerializationTests : ConformanceTestBase
         });
     }
 
+    /// <summary>Verifies MCP call items replay call and result/error contents into the same assistant message.</summary>
+    [Fact]
+    public void McpCallItems_ToChatMessages_ReplaysCallOutputErrorAndUncompleted()
+    {
+        // Arrange
+        ItemResource[] items =
+        [
+            new MCPCallItemResource
+            {
+                Id = "mcp_ok",
+                ServerLabel = "microsoft_learn",
+                Name = "docs_search",
+                Arguments = """{"query":"Stream"}""",
+                Output = "Docs text"
+            },
+            new MCPCallItemResource
+            {
+                Id = "mcp_err",
+                ServerLabel = null,
+                Name = "broken_tool",
+                Arguments = "[]",
+                Error = "Timeout"
+            },
+            new MCPCallItemResource
+            {
+                Id = "mcp_missing_name",
+                ServerLabel = "microsoft_learn",
+                Name = null,
+                Arguments = "{}"
+            },
+            new MCPCallItemResource
+            {
+                Id = "mcp_pending",
+                ServerLabel = "microsoft_learn",
+                Name = "pending_tool",
+                Arguments = "{}"
+            }
+        ];
+
+        // Act
+        List<ChatMessage> history = ItemResourceConversions.ToChatMessages(items);
+
+        // Assert
+        Assert.Collection(history,
+            okMessage =>
+            {
+                Assert.Equal(ChatRole.Assistant, okMessage.Role);
+                McpServerToolCallContent call = Assert.IsType<McpServerToolCallContent>(okMessage.Contents[0]);
+                McpServerToolResultContent result = Assert.IsType<McpServerToolResultContent>(okMessage.Contents[1]);
+                Assert.Equal("mcp_ok", call.CallId);
+                Assert.Equal("docs_search", call.Name);
+                Assert.Equal("microsoft_learn", call.ServerName);
+                Assert.Equal("Stream", call.Arguments?["query"]);
+                Assert.Equal("mcp_ok", result.CallId);
+                Assert.Equal("Docs text", Assert.IsType<TextContent>(Assert.Single(result.Outputs!)).Text);
+            },
+            errMessage =>
+            {
+                Assert.Equal(ChatRole.Assistant, errMessage.Role);
+                McpServerToolCallContent call = Assert.IsType<McpServerToolCallContent>(errMessage.Contents[0]);
+                McpServerToolResultContent result = Assert.IsType<McpServerToolResultContent>(errMessage.Contents[1]);
+                Assert.Equal("mcp_err", call.CallId);
+                Assert.Equal("broken_tool", call.Name);
+                Assert.Equal(string.Empty, call.ServerName);
+                Assert.Null(call.Arguments);
+                Assert.Equal("Timeout", Assert.IsType<ErrorContent>(Assert.Single(result.Outputs!)).Message);
+            },
+            pendingMessage =>
+            {
+                Assert.Equal(ChatRole.Assistant, pendingMessage.Role);
+                McpServerToolCallContent call = Assert.IsType<McpServerToolCallContent>(Assert.Single(pendingMessage.Contents));
+                Assert.Equal("mcp_pending", call.CallId);
+            });
+
+        // Also exercise single-message ChatMessage.ToItemResource flushing for uncompleted MCP calls.
+        List<ItemResource> directItems = ResponsesAgentResponseExtensions.ToItemResource(
+            new ChatMessage(ChatRole.Assistant, [new McpServerToolCallContent("mcp_direct", "tool", "srv")]),
+            new IdGenerator(responseId: null, conversationId: null),
+            OpenAIHostingJsonUtilities.DefaultOptions).ToList();
+        MCPCallItemResource directMcp = Assert.IsType<MCPCallItemResource>(Assert.Single(directItems));
+        Assert.Equal("mcp_direct", directMcp.Id);
+    }
+
+    /// <summary>Verifies MCP approval history skips orphans and avoids duplicating responses.</summary>
+    [Fact]
+    public void McpApprovalItems_ToChatMessages_SkipsOrphansAndAvoidsDuplicates()
+    {
+        // Arrange
+        using JsonDocument emptyArgs = JsonDocument.Parse("{}");
+        ItemResource[] items =
+        [
+            // Orphaned approval request with no matching response: must be skipped.
+            new MCPApprovalRequestItemResource
+            {
+                Id = "mcpr_orphan",
+                ServerLabel = "srv",
+                Name = "orphan_tool",
+                Arguments = "{}"
+            },
+            // Orphaned approval response with no matching request: must be skipped.
+            new MCPApprovalResponseItemResource
+            {
+                Id = "msg_orphan_resp",
+                ApprovalRequestId = "mcpr_missing",
+                Approve = false
+            },
+            // Answered via user-message ItemContentFunctionApprovalResponse (+ duplicate MCPApprovalResponseItemResource).
+            new MCPApprovalRequestItemResource
+            {
+                Id = "mcpr_user_answered",
+                ServerLabel = "srv",
+                Name = "search",
+                Arguments = """{"q":"a"}"""
+            },
+            new ResponsesUserMessageItemResource
+            {
+                Id = "msg_user_approval",
+                Status = ResponsesMessageItemResourceStatus.Completed,
+                Content =
+                [
+                    new ItemContentFunctionApprovalResponse
+                    {
+                        RequestId = "mcpr_user_answered",
+                        Approved = true,
+                        FunctionCall = new FunctionCallInfo
+                        {
+                            Id = "mcpr_user_answered",
+                            Name = "search",
+                            ServerLabel = "srv",
+                            Arguments = emptyArgs.RootElement.Clone()
+                        }
+                    }
+                ]
+            },
+            new MCPApprovalResponseItemResource
+            {
+                Id = "msg_dup_resp",
+                ApprovalRequestId = "mcpr_user_answered",
+                Approve = true
+            },
+            // Answered via MCPApprovalResponseItemResource only (for example, auto-rejection).
+            new MCPApprovalRequestItemResource
+            {
+                Id = "mcpr_auto_rejected",
+                ServerLabel = "srv",
+                Name = "delete",
+                Arguments = "{}"
+            },
+            new MCPApprovalResponseItemResource
+            {
+                Id = "msg_auto_reject_resp",
+                ApprovalRequestId = "mcpr_auto_rejected",
+                Approve = false,
+                Reason = "Auto-rejected"
+            }
+        ];
+
+        // Act
+        List<ChatMessage> history = ItemResourceConversions.ToChatMessages(items);
+
+        // Assert - 4 messages: (req1, userResp1), (req2, autoRejectResp2); orphans and duplicate skipped.
+        Assert.Equal(4, history.Count);
+
+        ToolApprovalRequestContent req1 = Assert.IsType<ToolApprovalRequestContent>(Assert.Single(history[0].Contents));
+        Assert.Equal("mcpr_user_answered", req1.RequestId);
+        Assert.IsType<McpServerToolCallContent>(req1.ToolCall);
+
+        ToolApprovalResponseContent resp1 = Assert.IsType<ToolApprovalResponseContent>(Assert.Single(history[1].Contents));
+        Assert.Equal("mcpr_user_answered", resp1.RequestId);
+        Assert.True(resp1.Approved);
+
+        ToolApprovalRequestContent req2 = Assert.IsType<ToolApprovalRequestContent>(Assert.Single(history[2].Contents));
+        Assert.Equal("mcpr_auto_rejected", req2.RequestId);
+
+        ToolApprovalResponseContent resp2 = Assert.IsType<ToolApprovalResponseContent>(Assert.Single(history[3].Contents));
+        Assert.Equal("mcpr_auto_rejected", resp2.RequestId);
+        Assert.False(resp2.Approved);
+        Assert.Equal("Auto-rejected", resp2.Reason);
+        Assert.IsType<McpServerToolCallContent>(resp2.ToolCall);
+    }
+
     /// <summary>Verifies missing item discriminators fail rather than being treated as an unknown type.</summary>
     [Fact]
     public void Items_Deserialize_RejectsMissingType()

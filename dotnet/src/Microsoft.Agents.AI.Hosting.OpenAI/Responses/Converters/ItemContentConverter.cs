@@ -81,10 +81,7 @@ internal static class ItemContentConverter
                 new ToolApprovalResponseContent(
                     approvalResponse.RequestId,
                     approvalResponse.Approved,
-                    new FunctionCallContent(
-                        approvalResponse.FunctionCall.Id,
-                        approvalResponse.FunctionCall.Name,
-                        ToFunctionArguments(approvalResponse.FunctionCall.Arguments))),
+                    CreateApprovalToolCall(approvalResponse.FunctionCall)),
 
             _ => null
         };
@@ -250,6 +247,20 @@ internal static class ItemContentConverter
         }
 
         return null;
+    }
+
+    private static ToolCallContent CreateApprovalToolCall(FunctionCallInfo functionCall)
+    {
+        Dictionary<string, object?>? arguments = ToFunctionArguments(functionCall.Arguments);
+
+        // server_label is emitted only for MCP tool calls so DevUI's echoed payload can
+        // reconstruct the matching ToolCallContent type without altering local function calls.
+        return functionCall.ServerLabel is { } serverLabel
+            ? new McpServerToolCallContent(functionCall.Id, functionCall.Name, serverLabel)
+            {
+                Arguments = arguments
+            }
+            : new FunctionCallContent(functionCall.Id, functionCall.Name, arguments);
     }
 
     private static Dictionary<string, object?>? ToFunctionArguments(JsonElement arguments)

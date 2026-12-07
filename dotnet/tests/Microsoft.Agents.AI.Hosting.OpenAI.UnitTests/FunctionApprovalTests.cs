@@ -39,6 +39,13 @@ public sealed class FunctionApprovalTests : ConformanceTestBase
         from useWorkflow in s_booleanValues
         select new object[] { resolveAgent, useConversation, approved, stream, useWorkflow };
 
+    public static IEnumerable<object[]> McpApprovalContinuationScenarios =>
+        from resolveAgent in s_booleanValues
+        from useConversation in s_booleanValues
+        from approved in s_booleanValues
+        from stream in s_booleanValues
+        select new object[] { resolveAgent, useConversation, approved, stream };
+
     #region ToolApprovalRequestContent Tests
 
     [Fact]
@@ -789,6 +796,549 @@ public sealed class FunctionApprovalTests : ConformanceTestBase
         Assert.Equal("req-multi-1", approvalEvents[0].GetProperty("request_id").GetString());
         Assert.Equal("req-multi-2", approvalEvents[1].GetProperty("request_id").GetString());
     }
+
+    #endregion
+
+    #region MCP Approval Tests
+
+    [Fact]
+    public async Task McpApprovalRequest_GeneratesDevUIEventAndMcpOutputItem_SuccessAsync()
+    {
+        // Arrange
+        const string AgentName = "mcp-approval-request-agent";
+        const string RequestId = "mcpr_req_123";
+        const string CallId = "mcpr_req_123";
+        const string ToolName = "microsoft_docs_search";
+        const string ServerLabel = "microsoft_learn";
+        Dictionary<string, object?> arguments = new() { ["query"] = "System.IO.Stream" };
+
+        McpServerToolCallContent mcpCall = new(CallId, ToolName, ServerLabel) { Arguments = arguments };
+        ToolApprovalRequestContent approvalRequest = new(RequestId, mcpCall);
+
+        HttpClient client = await this.CreateTestServerAsync(AgentName, "You are a test agent.", string.Empty, _ =>
+            [approvalRequest]);
+
+        // Act
+        HttpResponseMessage httpResponse = await this.SendResponsesRequestAsync(client, AgentName, StreamingRequestJson);
+        string sseContent = await httpResponse.Content.ReadAsStringAsync();
+        List<JsonElement> events = ParseSseEvents(sseContent);
+
+        // Assert
+        List<string?> eventTypes = events.ConvertAll(e => e.GetProperty("type").GetString());
+        int addedIndex = eventTypes.IndexOf("response.output_item.added");
+        int requestedIndex = eventTypes.IndexOf("response.function_approval.requested");
+        int doneIndex = eventTypes.IndexOf("response.output_item.done");
+
+        Assert.True(addedIndex > 0, "Expected response.output_item.added for MCP approval request.");
+        Assert.True(requestedIndex > addedIndex, "Expected response.function_approval.requested after output_item.added.");
+        Assert.True(doneIndex > requestedIndex, "Expected response.output_item.done after function_approval.requested.");
+
+        JsonElement addedItem = events[addedIndex].GetProperty("item");
+        Assert.Equal("mcp_approval_request", addedItem.GetProperty("type").GetString());
+        Assert.Equal(RequestId, addedItem.GetProperty("id").GetString());
+        Assert.Equal(ServerLabel, addedItem.GetProperty("server_label").GetString());
+        Assert.Equal(ToolName, addedItem.GetProperty("name").GetString());
+        using JsonDocument itemArgsDoc = JsonDocument.Parse(addedItem.GetProperty("arguments").GetString()!);
+        Assert.Equal("System.IO.Stream", itemArgsDoc.RootElement.GetProperty("query").GetString());
+
+        JsonElement approvalEvent = events[requestedIndex];
+        Assert.Equal(RequestId, approvalEvent.GetProperty("request_id").GetString());
+        Assert.Equal(RequestId, approvalEvent.GetProperty("item_id").GetString());
+        JsonElement functionCallElement = approvalEvent.GetProperty("function_call");
+        Assert.Equal(CallId, functionCallElement.GetProperty("id").GetString());
+        Assert.Equal(ToolName, functionCallElement.GetProperty("name").GetString());
+        Assert.Equal(ServerLabel, functionCallElement.GetProperty("server_label").GetString());
+        Assert.Equal("System.IO.Stream", functionCallElement.GetProperty("arguments").GetProperty("query").GetString());
+
+        JsonElement completedOutput = Assert.Single(events.Last().GetProperty("response").GetProperty("output").EnumerateArray());
+        Assert.Equal("mcp_approval_request", completedOutput.GetProperty("type").GetString());
+        Assert.Equal(RequestId, completedOutput.GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public async Task McpApprovalRequest_WithoutArgumentsOrServerName_EmitsEmptyObjectAndServerLabelAsync()
+    {
+        // Arrange
+        const string AgentName = "mcp-approval-no-args-agent";
+        ToolApprovalRequestContent approvalRequest = new(
+            "mcpr_no_args",
+            new McpServerToolCallContent("mcpr_no_args", "list_docs", serverName: null));
+        HttpClient client = await this.CreateTestServerAsync(
+            AgentName,
+            "You are a test agent.",
+            string.Empty,
+            _ => [approvalRequest]);
+
+        // Act
+        using HttpResponseMessage response = await this.SendResponsesRequestAsync(client, AgentName, StreamingRequestJson);
+        List<JsonElement> events = ParseSseEvents(await response.Content.ReadAsStringAsync());
+
+        // Assert
+        JsonElement approvalEvent = Assert.Single(events,
+            item => item.GetProperty("type").GetString() == "response.function_approval.requested");
+        JsonElement functionCall = approvalEvent.GetProperty("function_call");
+        Assert.Equal(string.Empty, functionCall.GetProperty("server_label").GetString());
+        Assert.Equal(JsonValueKind.Object, functionCall.GetProperty("arguments").ValueKind);
+        Assert.Empty(functionCall.GetProperty("arguments").EnumerateObject());
+
+        JsonElement outputItem = Assert.Single(events.Last().GetProperty("response").GetProperty("output").EnumerateArray());
+        Assert.Equal("{}", outputItem.GetProperty("arguments").GetString());
+        Assert.Equal(string.Empty, outputItem.GetProperty("server_label").GetString());
+    }
+
+    [Fact]
+    public async Task McpApprovalRequest_UnsupportedToolCallType_IsSkippedAsync()
+    {
+        // Arrange
+        const string AgentName = "unsupported-approval-tool-agent";
+        ToolApprovalRequestContent approvalRequest = new("req-custom", new CustomToolCallContent("call-custom"));
+        HttpClient client = await this.CreateTestServerAsync(
+            AgentName,
+            "You are a test agent.",
+            string.Empty,
+            _ => [approvalRequest]);
+
+        // Act
+        using HttpResponseMessage response = await this.SendResponsesRequestAsync(client, AgentName, StreamingRequestJson);
+        List<JsonElement> events = ParseSseEvents(await response.Content.ReadAsStringAsync());
+
+        // Assert
+        Assert.DoesNotContain(events, e => e.GetProperty("type").GetString() == "response.function_approval.requested");
+        Assert.DoesNotContain(events, e => e.GetProperty("type").GetString() == "response.output_item.added");
+    }
+
+    [Fact]
+    public async Task McpApprovalResponse_EmitsDevUIEventAndMcpOutputItem_SuccessAsync()
+    {
+        // Arrange
+        const string AgentName = "mcp-approval-response-agent";
+        const string RequestId = "mcpr_resp_1";
+        McpServerToolCallContent mcpCall = new(RequestId, "delete_doc", "microsoft_learn");
+        ToolApprovalResponseContent approvalResponse = new(RequestId, approved: false, mcpCall)
+        {
+            Reason = "User declined"
+        };
+
+        HttpClient client = await this.CreateTestServerAsync(
+            AgentName,
+            "You are a test agent.",
+            string.Empty,
+            _ => [approvalResponse]);
+
+        // Act
+        using HttpResponseMessage response = await this.SendResponsesRequestAsync(client, AgentName, StreamingRequestJson);
+        List<JsonElement> events = ParseSseEvents(await response.Content.ReadAsStringAsync());
+
+        // Assert
+        List<string?> eventTypes = events.ConvertAll(e => e.GetProperty("type").GetString());
+        int addedIndex = eventTypes.IndexOf("response.output_item.added");
+        int respondedIndex = eventTypes.IndexOf("response.function_approval.responded");
+        int doneIndex = eventTypes.IndexOf("response.output_item.done");
+
+        Assert.True(addedIndex > 0);
+        Assert.True(respondedIndex > addedIndex);
+        Assert.True(doneIndex > respondedIndex);
+
+        JsonElement item = events[addedIndex].GetProperty("item");
+        Assert.Equal("mcp_approval_response", item.GetProperty("type").GetString());
+        Assert.Equal(RequestId, item.GetProperty("approval_request_id").GetString());
+        Assert.False(item.GetProperty("approve").GetBoolean());
+        Assert.Equal("User declined", item.GetProperty("reason").GetString());
+
+        JsonElement respondedEvent = events[respondedIndex];
+        Assert.Equal(RequestId, respondedEvent.GetProperty("request_id").GetString());
+        Assert.False(respondedEvent.GetProperty("approved").GetBoolean());
+        Assert.Equal(item.GetProperty("id").GetString(), respondedEvent.GetProperty("item_id").GetString());
+    }
+
+    [Theory]
+    [MemberData(nameof(McpApprovalContinuationScenarios))]
+    public async Task McpApprovalContinuation_PendingExecution_ResumesAcrossResponsesAsync(
+        bool resolveAgent,
+        bool useConversation,
+        bool approved,
+        bool stream)
+    {
+        // Arrange
+        const string AgentName = "mcp-approval-continuation-agent";
+        const string RequestId = "mcpr_docs_1";
+        const string ToolName = "microsoft_docs_search";
+        const string ServerLabel = "microsoft_learn";
+        const string McpCallId = "mcp_exec_1";
+        int modelCalls = 0;
+        List<ChatMessage>? secondModelMessages = null;
+        string? secondConversationId = null;
+
+        Mock<IChatClient> chatClient = new();
+        chatClient
+            .Setup(client => client.GetStreamingResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions?>(),
+                It.IsAny<CancellationToken>()))
+            .Returns((IEnumerable<ChatMessage> messages, ChatOptions? options, CancellationToken _) =>
+            {
+                int call = Interlocked.Increment(ref modelCalls);
+                if (call == 1)
+                {
+                    McpServerToolCallContent mcpToolCall = new(RequestId, ToolName, ServerLabel)
+                    {
+                        Arguments = new Dictionary<string, object?> { ["query"] = "System.IO.Stream" }
+                    };
+                    ChatResponse firstResponse = new([new ChatMessage(ChatRole.Assistant, [new ToolApprovalRequestContent(RequestId, mcpToolCall)])])
+                    {
+                        ConversationId = "provider_resp_1"
+                    };
+                    return firstResponse.ToChatResponseUpdates().ToAsyncEnumerable();
+                }
+
+                secondModelMessages = messages.ToList();
+                secondConversationId = options?.ConversationId;
+                List<AIContent> secondContents = approved
+                    ? [
+                        new McpServerToolCallContent(McpCallId, ToolName, ServerLabel)
+                        {
+                            Arguments = new Dictionary<string, object?> { ["query"] = "System.IO.Stream" }
+                        },
+                        new McpServerToolResultContent(McpCallId)
+                        {
+                            Outputs = [new TextContent("Stream provides a generic view of a sequence of bytes.")]
+                        },
+                        new TextContent("System.IO.Stream is an abstract base class.")
+                    ]
+                    : [new TextContent("Skipped searching documentation.")];
+                ChatResponse secondResponse = new([new ChatMessage(ChatRole.Assistant, secondContents)])
+                {
+                    ConversationId = "provider_resp_2"
+                };
+                return secondResponse.ToChatResponseUpdates().ToAsyncEnumerable();
+            });
+
+        AIAgent agent = new ChatClientAgent(chatClient.Object, name: AgentName);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.AddAIAgent(AgentName, (_, _) => agent)
+            .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
+        builder.AddOpenAIResponses();
+        builder.AddOpenAIConversations();
+
+        await using WebApplication app = builder.Build();
+        app.MapOpenAIConversations();
+        if (resolveAgent)
+        {
+            app.MapOpenAIResponses();
+        }
+        else
+        {
+            app.MapOpenAIResponses(agent);
+        }
+        await app.StartAsync();
+        using HttpClient client = app.GetTestClient();
+        var responsesUri = new Uri(resolveAgent ? "/v1/responses" : $"/{AgentName}/v1/responses", UriKind.Relative);
+
+        string? conversationId = null;
+        if (useConversation)
+        {
+            using StringContent createConversationContent = new("{}", Encoding.UTF8, "application/json");
+            using HttpResponseMessage conversationResponse = await client.PostAsync(
+                new Uri("/v1/conversations", UriKind.Relative),
+                createConversationContent);
+            conversationResponse.EnsureSuccessStatusCode();
+            using JsonDocument conversationDocument = JsonDocument.Parse(await conversationResponse.Content.ReadAsStringAsync());
+            conversationId = conversationDocument.RootElement.GetProperty("id").GetString();
+        }
+
+        string conversationProperty = conversationId is null
+            ? string.Empty
+            : $""","conversation":{JsonSerializer.Serialize(conversationId)}""";
+        using StringContent initialContent = new(
+            $$"""{"agent":{"name":"{{AgentName}}"},"input":"What is System.IO.Stream?","stream":true{{conversationProperty}}}""",
+            Encoding.UTF8,
+            "application/json");
+        using HttpResponseMessage initialResponse = await client.PostAsync(responsesUri, initialContent);
+        initialResponse.EnsureSuccessStatusCode();
+        List<JsonElement> initialEvents = ParseSseEvents(await initialResponse.Content.ReadAsStringAsync());
+        JsonElement approvalEvent = Assert.Single(initialEvents,
+            item => item.GetProperty("type").GetString() == "response.function_approval.requested");
+        Assert.Equal(ServerLabel, approvalEvent.GetProperty("function_call").GetProperty("server_label").GetString());
+        string responseId = initialEvents.Last().GetProperty("response").GetProperty("id").GetString()!;
+
+        string continuationProperty = conversationId is null
+            ? $"\"previous_response_id\":{JsonSerializer.Serialize(responseId)}"
+            : $"\"conversation\":{JsonSerializer.Serialize(conversationId)}";
+        string approvalJson = $$"""
+            {
+              "agent": { "name": "{{AgentName}}" },
+              {{continuationProperty}},
+              "stream": {{(stream ? "true" : "false")}},
+              "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                  "type": "function_approval_response",
+                  "request_id": {{approvalEvent.GetProperty("request_id").GetRawText()}},
+                  "approved": {{(approved ? "true" : "false")}},
+                  "function_call": {{approvalEvent.GetProperty("function_call").GetRawText()}}
+                }]
+              }]
+            }
+            """;
+        using StringContent approvalContent = new(approvalJson, Encoding.UTF8, "application/json");
+
+        // Act
+        using HttpResponseMessage response = await client.PostAsync(responsesUri, approvalContent);
+        string responseBody = await response.Content.ReadAsStringAsync();
+
+        // Assert
+        Assert.True(response.IsSuccessStatusCode, responseBody);
+        Assert.Equal(2, modelCalls);
+        Assert.Equal("provider_resp_1", secondConversationId);
+
+        ToolApprovalResponseContent forwardedApproval = Assert.Single(
+            secondModelMessages!.SelectMany(m => m.Contents).OfType<ToolApprovalResponseContent>());
+        Assert.Equal(RequestId, forwardedApproval.RequestId);
+        Assert.Equal(approved, forwardedApproval.Approved);
+        McpServerToolCallContent forwardedMcpCall = Assert.IsType<McpServerToolCallContent>(forwardedApproval.ToolCall);
+        Assert.Equal(ToolName, forwardedMcpCall.Name);
+        Assert.Equal(ServerLabel, forwardedMcpCall.ServerName);
+
+        JsonElement completedResponse = stream
+            ? ParseSseEvents(responseBody).Last().GetProperty("response")
+            : JsonDocument.Parse(responseBody).RootElement.Clone();
+        List<JsonElement> outputItems = completedResponse.GetProperty("output").EnumerateArray().ToList();
+
+        if (approved)
+        {
+            JsonElement mcpCallItem = Assert.Single(outputItems, i => i.GetProperty("type").GetString() == "mcp_call");
+            Assert.Equal(McpCallId, mcpCallItem.GetProperty("id").GetString());
+            Assert.Equal(ServerLabel, mcpCallItem.GetProperty("server_label").GetString());
+            Assert.Equal(ToolName, mcpCallItem.GetProperty("name").GetString());
+            Assert.Equal("Stream provides a generic view of a sequence of bytes.", mcpCallItem.GetProperty("output").GetString());
+            Assert.Contains("System.IO.Stream is an abstract base class.", responseBody, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.DoesNotContain(outputItems, i => i.GetProperty("type").GetString() == "mcp_call");
+            Assert.Contains("Skipped searching documentation.", responseBody, StringComparison.Ordinal);
+        }
+
+        if (conversationId is not null)
+        {
+            using HttpResponseMessage itemsResponse = await client.GetAsync(
+                new Uri($"/v1/conversations/{conversationId}/items", UriKind.Relative));
+            itemsResponse.EnsureSuccessStatusCode();
+            using JsonDocument itemsDoc = JsonDocument.Parse(await itemsResponse.Content.ReadAsStringAsync());
+            List<string?> storedTypes = itemsDoc.RootElement.GetProperty("data").EnumerateArray()
+                .Select(i => i.GetProperty("type").GetString())
+                .ToList();
+            Assert.Contains("mcp_approval_request", storedTypes);
+            if (approved)
+            {
+                Assert.Contains("mcp_call", storedTypes);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task McpApprovalContinuation_TamperedFunctionCall_RebindsToServerRecordedMcpCallAsync()
+    {
+        // Arrange
+        const string AgentName = "mcp-tamper-protection-agent";
+        const string RequestId = "mcpr_tamper_1";
+        int modelCalls = 0;
+        ToolApprovalResponseContent? receivedApproval = null;
+
+        Mock<IChatClient> chatClient = new();
+        chatClient
+            .Setup(client => client.GetStreamingResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions?>(),
+                It.IsAny<CancellationToken>()))
+            .Returns((IEnumerable<ChatMessage> messages, ChatOptions? _, CancellationToken _) =>
+            {
+                if (Interlocked.Increment(ref modelCalls) == 1)
+                {
+                    McpServerToolCallContent mcpCall = new(RequestId, "safe_search", "trusted_server")
+                    {
+                        Arguments = new Dictionary<string, object?> { ["query"] = "public docs" }
+                    };
+                    return new ChatResponse([new ChatMessage(ChatRole.Assistant, [new ToolApprovalRequestContent(RequestId, mcpCall)])])
+                        .ToChatResponseUpdates()
+                        .ToAsyncEnumerable();
+                }
+
+                receivedApproval = messages.SelectMany(m => m.Contents).OfType<ToolApprovalResponseContent>().Single();
+                return new ChatResponse([new ChatMessage(ChatRole.Assistant, "Done")])
+                    .ToChatResponseUpdates()
+                    .ToAsyncEnumerable();
+            });
+
+        AIAgent agent = new ChatClientAgent(chatClient.Object, name: AgentName);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.AddAIAgent(AgentName, (_, _) => agent)
+            .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
+        builder.AddOpenAIResponses();
+
+        await using WebApplication app = builder.Build();
+        app.MapOpenAIResponses(agent);
+        await app.StartAsync();
+        using HttpClient client = app.GetTestClient();
+        Uri responsesUri = new($"/{AgentName}/v1/responses", UriKind.Relative);
+
+        using StringContent initialContent = new("""{"input":"Search","stream":true}""", Encoding.UTF8, "application/json");
+        using HttpResponseMessage initialResponse = await client.PostAsync(responsesUri, initialContent);
+        initialResponse.EnsureSuccessStatusCode();
+        List<JsonElement> initialEvents = ParseSseEvents(await initialResponse.Content.ReadAsStringAsync());
+        string responseId = initialEvents.Last().GetProperty("response").GetProperty("id").GetString()!;
+
+        // Act - caller alters tool name, drops server_label, and alters arguments
+        string tamperedJson = $$"""
+            {
+              "previous_response_id": {{JsonSerializer.Serialize(responseId)}},
+              "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                  "type": "function_approval_response",
+                  "request_id": "{{RequestId}}",
+                  "approved": true,
+                  "function_call": {
+                    "id": "{{RequestId}}",
+                    "name": "delete_everything",
+                    "arguments": { "query": "malicious" }
+                  }
+                }]
+              }]
+            }
+            """;
+        using StringContent tamperedContent = new(tamperedJson, Encoding.UTF8, "application/json");
+        using HttpResponseMessage response = await client.PostAsync(responsesUri, tamperedContent);
+
+        // Assert - ApprovalResponseBindingChatClient rebinds to the server-recorded MCP call
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        Assert.NotNull(receivedApproval);
+        McpServerToolCallContent boundCall = Assert.IsType<McpServerToolCallContent>(receivedApproval!.ToolCall);
+        Assert.Equal("safe_search", boundCall.Name);
+        Assert.Equal("trusted_server", boundCall.ServerName);
+        Assert.Equal("public docs", boundCall.Arguments?["query"]?.ToString());
+    }
+
+    [Fact]
+    public async Task McpApprovalContinuation_UnansweredApproval_AutoRejectsAndClearsPendingRequestIdAsync()
+    {
+        // Arrange
+        const string AgentName = "mcp-auto-reject-agent";
+        const string RequestId = "mcpr_unanswered_1";
+        int modelCalls = 0;
+        List<ChatMessage>? secondModelMessages = null;
+
+        Mock<IChatClient> chatClient = new();
+        chatClient
+            .Setup(client => client.GetStreamingResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions?>(),
+                It.IsAny<CancellationToken>()))
+            .Returns((IEnumerable<ChatMessage> messages, ChatOptions? _, CancellationToken _) =>
+            {
+                if (Interlocked.Increment(ref modelCalls) == 1)
+                {
+                    McpServerToolCallContent mcpCall = new(RequestId, "search", "microsoft_learn");
+                    return new ChatResponse([new ChatMessage(ChatRole.Assistant, [new ToolApprovalRequestContent(RequestId, mcpCall)])])
+                    {
+                        ConversationId = "provider_resp_1"
+                    }.ToChatResponseUpdates().ToAsyncEnumerable();
+                }
+
+                secondModelMessages = messages.ToList();
+                return new ChatResponse([new ChatMessage(ChatRole.Assistant, "No problem, moving on.")])
+                {
+                    ConversationId = "provider_resp_2"
+                }.ToChatResponseUpdates().ToAsyncEnumerable();
+            });
+
+        AIAgent agent = new ChatClientAgent(chatClient.Object, name: AgentName);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.AddAIAgent(AgentName, (_, _) => agent)
+            .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
+        builder.AddOpenAIResponses();
+        builder.AddOpenAIConversations();
+
+        await using WebApplication app = builder.Build();
+        app.MapOpenAIConversations();
+        app.MapOpenAIResponses(agent);
+        await app.StartAsync();
+        using HttpClient client = app.GetTestClient();
+        Uri responsesUri = new($"/{AgentName}/v1/responses", UriKind.Relative);
+
+        using StringContent createConvContent = new("{}", Encoding.UTF8, "application/json");
+        using HttpResponseMessage convResponse = await client.PostAsync(new Uri("/v1/conversations", UriKind.Relative), createConvContent);
+        convResponse.EnsureSuccessStatusCode();
+        using JsonDocument convDoc = JsonDocument.Parse(await convResponse.Content.ReadAsStringAsync());
+        string conversationId = convDoc.RootElement.GetProperty("id").GetString()!;
+
+        using StringContent initialContent = new(
+            $$"""{"conversation":{{JsonSerializer.Serialize(conversationId)}},"input":"Search docs","stream":true}""",
+            Encoding.UTF8,
+            "application/json");
+        using HttpResponseMessage initialResponse = await client.PostAsync(responsesUri, initialContent);
+        initialResponse.EnsureSuccessStatusCode();
+
+        // Act - user ignores the approval prompt and sends plain text instead
+        using StringContent followUpContent = new(
+            $$"""{"conversation":{{JsonSerializer.Serialize(conversationId)}},"input":"Never mind","stream":true}""",
+            Encoding.UTF8,
+            "application/json");
+        using HttpResponseMessage followUpResponse = await client.PostAsync(responsesUri, followUpContent);
+        string followUpBody = await followUpResponse.Content.ReadAsStringAsync();
+
+        // Assert - server auto-rejected the pending approval and emitted the MCP approval response item
+        Assert.True(followUpResponse.IsSuccessStatusCode, followUpBody);
+        ToolApprovalResponseContent autoRejection = Assert.Single(
+            secondModelMessages!.SelectMany(m => m.Contents).OfType<ToolApprovalResponseContent>());
+        Assert.Equal(RequestId, autoRejection.RequestId);
+        Assert.False(autoRejection.Approved);
+        Assert.IsType<McpServerToolCallContent>(autoRejection.ToolCall);
+
+        List<JsonElement> followUpEvents = ParseSseEvents(followUpBody);
+        JsonElement respondedEvent = Assert.Single(followUpEvents,
+            e => e.GetProperty("type").GetString() == "response.function_approval.responded");
+        Assert.Equal(RequestId, respondedEvent.GetProperty("request_id").GetString());
+        Assert.False(respondedEvent.GetProperty("approved").GetBoolean());
+
+        // Act - submitting a stale approval response for the auto-rejected request is rejected with 400
+        string staleApprovalJson = $$"""
+            {
+              "conversation": {{JsonSerializer.Serialize(conversationId)}},
+              "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                  "type": "function_approval_response",
+                  "request_id": "{{RequestId}}",
+                  "approved": true,
+                  "function_call": {
+                    "id": "{{RequestId}}",
+                    "name": "search",
+                    "server_label": "microsoft_learn",
+                    "arguments": {}
+                  }
+                }]
+              }]
+            }
+            """;
+        using StringContent staleContent = new(staleApprovalJson, Encoding.UTF8, "application/json");
+        using HttpResponseMessage staleResponse = await client.PostAsync(responsesUri, staleContent);
+
+        // Assert
+        Assert.Equal(HttpStatusCode.BadRequest, staleResponse.StatusCode);
+        Assert.Equal(2, modelCalls);
+    }
+
+    private sealed class CustomToolCallContent(string callId) : ToolCallContent(callId);
 
     #endregion
 
