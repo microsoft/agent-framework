@@ -5332,7 +5332,14 @@ class _ListedMCPSkill(MCPSkill):
             result, content, result_adapter = await self._read_verified_resource(uri)
         except Exception as ex:
             if _is_mcp_resource_not_found(ex):
-                logger.debug("MCP resource '%s' not available: %s", uri, ex)
+                _log_mcp_exception(
+                    logging.DEBUG,
+                    ex,
+                    "MCP resource '%s' not available: %s",
+                    uri,
+                    ex,
+                    redacted_message="MCP skill resource not available",
+                )
                 return None
             raise
         return MCPSkillResource(
@@ -5370,10 +5377,13 @@ class _ListedMCPSkill(MCPSkill):
         try:
             return await self._read_and_verify(uri, refresh=False)
         except _MCPSkillVerificationError as mismatch:
-            logger.warning(
+            _log_mcp_exception(
+                logging.WARNING,
+                mismatch,
                 "MCP skill '%s' content differs from its listing; refreshing the skill: %s",
                 self._frontmatter.name,
                 mismatch,
+                redacted_message="MCP skill content differs from its listing; refreshing the skill",
             )
             try:
                 await self._refresh_advertised_skill()
@@ -5398,7 +5408,11 @@ class _ListedMCPSkill(MCPSkill):
         else:
             result = await connection.read_resource(uri)
         content, data = _decode_listed_mcp_resource(result, uri, self._max_skill_size_bytes)
-        _verify_listed_mcp_resource(self._resource_metadata.get(uri), data)
+        # Re-check after the await: a concurrent refresh may have replaced the static manifest.
+        metadata = self._resource_metadata.get(uri)
+        if metadata is None and self._resource_uris is not None and uri != self._skill_md_uri:
+            raise ValueError(f"MCP resource '{uri}' is no longer present in its skill's static manifest.")
+        _verify_listed_mcp_resource(metadata, data)
         if self._is_instructions_resource(uri):
             if not isinstance(content, str):
                 raise ValueError(f"The MCP server returned no text content for SKILL.md resource '{uri}'.")
@@ -5456,16 +5470,15 @@ class _ListedMCPSkill(MCPSkill):
         self._advertised_skill = refreshed
         try:
             if refreshed.resources == "dynamic":
+                # Keep already-accepted dynamic reads accounted so a refresh cannot reset the per-skill budget.
                 self._resource_metadata = {}
-                self._resource_sizes = {}
-                self._accounted_uris = {refreshed.uri}
                 self._resource_uris = None
             else:
                 self._load_static_manifest(refreshed.resources)
+                self._verified_resource_sizes = {}
         except Exception:
             self._advertised_skill = previous
             raise
-        self._verified_resource_sizes = {}
         self._frontmatter = SkillFrontmatter(
             name=refreshed.frontmatter["name"],
             description=refreshed.frontmatter["description"],

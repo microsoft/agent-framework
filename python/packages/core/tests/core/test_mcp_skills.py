@@ -10,6 +10,7 @@ import hashlib
 import io
 import itertools
 import json
+import logging
 import warnings
 import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -1174,6 +1175,44 @@ class TestListedMCPSkill:
         with pytest.raises(ValueError, match="byte size"):
             await skill.get_resource("references/checklist.md")
         assert skill.advertised_skill == descriptor
+
+    async def test_refresh_during_static_read_rejects_removed_resource(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        trimmed = descriptor.model_copy(deep=True)
+        assert isinstance(trimmed.resources, list)
+        trimmed.resources = [r for r in trimmed.resources if not r.uri.endswith("checklist.md")]
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+
+        async def read_while_refreshing(uri: str, **_: Any) -> ReadResourceResult:
+            skill._apply_refreshed_skill(trimmed)
+            return _make_text_result("Unverified")
+
+        client.read_resource.side_effect = read_while_refreshing
+        with pytest.raises(ValueError, match="no longer present"):
+            await skill.get_resource("references/checklist.md")
+
+    async def test_dynamic_refresh_preserves_resource_budget(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        descriptor.resources = "dynamic"
+        client.read_resource.return_value = _make_text_result("data")
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client, max_skill_resources=2)
+        assert await skill.get_resource("first.txt") is not None
+        skill._apply_refreshed_skill(descriptor.model_copy(deep=True))
+        with pytest.raises(ValueError, match="max_skill_resources"):
+            await skill.get_resource("second.txt")
+
+    async def test_mismatch_logs_redact_resource_uri(
+        self, descriptor: MCPListedSkill, client: AsyncMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client.extension.return_value.get_skill = AsyncMock(side_effect=RuntimeError("gone"))
+        client.read_resource.return_value = _make_text_result("Checklist v2")
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        with caplog.at_level(logging.DEBUG), pytest.raises(ValueError, match="byte size"):
+            await skill.get_resource("references/checklist.md")
+        assert "differs from its listing" in caplog.text
+        assert "skill://" not in caplog.text
 
     async def test_skill_md_requires_text_content(self, descriptor: MCPListedSkill, client: AsyncMock) -> None:
         client.read_resource.return_value = _make_blob_result(LISTED_SKILL_MD.encode())
