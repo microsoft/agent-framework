@@ -20,8 +20,9 @@ connection and authentication, while its skills provider resolves
 identity-scoped resources through the current connection.
 
 Prerequisites:
-- A Microsoft Foundry project with a toolbox that exposes
-  ``skill://index.json`` with ``skill-md`` entries
+- A Microsoft Foundry project with a toolbox exposing MCP Skills or a legacy
+  ``skill://index.json``
+- An MCP SDK build containing the Skills extension (the workspace uses a development pin)
 - FOUNDRY_PROJECT_ENDPOINT and FOUNDRY_MODEL environment variables set
 - FOUNDRY_TOOLBOX_MCP_SERVER_URL: the toolbox's MCP endpoint URL, e.g.
   ``https://<account>.services.ai.azure.com/api/projects/<project>/toolboxes/<name>/mcp?api-version=v1``
@@ -36,6 +37,7 @@ async def main() -> None:
         credential,
         url=os.environ["FOUNDRY_TOOLBOX_MCP_SERVER_URL"],
         load_tools=False,
+        extensions=["skills"],
     )
     skills_provider = toolbox.as_skills_provider()
 
