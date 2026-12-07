@@ -339,9 +339,10 @@ public class WorkflowHostSmokeTests : AIAgentHostingExecutorTestsBase
         Workflow workflow = CreateWorkflow(failByThrowing);
 
         // Act
-        List<AgentResponseUpdate> updates = await workflow.AsAIAgent("WorkflowAgent", includeExceptionDetails: includeExceptionDetails)
-                                                             .RunStreamingAsync(new ChatMessage(ChatRole.User, "Hello"))
-                                                             .ToListAsync();
+        List<AgentResponseUpdate> updates = await workflow
+            .AsAIAgent(new WorkflowAgentOptions { IncludeExceptionDetails = includeExceptionDetails })
+            .RunStreamingAsync(new ChatMessage(ChatRole.User, "Hello"))
+            .ToListAsync();
 
         // Assert
         bool hadErrorContent = false;
@@ -1061,7 +1062,10 @@ public class WorkflowHostSmokeTests : AIAgentHostingExecutorTestsBase
             List<AgentResponseUpdate> gated = await RunStreamingAsync(Build(), includeWorkflowOutputsInResponse: false);
             Assert.DoesNotContain(gated, u => u.RawRepresentation is AgentResponseEvent && u.Text == FinalText);
 
-            List<AgentResponseUpdate> included = await RunStreamingAsync(Build(), includeWorkflowOutputsInResponse: true);
+            List<AgentResponseUpdate> included = await Build()
+                .AsAIAgent(new WorkflowAgentOptions { IncludeWorkflowOutputsInResponse = true })
+                .RunStreamingAsync(new ChatMessage(ChatRole.User, "hi"))
+                .ToListAsync();
             Assert.Equal(1, included.Count(u => u.Text == FinalText));
             Assert.Contains(included, u => u.RawRepresentation is AgentResponseEvent && u.Contents.Count == 0);
         }

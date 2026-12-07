@@ -1,7 +1,9 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using Microsoft.Extensions.AI;
+using Microsoft.Shared.DiagnosticIds;
 using Microsoft.Shared.Diagnostics;
 
 namespace Microsoft.Agents.AI.Workflows;
@@ -36,6 +38,19 @@ public static class WorkflowHostingExtensions
         bool includeWorkflowOutputsInResponse = false)
     {
         return new WorkflowHostAgent(workflow, id, name, description, executionEnvironment, includeExceptionDetails, includeWorkflowOutputsInResponse);
+    }
+
+    /// <summary>
+    /// Converts a workflow with the appropriate primary input type to an <see cref="AIAgent"/> using the specified options.
+    /// </summary>
+    /// <param name="workflow">The workflow to be hosted by the resulting agent.</param>
+    /// <param name="options">The options for creating the agent. Changes to these properties after this call do not affect the returned agent.</param>
+    /// <returns>The agent backed by the workflow.</returns>
+    /// <exception cref="System.ArgumentNullException"><paramref name="options"/> is <see langword="null"/>.</exception>
+    [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
+    public static AIAgent AsAIAgent(this Workflow workflow, WorkflowAgentOptions options)
+    {
+        return new WorkflowHostAgent(workflow, options);
     }
 
     /// <summary>
