@@ -202,6 +202,75 @@ public sealed class PortableValueExtensionsTests
         Assert.IsType<BlankValue>(details.GetField("Optional"));
     }
 
+    /// <summary>A directly wrapped message restores its role, identifier, and contents.</summary>
+    [Fact]
+    public void DirectPortableChatMessageRestoresConversationFields()
+    {
+        // Arrange
+        ChatMessage message = new(ChatRole.Assistant, "Your order is ready.") { MessageId = "order-update" };
+        PortableValue checkpoint = new(message);
+
+        // Act
+        object restored = checkpoint.ToPortableObject();
+
+        // Assert
+        var restoredMessage = Assert.IsType<ChatMessage>(restored);
+        Assert.Equal(message.Role, restoredMessage.Role);
+        Assert.Equal(message.MessageId, restoredMessage.MessageId);
+        Assert.Equal(message.Text, Assert.IsType<TextContent>(Assert.Single(restoredMessage.Contents)).Text);
+    }
+
+    /// <summary>A nonempty legacy table with no typed first row fails with a schema diagnostic.</summary>
+    [Fact]
+    public void PortableTableWithBlankFirstRowReportsUnsupportedSchema()
+    {
+        // Arrange
+        PortableValue[] rows = [new(UnassignedValue.Instance), new("notebook")];
+        PortableValue checkpoint = new(rows);
+
+        // Act
+        var exception = Assert.Throws<DeclarativeModelException>(() => checkpoint.ToFormula());
+
+        // Assert
+        Assert.Contains("Unsupported table element type", exception.Message, StringComparison.Ordinal);
+        Assert.Contains(FormulaType.Blank.GetType().Name, exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Omitted argument maps stay absent, while explicitly empty maps stay present.</summary>
+    [Fact]
+    public void NormalizePortableValuesDistinguishesAbsentFromEmptyArguments()
+    {
+        // Arrange
+        IDictionary<string, object?>? omitted = null;
+        Dictionary<string, object?> empty = [];
+
+        // Act
+        var omittedResult = omitted.NormalizePortableValues();
+        var emptyResult = empty.NormalizePortableValues();
+
+        // Assert
+        Assert.Null(omittedResult);
+        Assert.NotNull(emptyResult);
+        Assert.Empty(emptyResult);
+    }
+
+    /// <summary>A missing JSON token is invalid rather than an explicitly supplied JSON null.</summary>
+    [Fact]
+    public void NormalizePortableValueDistinguishesUndefinedJsonFromNull()
+    {
+        // Arrange
+        JsonElement undefined = default;
+        using var explicitNull = JsonDocument.Parse("null");
+
+        // Act
+        var exception = Assert.Throws<DeclarativeActionException>(() => undefined.NormalizePortableValue());
+        var normalized = explicitNull.RootElement.NormalizePortableValue();
+
+        // Assert
+        Assert.Contains(nameof(JsonValueKind.Undefined), exception.Message, StringComparison.Ordinal);
+        Assert.Null(normalized);
+    }
+
     /// <summary>
     /// Verifies that normalization unwraps portable arguments and materializes nested JSON arguments.
     /// </summary>

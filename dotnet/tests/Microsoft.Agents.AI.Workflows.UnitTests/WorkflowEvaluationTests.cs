@@ -63,6 +63,35 @@ public sealed class WorkflowEvaluationTests
         Assert.Empty(result);
     }
 
+    /// <summary>Evaluation accepts attachment-only turns and preserves the original completion in the overall conversation.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Evaluation_AttachmentOnlyTurnsUseEmptyDisplayText(bool useMessageList)
+    {
+        // Arrange
+        const string ExecutorId = "reviewer";
+        ChatMessage input = new(ChatRole.User, [new HostedFileContent("file_input")]);
+        ChatMessage output = new(ChatRole.Assistant, [new HostedFileContent("file_output")]);
+        List<WorkflowEvent> events =
+        [
+            new ExecutorInvokedEvent(ExecutorId, useMessageList ? new[] { input } : input),
+            new ExecutorCompletedEvent(ExecutorId, output),
+        ];
+
+        // Act
+        var overall = WorkflowEvaluationExtensions.BuildOverallItem(events, splitter: null, expectedOutput: null);
+        var agent = Assert.Single(WorkflowEvaluationExtensions.ExtractAgentData(events, splitter: null)[ExecutorId]);
+
+        // Assert
+        Assert.NotNull(overall);
+        Assert.Equal(string.Empty, overall.Query);
+        Assert.Equal(string.Empty, overall.Response);
+        Assert.Same(output, overall.Conversation[1]);
+        Assert.Equal(string.Empty, agent.Query);
+        Assert.Equal(string.Empty, agent.Response);
+    }
+
     [Fact]
     public void ExtractAgentData_MatchedPair_ReturnsItem()
     {

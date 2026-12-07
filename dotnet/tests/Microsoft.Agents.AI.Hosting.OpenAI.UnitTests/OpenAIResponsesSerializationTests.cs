@@ -139,11 +139,81 @@ public sealed class OpenAIResponsesSerializationTests : ConformanceTestBase
         Assert.Equal($"data:{mediaType};base64,AQI=", output.Data);
     }
 
+    /// <summary>Inline images and files retain their bytes and original Responses wire metadata.</summary>
+    [Theory]
+    [InlineData(true, "image/png")]
+    [InlineData(false, "application/pdf")]
+    public void InlineAttachment_RoundTripPreservesBytesAndWireMetadata(bool isImage, string mediaType)
+    {
+        // Arrange
+        string uri = $"data:{mediaType};base64,AQI=";
+        ItemContent attachment = isImage
+            ? new ItemContentInputImage { ImageUrl = uri, Detail = "high" }
+            : new ItemContentInputFile { FileData = uri, Filename = "notes.pdf" };
+
+        // Act
+        var content = Assert.IsType<DataContent>(ItemContentConverter.ToAIContent(attachment));
+        var restored = ItemContentConverter.ToItemContent(content);
+
+        // Assert
+        Assert.Equal(new byte[] { 1, 2 }, content.Data.ToArray());
+        if (isImage)
+        {
+            Assert.NotNull(content.AdditionalProperties);
+            Assert.Equal("high", content.AdditionalProperties["detail"]);
+            var image = Assert.IsType<ItemContentInputImage>(restored);
+            Assert.Equal(uri, image.ImageUrl);
+            Assert.Equal("high", image.Detail);
+        }
+        else
+        {
+            var file = Assert.IsType<ItemContentInputFile>(restored);
+            Assert.Equal(uri, file.FileData);
+            Assert.Equal("notes.pdf", file.Filename);
+        }
+    }
+
     #region Request Serialization Tests
+
+    /// <summary>Unknown item kinds are ignored for forward compatibility in both wire directions.</summary>
+    [Theory]
+    [InlineData("""{"type":"future_item","id":"msg_future"}""")]
+    [InlineData("""{"type":null,"id":"msg_future"}""")]
+    public void Items_Deserialize_IgnoresUnrecognizedDiscriminator(string json)
+    {
+        // Arrange
+        var context = OpenAIHostingJsonContext.Default;
+
+        // Act
+        var param = JsonSerializer.Deserialize(json, context.ItemParam);
+        var resource = JsonSerializer.Deserialize(json, context.ItemResource);
+
+        // Assert
+        Assert.Null(param);
+        Assert.Null(resource);
+    }
+
+    /// <summary>Items without a discriminator report which wire model could not be read.</summary>
+    [Fact]
+    public void Items_Deserialize_RejectsMissingDiscriminator()
+    {
+        // Arrange
+        const string Json = """{"id":"msg_missing_type"}""";
+        var context = OpenAIHostingJsonContext.Default;
+
+        // Act
+        var paramError = Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(Json, context.ItemParam));
+        var resourceError = Assert.Throws<JsonException>(() => JsonSerializer.Deserialize(Json, context.ItemResource));
+
+        // Assert
+        Assert.Contains("ItemParam must have a 'type' property", paramError.Message, StringComparison.Ordinal);
+        Assert.Contains("ItemResource must have a 'type' property", resourceError.Message, StringComparison.Ordinal);
+    }
 
     /// <summary>Conversation references accept both request shapes and keep metadata on the canonical object shape.</summary>
     [Theory]
     [InlineData("\"conv_archive\"", """{"id":"conv_archive"}""")]
+    [InlineData("""{"id":"conv_archive","metadata":null}""", """{"id":"conv_archive"}""")]
     [InlineData("""{"id":"conv_archive","metadata":{"topic":"notes","team":"support"}}""", """{"id":"conv_archive","metadata":{"topic":"notes","team":"support"}}""")]
     public void ConversationReference_RoundTripUsesObjectShape(string conversation, string expectedConversation)
     {

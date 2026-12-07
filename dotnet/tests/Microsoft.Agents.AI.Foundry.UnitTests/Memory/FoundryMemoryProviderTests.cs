@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
@@ -169,6 +170,36 @@ public sealed class FoundryMemoryProviderTests
         Assert.Null(testClient.Handler.LastRequestUri);
     }
 
+    /// <summary>A turn without searchable text does not issue a memory search or add context.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("  \t")]
+    public async Task InvokingAsync_WithoutSearchableTextSkipsSearchAsync(string? input)
+    {
+        // Arrange
+        using TestableAIProjectClient testClient = new();
+        FoundryMemoryProvider sut = new(testClient.Client, "store", _ => new(new FoundryMemoryProviderScope("notebook")));
+        var invocation = new AIContextProvider.InvokingContext(
+            new Mock<AIAgent>().Object,
+            new Mock<AgentSession>().Object,
+            new AIContext { Messages = input is null ? null : [new ChatMessage(ChatRole.User, input)] });
+
+        // Act
+        AIContext result = await sut.InvokingAsync(invocation);
+
+        // Assert
+        Assert.Null(testClient.Handler.LastRequestUri);
+        if (input is null)
+        {
+            Assert.Empty(result.Messages ?? []);
+        }
+        else
+        {
+            Assert.NotNull(result.Messages);
+            Assert.Equal(input, Assert.Single(result.Messages).Text);
+        }
+    }
+
     /// <summary>A missing session state fails before issuing a search request.</summary>
     [Fact]
     public async Task InvokingAsync_RejectsNullStateFromInitializerAsync()
@@ -253,6 +284,53 @@ public sealed class FoundryMemoryProviderTests
         Assert.Equal(
             "## Memories\nConsider the following memories when answering user questions:\nThe user prefers concise answers.",
             messages[1].Text);
+    }
+
+    /// <summary>Foundry memory telemetry honors configured redaction without changing the model context.</summary>
+    [Theory]
+    [InlineData(false, false, "<redacted>")]
+    [InlineData(false, true, "***")]
+    [InlineData(true, true, "notebook")]
+    public async Task InvokingAsync_RedactsScopeAndMemoryTextInSearchLogsAsync(bool enableSensitiveTelemetry, bool useCustomRedactor, string expectedScope)
+    {
+        // Arrange
+        const string MemoryText = "Prefers concise answers.";
+        const string ContextPrompt = "Retrieved preferences:";
+        using TestableAIProjectClient testClient = new(
+            searchMemoriesResponse: """{"memories":[{"memory_item":{"content":"Prefers concise answers."}}]}""");
+        Mock<ILogger> logger = new();
+        logger.Setup(value => value.IsEnabled(LogLevel.Information)).Returns(true);
+        logger.Setup(value => value.IsEnabled(LogLevel.Trace)).Returns(true);
+        Mock<ILoggerFactory> loggerFactory = new();
+        loggerFactory.Setup(factory => factory.CreateLogger(It.IsAny<string>())).Returns(logger.Object);
+        FoundryMemoryProvider sut = new(
+            testClient.Client,
+            "store",
+            _ => new(new FoundryMemoryProviderScope("notebook")),
+            new FoundryMemoryProviderOptions
+            {
+                ContextPrompt = ContextPrompt,
+                EnableSensitiveTelemetryData = enableSensitiveTelemetry,
+                Redactor = useCustomRedactor ? new ReplacingRedactor("***") : null,
+            },
+            loggerFactory.Object);
+
+        // Act
+        AIContext result = await sut.InvokingAsync(CreateInvokingContext());
+
+        // Assert
+        string expectedContext = $"{ContextPrompt}\n{MemoryText}";
+        Assert.NotNull(result.Messages);
+        Assert.Equal(expectedContext, result.Messages.Last().Text);
+        var logStates = logger.Invocations
+            .Where(invocation => invocation.Method.Name == nameof(ILogger.Log))
+            .ToDictionary(
+                invocation => Assert.IsType<LogLevel>(invocation.Arguments[0]),
+                invocation => Assert.IsAssignableFrom<IReadOnlyList<KeyValuePair<string, object?>>>(invocation.Arguments[2])
+                    .ToDictionary(property => property.Key, property => property.Value));
+        Assert.Equal(expectedScope, logStates[LogLevel.Information]["Scope"]);
+        Assert.Equal(expectedScope, logStates[LogLevel.Trace]["Scope"]);
+        Assert.Equal(enableSensitiveTelemetry ? expectedContext : expectedScope, logStates[LogLevel.Trace]["MessageText"]);
     }
 
     [Theory]

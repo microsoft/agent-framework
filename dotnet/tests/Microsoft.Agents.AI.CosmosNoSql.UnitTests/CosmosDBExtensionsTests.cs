@@ -180,6 +180,39 @@ public sealed class CosmosDBExtensionsTests
         Assert.Throws<ArgumentException>(parameter, () => CosmosDBWorkflowExtensions.CreateCheckpointStoreUsingManagedIdentity<int>(UnusedEndpoint, databaseId!, containerId, credential));
     }
 
+    /// <summary>Both checkpoint store variants report the missing authentication input before accessing Cosmos DB.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreateCheckpointStore_ReportsMissingAuthenticationInput(bool generic)
+    {
+        // Arrange
+        const string Database = "archive";
+        const string Container = "steps";
+        const string Endpoint = "https://cosmos.invalid";
+        var credential = Mock.Of<TokenCredential>(MockBehavior.Strict);
+
+        // Act
+        Action missingConnection = generic
+            ? () => CosmosDBWorkflowExtensions.CreateCheckpointStore<int>(" ", Database, Container)
+            : () => CosmosDBWorkflowExtensions.CreateCheckpointStore(" ", Database, Container);
+        Action missingEndpoint = generic
+            ? () => CosmosDBWorkflowExtensions.CreateCheckpointStoreUsingManagedIdentity<int>(" ", Database, Container, credential)
+            : () => CosmosDBWorkflowExtensions.CreateCheckpointStoreUsingManagedIdentity(" ", Database, Container, credential);
+        Action missingCredential = generic
+            ? () => CosmosDBWorkflowExtensions.CreateCheckpointStoreUsingManagedIdentity<int>(Endpoint, Database, Container, null!)
+            : () => CosmosDBWorkflowExtensions.CreateCheckpointStoreUsingManagedIdentity(Endpoint, Database, Container, null!);
+        Action missingClient = generic
+            ? () => CosmosDBWorkflowExtensions.CreateCheckpointStore<int>(cosmosClient: null!, Database, Container)
+            : () => CosmosDBWorkflowExtensions.CreateCheckpointStore(cosmosClient: null!, Database, Container);
+
+        // Assert
+        Assert.Throws<ArgumentException>("connectionString", missingConnection);
+        Assert.Throws<ArgumentException>("accountEndpoint", missingEndpoint);
+        Assert.Throws<ArgumentNullException>("tokenCredential", missingCredential);
+        Assert.Throws<ArgumentNullException>("cosmosClient", missingClient);
+    }
+
     private static TokenCredential CreateTestCredential()
     {
         var credential = new Mock<TokenCredential>(MockBehavior.Strict);
