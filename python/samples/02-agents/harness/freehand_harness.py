@@ -246,12 +246,13 @@ class Meter(ChatMiddleware):
         self.record_usage(usage)
 
 
-class MeterContextProvider(ContextProvider):
-    """Run the meter after local history is reconstructed for each model call."""
+class FreehandContextProvider(ContextProvider):
+    """Provide the bash tool and run the meter after local history is reconstructed."""
 
-    def __init__(self, meter: Meter) -> None:
-        super().__init__("freehand_meter")
+    def __init__(self, meter: Meter, bash_tool: Any) -> None:
+        super().__init__("freehand")
         self.meter = meter
+        self.bash_tool = bash_tool
 
     async def before_run(
         self,
@@ -261,6 +262,7 @@ class MeterContextProvider(ContextProvider):
         context: SessionContext,
         state: dict[str, Any],
     ) -> None:
+        context.extend_tools(self.source_id, [self.bash_tool])
         context.extend_middleware(self.source_id, self.meter)
 
 
@@ -331,10 +333,9 @@ async def main() -> None:
                 client=client,
                 name="Freehand",
                 instructions=FREEHAND_PROMPT,
-                tools=[make_bash_tool(shell, meter)],
                 context_providers=[
                     FileHistoryProvider(workspace),
-                    MeterContextProvider(meter),
+                    FreehandContextProvider(meter, make_bash_tool(shell, meter)),
                 ],
                 # Reload history for every service call so edits from the previous tool call take effect.
                 require_per_service_call_history_persistence=True,
