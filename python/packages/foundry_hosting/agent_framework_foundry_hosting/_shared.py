@@ -162,7 +162,7 @@ def _build_response_server_options(  # pyright: ignore[reportUnusedFunction]
     max_history_items: int | None = None,
     sse_keep_alive_interval_seconds: int | None = None,
     shutdown_grace_period_seconds: int = 10,
-    resilient_background: bool = False,
+    background_recovery: bool = False,
 ) -> ResponsesServerOptions:
     """Build supported SDK settings, leaving an omitted history limit at its SDK default."""
     validate_sse_keep_alive_interval(sse_keep_alive_interval_seconds)
@@ -170,8 +170,8 @@ def _build_response_server_options(  # pyright: ignore[reportUnusedFunction]
         raise TypeError("shutdown_grace_period_seconds must be an integer.")
     if shutdown_grace_period_seconds <= 0:
         raise ValueError("shutdown_grace_period_seconds must be positive.")
-    if not isinstance(resilient_background, bool):
-        raise TypeError("resilient_background must be a boolean.")
+    if not isinstance(background_recovery, bool):
+        raise TypeError("background_recovery must be a boolean.")
     history_options: dict[str, Any] = {}
     if max_history_items is not None:
         if isinstance(max_history_items, bool) or not isinstance(max_history_items, int):
@@ -182,7 +182,7 @@ def _build_response_server_options(  # pyright: ignore[reportUnusedFunction]
     return ResponsesServerOptions(
         sse_keep_alive_interval_seconds=sse_keep_alive_interval_seconds,
         shutdown_grace_period_seconds=shutdown_grace_period_seconds,
-        resilient_background=resilient_background,
+        resilient_background=background_recovery,
         steerable_conversations=False,
         **history_options,
     )

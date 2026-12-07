@@ -483,7 +483,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         sse_keep_alive_interval_seconds: int | None = None,
         shutdown_grace_period_seconds: int = 10,
         on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
-        resilient_background: bool = False,
+        background_recovery: bool = False,
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
         agent_server_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
@@ -518,9 +518,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             on_shutdown: Optional sync or async callable run during graceful shutdown, after the SDK
                 drains in-flight responses. Handlers registered later with `shutdown_handler` run after it.
                 A failing handler is logged and does not prevent later handlers.
-            resilient_background: Permit checkpoint-backed outer workflow recovery, defaulting to
-                `False`. This does not enable inner provider background or guarantee exactly-once effects.
-                Framework-generated SDK options keep steering disabled.
+            background_recovery: Permit SDK recovery of eligible stored background responses, defaulting
+                to `False`. Recovery resumes from workflow checkpoints; it does not enable inner provider
+                background or guarantee recovery or exactly-once effects. The AgentServer resilient task
+                subsystem must also be enabled separately. Framework-generated SDK options keep steering disabled.
             log_level: Logging level forwarded unchanged to AgentServer. `None` preserves the SDK default.
             agent_server_kwargs: Caller-owned settings expanded into the AgentServer SDK constructor.
                 Hosting does not validate their contents or mutate the mapping. SDK errors propagate.
@@ -539,7 +540,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         options = _build_response_server_options(
             sse_keep_alive_interval_seconds=sse_keep_alive_interval_seconds,
             shutdown_grace_period_seconds=shutdown_grace_period_seconds,
-            resilient_background=resilient_background,
+            background_recovery=background_recovery,
         )
         super().__init__(
             prefix=prefix,
@@ -553,7 +554,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         self._checkpoint_store_provider = (
             CheckpointStoreProvider() if checkpoint_store_provider is None else checkpoint_store_provider
         )
-        self._resilient_background = resilient_background
+        self._background_recovery = background_recovery
         self._allowed_origins = allowed_origins
         self._bind_streaming_route(
             prefix=prefix,
@@ -669,10 +670,12 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 if isinstance(agent, AbstractAsyncContextManager):
                     await resources.enter_async_context(agent)
             resilient = (
-                self._resilient_background and request.get("background") is True and request.get("store") is not False
+                self._background_recovery and request.get("background") is True and request.get("store") is not False
             )
             if context.is_recovery and not resilient:
-                raise _WorkflowRequestError("Native workflow recovery requires a stored resilient background response.")
+                raise _WorkflowRequestError(
+                    "Native workflow recovery requires a stored background response and background_recovery=True."
+                )
             phase = "scoped continuation"
             run = await HostedWorkflowRun.prepare(
                 workflow,

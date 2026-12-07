@@ -86,8 +86,8 @@ def test_invalid_explicit_heartbeats_fail_before_sdk_construction(
         {"shutdown_grace_period_seconds": True},
         {"shutdown_grace_period_seconds": 0},
         {"shutdown_grace_period_seconds": -1},
-        {"resilient_background": None},
-        {"resilient_background": 1},
+        {"background_recovery": None},
+        {"background_recovery": 1},
     ],
 )
 def test_invalid_responses_settings_fail_before_sdk_construction(
@@ -98,6 +98,18 @@ def test_invalid_responses_settings_fail_before_sdk_construction(
         pytest.raises((TypeError, ValueError), match=next(iter(settings))),
     ):
         host_constructor(**settings)
+    initialize.assert_not_called()
+
+
+@pytest.mark.parametrize("host_type", ["ResponsesHostServer", "ResponsesWorkflowHostServer"], indirect=True)
+def test_removed_resilient_background_host_setting_is_rejected(
+    host_type: type[Any], host_constructor: partial[Any]
+) -> None:
+    with (
+        patch.object(host_type.__bases__[0], "__init__") as initialize,
+        pytest.raises(TypeError, match="resilient_background"),
+    ):
+        host_constructor(resilient_background=True)
     initialize.assert_not_called()
 
 
@@ -124,7 +136,7 @@ def test_response_operational_settings_reach_the_sdk(host_type: type[Any], host_
     settings: dict[str, Any] = {
         "sse_keep_alive_interval_seconds": 3,
         "shutdown_grace_period_seconds": 2,
-        "resilient_background": True,
+        "background_recovery": True,
     }
     if host_type.__name__ == "ResponsesHostServer":
         settings.update(history_source="inference_service", background_source="inference_service")
@@ -171,7 +183,7 @@ def test_invocations_heartbeat_configuration_is_per_host(
         {"max_history_items": -1},
         {"max_history_items": 3, "history_source": "agent_managed"},
         {"max_history_items": 3, "history_source": "inference_service"},
-        {"resilient_background": True},
+        {"background_recovery": True},
     ],
 )
 def test_agent_setting_applicability_fails_before_sdk_construction(

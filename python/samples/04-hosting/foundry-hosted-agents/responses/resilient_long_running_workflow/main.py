@@ -71,7 +71,7 @@ def main() -> None:
         checkpoint_store_provider=CheckpointStoreProvider(
             allowed_checkpoint_types=[f"{CountdownRequest.__module__}:{CountdownRequest.__qualname__}"],
         ),
-        resilient_background=True,
+        background_recovery=True,
     ).run()
 
 

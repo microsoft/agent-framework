@@ -1215,7 +1215,7 @@ async def test_unsupported_shared_workflow_is_not_cloned_or_unwrapped() -> None:
         ResponsesWorkflowHostServer(
             workflow=cast(Any, _build()),
             parse_input=_parse,
-            resilient_background=True,
+            background_recovery=True,
         )
 
 
@@ -1547,7 +1547,7 @@ async def test_pending_native_search_survives_workflow_shutdown_and_recovery(
         lambda request: _native_search_workflow("file_search", effects=effects, result_gate=gate),
         parser=lambda request: WorkflowTurn(input=1),
         response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
-        resilient_background=True,
+        background_recovery=True,
     )
     request = CreateResponse(input="1", store=True, background=True)
     context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
@@ -1806,7 +1806,7 @@ async def test_native_workflow_recovers_pending_sources(tmp_path: Any, monkeypat
         return WorkflowBuilder(name="citation-recovery", start_executor=source).add_edge(source, source).build()
 
     provider = FileResponseStore(storage_dir=tmp_path / "responses")
-    options: dict[str, Any] = {"resilient_background": True, "shutdown_grace_period_seconds": 1}
+    options: dict[str, Any] = {"background_recovery": True, "shutdown_grace_period_seconds": 1}
     server = _server(create, parser=_parse_count, response_store=provider, **options)
     original = HostedWorkflowRun.stage
 
@@ -1861,7 +1861,7 @@ async def test_shutdown_pairs_completed_superstep_before_recovery(
         lambda request: _recoverable_citation_workflow(effects, final_gate),
         parser=lambda request: WorkflowTurn(input=initial_step),
         response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
-        resilient_background=True,
+        background_recovery=True,
     )
     request = CreateResponse(input="ignored", store=True, background=True)
     context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
@@ -1917,7 +1917,7 @@ async def test_shutdown_at_pending_request_preserves_sources_through_recovery_an
         lambda request: _build(_PausedCitationExecutor(approval=approval)),
         parser=_parse_text,
         response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
-        resilient_background=True,
+        background_recovery=True,
     )
     request = CreateResponse(input="cited", store=True, background=True)
     context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
@@ -1990,7 +1990,7 @@ async def test_interruption_stages_only_completed_supersteps(
         lambda request: _recoverable_citation_workflow(effects, final_gate),
         parser=lambda request: WorkflowTurn(input=1),
         response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
-        resilient_background=True,
+        background_recovery=True,
     )
     request = CreateResponse(input="ignored", store=True, background=True)
     context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
@@ -2044,7 +2044,7 @@ async def test_cancellation_during_stage_preserves_the_completed_pair(
         lambda request: _recoverable_citation_workflow(effects, final_gate),
         parser=lambda request: WorkflowTurn(input=0),
         response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
-        resilient_background=True,
+        background_recovery=True,
     )
     request = CreateResponse(input="ignored", store=True, background=True)
     context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
@@ -2100,7 +2100,7 @@ async def test_failed_stage_is_not_retried_after_the_pair_was_saved(
         lambda request: _recoverable_citation_workflow(effects, final_gate),
         parser=lambda request: WorkflowTurn(input=0),
         response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
-        resilient_background=True,
+        background_recovery=True,
     )
     request = CreateResponse(input="ignored", store=True, background=True)
     context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
@@ -2185,14 +2185,14 @@ async def test_native_workflow_rejects_agent_default_provider_background(
     assert calls == []
 
 
-async def test_native_workflow_rejects_unstored_resilient_background(
+async def test_native_workflow_rejects_unstored_background_recovery(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
     server = _server(
         parser=_parse_count,
         response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
-        resilient_background=True,
+        background_recovery=True,
     )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
         response = await client.post(
@@ -2209,7 +2209,7 @@ async def test_native_workflow_rejects_unstored_resilient_background(
     finally:
         reset_request_context(token)
     failed = next(event for event in events if isinstance(event, Mapping) and event["type"] == "response.failed")
-    assert "stored resilient background" in failed["response"]["error"]["message"]
+    assert "stored background response" in failed["response"]["error"]["message"]
 
 
 async def test_registry_backed_executor_gets_native_options_and_resource_lifecycle() -> None:
@@ -2607,7 +2607,7 @@ async def test_real_sdk_shutdown_and_restart_recovers_exact_background_output(
         factory,
         parser=_parse_count,
         response_store=provider,
-        resilient_background=True,
+        background_recovery=True,
         shutdown_grace_period_seconds=1,
     )
     paired = asyncio.Event()
@@ -2646,7 +2646,7 @@ async def test_real_sdk_shutdown_and_restart_recovers_exact_background_output(
             factory,
             parser=_parse_count,
             response_store=provider,
-            resilient_background=True,
+            background_recovery=True,
             shutdown_grace_period_seconds=1,
         )
         async with (

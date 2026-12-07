@@ -39,9 +39,12 @@ the split does not promote them.
 | `history_source` | `"service"` | `"inference_service"` |
 | `background_source` | `"agent_server"` | `"host_managed"` |
 | `background_source` | `"provider"` | `"inference_service"` |
+| Responses host option | `resilient_background` | `background_recovery` |
 
 - Replace the removed constructor `store=` backend alias with `response_store=`. The request's wire-level `store`
   flag keeps its meaning.
+- Rename the Responses host option `resilient_background=` to `background_recovery=`. The AgentServer SDK option
+  remains named `resilient_background`; the hosting API maps the new name to it.
 - Workflow hosts require a request-aware factory and explicit parser. They do not accept `WorkflowAgent` or convert
   agent state. See [Native Responses workflows](#native-responses-workflows) and
   [Native Invocations workflows](#native-invocations-workflows).
@@ -60,7 +63,9 @@ Use first-class host parameters rather than importing an SDK options bag:
 | `max_history_items: int \| None = None` | Responses agent host, with `history_source="host_managed"` | A positive cap on prior outer history items, passed to the SDK history loader as `default_fetch_history_count`. `None` supplies no override and inherits the installed supported SDK's default. |
 | `sse_keep_alive_interval_seconds: int \| None = None` | All four hosts with framed SSE | A positive streaming heartbeat interval in seconds. Responses forwards it to SDK streaming routes; Invocations sets the host's SDK heartbeat configuration. `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default. |
 | `shutdown_grace_period_seconds: int = 10` | Both Responses hosts | A positive shutdown wait in seconds. The SDK also uses it when DELETE waits for response persistence. It is not a request or inference timeout. |
-| `resilient_background: bool = False` | Both Responses hosts | Uses the SDK's recovery setting without renaming it. It permits eligible recovery, not background execution or exactly-once side effects. |
+| `background_recovery: bool = False` | Both Responses hosts; regular-agent host requires inference-service history and background | Permits the SDK to recover eligible stored background responses after a host restart. When false, the host does not resume them after a restart. This is a reliability option, not an access-control or security feature; recovery can replay work and does not guarantee exactly-once side effects. |
+
+Enable `background_recovery` only when restart continuity is needed and the required durable state is available. Recovery resumes from the latest saved checkpoint or provider continuation token, so work after that point can run again. Make tools and other external side effects idempotent. Keep the option disabled if the application must not resume background work after a host restart; use separate authorization controls to govern who can submit requests and access responses.
 
 `max_history_items=None` does **not** promise unlimited history or map to SDK `-1`.
 Supported SDK versions can have different defaults. Explicit caps count prior history items, not tokens,
@@ -364,8 +369,9 @@ history or decode pending replies. `agent=workflow.as_agent()` is no longer supp
 Wrapper context providers, history, event projection, and request-info translation are
 not silently unwrapped. See [Migrate `WorkflowAgent` hosting](#migrate-workflowagent-hosting).
 
-With `resilient_background=True`, native workflows recover through the
-AgentServer resilient task subsystem; SDK-specific task initialization and persistence requirements still apply.
+With `background_recovery=True`, native workflows can recover through saved checkpoints. The application must also
+enable the AgentServer resilient task subsystem with `set_resilient_tasks_enabled(True)`; the host option does not
+enable it. SDK-specific persistence requirements still apply.
 Host-owned checkpoint/output pairs
 recover emitted output and usage without selecting newer unpaired workflow
 state. This is not an exactly-once guarantee for external tools: make
@@ -461,7 +467,7 @@ Outer background work always uses the caller-visible `response.id` for polling; 
 background automatically. `background_source="host_managed"` (default) uses only the outer background worker.
 `background_source="inference_service"` is a separate opt-in for `history_source="inference_service"` with a storing
 Responses client. Its private continuation token is saved under the outer ID and never returned to the caller.
-Use `resilient_background=True` to permit recovery from a **saved** token; a crash before
+Use `background_recovery=True` to permit recovery from a **saved** token; a crash before
 the token is saved cannot safely restart the inner job. Completed polling output, including local function calls,
 results, and usage, is saved together with the next token in the private response-ID snapshot before emission.
 Outer output checkpoints record which saved batches have been emitted, so recovery restores their usage and
@@ -493,8 +499,9 @@ version is assumed. Non-steerable agent background polling is unchanged.
 | Agent `default_options` or `parse_input` options set `background=True` | Rejected: a fixed agent at construction, a factory agent or parsed options with a failed response. | Rejected with a failed response unless the request is `background=true`. |
 
 `background_source="inference_service"` requires `history_source="inference_service"`. Native workflow hosts run
-outer background in the host, reject `background` in constituent agent defaults and options, and recover only stored
-background responses with `resilient_background=True`.
+outer background in the host, reject `background` in constituent agent defaults and options, and recover only
+stored background responses with `background_recovery=True` and the separately enabled AgentServer resilient task
+subsystem.
 
 ### Responses input policy
 
