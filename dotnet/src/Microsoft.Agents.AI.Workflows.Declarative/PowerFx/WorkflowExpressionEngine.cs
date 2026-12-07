@@ -341,7 +341,7 @@ internal sealed class WorkflowExpressionEngine
         string? expressionText = GetExpressionText(expression);
 
         this.ValidateExpression(expressionText);
-        ImmutableArray<string> sensitiveReferences = this.GetSensitiveReferences(expression, out bool isBound);
+        (ImmutableArray<string> sensitiveReferences, bool isBound) = this.GetSensitiveReferences(expression);
         SensitivityLevel sensitivity = sensitiveReferences.IsEmpty ? SensitivityLevel.None : SensitivityLevel.Sensitive;
         if (!isBound)
         {
@@ -457,20 +457,20 @@ internal sealed class WorkflowExpressionEngine
             _ => false,
         };
 
-    private ImmutableArray<string> GetSensitiveReferences(ExpressionBase expression, out bool isBound)
+    private (ImmutableArray<string> SensitiveReferences, bool IsBound) GetSensitiveReferences(ExpressionBase expression)
     {
-        isBound = true;
         if (expression.VariableReference is { VariableName: string variableName })
         {
-            return GetReferenceSensitivity(expression.VariableReference.NamespaceAlias, variableName) == SensitivityLevel.Sensitive
+            ImmutableArray<string> references = GetReferenceSensitivity(expression.VariableReference.NamespaceAlias, variableName) == SensitivityLevel.Sensitive
                 ? [expression.VariableReference.ToString()]
                 : [];
+            return (references, true);
         }
 
         string? expressionText = expression.ExpressionText;
         if (string.IsNullOrWhiteSpace(expressionText))
         {
-            return [];
+            return ([], true);
         }
 
         CheckResult checkResult = this._state.Engine.Check(expressionText, options: this._parserOptions);
@@ -492,13 +492,13 @@ internal sealed class WorkflowExpressionEngine
 
         // The type of a labeled variable follows its value, so a binding failure is
         // reported the same way as an evaluation failure rather than ending the action.
-        isBound = checkResult.IsSuccess;
+        bool isBound = checkResult.IsSuccess;
         if (!isBound && sensitiveReferences.Count == 0)
         {
             checkResult.ThrowOnErrors();
         }
 
-        return [.. sensitiveReferences];
+        return ([.. sensitiveReferences], isBound);
 
         SensitivityLevel GetReferenceSensitivity(string? scopeName, string variableName) =>
             scopeName is null && VariableScopeNames.IsValidName(variableName)
