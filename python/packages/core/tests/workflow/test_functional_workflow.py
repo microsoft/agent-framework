@@ -5002,10 +5002,8 @@ class TestDeterministicAutoRequestId:
 
         assert result.get_outputs() == [["answer-b", "answer-a"]]
 
-    @pytest.mark.parametrize("resume_from_checkpoint", [False, True])
-    async def test_auto_request_id_without_scope_is_stable_on_replay(self, resume_from_checkpoint: bool):
-        storage = InMemoryCheckpointStorage()
-
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_auto_request_id_without_active_scope_raises(self, stream: bool):
         async def run_workflow(_: int, ctx: RunContext) -> str:
             isolated_request = asyncio.create_task(
                 ctx.request_info("question", response_type=str),
@@ -5013,10 +5011,72 @@ class TestDeterministicAutoRequestId:
             )
             return await isolated_request
 
+        wf = workflow()(run_workflow).build()
+        request_events: list[WorkflowEvent[Any]] = []
+
+        if stream:
+            with pytest.raises(ValueError, match="without an active workflow or step scope.*request_id"):
+                async for event in wf.run(1, stream=True):
+                    request_events.append(event)
+        else:
+            with pytest.raises(ValueError, match="without an active workflow or step scope.*request_id"):
+                await wf.run(1)
+
+        assert not any(event.type == "request_info" for event in request_events)
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("legacy_checkpoint", [False, True])
+    async def test_auto_request_id_without_active_scope_does_not_consume_response(
+        self, stream: bool, legacy_checkpoint: bool
+    ):
+        storage = InMemoryCheckpointStorage()
+
+        async def run_workflow(_: int, ctx: RunContext) -> str:
+            await ctx.request_info("first", response_type=str, request_id="first")
+            return await asyncio.create_task(
+                ctx.request_info("isolated", response_type=str),
+                context=contextvars.Context(),
+            )
+
+        wf = workflow()(run_workflow).build(checkpoint_storage=storage)
+        paused = await wf.run(1)
+        assert paused.get_request_info_events()[0].request_id == "first"
+
+        checkpoint_id = None
+        if legacy_checkpoint:
+            checkpoint = (await storage.list_checkpoints(workflow_name=wf.name))[-1]
+            checkpoint.state.pop("_auto_request_info_ids_by_scope")
+            checkpoint.state.pop("_auto_request_info_index")
+            checkpoint_id = await storage.save(checkpoint)
+            wf = workflow()(run_workflow).build(checkpoint_storage=storage)
+
+        responses = {"first": "answer", "auto::0": "must not be reused"}
+        request_events: list[WorkflowEvent[Any]] = []
+        if stream:
+            with pytest.raises(ValueError, match="without an active workflow or step scope.*request_id"):
+                async for event in wf.run(responses=responses, checkpoint_id=checkpoint_id, stream=True):
+                    request_events.append(event)
+        else:
+            with pytest.raises(ValueError, match="without an active workflow or step scope.*request_id"):
+                await wf.run(responses=responses, checkpoint_id=checkpoint_id)
+
+        assert not any(event.type == "request_info" for event in request_events)
+
+    @pytest.mark.parametrize("resume_from_checkpoint", [False, True])
+    async def test_explicit_request_id_without_active_scope_replays(self, resume_from_checkpoint: bool):
+        storage = InMemoryCheckpointStorage()
+
+        async def run_workflow(_: int, ctx: RunContext) -> str:
+            isolated_request = asyncio.create_task(
+                ctx.request_info("question", response_type=str, request_id="detached:question"),
+                context=contextvars.Context(),
+            )
+            return await isolated_request
+
         paused_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
         paused = await paused_workflow.run(1)
         request_id = paused.get_request_info_events()[0].request_id
-        assert request_id == "auto::0"
+        assert request_id == "detached:question"
 
         if resume_from_checkpoint:
             checkpoint = (await storage.list_checkpoints(workflow_name=paused_workflow.name))[-1]
@@ -5026,6 +5086,21 @@ class TestDeterministicAutoRequestId:
             )
         else:
             resumed = await paused_workflow.run(responses={request_id: "answer"})
+
+        assert resumed.get_final_state() == WorkflowRunState.IDLE
+        assert resumed.get_outputs() == ["answer"]
+
+    async def test_child_task_inherits_scope_for_auto_request_id(self):
+        async def run_workflow(_: int, ctx: RunContext) -> str:
+            return await asyncio.create_task(ctx.request_info("question", response_type=str))
+
+        wf = workflow()(run_workflow).build()
+        paused = await wf.run(1)
+        request_id = paused.get_request_info_events()[0].request_id
+
+        assert request_id == "auto::0"
+
+        resumed = await wf.run(responses={request_id: "answer"})
 
         assert resumed.get_final_state() == WorkflowRunState.IDLE
         assert resumed.get_outputs() == ["answer"]

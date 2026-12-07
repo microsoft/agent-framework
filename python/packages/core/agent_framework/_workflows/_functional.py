@@ -699,8 +699,6 @@ class RunContext:
         self._step_cache_auto_request_info_counts: dict[str, int] = {}
         # Stable request IDs allocated by each replayable execution scope.
         self._auto_request_info_ids_by_scope: dict[str, list[str]] = {}
-        # Owns auto request IDs for calls made outside any active workflow or step scope.
-        self._detached_request_info_scope: _RequestInfoScope | None = None
         # Old checkpoints lack scoped request IDs and retain the legacy counter behavior.
         self._uses_scoped_request_info_ids = True
         # Wrapper identities reachable from the current workflow definition.
@@ -790,15 +788,13 @@ class RunContext:
             response_type: The expected Python type of the response value.
 
         Keyword Args:
-            request_id: Optional stable identifier for this request.  If
-                omitted, a deterministic ``auto::<index>`` identifier is
-                reused for the same execution scope and request position
-                during replay. Calls without an active scope share a
-                workflow-level sequence; use an explicit ID for parallel
-                requests made from isolated contexts so their IDs do not
-                depend on scheduling order. The ID should identify the same
-                logical question on replay and be distinct for concurrent
-                questions that need separate answers.
+            request_id: Stable identifier for this request. Required when
+                calling without an active workflow or step scope. When
+                omitted within an active scope, a deterministic
+                ``auto::<index>`` identifier is reused for the same execution
+                scope and request position during replay. Explicit IDs should
+                identify the same logical question on replay and be distinct
+                for concurrent questions that need separate answers.
 
         Returns:
             The response value supplied during replay.  ``None`` is allowed
@@ -808,13 +804,18 @@ class RunContext:
         Raises:
             WorkflowInterrupted: Raised internally on initial execution
                 (not visible to workflow authors).
+            ValueError: If ``request_id`` is omitted and there is no active
+                workflow or step scope.
         """
         self._raise_if_current_task_interrupted()
         if request_id is None:
             scope = _active_request_info_scope.get()
             if scope is None or scope.context is not self or not scope.active:
-                scope = self._detached_request_info_scope
-            if self._uses_scoped_request_info_ids and scope is not None:
+                raise ValueError(
+                    "request_info() was called without an active workflow or step scope. "
+                    "Pass an explicit, stable request_id for calls without an active scope."
+                )
+            if self._uses_scoped_request_info_ids:
                 rid = self._get_scoped_auto_request_info_id(scope)
             else:
                 rid = f"auto::{self._auto_request_info_index}"
@@ -2481,12 +2482,6 @@ class FunctionalWorkflow:
         root_scope = _RequestInfoScope(
             ctx,
             _encode_step_cache_key("explicit", f"workflow:{self.name}", self.graph_signature_hash, "request_info"),
-        )
-        ctx._detached_request_info_scope = _RequestInfoScope(
-            ctx,
-            _encode_step_cache_key(
-                "explicit", f"workflow:{self.name}", self.graph_signature_hash, "detached_request_info"
-            ),
         )
         root_scope_token = _active_request_info_scope.set(root_scope)
         release_task_tracking = _track_workflow_tasks()
