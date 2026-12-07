@@ -34,6 +34,7 @@ set `disable_file_memory=True` to omit the file-memory provider.
 |------|-------------|
 | `harness_research.py` | Interactive research assistant with web search, a plan/execute workflow, and an execute-mode loop that re-invokes the agent until every todo is complete |
 | `harness_data_processing.py` | Data-processing assistant over a folder of CSV files, demonstrating file-access tools and tool approval |
+| `freehand_harness.py` | Minimal *Freehand* harness ([FreeHand project](https://microsoft.github.io/FreeHand/); arXiv:2612.02442): one `bash` tool in a Docker sandbox, a model-editable `transcript.jsonl` managed by `FileHistoryProvider`, and a per-turn meter with a $1 budget and a 32K-token context limit. The demo project comes from `freehand_scenario/create_scenario.py`. It does not use `create_harness_agent` |
 | [`build_your_own_claw/`](./build_your_own_claw/README.md) | *Build your own claw* blog series — a personal finance assistant built step by step |
 
 ## Running
