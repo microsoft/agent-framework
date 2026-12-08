@@ -43,6 +43,7 @@ import asyncio
 import base64
 import os
 import secrets
+import shlex
 import signal
 import sys
 import time
@@ -403,13 +404,24 @@ class ShellSession:
                 " }"
                 " }\n"
             )
-        # POSIX shell. Run the user command in a brace-group so its exit
-        # status is captured even if the user previously enabled ``set -e``
+        # POSIX shell. Pass the command to ``eval`` as one quoted word so it is
+        # parsed as a unit: a malformed command (unbalanced braces or quotes)
+        # fails with a syntax error and a non-zero exit status, and the
+        # session stays ready for the next command. ``command`` keeps that
+        # error from exiting a POSIX ``sh`` (dash, ash); native zsh resolves
+        # ``command eval`` to an external program, so it uses plain ``eval``.
+        # ``eval`` runs in the current shell, so cd, variables and functions
+        # persist across commands.
         # — we save and restore the prior errexit state around the trailer
         # so ``set -e`` (and other shell options) persist across commands
         # exactly as the user configured them.
+        quoted = shlex.quote(command)
         return (
-            f"__af_e=$-; set +e; {{ {command}\n}}; __af_rc=$?;"
+            "__af_e=$-; set +e;"
+            ' case "${ZSH_VERSION-}" in'
+            f" '') command eval {quoted};;"
+            f" *) eval {quoted};;"
+            " esac; __af_rc=$?;"
             f' case "$__af_e" in *e*) set -e;; esac;'
             f" printf '\\n{sentinel}_%s\\n' \"$__af_rc\"\n"
         )

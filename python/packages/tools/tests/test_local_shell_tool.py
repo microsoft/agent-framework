@@ -1182,6 +1182,26 @@ async def test_posix_graceful_timeout_preserves_shell_state() -> None:
         assert session._proc is original_process
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+@pytest.mark.parametrize("command", ["printf one; }; printf two", "printf one; echo 'unclosed"])
+async def test_posix_malformed_command_reports_syntax_error(shell: str, command: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        original_process = session._proc
+        result = await session.run(command, timeout=5)
+        assert result.stdout == ""
+        assert result.exit_code != 0
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+        assert session._proc is original_process
+
+
 @pytest.mark.parametrize("queue_during_close", [False, True])
 async def test_persistent_close_rejects_queued_commands(queue_during_close: bool) -> None:
     if sys.platform == "win32":
