@@ -6,7 +6,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -35,14 +35,10 @@ spec = importlib.util.spec_from_file_location("foundry_custom_storage_main", _SA
 assert spec is not None
 assert spec.loader is not None
 sample_module = importlib.util.module_from_spec(spec)
-with patch.dict(
-    sys.modules,
-    {
-        "azure.cosmos": cosmos_package,
-        "azure.cosmos.aio": cosmos_aio,
-        "azure.cosmos.exceptions": cosmos_exceptions,
-    },
-):
+with pytest.MonkeyPatch.context() as module_patch:
+    module_patch.setitem(sys.modules, "azure.cosmos", cosmos_package)
+    module_patch.setitem(sys.modules, "azure.cosmos.aio", cosmos_aio)
+    module_patch.setitem(sys.modules, "azure.cosmos.exceptions", cosmos_exceptions)
     spec.loader.exec_module(sample_module)
     azure_namespace = sys.modules.get("azure")
     if azure_namespace and getattr(azure_namespace, "cosmos", None) is cosmos_package:

@@ -105,8 +105,8 @@ def build_workflow(request: ResponsesRequest) -> Workflow:
 
 
 def parse_input(request: ResponsesRequest) -> WorkflowTurn[list[Message]]:
-    """Use the explicit current-turn message migration helper; checkpoints retain prior workflow state."""
-    return WorkflowTurn(input=request.get_input_messages())
+    """Accept only caller user messages; checkpoints retain prior workflow state."""
+    return WorkflowTurn(input=request.get_input_messages(allowed_roles={"user"}))
 
 
 def main() -> None:
