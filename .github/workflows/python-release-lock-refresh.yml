@@ -1,0 +1,31 @@
+name: Temporary Python release lock refresh
+
+on:
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  refresh:
+    if: github.event.pull_request.number == 10656
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version-file: python/pyproject.toml
+      - name: Refresh and check lockfile
+        working-directory: python
+        run: |
+          uv lock
+          uv lock --check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-release-lock
+          path: python/uv.lock
+          if-no-files-found: error
