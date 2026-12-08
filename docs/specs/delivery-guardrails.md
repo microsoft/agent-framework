@@ -72,14 +72,21 @@ Protected-branch policy records each guardrail's ID, owner, mode (`advisory`, `b
 and trust-gate state. Mode changes use reviewed policy PRs and are audited. Each automated path
 has a documented disable switch usable by a maintainer.
 
+For immediate re-tightening, a named maintainer may activate the guardrail's pre-authorized
+runtime suspension. This switch can only make enforcement stricter; it cannot change protected
+policy or lift a gate. The suspension is audited and remains active until a reviewed policy PR
+records the re-tightened mode. Automation may detect a re-tighten condition and alert the owner,
+but cannot bypass branch protection or change protected policy.
+
 Every automated PR closure names the exact rule and compliance steps in a comment, applies a
 rule-specific label, and permits an audited maintainer reopen and override. It never runs untrusted
 PR code with secrets.
 
 Review trust gates monthly against their lift conditions. Record false positives, overrides, and
 disable-switch use alongside resolution time, time to human review, throughput, corrective-patch
-causes, release success, repair time, and version adoption. Re-tightening automatically restores the
-stricter mode in protected policy and opens a review issue.
+causes, release success, repair time, and version adoption. When a re-tighten condition occurs, a
+named maintainer activates the stricter runtime suspension described above and opens a review
+issue for the protected-policy change.
 
 ## Repository foundation guardrails
 
@@ -119,7 +126,7 @@ the unresolved PA-14 post-lift proposal.
 | --- | --- | --- | --- | --- |
 | PA-1 | CLA is signed | CLA bot | Blocked; auto-close after 14 days unsigned | Permanent |
 | PA-2 | PR title follows [Conventional Commit PR titles](#conventional-commit-pr-titles) | Title check against the changed files | Blocked until fixed; maintainers may edit the title | Permanent |
-| PA-3 | External feature PRs link a maintainer-accepted issue | Linked-issue check requiring absence of the maintainer-decision label | Blocked; auto-close after 14 days | Permanent |
+| PA-3 | External feature PRs link an issue with maintainer-authenticated acceptance | Linked-issue check requires a maintainer-applied acceptance label (such as `ready-for-implementation`) and verifies the actor's maintainer permission from the API; a missing or unverified acceptance blocks admission | Blocked; auto-close after 14 days | Permanent |
 | PA-4 | PR template includes change class, packages, compatibility, and tests | Structured-field check | Blocked until complete | Permanent |
 | PA-5 | Fork PRs modifying `.github/`, release tooling, build scripts, or policy files require an author with write access | Path check | Closed immediately unless author has write access; maintainers may reopen | Permanent |
 | PA-6 | First-time-contributor workflow runs need maintainer approval | GitHub Actions fork-approval setting | Workflows do not run | Permanent |
@@ -236,7 +243,7 @@ RM-7 lifts one class at a time:
 | Class | Lift condition | After lifting | Re-tighten when |
 | --- | --- | --- | --- |
 | Generated version bumps from the release workflow | 10 releases with no version error | Auto-merge after checks | Any version error |
-| Trusted dependency-bot PRs touching only version declarations and lockfiles | 3 months with no regression caused by an auto-merged update | Auto-merge after checks | Any regression traced to an auto-merged update |
+| Trusted dependency-bot PRs touching only version declarations and lockfiles | 3 months and a predefined minimum sample of maintainer-reviewed updates with no regression attributable to those updates | Auto-merge after checks | Any regression traced to an auto-merged update |
 | Pure bug fixes by agents | 3 months with corrective-patch rate no higher than human-reviewed fixes | Still one human review, but no design approval | Any corrective patch traced to misclassification |
 | Zero-approval pure bug fixes | Prior class stable for 6 months, plus sampled post-merge review | Auto-merge with sampled review | Any escaped defect in the class |
 
@@ -322,6 +329,8 @@ demonstrate a gate's other lift conditions.
   are starting proposals.
 - Decide whether PA-3 applies to external bug-fix PRs as well as `feat` PRs.
 - Assign each guardrail and disable switch an owner.
+- Set the minimum sample size for maintainer-reviewed dependency-bot updates before evaluating
+  the RM-7 auto-merge lift condition.
 - Decide whether RL-HITL lifts per language independently or for both languages together.
 - Choose the incident system that receives Priority 1 release incidents.
 - Resolve whether the IT-7 and PA-14 post-lift closure paths are compatible with deterministic-only
