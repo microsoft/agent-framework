@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from mcp import Client, types
     from mcp.client import IncomingMessage
     from mcp.client.context import ClientRequestContext
+    from mcp.client.extensions.skills import SkillsClient
     from mcp.client.session import ClientSession
 
     from ._clients import SupportsChatGetResponse
@@ -702,6 +703,10 @@ class _MCPConnection(Protocol):
         """Read a resource through this connection."""
         ...
 
+    def skills_extension(self) -> SkillsClient | None:
+        """Return the Skills extension API when it is enabled and advertised on this connection."""
+        ...
+
 
 class _ClientMCPConnection:
     """MCP connection backed by a high-level Client."""
@@ -759,6 +764,22 @@ class _ClientMCPConnection:
         """Read a resource through the high-level Client while honoring server cache hints."""
         return await self._client.read_resource(uri, cache_mode="use")
 
+    def skills_extension(self) -> SkillsClient | None:
+        """Return the Skills extension API when the Client registered it and the server advertises it."""
+        try:
+            from mcp.client.extensions.skills import Skills
+            from mcp.shared.skills import EXTENSION_ID
+        except ImportError:
+            # Supported MCP SDK releases without the Skills extension can only use the legacy index.
+            return None
+
+        if not any(isinstance(extension, Skills) for extension in self._client.extensions or ()):
+            return None
+        server_extensions = self._client.server_capabilities.extensions
+        if not isinstance(server_extensions, Mapping) or server_extensions.get(EXTENSION_ID) is None:
+            return None
+        return self._client.extension(Skills)
+
 
 class _SessionMCPConnection:
     """MCP connection backed by a low-level ClientSession."""
@@ -810,6 +831,10 @@ class _SessionMCPConnection:
     async def read_resource(self, uri: str) -> types.ReadResourceResult:
         """Read a resource through this connection."""
         return await self._session.read_resource(uri)
+
+    def skills_extension(self) -> SkillsClient | None:
+        """ClientSession connections have no extension support and use the legacy skills index."""
+        return None
 
 
 def _as_mcp_connection(  # pyright: ignore[reportUnusedFunction]
