@@ -156,29 +156,62 @@ describe('automation titles', () => {
   });
 });
 
-it('fails the check with guidance and rechecks the queued title on merge_group', async () => {
-  const failures = [];
+describe('checkPullRequestTitle', () => {
   const summary = { addRaw() { return this; }, async write() {} };
-  const core = { info() {}, warning() {}, setFailed: (message) => failures.push(message), summary };
-  let queuedTitle = 'fix(python:core): x';
-  const github = {
-    paginate: async () => [{ filename: 'python/packages/core/x.py' }],
-    rest: {
-      pulls: {
-        listFiles() {},
-        get: async ({ pull_number }) => ({ data: { number: pull_number, title: queuedTitle, labels: [] } }),
-      },
-    },
-  };
   const context = (eventName, payload) => ({ eventName, repo: { owner: 'o', repo: 'r' }, payload });
-  const pullRequest = (title) => context('pull_request', { pull_request: { number: 1, title, labels: [] } });
-  const mergeGroup = context('merge_group', { merge_group: { head_ref: 'refs/heads/gh-readonly-queue/main/pr-1-abc123' } });
+  const pullRequestEvent = (title) => context('pull_request', { pull_request: { number: 1, title, labels: [] } });
+  const mergeGroupEvent = context('merge_group', {
+    merge_group: { head_ref: 'refs/heads/gh-readonly-queue/main/pr-2-abc123', base_sha: 'base', head_sha: 'head' },
+  });
 
-  await checkPullRequestTitle({ github, context: pullRequest('Python: fix'), core, roots: [root] });
-  assert.match(failures[0], /Expected format/);
-  await checkPullRequestTitle({ github, context: mergeGroup, core, roots: [root] });
-  assert.equal(failures.length, 1);
-  queuedTitle = 'Python: edited after queueing';
-  await checkPullRequestTitle({ github, context: mergeGroup, core, roots: [root] });
-  assert.equal(failures.length, 2);
+  function setup({ titles, files = ['python/packages/core/x.py'], changedFiles, commits = [] }) {
+    const failures = [];
+    const warnings = [];
+    const core = { info() {}, warning: (message) => warnings.push(message), setFailed: (m) => failures.push(m), summary };
+    const github = {
+      paginate: async () => files.map((filename) => ({ filename })),
+      rest: {
+        pulls: {
+          listFiles() {},
+          get: async ({ pull_number }) => ({
+            data: { number: pull_number, title: titles[pull_number], labels: [], changed_files: changedFiles ?? files.length },
+          }),
+        },
+        repos: {
+          compareCommitsWithBasehead: async () => ({
+            data: { commits: commits.map((message) => ({ commit: { message } })) },
+          }),
+        },
+      },
+    };
+    return { core, github, failures, warnings };
+  }
+
+  it('fails with guidance and reads the live title on reruns', async () => {
+    const { core, github, failures } = setup({ titles: { 1: 'Python: fix' } });
+    await checkPullRequestTitle({ github, context: pullRequestEvent('fix(python:core): stale payload'), core, roots: [root] });
+    assert.equal(failures.length, 1);
+    assert.match(failures[0], /Expected format/);
+  });
+
+  it('rechecks the queued title and every PR in the merge group', async () => {
+    const titles = { 1: 'fix(python:core): earlier', 2: 'fix(python:core): last' };
+    const commits = ['fix(python:core): earlier (#1)\n\nbody', 'fix(python:core): last (#2)'];
+    const { core, github, failures } = setup({ titles, commits });
+    await checkPullRequestTitle({ github, context: mergeGroupEvent, core, roots: [root] });
+    assert.equal(failures.length, 0);
+    titles[1] = 'Python: edited after queueing';
+    await checkPullRequestTitle({ github, context: mergeGroupEvent, core, roots: [root] });
+    assert.equal(failures.length, 1);
+    assert.match(failures[0], /#1: /);
+  });
+
+  it('skips file-based checks with a warning when the file list is incomplete', async () => {
+    const { core, github, failures, warnings } = setup({
+      titles: { 1: 'fix(dotnet:abstractions): x' }, changedFiles: 3500,
+    });
+    await checkPullRequestTitle({ github, context: pullRequestEvent(''), core, roots: [root] });
+    assert.equal(failures.length, 0);
+    assert.match(warnings.join('\n'), /incomplete/);
+  });
 });

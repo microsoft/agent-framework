@@ -10,7 +10,10 @@ const {
 const FORMAT = '<type>(<language>:<target>)[!]: <description>';
 const GUIDE = 'https://github.com/microsoft/agent-framework/blob/main/CONTRIBUTING.md#pull-request-titles';
 
-/** Check a title against labels and changed files. Returns { errors, warnings, parsed }. */
+/**
+ * Check a title against labels and changed files. Returns { errors, warnings, parsed }.
+ * Pass `files: null` when the changed-file list is incomplete; the file-based checks are then skipped.
+ */
 function validatePullRequest({ title, labels = [], files = [], packages }) {
   const errors = [];
   const warnings = [];
@@ -49,6 +52,12 @@ function validatePullRequest({ title, labels = [], files = [], packages }) {
     warnings.push('This PR spans more than one language. Consider splitting it into one PR per language.');
   }
 
+  if (files === null) {
+    warnings.push('The changed-file list is incomplete (the API returns at most 3,000 files), '
+      + 'so the scope was not checked against the changed files. Reviewers should check it by hand.');
+    return { errors, warnings, parsed };
+  }
+
   const changes = files.map(classifyFile).filter(Boolean);
   const changedLanguages = new Set(changes.map((change) => change.language));
   for (const language of changedLanguages) {
@@ -83,60 +92,101 @@ function validatePullRequest({ title, labels = [], files = [], packages }) {
   return { errors, warnings, parsed };
 }
 
-async function listChangedFiles(github, context, pullNumber) {
+/** Return the changed files, or null when the API list is incomplete (it stops at 3,000 files). */
+async function listChangedFiles(github, context, pullRequest) {
   const files = await github.paginate(github.rest.pulls.listFiles, {
-    ...context.repo, pull_number: pullNumber, per_page: 100,
+    ...context.repo, pull_number: pullRequest.number, per_page: 100,
   });
+  if (typeof pullRequest.changed_files === 'number' && files.length < pullRequest.changed_files) {
+    return null;
+  }
   return files.flatMap((file) => [file.filename, file.previous_filename].filter(Boolean));
 }
 
-/** Read the queued PR again, because its title can change after it was checked on pull_request. */
-async function mergeGroupPullRequest(github, context) {
-  const headRef = context.payload.merge_group?.head_ref ?? '';
+/**
+ * Find every PR in a merge group. The head ref names the last queued PR. Earlier PRs in the same
+ * group are found from the `(#N)` suffix of the squash commits between the group's base and head.
+ */
+async function mergeGroupPullNumbers(github, context) {
+  const group = context.payload.merge_group ?? {};
+  const headRef = group.head_ref ?? '';
   const match = headRef.match(/\/pr-(\d+)-[0-9a-f]+$/);
   if (!match) {
     throw new Error(`Cannot find the pull request number in merge group ref \`${headRef}\`.`);
   }
-  const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(match[1]) });
-  return data;
+  const numbers = new Set([Number(match[1])]);
+  if (group.base_sha && group.head_sha) {
+    const { data } = await github.rest.repos.compareCommitsWithBasehead({
+      ...context.repo, basehead: `${group.base_sha}...${group.head_sha}`,
+    });
+    for (const commit of data.commits ?? []) {
+      const subject = (commit.commit?.message ?? '').split('\n')[0];
+      const squash = subject.match(/\(#(\d+)\)$/);
+      if (squash) {
+        numbers.add(Number(squash[1]));
+      }
+    }
+  }
+  return [...numbers];
+}
+
+/** Read the PRs to check from the API, so reruns and queued PRs use the current title and labels. */
+async function pullRequestsToCheck(github, context) {
+  let numbers;
+  if (context.eventName === 'merge_group') {
+    numbers = await mergeGroupPullNumbers(github, context);
+  } else if (context.payload.pull_request) {
+    numbers = [context.payload.pull_request.number];
+  } else {
+    throw new Error('This script must be run from a pull_request or merge_group event.');
+  }
+  const pullRequests = [];
+  for (const number of numbers) {
+    const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+    pullRequests.push(data);
+  }
+  return pullRequests;
 }
 
 /** Entry point for pr-title.yml. */
 async function checkPullRequestTitle({ github, context, core, roots }) {
-  const pullRequest = context.eventName === 'merge_group'
-    ? await mergeGroupPullRequest(github, context)
-    : context.payload.pull_request;
-  if (!pullRequest) {
-    throw new Error('This script must be run from a pull_request or merge_group event.');
-  }
+  const packages = discoverPackages(roots);
+  const pullRequests = await pullRequestsToCheck(github, context);
+  const results = [];
+  const summary = ['## PR title', ''];
+  const failures = [];
 
-  const result = validatePullRequest({
-    title: pullRequest.title,
-    labels: (pullRequest.labels ?? []).map((label) => label.name),
-    files: await listChangedFiles(github, context, pullRequest.number),
-    packages: discoverPackages(roots),
-  });
-
-  for (const warning of result.warnings) {
-    core.warning(warning, { title: 'PR title' });
+  for (const pullRequest of pullRequests) {
+    const result = validatePullRequest({
+      title: pullRequest.title,
+      labels: (pullRequest.labels ?? []).map((label) => label.name),
+      files: await listChangedFiles(github, context, pullRequest),
+      packages,
+    });
+    results.push(result);
+    const prefix = pullRequests.length > 1 ? `#${pullRequest.number}: ` : '';
+    for (const warning of result.warnings) {
+      core.warning(`${prefix}${warning}`, { title: 'PR title' });
+    }
+    failures.push(...result.errors.map((error) => `${prefix}${error}`));
+    summary.push(
+      `\`${pullRequest.title}\`${pullRequests.length > 1 ? ` (#${pullRequest.number})` : ''}`,
+      '',
+      ...result.errors.map((error) => `- ❌ ${error}`),
+      ...result.warnings.map((warning) => `- ⚠️ ${warning}`),
+      ...(result.errors.length + result.warnings.length === 0 ? ['✅ The title follows the convention.'] : []),
+      '',
+    );
   }
-  const summary = [
-    '## PR title',
-    '',
-    `\`${pullRequest.title}\``,
-    '',
-    ...result.errors.map((error) => `- ❌ ${error}`),
-    ...result.warnings.map((warning) => `- ⚠️ ${warning}`),
-    ...(result.errors.length + result.warnings.length === 0 ? ['✅ The title follows the convention.'] : []),
-    '',
+  summary.push(
     `Expected format: \`${FORMAT}\`. Languages: ${Object.keys(LANGUAGE_LABELS).join(', ')}. See [PR titles](${GUIDE}).`,
-  ];
+  );
   await core.summary.addRaw(summary.join('\n')).write();
 
-  if (result.errors.length > 0) {
-    core.setFailed(`${result.errors.join('\n')}\n\nExpected format: ${FORMAT}\nSee ${GUIDE}`);
+  if (failures.length > 0) {
+    core.setFailed(`${failures.join('\n')}\n\nExpected format: ${FORMAT}\nSee ${GUIDE}`);
   }
-  return result;
+  return results;
 }
 
 module.exports = { checkPullRequestTitle, validatePullRequest };

@@ -58,8 +58,11 @@ Format: `<type>(<language>[,<language>]:<target>[,<target>])[!]: <description>`.
 Implementation:
 
 - The `Conventional PR title` check (`.github/workflows/pr-title.yml`) validates the title
-  against the changed files. On `merge_group`, it reads the queued PR's title again from the API,
-  so a title edited after the PR was queued is still checked before it becomes the squash commit. Known packages come from the filesystem (`python/packages/*` with a
+  against the changed files. It reads the title and labels from the API, so reruns check the
+  current title. On `merge_group`, it checks every PR in the group again, so a title edited after
+  the PR was queued is still checked before it becomes the squash commit. If a PR changes more
+  than 3,000 files, the API cannot list them all; the check then validates only the title and
+  warns that the scope was not compared with the files. Known packages come from the filesystem (`python/packages/*` with a
   `pyproject.toml`, `dotnet/src/*/*.csproj`) of both the base branch and the PR, rather than a
   separate registry file that could drift.
 - `label-pr.yml` adds the language, `type: <type>`, and `breaking change` labels from the title,

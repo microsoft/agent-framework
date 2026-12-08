@@ -3,8 +3,10 @@
 # The squash commit on main uses the PR title, so the title is what release notes and
 # future release tooling read. This workflow only reads; label-pr.yml adds labels from the title.
 #
-# On merge_group, the queued PR's title is read again from the API, so a title edited after the
-# PR was queued is still checked before it becomes the squash commit.
+# The title and labels are always read from the API, so reruns check the current title. On
+# merge_group, every PR in the group is checked again, so a title edited after the PR was queued
+# is still checked before it becomes the squash commit. When the API cannot list all changed
+# files (more than 3,000), the scope is not compared with the files and a warning is shown.
 #
 # Scripts are loaded from the base branch. Package manifests are read from both the base branch
 # and the PR, so new and renamed packages are valid scopes. Until the scripts exist on the base
