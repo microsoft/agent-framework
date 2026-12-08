@@ -9,7 +9,7 @@ deciders: eavanvalkenburg, SergeyMenshykh, rogerbarreto, westey-m, jpalvarezl, s
 
 ## Scope
 
-This specification details the decision proposed in [ADR 0060](../decisions/0060-delivery-guardrails.md).
+This specification details the decision proposed in [ADR 0059](../decisions/0059-delivery-guardrails.md).
 It covers Python and .NET delivery from issue intake through PR admission, implementation, review,
 merge, release, and post-release. Rules and thresholds are proposals for review, not a record of
 implementation. Their evolution requires reviewed specification changes; architectural changes
@@ -24,9 +24,8 @@ follow the ADR process.
 - Build and publication are deterministic workflows, never agent-driven. Package selection, versions,
   builds, approvals, and publication are workflow decisions. Agents may at most draft release-note
   prose in this path, under RL-NOTES.
-- Standard SemVer is driven by Conventional Commit merge metadata, not date-based versions.
-  [ADR 0059](../decisions/0059-conventional-commit-pr-titles.md), proposed in
-  [#10652](https://github.com/microsoft/agent-framework/pull/10652), owns PR-title policy.
+- Standard SemVer is driven by Conventional Commit merge metadata, not date-based versions. The
+  PR-title contract is defined in [Conventional Commit PR titles](#conventional-commit-pr-titles).
 - Policy comes only from the protected base branch, never from PR content.
 
 Every guardrail is either **Permanent**, retained regardless of track record, or a **Trust gate**,
@@ -119,7 +118,7 @@ the unresolved PA-14 post-lift proposal.
 | ID | Rule | Enforcement | On failure | Type |
 | --- | --- | --- | --- | --- |
 | PA-1 | CLA is signed | CLA bot | Blocked; auto-close after 14 days unsigned | Permanent |
-| PA-2 | PR title follows Conventional Commits as defined by [ADR 0059](../decisions/0059-conventional-commit-pr-titles.md) | Title check against that ADR | Blocked until fixed; maintainers may edit the title | Permanent |
+| PA-2 | PR title follows [Conventional Commit PR titles](#conventional-commit-pr-titles) | Title check against the changed files | Blocked until fixed; maintainers may edit the title | Permanent |
 | PA-3 | External feature PRs link a maintainer-accepted issue | Linked-issue check requiring absence of the maintainer-decision label | Blocked; auto-close after 14 days | Permanent |
 | PA-4 | PR template includes change class, packages, compatibility, and tests | Structured-field check | Blocked until complete | Permanent |
 | PA-5 | Fork PRs modifying `.github/`, release tooling, build scripts, or policy files require an author with write access | Path check | Closed immediately unless author has write access; maintainers may reopen | Permanent |
@@ -139,6 +138,59 @@ contribution may be auto-closed with a reopen path.
 **Re-tighten:** any closure of a legitimate contribution reported or reopened by a maintainer.
 As with IT-7, post-lift closure authority remains unresolved against the deterministic-closure
 principle.
+
+### Conventional Commit PR titles
+
+PRs are squash-merged, so each PR title becomes one commit on `main`. PA-2 applies this format:
+
+```text
+<type>(<language>[,<language>]:<target>[,<target>])[!]: <description>
+```
+
+- **Types:** `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `revert`.
+- **Language:** `python` or `dotnet`. A target is required when a language is given.
+- **Target:** the package name without the common prefix (for example `core`, `abstractions`,
+  `ai`, `workflows-declarative`), optionally followed by a dash-separated feature (`core-mcp`).
+  `samples`, `tests`, `tooling`, and `docs` cover changes outside a package.
+- **No scope:** only for changes entirely outside `python/` and `dotnet/`. A repository-wide
+  change that also edits those folders names the languages, usually with the `docs` or `tooling`
+  target, for example `ci(python,dotnet:docs,tooling): ...`. There is no exception for unscoped
+  `ci`, `docs`, or `chore` titles, so the scope language always matches the changed files.
+- **Breaking changes:** `!` marks every breaking change, in any release stage. The
+  `breaking change` label must agree with `!`. The package's release stage, not `!`, decides the
+  version bump under RL-3.
+- **Scope versus package selection:** the scope is for people, release notes, and labels. Release
+  tooling selects packages from each commit's changed paths (RL-2), not from the scope, so a
+  changed package missing from the scope is a warning, not an error.
+- **Issues:** issue titles are plain descriptions; issue templates set the issue type and
+  language label.
+
+The title check enforces these rules as follows:
+
+- It reads the title and labels from the API, so a rerun checks the current title, and compares
+  the scope with the changed files.
+- On `merge_group`, it checks every PR in the group again, so a title edited after queuing is
+  checked before it becomes the squash commit.
+- If a PR changes more than 3,000 files, the API cannot list them all. The check then validates
+  only the title and warns that the scope was not compared with the files.
+- Known packages come from the filesystem of both the base branch and the PR
+  (`python/packages/*` with a `pyproject.toml`, `dotnet/src/*/*.csproj`), not from a separate
+  registry that could drift. New packages are valid targets without a registry update.
+- The check starts as advisory and becomes a required check for pull requests and the merge queue
+  once the advisory period shows no false positives.
+
+Labeling and merge settings follow the title:
+
+- Automation adds language, `type: <type>`, and `breaking change` labels from the title and
+  removes a stale `type: <type>` label. It never edits PR or issue titles.
+- Generated release notes group changes by these labels.
+- Dependabot and maintenance workflows use conforming titles.
+- The repository's squash-merge commit title is the PR title.
+- During the transition, older history keeps legacy `Python:` / `.NET:` prefixes, and
+  breaking-change detection still accepts the legacy `[BREAKING]` marker.
+
+A possible follow-up links `!` to the API compatibility checks (.NET `PublicAPI` baselines and the
+Python API compatibility workflow), so an incompatible API change without `!` is flagged.
 
 ## Implementation guardrails
 
@@ -226,9 +278,10 @@ bump across the release window wins. Packages in a prerelease phase follow their
 | `docs`, `test`, `ci`, `chore` | None, unless packaged files changed, then patch |
 | `revert` | Bump of the reverted change, minimum patch |
 
-The mapping for types other than `feat`, `fix`, and `perf` differs from ADR 0059's proposed
-release-tooling follow-up table. Resolve that policy alignment during review; this specification
-does not redefine ADR 0059's PR-title contract.
+The Conventional Commits proposal suggested a different mapping: other types produce no release,
+and packages in alpha, beta, or release-candidate stages take the next prerelease for `feat`,
+`fix`, `perf`, and `!`, never a major bump. Resolve the mapping for other types during review.
+In both mappings, packages come from changed paths and prerelease packages never take a major bump.
 
 ### Release trust gates
 
@@ -275,7 +328,8 @@ demonstrate a gate's other lift conditions.
   closure and human product judgment, or must retain maintainer confirmation.
 - Define CE-7's failure and re-tighten policy after it becomes blocking; its proposed transition
   strengthens rather than relaxes enforcement.
-- Align RL-3's version-bump mapping with ADR 0059's proposed release-tooling follow-up.
+- Choose RL-3's bump for `refactor`, `build`, `docs`, `test`, `ci`, `chore`, and `revert`: the
+  path-based patch rules above, or no release as in the Conventional Commits proposal.
 
 ### Adversarial acceptance scenarios
 
