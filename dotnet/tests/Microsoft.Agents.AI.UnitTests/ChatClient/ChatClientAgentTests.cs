@@ -1449,6 +1449,46 @@ public partial class ChatClientAgentTests
     }
 
     /// <summary>
+    /// Verifies that keyed services resolve from context providers before history or the underlying client.
+    /// </summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void GetService_UsesFirstProviderThatCanResolveKey(bool hasContextService, bool hasHistoryService)
+    {
+        // Arrange
+        const string Key = "provider-version";
+        Version contextService = new(1, 0);
+        Version historyService = new(2, 0);
+        Version clientService = new(3, 0);
+        var firstContext = new Mock<AIContextProvider>(null, null, null);
+        var secondContext = new Mock<AIContextProvider>(null, null, null);
+        var history = new Mock<ChatHistoryProvider>(null, null, null);
+        var chatClient = new Mock<IChatClient>();
+        firstContext.SetupGet(provider => provider.StateKeys).Returns(["first-context"]);
+        secondContext.SetupGet(provider => provider.StateKeys).Returns(["second-context"]);
+        history.SetupGet(provider => provider.StateKeys).Returns(["history"]);
+        secondContext.Setup(provider => provider.GetService(typeof(Version), Key)).Returns(hasContextService ? contextService : null);
+        history.Setup(provider => provider.GetService(typeof(Version), Key)).Returns(hasHistoryService ? historyService : null);
+        chatClient.Setup(client => client.GetService(typeof(Version), Key)).Returns(clientService);
+        var agent = new ChatClientAgent(chatClient.Object, new ChatClientAgentOptions
+        {
+            AIContextProviders = [firstContext.Object, secondContext.Object],
+            ChatHistoryProvider = history.Object,
+        });
+
+        // Act
+        var service = agent.GetService(typeof(Version), Key);
+
+        // Assert
+        Assert.Same(hasContextService ? contextService : hasHistoryService ? historyService : clientService, service);
+        firstContext.Verify(provider => provider.GetService(typeof(Version), Key), Times.Once);
+        history.Verify(provider => provider.GetService(typeof(Version), Key), hasContextService ? Times.Never() : Times.Once());
+        chatClient.Verify(client => client.GetService(typeof(Version), Key), hasContextService || hasHistoryService ? Times.Never() : Times.Once());
+    }
+
+    /// <summary>
     /// Verify that GetService returns null for unknown service types when ChatClient returns null.
     /// </summary>
     [Fact]

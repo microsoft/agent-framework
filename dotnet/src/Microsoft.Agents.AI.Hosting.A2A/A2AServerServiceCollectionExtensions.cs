@@ -52,11 +52,12 @@ public static class A2AServerServiceCollectionExtensions
     /// with <c>RequireAuthorization()</c>.
     /// </para>
     /// </remarks>
-    public static IHostedAgentBuilder AddA2AServer(this IHostedAgentBuilder agentBuilder, Action<A2AServerRegistrationOptions>? configureOptions = null)
+    [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
+    public static IAgentHostBuilder AddA2AServer(this IAgentHostBuilder agentBuilder, Action<A2AServerRegistrationOptions>? configureOptions = null)
     {
         ArgumentNullException.ThrowIfNull(agentBuilder);
 
-        agentBuilder.ServiceCollection.AddA2AServer(agentBuilder.Name, configureOptions);
+        agentBuilder.Services.AddA2AServer(agentBuilder.Name, configureOptions);
 
         return agentBuilder;
     }
@@ -71,7 +72,7 @@ public static class A2AServerServiceCollectionExtensions
     /// <param name="configureOptions">An optional callback to configure <see cref="A2AServerRegistrationOptions"/>.</param>
     /// <returns>The <paramref name="builder"/> for chaining.</returns>
     /// <remarks>
-    /// See <see cref="AddA2AServer(IHostedAgentBuilder, Action{A2AServerRegistrationOptions}?)"/>
+    /// See <see cref="AddA2AServer(IAgentHostBuilder, Action{A2AServerRegistrationOptions}?)"/>
     /// for default message handling and guidance on multi-user hosts.
     /// </remarks>
     public static IHostApplicationBuilder AddA2AServer(this IHostApplicationBuilder builder, string agentName, Action<A2AServerRegistrationOptions>? configureOptions = null)
@@ -94,7 +95,7 @@ public static class A2AServerServiceCollectionExtensions
     /// <param name="configureOptions">An optional callback to configure <see cref="A2AServerRegistrationOptions"/>.</param>
     /// <returns>The <paramref name="builder"/> for chaining.</returns>
     /// <remarks>
-    /// See <see cref="AddA2AServer(IHostedAgentBuilder, Action{A2AServerRegistrationOptions}?)"/>
+    /// See <see cref="AddA2AServer(IAgentHostBuilder, Action{A2AServerRegistrationOptions}?)"/>
     /// for default message handling and guidance on multi-user hosts.
     /// </remarks>
     public static IHostApplicationBuilder AddA2AServer(this IHostApplicationBuilder builder, AIAgent agent, Action<A2AServerRegistrationOptions>? configureOptions = null)
@@ -116,7 +117,7 @@ public static class A2AServerServiceCollectionExtensions
     /// <param name="configureOptions">An optional callback to configure <see cref="A2AServerRegistrationOptions"/>.</param>
     /// <returns>The <paramref name="services"/> for chaining.</returns>
     /// <remarks>
-    /// See <see cref="AddA2AServer(IHostedAgentBuilder, Action{A2AServerRegistrationOptions}?)"/>
+    /// See <see cref="AddA2AServer(IAgentHostBuilder, Action{A2AServerRegistrationOptions}?)"/>
     /// for default message handling and guidance on multi-user hosts.
     /// </remarks>
     public static IServiceCollection AddA2AServer(this IServiceCollection services, string agentName, Action<A2AServerRegistrationOptions>? configureOptions = null)
@@ -151,7 +152,7 @@ public static class A2AServerServiceCollectionExtensions
     /// <param name="configureOptions">An optional callback to configure <see cref="A2AServerRegistrationOptions"/>.</param>
     /// <returns>The <paramref name="services"/> for chaining.</returns>
     /// <remarks>
-    /// See <see cref="AddA2AServer(IHostedAgentBuilder, Action{A2AServerRegistrationOptions}?)"/>
+    /// See <see cref="AddA2AServer(IAgentHostBuilder, Action{A2AServerRegistrationOptions}?)"/>
     /// for default message handling and guidance on multi-user hosts.
     /// </remarks>
     public static IServiceCollection AddA2AServer(this IServiceCollection services, AIAgent agent, Action<A2AServerRegistrationOptions>? configureOptions = null)

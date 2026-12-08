@@ -14,6 +14,49 @@ namespace Microsoft.Agents.AI.Tools.Shell.UnitTests;
 /// </summary>
 public sealed class LocalShellExecutorTests
 {
+    /// <summary>The approval prompt identifies the configured shell, state mode, and output limits.</summary>
+    [Theory]
+    [InlineData("pwsh.exe", ShellMode.Persistent, "Shell: PowerShell", "Use PowerShell syntax", 12)]
+    [InlineData("cmd.exe", ShellMode.Stateless, "Shell: cmd.exe", null, 12)]
+    [InlineData("bash.exe", ShellMode.Persistent, "Shell: bash", "Use POSIX shell syntax", 0)]
+    [InlineData("dash.exe", ShellMode.Stateless, "Shell: POSIX sh", "This is a minimal POSIX sh", 0)]
+    public async Task AsAIFunction_DefaultDescriptionReflectsConfiguredShellAsync(
+        string binaryName, ShellMode mode, string shellDescription, string? syntaxDescription, int timeoutSeconds)
+    {
+        // Arrange
+        Assert.Equal(binaryName, Path.GetFileName(binaryName));
+        string shell = Path.GetFullPath(Path.Join(Path.GetTempPath(), binaryName));
+        await using LocalShellExecutor executor = new(new LocalShellExecutorOptions
+        {
+            Shell = shell,
+            Mode = mode,
+            Timeout = timeoutSeconds > 0 ? TimeSpan.FromSeconds(timeoutSeconds) : null,
+            MaxOutputBytes = 8192,
+        });
+
+        // Act
+        var tool = executor.AsAIFunction();
+
+        // Assert
+        Assert.IsType<ApprovalRequiredAIFunction>(tool);
+        Assert.Contains(shellDescription, tool.Description, StringComparison.Ordinal);
+        Assert.Contains(mode == ShellMode.Persistent ? "PERSISTENT MODE" : "STATELESS MODE", tool.Description, StringComparison.Ordinal);
+        Assert.Contains("8192 bytes", tool.Description, StringComparison.Ordinal);
+        if (syntaxDescription is not null)
+        {
+            Assert.Contains(syntaxDescription, tool.Description, StringComparison.Ordinal);
+        }
+
+        if (timeoutSeconds > 0)
+        {
+            Assert.Contains("Per-call timeout: 12s", tool.Description, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.DoesNotContain("Per-call timeout:", tool.Description, StringComparison.Ordinal);
+        }
+    }
+
     // ShellPolicy ships with no default patterns. Tests that exercise
     // the deny-list mechanism supply their own patterns; this mirrors how
     // an operator would configure the policy in practice.

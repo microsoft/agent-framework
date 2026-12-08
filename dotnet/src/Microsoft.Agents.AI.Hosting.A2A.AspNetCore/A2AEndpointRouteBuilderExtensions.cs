@@ -31,7 +31,7 @@ public static class A2AEndpointRouteBuilderExtensions
     /// See <see cref="MapA2AHttpJson(IEndpointRouteBuilder, string, string)"/> for endpoint authorization
     /// and caller isolation requirements.
     /// </remarks>
-    public static IEndpointConventionBuilder MapA2AHttpJson(this IEndpointRouteBuilder endpoints, IHostedAgentBuilder agentBuilder, string path)
+    public static IEndpointConventionBuilder MapA2AHttpJson(this IEndpointRouteBuilder endpoints, IAgentHostBuilder agentBuilder, string path)
     {
         ArgumentNullException.ThrowIfNull(agentBuilder);
 
@@ -107,7 +107,7 @@ public static class A2AEndpointRouteBuilderExtensions
     /// See <see cref="MapA2AHttpJson(IEndpointRouteBuilder, string, string)"/> for endpoint authorization
     /// and caller isolation requirements, which also apply to this JSON-RPC binding.
     /// </remarks>
-    public static IEndpointConventionBuilder MapA2AJsonRpc(this IEndpointRouteBuilder endpoints, IHostedAgentBuilder agentBuilder, string path)
+    public static IEndpointConventionBuilder MapA2AJsonRpc(this IEndpointRouteBuilder endpoints, IAgentHostBuilder agentBuilder, string path)
     {
         ArgumentNullException.ThrowIfNull(agentBuilder);
 

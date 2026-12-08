@@ -15,63 +15,63 @@ namespace Microsoft.Agents.AI.Hosting.UnitTests;
 public class HostApplicationBuilderAgentExtensionsTests
 {
     /// <summary>
-    /// Verifies that providing a null builder to AddAIAgent throws an ArgumentNullException.
+    /// Verifies that providing a null builder to AddChatClientAgent throws an ArgumentNullException.
     /// </summary>
     [Fact]
-    public void AddAIAgent_NullBuilder_ThrowsArgumentNullException() =>
+    public void AddChatClientAgent_NullBuilder_ThrowsArgumentNullException() =>
         // Act & Assert
         Assert.Throws<ArgumentNullException>(
-            () => HostApplicationBuilderAgentExtensions.AddAIAgent(null!, "agent", "instructions"));
+            () => HostApplicationBuilderAgentExtensions.AddChatClientAgent(null!, "agent", "instructions"));
 
     /// <summary>
-    /// Verifies that AddAIAgent without chat client key throws ArgumentNullException for null name.
+    /// Verifies that AddChatClientAgent without chat client key throws ArgumentNullException for null name.
     /// </summary>
     [Fact]
-    public void AddAIAgent_NullName_ThrowsArgumentNullException()
+    public void AddChatClientAgent_NullName_ThrowsArgumentNullException()
     {
         // Arrange
         var builder = new HostApplicationBuilder();
 
         // Act & Assert
         var exception = Assert.Throws<ArgumentNullException>(() =>
-            builder.AddAIAgent(null!, "instructions"));
+            builder.AddChatClientAgent(null!, "instructions"));
         Assert.Equal("name", exception.ParamName);
     }
 
     /// <summary>
-    /// Verifies that AddAIAgent without chat client key allows null instructions.
+    /// Verifies that AddChatClientAgent without chat client key allows null instructions.
     /// </summary>
     [Fact]
-    public void AddAIAgent_NullInstructions_AllowsNull()
+    public void AddChatClientAgent_NullInstructions_AllowsNull()
     {
         var builder = new HostApplicationBuilder();
-        var result = builder.AddAIAgent("agentName", (string)null!);
+        var result = builder.AddChatClientAgent("agentName", null!);
         Assert.NotNull(result);
     }
 
     /// <summary>
-    /// Verifies that AddAIAgent with chat client key throws ArgumentNullException for null name.
+    /// Verifies that AddChatClientAgent with chat client key throws ArgumentNullException for null name.
     /// </summary>
     [Fact]
-    public void AddAIAgentWithKey_NullName_ThrowsArgumentNullException()
+    public void AddChatClientAgentWithKey_NullName_ThrowsArgumentNullException()
     {
         // Arrange
         var builder = new HostApplicationBuilder();
 
         // Act & Assert
         var exception = Assert.Throws<ArgumentNullException>(() =>
-            builder.AddAIAgent(null!, "instructions", "key"));
+            builder.AddChatClientAgent(null!, "instructions", "key"));
         Assert.Equal("name", exception.ParamName);
     }
 
     /// <summary>
-    /// Verifies that AddAIAgent with chat client key allows null instructions.
+    /// Verifies that AddChatClientAgent with chat client key allows null instructions.
     /// </summary>
     [Fact]
-    public void AddAIAgentWithKey_NullInstructions_AllowsNull()
+    public void AddChatClientAgentWithKey_NullInstructions_AllowsNull()
     {
         var builder = new HostApplicationBuilder();
-        var result = builder.AddAIAgent("agentName", null, "key");
+        var result = builder.AddChatClientAgent("agentName", null, "key");
         Assert.NotNull(result);
     }
 
@@ -113,7 +113,7 @@ public class HostApplicationBuilderAgentExtensionsTests
 
         // Act & Assert
         var exception = Assert.Throws<ArgumentNullException>(() =>
-            builder.AddAIAgent("agentName", (Func<IServiceProvider, string, AIAgent>)null!));
+            builder.AddAIAgent("agentName", null!));
         Assert.Equal("createAgentDelegate", exception.ParamName);
     }
 
@@ -154,18 +154,18 @@ public class HostApplicationBuilderAgentExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that AddAIAgent can be called multiple times with different agent names.
+    /// Verifies that AddChatClientAgent can be called multiple times with different agent names.
     /// </summary>
     [Fact]
-    public void AddAIAgent_MultipleCalls_RegistersMultipleAgents()
+    public void AddChatClientAgent_MultipleCalls_RegistersMultipleAgents()
     {
         // Arrange
         var builder = new HostApplicationBuilder();
 
         // Act
-        builder.AddAIAgent("agent1", "instructions1");
-        builder.AddAIAgent("agent2", "instructions2");
-        builder.AddAIAgent("agent3", "instructions3");
+        builder.AddChatClientAgent("agent1", "instructions1");
+        builder.AddChatClientAgent("agent2", "instructions2");
+        builder.AddChatClientAgent("agent3", "instructions3");
 
         // Assert
         var agentDescriptors = builder.Services
@@ -179,37 +179,37 @@ public class HostApplicationBuilderAgentExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that AddAIAgent handles empty strings for name.
+    /// Verifies that AddChatClientAgent handles empty strings for name.
     /// </summary>
     [Fact]
-    public void AddAIAgent_EmptyName_ThrowsArgumentException()
+    public void AddChatClientAgent_EmptyName_ThrowsArgumentException()
     {
         // Arrange
         var builder = new HostApplicationBuilder();
 
         // Act & Assert
         Assert.Throws<ArgumentException>(() =>
-            builder.AddAIAgent("", "instructions"));
+            builder.AddChatClientAgent("", "instructions"));
     }
 
     /// <summary>
-    /// Verifies that AddAIAgent allows empty strings for instructions.
+    /// Verifies that AddChatClientAgent allows empty strings for instructions.
     /// </summary>
     [Fact]
-    public void AddAIAgent_EmptyInstructions_Succeeds()
+    public void AddChatClientAgent_EmptyInstructions_Succeeds()
     {
         var builder = new HostApplicationBuilder();
-        var result = builder.AddAIAgent("agentName", "");
+        var result = builder.AddChatClientAgent("agentName", "");
         Assert.NotNull(result);
     }
     /// <summary>
-    /// Verifies that AddAIAgent without chat client key calls the overload with null key.
+    /// Verifies that AddChatClientAgent without chat client key calls the overload with null key.
     /// </summary>
     [Fact]
-    public void AddAIAgent_WithoutKey_CallsOverloadWithNullKey()
+    public void AddChatClientAgent_WithoutKey_CallsOverloadWithNullKey()
     {
         var builder = new HostApplicationBuilder();
-        var result = builder.AddAIAgent("agentName", "instructions");
+        var result = builder.AddChatClientAgent("agentName", "instructions");
 
         // The agent should be registered (proving the method chain worked)
         var descriptor = builder.Services.FirstOrDefault(
@@ -219,7 +219,7 @@ public class HostApplicationBuilderAgentExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that AddAIAgent with special characters in name works correctly for valid names.
+    /// Verifies that AddChatClientAgent with special characters in name works correctly for valid names.
     /// </summary>
     [Theory]
     [InlineData("agent_name")] // underscore is allowed
@@ -229,10 +229,10 @@ public class HostApplicationBuilderAgentExtensionsTests
     [InlineData("agent.name")] // period is allowed
     [InlineData("agent:type")] // colon is allowed
     [InlineData("my.agent_1:type-name")] // complex valid name
-    public void AddAIAgent_ValidSpecialCharactersInName_Succeeds(string name)
+    public void AddChatClientAgent_ValidSpecialCharactersInName_Succeeds(string name)
     {
         var builder = new HostApplicationBuilder();
-        var result = builder.AddAIAgent(name, "instructions");
+        var result = builder.AddChatClientAgent(name, "instructions");
 
         var descriptor = builder.Services.FirstOrDefault(
             d => (d.ServiceKey as string) == name &&
@@ -252,7 +252,7 @@ public class HostApplicationBuilderAgentExtensionsTests
         const string AgentName = "scopedAgent";
 
         // Act
-        var result = builder.AddAIAgent(AgentName, (sp, key) => mockAgent.Object, ServiceLifetime.Scoped);
+        builder.AddAIAgent(AgentName, (sp, key) => mockAgent.Object, ServiceLifetime.Scoped);
 
         // Assert
         var descriptor = builder.Services.FirstOrDefault(
@@ -261,7 +261,6 @@ public class HostApplicationBuilderAgentExtensionsTests
 
         Assert.NotNull(descriptor);
         Assert.Equal(ServiceLifetime.Scoped, descriptor.Lifetime);
-        Assert.Equal(ServiceLifetime.Scoped, result.Lifetime);
     }
 
     /// <summary>
@@ -276,7 +275,7 @@ public class HostApplicationBuilderAgentExtensionsTests
         const string AgentName = "transientAgent";
 
         // Act
-        var result = builder.AddAIAgent(AgentName, (sp, key) => mockAgent.Object, ServiceLifetime.Transient);
+        builder.AddAIAgent(AgentName, (sp, key) => mockAgent.Object, ServiceLifetime.Transient);
 
         // Assert
         var descriptor = builder.Services.FirstOrDefault(
@@ -285,23 +284,22 @@ public class HostApplicationBuilderAgentExtensionsTests
 
         Assert.NotNull(descriptor);
         Assert.Equal(ServiceLifetime.Transient, descriptor.Lifetime);
-        Assert.Equal(ServiceLifetime.Transient, result.Lifetime);
     }
 
     /// <summary>
-    /// Verifies that AddAIAgent with instructions overload respects the lifetime parameter via the host builder.
+    /// Verifies that AddChatClientAgent with instructions overload respects the lifetime parameter via the host builder.
     /// </summary>
     [Theory]
     [InlineData(ServiceLifetime.Singleton)]
     [InlineData(ServiceLifetime.Scoped)]
     [InlineData(ServiceLifetime.Transient)]
-    public void AddAIAgent_InstructionsOverload_RespectsLifetime(ServiceLifetime lifetime)
+    public void AddChatClientAgent_InstructionsOverload_RespectsLifetime(ServiceLifetime lifetime)
     {
         // Arrange
         var builder = new HostApplicationBuilder();
 
         // Act
-        var result = builder.AddAIAgent("agent", "instructions", lifetime);
+        builder.AddChatClientAgent("agent", "instructions", lifetime);
 
         // Assert
         var descriptor = builder.Services.FirstOrDefault(
@@ -310,7 +308,6 @@ public class HostApplicationBuilderAgentExtensionsTests
 
         Assert.NotNull(descriptor);
         Assert.Equal(lifetime, descriptor.Lifetime);
-        Assert.Equal(lifetime, result.Lifetime);
     }
 
     /// <summary>
@@ -319,7 +316,7 @@ public class HostApplicationBuilderAgentExtensionsTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task AddAIAgent_WithExplicitOrKeyedClient_ResolvesScopedAgentAsync(bool useKeyedClient)
+    public async Task AddChatClientAgent_WithExplicitOrKeyedClient_ResolvesScopedAgentAsync(bool useKeyedClient)
     {
         // Arrange
         const string AgentName = "assistant";
@@ -335,11 +332,11 @@ public class HostApplicationBuilderAgentExtensionsTests
         if (useKeyedClient)
         {
             builder.Services.AddKeyedSingleton(ClientKey, client.Object);
-            builder.AddAIAgent(AgentName, Instructions, Description, ClientKey, ServiceLifetime.Scoped);
+            builder.AddChatClientAgent(AgentName, Instructions, Description, ClientKey, ServiceLifetime.Scoped);
         }
         else
         {
-            builder.AddAIAgent(AgentName, Instructions, client.Object, ServiceLifetime.Scoped);
+            builder.AddChatClientAgent(AgentName, Instructions, client.Object, ServiceLifetime.Scoped);
         }
 
         using IHost host = builder.Build();

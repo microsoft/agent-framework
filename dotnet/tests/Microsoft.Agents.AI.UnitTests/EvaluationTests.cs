@@ -17,6 +17,49 @@ namespace Microsoft.Agents.AI.UnitTests;
 /// </summary>
 public sealed class EvaluationTests
 {
+    /// <summary>Without a user turn, the conversation is evaluated as a response to an empty query.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SplitConversation_NoUserTurnPreservesAllResponseMessages(bool full)
+    {
+        // Arrange
+        ChatMessage[] conversation =
+        [
+            new(ChatRole.System, "Report the state of the batch."),
+            new(ChatRole.Assistant, "The batch completed."),
+        ];
+        var splitter = full ? ConversationSplitters.Full : ConversationSplitters.LastTurn;
+
+        // Act
+        var (query, response) = splitter.Split(conversation);
+
+        // Assert
+        Assert.Empty(query);
+        Assert.Equal(conversation, response);
+    }
+
+    /// <summary>A completed item passes only when every evaluator explicitly reports a pass.</summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(null, false)]
+    public void DetailedItemPassRequiresAllEvaluatorDecisions(bool? secondDecision, bool expectedPassed)
+    {
+        // Arrange
+        EvalItemResult complete = new("evaluated", "completed",
+            [new EvalScoreResult("relevance", 4, Passed: true), new EvalScoreResult("clarity", 4, secondDecision)]);
+        EvalItemResult noScores = new("no-results", "completed", []);
+
+        // Act
+        bool completePassed = complete.IsPassed;
+        bool noScoresPassed = noScores.IsPassed;
+
+        // Assert
+        Assert.Equal(expectedPassed, completePassed);
+        Assert.False(noScoresPassed);
+    }
+
     private static EvalItem CreateItem(
         string query = "What is the weather?",
         string response = "The weather in Seattle is sunny and 72°F.",
@@ -819,6 +862,29 @@ public sealed class EvaluationTests
         results.AssertDimensionScoreAtLeast("optional", 3.0);
     }
 
+    /// <summary>A dimension marked applicable cannot pass a score gate without a numeric score.</summary>
+    [Fact]
+    public void AssertDimensionScoreAtLeast_ApplicableNullScoreReportsOffender()
+    {
+        // Arrange
+        var detailed = new EvalItemResult("item-1", "pass",
+        [
+            new EvalScoreResult("writing", 1.0, Passed: true)
+            {
+                Dimensions = [new RubricScore("clarity", Score: null, Applicable: true, Weight: 1, Reason: "not scored")],
+            },
+        ]);
+        var results = BuildResultsWithDetailed(detailed);
+
+        // Act
+        var error = Assert.Throws<InvalidOperationException>(
+            () => results.AssertDimensionScoreAtLeast("clarity", 3.0, evaluator: "writing", requireApplicable: true));
+
+        // Assert
+        Assert.Contains("item-1/writing/clarity=null", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("not applicable", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AssertDimensionScoreAtLeast_RequireApplicable_ThrowsWhenMissing()
     {
@@ -865,6 +931,43 @@ public sealed class EvaluationTests
         Assert.Contains("not found", ex.Message);
     }
 
+    /// <summary>Workflow-level gates find dimension data in child results and respect evaluator filtering.</summary>
+    [Fact]
+    public void AssertDimensionScoreAtLeast_UsesMatchingChildEvaluator()
+    {
+        // Arrange
+        var child = BuildResultsWithDetailed(new EvalItemResult("draft-1", "completed",
+        [
+            new EvalScoreResult("writing", 0.9, Passed: true)
+            {
+                Dimensions = [new RubricScore("clarity", Score: 4, Applicable: true, Weight: 1, Reason: "clear")],
+            },
+            new EvalScoreResult("policy", 0.4, Passed: false)
+            {
+                Dimensions = [new RubricScore("clarity", Score: 2, Applicable: true, Weight: 1, Reason: "unclear")],
+            },
+        ]));
+        var top = new AgentEvaluationResults("workflow", [])
+        {
+            SubResults = new Dictionary<string, AgentEvaluationResults>
+            {
+                ["empty"] = BuildResultsWithDetailed(),
+                ["writer"] = child,
+            },
+        };
+
+        // Act
+        top.AssertDimensionScoreAtLeast("clarity", 3, evaluator: "writing");
+        var low = Assert.Throws<InvalidOperationException>(() => top.AssertDimensionScoreAtLeast("clarity", 3, evaluator: "policy"));
+        var missing = Assert.Throws<InvalidOperationException>(() => top.AssertDimensionScoreAtLeast("accuracy", 3, evaluator: "writing"));
+
+        // Assert
+        Assert.Contains("draft-1/policy/clarity=2", low.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("not found", low.Message, StringComparison.Ordinal);
+        Assert.Contains("Dimension 'accuracy' was not found", missing.Message, StringComparison.Ordinal);
+        Assert.Contains("evaluator 'writing'", missing.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AssertNoFailedItems_AllPassing_DoesNotThrow()
     {
@@ -894,6 +997,24 @@ public sealed class EvaluationTests
         var ex = Assert.Throws<InvalidOperationException>(() => results.AssertNoFailedItems());
         Assert.Contains("item-1:fail", ex.Message);
         Assert.Contains("item-2:errored", ex.Message);
+    }
+
+    /// <summary>A large evaluation failure reports representative items and the number omitted.</summary>
+    [Fact]
+    public void AssertNoFailedItems_SummarizesLongFailureList()
+    {
+        // Arrange
+        var results = BuildResultsWithDetailed(
+            Enumerable.Range(1, 8).Select(i => new EvalItemResult($"example-{i}", "fail", [new EvalScoreResult("relevance", 0.2, Passed: false)])).ToArray());
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => results.AssertNoFailedItems());
+
+        // Assert
+        Assert.Contains("example-1:fail", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("example-5:fail", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("example-6:fail", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("(+3 more)", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]

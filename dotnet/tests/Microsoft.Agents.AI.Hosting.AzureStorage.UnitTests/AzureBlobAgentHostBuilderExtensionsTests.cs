@@ -15,7 +15,7 @@ namespace Microsoft.Agents.AI.Hosting.AzureStorage.UnitTests;
 /// <summary>
 /// Verifies Azure Blob Storage registration for hosted agents.
 /// </summary>
-public sealed class AzureBlobHostedAgentBuilderExtensionsTests
+public sealed class AzureBlobAgentHostBuilderExtensionsTests
 {
     /// <summary>
     /// Verifies that cancelling one read does not cancel shared container creation for another read.
@@ -74,7 +74,7 @@ public sealed class AzureBlobHostedAgentBuilderExtensionsTests
     {
         // Arrange
         var services = new ServiceCollection();
-        IHostedAgentBuilder builder = services.AddAIAgent(
+        IAgentHostBuilder builder = services.AddAIAgent(
             "assistant",
             (_, key) => new ChatClientAgent(new NotInvokedChatClient(), name: key));
         BlobContainerClient containerClient = new("UseDevelopmentStorage=true", "agent-sessions");
@@ -99,7 +99,7 @@ public sealed class AzureBlobHostedAgentBuilderExtensionsTests
     {
         // Arrange
         var services = new ServiceCollection();
-        IHostedAgentBuilder builder = services.AddAIAgent(
+        IAgentHostBuilder builder = services.AddAIAgent(
             "assistant",
             (_, key) => new ChatClientAgent(new NotInvokedChatClient(), name: key));
         BlobContainerClient containerClient = new("UseDevelopmentStorage=true", "agent-sessions");

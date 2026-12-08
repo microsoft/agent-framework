@@ -547,6 +547,20 @@ public class OutputConverterTests
         Assert.Equal("""{"city":"Е"}""", System.Text.Json.JsonSerializer.Deserialize<string>(payload));
     }
 
+    /// <summary>A document-backed string tool result must not acquire an extra layer of JSON quoting.</summary>
+    [Fact]
+    public void EncodeFunctionResultAsJsonStringPayload_UnwrapsDocumentString()
+    {
+        // Arrange
+        using System.Text.Json.JsonDocument document = System.Text.Json.JsonDocument.Parse("\"Stock: 3\\nReserved: 1\"");
+
+        // Act
+        string payload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(document);
+
+        // Assert
+        Assert.Equal("Stock: 3\nReserved: 1", System.Text.Json.JsonSerializer.Deserialize<string>(payload));
+    }
+
     // G-04
     [Fact]
     public async Task ConvertUpdatesToEventsAsync_FunctionCallWithEmptyCallId_DoesNotEmitWireItemAsync()
@@ -867,12 +881,15 @@ public class OutputConverterTests
         Assert.Equal("search", mapping.ToolName);
     }
 
-    [Fact]
-    public async Task ConvertUpdatesToEventsAsync_NativeMcpCallThenResult_EmitsSingleMcpCallAsync()
+    /// <summary>A native MCP call and its result stay paired even without a session mapping.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ConvertUpdatesToEventsAsync_NativeMcpCallThenResult_EmitsSingleMcpCallAsync(bool hasSession)
     {
         // Arrange
         var (stream, _) = CreateTestStream();
-        var stateBag = new AgentSessionStateBag();
+        var stateBag = hasSession ? new AgentSessionStateBag() : null;
         var updates = new[]
         {
             new AgentResponseUpdate
@@ -921,9 +938,22 @@ public class OutputConverterTests
             e => e.Item is OutputItemFunctionToolCall or OutputItemFunctionToolCallOutput);
 
         var replayMessages = InputConverter.ConvertOutputItemsToMessages([done], stateBag);
-        var replayedCall = Assert.IsType<McpServerToolCallContent>(
-            Assert.Single(replayMessages[0].Contents));
-        Assert.Equal("mcp_call_1", replayedCall.CallId);
+        string replayCallId = hasSession ? "mcp_call_1" : done.Id;
+        Assert.Collection(
+            replayMessages,
+            message =>
+            {
+                Assert.Equal(ChatRole.Assistant, message.Role);
+                var call = Assert.IsType<McpServerToolCallContent>(Assert.Single(message.Contents));
+                Assert.Equal(replayCallId, call.CallId);
+            },
+            message =>
+            {
+                Assert.Equal(ChatRole.Tool, message.Role);
+                var result = Assert.IsType<McpServerToolResultContent>(Assert.Single(message.Contents));
+                Assert.Equal(replayCallId, result.CallId);
+                Assert.Equal("sunny", Assert.IsType<MeaiTextContent>(Assert.Single(result.Outputs!)).Text);
+            });
     }
 
     [Fact]
@@ -1341,6 +1371,32 @@ public class OutputConverterTests
         var raw = output.Output.ToString();
         var inner = System.Text.Json.JsonSerializer.Deserialize<string>(raw);
         Assert.Equal("[{\"id\":1}]", inner);
+    }
+
+    /// <summary>An absent function result does not become the literal JSON value null on the wire.</summary>
+    [Theory]
+    [InlineData(false, "")]
+    [InlineData(true, "null")]
+    public async Task ConvertUpdatesToEventsAsync_NullFunctionResult_PreservesWirePayloadAsync(bool explicitJsonNull, string expected)
+    {
+        // Arrange
+        var (stream, _) = CreateTestStream();
+        using var jsonNull = System.Text.Json.JsonDocument.Parse("null");
+        var update = new AgentResponseUpdate
+        {
+            Contents = [new FunctionResultContent("call_inventory", explicitJsonNull ? jsonNull.RootElement : null)],
+        };
+
+        // Act
+        var events = await CollectAsync(stream, update);
+
+        // Assert
+        var output = Assert.IsType<OutputItemFunctionToolCallOutput>(Assert.Single(events.OfType<ResponseOutputItemDoneEvent>()).Item);
+        Assert.Equal(System.Text.Json.JsonSerializer.Serialize(expected), output.Output.ToString());
+        var message = Assert.Single(InputConverter.ConvertOutputItemsToMessages([output]));
+        var replayedResult = Assert.IsType<FunctionResultContent>(Assert.Single(message.Contents));
+        Assert.Equal("call_inventory", replayedResult.CallId);
+        Assert.Equal(expected, Assert.IsType<string>(replayedResult.Result));
     }
 
     // K-06e: Regression — the OutputItemFunctionToolCallOutput must have a populated Id
@@ -2679,7 +2735,9 @@ public class OutputConverterTests
             new FileCitationMessageAnnotation(FileId, 2, Filename),
             new ContainerFileCitationMessageAnnotation("container_123", FileId, 4, 9, Filename),
             new FilePathMessageAnnotation(FileId, 3),
-            new FileCitationMessageAnnotation(FileId, 7, Filename));
+            new FileCitationMessageAnnotation(FileId, 7, Filename),
+            new FilePathMessageAnnotation(FileId, 6),
+            new FilePathMessageAnnotation("file_456", 3));
 
         // Act
         var events = await CollectAsync(stream, text, firstReferences, repeatedReferences);
@@ -2690,12 +2748,55 @@ public class OutputConverterTests
             annotation => Assert.Equal(2L, Assert.IsType<FileCitationBody>(annotation).Index),
             annotation => Assert.Equal("container_123", Assert.IsType<ContainerFileCitationBody>(annotation).ContainerId),
             annotation => Assert.Equal(3L, Assert.IsType<FilePath>(annotation).Index),
-            annotation => Assert.Equal(7L, Assert.IsType<FileCitationBody>(annotation).Index));
+            annotation => Assert.Equal(7L, Assert.IsType<FileCitationBody>(annotation).Index),
+            annotation =>
+            {
+                var filePath = Assert.IsType<FilePath>(annotation);
+                Assert.Equal(FileId, filePath.FileId);
+                Assert.Equal(6L, filePath.Index);
+            },
+            annotation =>
+            {
+                var filePath = Assert.IsType<FilePath>(annotation);
+                Assert.Equal("file_456", filePath.FileId);
+                Assert.Equal(3L, filePath.Index);
+            });
 
         static AgentResponseUpdate References(params object[] rawAnnotations) => new()
         {
             MessageId = "msg_1",
             Contents = [new AIContent { Annotations = rawAnnotations.Select(raw => (AIAnnotation)new CitationAnnotation { RawRepresentation = raw }).ToList() }],
+        };
+    }
+
+    /// <summary>Container citations that differ in only one field must survive deduplication.</summary>
+    [Theory]
+    [InlineData("container_456", "file_123", 4, 9, "report.pdf")]
+    [InlineData("container_123", "file_456", 4, 9, "report.pdf")]
+    [InlineData("container_123", "file_123", 5, 9, "report.pdf")]
+    [InlineData("container_123", "file_123", 4, 10, "report.pdf")]
+    [InlineData("container_123", "file_123", 4, 9, "appendix.pdf")]
+    public async Task ConvertUpdatesToEventsAsync_KeepsDistinctContainerCitationsAsync(string containerId, string fileId, int start, int end, string filename)
+    {
+        // Arrange
+        var (stream, _) = CreateTestStream();
+        var text = new AgentResponseUpdate { MessageId = "msg_1", Contents = [new MeaiTextContent("See the attached reports.")] };
+        var first = Update("container_123", "file_123", 4, 9, "report.pdf");
+        var second = Update(containerId, fileId, start, end, filename);
+
+        // Act
+        var events = await CollectAsync(stream, text, first, second);
+
+        // Assert
+        var citations = events.OfType<ResponseOutputTextAnnotationAddedEvent>().Select(e => Assert.IsType<ContainerFileCitationBody>(e.Annotation));
+        Assert.Equal(
+            [("container_123", "file_123", 4L, 9L, "report.pdf"), (containerId, fileId, start, end, filename)],
+            citations.Select(c => (c.ContainerId, c.FileId, c.StartIndex, c.EndIndex, c.Filename)));
+
+        static AgentResponseUpdate Update(string container, string file, int firstIndex, int lastIndex, string name) => new()
+        {
+            MessageId = "msg_1",
+            Contents = [new AIContent { Annotations = [new CitationAnnotation { RawRepresentation = new ContainerFileCitationMessageAnnotation(container, file, firstIndex, lastIndex, name) }] }],
         };
     }
 

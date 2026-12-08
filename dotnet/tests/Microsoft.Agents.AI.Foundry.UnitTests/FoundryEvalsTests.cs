@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Azure.AI.Projects;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.AI.Evaluation;
 
 namespace Microsoft.Agents.AI.Foundry.UnitTests;
@@ -19,6 +20,113 @@ namespace Microsoft.Agents.AI.Foundry.UnitTests;
 /// </summary>
 public sealed class FoundryEvalsTests
 {
+    /// <summary>Tool-aware evaluations supply tool definitions and add a default tool criterion only when needed.</summary>
+    [Theory]
+    [InlineData(false, FoundryEvals.ToolCallAccuracy)]
+    [InlineData(true, FoundryEvals.ToolSelection)]
+    public async Task EvaluateAsync_SubmitsToolCriteriaAndDefinitionsAsync(bool specifyToolEvaluator, string expectedEvaluator)
+    {
+        // Arrange
+        using var service = new EvalService(
+            """{"id":"eval-1"}""", """{"id":"run-1"}""", """{"status":"completed"}""", """{"data":[]}""");
+        FoundryEvaluatorSpec[] criteria = [new GeneratedEvaluatorRef("policy-rubric", "3"), FoundryEvals.Relevance];
+        if (specifyToolEvaluator)
+        {
+            criteria = [.. criteria, FoundryEvals.ToolSelection];
+        }
+
+        var evaluator = new FoundryEvals(service.Client, "judge", criteria);
+        var lookup = AIFunctionFactory.Create((string city) => city, name: "lookup");
+        var item = new EvalItem("What is the forecast for Seattle?", "Cloudy.") { Tools = [lookup] };
+
+        // Act
+        await evaluator.EvaluateAsync([item]);
+
+        // Assert
+        var definitionBody = service.Requests[0].Body;
+        Assert.NotNull(definitionBody);
+        using var definition = JsonDocument.Parse(definitionBody);
+        Assert.Collection(definition.RootElement.GetProperty("testing_criteria").EnumerateArray(),
+            rubric =>
+            {
+                Assert.Equal("policy-rubric", rubric.GetProperty("name").GetString());
+                Assert.Equal("{{item.tool_definitions}}", rubric.GetProperty("data_mapping").GetProperty("tool_definitions").GetString());
+            },
+            relevance => Assert.Equal(FoundryEvals.Relevance, relevance.GetProperty("name").GetString()),
+            tool => Assert.Equal(expectedEvaluator, tool.GetProperty("name").GetString()));
+        var runBody = service.Requests[1].Body;
+        Assert.NotNull(runBody);
+        using var run = JsonDocument.Parse(runBody);
+        var row = Assert.Single(run.RootElement.GetProperty("data_source").GetProperty("source").GetProperty("content").EnumerateArray());
+        var toolDefinition = Assert.Single(row.GetProperty("item").GetProperty("tool_definitions").EnumerateArray());
+        Assert.Equal("lookup", toolDefinition.GetProperty("name").GetString());
+        Assert.Equal("string", toolDefinition.GetProperty("parameters").GetProperty("properties").GetProperty("city").GetProperty("type").GetString());
+    }
+
+    /// <summary>Partial provider output retains usable details without inventing token counts or text.</summary>
+    [Fact]
+    public async Task EvaluateAsync_PartialSampleFieldsPreserveAvailableDetailsAsync()
+    {
+        // Arrange
+        using var service = new EvalService(
+            """{"id":"eval-1"}""",
+            """{"id":"run-1"}""",
+            """{"status":"completed"}""",
+            """
+            {"data":[
+                {"id":"item-1","status":"failed","results":[{"name":null,"passed":false}],"sample":{
+                    "error":{"message":"Incomplete sample"},
+                    "usage":{"total_tokens":8},
+                    "input":[{"role":"system","content":"Instructions"},{"role":"user","content":null},{"role":"user","content":"Hello"}],
+                    "output":[{"role":"assistant","content":null},{"role":"assistant","content":"Hi"}]}},
+                {"results":[{"passed":false}],"sample":{"error":{"code":"unavailable"}}},
+                {"id":null,"status":null,"sample":{"error":{"code":"timeout"}}}
+            ]}
+            """);
+        var evaluator = new FoundryEvals(service.Client, "judge", FoundryEvals.Relevance);
+
+        // Act
+        var result = await evaluator.EvaluateAsync([new EvalItem("Hello", "Hi"), new EvalItem("Second", "Answer"), new EvalItem("Third", "Answer")]);
+
+        // Assert
+        Assert.NotNull(result.DetailedItems);
+        Assert.Collection(result.DetailedItems,
+            item =>
+            {
+                Assert.Null(item.ErrorCode);
+                Assert.Equal("Incomplete sample", item.ErrorMessage);
+                Assert.NotNull(item.TokenUsage);
+                var usage = Assert.Single(item.TokenUsage);
+                Assert.Equal("total_tokens", usage.Key);
+                Assert.Equal(8, usage.Value);
+                Assert.Equal("Hello", item.InputText?.Trim());
+                Assert.Equal("Hi", item.OutputText?.Trim());
+                var score = Assert.Single(item.Scores);
+                Assert.Equal("unknown", score.Name);
+                Assert.False(score.Passed);
+            },
+            item =>
+            {
+                Assert.Empty(item.ItemId);
+                Assert.Empty(item.Status);
+                Assert.Equal("unavailable", item.ErrorCode);
+                Assert.Null(item.ErrorMessage);
+                Assert.Null(item.TokenUsage);
+                Assert.Null(item.InputText);
+                Assert.Null(item.OutputText);
+                var score = Assert.Single(item.Scores);
+                Assert.Equal("unknown", score.Name);
+                Assert.False(score.Passed);
+            },
+            item =>
+            {
+                Assert.Empty(item.ItemId);
+                Assert.Empty(item.Status);
+                Assert.Equal("timeout", item.ErrorCode);
+                Assert.Empty(item.Scores);
+            });
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -543,6 +651,26 @@ public sealed class FoundryEvalsTests
     {
         var spec = (FoundryEvaluatorSpec)new GeneratedEvaluatorRef("r", "1");
         spec.EnsureValid(); // does not throw
+    }
+
+    /// <summary>Diagnostics distinguish an unpinned rubric from a pinned version, an empty spec, and a built-in.</summary>
+    [Fact]
+    public void FoundryEvaluatorSpec_DescribesEvaluatorKindAndVersion()
+    {
+        // Arrange
+        FoundryEvaluatorSpec builtin = "relevance";
+        FoundryEvaluatorSpec latest = new GeneratedEvaluatorRef("policy", Version: null);
+        FoundryEvaluatorSpec pinned = new GeneratedEvaluatorRef("policy", "3");
+        FoundryEvaluatorSpec sameVersion = new GeneratedEvaluatorRef("policy", "3");
+
+        // Act
+        string[] labels = [builtin.ToString(), latest.ToString(), pinned.ToString(), default(FoundryEvaluatorSpec).ToString()];
+
+        // Assert
+        Assert.Equal(["relevance", "GeneratedEvaluatorRef(policy@latest)", "GeneratedEvaluatorRef(policy@3)", "<empty>"], labels);
+        Assert.NotEqual(latest, pinned);
+        Assert.NotEqual((object)builtin, "relevance");
+        Assert.Equal(pinned, sameVersion);
     }
 
     [Fact]

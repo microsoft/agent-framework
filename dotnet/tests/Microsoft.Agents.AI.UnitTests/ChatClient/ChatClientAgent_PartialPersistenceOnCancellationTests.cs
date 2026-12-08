@@ -224,6 +224,30 @@ public class ChatClientAgent_PartialPersistenceOnCancellationTests
         Assert.Contains(approvalRequest, contents);
     }
 
+    /// <summary>A partial message without content still retains provider metadata needed to correlate the response.</summary>
+    [Fact]
+    public void CreatePartialResponseMessages_PreservesEmptyMessageWithProviderMetadata()
+    {
+        // Arrange
+        ChatResponseUpdate update = new()
+        {
+            MessageId = "pending-message",
+            Role = ChatRole.Assistant,
+            AdditionalProperties = new() { ["traceId"] = "run-41" },
+        };
+
+        // Act
+        var message = Assert.Single(ChatClientAgent.CreatePartialResponseMessages([update]));
+
+        // Assert
+        Assert.Equal("pending-message", message.MessageId);
+        Assert.Equal(ChatRole.Assistant, message.Role);
+        Assert.Empty(message.Contents);
+        Assert.NotNull(message.AdditionalProperties);
+        Assert.Equal("run-41", Assert.IsType<string>(message.AdditionalProperties["traceId"]));
+        Assert.True(IsMarkedAsPartial(message));
+    }
+
     [Fact]
     public async Task RunStreamingAsync_FlagEnabled_NonCallerCancellation_DoesNotPersistAsync()
     {

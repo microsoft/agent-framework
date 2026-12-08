@@ -23,6 +23,35 @@ namespace Microsoft.Agents.AI.Foundry.UnitTests;
 
 public class FoundryAIToolTests
 {
+    /// <summary>Azure AI Search accepts omitted options and preserves the indexes when options are supplied.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreateAzureAISearchTool_PreservesOptionalIndexConfiguration(bool configureIndex)
+    {
+        // Arrange
+        AzureAISearchToolOptions? options = configureIndex
+            ? new([new AzureAISearchToolIndex { IndexName = "product-catalog" }])
+            : null;
+
+        // Act
+        AITool tool = FoundryAITool.CreateAzureAISearchTool(options);
+        var providerTool = Assert.IsType<AzureAISearchTool>(tool.GetService(typeof(ResponseTool)));
+        using JsonDocument json = JsonDocument.Parse(ModelReaderWriter.Write(providerTool, ModelReaderWriterOptions.Json).ToString());
+
+        // Assert
+        Assert.Equal("azure_ai_search", json.RootElement.GetProperty("type").GetString());
+        var indexes = json.RootElement.GetProperty("azure_ai_search").GetProperty("indexes");
+        if (configureIndex)
+        {
+            Assert.Equal("product-catalog", Assert.Single(indexes.EnumerateArray()).GetProperty("index_name").GetString());
+        }
+        else
+        {
+            Assert.Empty(indexes.EnumerateArray());
+        }
+    }
+
     [Fact]
     public void CreateBrowserAutomationTool_ReturnsGaBrowserAutomationTool()
     {
