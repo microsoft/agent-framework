@@ -607,8 +607,11 @@ def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
 Raise `InvalidHostedRequest` for a client-visible parser error; its message is returned to the caller as a failed
 response (Responses) or HTTP 400 (Invocations). Any other exception raised by the parser, including `TypeError`
 and `ValueError`, is an internal failure with a generic message (HTTP 500 for Invocations). A parser that returns
-something other than `ParsedHostedAgentRequest` also fails the request with a public error. Native workflow hosts
-likewise return an `InvalidHostedRequest` message and replace other parser errors with a generic message, reject
+something other than `ParsedHostedAgentRequest` also fails the request with a public error. The Responses workflow
+host likewise returns an `InvalidHostedRequest` message and replaces other parser errors with a generic message. The
+Invocations workflow host returns the message of any `TypeError` or `ValueError` (including `InvalidHostedRequest`)
+as HTTP 400, and replaces other parser errors with a generic HTTP 500, so do not put sensitive details in those
+exception messages. Native workflow hosts also reject
 model options or client kwargs that override hosting, agent, or
 transport controls, and skip `parse_input` when recovering a background response, because the checkpoint already
 holds that turn's input; the workflow factory still runs and receives `is_recovery=True`. The agent host calls

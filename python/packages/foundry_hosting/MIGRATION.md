@@ -263,7 +263,9 @@ Invocations, extra body keys are likewise not run options. Do not replace `unsup
 Raise `InvalidHostedRequest` with a safe message for intentional client-visible parser errors.
 Other exceptions raised inside a parser, including `TypeError` and `ValueError`, are treated as internal failures
 and sanitized. Responses parser errors generally appear as `response.failed` after creation, not HTTP 400;
-Invocations uses HTTP 400 for `InvalidHostedRequest` and HTTP 500 for internal parser failures.
+Invocations uses HTTP 400 for `InvalidHostedRequest` and HTTP 500 for internal parser failures. Exception: the
+Invocations **workflow** host returns the message of any `TypeError` or `ValueError` from `parse_input` as HTTP 400,
+so keep those messages free of sensitive details.
 
 ## 4. Migrate Invocations requests and clients
 
