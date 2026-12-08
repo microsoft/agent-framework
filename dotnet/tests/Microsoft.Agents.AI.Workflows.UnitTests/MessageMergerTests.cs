@@ -297,6 +297,10 @@ public class MessageMergerTests
                 InputTokenCount = 2,
                 OutputTokenCount = 3,
                 TotalTokenCount = 5,
+                CachedInputTokenCount = 2,
+                ReasoningTokenCount = 1,
+                InputAudioTokenCount = 1,
+                InputTextTokenCount = 1,
                 AdditionalCounts = new() { ["cached"] = 7, ["reasoning"] = 11 },
             })])
         {
@@ -314,23 +318,35 @@ public class MessageMergerTests
                 InputTokenCount = 29,
                 OutputTokenCount = 7,
                 TotalTokenCount = 36,
+                CachedInputTokenCount = 6,
+                ReasoningTokenCount = 3,
+                OutputAudioTokenCount = 2,
+                InputTextTokenCount = 29,
+                OutputTextTokenCount = 5,
                 AdditionalCounts = new() { ["cached"] = 13, ["audio"] = 17 },
             })])
         {
             ResponseId = ResponseId2,
             MessageId = "message-2",
         });
+        AddTextMessage(merger, "response-unmetered", "unmetered executor output");
 
         // Act
         AgentResponse response = merger.ComputeMerged(ResponseId1);
 
         // Assert
         Assert.NotNull(response.Usage);
-        Assert.Equal(31, response.Usage!.InputTokenCount);
+        Assert.Equal(31, response.Usage.InputTokenCount);
         Assert.Equal(10, response.Usage.OutputTokenCount);
         Assert.Equal(41, response.Usage.TotalTokenCount);
+        Assert.Equal(8, response.Usage.CachedInputTokenCount);
+        Assert.Equal(4, response.Usage.ReasoningTokenCount);
+        Assert.Equal(1, response.Usage.InputAudioTokenCount);
+        Assert.Equal(2, response.Usage.OutputAudioTokenCount);
+        Assert.Equal(30, response.Usage.InputTextTokenCount);
+        Assert.Equal(5, response.Usage.OutputTextTokenCount);
         Assert.NotNull(response.Usage.AdditionalCounts);
-        Assert.Equal(20, response.Usage.AdditionalCounts!["cached"]);
+        Assert.Equal(20, response.Usage.AdditionalCounts["cached"]);
         Assert.Equal(11, response.Usage.AdditionalCounts["reasoning"]);
         Assert.Equal(17, response.Usage.AdditionalCounts["audio"]);
     }

@@ -325,6 +325,8 @@ public sealed class BasicStreamingTests : IAsyncDisposable
 [SuppressMessage("Performance", "CA1812:Avoid uninstantiated internal classes", Justification = "Instantiated via dependency injection")]
 internal sealed class FakeChatClientAgent : AIAgent
 {
+    public override string? Name => "FakeChatClientAgent";
+
     protected override string? IdCore => "fake-agent";
 
     public override string? Description => "A fake agent for testing";
@@ -391,6 +393,8 @@ internal sealed class FakeChatClientAgent : AIAgent
 [SuppressMessage("Performance", "CA1812:Avoid uninstantiated internal classes", Justification = "Instantiated via dependency injection")]
 internal sealed class FakeMultiMessageAgent : AIAgent
 {
+    public override string? Name => "FakeMultiMessageAgent";
+
     protected override string? IdCore => "fake-multi-message-agent";
 
     public override string? Description => "A fake agent that sends multiple messages for testing";

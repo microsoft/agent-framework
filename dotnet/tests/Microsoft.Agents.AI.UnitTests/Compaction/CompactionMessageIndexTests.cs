@@ -1060,16 +1060,38 @@ public class CompactionMessageIndexTests
         Assert.Equal(4, CompactionMessageIndex.ComputeByteCount(messages));
     }
 
-    [Fact]
-    public void ComputeByteCountFunctionResultContent()
+    /// <summary>A tool result retains its call ID in the history budget even without a payload.</summary>
+    [Theory]
+    [InlineData("Sunny, 72°F", 17)]
+    [InlineData(null, 5)]
+    public void ComputeByteCountFunctionResultContent(string? payload, int expectedBytes)
     {
+        // Arrange
         List<ChatMessage> messages =
         [
-            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("call1", "Sunny, 72°F")]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("call1", payload)]),
         ];
 
-        // "call1" = 5, "Sunny, 72°F" = 13 bytes (° is 2 bytes in UTF-8)
-        Assert.Equal(5 + System.Text.Encoding.UTF8.GetByteCount("Sunny, 72°F"), CompactionMessageIndex.ComputeByteCount(messages));
+        // Act
+        int bytes = CompactionMessageIndex.ComputeByteCount(messages);
+
+        // Assert
+        Assert.Equal(expectedBytes, bytes);
+    }
+
+    /// <summary>Null arguments contribute their keys but no value bytes to the history budget.</summary>
+    [Fact]
+    public void ComputeByteCountFunctionCallContentWithNullArgument()
+    {
+        // Arrange
+        ChatMessage message = new(ChatRole.Assistant,
+            [new FunctionCallContent("call1", "report", new Dictionary<string, object?> { ["filter"] = null })]);
+
+        // Act
+        int bytes = CompactionMessageIndex.ComputeByteCount([message]);
+
+        // Assert
+        Assert.Equal(17, bytes);
     }
 
     [Fact]
@@ -1339,6 +1361,34 @@ public class CompactionMessageIndexTests
         Assert.Single(index.Groups);
         Assert.Equal(CompactionGroupKind.ToolCall, index.Groups[0].Kind);
         Assert.Equal(3, index.Groups[0].MessageCount);
+    }
+
+    /// <summary>Reasoning on both sides of a tool call compacts with the call, but the final answer stays separate.</summary>
+    [Fact]
+    public void CreateReasoningAroundToolCallPreservesAnswerBoundary()
+    {
+        // Arrange
+        ChatMessage plan = new(ChatRole.Assistant, [new TextReasoningContent("Check the inventory")]);
+        ChatMessage call = new(ChatRole.Assistant, [new FunctionCallContent("lookup-1", "lookup_inventory")]);
+        ChatMessage result = new(ChatRole.Tool, [new FunctionResultContent("lookup-1", "In stock")]);
+        ChatMessage analysis = new(ChatRole.Assistant, [new TextReasoningContent("Item available")]);
+        ChatMessage answer = new(ChatRole.Assistant, "The notebook is in stock.");
+
+        // Act
+        CompactionMessageIndex index = CompactionMessageIndex.Create([plan, call, result, analysis, answer]);
+
+        // Assert
+        Assert.Collection(index.Groups,
+            group =>
+            {
+                Assert.Equal(CompactionGroupKind.ToolCall, group.Kind);
+                Assert.Equal([plan, call, result, analysis], group.Messages);
+            },
+            group =>
+            {
+                Assert.Equal(CompactionGroupKind.AssistantText, group.Kind);
+                Assert.Same(answer, Assert.Single(group.Messages));
+            });
     }
 
     [Fact]

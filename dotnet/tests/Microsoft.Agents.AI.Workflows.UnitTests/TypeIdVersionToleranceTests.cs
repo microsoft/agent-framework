@@ -99,6 +99,42 @@ public class TypeIdVersionToleranceTests
         Assert.True(id.IsMatchPolymorphic(typeof(Probe)));
     }
 
+    /// <summary>A checkpoint type does not match an unrelated inheritance chain or an unbound type parameter.</summary>
+    [Fact]
+    public void IsMatch_RejectsUnrelatedHierarchyAndUnboundTypeParameter()
+    {
+        // Arrange
+        TypeId id = new(typeof(Probe));
+        Type genericParameter = Assert.Single(typeof(List<>).GetGenericArguments());
+
+        // Act
+        bool matchesHierarchy = id.IsMatchPolymorphic(typeof(List<Probe>));
+        bool matchesParameter = id.IsMatch(genericParameter);
+
+        // Assert
+        Assert.False(matchesHierarchy);
+        Assert.False(matchesParameter);
+    }
+
+    /// <summary>An absent checkpoint assembly name must not authorize a match based on the type name alone.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    public void IsMatch_RejectsCheckpointIdentityWithoutAssemblyName(string assemblyName)
+    {
+        // Arrange
+        TypeId incomplete = new(assemblyName, ProbeTypeFullName);
+        TypeId live = new(typeof(Probe));
+
+        // Act
+        bool matchesRuntimeType = incomplete.IsMatch<Probe>();
+        bool equalsLiveIdentity = incomplete.Equals(live);
+
+        // Assert
+        Assert.False(matchesRuntimeType);
+        Assert.False(equalsLiveIdentity);
+    }
+
     [Fact]
     public void Test_Equals_IgnoresAssemblyVersion()
     {

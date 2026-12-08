@@ -21,7 +21,7 @@ Then navigate to: https://localhost:50516/devui
 
 ## Requirements
 
-- .NET 8.0 or later
+- .NET 10.0 or later
 - ASP.NET Core
 - Azure OpenAI credentials
 
@@ -36,7 +36,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddChatClient(chatClient);
 
 // Register your agents
-builder.AddAIAgent("my-agent", "You are a helpful assistant.");
+builder.AddChatClientAgent("my-agent", "You are a helpful assistant.");
 
 // Register services for OpenAI responses and conversations (also required for DevUI)
 builder.Services.AddOpenAIResponses();

@@ -3,7 +3,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -35,6 +34,7 @@ public class HandoffOrchestrationTests
         Assert.Throws<ArgumentNullException>("from", () => handoffs.WithHandoffs([null!], new DoubleEchoAgent("a2")));
         Assert.Throws<ArgumentNullException>("to", () => handoffs.WithHandoffs(new DoubleEchoAgent("a2"), null!));
         Assert.Throws<ArgumentNullException>("to", () => handoffs.WithHandoffs(new DoubleEchoAgent("a2"), [null!]));
+        Assert.Throws<ArgumentNullException>("agents", () => handoffs.AddParticipants([null!]));
 
         var noDescriptionAgent = new ChatClientAgent(new MockChatClient(delegate { return new(); }));
         Assert.Throws<ArgumentException>("to", () => handoffs.WithHandoff(agent, noDescriptionAgent));
@@ -63,26 +63,42 @@ public class HandoffOrchestrationTests
         }
     }
 
-    [Fact]
-    public void BuildHandoffs_DelegatingAIAgent_DoesNotThrow()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task Handoffs_UseDelegatedInstructionsAndHonorResponseEventOptionsAsync(bool explicitHandoff, bool emitUpdates)
     {
-        DoubleEchoAgent agent = new("agent");
-        HandoffWorkflowBuilder handoffs = AgentWorkflowBuilder.CreateHandoffBuilderWith(agent);
-        Assert.NotNull(handoffs);
-
-        ChatClientAgent instructionsOnlyAgent = new MockChatClient(delegate { return new(); }).AsAIAgent(instructions: "instructions");
+        // Arrange
+        const string TargetInstructions = "Answer questions about shipping";
+        const string HandoffInstructions = "Use a handoff tool when appropriate.";
+        var coordinator = new ChatClientAgent(new MockChatClient((_, options) =>
+        {
+            Assert.Equal(HandoffInstructions, options?.Instructions);
+            Assert.Equal(TargetInstructions, Assert.Single(options?.Tools ?? []).Description);
+            return new(new ChatMessage(ChatRole.Assistant, "Coordinator response"));
+        }), name: "coordinator");
+        ChatClientAgent instructionsOnlyAgent = new MockChatClient((_, _) => new()).AsAIAgent(instructions: TargetInstructions);
         LoggingAgent delegatingAgent = new(instructionsOnlyAgent, new NullLogger());
+        HandoffWorkflowBuilder builder = AgentWorkflowBuilder.CreateHandoffBuilderWith(coordinator)
+            .WithHandoffInstructions(HandoffInstructions)
+            .EmitAgentResponseEvents()
+            .EmitAgentResponseUpdateEvents(emitUpdates);
+        Workflow workflow = (explicitHandoff
+            ? builder.WithHandoffs(coordinator, [delegatingAgent])
+            : builder.AddParticipants(delegatingAgent)).Build();
 
-        handoffs.WithHandoff(agent, delegatingAgent);
+        // Act
+        await using StreamingRun run = await InProcessExecution.OpenStreamingAsync(workflow);
+        await run.TrySendMessageAsync(new List<ChatMessage> { new(ChatRole.User, "Hello") });
+        await run.TrySendMessageAsync(new TurnToken());
+        List<WorkflowEvent> events = await run.WatchStreamAsync(blockOnPendingRequest: false).ToListAsync();
 
-        // get the _targets field from the HandoffWorkflowBuilder (need to use the base type)
-        FieldInfo field = typeof(HandoffWorkflowBuilder).BaseType!.GetField("_targets", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        Dictionary<AIAgent, HashSet<HandoffTarget>>? targets = field.GetValue(handoffs) as Dictionary<AIAgent, HashSet<HandoffTarget>>;
-
-        Assert.NotNull(targets);
-
-        HandoffTarget target = targets[agent].Single();
-        Assert.Equal("instructions", target.Reason);
+        // Assert
+        Assert.Empty(events.OfType<WorkflowErrorEvent>());
+        Assert.Equal(emitUpdates, events.OfType<AgentResponseUpdateEvent>().Any());
+        AgentResponseEvent response = Assert.Single(events.OfType<AgentResponseEvent>());
+        Assert.Equal("Coordinator response", response.As<AgentResponse>()?.Text);
+        Assert.Contains(events.OfType<WorkflowOutputEvent>(), output => output.As<List<ChatMessage>>() is { Count: > 0 });
     }
 
     [Fact]
@@ -1671,8 +1687,10 @@ public class HandoffOrchestrationTests
         Assert.Contains(result, m => m.Role == ChatRole.User && m.Text == HandoffWorkflowBuilderDefaults.DefaultAutonomousContinuationPrompt);
     }
 
-    [Fact]
-    public async Task Handoffs_AutonomousMode_RespectsTurnLimitAsync()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Handoffs_AutonomousMode_RespectsTurnLimitAsync(bool perAgent)
     {
         // With a turn limit of N, the agent should be invoked initial+N times before the workflow ends
         // (when the agent never invokes a handoff).
@@ -1695,7 +1713,8 @@ public class HandoffOrchestrationTests
         var workflow =
             AgentWorkflowBuilder.CreateHandoffBuilderWith(agentA)
             .WithHandoff(agentA, agentB)
-            .WithAutonomousMode(turnLimit: TurnLimit)
+            .WithAutonomousMode(turnLimit: perAgent ? TurnLimit + 1 : TurnLimit,
+                agentTurnLimits: perAgent ? new Dictionary<AIAgent, int> { [agentA] = TurnLimit } : null)
             .Build();
 
         (_, List<ChatMessage>? result, _, _) = await RunWorkflowAsync(workflow, [new ChatMessage(ChatRole.User, "go")]);
@@ -1739,6 +1758,57 @@ public class HandoffOrchestrationTests
         Assert.Equal(3, callCount); // 1 initial + 2 autonomous continuations
         Assert.NotNull(result);
         Assert.Contains(result, m => m.Role == ChatRole.User && m.Text == CustomPrompt);
+    }
+
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 3)]
+    public async Task Handoffs_AutonomousMode_AppliesOverridesOnlyToEnabledParticipantsAsync(bool allAgentsEnabled, int specialistCalls)
+    {
+        // Arrange
+        const string CoordinatorPrompt = "Continue coordinating.";
+        const string DefaultPrompt = "Continue with the specialist task.";
+        int coordinatorCalls = 0;
+        int observedSpecialistCalls = 0;
+        var coordinator = new ChatClientAgent(new MockChatClient((messages, options) =>
+        {
+            coordinatorCalls++;
+            if (coordinatorCalls == 1)
+            {
+                return new(new ChatMessage(ChatRole.Assistant, "Preparing handoff"));
+            }
+
+            Assert.Equal(CoordinatorPrompt, messages.Last(m => m.Role == ChatRole.User).Text);
+            AITool tool = Assert.Single(options?.Tools ?? []);
+            return new(new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("transfer", tool.Name)]));
+        }), name: "coordinator");
+        var specialist = new ChatClientAgent(new MockChatClient((messages, _) =>
+        {
+            if (++observedSpecialistCalls > 1)
+            {
+                Assert.Equal(DefaultPrompt, messages.Last(m => m.Role == ChatRole.User).Text);
+            }
+
+            return new(new ChatMessage(ChatRole.Assistant, "Specialist response"));
+        }), name: "specialist");
+
+        Workflow workflow = AgentWorkflowBuilder.CreateHandoffBuilderWith(coordinator)
+            .WithHandoffs([coordinator], specialist, "Specialist handles the task")
+            .WithAutonomousMode(turnLimit: 2, continuationPrompt: DefaultPrompt,
+                agents: allAgentsEnabled ? [] : [coordinator],
+                agentContinuationPrompts: new Dictionary<AIAgent, string> { [coordinator] = CoordinatorPrompt })
+            .Build();
+
+        // Act
+        (_, List<ChatMessage>? result, _, _) = await RunWorkflowAsync(workflow, [new(ChatRole.User, "Start")]);
+
+        // Assert
+        Assert.Equal(2, coordinatorCalls);
+        Assert.Equal(specialistCalls, observedSpecialistCalls);
+        Assert.NotNull(result);
+        Assert.Equal("Specialist response", result[^1].Text);
+        Assert.Single(result, message => message.Role == ChatRole.User && message.Text == CoordinatorPrompt);
+        Assert.Equal(specialistCalls - 1, result.Count(message => message.Role == ChatRole.User && message.Text == DefaultPrompt));
     }
 
     #endregion Autonomous Mode Tests

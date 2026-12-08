@@ -175,8 +175,8 @@ class TestSecurityFeatureStage:
         ]
 
         for security_class in security_classes:
-            assert security_class.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-            assert security_class.__feature_id__ == ExperimentalFeature.FIDES.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            assert security_class.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            assert security_class.__feature_id__ == ExperimentalFeature.FIDES.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 class TestCombineLabels:
@@ -441,7 +441,7 @@ class TestLabelTrackingMiddleware:
             additional_properties={"source_integrity": "trusted"},
         )
 
-        args = trusted_function.args_schema(arg="test")  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = trusted_function.args_schema(arg="test")  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=trusted_function, arguments=args)
 
         async def next_fn():
@@ -522,7 +522,7 @@ class TestLabelTrackingMiddleware:
             },
         )
 
-        args = validate_function.args_schema(files=["main.bicep"])  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = validate_function.args_schema(files=["main.bicep"])  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=validate_function, arguments=args)
 
         async def next_fn():
@@ -786,7 +786,7 @@ class TestLabelTrackingMiddleware:
         )
 
         # Create argument that contains untrusted label
-        args = trusted_function.args_schema(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = trusted_function.args_schema(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             data={"content": "test", "security_label": {"integrity": "untrusted", "confidentiality": "public"}}
         )
 
@@ -829,7 +829,7 @@ class TestLabelTrackingMiddleware:
         # Pass the VariableReferenceContent as an argument
         context = FunctionInvocationContext(
             function=trusted_function,
-            arguments=trusted_function.args_schema(var_ref={"test": "value"}),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]  # Regular dict
+            arguments=trusted_function.args_schema(var_ref={"test": "value"}),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]  # Regular dict
         )
         # But also pass the actual VariableReferenceContent in kwargs
         context.kwargs = {"var_ref_obj": var_ref}
@@ -1218,7 +1218,7 @@ class TestPolicyEnforcementMiddleware:
             fn=mock_fn, name="allowed_function", description="Allowed function", args_schema=MockArgs
         )
 
-        args = allowed_function.args_schema(arg="test")  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = allowed_function.args_schema(arg="test")  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=allowed_function, arguments=args)
 
         # Set untrusted context label (policy enforcement uses context_label)
@@ -1679,7 +1679,7 @@ class TestPolicyEnforcementMiddleware:
         label_tracker = LabelTrackingFunctionMiddleware(auto_hide_untrusted=False)
         # Taint the context label so the policy enforcer sees UNTRUSTED
         label_tracker._context_label = ContentLabel(integrity=IntegrityLabel.UNTRUSTED)
-        label_tracker._initialized = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        label_tracker._initialized = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         policy = PolicyEnforcementFunctionMiddleware(approval_on_violation=True)
         pipeline = FunctionMiddlewarePipeline(label_tracker, policy)
@@ -1722,7 +1722,7 @@ class TestPolicyEnforcementMiddleware:
         """Drive one approval request -> approved replay so the tool executes once."""
         request_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(arg="test"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(arg="test"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         request_context.metadata["context_label"] = ContentLabel(integrity=IntegrityLabel.UNTRUSTED)
         request_context.metadata["call_id"] = call_id
@@ -1739,7 +1739,7 @@ class TestPolicyEnforcementMiddleware:
 
         replay_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(arg="test"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(arg="test"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         replay_context.metadata["context_label"] = ContentLabel(integrity=IntegrityLabel.UNTRUSTED)
         replay_context.metadata["call_id"] = call_id
@@ -1826,7 +1826,7 @@ class TestPolicyEnforcementMiddleware:
         # Act: replay that approval against a DIFFERENT function reusing the same call_id.
         hijack_context = FunctionInvocationContext(
             function=different_function,
-            arguments=different_function.args_schema(arg="test"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=different_function.args_schema(arg="test"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         hijack_context.metadata["context_label"] = ContentLabel(integrity=IntegrityLabel.UNTRUSTED)
         hijack_context.metadata["call_id"] = "call-shared"
@@ -2386,7 +2386,7 @@ class TestPolicyEnforcementMiddleware:
         function = _identity_destination(_principal_metadata("user-c")[_PRINCIPALS_KEY])
         request_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         request_context.metadata["context_label"] = ContentLabel(
             confidentiality=ConfidentialityLabel.USER_IDENTITY,
@@ -2406,7 +2406,7 @@ class TestPolicyEnforcementMiddleware:
 
         replay_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         replay_context.metadata["context_label"] = ContentLabel(
             confidentiality=ConfidentialityLabel.USER_IDENTITY,
@@ -2437,7 +2437,7 @@ class TestPolicyEnforcementMiddleware:
         )
         request_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         request_context.metadata["context_label"] = source_label
         request_context.metadata["call_id"] = "destination-principal-approval"
@@ -2455,7 +2455,7 @@ class TestPolicyEnforcementMiddleware:
 
         replay_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         replay_context.metadata["context_label"] = source_label
         replay_context.metadata["call_id"] = "destination-principal-approval"
@@ -2486,7 +2486,7 @@ class TestPolicyEnforcementMiddleware:
         function = _identity_destination(destination_principals)
         context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         context.metadata["context_label"] = ContentLabel(
             confidentiality=ConfidentialityLabel.USER_IDENTITY,
@@ -2582,7 +2582,7 @@ class TestPolicyEnforcementMiddleware:
         )
         context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         context.metadata["context_label"] = ContentLabel(
             confidentiality=ConfidentialityLabel.USER_IDENTITY,
@@ -2609,7 +2609,7 @@ class TestPolicyEnforcementMiddleware:
         function = _identity_destination(_principal_metadata("user-c")[_PRINCIPALS_KEY])
         request_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         request_context.metadata.update({
             "context_label": ContentLabel(),
@@ -2631,7 +2631,7 @@ class TestPolicyEnforcementMiddleware:
 
         replay_context = FunctionInvocationContext(
             function=function,
-            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            arguments=function.args_schema(value="value"),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         )
         replay_context.metadata.update({
             "context_label": ContentLabel(),
@@ -2727,7 +2727,7 @@ class TestAutomaticHiding:
             additional_properties={"source_integrity": "trusted"},
         )
 
-        args = trusted_function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = trusted_function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=trusted_function, arguments=args)
 
         async def next_fn():
@@ -3114,9 +3114,9 @@ class TestSecureAgentConfig:
         label_tracker = middleware[0]
         policy_enforcer = middleware[1]
 
-        assert label_tracker.auto_hide_untrusted is True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert "fetch_data" in policy_enforcer.allow_untrusted_tools  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert "search" in policy_enforcer.allow_untrusted_tools  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert label_tracker.auto_hide_untrusted is True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert "fetch_data" in policy_enforcer.allow_untrusted_tools  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert "search" in policy_enforcer.allow_untrusted_tools  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     @pytest.mark.parametrize("invalid_max", [float("nan"), 1.0, True, False, 0, "1"])
     def test_max_pending_approvals_requires_positive_int(self, invalid_max: Any) -> None:
@@ -5825,7 +5825,7 @@ class TestContextLabelTracking:
             current_context.result = [Content.from_text("result")]  # type: ignore[attr-defined, union-attr]  # ty: ignore[invalid-assignment]
 
         # First call: trusted function (TRUSTED)
-        context1 = FunctionInvocationContext(function=trusted_function, arguments=trusted_function.args_schema())  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        context1 = FunctionInvocationContext(function=trusted_function, arguments=trusted_function.args_schema())  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         current_context = context1
 
         await middleware.process(context1, next_fn)
@@ -5834,7 +5834,7 @@ class TestContextLabelTracking:
         assert middleware.get_context_label().integrity == IntegrityLabel.TRUSTED
 
         # Second call: untrusted function (UNTRUSTED)
-        context2 = FunctionInvocationContext(function=untrusted_function, arguments=untrusted_function.args_schema())  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        context2 = FunctionInvocationContext(function=untrusted_function, arguments=untrusted_function.args_schema())  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         current_context = context2
 
         await middleware.process(context2, next_fn)
@@ -5843,7 +5843,7 @@ class TestContextLabelTracking:
         assert middleware.get_context_label().integrity == IntegrityLabel.UNTRUSTED
 
         # Third call: trusted function again
-        context3 = FunctionInvocationContext(function=trusted_function, arguments=trusted_function.args_schema())  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        context3 = FunctionInvocationContext(function=trusted_function, arguments=trusted_function.args_schema())  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         current_context = context3
 
         await middleware.process(context3, next_fn)
@@ -5920,7 +5920,7 @@ class TestPolicyEnforcementWithContextLabel:
             args_schema=MockArgs,
         )
 
-        args = allowed_function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = allowed_function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=allowed_function, arguments=args)
 
         context.metadata["context_label"] = label_middleware.get_context_label()
@@ -6367,8 +6367,8 @@ class TestQuarantinedLLM:
         from agent_framework.security import get_security_tools
 
         q_llm = next(tool for tool in get_security_tools() if tool.name == "quarantined_llm")
-        assert q_llm.additional_properties.get("source_integrity") == "untrusted"  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert q_llm.additional_properties.get("accepts_untrusted") is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert q_llm.additional_properties.get("source_integrity") == "untrusted"  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+        assert q_llm.additional_properties.get("accepts_untrusted") is True  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 class TestQuarantineClient:
@@ -7078,7 +7078,7 @@ class TestPerItemEmbeddedLabels:
             # No source_integrity = defaults to UNTRUSTED
         )
 
-        args = untrusted_function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = untrusted_function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=untrusted_function, arguments=args)
 
         async def next_fn():
@@ -7103,7 +7103,7 @@ class TestPerItemEmbeddedLabels:
 
         # The call/result label should be UNTRUSTED
         label = context.metadata.get("result_label")
-        assert label.integrity == IntegrityLabel.UNTRUSTED  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert label.integrity == IntegrityLabel.UNTRUSTED  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     @pytest.mark.asyncio
     async def test_nested_json_in_content_item(self, middleware, mock_function):
@@ -7161,8 +7161,8 @@ class TestPerItemEmbeddedLabels:
         # Combined label should be UNTRUSTED (most restrictive integrity)
         # and PRIVATE (most restrictive confidentiality)
         label = context.metadata.get("result_label")
-        assert label.integrity == IntegrityLabel.UNTRUSTED  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert label.confidentiality == ConfidentialityLabel.PRIVATE  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert label.integrity == IntegrityLabel.UNTRUSTED  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+        assert label.confidentiality == ConfidentialityLabel.PRIVATE  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     @pytest.mark.asyncio
     async def test_hidden_items_stored_in_variable_store(self, middleware, mock_function):
@@ -7390,7 +7390,7 @@ class TestTieredLabelPropagation:
         )
 
         # Input has an untrusted label embedded in the argument
-        args = function.args_schema(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = function.args_schema(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             data={"content": "test", "security_label": {"integrity": "untrusted", "confidentiality": "public"}}
         )
         context = FunctionInvocationContext(function=function, arguments=args)
@@ -7510,7 +7510,7 @@ class TestTieredLabelPropagation:
             additional_properties={"source_integrity": "trusted"},
         )
 
-        args = function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=function, arguments=args)
 
         async def next_fn():
@@ -7550,7 +7550,7 @@ class TestTieredLabelPropagation:
         )
 
         # Input has an untrusted label
-        args = function.args_schema(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = function.args_schema(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             data={"content": "test", "security_label": {"integrity": "untrusted", "confidentiality": "public"}}
         )
         context = FunctionInvocationContext(function=function, arguments=args)
@@ -7591,7 +7591,7 @@ class TestTieredLabelPropagation:
             args_schema=Args,
         )
 
-        args = function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=function, arguments=args)
 
         async def next_fn():
@@ -7768,7 +7768,7 @@ class TestMaxAllowedConfidentiality:
             },
         )
 
-        args = function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        args = function.args_schema()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         context = FunctionInvocationContext(function=function, arguments=args)
 
         context.metadata["context_label"] = label_middleware.get_context_label()
@@ -8260,7 +8260,7 @@ def _make_connected_mcp_tool_for_ifc(
             "confidentiality": confidentiality.value,
         },
     )
-    mcp_tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    mcp_tool = MCPTool(name="helper")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     mcp_tool.is_connected = True
     mock_session = AsyncMock()
     mcp_tool.session = mock_session

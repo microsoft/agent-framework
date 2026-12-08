@@ -40,6 +40,7 @@ authentication, status codes, response construction, and background work.
 ```python
 from agent_framework_hosting import AgentState
 from agent_framework_hosting_responses import (
+    DEFAULT_RESPONSES_OPTIONS,
     create_response_id,
     responses_from_run,
     responses_session_id,
@@ -51,21 +52,20 @@ from fastapi.responses import JSONResponse
 app = FastAPI()
 state = AgentState(agent)
 
-# Request options are caller-controlled; pass through only the ones this route honors.
-ALLOWED_REQUEST_OPTIONS = frozenset({"max_tokens", "reasoning"})
+# Request options are caller-controlled; forward only the ones this route honors.
+ALLOWED_REQUEST_OPTIONS = DEFAULT_RESPONSES_OPTIONS | {"reasoning"}
 
 
 @app.post("/responses")
 async def responses(body: dict = Body(...)) -> JSONResponse:
-    run = responses_to_run(body)
+    run = responses_to_run(body, allowed_options=ALLOWED_REQUEST_OPTIONS)
     session_id, is_conversation_id = responses_session_id(body)
     response_id = create_response_id()
     session = await state.get_or_create_session(session_id or response_id)
-    options = {key: value for key, value in run["options"].items() if key in ALLOWED_REQUEST_OPTIONS}
     result = await (await state.get_target()).run(
         run["messages"],
         session=session,
-        options=options,
+        options=run["options"],
     )
     if is_conversation_id:
         # The app must serialize writers that advance this stable id.
@@ -75,6 +75,30 @@ async def responses(body: dict = Body(...)) -> JSONResponse:
     conversation_id = session_id if is_conversation_id else None
     return JSONResponse(responses_from_run(result, response_id=response_id, conversation_id=conversation_id))
 ```
+
+### Request options
+
+Every option in a Responses request body comes from the caller. A caller that
+can set `model`, `tools`, `instructions`, or `store` can change the model, the
+tools, the system prompt, or what the service stores. `responses_to_run` forwards
+only the options in `allowed_options`, by their Agent Framework names
+(`max_output_tokens` becomes `max_tokens`, and `parallel_tool_calls` becomes
+`allow_multiple_tool_calls`).
+
+When you do not pass `allowed_options`, the function uses
+`DEFAULT_RESPONSES_OPTIONS`: `temperature`, `top_p`, `max_tokens`, `stop`, and
+`seed`. In that case it emits one `UserWarning` per process for each known
+option it drops, so you notice the new default. It does not warn for `model`,
+which OpenAI clients always send. Pass your own set, such as
+`DEFAULT_RESPONSES_OPTIONS | {"reasoning"}`, to choose the options; dropped
+options then log only at debug level. Pass `ALL_RESPONSES_OPTIONS` to forward
+every option when the caller is trusted.
+
+The allow-list covers request options only. Message roles inside `input` also
+come from the caller: a request can include `system`, `developer`, or
+`assistant` items, and `responses_to_run` keeps them. If your route must not
+accept caller-supplied system prompts or history, filter `run["messages"]` by
+role before the run.
 
 `previous_response_id` identifies an immutable continuation snapshot: multiple
 requests may branch from it and store their results under distinct new response

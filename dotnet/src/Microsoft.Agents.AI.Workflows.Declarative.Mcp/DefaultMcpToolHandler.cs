@@ -68,7 +68,7 @@ public sealed class DefaultMcpToolHandler : IMcpToolHandler
     {
         get;
         init => field = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
-    } = 4 * 1024 * 1024;
+    } = McpResponseLimitHandler.DefaultMaxResponseBodyBytes;
 
     /// <summary>
     /// Gets or initializes the maximum decoded size of an individual SSE event, including its framing, in bytes.
@@ -81,7 +81,7 @@ public sealed class DefaultMcpToolHandler : IMcpToolHandler
     {
         get;
         init => field = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
-    } = 4 * 1024 * 1024;
+    } = McpResponseLimitHandler.DefaultMaxSseEventBytes;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DefaultMcpToolHandler"/> class with allowed hosts
@@ -394,22 +394,7 @@ public sealed class DefaultMcpToolHandler : IMcpToolHandler
 
             foreach (Tool tool in tools)
             {
-                writer.WriteStartObject();
-                writer.WriteString("name", tool.Name);
-                writer.WriteString("description", tool.Description);
-                writer.WritePropertyName("inputSchema");
-                tool.InputSchema.WriteTo(writer);
-                writer.WritePropertyName("outputSchema");
-                if (tool.OutputSchema is JsonElement outputSchema)
-                {
-                    outputSchema.WriteTo(writer);
-                }
-                else
-                {
-                    writer.WriteNullValue();
-                }
-
-                writer.WriteEndObject();
+                JsonSerializer.Serialize(writer, tool, McpJsonUtilities.DefaultOptions.GetTypeInfo<Tool>());
             }
 
             writer.WriteEndArray();

@@ -85,6 +85,28 @@ public class DynamicRequestPortTests
         Assert.Equal(13, context.Executor.ReceivedResponses[portId].First());
     }
 
+    /// <summary>A wrong payload type is rejected with a port diagnostic, leaving the request usable.</summary>
+    [Fact]
+    public async Task DynamicRequestPortRejectsWrongPayloadTypesAsync()
+    {
+        // Arrange
+        RequestPortTestContext context = await RequestPortTestContext.CreateAsync("Enter a quantity");
+        ExternalRequest request = context.Request;
+        RequestPort port = context.PortBinding.Port;
+
+        // Act
+        var invalidRequest = Assert.Throws<InvalidOperationException>(() => ExternalRequest.Create(port, 7));
+        var invalidResponse = Assert.Throws<InvalidOperationException>(() => request.CreateResponse("seven"));
+        await context.InvokeExecutorWithResponseAsync(request.CreateResponse(7));
+
+        // Assert
+        Assert.Contains(port.Id, invalidRequest.Message, StringComparison.Ordinal);
+        Assert.Contains("request type String", invalidRequest.Message, StringComparison.Ordinal);
+        Assert.Contains(port.Id, invalidResponse.Message, StringComparison.Ordinal);
+        Assert.Contains("expected response type System.Int32", invalidResponse.Message, StringComparison.Ordinal);
+        Assert.Equal(7, Assert.Single(context.Executor.ReceivedResponses[port.Id]));
+    }
+
     [Fact]
     public async Task Test_DynamicRequestPort_ThrowsOnWrongPortAsync()
     {

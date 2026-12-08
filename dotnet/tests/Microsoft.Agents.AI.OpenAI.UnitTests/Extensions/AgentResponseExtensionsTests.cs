@@ -1,7 +1,11 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.ClientModel.Primitives;
+using System.Text.Json;
+using Microsoft.Extensions.AI;
 using OpenAI.Chat;
+using OpenAI.Responses;
 using ChatMessage = Microsoft.Extensions.AI.ChatMessage;
 using ChatRole = Microsoft.Extensions.AI.ChatRole;
 using TextContent = Microsoft.Extensions.AI.TextContent;
@@ -60,15 +64,26 @@ public sealed class AgentResponseExtensionsTests
         // Arrange
         const string ResponseText = "This is a test response.";
         var responseMessage = new ChatMessage(ChatRole.Assistant, [new TextContent(ResponseText)]);
-        var agentResponse = new AgentResponse([responseMessage]);
+        var agentResponse = new AgentResponse([responseMessage])
+        {
+            RawRepresentation = new object(),
+            ResponseId = "chatcmpl_fallback",
+            CreatedAt = DateTimeOffset.FromUnixTimeSeconds(1700000000),
+            FinishReason = Microsoft.Extensions.AI.ChatFinishReason.Length,
+            Usage = new UsageDetails { InputTokenCount = 7, OutputTokenCount = 3, TotalTokenCount = 10 }
+        };
 
         // Act
         ChatCompletion result = agentResponse.AsOpenAIChatCompletion();
 
         // Assert
-        Assert.NotNull(result);
-        Assert.Single(result.Content);
-        Assert.Equal(ResponseText, result.Content[0].Text);
+        Assert.Equal("chatcmpl_fallback", result.Id);
+        Assert.Equal(agentResponse.CreatedAt, result.CreatedAt);
+        Assert.Equal(global::OpenAI.Chat.ChatFinishReason.Length, result.FinishReason);
+        Assert.Equal(ResponseText, Assert.Single(result.Content).Text);
+        Assert.Equal(7, result.Usage.InputTokenCount);
+        Assert.Equal(3, result.Usage.OutputTokenCount);
+        Assert.Equal(10, result.Usage.TotalTokenCount);
     }
 
     /// <summary>
@@ -96,13 +111,48 @@ public sealed class AgentResponseExtensionsTests
         // Arrange
         const string ResponseText = "This is a test response.";
         var responseMessage = new ChatMessage(ChatRole.Assistant, [new TextContent(ResponseText)]);
-        var agentResponse = new AgentResponse([responseMessage]);
+        var agentResponse = new AgentResponse([responseMessage])
+        {
+            RawRepresentation = ModelReaderWriterHelper.CreateChatCompletion("chatcmpl_unrelated", "Unrelated text"),
+            ResponseId = "resp_fallback"
+        };
 
         // Act
         var result = agentResponse.AsOpenAIResponse();
 
         // Assert
-        Assert.NotNull(result);
+        using var wire = JsonDocument.Parse(ModelReaderWriter.Write(result).ToMemory());
+        Assert.Equal("resp_fallback", wire.RootElement.GetProperty("id").GetString());
+        var message = Assert.Single(wire.RootElement.GetProperty("output").EnumerateArray());
+        Assert.Equal("assistant", message.GetProperty("role").GetString());
+        var content = Assert.Single(message.GetProperty("content").EnumerateArray());
+        Assert.Equal(ResponseText, content.GetProperty("text").GetString());
+    }
+
+    /// <summary>
+    /// Verify that the native Responses model is preferred to an agent projection.
+    /// </summary>
+    [Fact]
+    public void AsOpenAIResponse_WithResponseResultRawRepresentation_ReturnsOriginalInstance()
+    {
+        // Arrange
+        const string Json = """
+            {"id":"resp_native","object":"response","created_at":1700000000,"model":"test-model",
+             "status":"completed","output":[{"type":"message","id":"msg_native","role":"assistant",
+             "status":"completed","content":[{"type":"output_text","text":"Native text","annotations":[]}]}]}
+            """;
+        var native = ModelReaderWriter.Read<ResponseResult>(BinaryData.FromString(Json));
+        Assert.NotNull(native);
+        var response = new AgentResponse(new ChatMessage(ChatRole.Assistant, "Projected text"))
+        {
+            RawRepresentation = native
+        };
+
+        // Act
+        var converted = response.AsOpenAIResponse();
+
+        // Assert
+        Assert.Same(native, converted);
     }
 }
 
@@ -137,6 +187,6 @@ internal static class ModelReaderWriterHelper
         }
         """;
 
-        return System.ClientModel.Primitives.ModelReaderWriter.Read<ChatCompletion>(BinaryData.FromString(json))!;
+        return ModelReaderWriter.Read<ChatCompletion>(BinaryData.FromString(json))!;
     }
 }

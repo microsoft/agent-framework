@@ -60,10 +60,10 @@ public sealed class ObservabilityTests : IDisposable
     {
         // Create the executors
         Func<string, string> uppercaseFunc = s => s.ToUpperInvariant();
-        var uppercase = uppercaseFunc.BindAsExecutor("UppercaseExecutor");
+        var uppercase = uppercaseFunc.BindAsExecutor("UppercaseExecutor", threadsafe: true);
 
         Func<string, string> reverseFunc = s => new string(s.Reverse().ToArray());
-        var reverse = reverseFunc.BindAsExecutor("ReverseTextExecutor");
+        var reverse = reverseFunc.BindAsExecutor("ReverseTextExecutor", threadsafe: true);
 
         // Build the workflow by connecting executors sequentially
         WorkflowBuilder builder = new(uppercase);
@@ -373,6 +373,26 @@ public sealed class ObservabilityTests : IDisposable
         var tags = capturedActivities[0].Tags.ToDictionary(t => t.Key, t => t.Value);
         Assert.Contains(Tags.WorkflowId, tags);
         Assert.Contains(Tags.WorkflowDefinition, tags);
+    }
+
+    /// <summary>A build span carries the configured workflow description for diagnostics.</summary>
+    [Fact]
+    public void WorkflowBuildActivity_ReportsConfiguredDescription()
+    {
+        // Arrange
+        const string Description = "Prepares an inventory summary.";
+        using var root = new Activity("WorkflowBuildDescriptionTest").Start();
+        Func<string, string> echo = text => text;
+        var start = echo.BindAsExecutor("inventory");
+        var builder = new WorkflowBuilder(start).WithDescription(Description).WithOpenTelemetry();
+
+        // Act
+        _ = builder.Build();
+
+        // Assert
+        var build = Assert.Single(this._capturedActivities, activity => activity.RootId == root.RootId &&
+            activity.OperationName == ActivityNames.WorkflowBuild);
+        Assert.Equal(Description, build.GetTagItem(Tags.WorkflowDescription));
     }
 
     [Fact]

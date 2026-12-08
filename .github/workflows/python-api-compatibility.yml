@@ -1,9 +1,9 @@
 name: Python - API Compatibility
 
 on:
-  pull_request_target:
+  pull_request:
     branches: ["main"]
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
     paths:
       - "python/**"
       - ".github/scripts/check_python_api_compatibility.py"
@@ -30,8 +30,19 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      # GITHUB_TOKEN label changes do not emit a labeled workflow event.
+      - name: Determine breaking-change acknowledgement
+        id: breaking_change
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { hasBracketPrefix } = require('./.github/scripts/title_prefix.js');
+            const pr = context.payload.pull_request;
+            const labeled = pr.labels.some((label) => label.name.toLowerCase() === 'breaking change');
+            core.setOutput('acknowledged', String(labeled || hasBracketPrefix(pr.title, '[BREAKING]')));
+
       - name: Set up uv
-        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
           version-file: "python/pyproject.toml"
@@ -40,8 +51,12 @@ jobs:
       - name: Compare public API with the PR base
         working-directory: ${{ runner.temp }}
         env:
-          BREAKING_CHANGE_ACKNOWLEDGED: ${{ contains(github.event.pull_request.labels.*.name, 'breaking change') }}
+          BREAKING_CHANGE_ACKNOWLEDGED: ${{ steps.breaking_change.outputs.acknowledged }}
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # The repository can be private, so git needs the read-only token to read PR refs.
+          GIT_READ_TOKEN: ${{ github.token }}
+          # The API check needs no LFS assets, so git archive keeps the pointer files.
+          GIT_LFS_SKIP_SMUDGE: "1"
           PR_NUMBER: ${{ github.event.pull_request.number }}
           UV_NO_CONFIG: "1"
         shell: bash
@@ -57,8 +72,15 @@ jobs:
             exit 0
           }
 
+          git_auth=(
+            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(
+              printf 'x-access-token:%s' "$GIT_READ_TOKEN" | base64 -w0
+            )"
+          )
+          unset GIT_READ_TOKEN
+
           set +e
-          git ls-remote \
+          git "${git_auth[@]}" ls-remote \
             --exit-code \
             --refs \
             "https://github.com/$GITHUB_REPOSITORY.git" \
@@ -73,12 +95,14 @@ jobs:
             exit "$ref_status"
           fi
 
-          git -C "$GITHUB_WORKSPACE" fetch \
+          git "${git_auth[@]}" -C "$GITHUB_WORKSPACE" fetch \
             --no-tags \
             --no-recurse-submodules \
             --depth=2 \
             "https://github.com/$GITHUB_REPOSITORY.git" \
             "refs/pull/$PR_NUMBER/merge"
+
+          unset git_auth
 
           MERGE_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse --verify 'FETCH_HEAD^{commit}')"
           BASE_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse "$MERGE_SHA^1")"
@@ -146,7 +170,10 @@ jobs:
             args+=(--acknowledge-breaking-changes)
           fi
 
-          uv --no-config run \
+          env -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL -u UV_EXTRA_INDEX_URL -u UV_FIND_LINKS \
+            uv --no-config run \
             --no-project \
+            --default-index https://pypi.org/simple \
+            --exclude-newer "7 days" \
             --with "$griffe_requirement" \
             python "$RUNNER_TEMP/check_python_api_compatibility.py" "${args[@]}"

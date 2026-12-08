@@ -154,7 +154,9 @@ public class TestRunContext : IRunnerContext
     public bool IsCheckpointingEnabled => false;
     public bool ConcurrentRunsEnabled => false;
 
-    WorkflowTelemetryContext IRunnerContext.TelemetryContext => WorkflowTelemetryContext.Disabled;
+    internal WorkflowTelemetryContext TelemetryContext { get; init; } = WorkflowTelemetryContext.Disabled;
+
+    WorkflowTelemetryContext IRunnerContext.TelemetryContext => this.TelemetryContext;
 
     ValueTask<Executor> IRunnerContext.EnsureExecutorAsync(string executorId, IStepTracer? tracer, CancellationToken cancellationToken) =>
         new(this.Executors[executorId]);

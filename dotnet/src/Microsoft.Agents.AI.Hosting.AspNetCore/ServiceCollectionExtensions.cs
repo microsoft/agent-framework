@@ -13,7 +13,7 @@ namespace Microsoft.Agents.AI.Hosting;
 public static class ServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers an <see cref="AgentIsolationKeyProvider"/> that uses claims from the current user's identity
+    /// Registers an <see cref="IsolationKeyProvider"/> that uses claims from the current user's identity
     /// to generate isolation keys for agent-owned resources.
     /// </summary>
     /// <param name="services">The <see cref="IServiceCollection"/> to add services to.</param>
@@ -59,7 +59,7 @@ public static class ServiceCollectionExtensions
         ClaimsIdentityAgentIsolationKeyProviderOptions? options = null)
     {
         options ??= new();
-        ServiceDescriptor descriptor = new(typeof(AgentIsolationKeyProvider), CreateIsolationKeyProvider, ServiceLifetime.Singleton);
+        ServiceDescriptor descriptor = new(typeof(IsolationKeyProvider), CreateIsolationKeyProvider, ServiceLifetime.Singleton);
         services.Add(descriptor);
 
         return services;

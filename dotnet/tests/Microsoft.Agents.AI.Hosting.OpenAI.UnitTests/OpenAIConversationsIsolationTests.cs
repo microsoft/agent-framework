@@ -25,7 +25,7 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI.UnitTests;
 
 /// <summary>
 /// Verifies that conversations and the agent conversation index are partitioned by the calling principal
-/// when an <see cref="AgentIsolationKeyProvider"/> is registered, so that one caller cannot enumerate,
+/// when an <see cref="IsolationKeyProvider"/> is registered, so that one caller cannot enumerate,
 /// read, modify, or delete another caller's data.
 /// </summary>
 public sealed class OpenAIConversationsIsolationTests : IAsyncDisposable
@@ -497,7 +497,7 @@ public sealed class OpenAIConversationsIsolationTests : IAsyncDisposable
         }
     }
 
-    private sealed class StaticAgentIsolationKeyProvider : AgentIsolationKeyProvider
+    private sealed class StaticAgentIsolationKeyProvider : IsolationKeyProvider
     {
         private readonly string _key;
 

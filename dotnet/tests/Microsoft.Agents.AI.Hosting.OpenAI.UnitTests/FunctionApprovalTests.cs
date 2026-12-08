@@ -323,7 +323,7 @@ public sealed class FunctionApprovalTests : ConformanceTestBase
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         builder.AddAIAgent(AgentName, (_, _) => agent)
-            .WithInMemorySessionStore(withIsolation: false);
+            .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
         builder.AddOpenAIResponses();
 
         await using WebApplication app = builder.Build();
@@ -436,7 +436,7 @@ public sealed class FunctionApprovalTests : ConformanceTestBase
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         builder.AddAIAgent(AgentName, (_, _) => agent)
-            .WithInMemorySessionStore(withIsolation: false);
+            .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
         builder.AddOpenAIResponses();
 
         await using WebApplication app = builder.Build();
@@ -565,7 +565,7 @@ public sealed class FunctionApprovalTests : ConformanceTestBase
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         builder.AddAIAgent(AgentName, (_, _) => agent)
-            .WithInMemorySessionStore(withIsolation: false);
+            .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
         builder.AddOpenAIResponses();
         builder.AddOpenAIConversations();
 

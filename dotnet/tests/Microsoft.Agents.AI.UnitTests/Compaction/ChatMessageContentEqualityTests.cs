@@ -298,6 +298,18 @@ public class ChatMessageContentEqualityTests
         Assert.False(a.ContentEquals(b));
     }
 
+    /// <summary>Error messages with different provider details are not interchangeable during compaction.</summary>
+    [Fact]
+    public void DifferentErrorDetailsReturnsFalse()
+    {
+        // Arrange
+        ChatMessage a = new(ChatRole.Assistant, [new ErrorContent("unavailable") { Details = "Inventory" }]);
+        ChatMessage b = new(ChatRole.Assistant, [new ErrorContent("unavailable") { Details = "Shipping" }]);
+
+        // Act & Assert
+        Assert.False(a.ContentEquals(b));
+    }
+
     #endregion
 
     #region FunctionCallContent
@@ -362,6 +374,18 @@ public class ChatMessageContentEqualityTests
         ChatMessage a = new(ChatRole.Assistant, [new FunctionCallContent("call-1", "fn") { Arguments = new Dictionary<string, object?> { ["x"] = "1" } }]);
         ChatMessage b = new(ChatRole.Assistant, [new FunctionCallContent("call-1", "fn") { Arguments = new Dictionary<string, object?> { ["x"] = "1", ["y"] = "2" } }]);
 
+        Assert.False(a.ContentEquals(b));
+    }
+
+    /// <summary>Equal argument counts and values do not hide different argument names.</summary>
+    [Fact]
+    public void DifferentArgumentNamesReturnFalse()
+    {
+        // Arrange
+        ChatMessage a = new(ChatRole.Assistant, [new FunctionCallContent("call-1", "search") { Arguments = new Dictionary<string, object?> { ["city"] = "Paris" } }]);
+        ChatMessage b = new(ChatRole.Assistant, [new FunctionCallContent("call-1", "search") { Arguments = new Dictionary<string, object?> { ["region"] = "Paris" } }]);
+
+        // Act & Assert
         Assert.False(a.ContentEquals(b));
     }
 

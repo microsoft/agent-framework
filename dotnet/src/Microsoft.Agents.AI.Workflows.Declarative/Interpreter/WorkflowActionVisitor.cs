@@ -507,7 +507,12 @@ internal sealed class WorkflowActionVisitor : DialogActionVisitor
         }
 
         // Entry point to invoke MCP tool - may yield for approval
-        InvokeMcpToolExecutor action = new(item, this._workflowOptions.McpToolHandler, this._workflowOptions.AgentProvider, this._workflowState);
+        InvokeMcpToolExecutor action = new(
+            item,
+            this._workflowOptions.McpToolHandler,
+            this._workflowOptions.AgentProvider,
+            this._workflowState,
+            this._workflowOptions.McpApprovalHeaderFingerprintKey?.ToArray());
         this.ContinueWith(action);
 
         // Transition to post action if no external input is required (no approval needed)
@@ -580,6 +585,14 @@ internal sealed class WorkflowActionVisitor : DialogActionVisitor
     protected override void Visit(OAuthInput item) => this.NotSupported(item);
 
     protected override void Visit(VoiceAuthenticate item) => this.NotSupported(item);
+
+    protected override void Visit(VoiceAuthBiometricStep item) => this.NotSupported(item);
+
+    protected override void Visit(VoiceAuthConsentStep item) => this.NotSupported(item);
+
+    protected override void Visit(VoiceAuthOtpCollectStep item) => this.NotSupported(item);
+
+    protected override void Visit(VoiceAuthOtpNotifyStep item) => this.NotSupported(item);
 
     protected override void Visit(BeginDialog item) => this.NotSupported(item);
 

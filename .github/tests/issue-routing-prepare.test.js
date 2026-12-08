@@ -13,7 +13,7 @@ function earlierRun(id, { routed = true, event = 'issues', started = '2026-01-02
   };
 }
 
-function mocks({ manual = false, event, type = 'Bug', labels = [], member = false, runs = [], commenter = 'author', repliedAt = '2026-01-03T00:00:00Z' } = {}) {
+function mocks({ manual = false, automatic = false, event, type = 'Bug', labels = [], member = false, runs = [], commenter = 'author', repliedAt = '2026-01-03T00:00:00Z' } = {}) {
   const outputs = {};
   const calls = [];
   const eventName = event ?? (manual ? 'workflow_dispatch' : 'issues');
@@ -21,7 +21,7 @@ function mocks({ manual = false, event, type = 'Bug', labels = [], member = fals
     outputs,
     calls,
     issueNumber: '42',
-    teamSlug: 'developers',
+    automatic,
     context: {
       eventName,
       runId: 1000,
@@ -56,14 +56,10 @@ function mocks({ manual = false, event, type = 'Bug', labels = [], member = fals
             return { data: { number: 42, created_at: '2026-01-01T00:00:00Z', type: type ? { name: type } : null, labels, user: { login: 'author' } } };
           },
         },
-        teams: {
-          getByName: async () => {},
-          getMembershipForUserInOrg: async params => {
+        repos: {
+          getCollaboratorPermissionLevel: async params => {
             calls.push(['member', params]);
-            if (!member) {
-              throw Object.assign(new Error('Not Found'), { status: 404 });
-            }
-            return { data: { state: 'active' } };
+            return { data: { permission: member ? 'write' : 'read' } };
           },
         },
       },
@@ -89,7 +85,7 @@ describe('Issue routing preparation', () => {
     }
   });
 
-  it('skips team authors automatically but permits manual reruns and arbitrary manual types', async () => {
+  it('skips maintainer authors automatically but permits manual reruns and arbitrary manual types', async () => {
     const automatic = mocks({ member: true });
     await prepareIssueRouting(automatic);
     assert.equal(automatic.outputs.should_route, 'false');
@@ -118,14 +114,28 @@ describe('Issue routing preparation', () => {
     assert.equal(missing.outputs.should_route, 'false');
   });
 
-  it('fails closed on missing author, team configuration, and membership lookup errors', async () => {
+  it('applies every automatic check to dispatched runs started by automation', async () => {
+    const maintainer = mocks({ manual: true, automatic: true, member: true });
+    await prepareIssueRouting(maintainer);
+    assert.equal(maintainer.outputs.should_route, 'false');
+    const untyped = mocks({ manual: true, automatic: true, type: 'Task' });
+    await prepareIssueRouting(untyped);
+    assert.equal(untyped.outputs.should_route, 'false');
+    const routed = mocks({ manual: true, automatic: true, runs: [earlierRun(1)] });
+    await prepareIssueRouting(routed);
+    assert.equal(routed.outputs.should_route, 'false');
+    const fresh = mocks({ manual: true, automatic: true });
+    await prepareIssueRouting(fresh);
+    assert.equal(fresh.outputs.should_route, 'true');
+    assert.equal(fresh.calls.find(([kind]) => kind === 'issue')[1].issue_number, 42);
+  });
+
+  it('fails closed on missing author and permission lookup errors', async () => {
     const noAuthor = mocks();
     noAuthor.github.rest.issues.get = async () => ({ data: { number: 42, type: { name: 'Bug' } } });
     await assert.rejects(prepareIssueRouting(noAuthor), /current issue author/);
-    const noTeam = { ...mocks(), teamSlug: '' };
-    await assert.rejects(prepareIssueRouting(noTeam), /developer team/);
     const apiFailure = mocks();
-    apiFailure.github.rest.teams.getMembershipForUserInOrg = async () => { throw new Error('API unavailable'); };
+    apiFailure.github.rest.repos.getCollaboratorPermissionLevel = async () => { throw new Error('API unavailable'); };
     await assert.rejects(prepareIssueRouting(apiFailure), /API unavailable/);
     assert.equal(apiFailure.outputs.should_route, 'false');
   });

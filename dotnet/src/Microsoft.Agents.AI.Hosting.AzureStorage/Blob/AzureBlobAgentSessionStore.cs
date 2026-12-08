@@ -23,8 +23,10 @@ namespace Microsoft.Agents.AI.Hosting.AzureStorage;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The <c>agentNamespace</c> supplied to the constructor forms a stable storage partition and must remain the same
-/// across application restarts. Hosted agent registration extensions supply the hosted agent registration name.
+/// The <see cref="AgentSessionStoreKey.AgentIdPartitionName"/> partition of each key selects the agent folder that
+/// holds the session, so it must remain the same across application restarts. Hosting endpoints set it to the hosted
+/// agent registration name. The partition is required: keys without it are rejected so that sessions from different
+/// agents can't end up in the same folder by accident.
 /// </para>
 /// <para>
 /// Serialized sessions can contain conversation content and personally identifiable information. Configure the
@@ -47,7 +49,6 @@ public sealed class AzureBlobAgentSessionStore : AgentSessionStore
 
     private readonly BlobContainerClient _containerClient;
     private readonly object _containerInitializationLock = new();
-    private readonly string _agentKey;
     private readonly string? _blobNamePrefix;
     private readonly bool _createContainerIfNotExists;
     private readonly ILogger _logger;
@@ -57,20 +58,16 @@ public sealed class AzureBlobAgentSessionStore : AgentSessionStore
     /// Initializes a new instance of the <see cref="AzureBlobAgentSessionStore"/> class.
     /// </summary>
     /// <param name="containerClient">The blob container client to use for storage operations.</param>
-    /// <param name="agentNamespace">A stable name that identifies the agent across application restarts.</param>
     /// <param name="options">Optional configuration options. If <see langword="null"/>, default options will be used.</param>
     /// <param name="loggerFactory">Creates the logger this store reports through.</param>
     /// <exception cref="ArgumentNullException"><paramref name="containerClient"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException"><paramref name="agentNamespace"/> is empty or consists only of whitespace.</exception>
     /// <exception cref="ArgumentException"><paramref name="options"/> specifies a Blob name prefix that exceeds the Azure Blob name limit.</exception>
     public AzureBlobAgentSessionStore(
         BlobContainerClient containerClient,
-        string agentNamespace,
         AzureBlobAgentSessionStoreOptions? options = null,
         ILoggerFactory? loggerFactory = null)
     {
         this._containerClient = Throw.IfNull(containerClient);
-        this._agentKey = ComputeAgentKey(Throw.IfNullOrWhitespace(agentNamespace));
         this._logger = (loggerFactory ?? NullLoggerFactory.Instance).CreateLogger<AzureBlobAgentSessionStore>();
 
         options ??= new AzureBlobAgentSessionStoreOptions();
@@ -86,6 +83,7 @@ public sealed class AzureBlobAgentSessionStore : AgentSessionStore
     }
 
     /// <inheritdoc />
+    /// <exception cref="InvalidOperationException">The key has no <see cref="AgentSessionStoreKey.AgentIdPartitionName"/> partition.</exception>
     public override async ValueTask SaveSessionAsync(
         AIAgent agent,
         AgentSessionStoreKey key,
@@ -96,10 +94,11 @@ public sealed class AzureBlobAgentSessionStore : AgentSessionStore
         Throw.IfNull(key);
         Throw.IfNull(session);
 
+        string blobName = this.GetBlobName(key);
         await this.EnsureContainerExistsAsync(cancellationToken).ConfigureAwait(false);
 
         JsonElement serializedSession = await agent.SerializeSessionAsync(session, cancellationToken: cancellationToken).ConfigureAwait(false);
-        BlobClient blobClient = this._containerClient.GetBlobClient(this.GetBlobName(key));
+        BlobClient blobClient = this._containerClient.GetBlobClient(blobName);
         await blobClient.UploadAsync(
             BinaryData.FromString(serializedSession.GetRawText()),
             s_uploadOptions,
@@ -107,6 +106,7 @@ public sealed class AzureBlobAgentSessionStore : AgentSessionStore
     }
 
     /// <inheritdoc />
+    /// <exception cref="InvalidOperationException">The key has no <see cref="AgentSessionStoreKey.AgentIdPartitionName"/> partition.</exception>
     public override async ValueTask<AgentSession?> GetSessionAsync(
         AIAgent agent,
         AgentSessionStoreKey key,
@@ -115,15 +115,17 @@ public sealed class AzureBlobAgentSessionStore : AgentSessionStore
         Throw.IfNull(agent);
         Throw.IfNull(key);
 
+        string blobName = this.GetBlobName(key);
         await this.EnsureContainerExistsAsync(cancellationToken).ConfigureAwait(false);
 
         return await this.TryGetSessionAsync(
             agent,
-            this.GetBlobName(key),
+            blobName,
             cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
+    /// <exception cref="InvalidOperationException">The key has no <see cref="AgentSessionStoreKey.AgentIdPartitionName"/> partition.</exception>
     public override async ValueTask DeleteSessionAsync(
         AIAgent agent,
         AgentSessionStoreKey key,
@@ -202,7 +204,14 @@ public sealed class AzureBlobAgentSessionStore : AgentSessionStore
 
     private string GetBlobName(AgentSessionStoreKey key)
     {
-        string baseName = $"v2/{this._agentKey}/{ComputeSessionKey(key)}.json";
+        if (key.Partitions is null
+            || !key.Partitions.TryGetValue(AgentSessionStoreKey.AgentIdPartitionName, out string? agentId))
+        {
+            throw new InvalidOperationException(
+                $"Azure Blob session storage requires the '{AgentSessionStoreKey.AgentIdPartitionName}' partition on the session key.");
+        }
+
+        string baseName = $"v2/{ComputeAgentKey(agentId)}/{ComputeSessionKey(key)}.json";
 
         return this._blobNamePrefix is null
             ? baseName
@@ -217,6 +226,12 @@ public sealed class AzureBlobAgentSessionStore : AgentSessionStore
         {
             foreach (KeyValuePair<string, string> partition in key.Partitions)
             {
+                // The agent identity selects the folder, so it is not repeated in the session hash.
+                if (string.Equals(partition.Key, AgentSessionStoreKey.AgentIdPartitionName, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
                 AppendComponent(builder, 'n', partition.Key);
                 AppendComponent(builder, 'v', partition.Value);
             }
@@ -247,7 +262,7 @@ public sealed class AzureBlobAgentSessionStore : AgentSessionStore
     private static string ComputeKey(string value)
     {
         byte[] input = s_strictUtf8.GetBytes(value);
-#if NET8_0_OR_GREATER
+#if NET10_0_OR_GREATER
         return Convert.ToHexString(SHA256.HashData(input));
 #else
         using SHA256 sha256 = SHA256.Create();
@@ -265,22 +280,22 @@ public sealed class AzureBlobAgentSessionStore : AgentSessionStore
 #endif
     }
 
-    private static string ComputeAgentKey(string agentNamespace)
+    private static string ComputeAgentKey(string agentId)
     {
         try
         {
-            return ComputeKey(agentNamespace);
+            return ComputeKey(agentId);
         }
         catch (EncoderFallbackException exception)
         {
             throw new ArgumentException(
-                "The agent namespace must contain valid UTF-16 text.",
-                nameof(agentNamespace),
+                "The agent identity must contain valid UTF-16 text.",
+                nameof(agentId),
                 exception);
         }
     }
 
-#if !NET8_0_OR_GREATER
+#if !NET10_0_OR_GREATER
     private static char ToHexChar(int value)
         => (char)(value < 10 ? '0' + value : 'A' + value - 10);
 #endif
