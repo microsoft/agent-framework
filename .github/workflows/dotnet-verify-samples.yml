@@ -73,17 +73,7 @@ jobs:
       - name: Build file-based samples
         working-directory: dotnet
         shell: bash
-        run: |
-          shopt -s nullglob
-          samples=(samples/01-get-started/*.cs)
-          if [ ${#samples[@]} -eq 0 ]; then
-            echo "No file-based samples found under dotnet/samples/01-get-started/" >&2
-            exit 1
-          fi
-          for sample in "${samples[@]}"; do
-            echo "Building file-based sample $sample"
-            dotnet build "$sample" -p:TreatWarningsAsErrors=true
-          done
+        run: dotnet build samples/_FileBasedSamples/FileBasedSamples.csproj --warnaserror
 
       - name: Run verify-samples
         id: verify

@@ -46,12 +46,9 @@
       <SamplesRoot ParameterType="System.String" Required="true" />
       <DotnetRoot ParameterType="System.String" Required="true" />
       <ShimsRoot ParameterType="System.String" Required="true" />
-      <Configuration ParameterType="System.String" Required="true" />
-      <ForceRebuild ParameterType="System.Boolean" />
       <Wave1Shims ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
       <Wave2Shims ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
-      <ShimsNeedingRestore ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
-      <ShimsSolutionPath ParameterType="System.String" Output="true" />
+      <RestoreProjectPath ParameterType="System.String" Output="true" />
     </ParameterGroup>
     <Task>
       <Using Namespace="System" />
@@ -356,7 +353,7 @@ string GetShimProjectPath(string csFile)
     string relPath = GetRelPath(samplesRoot, csFile);
     string relNoExt = Path.ChangeExtension(relPath, null);
     // Use a path-qualified unique project filename so multiple Program.cs samples
-    // never collide on display name inside FileBasedSamples.slnx.
+    // never collide on PackageId or restore graph identity.
     string uniqueProjName = relNoExt
         .Replace('\\', '_')
         .Replace('/', '_')
@@ -365,47 +362,10 @@ string GetShimProjectPath(string csFile)
     return Path.Combine(shimDir, uniqueProjName + ".csproj");
 }
 
-string dotnetPackagesProps = Path.Combine(dotnetRoot, "Directory.Packages.props");
-DateTime packagesPropsMtime = File.Exists(dotnetPackagesProps) ? File.GetLastWriteTimeUtc(dotnetPackagesProps) : DateTime.MinValue;
-string dotnetBuildProps = Path.Combine(dotnetRoot, "Directory.Build.props");
-string samplesBuildProps = Path.Combine(samplesRoot, "Directory.Build.props");
-DateTime sharedPropsMtime = packagesPropsMtime;
-foreach (string propFile in new[] { dotnetBuildProps, samplesBuildProps })
-{
-    if (File.Exists(propFile))
-    {
-        DateTime t = File.GetLastWriteTimeUtc(propFile);
-        if (t > sharedPropsMtime) sharedPropsMtime = t;
-    }
-}
-
-// Compute the newest built framework assembly timestamp so any src/ edit conservatively
-// triggers shim recompilation, while untouched warm builds skip unchanged shims.
-DateTime maxDependencyMtime = sharedPropsMtime;
-string srcRoot = Path.Combine(dotnetRoot, "src");
-if (Directory.Exists(srcRoot))
-{
-    foreach (string projDir in Directory.EnumerateDirectories(srcRoot))
-    {
-        string projName = Path.GetFileName(projDir);
-        foreach (string tfm in new[] { "net11.0", "netstandard2.0" })
-        {
-            string dll = Path.Combine(projDir, "bin", Configuration, tfm, projName + ".dll");
-            if (File.Exists(dll))
-            {
-                DateTime t = File.GetLastWriteTimeUtc(dll);
-                if (t > maxDependencyMtime) maxDependencyMtime = t;
-            }
-        }
-    }
-}
-
 var wave1 = new List<ITaskItem>();
 var wave2 = new List<ITaskItem>();
-var needsRestore = new List<ITaskItem>();
 var activeShimDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 var allShimPaths = new List<string>();
-int skippedUpToDate = 0;
 
 foreach (string csFile in entryPoints)
 {
@@ -738,106 +698,20 @@ foreach (string csFile in entryPoints)
     sb.AppendLine("</Project>");
 
     string content = sb.ToString();
-    bool wroteShim = false;
     if (!File.Exists(shimPath) || !string.Equals(File.ReadAllText(shimPath), content, StringComparison.Ordinal))
     {
         File.WriteAllText(shimPath, content, new UTF8Encoding(false));
-        wroteShim = true;
-    }
-
-    string assetsPath = Path.Combine(shimDir, "obj", "project.assets.json");
-    bool shimNeedsRestore = wroteShim || !File.Exists(assetsPath);
-    if (!shimNeedsRestore)
-    {
-        DateTime assetsTime = File.GetLastWriteTimeUtc(assetsPath);
-        DateTime shimTime = File.GetLastWriteTimeUtc(shimPath);
-        DateTime buildPropsTime = nearestBuildProps != null ? File.GetLastWriteTimeUtc(nearestBuildProps) : DateTime.MinValue;
-        if (shimTime > assetsTime || packagesPropsMtime > assetsTime || buildPropsTime > assetsTime)
-        {
-            shimNeedsRestore = true;
-        }
-    }
-
-    string effectiveAssemblyName = assemblyName;
-    foreach (var (pName, pVal) in properties)
-    {
-        if (pName.Equals("AssemblyName", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(pVal))
-        {
-            effectiveAssemblyName = pVal;
-        }
-    }
-
-    string outputDll = Path.Combine(shimDir, "bin", Configuration, "net11.0", effectiveAssemblyName + ".dll");
-    string stampFile = Path.Combine(shimDir, "obj", ".built." + Configuration + ".stamp");
-    bool shimNeedsBuild = ForceRebuild || shimNeedsRestore || !File.Exists(outputDll);
-    if (!shimNeedsBuild)
-    {
-        DateTime outTime = File.GetLastWriteTimeUtc(outputDll);
-        if (File.Exists(stampFile))
-        {
-            DateTime stampTime = File.GetLastWriteTimeUtc(stampFile);
-            if (stampTime > outTime) outTime = stampTime;
-        }
-        DateTime latestInput = maxDependencyMtime;
-        DateTime csTime = File.GetLastWriteTimeUtc(csFile);
-        if (csTime > latestInput) latestInput = csTime;
-        DateTime shimTime = File.GetLastWriteTimeUtc(shimPath);
-        if (shimTime > latestInput) latestInput = shimTime;
-        if (nearestBuildProps != null)
-        {
-            DateTime bpTime = File.GetLastWriteTimeUtc(nearestBuildProps);
-            if (bpTime > latestInput) latestInput = bpTime;
-        }
-        foreach (var (_, incPath, _) in includes)
-        {
-            if (File.Exists(incPath))
-            {
-                DateTime incTime = File.GetLastWriteTimeUtc(incPath);
-                if (incTime > latestInput) latestInput = incTime;
-            }
-            else if (incPath.Contains('*') || incPath.Contains('?'))
-            {
-                // Conservative fallback for wildcard #:include directives.
-                shimNeedsBuild = true;
-                break;
-            }
-        }
-        if (hasFileRef)
-        {
-            // Conservative: rebuild wave-2 #:ref samples if any wave-1 shim is rebuilding.
-            if (wave1.Count > 0)
-            {
-                shimNeedsBuild = true;
-            }
-        }
-        if (latestInput > outTime)
-        {
-            shimNeedsBuild = true;
-        }
     }
 
     var item = new TaskItem(shimPath);
     item.SetMetadata("SourceFile", csFile);
-    item.SetMetadata("StampFile", stampFile);
-    if (shimNeedsRestore)
+    if (hasFileRef)
     {
-        needsRestore.Add(item);
-    }
-
-    if (shimNeedsBuild)
-    {
-        if (hasFileRef)
-        {
-            wave2.Add(item);
-        }
-        else
-        {
-            wave1.Add(item);
-        }
+        wave2.Add(item);
     }
     else
     {
-        skippedUpToDate++;
+        wave1.Add(item);
     }
 }
 
@@ -858,28 +732,31 @@ foreach (string existingShim in Directory.EnumerateFiles(shimsRoot, "*.csproj", 
     }
 }
 
-// Generate an ephemeral .slnx containing all shims for single-graph NuGet restore.
-string slnxPath = Path.Combine(shimsRoot, "FileBasedSamples.slnx");
-var slnxSb = new StringBuilder();
-slnxSb.AppendLine("<Solution>");
+// Generate an ephemeral NuGet restore driver project listing all shims directly via
+// RestoreGraphProjectInputItems instead of a nested .slnx, avoiding solution-configuration
+// filtering issues when invoked inside an outer solution build.
+string restoreProjPath = Path.Combine(shimsRoot, "RestoreShims.proj");
+var restoreSb = new StringBuilder();
+restoreSb.AppendLine("<Project>");
+restoreSb.AppendLine("  <ItemGroup>");
 foreach (string p in allShimPaths)
 {
-    string relToShims = GetRelPath(shimsRoot, p).Replace('\\', '/');
-    slnxSb.AppendLine($"  <Project Path=\"{SecurityElement.Escape(relToShims)}\" />");
+    restoreSb.AppendLine($"    <RestoreGraphProjectInputItems Include=\"{SecurityElement.Escape(p)}\" />");
 }
-slnxSb.AppendLine("</Solution>");
-string slnxContent = slnxSb.ToString();
-if (!File.Exists(slnxPath) || !string.Equals(File.ReadAllText(slnxPath), slnxContent, StringComparison.Ordinal))
+restoreSb.AppendLine("  </ItemGroup>");
+restoreSb.AppendLine("  <Import Project=\"$" + "(MSBuildToolsPath)\\NuGet.targets\" />");
+restoreSb.AppendLine("</Project>");
+string restoreContent = restoreSb.ToString();
+if (!File.Exists(restoreProjPath) || !string.Equals(File.ReadAllText(restoreProjPath), restoreContent, StringComparison.Ordinal))
 {
-    File.WriteAllText(slnxPath, slnxContent, new UTF8Encoding(false));
+    File.WriteAllText(restoreProjPath, restoreContent, new UTF8Encoding(false));
 }
 
 Wave1Shims = wave1.ToArray();
 Wave2Shims = wave2.ToArray();
-ShimsNeedingRestore = needsRestore.ToArray();
-ShimsSolutionPath = slnxPath;
+RestoreProjectPath = restoreProjPath;
 
-Log.LogMessage(MessageImportance.High, $"FileBasedSamples: {allShimPaths.Count} sample(s) discovered ({needsRestore.Count} needing restore, {wave1.Count + wave2.Count} to build, {skippedUpToDate} up-to-date).");
+Log.LogMessage(MessageImportance.High, $"FileBasedSamples: {allShimPaths.Count} sample(s) discovered.");
 ]]>
       </Code>
     </Task>
@@ -889,39 +766,42 @@ Log.LogMessage(MessageImportance.High, $"FileBasedSamples: {allShimPaths.Count} 
     <GenerateFileBasedSampleShims
       SamplesRoot="$(MSBuildThisFileDirectory).."
       DotnetRoot="$(MSBuildThisFileDirectory)..\.."
-      ShimsRoot="$(BaseIntermediateOutputPath)shims"
-      Configuration="$(Configuration)"
-      ForceRebuild="$([MSBuild]::ValueOrDefault('$(RebuildFileBasedSamples)', 'false'))">
+      ShimsRoot="$(BaseIntermediateOutputPath)shims">
       <Output TaskParameter="Wave1Shims" ItemName="_Wave1Shims" />
       <Output TaskParameter="Wave2Shims" ItemName="_Wave2Shims" />
-      <Output TaskParameter="ShimsNeedingRestore" ItemName="_ShimsNeedingRestore" />
-      <Output TaskParameter="ShimsSolutionPath" PropertyName="_ShimsSlnx" />
+      <Output TaskParameter="RestoreProjectPath" PropertyName="_RestoreShimsProj" />
     </GenerateFileBasedSampleShims>
 
-    <!-- Single-graph NuGet restore only when shims are missing assets or directives/props changed.
-         RemoveProperties="TargetFramework" prevents leaking this inner build's TargetFramework global property
-         into multi-targeted referenced src/ projects during Restore (which triggers NU1510). -->
-    <MSBuild Condition="'@(_ShimsNeedingRestore)' != ''"
-             Projects="$(_ShimsSlnx)"
+    <!-- Strip outer solution and inner TargetFramework global properties so nested NuGet Restore
+         and shim Builds do not inherit agent-framework-dotnet.slnx's CurrentSolutionConfigurationContents,
+         Platform, or single TargetFramework (which causes empty restore graphs or NU1510 on multi-targeted src/). -->
+    <PropertyGroup>
+      <_FileBasedRemovedProperties>TargetFramework;CurrentSolutionConfigurationContents;BuildingSolutionFile;SolutionPath;SolutionDir;SolutionName;SolutionFileName;SolutionExt;Platform;RestoreGraphProjectInput</_FileBasedRemovedProperties>
+    </PropertyGroup>
+
+    <!-- Always invoke NuGet's built-in incremental Restore (uses dgspec hashes across the full
+         transitive src/ project graph) and MSBuild's native incremental Build on all shims so
+         transitive PackageReference edits and shared Compile inputs (e.g. src/Shared/Demos/*.cs)
+         are never missed. -->
+    <MSBuild Condition="'@(_Wave1Shims)' != '' OR '@(_Wave2Shims)' != ''"
+             Projects="$(_RestoreShimsProj)"
              Targets="Restore"
-             RemoveProperties="TargetFramework"
+             RemoveProperties="$(_FileBasedRemovedProperties)"
              Properties="Configuration=$(Configuration)" />
 
     <MSBuild Condition="'@(_Wave1Shims)' != ''"
              Projects="@(_Wave1Shims)"
              Targets="Build"
              BuildInParallel="true"
-             RemoveProperties="TargetFramework"
+             RemoveProperties="$(_FileBasedRemovedProperties)"
              Properties="Configuration=$(Configuration);BuildProjectReferences=false;TreatWarningsAsErrors=$(TreatWarningsAsErrors);CopilotSkipCliDownload=$(CopilotSkipCliDownload)" />
 
     <MSBuild Condition="'@(_Wave2Shims)' != ''"
              Projects="@(_Wave2Shims)"
              Targets="Build"
              BuildInParallel="true"
-             RemoveProperties="TargetFramework"
+             RemoveProperties="$(_FileBasedRemovedProperties)"
              Properties="Configuration=$(Configuration);BuildProjectReferences=false;TreatWarningsAsErrors=$(TreatWarningsAsErrors);CopilotSkipCliDownload=$(CopilotSkipCliDownload)" />
-
-    <Touch Files="@(_Wave1Shims->'%(StampFile)');@(_Wave2Shims->'%(StampFile)')" AlwaysCreate="true" Condition="'@(_Wave1Shims)' != '' OR '@(_Wave2Shims)' != ''" />
   </Target>
 
   <Target Name="CleanFileBasedSamples" AfterTargets="Clean" Condition="'$(TargetFramework)' != ''">
