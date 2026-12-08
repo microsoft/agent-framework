@@ -137,8 +137,18 @@ jobs:
           # Keep the isolated cache under /mnt/nuget on Linux, as set by the disk-space action.
           export NUGET_PACKAGES="${NUGET_PACKAGES:-$RUNNER_TEMP}/dotnet-build-packages"
           echo "NUGET_PACKAGES=$NUGET_PACKAGES" >> "$GITHUB_ENV"
+
+          # Do not inherit runner feeds or fallback folders: the age check verifies nuget.org packages.
+          NUGET_CONFIG="$RUNNER_TEMP/dotnet-build.nuget.config"
+          cat > "$NUGET_CONFIG" <<'EOF'
+          <configuration>
+            <packageSources>
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          EOF
           while IFS= read -r -d '' solution; do
-            dotnet restore "$solution" -p:Configuration=${{ matrix.configuration }} -p:CopilotSkipCliDownload=true --warnaserror
+            dotnet restore "$solution" --configfile "$NUGET_CONFIG" -p:Configuration=${{ matrix.configuration }} -p:CopilotSkipCliDownload=true --warnaserror
           done < <(find ./dotnet/ -type f -name '*.slnx' -print0)
 
       - name: Check NuGet package publish age
