@@ -47,6 +47,7 @@ Environment variables:
 
 Requirements:
 - Docker, used as the sandbox for every command.
+- A POSIX environment with host UID/GID support. On Windows, run in WSL with Docker.
 - ``az login`` for ``AzureCliCredential``.
 
 Security notes:
@@ -120,12 +121,12 @@ TRANSCRIPT = f"{TRANSCRIPT_SESSION_ID}.jsonl"
 
 
 def get_container_user() -> str:
-    """Use host IDs where available, or DockerShellTool's non-root default."""
+    """Use the host IDs so the container can write the mounted workspace."""
     getuid = getattr(os, "getuid", None)
     getgid = getattr(os, "getgid", None)
-    if callable(getuid) and callable(getgid):
-        return f"{getuid()}:{getgid()}"
-    return "65534:65534"
+    if not callable(getuid) or not callable(getgid):
+        raise RuntimeError("This sample requires POSIX UID/GID support. On Windows, run it in WSL with Docker.")
+    return f"{getuid()}:{getgid()}"
 
 
 # A ~200 word description of the runtime. Note what is missing: no workflow, no rules,
@@ -294,6 +295,7 @@ class FreehandContextProvider(ContextProvider):
 
 
 async def main() -> None:
+    container_user = get_container_user()
     workspace = Path(tempfile.mkdtemp(prefix="freehand-"))
     task = create_scenario(workspace)
     print(f"Workspace: {workspace}")
@@ -305,7 +307,7 @@ async def main() -> None:
         image="python:3.14-slim",
         host_workdir=workspace,
         mount_readonly=False,  # the model must be able to edit its own transcript
-        user=get_container_user(),  # host IDs where available; otherwise Docker's non-root default
+        user=container_user,  # so the container can write the mounted folder
         timeout=DEFAULT_TIMEOUT_S,
         unsafe_extra_run_args=[
             "--cpus",

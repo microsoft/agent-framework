@@ -42,6 +42,9 @@ These are results from the paper's benchmarks, not a direct comparison of Agent 
 `create_harness_agent` with this sample. Treat model tier as a starting hypothesis, not a rule;
 evaluate accuracy, cost, and latency on your own tasks.
 
+The Freehand sample requires Docker and a POSIX environment with UID/GID support. On Windows,
+run it in WSL with Docker.
+
 ## Samples
 
 | File | Description |
