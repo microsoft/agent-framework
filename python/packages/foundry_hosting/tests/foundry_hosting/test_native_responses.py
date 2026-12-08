@@ -250,7 +250,9 @@ class _McpApproval(Executor):
         )
 
     @response_handler
-    async def decide(self, request: Content, response: Content, ctx: WorkflowContext[str, AgentResponse]) -> None:
+    async def decide(
+        self, request: Content, response: Content, ctx: WorkflowContext[str, AgentResponse | str]
+    ) -> None:
         if not response.approved:
             await ctx.yield_output("denied")
             return
