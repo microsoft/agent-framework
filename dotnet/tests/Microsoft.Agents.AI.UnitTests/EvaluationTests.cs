@@ -862,6 +862,29 @@ public sealed class EvaluationTests
         results.AssertDimensionScoreAtLeast("optional", 3.0);
     }
 
+    /// <summary>A dimension marked applicable cannot pass a score gate without a numeric score.</summary>
+    [Fact]
+    public void AssertDimensionScoreAtLeast_ApplicableNullScoreReportsOffender()
+    {
+        // Arrange
+        var detailed = new EvalItemResult("item-1", "pass",
+        [
+            new EvalScoreResult("writing", 1.0, Passed: true)
+            {
+                Dimensions = [new RubricScore("clarity", Score: null, Applicable: true, Weight: 1, Reason: "not scored")],
+            },
+        ]);
+        var results = BuildResultsWithDetailed(detailed);
+
+        // Act
+        var error = Assert.Throws<InvalidOperationException>(
+            () => results.AssertDimensionScoreAtLeast("clarity", 3.0, evaluator: "writing", requireApplicable: true));
+
+        // Assert
+        Assert.Contains("item-1/writing/clarity=null", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("not applicable", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AssertDimensionScoreAtLeast_RequireApplicable_ThrowsWhenMissing()
     {

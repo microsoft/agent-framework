@@ -118,9 +118,11 @@ public sealed class FoundryAgentProviderTests
         Assert.EndsWith($"but got {count}.", exception.Message, StringComparison.Ordinal);
     }
 
-    /// <summary>Conversation listing forwards pagination and converts each returned message.</summary>
-    [Fact]
-    public async Task GetMessagesForwardsPaginationAsync()
+    /// <summary>Conversation listing forwards pagination and sort order and converts each returned message.</summary>
+    [Theory]
+    [InlineData(true, "desc")]
+    [InlineData(false, "asc")]
+    public async Task GetMessagesForwardsPaginationAndOrderAsync(bool newestFirst, string expectedOrder)
     {
         // Arrange
         string? query = null;
@@ -135,7 +137,7 @@ public sealed class FoundryAgentProviderTests
         List<ChatMessage> messages = [];
 
         // Act
-        await foreach (ChatMessage message in provider.GetMessagesAsync(ConversationId, limit: 3, after: "msg_previous", cancellationToken: TestContext.Current.CancellationToken))
+        await foreach (ChatMessage message in provider.GetMessagesAsync(ConversationId, limit: 3, after: "msg_previous", newestFirst: newestFirst, cancellationToken: TestContext.Current.CancellationToken))
         {
             messages.Add(message);
         }
@@ -145,6 +147,7 @@ public sealed class FoundryAgentProviderTests
         string[] parameters = query.TrimStart('?').Split('&');
         Assert.Contains("limit=3", parameters);
         Assert.Contains("after=msg_previous", parameters);
+        Assert.Equal($"order={expectedOrder}", Assert.Single(parameters, parameter => parameter.StartsWith("order=", StringComparison.Ordinal)));
         Assert.Collection(messages,
             message =>
             {

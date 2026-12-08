@@ -427,6 +427,32 @@ public class JsonSerializationTests
         Assert.False(result.Is<int>());
     }
 
+    /// <summary>Independently restored checkpoint values compare by payload before either is materialized.</summary>
+    [Theory]
+    [InlineData("draft", true)]
+    [InlineData("published", false)]
+    public void PortableValue_ComparesIndependentlyRestoredPayloads(string secondName, bool expectedEqual)
+    {
+        // Arrange
+        JsonMarshaller marshaller = new(TestCustomSerializedJsonOptions);
+        PortableValue first = Restore("draft");
+        PortableValue second = Restore(secondName);
+
+        // Act
+        bool equal = first == second;
+
+        // Assert
+        Assert.Equal(expectedEqual, equal);
+        Assert.True(first.IsDelayedDeserialization);
+        Assert.True(second.IsDelayedDeserialization);
+
+        PortableValue Restore(string name)
+        {
+            JsonElement stored = marshaller.Marshal(new PortableValue(new TestJsonSerializable { Id = 17, Name = name }));
+            return marshaller.Marshal<PortableValue>(stored);
+        }
+    }
+
     private static void ValidateExternalRequest(ExternalRequest actual, ExternalRequest expected)
     {
         bool isIdEqual = actual.RequestId == expected.RequestId;

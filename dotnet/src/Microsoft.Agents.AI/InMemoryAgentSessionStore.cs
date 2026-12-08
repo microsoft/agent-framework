@@ -8,36 +8,20 @@ using System.Threading.Tasks;
 using Microsoft.Shared.DiagnosticIds;
 using Microsoft.Shared.Diagnostics;
 
-namespace Microsoft.Agents.AI.Hosting;
+namespace Microsoft.Agents.AI;
 
 /// <summary>
 /// Provides an in-memory implementation of <see cref="AgentSessionStore"/> for development and testing scenarios.
 /// </summary>
 /// <remarks>
 /// <para>
-/// This implementation stores threads in memory using a concurrent dictionary and is suitable for:
-/// <list type="bullet">
-/// <item><description>Single-instance development scenarios</description></item>
-/// <item><description>Testing and prototyping</description></item>
-/// <item><description>Scenarios where session persistence across restarts is not required</description></item>
-/// </list>
+/// Saving a session replaces the serialized snapshot for its key. Each lookup restores a separate session
+/// from that snapshot. Sessions are not shared across processes and are lost when the process exits.
 /// </para>
 /// <para>
-/// <strong>Warning:</strong> All stored threads will be lost when the application restarts.
-/// For production use with multiple instances or persistence across restarts, use a durable storage implementation
-/// such as Redis, SQL Server, or Azure Cosmos DB.
-/// </para>
-/// <para>
-/// Sessions are identified only by the supplied <see cref="AgentSessionStoreKey"/>, including all of its partitions.
-/// Callers that share one store between several agents must add the
-/// <see cref="AgentSessionStoreKey.AgentIdPartitionName"/> partition. Hosting endpoints add it automatically.
-/// </para>
-/// <para>
-/// <strong>Multi-user warning.</strong> Multi-user hosts must add a trusted caller partition to every key.
-/// Hosting endpoints add the key from the registered <see cref="IsolationKeyProvider"/> (typically
-/// registered by calling <c>UseClaimsBasedAgentIsolation(...)</c> from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>).
-/// Keys without such a partition are shared by every caller, which is only appropriate for single-user
-/// applications and local development.
+/// The store uses the full <see cref="AgentSessionStoreKey"/> as supplied and does not add partitions.
+/// When using the store directly, include an <see cref="AgentSessionStoreKey.AgentIdPartitionName"/> partition
+/// if agents share the store, and a separate partition derived from a trusted caller identity in multi-user applications.
 /// </para>
 /// </remarks>
 [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]

@@ -106,7 +106,10 @@ jobs:
           PY
           )"
 
-          uv --no-config run \
+          env -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL -u UV_EXTRA_INDEX_URL -u UV_FIND_LINKS \
+            uv --no-config run \
             --no-project \
+            --default-index https://pypi.org/simple \
+            --exclude-newer "7 days" \
             --with "$griffe_requirement" \
             python "$GITHUB_WORKSPACE/.github/tests/test_python_api_compatibility.py"

@@ -166,7 +166,7 @@ public class HostApplicationBuilderWorkflowExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that AddAsAIAgent without a name parameter uses the workflow name as the agent name.
+    /// Verifies that AddAsAIAgent without options uses the workflow name as the agent name.
     /// </summary>
     [Fact]
     public void AddAsAIAgent_WithoutName_UsesWorkflowName()
@@ -200,7 +200,7 @@ public class HostApplicationBuilderWorkflowExtensionsTests
         var builder = new HostApplicationBuilder();
         const string WorkflowName = "outputWorkflow";
         builder.AddWorkflow(WorkflowName, (sp, key) => ChatMessageOutputWorkflow.Build(key))
-            .AddAsAIAgent(includeWorkflowOutputsInResponse: true);
+            .AddAsAIAgent(new WorkflowAgentOptions { IncludeWorkflowOutputsInResponse = true });
         using var host = builder.Build();
         AIAgent agent = host.Services.GetRequiredKeyedService<AIAgent>(WorkflowName);
 
@@ -233,7 +233,7 @@ public class HostApplicationBuilderWorkflowExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that AddAsAIAgent with a name parameter uses that name instead of the workflow name.
+    /// Verifies that AddAsAIAgent uses the name in the options instead of the workflow name.
     /// </summary>
     [Fact]
     public void AddAsAIAgent_WithName_UsesProvidedName()
@@ -243,7 +243,7 @@ public class HostApplicationBuilderWorkflowExtensionsTests
         const string AgentName = "testAgent";
         var workflowBuilder = builder.AddWorkflow(WorkflowName, (sp, key) => CreateTestWorkflow(key));
 
-        var agentBuilder = workflowBuilder.AddAsAIAgent(AgentName);
+        var agentBuilder = workflowBuilder.AddAsAIAgent(new WorkflowAgentOptions { Name = AgentName });
 
         Assert.NotNull(agentBuilder);
 
@@ -274,7 +274,7 @@ public class HostApplicationBuilderWorkflowExtensionsTests
         const string AgentName = "myAgent";
 
         var workflowBuilder = builder.AddWorkflow(WorkflowName, (sp, key) => CreateTestWorkflow(key));
-        workflowBuilder.AddAsAIAgent(AgentName);
+        workflowBuilder.AddAsAIAgent(new WorkflowAgentOptions { Name = AgentName });
 
         var serviceProvider = builder.Build().Services;
 
@@ -301,7 +301,7 @@ public class HostApplicationBuilderWorkflowExtensionsTests
         const string AgentName = "testAgent";
         var workflowBuilder = builder.AddWorkflow(WorkflowName, (sp, key) => CreateTestWorkflow(key));
 
-        var agentBuilder = workflowBuilder.AddAsAIAgent(AgentName);
+        var agentBuilder = workflowBuilder.AddAsAIAgent(new WorkflowAgentOptions { Name = AgentName });
 
         Assert.NotNull(agentBuilder);
         Assert.IsType<IAgentHostBuilder>(agentBuilder, exactMatch: false);
@@ -335,8 +335,8 @@ public class HostApplicationBuilderWorkflowExtensionsTests
         const string WorkflowName = "testWorkflow";
         var workflowBuilder = builder.AddWorkflow(WorkflowName, (sp, key) => CreateTestWorkflow(key));
 
-        var agentBuilder1 = workflowBuilder.AddAsAIAgent("agent1");
-        var agentBuilder2 = workflowBuilder.AddAsAIAgent("agent2");
+        var agentBuilder1 = workflowBuilder.AddAsAIAgent(new WorkflowAgentOptions { Name = "agent1" });
+        var agentBuilder2 = workflowBuilder.AddAsAIAgent(new WorkflowAgentOptions { Name = "agent2" });
 
         Assert.NotNull(agentBuilder1);
         Assert.NotNull(agentBuilder2);
@@ -357,7 +357,7 @@ public class HostApplicationBuilderWorkflowExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that AddAsAIAgent with null name behaves the same as the parameterless overload.
+    /// Verifies that AddAsAIAgent uses the workflow name when the options do not specify a name.
     /// </summary>
     [Fact]
     public void AddAsAIAgent_WithNullName_UsesWorkflowName()
@@ -366,7 +366,7 @@ public class HostApplicationBuilderWorkflowExtensionsTests
         const string WorkflowName = "testWorkflow";
         var workflowBuilder = builder.AddWorkflow(WorkflowName, (sp, key) => CreateTestWorkflow(key));
 
-        var agentBuilder = workflowBuilder.AddAsAIAgent(name: null);
+        var agentBuilder = workflowBuilder.AddAsAIAgent(new WorkflowAgentOptions());
 
         Assert.NotNull(agentBuilder);
         Assert.Equal(WorkflowName, agentBuilder.Name);
@@ -388,7 +388,41 @@ public class HostApplicationBuilderWorkflowExtensionsTests
         var workflowBuilder = builder.AddWorkflow("testWorkflow", (sp, key) => CreateTestWorkflow(key));
 
         // Act & Assert
-        Assert.Throws<ArgumentException>(() => workflowBuilder.AddAsAIAgent(name: ""));
+        Assert.Throws<ArgumentException>(() => workflowBuilder.AddAsAIAgent(new WorkflowAgentOptions { Name = "" }));
+    }
+
+    [Fact]
+    public async Task AddAsAIAgent_CapturesOptionsAtRegistrationAsync()
+    {
+        // Arrange
+        var builder = new HostApplicationBuilder();
+        var workflowBuilder = builder.AddWorkflow("workflow", (_, name) => ChatMessageOutputWorkflow.Build(name));
+        var options = new WorkflowAgentOptions
+        {
+            Id = "original-id",
+            Name = "original-name",
+            Description = "Original description",
+            ExecutionEnvironment = InProcessExecution.OffThread.WithCheckpointing(CheckpointManager.CreateInMemory()),
+            IncludeWorkflowOutputsInResponse = true,
+        };
+
+        // Act
+        workflowBuilder.AddAsAIAgent(options);
+        options.Id = null;
+        options.Name = null;
+        options.Description = null;
+        options.ExecutionEnvironment = null;
+        options.IncludeWorkflowOutputsInResponse = false;
+        using var host = builder.Build();
+        var agent = host.Services.GetRequiredKeyedService<AIAgent>("original-name");
+        var response = await agent.RunAsync(new ChatMessage(ChatRole.User, "hello"));
+
+        // Assert
+        Assert.Equal("original-id", agent.Id);
+        Assert.Equal("original-name", agent.Name);
+        Assert.Equal("Original description", agent.Description);
+        Assert.True(agent.GetService<WorkflowAgentMetadata>()?.UsesOwnCheckpointStorage);
+        Assert.Equal("workflow output", response.Text);
     }
 
     /// <summary>
@@ -450,7 +484,7 @@ public class HostApplicationBuilderWorkflowExtensionsTests
         var workflowBuilder = builder.AddWorkflow(WorkflowName, (sp, key) => CreateTestWorkflow(key));
 
         // Act
-        workflowBuilder.AddAsAIAgent("agent", lifetime);
+        workflowBuilder.AddAsAIAgent(new WorkflowAgentOptions { Name = "agent" }, lifetime);
 
         // Assert
         var descriptor = builder.Services.FirstOrDefault(
