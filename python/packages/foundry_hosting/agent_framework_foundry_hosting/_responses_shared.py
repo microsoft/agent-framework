@@ -2020,6 +2020,7 @@ def _item_to_message(
     *,
     session: AgentSession | None = None,
     approval_ids: Mapping[str, str] | None = None,
+    mcp_approval_ids: Mapping[str, str] | None = None,
     _item_type_name: Literal["Item", "OutputItem"] = "Item",
 ) -> Message:
     """Converts an Item to a Message.
@@ -2028,6 +2029,8 @@ def _item_to_message(
         item: The Item to convert.
         session: Native session holding the agent's authoritative pending requests.
         approval_ids: Transport-only mapping from stored wire IDs to native request IDs.
+        mcp_approval_ids: Issued approval IDs mapped to the native approval IDs that ``mcp_call`` items
+            reference. An unmapped reference is dropped rather than forwarded as a native ID.
         _item_type_name: The item type name to include in unsupported-type errors.
 
     Returns:
@@ -2095,12 +2098,19 @@ def _item_to_message(
         return Message(role="assistant", contents=_reasoning_item_to_contents(item))
 
     if item["type"] == "mcp_call":
+        wire_approval_id = cast(Mapping[str, Any], item).get("approval_request_id")
+        native_approval_id = (
+            mcp_approval_ids.get(wire_approval_id)
+            if mcp_approval_ids is not None and isinstance(wire_approval_id, str) and wire_approval_id
+            else None
+        )
         contents = [
             Content.from_mcp_server_tool_call(
                 item["id"],
                 item["name"],
                 server_name=item["server_label"],
                 arguments=item["arguments"],
+                additional_properties={"approval_request_id": native_approval_id} if native_approval_id else None,
             )
         ]
         if (output := item.get("output")) is not None:
@@ -2339,6 +2349,8 @@ def _item_to_message(
 
 def _output_items_to_messages(  # pyright: ignore[reportUnusedFunction]
     history: Sequence[OutputItem],
+    *,
+    mcp_approval_ids: Mapping[str, str] | None = None,
 ) -> list[Message]:
     """Converts a sequence of OutputItem objects to a list of Message objects.
 
@@ -2348,6 +2360,9 @@ def _output_items_to_messages(  # pyright: ignore[reportUnusedFunction]
     Args:
         history (Sequence[OutputItem]): The sequence of OutputItem objects to convert.
 
+    Keyword Args:
+        mcp_approval_ids: Issued approval IDs mapped to the native approval IDs referenced by ``mcp_call`` items.
+
     Returns:
         list[Message]: The list of Message objects.
     """
@@ -2355,7 +2370,7 @@ def _output_items_to_messages(  # pyright: ignore[reportUnusedFunction]
     for item in history:
         if item["type"] in ("mcp_approval_request", "mcp_approval_response"):
             continue
-        messages.append(_output_item_to_message(item))
+        messages.append(_output_item_to_message(item, mcp_approval_ids=mcp_approval_ids))
     return messages
 
 
@@ -2449,12 +2464,18 @@ def _native_approval_id(  # pyright: ignore[reportUnusedFunction]
     return request_id
 
 
-def _output_item_to_message(item: OutputItem, *, session: AgentSession | None = None) -> Message:
+def _output_item_to_message(
+    item: OutputItem,
+    *,
+    session: AgentSession | None = None,
+    mcp_approval_ids: Mapping[str, str] | None = None,
+) -> Message:
     """Converts an OutputItem to a Message.
 
     Args:
         item (OutputItem): The OutputItem to convert.
         session: Native session holding the agent's authoritative pending requests.
+        mcp_approval_ids: Issued approval IDs mapped to the native approval IDs referenced by ``mcp_call`` items.
 
     Returns:
         Message: The converted Message.
@@ -2489,6 +2510,7 @@ def _output_item_to_message(item: OutputItem, *, session: AgentSession | None = 
     return _item_to_message(
         cast(Item, item),
         session=session,
+        mcp_approval_ids=mcp_approval_ids,
         _item_type_name="OutputItem",
     )
 

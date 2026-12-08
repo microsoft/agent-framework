@@ -457,7 +457,11 @@ async def _exclude_uncommitted_history(
 
 
 def _history_items_to_messages(
-    history: Sequence[OutputItem], parsed_input_history: Mapping[str, Any], *, custom_parser_enabled: bool
+    history: Sequence[OutputItem],
+    parsed_input_history: Mapping[str, Any],
+    *,
+    custom_parser_enabled: bool,
+    mcp_approval_ids: Mapping[str, str] | None = None,
 ) -> list[Message]:
     """Restore parsed inputs while keeping unparsed historical inputs from leaking into model history."""
     grouped_markers: dict[str, list[tuple[str, int, int, Mapping[str, Any]]]] = {}
@@ -552,7 +556,7 @@ def _history_items_to_messages(
                 messages.extend(parsed_groups[group_id])
                 restored_groups.add(group_id)
             continue
-        messages.extend(_output_items_to_messages((item,)))
+        messages.extend(_output_items_to_messages((item,), mcp_approval_ids=mcp_approval_ids))
     return messages
 
 
@@ -801,6 +805,33 @@ def _outbound_approval_ids(
         if isinstance(request_id, str) and isinstance(wire_id, str):
             outbound[request_id] = wire_id
     return outbound
+
+
+def _inbound_mcp_approval_ids(session: AgentSession | None) -> dict[str, str]:
+    """Map issued approval IDs back to the native approval IDs recorded with their decisions."""
+    if session is None:
+        return {}
+    raw_records = session.state.get(_APPROVAL_DECISIONS_KEY)
+    raw_staged = session.state.get(_PENDING_APPROVAL_DECISIONS_KEY)
+    records: list[Any] = list(cast(list[Any], raw_records)) if isinstance(raw_records, list) else []
+    if isinstance(raw_staged, Mapping):
+        for batch in cast(Mapping[str, Any], raw_staged).values():
+            if isinstance(batch, list):
+                records.extend(cast(list[Any], batch))
+    inbound: dict[str, str] = {}
+    ambiguous: set[str] = set()
+    for raw_record in records:
+        if not isinstance(raw_record, Mapping):
+            continue
+        record = cast(Mapping[str, Any], raw_record)
+        wire_id = record.get("approval_request_id")
+        request_id = record.get("request_id")
+        if not isinstance(wire_id, str) or not wire_id or not isinstance(request_id, str) or not request_id:
+            continue
+        if inbound.get(wire_id, request_id) != request_id:
+            ambiguous.add(wire_id)
+        inbound[wire_id] = request_id
+    return {wire_id: request_id for wire_id, request_id in inbound.items() if wire_id not in ambiguous}
 
 
 def _arguments_sha256(arguments: object) -> str:
@@ -1868,7 +1899,10 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     open_calls.add(call)
             _bind_call_outputs(current_input_items, open_calls)
         history_messages = _history_items_to_messages(
-            history_items, parsed_history, custom_parser_enabled=self._parse_input is not None
+            history_items,
+            parsed_history,
+            custom_parser_enabled=self._parse_input is not None,
+            mcp_approval_ids=_inbound_mcp_approval_ids(resolved_session),
         )
         if rejected_ids is not None and stored:
             state[_HOSTED_REJECTED_HISTORY_IDS_KEY] = sorted(rejected_ids)

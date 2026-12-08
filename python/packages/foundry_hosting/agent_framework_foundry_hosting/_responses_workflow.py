@@ -82,6 +82,8 @@ from ._shared import (
 from ._toolbox import _normalize_allowed_oauth_consent_origins  # pyright: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)
+# Private response state: native approval request ID -> approval ID issued to the caller.
+_MCP_APPROVAL_WIRE_IDS_KEY = "_foundry_mcp_approval_wire_ids"
 
 
 @dataclass
@@ -208,6 +210,33 @@ def _validate_reply_part(part: object) -> MessageContent:
     else:
         raise ValueError(f"Unsupported content part type: {part_type}")
     return cast(MessageContent, fields)
+
+
+def _reply_approval_wire_ids(run: HostedWorkflowRun) -> dict[str, str]:
+    """Map native approval request IDs pending in the reply checkpoint to the approval IDs issued for them."""
+    wire_ids: dict[str, str] = {}
+    for wire_id, request_id in run.approvals.items():
+        pending = run.pending_requests.get(request_id)
+        if (
+            pending is not None
+            and isinstance(pending.data, Content)
+            and pending.data.type == "function_approval_request"
+            and pending.data.id
+        ):
+            wire_ids[pending.data.id] = wire_id
+    return wire_ids
+
+
+def _stored_approval_wire_ids(stream: ResponseEventStream) -> dict[str, str]:
+    """Read the reply's approval identity mapping persisted with the response envelope."""
+    raw = _hosted_internal_metadata(stream).get(_MCP_APPROVAL_WIRE_IDS_KEY)
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping) or not all(
+        isinstance(key, str) and isinstance(value, str) for key, value in cast(Mapping[Any, Any], raw).items()
+    ):
+        raise RuntimeError("The persisted approval identity metadata is invalid.")
+    return dict(cast(Mapping[str, str], raw))
 
 
 def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str, Any]:
@@ -706,6 +735,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 turn = await turn
             phase = "input validation"
             turn = run.validate_turn(turn)
+            if not context.is_recovery and turn.responses is not None:
+                approval_wire_ids = _reply_approval_wire_ids(run)
+                if approval_wire_ids:
+                    _hosted_internal_metadata(stream)[_MCP_APPROVAL_WIRE_IDS_KEY] = approval_wire_ids
             if (
                 run.stored
                 and turn.input is not None
@@ -739,6 +772,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             aliases = dict(run.approvals) if context.is_recovery else {}
             represented_pending: set[str] = set(run.pending_requests) if context.is_recovery else set()
             tracker = _OutputItemTracker(stream, self._allowed_origins)
+            tracker.set_approval_wire_ids(_stored_approval_wire_ids(stream))
 
             async def flush(
                 checkpoint_id: str | None,
@@ -760,6 +794,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 draft.emit_created()
                 draft.emit_in_progress()
                 next_tracker = _OutputItemTracker(draft, self._allowed_origins)
+                next_tracker.set_approval_wire_ids(_stored_approval_wire_ids(draft))
                 events: list[ResponseStreamEvent] = []
                 final_index = next(
                     (

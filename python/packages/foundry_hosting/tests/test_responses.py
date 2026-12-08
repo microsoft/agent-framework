@@ -12381,6 +12381,70 @@ class TestFunctionApprovalRoundTrip:
         stored_calls = {item["id"] for item in snapshots[0]["output"] if item["type"] == "mcp_call"}
         assert stored_calls == set(expected)
 
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_inbound_mcp_call_maps_issued_approval_request_id_to_native(
+        self, stream: bool, approval_session: Callable[[Content], AgentSession]
+    ) -> None:
+        from agent_framework._tools import _store_pending_approval_requests
+
+        request = _make_function_approval_request_content(request_id="native-a", call_id="call-a")
+        resumed_call = Content.from_mcp_server_tool_call(
+            call_id="mcp-a",
+            tool_name="delete_file",
+            server_name="my_server",
+            arguments='{"path": "/foo"}',
+            raw_representation={"approval_request_id": "native-a"},
+        )
+        agent = _make_agent()
+        follow_up_messages: list[Message] = []
+
+        def run(*args: Any, **kwargs: Any) -> ResponseStream[AgentResponseUpdate, AgentResponse]:
+            session = kwargs["session"]
+            if agent.run.call_count == 1:
+                _store_pending_approval_requests(session, [request])
+                contents: list[Content] = [request]
+            elif agent.run.call_count == 2:
+                _store_pending_approval_requests(session, [])
+                contents = [resumed_call]
+            else:
+                follow_up_messages.extend(args[0] if args else kwargs["messages"])
+                contents = [Content.from_text("done")]
+
+            async def updates() -> AsyncIterator[AgentResponseUpdate]:
+                for content in contents:
+                    yield AgentResponseUpdate(role="assistant", contents=[content])
+
+            return ResponseStream(updates(), finalizer=AgentResponse.from_updates)
+
+        agent.run = MagicMock(side_effect=run)
+        server = _make_server(agent, session_store=SessionStore())
+        first = (await _post(server)).json()
+        [wire_id] = [item["id"] for item in first["output"] if item["type"] == "mcp_approval_request"]
+        approved = (
+            await _post_json(
+                server,
+                {
+                    "input": [{"type": "mcp_approval_response", "approval_request_id": wire_id, "approve": True}],
+                    "previous_response_id": first["id"],
+                },
+            )
+        ).json()
+        assert approved["status"] == "completed", approved
+
+        final = await _post_json(
+            server,
+            {"input": "next", "previous_response_id": approved["id"], "stream": stream},
+        )
+        final_body = _parse_sse_events(final.text)[-1]["data"]["response"] if stream else final.json()
+        assert final_body["status"] == "completed", final_body
+        calls = {
+            content.call_id: content.additional_properties.get("approval_request_id")
+            for message in follow_up_messages
+            for content in message.contents
+            if content.type == "mcp_server_tool_call"
+        }
+        assert calls == {"mcp-a": "native-a"}
+
     async def test_provider_background_recovery_preserves_mcp_approval_request_id(
         self,
         approval_session: Callable[[Content], AgentSession],
@@ -13770,8 +13834,9 @@ class TestParallelRequestReads:
             session: Any = None,
             approval_ids: Any = None,
             include_hosted_approval_requests: bool = False,
+            mcp_approval_ids: Any = None,
         ) -> list[Any]:
-            del session, approval_ids, include_hosted_approval_requests
+            del session, approval_ids, include_hosted_approval_requests, mcp_approval_ids
             return list(items)
 
         monkeypatch.setattr("agent_framework_foundry_hosting._responses_agent._items_to_messages", _passthrough)
