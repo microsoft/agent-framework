@@ -30,6 +30,7 @@
     <Project Path="samples/02-agents/AgentProviders/azure/Agent_With_AzureOpenAIResponses_ComputerUse/Agent_With_AzureOpenAIResponses_ComputerUse.csproj" />
     <Project Path="samples/02-agents/AgentProviders/custom/Agent_With_CustomImplementation/Agent_With_CustomImplementation.csproj" />
     <Project Path="samples/02-agents/AgentProviders/dapr/Agent_With_Dapr/Agent_With_Dapr.csproj" />
+    <Project Path="samples/02-agents/AgentProviders/foundry-local/Agent_With_FoundryLocal/Agent_With_FoundryLocal.csproj" />
     <Project Path="samples/02-agents/AgentProviders/microsoft-copilot/Agent_With_MicrosoftCopilot/Agent_With_MicrosoftCopilot.csproj" />
     <Project Path="samples/02-agents/AgentProviders/microsoft-copilot/Agent_With_MicrosoftCopilot_BYOK/Agent_With_MicrosoftCopilot_BYOK.csproj" />
     <Project Path="samples/02-agents/AgentProviders/google-gemini/Agent_With_GoogleGemini/Agent_With_GoogleGemini.csproj" />
