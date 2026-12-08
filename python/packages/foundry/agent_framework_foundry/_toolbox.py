@@ -39,7 +39,7 @@ from agent_framework._tools import (
 from agent_framework.exceptions import ToolExecutionException, UserInputRequiredException
 from mcp import MCPError
 from mcp.types import Tool
-from typing_extensions import Sentinel, override
+from typing_extensions import override
 
 from ._feature_usage import FeatureIndex
 from ._toolbox_context import (
@@ -119,7 +119,6 @@ def _validate_toolbox_endpoint(endpoint: str, *, allow_non_foundry_endpoint: boo
             "the agent's Microsoft Entra token and platform request headers. Pass "
             "allow_non_foundry_endpoint=True only for an endpoint you trust with them."
         )
-_UNSET_DISCOVERY_LIMIT = Sentinel("_UNSET_DISCOVERY_LIMIT")
 
 
 def _build_toolbox_features_header(additional_features: str | None) -> str:
@@ -897,8 +896,8 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         disable_load_skill_approval: bool = False,
         disable_read_skill_resource_approval: bool = False,
         disable_run_skill_script_approval: bool = False,
-        max_discovery_items: int | Sentinel | None = _UNSET_DISCOVERY_LIMIT,
-        mcp_skill_discovery_timeout: int | Sentinel | None = _UNSET_DISCOVERY_LIMIT,
+        max_discovery_items: int | None = 1_000,
+        mcp_skill_discovery_timeout: int | None = 10,
         max_skill_resources: int | None = None,
         max_skill_size_bytes: int | None = None,
         archive_resource_extensions: tuple[str, ...] | None = None,
@@ -963,11 +962,11 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 ``run_skill_script`` tool with ``approval_mode="never_require"``.
                 Defaults to ``False``.
             max_discovery_items: Maximum skills published from an extension listing.
-                When omitted, uses the source default; ``None`` disables the cap.
-                The SDK fetches all pages before the cap is applied.
+                Defaults to 1,000; ``None`` disables the cap. The SDK fetches all
+                pages before the cap is applied.
             mcp_skill_discovery_timeout: Maximum whole seconds for fetching the complete
-                extension ``skills/list`` catalog. When omitted, uses the source default;
-                ``None`` disables the timeout.
+                extension ``skills/list`` catalog. Defaults to 10; ``None`` disables
+                the timeout.
             max_skill_resources: Maximum resources per extension-listed skill.
                 ``None`` uses the source default.
             max_skill_size_bytes: Maximum combined resource size per extension-listed
@@ -1009,11 +1008,10 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 )
                 await ResponsesHostServer(agent).run_async()
         """
-        source_options: dict[str, Any] = {}
-        if not isinstance(max_discovery_items, Sentinel):
-            source_options["max_discovery_items"] = max_discovery_items
-        if not isinstance(mcp_skill_discovery_timeout, Sentinel):
-            source_options["mcp_skill_discovery_timeout"] = mcp_skill_discovery_timeout
+        source_options: dict[str, Any] = {
+            "max_discovery_items": max_discovery_items,
+            "mcp_skill_discovery_timeout": mcp_skill_discovery_timeout,
+        }
         if max_skill_resources is not None:
             source_options["max_skill_resources"] = max_skill_resources
         if max_skill_size_bytes is not None:
@@ -1032,6 +1030,8 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         # SkillsProvider won't auto-cache a caller source, so compose a bounded
         # single-identity cache here. Replacing (rather than keying) the cache on
         # identity changes avoids retaining one bucket per high-cardinality call ID.
+        # The live connection is part of the identity because listed skills stay
+        # bound to the Client that listed them, even after a same-header reconnect.
         source: SkillsSource = _FoundryToolboxSkillsSource(self.skills_source(MCPSkillsSourceOptions(**source_options)))
         if not disable_caching:
             source = DeduplicatingSkillsSource(
@@ -1041,6 +1041,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                         *self._resource_identity(),
                         ("generation", str(self._transport_generation)),
                     ),
+                    connection_provider=lambda: self._connection,
                     refresh_interval=cache_refresh_interval,
                 )
             )
@@ -1123,26 +1124,34 @@ class _FoundryToolboxSkillsSource(SkillsSource):
 
 
 class _FoundryToolboxCachingSkillsSource(SkillsSource):
-    """Cache skills only while the effective Toolbox header identity is unchanged."""
+    """Cache skills only while the Toolbox caller identity and live connection are unchanged."""
 
     def __init__(
         self,
         source: SkillsSource,
         *,
         identity_provider: Callable[[], tuple[tuple[str, str | None], ...]],
+        connection_provider: Callable[[], object | None],
         refresh_interval: timedelta | None,
     ) -> None:
         self._source = source
         self._identity_provider = identity_provider
+        self._connection_provider = connection_provider
         self._refresh_interval = refresh_interval
         self._lock = asyncio.Lock()
         self._identity: tuple[tuple[str, str | None], ...] | None = None
+        self._connection: object | None = None
         self._cache: CachingSkillsSource | None = None
 
     async def get_skills(self, context: SkillsSourceContext) -> list[Skill]:
         identity = self._identity_provider()
         async with self._lock:
-            if self._cache is None or identity != self._identity:
+            connection = self._connection_provider()
+            if self._cache is None or identity != self._identity or connection is not self._connection:
                 self._identity = identity
                 self._cache = CachingSkillsSource(self._source, refresh_interval=self._refresh_interval)
-            return await self._cache.get_skills(context)
+            skills = await self._cache.get_skills(context)
+            # Record the connection that served the listing; a header-driven reconnect
+            # inside the operation scope may have replaced the one observed above.
+            self._connection = self._connection_provider()
+            return skills
