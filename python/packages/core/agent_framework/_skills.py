@@ -5722,7 +5722,7 @@ class MCPSkillsSource(SkillsSource):
         """
         mark_feature_used(FeatureIndex.CORE_MCP_SKILLS_SOURCE)
         connection = self._connection_provider()
-        skills_client = self._negotiated_skills_client(connection)
+        skills_client = connection.skills_extension()
         if skills_client is not None and connection.client is not None:
             return await self._get_listed_skills(skills_client, connection.client)
 
@@ -5762,27 +5762,6 @@ class MCPSkillsSource(SkillsSource):
 
         logger.info("Successfully loaded %d skills from MCP server", len(skills))
         return skills
-
-    @staticmethod
-    def _negotiated_skills_client(connection: _MCPConnection) -> SkillsClient | None:
-        """Return the typed Skills API when the Client opted in and the server advertises it."""
-        client = connection.client
-        if client is None:
-            return None
-
-        try:
-            from mcp.client.extensions.skills import Skills
-            from mcp.shared.skills import EXTENSION_ID
-        except ImportError:
-            # Supported MCP SDK releases without the Skills extension can only use the legacy index.
-            return None
-
-        if not any(isinstance(extension, Skills) for extension in client.extensions or ()):
-            return None
-        server_extensions = client.server_capabilities.extensions
-        if not isinstance(server_extensions, Mapping) or server_extensions.get(EXTENSION_ID) is None:
-            return None
-        return client.extension(Skills)
 
     async def _get_listed_skills(self, skills_client: SkillsClient, client: Client) -> list[Skill]:
         """List skills through the negotiated extension without falling back to the legacy index."""
