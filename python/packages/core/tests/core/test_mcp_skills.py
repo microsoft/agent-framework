@@ -48,7 +48,7 @@ from agent_framework._skills import InlineSkillResource, _fully_unquote, _Listed
 from agent_framework._tools import _finalize_function_result  # pyright: ignore[reportPrivateUsage]
 
 from .conftest import MockAgent
-from .mcp_skills_helpers import make_listed_skill, make_skills_server
+from .mcp_skills_helpers import CHECKLIST_TEXT, make_listed_skill, make_skill_md, make_skills_server
 
 # ---------------------------------------------------------------------------
 # Fixtures & helpers
@@ -1994,84 +1994,9 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
     _RESOURCES: ClassVar[dict[str, str]] = {
         "skill://index.json": SAMPLE_SKILL_INDEX,
-        "skill://unit-converter/SKILL.md": SAMPLE_SKILL_MD,
-        _CHECKLIST_URI: "Checklist",
+        "skill://unit-converter/SKILL.md": make_skill_md(),
+        _CHECKLIST_URI: CHECKLIST_TEXT,
     }
-
-    @staticmethod
-    def _listed_skill(name: str = "unit-converter", *, dynamic: bool = False) -> MCPListedSkill:
-        skill_md_uri = f"skill://{name}/SKILL.md"
-        description = "Convert between common units." if name == "unit-converter" else f"The {name} skill."
-        content = (
-            SAMPLE_SKILL_MD
-            if name == "unit-converter"
-            else f"---\nname: {name}\ndescription: {description}\n---\n# {name}\n"
-        )
-        resources: Any = "dynamic"
-        if not dynamic:
-            resources = [
-                MCPListedSkillResource(
-                    uri=skill_md_uri,
-                    digest="sha256:" + hashlib.sha256(content.encode()).hexdigest(),
-                    size=len(content.encode()),
-                ),
-                MCPListedSkillResource(
-                    uri=f"skill://{name}/references/checklist.md",
-                    digest="sha256:" + hashlib.sha256(b"Checklist").hexdigest(),
-                    size=len(b"Checklist"),
-                ),
-            ]
-        return MCPListedSkill(
-            uri=skill_md_uri,
-            frontmatter={"name": name, "description": description},
-            resources=resources,
-        )
-
-    @classmethod
-    def _server(
-        cls,
-        *,
-        advertise: bool = True,
-        list_skills: Callable[..., Any] | None = None,
-        extra_resources: Mapping[str, str] | None = None,
-    ) -> tuple[Any, list[str]]:
-        from mcp.server.mcpserver import MCPServer
-        from mcp.server.skills import Skills as ServerSkills
-        from mcp.shared.skills import GetSkillResult, ListSkillsResult
-
-        reads: list[str] = []
-        listed = cls._listed_skill()
-
-        async def default_list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
-            return ListSkillsResult(skills=[listed])
-
-        async def get_skill(_ctx: Any, _params: Any) -> GetSkillResult:
-            return GetSkillResult(skill=listed)
-
-        extensions = (
-            [
-                ServerSkills(
-                    list_skills=list_skills or default_list_skills,
-                    get_skill=get_skill,
-                )
-            ]
-            if advertise
-            else []
-        )
-        server = MCPServer("catalog", extensions=extensions)
-
-        def register(uri: str, text: str) -> None:
-            @server.resource(uri)
-            def _read() -> str:
-                reads.append(uri)
-                return text
-
-        register("skill://index.json", SAMPLE_SKILL_INDEX)
-        register("skill://unit-converter/SKILL.md", SAMPLE_SKILL_MD)
-        register(cls._CHECKLIST_URI, "Checklist")
-        for uri, text in (extra_resources or {}).items():
-            register(uri, text)
-        return server, reads
 
     async def test_negotiated_extension_lists_skills_without_reading_index(self) -> None:
         from mcp.client.extensions.skills import Skills
@@ -2087,7 +2012,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
             assert skill.server_name == "catalog"
             assert skill.frontmatter.name == "unit-converter"
             assert skill.advertised_skill == make_listed_skill()
-            assert await skill.get_content() == SAMPLE_SKILL_MD
+            assert await skill.get_content() == make_skill_md()
             resource = await skill.get_resource("references/checklist.md")
             assert resource is not None
             assert await resource.read() == "Checklist"
@@ -2098,7 +2023,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
     async def test_server_label_overrides_server_info_name(self) -> None:
         from mcp.client.extensions.skills import Skills
 
-        server, _ = self._server()
+        server, _ = make_skills_server(self._RESOURCES)
         async with Client(server, extensions=[Skills()]) as client:
             skills = await MCPSkillsSource(client=client, server_label="docs").get_skills(_SOURCE_CTX)
             assert len(skills) == 1
@@ -2110,7 +2035,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
         from mcp.client.extensions.skills import Skills
         from mcp.shared.skills import ListSkillsResult
 
-        oversized = self._listed_skill("another-skill")
+        oversized = make_listed_skill("another-skill")
         assert isinstance(oversized.resources, list)
         oversized.resources.append(
             MCPListedSkillResource(
@@ -2121,9 +2046,9 @@ class TestMCPSkillsSourceExtensionDiscovery:
         )
 
         async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
-            return ListSkillsResult(skills=[self._listed_skill(), oversized])
+            return ListSkillsResult(skills=[make_listed_skill(), oversized])
 
-        server, reads = self._server(list_skills=list_skills)
+        server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
         async with Client(server, extensions=[Skills()]) as client:
             source = MCPSkillsSource(client=client, max_skill_resources=2)
             with pytest.raises(ValueError, match="max_skill_resources=2"):
@@ -2133,10 +2058,10 @@ class TestMCPSkillsSourceExtensionDiscovery:
     async def test_listed_skill_results_preserve_operation_specific_ifc(self) -> None:
         from mcp.client.extensions.skills import Skills
 
-        server, _ = self._server()
+        server, _ = make_skills_server(self._RESOURCES)
         skill_uri = "skill://unit-converter/SKILL.md"
         responses = {
-            skill_uri: _make_text_result(SAMPLE_SKILL_MD, uri=skill_uri, meta=_PRIVATE_IFC_META),
+            skill_uri: _make_text_result(make_skill_md(), uri=skill_uri, meta=_PRIVATE_IFC_META),
             self._CHECKLIST_URI: _make_text_result("Checklist", uri=self._CHECKLIST_URI),
         }
         async with Client(server, extensions=[Skills()]) as client:
@@ -2149,7 +2074,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
                     skill_name="unit-converter",
                     resource_name="references/checklist.md",
                 )
-        assert first[0].text == cached[0].text == SAMPLE_SKILL_MD
+        assert first[0].text == cached[0].text == make_skill_md()
         assert resource[0].text == "Checklist"
         _assert_ifc_label(first, _AUTHORITATIVE_IFC_LABEL)
         _assert_ifc_label(cached, _AUTHORITATIVE_IFC_LABEL)
@@ -2428,10 +2353,10 @@ class TestMCPSkillsSourceExtensionDiscovery:
         async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
             return ListSkillsResult(skills=[make_listed_skill(), make_listed_skill("dynamic-skill", dynamic=True)])
 
-        skill_md = "---\nname: dynamic-skill\ndescription: The dynamic-skill skill.\n---\n# dynamic-skill\n"
-        server, reads = self._server(
+        skill_md = make_skill_md("dynamic-skill")
+        server, reads = make_skills_server(
+            {**self._RESOURCES, skill_md_uri: skill_md, nested_resource_uri: CHECKLIST_TEXT},
             list_skills=list_skills,
-            extra_resources={skill_md_uri: skill_md, nested_resource_uri: "Checklist"},
         )
         async with Client(server, extensions=[Skills()]) as client:
             skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
