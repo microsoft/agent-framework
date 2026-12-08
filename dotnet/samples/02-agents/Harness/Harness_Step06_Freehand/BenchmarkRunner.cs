@@ -1,0 +1,358 @@
+﻿// Copyright (c) Microsoft. All rights reserved.
+
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using Azure.AI.Projects;
+using Harness_Step06_Freehand.Scenarios;
+using Microsoft.Agents.AI;
+using Microsoft.Extensions.AI;
+
+namespace Harness_Step06_Freehand;
+
+/// <summary>
+/// Full recorded telemetry and external verification outcome for a single benchmark trial.
+/// </summary>
+internal sealed record BenchmarkRunResult(
+    string Model,
+    string Arm,
+    string ScenarioId,
+    int Round,
+    bool Passed,
+    string VerificationSummary,
+    string VerificationDetails,
+    int Turns,
+    int TotalToolCalls,
+    Dictionary<string, int> ToolCallsByName,
+    long FirstTurnInputTokens,
+    long PeakContextTokens,
+    long InputTokens,
+    long CachedInputTokens,
+    long OutputTokens,
+    long ReasoningTokens,
+    double EstimatedCostUsd,
+    double ElapsedSeconds,
+    bool BudgetExceeded,
+    bool ContextLimitExceeded,
+    int TranscriptEdits,
+    int TranscriptRevertedEdits,
+    int Compactions,
+    string? ErrorMessage);
+
+/// <summary>
+/// Executes controlled head-to-head benchmarks across MAF harness arms, models, and native C# scenarios,
+/// verifying every trial with an external tamper-resistant verifier and exporting JSON + Markdown reports.
+/// </summary>
+internal static class BenchmarkRunner
+{
+    private static readonly JsonSerializerOptions s_jsonIndented = new() { WriteIndented = true };
+
+    public static IReadOnlyList<IBenchmarkScenario> AllScenarios { get; } =
+    [
+        new LedgerRepairScenario(),
+        new TimeoutOptimizerScenario(),
+        new NoisyTriageScenario(),
+        new ComplianceAuditScenario(),
+    ];
+
+    /// <summary>
+    /// Verifies offline (without any LLM calls) that every generated scenario starts failing AND passes
+    /// 100% inside the Linux .NET 11 Docker container when its reference solution is applied.
+    /// </summary>
+    public static async Task<int> VerifyScenariosAsync(CancellationToken cancellationToken = default)
+    {
+        Console.WriteLine("Verifying all 4 native C# (.NET 11) scenarios (initial FAIL + reference PASS)...");
+        int failures = 0;
+
+        foreach (IBenchmarkScenario scenario in AllScenarios)
+        {
+            string ws = Path.Combine(Path.GetTempPath(), $"fh-sanity-{scenario.Id}-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(ws);
+            try
+            {
+                _ = scenario.CreateWorkspace(ws);
+                VerificationResult initial = await scenario.VerifyAsync(ws, cancellationToken).ConfigureAwait(false);
+                if (initial.Passed)
+                {
+                    Console.WriteLine($"  [UNEXPECTED INITIAL PASS] {scenario.Id}: {initial.Summary}");
+                    failures++;
+                    continue;
+                }
+
+                scenario.ApplyReferenceSolution(ws);
+                VerificationResult fixedResult = await scenario.VerifyAsync(ws, cancellationToken).ConfigureAwait(false);
+                if (!fixedResult.Passed)
+                {
+                    Console.WriteLine($"  [UNEXPECTED REFERENCE FAIL] {scenario.Id}: {fixedResult.Summary}\n{fixedResult.Details}");
+                    failures++;
+                }
+                else
+                {
+                    Console.WriteLine($"  [OK] {scenario.Id}: initial={initial.Summary} | reference={fixedResult.Summary}");
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(ws, recursive: true); } catch { }
+            }
+        }
+
+        return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// Runs the requested benchmark matrix and writes <c>benchmark-results.json</c> and <c>benchmark-summary.md</c>.
+    /// </summary>
+    public static async Task<List<BenchmarkRunResult>> RunMatrixAsync(
+        AIProjectClient projectClient,
+        IReadOnlyList<string> models,
+        IReadOnlyList<HarnessArm> arms,
+        IReadOnlyList<IBenchmarkScenario> scenarios,
+        int rounds,
+        ReasoningEffort? reasoningEffort,
+        string outputDirectory,
+        int? contextWindowOverride = null,
+        CancellationToken cancellationToken = default)
+    {
+        Directory.CreateDirectory(outputDirectory);
+        string resultsJsonPath = Path.Combine(outputDirectory, "benchmark-results.json");
+        string summaryMdPath = Path.Combine(outputDirectory, "benchmark-summary.md");
+
+        List<BenchmarkRunResult> results = [];
+        int totalTrials = models.Count * scenarios.Count * arms.Count * rounds;
+        int currentTrial = 0;
+
+        Console.WriteLine(
+            "Starting MAF Freehand vs HarnessAgent benchmark: " +
+            $"{models.Count} model(s) x {scenarios.Count} task(s) x {arms.Count} arm(s) x {rounds} round(s) = {totalTrials} trials.");
+        Console.WriteLine($"Output directory: {outputDirectory}");
+
+        foreach (string model in models)
+        {
+            foreach (IBenchmarkScenario scenario in scenarios)
+            {
+                for (int round = 1; round <= rounds; round++)
+                {
+                    foreach (HarnessArm arm in arms)
+                    {
+                        currentTrial++;
+                        Console.WriteLine(
+                            $"\n[{currentTrial}/{totalTrials}] model={model} | task={scenario.Id} | arm={arm} | round={round}");
+
+                        BenchmarkRunResult trialResult = await RunSingleTrialAsync(
+                            projectClient,
+                            model,
+                            arm,
+                            scenario,
+                            round,
+                            reasoningEffort,
+                            contextWindowOverride,
+                            cancellationToken).ConfigureAwait(false);
+
+                        results.Add(trialResult);
+                        PrintTrialLine(trialResult);
+
+                        // Persist incremental results after every trial so long runs never lose data.
+                        await File.WriteAllTextAsync(
+                            resultsJsonPath,
+                            JsonSerializer.Serialize(results, s_jsonIndented),
+                            Encoding.UTF8,
+                            cancellationToken).ConfigureAwait(false);
+
+                        string markdown = BuildMarkdownSummary(results);
+                        await File.WriteAllTextAsync(
+                            summaryMdPath,
+                            markdown,
+                            Encoding.UTF8,
+                            cancellationToken).ConfigureAwait(false);
+
+                        // Brief cooldown between trials to avoid tripping per-minute Foundry TPM quotas.
+                        await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken).ConfigureAwait(false);
+                    }
+                }
+            }
+        }
+
+        Console.WriteLine("\n================ BENCHMARK SUMMARY ================\n");
+        Console.WriteLine(BuildMarkdownSummary(results));
+        Console.WriteLine($"Saved JSON: {resultsJsonPath}");
+        Console.WriteLine($"Saved Markdown: {summaryMdPath}");
+        return results;
+    }
+
+    private static async Task<BenchmarkRunResult> RunSingleTrialAsync(
+        AIProjectClient projectClient,
+        string model,
+        HarnessArm arm,
+        IBenchmarkScenario scenario,
+        int round,
+        ReasoningEffort? reasoningEffort,
+        int? contextWindowOverride,
+        CancellationToken cancellationToken)
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"fh-bench-{scenario.Id}-{arm}-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        string taskPrompt = scenario.CreateWorkspace(workspace);
+        BuiltHarnessRun? built = null;
+        string? errorMessage = null;
+
+        try
+        {
+            built = await FreehandAgentFactory.CreateAsync(
+                arm,
+                projectClient,
+                model,
+                workspace,
+                scenario.BudgetUsd,
+                contextWindowOverride ?? scenario.ContextLimitTokens,
+                reasoningEffort,
+                verboseConsole: false,
+                cancellationToken).ConfigureAwait(false);
+
+            // Hard wall-clock safety cap per trial (10 minutes) so a stuck loop cannot hang the matrix.
+            using CancellationTokenSource trialCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            trialCts.CancelAfter(TimeSpan.FromMinutes(10));
+
+            AgentSession session = await built.Agent.CreateSessionAsync(trialCts.Token).ConfigureAwait(false);
+            _ = await built.Agent.RunAsync(taskPrompt, session, cancellationToken: trialCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            errorMessage = "Trial wall-clock timeout (10 minutes exceeded).";
+        }
+        catch (Exception ex)
+        {
+            errorMessage = $"{ex.GetType().Name}: {ex.Message}";
+        }
+        finally
+        {
+            if (built is not null)
+            {
+                await built.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
+        VerificationResult verification;
+        try
+        {
+            verification = await scenario.VerifyAsync(workspace, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            verification = new VerificationResult(false, $"FAIL (verifier error: {ex.GetType().Name})", ex.Message);
+        }
+        finally
+        {
+            try { Directory.Delete(workspace, recursive: true); } catch { }
+        }
+
+        UsageMeterChatClient? meter = built?.Meter;
+        return new BenchmarkRunResult(
+            Model: model,
+            Arm: arm.ToString(),
+            ScenarioId: scenario.Id,
+            Round: round,
+            Passed: verification.Passed,
+            VerificationSummary: verification.Summary,
+            VerificationDetails: verification.Details,
+            Turns: meter?.Turns ?? 0,
+            TotalToolCalls: meter?.TotalToolCalls ?? 0,
+            ToolCallsByName: meter is not null ? new Dictionary<string, int>(meter.ToolCallsByName, StringComparer.Ordinal) : new(StringComparer.Ordinal),
+            FirstTurnInputTokens: meter?.FirstTurnInputTokens ?? 0,
+            PeakContextTokens: meter?.PeakContextTokens ?? 0,
+            InputTokens: meter?.InputTokens ?? 0,
+            CachedInputTokens: meter?.CachedInputTokens ?? 0,
+            OutputTokens: meter?.OutputTokens ?? 0,
+            ReasoningTokens: meter?.ReasoningTokens ?? 0,
+            EstimatedCostUsd: meter?.EstimatedCostUsd ?? 0.0,
+            ElapsedSeconds: meter?.Elapsed.TotalSeconds ?? 0.0,
+            BudgetExceeded: meter?.BudgetExceeded ?? false,
+            ContextLimitExceeded: meter?.ContextLimitExceeded ?? false,
+            TranscriptEdits: built?.FileHistory?.ModelEditCount ?? 0,
+            TranscriptRevertedEdits: built?.FileHistory?.RevertedEditCount ?? 0,
+            Compactions: built?.CompactionCounter?.CompactionCount ?? 0,
+            ErrorMessage: errorMessage);
+    }
+
+    private static void PrintTrialLine(BenchmarkRunResult r)
+    {
+        string status = r.Passed ? "PASS" : "FAIL";
+        string tools = r.ToolCallsByName.Count == 0
+            ? "none"
+            : string.Join(", ", r.ToolCallsByName.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key}={kv.Value}"));
+        string extras = string.Create(
+            CultureInfo.InvariantCulture,
+            $"edits={r.TranscriptEdits}(rev={r.TranscriptRevertedEdits}), compactions={r.Compactions}");
+        if (r.BudgetExceeded) { extras += ", BUDGET_HIT"; }
+        if (r.ContextLimitExceeded) { extras += ", CTX_LIMIT_HIT"; }
+        if (r.ErrorMessage is not null) { extras += $", ERR={r.ErrorMessage}"; }
+
+        Console.WriteLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"  -> {status} | turns={r.Turns} | tools=[{tools}] | t1_in={r.FirstTurnInputTokens:N0} | peak={r.PeakContextTokens:N0} | " +
+            $"in={r.InputTokens:N0} (cached {r.CachedInputTokens:N0}) | out={r.OutputTokens:N0} (reas {r.ReasoningTokens:N0}) | " +
+            $"cost=${r.EstimatedCostUsd:F4} | time={r.ElapsedSeconds:F1}s | {extras}"));
+    }
+
+    public static string BuildMarkdownSummary(IReadOnlyList<BenchmarkRunResult> results)
+    {
+        StringBuilder sb = new();
+        sb.AppendLine("# MAF Benchmark Results: Freehand vs DefaultHarness vs LeanHarness");
+        sb.AppendLine();
+
+        // 1. Aggregated table by Model x Arm.
+        sb.AppendLine("## Aggregate by Model and Arm");
+        sb.AppendLine();
+        sb.AppendLine("| Model | Arm | Pass Rate | Avg Turn-1 Prefix | Avg Peak Ctx | Avg Input Tok | Avg Output Tok | Avg Turns | Avg Cost ($) | Avg Time (s) | Edits (Rev) | Compactions |");
+        sb.AppendLine("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+
+        foreach (var group in results
+            .GroupBy(r => (r.Model, r.Arm))
+            .OrderBy(g => g.Key.Model, StringComparer.Ordinal)
+            .ThenBy(g => g.Key.Arm, StringComparer.Ordinal))
+        {
+            List<BenchmarkRunResult> items = [.. group];
+            int passed = items.Count(x => x.Passed);
+            double passPct = items.Count > 0 ? 100.0 * passed / items.Count : 0.0;
+            sb.AppendLine(string.Create(
+                CultureInfo.InvariantCulture,
+                $"| `{group.Key.Model}` | `{group.Key.Arm}` | {passed}/{items.Count} ({passPct:F0}%) | " +
+                $"{items.Average(x => x.FirstTurnInputTokens):N0} | " +
+                $"{items.Average(x => x.PeakContextTokens):N0} | " +
+                $"{items.Average(x => x.InputTokens):N0} | " +
+                $"{items.Average(x => x.OutputTokens):N0} | " +
+                $"{items.Average(x => x.Turns):F1} | " +
+                $"${items.Average(x => x.EstimatedCostUsd):F4} | " +
+                $"{items.Average(x => x.ElapsedSeconds):F1} | " +
+                $"{items.Sum(x => x.TranscriptEdits)} ({items.Sum(x => x.TranscriptRevertedEdits)}) | " +
+                $"{items.Sum(x => x.Compactions)} |"));
+        }
+
+        // 2. Per-trial detailed breakdown.
+        sb.AppendLine();
+        sb.AppendLine("## Per-Task Breakdown");
+        sb.AppendLine();
+        sb.AppendLine("| Model | Task | Arm | Round | Result | Turns | Tool Calls | T1 Prefix | Peak Ctx | Cost ($) | Time (s) | Notes |");
+        sb.AppendLine("| --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |");
+
+        foreach (BenchmarkRunResult r in results)
+        {
+            List<string> notes = [];
+            if (r.TranscriptEdits > 0) { notes.Add($"edits={r.TranscriptEdits} (rev={r.TranscriptRevertedEdits})"); }
+            if (r.Compactions > 0) { notes.Add($"compactions={r.Compactions}"); }
+            if (r.BudgetExceeded) { notes.Add("budget hit"); }
+            if (r.ContextLimitExceeded) { notes.Add("ctx limit hit"); }
+            if (r.ErrorMessage is not null) { notes.Add(r.ErrorMessage.Replace('|', '/')); }
+            if (!r.Passed && notes.Count == 0) { notes.Add(r.VerificationSummary.Replace('|', '/')); }
+
+            sb.AppendLine(string.Create(
+                CultureInfo.InvariantCulture,
+                $"| `{r.Model}` | `{r.ScenarioId}` | `{r.Arm}` | {r.Round} | {(r.Passed ? "PASS" : "FAIL")} | " +
+                $"{r.Turns} | {r.TotalToolCalls} | {r.FirstTurnInputTokens:N0} | {r.PeakContextTokens:N0} | " +
+                $"${r.EstimatedCostUsd:F4} | {r.ElapsedSeconds:F1} | {string.Join("; ", notes)} |"));
+        }
+
+        return sb.ToString();
+    }
+}

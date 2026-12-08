@@ -10,6 +10,21 @@ Samples demonstrating the [Harness AIContextProviders](../../../src/Microsoft.Ag
 | [Harness_Step02_Research_WithBackgroundAgents](./Harness_Step02_Research_WithBackgroundAgents/README.md) | Using BackgroundAgentsProvider to delegate stock price lookups to a web-search background agent concurrently |
 | [Harness_Step03_DataProcessing](./Harness_Step03_DataProcessing/README.md) | Using FileAccessProvider to give an agent access to CSV data files for reading, analysis, and output generation |
 | [Harness_Step05_Loop](./Harness_Step05_Loop/README.md) | Wrapping a HarnessAgent with the LoopAgent decorator to re-invoke it until a configured LoopEvaluator (completion marker, predicate, AI judge, or approval-aware loop) decides to stop |
+| [Harness_Step06_Freehand](./Harness_Step06_Freehand/README.md) | Minimal Freehand-inspired harness (single self-timed Docker `bash` tool, model-editable `transcript.jsonl`, usage meter) plus a verified head-to-head MAF benchmark comparing `DefaultHarness`, `LeanHarness`, and `Freehand` across model tiers |
+
+## Choosing a harness style
+
+The [Freehand paper](https://arxiv.org/abs/2612.02442) proposes that preset harness workflows and
+tool suites help weaker models while slowing down or inflating cost on frontier models. In
+[`Harness_Step06_Freehand`](./Harness_Step06_Freehand/README.md), we benchmarked this directly in
+.NET across 40 externally verified trials (`gpt-5.4-mini-1`, `gpt-5.6-sol`, and `gpt-6-luna`) on
+four native C# (.NET 11) tasks:
+
+| Pattern | When to prefer it in Agent Framework | Observed MAF trade-off |
+| --- | --- | --- |
+| Default `HarnessAgent` (`AsHarnessAgent`) | Interactive sessions needing human-in-the-loop planning (`plan`/`execute` modes), approval-gated `FileAccessProvider` without a shell, todos, skills, and session file memory | Carries ~3.7K Turn-1 prefix tokens; pairing `FileAccessProvider` with a shell can anchor mid-tier models in repetitive file reads, and `DockerShellExecutor.DefaultTimeout` (30s) can cause retries on long commands |
+| Lean `HarnessAgent` (disable unneeded providers via `HarnessAgentOptions`, size `MaxContextWindowTokens` to the real model window) | Most autonomous coding/data agents on mid-tier and frontier models when you want MAF's built-in pipeline without mutable chat transcripts | Captures most of Freehand's cost savings (~48% lower cost on `gpt-6-luna`, 100% pass rate, ~86% prompt cache hit) while avoiding premature compaction cache invalidation |
+| Freehand-style `ChatClientAgent` (minimal prompt + self-timed Docker `bash` + editable `transcript.jsonl` + meter) | Isolated sandbox tasks with strong models where per-command timeouts, live cost metering, and long-horizon self-curated context matter | Lowest overall cost (42% to 68% cheaper than default `HarnessAgent`) and fastest turnaround; models made 0 transcript edits on 6 to 15 turn tasks, so editable history mainly pays off on much longer trajectories |
 
 ## Choosing a chat client
 
