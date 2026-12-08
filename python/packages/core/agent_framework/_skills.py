@@ -5053,7 +5053,12 @@ class _ListedMCPSkill(MCPSkill):
         if normalized is None:
             return None
         if self._skill_root_uri + normalized not in self._resource_uris:
-            logger.debug("Rejecting MCP skill resource absent from its static manifest: %r", name)
+            from .observability import OBSERVABILITY_SETTINGS
+
+            if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
+                logger.debug("Rejecting MCP skill resource absent from its static manifest: %r", name)
+            else:
+                logger.debug("Rejecting an MCP skill resource absent from its static manifest.")
             return None
         return await super().get_resource(name)
 
