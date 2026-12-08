@@ -14,10 +14,9 @@ on:
       - "python/scripts/dependencies/**"
       - ".github/workflows/python-release.yml"
 
-# A maintainer manually publishes the GitHub release/tag first, then manually queues
-# Azure DevOps, which builds and publishes to PyPI through ESRP only. Azure DevOps does
-# not write GitHub releases or assets. This workflow must never write releases or
-# obtain an identity that can start an Azure DevOps run.
+# A maintainer publishes the GitHub release and tag; PyPI publication happens outside
+# GitHub. This workflow only validates and must never write releases or obtain
+# publishing credentials.
 permissions:
   contents: read
 

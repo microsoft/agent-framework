@@ -270,8 +270,7 @@ We should consider auto-instrumentation and provide an implementation of it to t
 ### Build and release
 For the current release process, follow the
 [Python release checklist](../../python/.github/skills/agent-framework-py-release/SKILL.md).
-The maintainer manually publishes the GitHub release at the approved merged commit, then manually queues Azure
-DevOps to build and publish the reviewed package batch to PyPI through ESRP. GitHub does not build or host the
-distribution artifacts, and GitHub publication does not automatically queue Azure DevOps.
+A maintainer publishes the GitHub release and tag at the approved merged commit; PyPI publication is handled
+separately from that tag.
 
 For now we will stick to semantic versioning, and all preview release will be tagged as such.
