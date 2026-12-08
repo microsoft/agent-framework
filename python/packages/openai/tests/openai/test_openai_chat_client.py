@@ -11795,6 +11795,7 @@ def test_prepare_messages_for_openai_serializes_mcp_server_tool_call_as_mcp_call
     [
         ({"approval_request_id": "mcpr_native"}, None, "mcpr_native"),
         (None, MagicMock(approval_request_id="mcpr_raw"), "mcpr_raw"),
+        (None, {"approval_request_id": "mcpr_raw_dict"}, "mcpr_raw_dict"),
         (None, None, None),
     ],
 )
