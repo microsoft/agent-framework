@@ -1257,6 +1257,7 @@ def test_as_skills_provider_forwards_limits() -> None:
         toolbox.as_skills_provider(
             disable_caching=True,
             max_discovery_items=None,
+            mcp_skill_discovery_timeout=None,
             max_skill_resources=3,
             max_skill_size_bytes=1024,
             archive_max_size_bytes=2048,
@@ -1265,12 +1266,15 @@ def test_as_skills_provider_forwards_limits() -> None:
         factory.assert_called_with(
             MCPSkillsSourceOptions(
                 max_discovery_items=None,
+                mcp_skill_discovery_timeout=None,
                 max_skill_resources=3,
                 max_skill_size_bytes=1024,
                 archive_max_size_bytes=2048,
                 archive_resource_search_depth=1,
             )
         )
+        toolbox.as_skills_provider(disable_caching=True, mcp_skill_discovery_timeout=5)
+        factory.assert_called_with(MCPSkillsSourceOptions(mcp_skill_discovery_timeout=5))
 
 
 @pytest.mark.parametrize("value", [0, -1])

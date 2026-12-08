@@ -525,6 +525,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         disable_read_skill_resource_approval: bool = False,
         disable_run_skill_script_approval: bool = False,
         max_discovery_items: int | Sentinel | None = _UNSET_DISCOVERY_LIMIT,
+        mcp_skill_discovery_timeout: int | Sentinel | None = _UNSET_DISCOVERY_LIMIT,
         max_skill_resources: int | None = None,
         max_skill_size_bytes: int | None = None,
         archive_resource_extensions: tuple[str, ...] | None = None,
@@ -591,6 +592,9 @@ class FoundryToolbox(MCPStreamableHTTPTool):
             max_discovery_items: Maximum skills published from an extension listing.
                 When omitted, uses the source default; ``None`` disables the cap.
                 The SDK fetches all pages before the cap is applied.
+            mcp_skill_discovery_timeout: Maximum whole seconds for fetching the complete
+                extension ``skills/list`` catalog. When omitted, uses the source default;
+                ``None`` disables the timeout.
             max_skill_resources: Maximum resources per extension-listed skill.
                 ``None`` uses the source default.
             max_skill_size_bytes: Maximum combined resource size per extension-listed
@@ -636,6 +640,8 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         source_options: dict[str, Any] = {}
         if not isinstance(max_discovery_items, Sentinel):
             source_options["max_discovery_items"] = max_discovery_items
+        if not isinstance(mcp_skill_discovery_timeout, Sentinel):
+            source_options["mcp_skill_discovery_timeout"] = mcp_skill_discovery_timeout
         if max_skill_resources is not None:
             source_options["max_skill_resources"] = max_skill_resources
         if max_skill_size_bytes is not None:
