@@ -68,7 +68,8 @@ public static class ChatClientExtensions
         // it sits above FICC in the pipeline. ChatClientBuilder.Build applies factories in reverse order,
         // making the first Use() call outermost. By adding this decorator here, the resulting pipeline is:
         //   [ApprovalResponseBindingChatClient] → ApprovalNotRequiredFunctionBypassingChatClient → [InvocableFunctionBypassingChatClient] → FunctionInvokingChatClient
-        //     → [MessageInjectingChatClient] → [PerServiceCallChatHistoryPersistingChatClient] → DeferredOpenTelemetryChatClient → leaf IChatClient
+        //     → [MessageInjectingChatClient] → [PerServiceCallChatHistoryPersistingChatClient] → [AuthorNameAttributingChatClient]
+        //     → DeferredOpenTelemetryChatClient → leaf IChatClient
         // This allows the decorator to intercept FICC's responses and remove approval requests for tools
         // that don't actually require approval, storing them for automatic re-injection on the next request.
         if (options?.DisableApprovalNotRequiredFunctionBypassing is not true)
@@ -125,6 +126,16 @@ public static class ChatClientExtensions
         if (options?.RequirePerServiceCallChatHistoryPersistence is true)
         {
             chatBuilder.Use(innerClient => new PerServiceCallChatHistoryPersistingChatClient(innerClient));
+        }
+
+        // AuthorNameAttributingChatClient is injected when the agent has a name. It is registered after
+        // PerServiceCallChatHistoryPersistingChatClient (if present) so that it sits below FunctionInvokingChatClient and
+        // the persistence decorator. It sets the agent's name on each response message as soon as the service returns it,
+        // so the messages FunctionInvokingChatClient sends back within a run, the messages persisted to chat history, and
+        // the messages replayed on later runs all carry the same author name and the request prefix stays stable.
+        if (options?.Name is not null)
+        {
+            chatBuilder.Use(innerClient => new AuthorNameAttributingChatClient(innerClient));
         }
 
         // DeferredOpenTelemetryChatClient is registered last so it sits as the innermost decorator, directly

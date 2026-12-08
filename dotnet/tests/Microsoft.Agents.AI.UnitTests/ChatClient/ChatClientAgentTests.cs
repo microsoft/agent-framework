@@ -464,6 +464,72 @@ public partial class ChatClientAgentTests
     }
 
     /// <summary>
+    /// Verify that the tool-call message carries the agent's name both when the function invocation loop sends it back
+    /// to the service within the run and when chat history replays it on the next run, so the request prefix is stable.
+    /// </summary>
+    [Theory]
+    [InlineData("TestAgent", false, false)]
+    [InlineData("TestAgent", false, true)]
+    [InlineData("TestAgent", true, false)]
+    [InlineData("TestAgent", true, true)]
+    [InlineData(null, false, false)]
+    public async Task RunSetsAuthorNameBeforeToolCallMessageIsResentAsync(string? authorName, bool streaming, bool perServiceCallPersistence)
+    {
+        // Arrange
+        ChatResponse[] responses =
+        [
+            new(new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("call1", "GetWeather")])),
+            new(new ChatMessage(ChatRole.Assistant, "It is sunny.")),
+            new(new ChatMessage(ChatRole.Assistant, "You are welcome.")),
+        ];
+        int callCount = 0;
+        List<string?> sentToolCallAuthorNames = [];
+
+        ChatResponse Respond(IEnumerable<ChatMessage> messages)
+        {
+            // Capture the author name as sent; the message instance may be modified after the call.
+            sentToolCallAuthorNames.Add(messages.SingleOrDefault(m => m.Contents.OfType<FunctionCallContent>().Any())?.AuthorName);
+            return responses[callCount++];
+        }
+
+        Mock<IChatClient> mockService = new();
+        mockService.Setup(
+            s => s.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>())).ReturnsAsync((IEnumerable<ChatMessage> messages, ChatOptions? _, CancellationToken _) => Respond(messages));
+        mockService.Setup(
+            s => s.GetStreamingResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>())).Returns((IEnumerable<ChatMessage> messages, ChatOptions? _, CancellationToken _) => ToAsyncEnumerableAsync(Respond(messages).ToChatResponseUpdates()));
+
+        ChatClientAgent agent = new(mockService.Object, options: new()
+        {
+            Name = authorName,
+            ChatOptions = new() { Tools = [AIFunctionFactory.Create(() => "Sunny", "GetWeather")] },
+            RequirePerServiceCallChatHistoryPersistence = perServiceCallPersistence,
+        });
+        var session = await agent.CreateSessionAsync();
+
+        // Act
+        foreach (string input in new[] { "What is the weather?", "Thanks!" })
+        {
+            if (streaming)
+            {
+                await agent.RunStreamingAsync([new(ChatRole.User, input)], session).ToListAsync();
+            }
+            else
+            {
+                await agent.RunAsync([new(ChatRole.User, input)], session);
+            }
+        }
+
+        // Assert - call 1 has no tool call yet, call 2 re-sends it within the run, and call 3 replays it from chat history.
+        Assert.Equal(new string?[] { null, authorName, authorName }, sentToolCallAuthorNames);
+    }
+
+    /// <summary>
     /// Verify that RunAsync works with existing session and can retrieve messages if the session has a ChatHistoryProvider.
     /// </summary>
     [Fact]
