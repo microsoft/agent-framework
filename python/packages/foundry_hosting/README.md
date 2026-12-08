@@ -468,6 +468,9 @@ Outer background work always uses the caller-visible `response.id` for polling; 
 background automatically. `background_source="host_managed"` (default) uses only the outer background worker.
 `background_source="inference_service"` is a separate opt-in for `history_source="inference_service"` with a storing
 Responses client. Its private continuation token is saved under the outer ID and never returned to the caller.
+The host checks only that the client declares `STORES_BY_DEFAULT = True`; it does not check background support.
+A custom client used with `background_source="inference_service"` must support background submission and
+resuming from its continuation token.
 Use `background_recovery=True` to permit recovery from a **saved** token; a crash before
 the token is saved cannot safely restart the inner job. Completed polling output, including local function calls,
 results, and usage, is saved together with the next token in the private response-ID snapshot before emission.
@@ -502,6 +505,14 @@ version is assumed. Non-steerable agent background polling is unchanged.
 `background_source="inference_service"` requires `history_source="inference_service"`. Native workflow hosts run
 outer background in the host, reject `background` in constituent agent defaults and options, and recover only
 stored background responses with `background_recovery=True`.
+
+The host owns the inner `background` and `store` controls. Callers cannot set them through `extra_body`, because the
+default parser does not forward it. Developer code can: agent `default_options`, options returned by `parse_input`,
+and chat middleware. Do not set `background` or `store` there, also not inside a nested `extra_body`. The host
+rejects a top-level `background=True` in defaults and parsed options (see the table above), but it does not inspect
+nested `extra_body` values or changes made by middleware.
+An inner `background` or `store` that differs from the host's choice can start provider jobs the host does not
+track, or store data against the selected history contract.
 
 ### Responses input policy
 
