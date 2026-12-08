@@ -23,9 +23,12 @@ Throughout this guide, **old** means the pre-RC API being migrated, and **new** 
 API. The migration mappings describe changes introduced by the RC-era API; they are not a substitute for
 checking later changes in the new release.
 
+**AgentServer SDK** refers to the `azure-ai-agentserver-core`, `azure-ai-agentserver-responses`, and
+`azure-ai-agentserver-invocations` packages, not Agent Framework or the OpenAI SDK.
+
 ## Migration order
 
-1. Inventory hosting imports, host construction, agent/workflow factories, request parsers, SDK options,
+1. Inventory hosting imports, host construction, agent/workflow factories, request parsers, AgentServer SDK options,
    custom stores, approval handling, HTTP clients, and deployment files. Include tests and dependency pins.
 2. Select the correct agent or workflow host below. Do not mechanically replace every `ResponsesHostServer`
    or `InvocationsHostServer`: those names remain correct for agents.
@@ -222,7 +225,7 @@ are appended, tools are appended (duplicate names fail), and metadata/logit-bias
     JSON field, the host's custom parser sees that dictionary in `request.options["extra_body"]`. If the caller
     instead sends `custom_setting` as a top-level field, it appears in `request.options["custom_setting"]`.
   - **OpenAI Python SDK:** If the caller invokes the host using
-    `client.responses.create(..., extra_body={"custom_setting": {"level": "high"}})`, the SDK merges those
+    `client.responses.create(..., extra_body={"custom_setting": {"level": "high"}})`, the OpenAI SDK merges those
     entries into the top-level HTTP JSON body. The host's custom parser sees the dictionary in
     `request.options["custom_setting"]`, not `request.options["extra_body"]`; the nested value stays intact.
 
@@ -370,7 +373,7 @@ means a completed answer:
   as highlighted answer ranges. Custom MCP `parse_tool_results` or `tool_result_content` policies replace
   built-in citation handling; verify them if the application depends on search prose or annotations.
 - Host-managed history now excludes uncommitted failed-turn input and input rejected or omitted by the selected
-  parser, even if the SDK response store still lists those items. History caps count committed prior items.
+  parser, even if the AgentServer response store still lists those items. History caps count committed prior items.
   Do not depend on a failed turn teaching the next turn something.
 - In host-managed mode, continuing an earlier response with `previous_response_id` alone can branch without
   advancing its named conversation head. Service-owned histories remain linear and reject forks.
@@ -446,7 +449,7 @@ Native workflows disable inner service storage and reject private provider conti
 On background recovery, a Responses workflow skips `parse_input` because the stored checkpoint owns the input,
 but still calls the fresh workflow factory with `is_recovery=True`. A Responses agent calls its parser again.
 
-## 6. Replace SDK options bags and loose constructor kwargs
+## 6. Replace AgentServer SDK options bags and loose constructor kwargs
 
 All four hosts have explicit signatures. Unknown top-level kwargs raise `TypeError` before construction.
 Do not hide removed framework settings in `agent_server_kwargs` to bypass the migration.
@@ -455,26 +458,27 @@ Do not hide removed framework settings in `agent_server_kwargs` to bypass the mi
 | --- | --- |
 | Responses `store=response_backend` constructor alias | `response_store=response_backend`, on either Responses host. The request's JSON `store` flag is unchanged. |
 | `options=ResponsesServerOptions(...)` | Remove the bag and map supported settings to the first-class parameters below. |
-| SDK `default_fetch_history_count=N` inside the options bag | `max_history_items=N`, only on the Responses agent host with `history_source="host_managed"`. |
-| SDK `sse_keep_alive_interval_seconds=N` inside the bag | First-class `sse_keep_alive_interval_seconds=N`, on any host. |
-| SDK `shutdown_grace_period_seconds=N` inside the bag | First-class parameter on either Responses host; default `10`. |
-| SDK `resilient_background=True`, or top-level `resilient_background=` | `background_recovery=True`, on either Responses host, subject to eligibility below. The underlying SDK property retains its old name. |
-| SDK `default_model` | Configure inference defaults on the agent/client. There is no corresponding first-class host parameter. |
-| `create_span_hook`, `additional_server_version` | No first-class replacement; generated SDK options leave these unset. Framework observability is unchanged. |
-| `steerable_conversations` | No supported steering migration. Generated SDK options disable it; do not enable via a passthrough workaround. |
-| `log_level=` | Still a first-class setting on all hosts; `None` retains the SDK default. |
-| SDK-specific top-level kwargs, e.g. `asyncapi_spec_json=` | Move supported SDK constructor arguments into `agent_server_kwargs={...}`. Invocations `openapi_spec=` remains first-class. |
+| AgentServer `default_fetch_history_count=N` inside the options bag | `max_history_items=N`, only on the Responses agent host with `history_source="host_managed"`. |
+| AgentServer `sse_keep_alive_interval_seconds=N` inside the bag | First-class `sse_keep_alive_interval_seconds=N`, on any host. |
+| AgentServer `shutdown_grace_period_seconds=N` inside the bag | First-class parameter on either Responses host; default `10`. |
+| AgentServer `resilient_background=True`, or top-level `resilient_background=` | `background_recovery=True`, on either Responses host, subject to eligibility below. The underlying AgentServer property retains its old name. |
+| AgentServer `default_model` | Configure inference defaults on the agent/client. There is no corresponding first-class host parameter. |
+| `create_span_hook`, `additional_server_version` | No first-class replacement; generated AgentServer options leave these unset. Framework observability is unchanged. |
+| `steerable_conversations` | No supported steering migration. Generated AgentServer options disable it; do not enable via a passthrough workaround. |
+| `log_level=` | Still a first-class setting on all hosts; `None` retains the AgentServer default. |
+| AgentServer-specific top-level kwargs, e.g. `asyncapi_spec_json=` | Move supported AgentServer constructor arguments into `agent_server_kwargs={...}`. Invocations `openapi_spec=` remains first-class. |
 
-`max_history_items=None` inherits the installed supported SDK's history default: it does **not** mean unlimited
-or SDK `-1`. Explicit history caps must be positive integers and count prior items, not tokens or turns.
+`max_history_items=None` inherits the installed supported AgentServer SDK's history default: it does **not** mean
+unlimited or AgentServer `-1`. Explicit history caps must be positive integers and count prior items, not tokens or turns.
 Explicit heartbeat intervals and shutdown waits must also be positive integers, not booleans.
-Heartbeat `None` inherits `SSE_KEEPALIVE_INTERVAL` or the SDK default; to disable heartbeats use
-`SSE_KEEPALIVE_INTERVAL=0` with no explicit interval. The SDK still parses that environment variable even if
-an explicit interval is given, so remove malformed values. Shutdown grace is not a model/request timeout.
+Heartbeat `None` inherits `SSE_KEEPALIVE_INTERVAL` or the AgentServer SDK default; to disable heartbeats use
+`SSE_KEEPALIVE_INTERVAL=0` with no explicit interval. The AgentServer SDK still parses that environment variable
+even if an explicit interval is given, so remove malformed values. Shutdown grace is not a model/request timeout.
 
-`agent_server_kwargs` is expanded only into the SDK constructor, without filtering, validation, mutation,
-or a merge policy. Python/SDK errors, including collisions with framework-supplied arguments, remain errors.
-An accepted SDK argument does not prove the adapter supports the requested behavior.
+`agent_server_kwargs` is expanded only into the AgentServer SDK constructor, without filtering, validation,
+mutation, or a merge policy. Python and AgentServer SDK errors, including collisions with framework-supplied
+arguments, remain errors. An accepted AgentServer argument does not prove the adapter supports the requested
+behavior.
 
 ```python
 from agent_framework.foundry import InvocationsHostServer
@@ -486,8 +490,8 @@ server = InvocationsHostServer(
 ```
 
 Both Responses hosts add `on_shutdown=` for a sync/async cleanup callback. Later `shutdown_handler(...)`
-registrations append instead of replacing host cleanup: SDK drain, callbacks in order, then host-owned cleanup.
-For stream observation use agent middleware and `ResponseStream` hooks; there is no separate host stream hook.
+registrations append instead of replacing host cleanup: AgentServer SDK drain, callbacks in order, then host-owned
+cleanup. For stream observation use agent middleware and `ResponseStream` hooks; there is no separate host stream hook.
 Provider-background submission/polling is non-streaming at the agent boundary, so middleware sees individual
 `AgentResponse` values, potentially intermediate polls, rather than stream-update hooks.
 
@@ -547,9 +551,9 @@ ResponsesHostServer(
 ```
 
 Regular-agent recovery requires **both** inference-service mode selections, an actually storing/resumable
-Responses client, eligible stored background requests, saved private continuation state, and the SDK's durable
-storage/recovery prerequisites. The host checks `STORES_BY_DEFAULT=True`, not whether a custom client really
-supports background submission and resumption. Implement and verify both operations for a custom client.
+Responses client, eligible stored background requests, saved private continuation state, and the AgentServer SDK's
+durable storage/recovery prerequisites. The host checks `STORES_BY_DEFAULT=True`, not whether a custom client
+really supports background submission and resumption. Implement and verify both operations for a custom client.
 `background_recovery` defaults to false and permits recovery; it does not enable provider background by itself.
 Foreground requests remain foreground. Outer `background=true` requires `store=true` in either mode.
 
@@ -557,8 +561,8 @@ With the default `background_source="host_managed"`, only the outer worker runs 
 do not set provider `background=True` in agent defaults or parser options. Native workflows likewise use
 outer host background and recover from their own checkpoints with `background_recovery=True`, not provider jobs.
 Responses recovery does not require the application to call
-`azure.ai.agentserver.core.tasks.set_resilient_tasks_enabled`; that SDK switch configures the process-wide
-Invocations task runtime. Do not add it solely to enable Responses recovery.
+`azure.ai.agentserver.core.tasks.set_resilient_tasks_enabled`; that AgentServer SDK switch configures the
+process-wide Invocations task runtime. Do not add it solely to enable Responses recovery.
 
 Keep side effects idempotent. Recovery can replay work after the last saved token/checkpoint, and a crash before
 initial provider acceptance is saved cannot safely resubmit that job. Cancelling outer polling does not cancel
@@ -702,8 +706,8 @@ If configured, all IDs must match. Body/header IDs and generated fallback IDs ar
 deployed clients must preserve the sandbox across turns; an outer response ID is not a sandbox ID.
 
 Local hosting is for a single developer, not production self-hosting: there is no authentication or trusted
-caller identity. Bind `server.run(host="127.0.0.1")` on shared networks; the SDK default binds all interfaces.
-Local JSON state roots remain unchanged. Do not expose local stores as a multi-user persistence boundary.
+caller identity. Bind `server.run(host="127.0.0.1")` on shared networks; the AgentServer SDK default binds all
+interfaces. Local JSON state roots remain unchanged. Do not expose local stores as a multi-user persistence boundary.
 
 ## 10. Acceptance checklist
 
