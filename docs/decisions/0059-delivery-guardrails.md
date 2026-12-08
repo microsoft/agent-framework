@@ -41,10 +41,11 @@ derives from this history, but release tooling selects packages from changed pat
 the scope, and a package's release stage decides its bump: alpha, beta, and release-candidate
 packages never take a major bump. The specification defines the title format and checks.
 
-Policy comes from the protected base branch. PR automation uses an unprivileged `pull_request`
-stage followed by a metadata-only `workflow_run` from `main` that re-reads API facts and never
-trusts PR code or stage-1 artifacts as authority. It must not depend on `pull_request_target`.
-Least-privilege identities separate implementation, review, build, and publication.
+Policy comes from the protected base branch. PR automation uses a `pull_request` stage configured
+with read-only access and no secrets, followed by a metadata-only `workflow_run` from `main` that
+re-reads API facts and never trusts PR code or stage-1 artifacts as authority. It must not depend
+on `pull_request_target`. Least-privilege identities separate implementation, review, build, and
+publication.
 
 Permanent controls retain their safety boundaries. Trust gates may change only against reviewed
 evidence, explicit lift and re-tighten conditions, and an owned disable switch.

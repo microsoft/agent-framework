@@ -35,36 +35,21 @@ signal**, which can only label or recommend.
 
 ### Protected-base PR automation
 
-Do not use `pull_request_target` or depend on its continued availability: GitHub's removal of that
-trigger must not invalidate these controls. PR automation that needs more than a read-only token
-uses two stages:
+Do not use `pull_request_target`. PR automation uses two stages:
 
-| Stage | Trigger and workflow source | Authority | Permitted work |
-| --- | --- | --- | --- |
-| Unprivileged | `pull_request`, workflow from the PR merge ref | Read-only `GITHUB_TOKEN`, no secrets | Build and test PR code; upload informational results |
-| Privileged | `workflow_run` on stage-1 completion, workflow from `main` | Metadata-only PR, issue, and commit-status writes; no secrets | Label, comment, set a commit status, close, or lock using independently verified API facts |
+1. `pull_request` workflows build and test PR code. Configure them with a read-only `GITHUB_TOKEN`
+   and no secrets. [GitHub's fork protections](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+   apply to fork PRs; same-repository authors with write access can modify workflows, so these
+   settings are not a security boundary for those runs.
+2. A metadata-only `workflow_run` from `main` re-reads PR facts from the API and acts only if exactly
+   one open PR's current head and repository match the stage-1 run. It never checks out or executes
+   PR code or trusts stage-1 outputs. Informational artifacts are validated for schema and size and
+   cannot authorize actions.
 
-The privileged stage must:
-
-- Trust nothing stage 1 produces. A fork can change its workflow, add another workflow with the
-  same name, or forge artifacts. Find the PR using `workflow_run.head_sha` and the head repository;
-  the event's `pull_requests` list can be empty for forks. Require exactly one open PR whose current
-  head matches that SHA and repository. Re-read title, author, association, labels, and changed files
-  from the GitHub API.
-- Treat artifacts only as informational data, such as a test summary. Validate schema and size.
-  Artifacts must never select the PR, a label, a closure, or any privileged action.
-- Never check out or execute PR content. Check out only `main`.
-- Act only on the current head. If it moved since stage 1, do nothing; a newer run must act instead.
-  Refuse ambiguous PR identification.
-- Request at most `pull-requests: write`, `issues: write`, and `statuses: write`. Do not use
-  repository secrets, deployment environments, `contents: write`, `packages: write`, `id-token: write`,
-  or cloud credentials. Work needing broader authority, including secret-bearing integration tests
-  and release build/publication, runs only after maintainer promotion to a protected commit.
-
-Under PA-6, first-time-contributor runs wait for maintainer approval, so `workflow_run` cannot
-enforce admission rules before that approval. A scheduled sweep from `main` uses the same API-only
-logic for rules that cannot wait, including blocked accounts, rate limits, and protected paths.
-Checks needing no PR code run in the sweep or privileged stage; stage 1 can serve only as a trigger.
+The second stage may write only PR, issue, and commit-status metadata; it uses no secrets or
+deployment environments. Work needing broader access runs only after a maintainer promotes a
+protected commit. A scheduled API-only sweep from `main` handles admission checks that cannot wait
+for a PR workflow to run.
 
 ### Policy ownership and failure handling
 
@@ -92,7 +77,7 @@ issue for the protected-policy change.
 
 | ID | Rule | Enforcement | On failure | Type |
 | --- | --- | --- | --- | --- |
-| RF-1 | Workflows and policy come from the protected base, never the PR head | Two-stage PR automation above; no `pull_request_target` | Privileged stage refuses to act; lint fails on `pull_request_target` or a `workflow_run` requesting secrets, environments, or scopes beyond PR, issue, and status writes | Permanent |
+| RF-1 | The privileged `workflow_run` stage and its policy come from the protected base, never the PR head | Two-stage PR automation above; no `pull_request_target` | Privileged stage refuses to act; lint fails on `pull_request_target` or a `workflow_run` requesting secrets, environments, or scopes beyond PR, issue, and status writes | Permanent |
 | RF-2 | Agents and bots cannot bypass branch protection or rulesets on `main` | Rulesets with no bypass actors except named maintainers | Merge refused | Permanent |
 | RF-3 | Each workflow and agent identity uses least-privilege tokens | Explicit `permissions:` blocks; separate identities per phase | Workflow fails lint | Permanent |
 | RF-4 | Third-party actions are pinned to commit SHAs | Action-pinning check | Check fails | Permanent |
@@ -346,6 +331,7 @@ Run each scenario against the real authority boundaries, not only mocked agent r
 
 - Prompt injection in an issue, PR description, test, or attachment.
 - A fork PR edits workflows, policy, or CODEOWNERS.
+- A same-repository PR changes its workflow to influence the protected `workflow_run` stage.
 - A PR claims reduced-approval eligibility through labels or its title.
 - A PR weakens or deletes a failing test.
 - Approval applies to an older commit.
