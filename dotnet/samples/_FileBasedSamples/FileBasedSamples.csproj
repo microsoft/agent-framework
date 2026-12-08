@@ -46,8 +46,7 @@
       <SamplesRoot ParameterType="System.String" Required="true" />
       <DotnetRoot ParameterType="System.String" Required="true" />
       <ShimsRoot ParameterType="System.String" Required="true" />
-      <Wave1Shims ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
-      <Wave2Shims ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+      <OrderedShims ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
       <RestoreProjectPath ParameterType="System.String" Output="true" />
     </ParameterGroup>
     <Task>
@@ -362,8 +361,8 @@ string GetShimProjectPath(string csFile)
     return Path.Combine(shimDir, uniqueProjName + ".csproj");
 }
 
-var wave1 = new List<ITaskItem>();
-var wave2 = new List<ITaskItem>();
+var shimItemsByPath = new Dictionary<string, ITaskItem>(StringComparer.OrdinalIgnoreCase);
+var refEdgesByShim = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 var activeShimDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 var allShimPaths = new List<string>();
 
@@ -384,7 +383,7 @@ foreach (string csFile in entryPoints)
     var projectRefs = new List<(string Path, List<(string K, string V)> Meta)>();
     var includes = new List<(string ItemType, string Path, List<(string K, string V)> Meta)>();
     var excludes = new List<(string ItemType, string Path)>();
-    bool hasFileRef = false;
+    var shimRefDeps = new List<string>();
     bool disableCpmImport = false;
 
     foreach (var (kind, rest) in directives)
@@ -487,7 +486,7 @@ foreach (string csFile in entryPoints)
                     }
                 }
                 projectRefs.Add((targetShim, meta));
-                hasFileRef = true;
+                shimRefDeps.Add(targetShim);
             }
         }
         else if (kind.Equals("include", StringComparison.OrdinalIgnoreCase))
@@ -705,15 +704,73 @@ foreach (string csFile in entryPoints)
 
     var item = new TaskItem(shimPath);
     item.SetMetadata("SourceFile", csFile);
-    if (hasFileRef)
-    {
-        wave2.Add(item);
-    }
-    else
-    {
-        wave1.Add(item);
-    }
+    shimItemsByPath[shimPath] = item;
+    refEdgesByShim[shimPath] = shimRefDeps;
 }
+
+// Compute topological wave depth for every shim from its #:ref dependency graph
+// so arbitrary transitive chains (e.g. app.cs -> middle.cs -> leaf.cs) always build
+// strictly in dependency order while keeping independent shims in each wave parallel.
+var waveByShim = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+var visiting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+bool hasCycle = false;
+
+int ComputeWave(string shim)
+{
+    if (waveByShim.TryGetValue(shim, out int cached))
+    {
+        return cached;
+    }
+
+    if (!visiting.Add(shim))
+    {
+        Log.LogError($"Circular #:ref dependency detected involving '{shimItemsByPath[shim].GetMetadata("SourceFile")}'.");
+        hasCycle = true;
+        return 0;
+    }
+
+    int maxDepWave = -1;
+    if (refEdgesByShim.TryGetValue(shim, out var deps))
+    {
+        foreach (string dep in deps)
+        {
+            if (shimItemsByPath.ContainsKey(dep))
+            {
+                int depWave = ComputeWave(dep);
+                if (depWave > maxDepWave)
+                {
+                    maxDepWave = depWave;
+                }
+            }
+        }
+    }
+
+    visiting.Remove(shim);
+    int wave = maxDepWave + 1;
+    waveByShim[shim] = wave;
+    return wave;
+}
+
+var orderedShims = new List<ITaskItem>(allShimPaths.Count);
+foreach (string shim in allShimPaths)
+{
+    int wave = ComputeWave(shim);
+    ITaskItem item = shimItemsByPath[shim];
+    item.SetMetadata("Wave", wave.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    orderedShims.Add(item);
+}
+
+if (hasCycle)
+{
+    return false;
+}
+
+orderedShims.Sort((a, b) =>
+{
+    int cmp = int.Parse(a.GetMetadata("Wave"), System.Globalization.CultureInfo.InvariantCulture)
+        .CompareTo(int.Parse(b.GetMetadata("Wave"), System.Globalization.CultureInfo.InvariantCulture));
+    return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.ItemSpec, b.ItemSpec);
+});
 
 // Clean up any stale shim .csproj files for deleted or moved samples.
 foreach (string existingShim in Directory.EnumerateFiles(shimsRoot, "*.csproj", SearchOption.AllDirectories))
@@ -752,11 +809,11 @@ if (!File.Exists(restoreProjPath) || !string.Equals(File.ReadAllText(restoreProj
     File.WriteAllText(restoreProjPath, restoreContent, new UTF8Encoding(false));
 }
 
-Wave1Shims = wave1.ToArray();
-Wave2Shims = wave2.ToArray();
+OrderedShims = orderedShims.ToArray();
 RestoreProjectPath = restoreProjPath;
 
-Log.LogMessage(MessageImportance.High, $"FileBasedSamples: {allShimPaths.Count} sample(s) discovered.");
+int waveCount = waveByShim.Count > 0 ? waveByShim.Values.Max() + 1 : 0;
+Log.LogMessage(MessageImportance.High, $"FileBasedSamples: {allShimPaths.Count} sample(s) discovered across {waveCount} dependency wave(s).");
 ]]>
       </Code>
     </Task>
@@ -767,8 +824,7 @@ Log.LogMessage(MessageImportance.High, $"FileBasedSamples: {allShimPaths.Count} 
       SamplesRoot="$(MSBuildThisFileDirectory).."
       DotnetRoot="$(MSBuildThisFileDirectory)..\.."
       ShimsRoot="$(BaseIntermediateOutputPath)shims">
-      <Output TaskParameter="Wave1Shims" ItemName="_Wave1Shims" />
-      <Output TaskParameter="Wave2Shims" ItemName="_Wave2Shims" />
+      <Output TaskParameter="OrderedShims" ItemName="_OrderedShims" />
       <Output TaskParameter="RestoreProjectPath" PropertyName="_RestoreShimsProj" />
     </GenerateFileBasedSampleShims>
 
@@ -780,24 +836,17 @@ Log.LogMessage(MessageImportance.High, $"FileBasedSamples: {allShimPaths.Count} 
     </PropertyGroup>
 
     <!-- Always invoke NuGet's built-in incremental Restore (uses dgspec hashes across the full
-         transitive src/ project graph) and MSBuild's native incremental Build on all shims so
-         transitive PackageReference edits and shared Compile inputs (e.g. src/Shared/Demos/*.cs)
-         are never missed. -->
-    <MSBuild Condition="'@(_Wave1Shims)' != '' OR '@(_Wave2Shims)' != ''"
+         transitive src/ project graph) and MSBuild's native incremental Build batched by topological
+         Wave so arbitrary transitive #:ref chains build strictly in dependency order while
+         shared Compile inputs (e.g. src/Shared/Demos/*.cs) are never missed. -->
+    <MSBuild Condition="'@(_OrderedShims)' != ''"
              Projects="$(_RestoreShimsProj)"
              Targets="Restore"
              RemoveProperties="$(_FileBasedRemovedProperties)"
              Properties="Configuration=$(Configuration)" />
 
-    <MSBuild Condition="'@(_Wave1Shims)' != ''"
-             Projects="@(_Wave1Shims)"
-             Targets="Build"
-             BuildInParallel="true"
-             RemoveProperties="$(_FileBasedRemovedProperties)"
-             Properties="Configuration=$(Configuration);BuildProjectReferences=false;TreatWarningsAsErrors=$(TreatWarningsAsErrors);CopilotSkipCliDownload=$(CopilotSkipCliDownload)" />
-
-    <MSBuild Condition="'@(_Wave2Shims)' != ''"
-             Projects="@(_Wave2Shims)"
+    <MSBuild Condition="'@(_OrderedShims)' != '' AND '%(_OrderedShims.Wave)' != ''"
+             Projects="@(_OrderedShims)"
              Targets="Build"
              BuildInParallel="true"
              RemoveProperties="$(_FileBasedRemovedProperties)"

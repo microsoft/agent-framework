@@ -88,7 +88,7 @@ internal static class SampleRunner
         var current = Path.GetDirectoryName(fullPath);
         while (!string.IsNullOrEmpty(current))
         {
-            var driverProject = Path.Combine(current, "_FileBasedSamples", "FileBasedSamples.csproj");
+            var driverProject = Path.Join(current, "_FileBasedSamples", "FileBasedSamples.csproj");
             if (File.Exists(driverProject))
             {
                 var relPath = Path.GetRelativePath(current, fullPath);
@@ -97,7 +97,7 @@ internal static class SampleRunner
                     .Replace('\\', '_')
                     .Replace('/', '_')
                     .Replace(' ', '_');
-                return Path.Combine(current, "_FileBasedSamples", "obj", "shims", relNoExt, $"{uniqueProjName}.csproj");
+                return Path.Join(current, "_FileBasedSamples", "obj", "shims", relNoExt, $"{uniqueProjName}.csproj");
             }
 
             current = Path.GetDirectoryName(current);
