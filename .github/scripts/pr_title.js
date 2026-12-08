@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft. All rights reserved.
 
 // Validate a pull request title against the Conventional Commits convention in CONTRIBUTING.md.
-// Runs on pull_request with a read-only token. It never writes to the PR.
+// Runs on pull_request and merge_group with a read-only token. It never writes to the PR.
 
 const {
   BREAKING_CHANGE_LABEL, LANGUAGE_LABELS, classifyFile, discoverPackages, parseTitle, resolveTarget,
@@ -90,13 +90,22 @@ async function listChangedFiles(github, context, pullNumber) {
   return files.flatMap((file) => [file.filename, file.previous_filename].filter(Boolean));
 }
 
+/** Read the queued PR again, because its title can change after it was checked on pull_request. */
+async function mergeGroupPullRequest(github, context) {
+  const headRef = context.payload.merge_group?.head_ref ?? '';
+  const match = headRef.match(/\/pr-(\d+)-[0-9a-f]+$/);
+  if (!match) {
+    throw new Error(`Cannot find the pull request number in merge group ref \`${headRef}\`.`);
+  }
+  const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(match[1]) });
+  return data;
+}
+
 /** Entry point for pr-title.yml. */
 async function checkPullRequestTitle({ github, context, core, roots }) {
-  if (context.eventName === 'merge_group') {
-    core.info('PR titles are checked before a pull request enters the merge queue.');
-    return { errors: [], warnings: [] };
-  }
-  const pullRequest = context.payload.pull_request;
+  const pullRequest = context.eventName === 'merge_group'
+    ? await mergeGroupPullRequest(github, context)
+    : context.payload.pull_request;
   if (!pullRequest) {
     throw new Error('This script must be run from a pull_request or merge_group event.');
   }

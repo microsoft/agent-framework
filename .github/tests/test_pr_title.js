@@ -145,16 +145,29 @@ describe('automation titles', () => {
   });
 });
 
-it('fails the check with guidance and passes on merge_group', async () => {
+it('fails the check with guidance and rechecks the queued title on merge_group', async () => {
   const failures = [];
   const summary = { addRaw() { return this; }, async write() {} };
   const core = { info() {}, warning() {}, setFailed: (message) => failures.push(message), summary };
-  const github = { paginate: async () => [{ filename: 'python/packages/core/x.py' }], rest: { pulls: { listFiles() {} } } };
-  const context = (eventName, title) => ({
-    eventName, repo: { owner: 'o', repo: 'r' }, payload: { pull_request: { number: 1, title, labels: [] } },
-  });
-  await checkPullRequestTitle({ github, context: context('pull_request', 'Python: fix'), core, roots: [root] });
+  let queuedTitle = 'fix(python:core): x';
+  const github = {
+    paginate: async () => [{ filename: 'python/packages/core/x.py' }],
+    rest: {
+      pulls: {
+        listFiles() {},
+        get: async ({ pull_number }) => ({ data: { number: pull_number, title: queuedTitle, labels: [] } }),
+      },
+    },
+  };
+  const context = (eventName, payload) => ({ eventName, repo: { owner: 'o', repo: 'r' }, payload });
+  const pullRequest = (title) => context('pull_request', { pull_request: { number: 1, title, labels: [] } });
+  const mergeGroup = context('merge_group', { merge_group: { head_ref: 'refs/heads/gh-readonly-queue/main/pr-1-abc123' } });
+
+  await checkPullRequestTitle({ github, context: pullRequest('Python: fix'), core, roots: [root] });
   assert.match(failures[0], /Expected format/);
-  await checkPullRequestTitle({ github, context: context('merge_group'), core, roots: [root] });
+  await checkPullRequestTitle({ github, context: mergeGroup, core, roots: [root] });
   assert.equal(failures.length, 1);
+  queuedTitle = 'Python: edited after queueing';
+  await checkPullRequestTitle({ github, context: mergeGroup, core, roots: [root] });
+  assert.equal(failures.length, 2);
 });

@@ -138,7 +138,9 @@ ci: update pinned actions
 Prefer one language per pull request. If a change must touch both, list both sides with
 commas: `feat(python,dotnet:core,abstractions): add agent metadata`. Several targets in one
 language use the same form: `fix(python:core,openai): ...`. Leave out the scope only for
-changes outside `python/` and `dotnet/`, such as `ci: ...` or `docs: ...`.
+changes outside `python/` and `dotnet/`, such as `ci: ...` or `docs: ...`. A repository-wide
+change that also edits files under `python/` or `dotnet/` names those languages, for example
+`ci(python,dotnet:docs,tooling): ...`.
 
 The **Conventional PR title** check validates the title against the changed files. A
 workflow adds the language label, a `type: <type>` label, and the `breaking change` label

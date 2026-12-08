@@ -33,8 +33,8 @@ commit history. How do we make PR titles structured enough for that?
 ## Decision Outcome
 
 Chosen option: "Conventional Commits with a `<language>:<target>` scope, validated in CI",
-because it is a widely used standard that tooling understands, and the structured scope gives
-release tooling the language and package without guessing.
+because it is a widely used standard that tooling understands, and the structured scope makes
+the language and package visible in history, release notes, and labels.
 
 Format: `<type>(<language>[,<language>]:<target>[,<target>])[!]: <description>`.
 
@@ -43,7 +43,14 @@ Format: `<type>(<language>[,<language>]:<target>[,<target>])[!]: <description>`.
 - Target: the package name without the common prefix (`core`, `abstractions`, `ai`,
   `workflows-declarative`), optionally followed by a dash-separated feature (`core-mcp`).
   `samples`, `tests`, `tooling`, and `docs` cover changes outside a package.
-- No scope only for changes outside `python/` and `dotnet/`.
+- No scope only for changes outside `python/` and `dotnet/`. A repository-wide change that also
+  edits files under `python/` or `dotnet/` names those languages, usually with the `docs` or
+  `tooling` target, for example `ci(python,dotnet:docs,tooling): ...`. There is no exception for
+  unscoped `ci`, `docs`, or `chore` titles, so the language in the scope always matches the
+  changed files.
+- The scope is for people, release notes, and labels. Release tooling selects the packages to
+  release from the changed paths of each commit, not from the scope. A changed package that is
+  missing from the scope is therefore a warning, not an error.
 - `!` marks every breaking change. The package's release stage, not `!`, decides the version
   bump: alpha, beta, and RC packages never take a major bump.
 - Issue titles are plain descriptions; issue templates set the issue type and language label.
@@ -51,7 +58,8 @@ Format: `<type>(<language>[,<language>]:<target>[,<target>])[!]: <description>`.
 Implementation:
 
 - The `Conventional PR title` check (`.github/workflows/pr-title.yml`) validates the title
-  against the changed files. Known packages come from the filesystem (`python/packages/*` with a
+  against the changed files. On `merge_group`, it reads the queued PR's title again from the API,
+  so a title edited after the PR was queued is still checked before it becomes the squash commit. Known packages come from the filesystem (`python/packages/*` with a
   `pyproject.toml`, `dotnet/src/*/*.csproj`) of both the base branch and the PR, rather than a
   separate registry file that could drift.
 - `label-pr.yml` adds the language, `type: <type>`, and `breaking change` labels from the title,
@@ -77,5 +85,24 @@ Implementation:
 
 The title check is advisory at first and is listed in Merge Gatekeeper's ignored checks, because
 Merge Gatekeeper does not rerun when a title is edited. It becomes a separate required check in
-the branch ruleset once contributors are used to it. Release automation is out of scope for
-this decision but is the main consumer it is designed for.
+the branch ruleset (for pull requests and the merge queue) once the advisory period shows no
+false positives.
+
+Release automation is out of scope for this decision but is the main consumer it is designed
+for. Follow-up work:
+
+- Release tooling maps types to version bumps per package, using the packages from changed
+  paths:
+
+  | Title | Stable package | Alpha, beta, or RC package |
+  | --- | --- | --- |
+  | `feat` | minor | next prerelease |
+  | `fix`, `perf` | patch | next prerelease |
+  | `!` (any type) | major | next prerelease, never a major bump |
+  | other types | no release | no release |
+
+- The breaking-change check only compares the `breaking change` label with `!`. It could also
+  link `!` to the API compatibility checks (the .NET `PublicAPI` baselines and the Python API
+  compatibility workflow), so an incompatible API change without `!` is flagged.
+
+Build and publish stay deterministic workflows; this decision does not change them.

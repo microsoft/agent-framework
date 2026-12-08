@@ -3,6 +3,9 @@
 # The squash commit on main uses the PR title, so the title is what release notes and
 # future release tooling read. This workflow only reads; label-pr.yml adds labels from the title.
 #
+# On merge_group, the queued PR's title is read again from the API, so a title edited after the
+# PR was queued is still checked before it becomes the squash commit.
+#
 # Scripts are loaded from the base branch. Package manifests are read from both the base branch
 # and the PR, so new and renamed packages are valid scopes. Until the scripts exist on the base
 # branch, the PR's own copy is used.
@@ -28,15 +31,10 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - name: Skip merge queue
-        if: github.event_name == 'merge_group'
-        run: echo "PR titles are checked before a pull request enters the merge queue."
-
       - name: Checkout base scripts and package manifests
-        if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.ref }}
+          ref: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_sha }}
           path: base
           fetch-depth: 1
           persist-credentials: false
@@ -47,7 +45,6 @@ jobs:
             /dotnet/src/*/*.csproj
 
       - name: Checkout PR package manifests
-        if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: head
@@ -60,7 +57,6 @@ jobs:
             /dotnet/src/*/*.csproj
 
       - name: Check PR title
-        if: github.event_name == 'pull_request'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
