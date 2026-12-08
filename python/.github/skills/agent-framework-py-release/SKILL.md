@@ -7,8 +7,8 @@ description: Use when cutting a Python release for the microsoft/agent-framework
 
 Cuts a Python release PR for the `microsoft/agent-framework` monorepo.
 
-Release preparation does **not** authorize production tags, draft creation, publication, or deployment. Stop at the
-requested PR unless a maintainer separately authorizes the release handoff below.
+Release preparation does **not** authorize production tags, GitHub release creation, publication, or deployment.
+Stop at the requested PR unless a maintainer separately authorizes the release handoff below.
 
 ## Core principle: CHANGELOG drives bumps
 
@@ -56,7 +56,8 @@ If the user states target versions or a date explicitly, use exactly what they s
   version-bump PR. Keep earlier per-tag manifests unchanged for browsing release-batch history.
   Never replace the reviewed selection with "all versions absent from PyPI", per-package tags, or one run per package.
 - **Azure DevOps is the only production publisher.** GitHub has no Azure DevOps API credentials or federated queue
-  permission. The GitHub release workflow is read-only validation; local production `publish` tasks are retired.
+  permission. The maintainer manually publishes the GitHub release, then manually queues Azure DevOps for PyPI
+  publication. The GitHub release workflow is read-only validation; local production `publish` tasks are retired.
 
 ## Workflow
 
@@ -339,6 +340,9 @@ RELEASE_TAG="python-<release-label>"
 uv run --directory python --group tool-runtime poe prepare-python-release --base-ref "$RELEASE_BASE" --tag "$RELEASE_TAG"
 ```
 
+This command only generates and validates the reviewed request metadata. It does not create commits, tags, or
+GitHub releases, and it does not queue Azure DevOps or publish packages.
+
 The generator reuses the release validator's changed-`pyproject.toml` selection, then includes only packages whose
 version increased (or new workspace packages). Compare package identity by canonical distribution name, not directory:
 a move does not make an existing version new, and a renamed distribution is a new identity. Dependency-only metadata
@@ -410,7 +414,8 @@ release preparation still includes all selected new packages, and a supplied man
 Changes or deletions of historical manifests fail the check. Earlier files remain browsable on `main`;
 their old package versions are not revalidated against current metadata. PRs without version or manifest changes
 (including dependency maintenance) do not need to add a manifest. These files record reviewed intended batches,
-not proof that publication completed; that evidence is the verified artifact manifest on the published release.
+not proof that publication completed; that evidence is the successful ESRP publication result in the Azure DevOps
+run, with its retained artifact manifest.
 
 ```bash
 uv run --directory python --group tool-runtime poe validate-python-release --base-ref "$RELEASE_BASE"
@@ -475,68 +480,69 @@ git push origin bump-py-ver-release-YYMMDD
 
 The push output includes a `Create a pull request for '<branch>' on GitHub by visiting: <URL>` line — surface that to the user.
 
-### 10. Maintainer handoff: tag and existing draft (only when authorized)
+### 10. Maintainer handoff: publish GitHub release, then queue Azure DevOps (only when authorized)
 
-After the reviewed bump PR merges, the maintainer selects the exact merged commit and creates the **one** overall
-tag matching its `python/.github/release-<fulltag>.json`. The maintainer creates a GitHub **draft** release for that tag.
-The release title must exactly match the full tag name, including the `python-` prefix (for example, `python-1.26.0`).
-Include complete release notes and the intended prerelease flag. Do not use a published release as the
-trigger and do not create per-package tags. Release notes must be complete **before ESRP approval**; do not edit
-the draft, tag, or selected source while a release run is in progress.
+1. Review and merge the version changes and `python/.github/release-<fulltag>.json` together. Select that exact
+   approved merged commit as the release source.
+2. Manually publish a **non-draft GitHub release** with the **one** overall `python-<version>` tag matching the
+   reviewed request. If the tag does not exist, GitHub may create it during publication at that approved commit.
+   If it already exists, confirm it points to that commit; never move it. The maintainer chooses the title,
+   complete release notes, and appropriate prerelease status. Do not create per-package tags.
+3. After the GitHub release is public, manually queue the existing
+   [Azure DevOps Python release pipeline (60008)](https://dev.azure.com/msdata/Vienna/_build?definitionId=60008)
+   with `releaseTag` set to that exact full tag (for example, `python-1.26.0`).
+   There is no automatic GitHub-release trigger or draft discovery, and no GitHub workflow queues Azure DevOps.
 
-Azure DevOps discovery polls eligible existing drafts and tags. It has a disabled-by-default activation switch,
-an explicit first eligible release ID, and durable claims on one retained ADO ledger run. A shared exclusive-lock
-environment serializes discovery, authorization and finalization to admit one run for the whole batch. No Azure
-storage account is needed. No GitHub workflow calls or queues Azure DevOps.
+**GitHub publication precedes the full Azure DevOps build, smoke checks, and approval cycle.** PyPI availability
+can lag by more than a few minutes. If Azure DevOps or PyPI publication fails, the GitHub release remains public;
+publishing it is not evidence that the packages are available on PyPI.
 
-The protected pipeline reads `python/.github/release-<fulltag>.json` from the exact tagged commit, validates the requested names,
-versions and tag, builds once, and runs isolated install/public-import checks against the selected artifacts.
-It then waits for protected ESRP approval/publication and verifies the published distributions. Only after that
-verification does it upload the **same built wheels/sdists and artifact manifest** to the **existing draft**,
-verify those assets, and change `draft` to `false`. It preserves the draft's title, body, and prerelease flag.
-The source request (`python/.github/release-<fulltag>.json`) and the output artifact manifest (file names, versions, sizes/checksums and
-source provenance) are different records.
+The protected pipeline validates the public tag and its exact commit, approved-branch ancestry, and the reviewed
+`python/.github/release-<fulltag>.json` request at that commit, including the requested names and versions. It builds
+sdists first and then wheels, runs isolated dependency/install and public-import smoke checks plus SDL checks,
+and validates same-run candidates and artifact manifest hashes. Environment approval and sequential locking
+protect publication through ESRP. **Successful ESRP publication is the terminal publication result.** Do not add
+post-release PyPI polling, hash comparisons, or installation checks.
+
+Azure DevOps does not create, edit, draft, publish, or verify GitHub release records, and it does not upload wheels,
+sdists, or `manifest.json` to GitHub. Those files remain Azure DevOps run artifacts; GitHub provides its normal
+source archives. The source request (`python/.github/release-<fulltag>.json`) and the output artifact manifest
+(file names, versions, sizes/checksums, and source provenance) are different records.
 
 The published-event GitHub workflow validates the tag contract only. It must not build new artifacts, upload
 release assets, publish packages, or request Azure DevOps credentials.
 
 ### Failure and recovery
 
-- Before approval/publication: leave the draft unpublished, inspect the failing checks, and fix the source in a
-  reviewed PR if needed. Do not move an existing release tag or silently replace its manifest. A new release
-  attempt requiring source changes needs a new overall tag and appropriate new package versions.
-- A queued/failed batch remains claimed. Use the consumer's audited recovery procedure to retry/reconcile the
-  **same batch and retained artifact set**. Do not delete a claim to create parallel runs, queue individual
-  distributions, or bypass the approval gate with local `uv publish`/Twine.
+- Before ESRP approval/publication: inspect the failing checks and fix the source in a reviewed PR if needed.
+  The GitHub release is already public and remains so. Do not move an existing release tag or silently replace its
+  manifest. A new release attempt requiring source changes needs a new overall tag and appropriate new package
+  versions.
+- For a failed batch, inspect the Azure DevOps run and use the pipeline's supported recovery procedure for the
+  **same reviewed batch and retained artifact set**. Do not create parallel runs, queue individual distributions,
+  or bypass the approval gate with local `uv publish`/Twine.
 - Publication may partially succeed before a failure. PyPI versions are immutable: inspect package versions,
   retained artifact hashes, and the publication record before retrying. Already-published versions do not change
   the reviewed selection. Never overwrite or rebuild artifacts and assume they are identical.
-- If publication succeeds but GitHub asset upload or finalization fails, keep the draft unpublished and retry
-  that finalization using the verified retained artifacts. Do not republish packages, create a replacement
-  release, or lose the human-authored release metadata.
+- After successful ESRP publication, do not rerun publication to repair GitHub metadata or historical GitHub
+  finalizer failures. Any GitHub metadata correction is a separate manual maintainer action, not an Azure DevOps
+  publication retry.
 
 ### Rollout order (no publication as part of implementation)
 
-1. Merge the Azure DevOps consumer first, with discovery disabled. Review the matching contract, artifact
-   verification, recovery, and draft-only finalization.
-2. Merge this repository's producer and retirement of the old GitHub build/upload path second.
-3. Reuse the existing Azure DevOps GitHub service connection `github-agent-framework`, already used by the .NET
-   release pipeline, and authorize it for the Python pipelines. Verify its repository and release access; do not
-   introduce a separate GitHub App, private key, or Key Vault token-minting setup. Configure the shared
-   `agent-framework-python-coordination` environment with an exclusive-lock check, initialize a retained discovery
-   run with `initializeLedger: true`, and set its `releaseLedgerRunId` in both ADO pipelines. Keep ledger and release
-   runs retained indefinitely. Verify the Build Service permissions and protected ESRP approval gates outside GitHub.
-   No separate Azure storage identity is needed. Verify the merged upstream revision is compatible. Reusing the
-   connection does not authorize a new pipeline automatically.
-4. Choose the first eligible draft release ID and activate tag/draft discovery **last**, only after the previous
-   steps are confirmed. Do not create production tags/drafts merely to test rollout.
+1. Merge the compatible Azure DevOps implementation into its approved pipeline source branch before using this
+   handoff. Confirm pipeline 60008 accepts the explicit `releaseTag`, retains the validation and approval gates,
+   and ends after ESRP publication without GitHub release finalization.
+2. Confirm this repository's reviewed-request producer and read-only GitHub release validation are compatible.
+   Keep the old GitHub build/upload path retired; do not enable a second publisher.
+3. Retain the existing `github-agent-framework` service connection for source checkout only, not GitHub
+   release-writing permissions. Verify pipeline authorization, Build Service permissions, environment approval,
+   sequential exclusive locking, and release-artifact retention outside GitHub. Do not introduce a separate
+   GitHub App, private key, token-minting setup, or discovery ledger for this manual flow.
+4. Only after these prerequisites and maintainer approval, perform the manual GitHub publication and manual
+   Azure DevOps queue steps above. Do not create production tags/releases or queue a publication merely to test rollout.
 
-The coordinated change requires both PRs and maintainer approval. Merging producer code alone must not enable
-a second publisher or silently activate discovery.
-
-Connection reuse does not mean reusing a release task that rewrites metadata or replaces existing assets.
-The consumer's asset-only REST finalizer must still preserve the existing draft's title, body, and prerelease flag,
-verify the exact retained artifacts, and publish only after verification. GitHub never receives Azure DevOps
+Updating guidance alone does not deploy the Azure DevOps implementation. GitHub never receives Azure DevOps
 credentials or queue permission.
 
 ## Pitfalls from past cycles — avoid repeating
