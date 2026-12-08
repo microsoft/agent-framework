@@ -64,7 +64,7 @@ not. The host requires trusted platform user and call IDs. If
 an explicit query ID matching the routed request context (for example,
 [create a hosted session first](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-sessions)).
 If the environment ID is present, a different query ID is rejected. Local
-requests retain the SDK's single-user generated-ID fallback. See the
+requests retain the AgentServer SDK's single-user generated-ID fallback. See the
 [state-store guide](../../../../../packages/foundry_hosting/README.md#state-store)
 for scope and retention details.
 
@@ -178,7 +178,7 @@ checkpoints and pending request IDs identify state *inside* that sandbox.
 Body/header IDs cannot change platform routing. Hosted requests also require
 trusted user and call IDs; without `FOUNDRY_AGENT_SESSION_ID`, use an explicitly
 created hosted session and a matching routed query, as described above.
-Local requests retain the SDK's single-user session fallback.
+Local requests retain the AgentServer SDK's single-user session fallback.
 
 For hosted deployment, use the parent guide with `workflow.py` as the Python
 entrypoint (or the container command). The existing `azure.yaml` and Dockerfile

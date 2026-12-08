@@ -40,7 +40,7 @@ and `context_providers=` still reads skills from that same session; both are
 required. Only loading the vetted sample skill body is auto-approved, not
 arbitrary skill scripts or external actions.
 
-The factory's client context closes its owned SDK transports and credential
+The factory's client context closes its owned model-client HTTP transports and credential
 after completion, failed tool entry or cancellation. Local runs use
 `AzureCliCredential`; hosted runs use managed identity.
 `history_source="host_managed"` owns conversation history and disables inner

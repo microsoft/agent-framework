@@ -16,7 +16,7 @@ See [main.py](main.py) for the full implementation.
 
 `create_agent` allocates a fresh Search provider, credential and model client for
 each request. The sample's context-managed client explicitly enters/closes the
-provider and closes its own SDK transports and credential, including failed
+provider and closes its own model-client HTTP transports and credential, including failed
 entry and cancellation; `Agent` does not automatically enter every provider.
 `history_source="host_managed"` owns conversation history and disables inner
 model storage. Only first-party Foundry model calls receive the platform call
