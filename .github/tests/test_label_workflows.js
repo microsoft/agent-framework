@@ -128,6 +128,15 @@ it('keeps the PR title check job name ignored by the merge gatekeeper', () => {
   assert.doesNotMatch(titleWorkflow, /^\s+paths:/m);
 });
 
+it('runs automation tests when the Dependabot configuration changes', () => {
+  const workflow = readFileSync(path.join(__dirname, '../workflows/github-automation-tests.yml'), 'utf8');
+  for (const event of ['pull_request', 'push']) {
+    const trigger = workflow.match(new RegExp(`^  ${event}:\\n((?:    .*\\n|      .*\\n)+)`, 'm'));
+    assert.ok(trigger, `Missing ${event} trigger`);
+    assert.match(trigger[1], /^      - "\.github\/dependabot\.yml"$/m);
+  }
+});
+
 it('checks breaking-change titles without waiting for a label event', async () => {
   assert.match(apiWorkflow, /types: \[opened, synchronize, reopened, edited, labeled, unlabeled\]/);
   const step = apiWorkflow.slice(

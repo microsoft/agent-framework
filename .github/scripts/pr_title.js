@@ -23,7 +23,7 @@ function validatePullRequest({ title, labels = [], files = [], packages }) {
     errors.push('Mark breaking changes with `!` before the colon, not `[BREAKING]`, e.g. `feat(python:core)!: …`.');
   }
   const hasBreakingLabel = labels.some((label) => label.toLowerCase() === BREAKING_CHANGE_LABEL);
-  if (hasBreakingLabel && !parsed.breaking && parsed.type !== 'revert') {
+  if (hasBreakingLabel && !parsed.breaking) {
     errors.push(`The PR has the \`${BREAKING_CHANGE_LABEL}\` label but the title has no \`!\`. `
       + 'Add `!` before the colon, or remove the label if the change is not breaking.');
   }

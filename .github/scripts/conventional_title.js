@@ -55,7 +55,7 @@ function parseTitle(title) {
     }
     languages = parsedScope.groups.languages.split(',');
     targets = parsedScope.groups.targets.split(',');
-    const unknown = languages.filter((language) => !(language in LANGUAGE_LABELS));
+    const unknown = languages.filter((language) => !Object.hasOwn(LANGUAGE_LABELS, language));
     if (unknown.length > 0) {
       return { ok: false, error: `Unknown language \`${unknown.join(', ')}\`. Use \`python\` or \`dotnet\`.` };
     }

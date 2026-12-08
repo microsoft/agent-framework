@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - ".github/actions/**"
+      - ".github/dependabot.yml"
       - ".github/scripts/**"
       - ".github/tests/**"
       - ".github/workflows/python-api-compatibility.yml"
@@ -30,6 +31,7 @@ on:
       - main
     paths:
       - ".github/actions/**"
+      - ".github/dependabot.yml"
       - ".github/scripts/**"
       - ".github/tests/**"
       - ".github/workflows/python-api-compatibility.yml"

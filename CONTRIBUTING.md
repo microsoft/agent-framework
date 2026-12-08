@@ -146,6 +146,9 @@ The **Conventional PR title** check validates the title against the changed file
 workflow adds the language label, a `type: <type>` label, and the `breaking change` label
 from the title. It never edits the title.
 
+For a breaking revert, use a title such as `revert(python:core)!: remove added API`.
+GitHub's generated `Revert "..."` title does not mark the revert itself as breaking.
+
 Issue titles are plain descriptions without prefixes. The issue template sets the issue
 type and language label.
 

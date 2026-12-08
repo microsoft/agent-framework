@@ -30,6 +30,7 @@ describe('parseTitle', () => {
   for (const title of [
     'Python: fix thing', 'feature(python:core): x', 'feat(python): missing target', 'feat(Python:core): x',
     'feat(python:Core): x', 'feat(java:core): x', 'feat(python:core):x', 'feat(python:core): ', 'Fix: x',
+    'fix(constructor:core): handle input',
   ]) {
     it(`rejects ${JSON.stringify(title)}`, () => assert.equal(parseTitle(title).ok, false));
   }
@@ -50,6 +51,7 @@ describe('parseTitle', () => {
   it('derives labels from the title', () => {
     assert.deepEqual(labelsForTitle('perf(dotnet:workflows)!: x').labels, ['.NET', 'type: perf', 'breaking change']);
     assert.deepEqual(labelsForTitle('docs: x').labels, ['type: docs']);
+    assert.deepEqual(labelsForTitle('fix(constructor:core): handle input').labels, []);
   });
 });
 
@@ -116,6 +118,15 @@ describe('validatePullRequest', () => {
     const errors = validate('fix(python:core): x', ['python/packages/core/x.py'], ['breaking change']).errors;
     assert.match(errors.join(), /remove the label/);
     assert.deepEqual(validate('fix(python:core)!: x', ['python/packages/core/x.py'], ['breaking change']).errors, []);
+  });
+
+  it('requires a breaking revert to have its own ! marker', () => {
+    const files = ['python/packages/core/x.py'];
+    const generated = 'Revert "feat(python:core)!: add API (#123)"';
+    assert.deepEqual(validate(generated, files).errors, []);
+    assert.match(validate(generated, files, ['breaking change']).errors.join(), /remove the label/);
+    assert.match(validate('revert(python:core): remove API', files, ['breaking change']).errors.join(), /remove the label/);
+    assert.deepEqual(validate('revert(python:core)!: remove API', files, ['breaking change']).errors, []);
   });
 
   it('warns about uncovered packages and multiple languages', () => {
