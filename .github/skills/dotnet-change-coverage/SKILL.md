@@ -7,8 +7,8 @@ description: Measure .NET implementation coverage on changed lines against globa
 
 Changed executable C# lines under `dotnet/src` must meet or exceed the global line coverage of tracked
 C# files in `dotnet/src`. Use the same full unit-test run for both numbers, not a targeted test run,
-the existing 80% stable-assembly gate, or a previous build on the base branch. Run this comparison
-locally; CI enforces only the per-assembly threshold.
+the CI per-assembly coverage gate, or a previous build on the base branch. Run this comparison
+locally; CI applies its default threshold to reported assemblies unless a lower per-assembly threshold is configured.
 
 ## Generate the report
 

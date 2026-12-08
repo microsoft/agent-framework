@@ -17,7 +17,7 @@ on:
     - cron: "0 0 * * *" # Run at midnight UTC daily
 
 env:
-  COVERAGE_THRESHOLD: 80
+  COVERAGE_THRESHOLD: 92
   COVERAGE_FRAMEWORK: net11.0 # framework target for which we run/report code coverage
 
 concurrency:
