@@ -5545,8 +5545,10 @@ class MCPSkillsSource(SkillsSource):
     URIs in their static manifest; skills with a ``dynamic`` manifest are skipped.
     Extension errors propagate without falling back to the legacy index.
 
-    Otherwise, the source reads the deprecated SEP-2640 ``skill://index.json``
-    resource and constructs one :class:`Skill` per index entry.
+    Otherwise, the source falls back to the deprecated SEP-2640 ``skill://index.json``
+    resource and constructs one :class:`Skill` per index entry. This fallback is a
+    compatibility path for servers and SDKs without the Skills extension and will
+    be removed in a future release.
 
     Index entries are dispatched by their ``type`` (matched case-insensitively):
 
@@ -5726,6 +5728,7 @@ class MCPSkillsSource(SkillsSource):
         if skills_client is not None and connection.client is not None:
             return await self._get_listed_skills(skills_client, connection.client)
 
+        # Deprecated compatibility fallback; remove with ClientSession support in vNext.
         index = await self._try_read_index()
 
         skill_md_entries: list[_McpSkillIndexEntry] = []
@@ -5817,7 +5820,7 @@ class MCPSkillsSource(SkillsSource):
         return skills
 
     async def _try_read_index(self) -> _McpSkillIndex | None:
-        """Attempt to read and parse ``skill://index.json`` from the MCP server.
+        """Attempt to read and parse the deprecated ``skill://index.json`` from the MCP server.
 
         Returns:
             A parsed :class:`_McpSkillIndex`, or ``None`` if the index is
