@@ -6,6 +6,10 @@ deciders: ["@eavanvalkenburg"]
 
 # Python Foundry hosting contracts
 
+In this ADR, **AgentServer SDK** refers to `azure-ai-agentserver-core`,
+`azure-ai-agentserver-responses`, and `azure-ai-agentserver-invocations`.
+**OpenAI Python SDK** refers to the `openai` package.
+
 ## Context and Problem Statement
 
 Foundry agent and native workflow hosting have different construction and state-ownership contracts.
@@ -24,7 +28,7 @@ stronger persistence and execution guarantees than the underlying systems provid
 - Treat caller-supplied transcript content, links, and endpoints as untrusted unless the developer opts in.
 - Isolate workflow execution state without cloning graphs or redesigning Core.
 - Use consistent terminology while preserving protocol-specific request contracts.
-- Expose supported configuration rather than the upstream SDK's entire options surface.
+- Expose supported configuration rather than the upstream AgentServer SDK's entire options surface.
 
 ## Considered Options
 
@@ -47,7 +51,7 @@ Agent hosts reject `WorkflowAgent`; workflow hosts require a factory returning a
 Do not silently unwrap agents, migrate their state, or retain a combined-host compatibility shim.
 
 Workflow hosts expose checkpoint storage rather than agent-session storage or agent history settings.
-Both Invocations hosts inherit directly from the SDK host and own their mode-specific construction,
+Both Invocations hosts inherit directly from the AgentServer SDK host and own their mode-specific construction,
 parsing, state, and execution. Do not retain a private combined host or replace it with a mode-switching
 base or mixin. Share small identity, wire, and streaming-cleanup helpers rather than duplicating protocol
 logic. Group each protocol into agent, workflow, and shared modules,
@@ -69,22 +73,26 @@ reports them. Explicit run options come only from a custom parser's `ParsedHoste
 Default agent parsers accept only input a user may author. The Responses default accepts user-role messages and
 replies to requests the host issued (approval responses, and outputs for pending user-input or computer-use calls);
 the Invocations default accepts user-role text. Other roles and item types (`system`, `developer`, `assistant`,
-tool calls, reasoning, item references) are rejected with HTTP 400 before a response is created or stored. The SDK
+tool calls, reasoning, item references) are rejected with HTTP 400 before a response is created or stored. The AgentServer Responses SDK
 also stores the input of a turn that the host fails later, so host-managed history replays stored caller input only
 when the selected parser accepted it, and keeps a call output only when it answers an unanswered host-issued call.
 For named conversations, failed turns are excluded using the last committed session head, including after a later
 successful retry or a continuation from that response ID; the history limit applies after this exclusion.
-Host output is identified by the `response_id` the SDK records on output items. There is no host switch that widens this policy: a developer who wants more converts
+Host output is identified by the `response_id` the AgentServer Responses SDK records on output items. There is no host switch that widens this policy: a developer who wants more converts
 the input in `parse_input`, where `ResponsesRequest.get_input_messages()` remains the unfiltered standard conversion.
 File IDs and URLs inside user messages pass to the model provider unchanged; filtering them is also a parser concern.
 Use `ResponsesRequest` for the Responses wrapper, including factory inputs.
-Resolve SDK input references asynchronously before invoking a factory or parser. The wrapper's current-turn
+Resolve AgentServer Responses SDK input references asynchronously before invoking a factory or parser. The wrapper's current-turn
 input and workflow-reply helpers then perform no I/O and are synchronous. Preserve a copied wire payload in
 `raw_request` and expose normalized `ChatOptions` through `options`, excluding only input and outer host controls.
 Retain other caller settings, including model, instructions, tools, metadata, and provider-specific fields.
 This view does not grant permission to forward them: parsers must select or validate the fields they permit.
-Do not automatically collect unknown fields into `extra_body`; the OpenAI SDK has already flattened inbound
-`extra_body` into the wire payload, and an outbound `extra_body` can override host storage controls.
+Do not automatically collect unknown fields into `extra_body`. When a caller uses the OpenAI Python SDK's
+`extra_body=` argument, the client merges its entries into the top-level HTTP JSON body before sending the request.
+A raw HTTP caller can instead send a literal `extra_body` JSON field, which remains a dictionary in
+`request.options`; the host does not automatically parse or forward it. A custom parser must select and validate
+any values it passes to an inner client. Do not repack the whole request: an outbound `extra_body` can override
+host storage controls.
 Do not retain aliases for the former parser keywords or request-type name.
 
 Agent hosts accept an instance or a sync/async factory implementing a named-request callable protocol.
@@ -133,10 +141,10 @@ by the Responses hosts and the Invocations workflow host
 for origins on an allowlist that defaults to the known Foundry consent origins; a supplied list replaces the
 default, and the default is exported so that it can be extended.
 
-A caller-supplied response ID is reserved by the SDK only while its execution or replay is retained. The agent
+A caller-supplied response ID is reserved by the AgentServer Responses SDK only while its execution or replay is retained. The agent
 host therefore checks its session store for an existing snapshot before running the agent, so a reused ID fails
-before any tool side effect rather than at the final create-if-absent write. The SDK may still record the failed
-duplicate in the response store; preventing that needs an SDK pre-creation hook.
+before any tool side effect rather than at the final create-if-absent write. The AgentServer Responses SDK may still record the failed
+duplicate in the response store; preventing that needs an AgentServer SDK pre-creation hook.
 
 Neither Foundry hosted agents nor the AgentServer SDK define a request-body limit, and hosting does not invent
 one. Hosting enforces the Responses protocol's 50 MB per-file limit on inline file data.
@@ -171,27 +179,27 @@ Recovery permission neither selects an execution mode nor guarantees exactly-onc
 
 ### Supported host settings
 
-Expose supported first-class settings and construct SDK options internally, without another framework
+Expose supported first-class settings and construct AgentServer SDK options internally, without another framework
 options wrapper. Validate framework-owned settings and their applicability before side effects.
 Remove variadic constructor `**kwargs` from all four public hosts. Unknown top-level names fail through
 Python argument binding, including removed names supplied as `None`.
 
-Expose `agent_server_kwargs: Mapping[str, Any] | None = None` as a separate, caller-owned SDK boundary.
-Expand its entries only into the upstream SDK constructor, without inspecting, validating, filtering,
-or mutating the contents. Let Python and the SDK report invalid arguments and duplicate keyword
+Expose `agent_server_kwargs: Mapping[str, Any] | None = None` as a separate, caller-owned AgentServer SDK boundary.
+Expand its entries only into the upstream AgentServer SDK constructor, without inspecting, validating, filtering,
+or mutating the contents. Let Python and the AgentServer SDK report invalid arguments and duplicate keyword
 collisions; do not add a reserved-key blacklist or a custom merge policy. This does not remove validation
 of framework parameters, caller model options, hooks, or execution policies.
 
 | Setting | Contract |
 | --- | --- |
-| `log_level=None` | Available on all four hosts as `Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] \| None`, forwarded unchanged to the SDK constructor. `None` preserves the SDK default. |
-| `max_history_items: int \| None = None` | `None` supplies no framework override and inherits the installed supported SDK's default. Positive caps count prior history items and apply only to regular host-managed agent history. |
+| `log_level=None` | Available on all four hosts as `Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] \| None`, forwarded unchanged to the AgentServer SDK constructor. `None` preserves the AgentServer SDK default. |
+| `max_history_items: int \| None = None` | `None` supplies no framework override and inherits the installed supported AgentServer SDK's default. Positive caps count prior history items and apply only to regular host-managed agent history. |
 | `sse_keep_alive_interval_seconds: int \| None = None` | Available on all four framed-SSE hosts. Explicit values must be positive; zero and negative values are invalid. `None` inherits a positive `SSE_KEEPALIVE_INTERVAL`, otherwise disables heartbeats. No separate force-disable switch. |
 | `shutdown_grace_period_seconds: int = 10` | Shutdown waiting, not a per-request timeout. Also document the upstream reuse for DELETE waiting on response persistence. |
 | `resilient_background: bool = False` | Permit recovery of eligible background work without selecting background execution. |
 
 Do not interpret a history limit of `None` as unlimited, map it to `-1`, or raise the dependency floor
-to obtain a particular SDK default. History caps do not limit tokens, turns, retention, or checkpoints.
+to obtain a particular AgentServer SDK default. History caps do not limit tokens, turns, retention, or checkpoints.
 Heartbeats are not model or request timeouts.
 
 Configure inference defaults on agents and clients, not through host `default_model`. Do not expose
@@ -233,10 +241,10 @@ Clients must submit every decision in the currently issued MCP batch together, t
 response for additional approvals. Retry an invalid batch against the original continuation.
 
 Under #9537, the hosts validate approval batches in the request handler and fail invalid batches with
-a terminal `response.failed` event using `invalid_prompt`. The Responses SDK does not expose a public
+a terminal `response.failed` event using `invalid_prompt`. The AgentServer Responses SDK does not expose a public
 preflight hook or request context before response creation, so the hosts cannot safely return HTTP 400
-before streaming without relying on private SDK APIs. Treat HTTP 400 preflight as blocked on an upstream
-public SDK API; do not call private SDK methods or move `response.created` to simulate pre-header behavior.
+before streaming without relying on private AgentServer SDK APIs. Treat HTTP 400 preflight as blocked on an upstream
+public AgentServer SDK API; do not call private AgentServer SDK methods or move `response.created` to simulate pre-header behavior.
 
 Represent invocation-time OAuth consent as structured consent with incomplete response status.
 Pair each OAuth-interrupted invocation with one terminal result and preserve every authorized batch result.
@@ -272,12 +280,12 @@ These decisions do not redesign Core, concurrency, checkpoints, retries, or exte
 - Shared internals avoid duplicate engines without obscuring public contracts.
 - Request-aware factories support identity-dependent resources but require deliberate isolation and cleanup.
 - The API migration breaks combined-host construction, wrapper hosting, unnamed or zero-argument agent factories, old parser/request names, source literals, and the storage-backend alias.
-- SDK constructor arguments move from arbitrary top-level keywords to the explicit, unvalidated `agent_server_kwargs` mapping. The public SDK options bag is replaced by supported first-class settings.
+- AgentServer SDK constructor arguments move from arbitrary top-level keywords to the explicit, unvalidated `agent_server_kwargs` mapping. The public AgentServer SDK options bag is replaced by supported first-class settings.
 - Settings, authority, and consent changes require their own implementation and correctness validation; recording a decision does not establish that it has shipped.
 
 ## Validation
 
-Cover public imports and signatures, invalid construction before SDK side effects, sync/async factory
+Cover public imports and signatures, invalid construction before AgentServer SDK side effects, sync/async factory
 invocation, failure/cancellation cleanup, and rejection of shared workflow resources.
 Exercise streaming and non-streaming execution, session/checkpoint continuation, pending replies,
 and model-free process crash/recovery. Validate maintained samples against public exports.
