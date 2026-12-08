@@ -1434,6 +1434,32 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert calls == [None, "next"]
         assert reads == []
 
+    async def test_skills_catalog_discovery_times_out(self) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            await asyncio.Event().wait()
+            return ListSkillsResult(skills=[self._listed_skill()])
+
+        server, reads = self._server(list_skills=list_skills)
+        async with Client(server, extensions=[Skills()]) as client:
+            source = MCPSkillsSource(client=client, mcp_skill_discovery_timeout=0.01)
+            with pytest.raises(TimeoutError, match="mcp_skill_discovery_timeout=0.01 seconds"):
+                await source.get_skills(_SOURCE_CTX)
+
+        assert reads == []
+
+    async def test_skills_catalog_timeout_can_be_disabled(self) -> None:
+        from mcp.client.extensions.skills import Skills
+
+        server, reads = self._server()
+        async with Client(server, extensions=[Skills()]) as client:
+            skills = await MCPSkillsSource(client=client, mcp_skill_discovery_timeout=None).get_skills(_SOURCE_CTX)
+
+        assert [skill.frontmatter.name for skill in skills] == ["unit-converter"]
+        assert reads == []
+
     @pytest.mark.parametrize(
         ("client_opts_in", "server_advertises"),
         [pytest.param(False, True, id="client-not-opted-in"), pytest.param(True, False, id="server-not-advertising")],
@@ -1571,6 +1597,22 @@ class TestMCPSkillsSourceExtensionDiscovery:
     def test_discovery_item_limit_must_be_positive_or_none(self, value: int) -> None:
         with pytest.raises(ValueError, match="max_discovery_items must be positive or None"):
             MCPSkillsSource(client=AsyncMock(), max_discovery_items=value)
+
+    @pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
+    def test_skill_discovery_timeout_must_be_finite_and_positive_or_none(self, value: float) -> None:
+        with pytest.raises(ValueError, match="mcp_skill_discovery_timeout must be finite and positive or None"):
+            MCPSkillsSource(client=AsyncMock(), mcp_skill_discovery_timeout=value)
+
+    def test_secure_proxy_forwards_skill_discovery_timeout(self) -> None:
+        from agent_framework._mcp import MCPTool
+        from agent_framework.security import SecureMCPToolProxy
+
+        proxy = SecureMCPToolProxy(
+            MCPTool(name="skills")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+        )
+
+        with pytest.raises(ValueError, match="mcp_skill_discovery_timeout must be finite and positive or None"):
+            proxy.skills_source(mcp_skill_discovery_timeout=0)
 
 
 # ---------------------------------------------------------------------------

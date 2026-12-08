@@ -51,6 +51,7 @@ import inspect
 import io
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -5111,6 +5112,9 @@ _DEFAULT_ARCHIVE_MAX_SIZE_BYTES: Final[int] = 1 * 1024 * 1024
 _DEFAULT_ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES: Final[int] = 1 * 1024 * 1024
 """Default maximum total uncompressed size, in bytes, of all files extracted from an archive skill."""
 
+_DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS: Final[float] = 10.0
+"""Default total time allowed for retrieving the MCP skills catalog."""
+
 _ARCHIVE_READ_BUFFER_SIZE: Final[int] = 81920
 
 
@@ -5682,7 +5686,10 @@ class MCPSkillsSource(SkillsSource):
         ("zip-slip") and decompression bombs, but the skill *content* is still
         untrusted. A matching digest proves consistency with the index, not
         trustworthiness: a server controlling both the index and archive can
-        replace both, or omit the digest.
+        replace both, or omit the digest. The SDK follows every page of the
+        ``skills/list`` catalog; a 10-second total timeout bounds the default
+        discovery time, but does not limit the catalog size or individual page
+        size. Disabling the timeout is appropriate only for trusted servers.
 
     Examples:
         .. code-block:: python
@@ -5708,6 +5715,7 @@ class MCPSkillsSource(SkillsSource):
         session_provider: Callable[[], Client | ClientSession] | None = None,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
         max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
+        mcp_skill_discovery_timeout: float | None = _DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS,
         archive_resource_extensions: tuple[str, ...] | None = None,
         archive_resource_search_depth: int = DEFAULT_SEARCH_DEPTH,
         archive_max_file_count: int = _DEFAULT_ARCHIVE_MAX_FILE_COUNT,
@@ -5738,6 +5746,11 @@ class MCPSkillsSource(SkillsSource):
                 fetches every page before the limit applies, so it bounds what
                 is published, not network traffic. Entries beyond the limit are
                 dropped with a warning.
+            mcp_skill_discovery_timeout: Maximum time in seconds for the SDK to fetch
+                the complete ``skills/list`` catalog, including all pages. Defaults
+                to 10 seconds; ``None`` disables the timeout and should be used only
+                with trusted servers. This bounds elapsed time, not the size or
+                number of entries fetched.
             archive_resource_extensions: Allowed file extensions for resources discovered
                 in ``archive``-type skills. When ``None`` (the default), the file-source
                 default set (``.md``, ``.json``, ``.yaml``, ``.yml``, ``.csv``, ``.xml``,
@@ -5757,14 +5770,20 @@ class MCPSkillsSource(SkillsSource):
 
         Raises:
             ValueError: If both or neither of *client* and *session_provider* are provided.
-                Also raised if *max_discovery_items* is non-positive and not ``None``.
+                Also raised if *max_discovery_items* is non-positive or
+                *mcp_skill_discovery_timeout* is non-positive/non-finite (unless ``None``).
         """
         if max_discovery_items is not None and max_discovery_items <= 0:
             raise ValueError("max_discovery_items must be positive or None.")
+        if mcp_skill_discovery_timeout is not None and (
+            not math.isfinite(mcp_skill_discovery_timeout) or mcp_skill_discovery_timeout <= 0
+        ):
+            raise ValueError("mcp_skill_discovery_timeout must be finite and positive or None.")
 
         self._connection_provider = _resolve_mcp_connection_provider(client, session_provider)
         self._result_adapter_factory = _result_adapter_factory
         self._max_discovery_items = max_discovery_items
+        self._mcp_skill_discovery_timeout = mcp_skill_discovery_timeout
         self._archive_loader = _ArchiveEntryLoader(
             resource_extensions=archive_resource_extensions,
             resource_search_depth=archive_resource_search_depth,
@@ -5790,6 +5809,10 @@ class MCPSkillsSource(SkillsSource):
 
         Returns:
             A list of discovered :class:`Skill` instances.
+
+        Raises:
+            TimeoutError: If fetching the complete ``skills/list`` catalog exceeds
+                *mcp_skill_discovery_timeout*.
         """
         mark_feature_used(FeatureIndex.CORE_MCP_SKILLS_SOURCE)
         connection = self._connection_provider()
@@ -5884,11 +5907,22 @@ class MCPSkillsSource(SkillsSource):
         """Fetch the complete skills catalog through the SDK, then apply the publication cap.
 
         The SDK follows every page, rejects repeated cursors, and keeps the first copy of a
-        duplicate URI; it returns the whole catalog or raises, so no partial catalog is published.
+        duplicate URI. The overall timeout prevents unbounded pagination, but does not limit
+        the number of items or the size of an individual page. If ``list_skills`` ever supports
+        limits, prefer those SDK controls over a MAF-owned pagination loop.
         """
         from mcp.client.extensions.skills import Skills
 
-        skills = await client.extension(Skills).list_skills()
+        timeout_scope = asyncio.timeout(self._mcp_skill_discovery_timeout)
+        try:
+            async with timeout_scope:
+                skills = await client.extension(Skills).list_skills()
+        except TimeoutError as ex:
+            if not timeout_scope.expired():
+                raise
+            timeout = self._mcp_skill_discovery_timeout
+            raise TimeoutError(f"MCP skills discovery exceeded mcp_skill_discovery_timeout={timeout} seconds.") from ex
+
         if self._max_discovery_items is not None and len(skills) > self._max_discovery_items:
             logger.warning(
                 "MCP skills discovery returned %d skills; publishing the first %d (max_discovery_items).",
