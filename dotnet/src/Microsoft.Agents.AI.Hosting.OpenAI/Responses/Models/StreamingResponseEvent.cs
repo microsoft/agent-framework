@@ -732,4 +732,11 @@ internal sealed class FunctionCallInfo
     /// </summary>
     [JsonPropertyName("arguments")]
     public required JsonElement Arguments { get; init; }
+
+    /// <summary>
+    /// Gets or sets the MCP server label. Present only for MCP tool calls.
+    /// </summary>
+    [JsonPropertyName("server_label")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ServerLabel { get; init; }
 }

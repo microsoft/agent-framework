@@ -1187,6 +1187,15 @@ internal static class AgentsSamples
 
         new SampleDefinition
         {
+            Name = "DevUI_Step02_McpApprovals",
+            ProjectPath = "samples/02-agents/DevUI/DevUI_Step02_McpApprovals",
+            RequiredEnvironmentVariables = ["AZURE_OPENAI_ENDPOINT"],
+            OptionalEnvironmentVariables = ["AZURE_OPENAI_DEPLOYMENT_NAME"],
+            SkipReason = "ASP.NET Core web server that does not exit on its own.",
+        },
+
+        new SampleDefinition
+        {
             Name = "FoundryAgent_Step07_Observability",
             ProjectPath = "samples/02-agents/AgentProviders/foundry/Agent_Step07_Observability",
             RequiredEnvironmentVariables = ["FOUNDRY_PROJECT_ENDPOINT"],

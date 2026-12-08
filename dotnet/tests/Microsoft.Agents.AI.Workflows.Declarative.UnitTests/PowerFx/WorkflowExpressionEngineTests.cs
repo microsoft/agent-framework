@@ -137,6 +137,23 @@ public class WorkflowExpressionEngineTests : RecalcEngineTest
         Assert.Contains(Value, exception.Message, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("\t\r\n")]
+    public void EmptyExpressionReturnsBlankWithoutSensitivity(string expressionText)
+    {
+        // Arrange
+        ValueExpression expression = ValueExpression.Expression(expressionText);
+
+        // Act
+        EvaluationResult<DataValue> result = this.State.Evaluator.GetValue(expression);
+
+        // Assert
+        Assert.Equal(DataValue.Blank(), result.Value);
+        Assert.Equal(SensitivityLevel.None, result.Sensitivity);
+    }
+
     #region Expression Length Tests
 
     [Fact]

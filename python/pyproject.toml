@@ -4,7 +4,7 @@ description = "Microsoft Agent Framework for building AI Agents with Python. Thi
 authors = [{ name = "Microsoft", email = "af-support@microsoft.com"}]
 readme = "README.md"
 requires-python = ">=3.11"
-version = "1.26.0"
+version = "1.27.0"
 license-files = ["LICENSE"]
 urls.homepage = "https://aka.ms/agent-framework"
 urls.source = "https://github.com/microsoft/agent-framework/tree/main/python"
@@ -23,7 +23,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-    "agent-framework-core[all]==1.26.0",
+    "agent-framework-core[all]==1.27.0",
 ]
 
 [dependency-groups]
@@ -57,6 +57,7 @@ tool-markdown = [
 [tool.uv]
 package = false
 prerelease = "if-necessary"
+preview-features = ["index-exclude-newer"]
 required-version = "==0.13.7"
 # Security floors for transitive dependencies.
 override-dependencies = [
@@ -70,6 +71,12 @@ environments = [
     "sys_platform == 'linux'",
     "sys_platform == 'win32'"
 ]
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+exclude-newer = "7 days"
 
 [tool.uv.workspace]
 members = [ "packages/*" ]
