@@ -1343,6 +1343,36 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert "max_discovery_items" in caplog.text
         assert reads == []
 
+    @pytest.mark.parametrize(
+        ("source_options", "expected_count", "expect_warning"),
+        [({}, 1000, True), ({"max_discovery_items": None}, 1001, False)],
+        ids=["default-cap", "cap-disabled"],
+    )
+    async def test_skills_catalog_default_item_limit_and_opt_out(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        source_options: dict[str, Any],
+        expected_count: int,
+        expect_warning: bool,
+    ) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult
+
+        listed = [make_listed_skill(f"skill-{index}") for index in range(1001)]
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=listed)
+
+        server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
+        async with Client(server, extensions=[Skills()]) as client:
+            with caplog.at_level("WARNING"):
+                skills = await MCPSkillsSource(client=client, **source_options).get_skills(_SOURCE_CTX)
+
+        assert len(skills) == expected_count
+        assert [skill.frontmatter.name for skill in skills] == [f"skill-{index}" for index in range(expected_count)]
+        assert ("max_discovery_items" in caplog.text) is expect_warning
+        assert reads == []
+
     async def test_repeated_skills_cursor_fails(self) -> None:
         from mcp.client.extensions.skills import Skills
         from mcp.shared.skills import ListSkillsResult
