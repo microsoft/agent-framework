@@ -14,9 +14,10 @@ on:
       - "python/scripts/dependencies/**"
       - ".github/workflows/python-release.yml"
 
-# Azure DevOps owns build, ESRP approval/publication, exact asset upload, and the
-# final draft -> published transition. This workflow must never write releases
-# or obtain an identity that can start an Azure DevOps run.
+# A maintainer manually publishes the GitHub release/tag first, then manually queues
+# Azure DevOps, which builds and publishes to PyPI through ESRP only. Azure DevOps does
+# not write GitHub releases or assets. This workflow must never write releases or
+# obtain an identity that can start an Azure DevOps run.
 permissions:
   contents: read
 
