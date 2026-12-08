@@ -1167,37 +1167,75 @@ class TestListedMCPSkill:
         assert "differs from its listing" in caplog.text
         assert "skill://" not in caplog.text
 
-    @pytest.mark.parametrize("relist_fails", [False, True])
-    async def test_caching_source_relists_after_mismatch(
-        self, descriptor: MCPListedSkill, client: AsyncMock, relist_fails: bool
+    @pytest.mark.parametrize("outcome", ["replaced", "invalid-params", "not-found", "fails"])
+    async def test_caching_source_refreshes_only_marked_skill(
+        self, descriptor: MCPListedSkill, client: AsyncMock, outcome: str
     ) -> None:
-        listings: list[_ListedMCPSkill] = []
+        other = descriptor.model_copy(
+            deep=True,
+            update={
+                "uri": "skill://other/SKILL.md",
+                "frontmatter": {"name": "other", "description": "Other."},
+                "resources": "dynamic",
+            },
+        )
+        listings = 0
 
         class _ListingSource(SkillsSource):
             async def get_skills(self, context: SkillsSourceContext) -> list[Skill]:
-                if listings and relist_fails:
-                    raise ConnectionError("listing failed")
-                listings.append(_ListedMCPSkill(descriptor, server_name="origin", client=client))
-                return [listings[-1]]
+                nonlocal listings
+                listings += 1
+                return [
+                    _ListedMCPSkill(descriptor, server_name="origin", client=client),
+                    _ListedMCPSkill(other, server_name="origin", client=client),
+                ]
 
+        updated = descriptor.model_copy(deep=True)
+        assert isinstance(updated.resources, list)
+        updated.resources[1].size = len(b"Checklist v2")
+        updated.resources[1].digest = "sha256:" + hashlib.sha256(b"Checklist v2").hexdigest()
+        get_skill = client.extension.return_value.get_skill = AsyncMock(
+            side_effect={
+                "replaced": [updated],
+                "invalid-params": MCPError(INVALID_PARAMS, "unknown skill"),
+                "not-found": MCPError(-32002, "not found"),
+                "fails": ConnectionError("get failed"),
+            }[outcome]
+        )
         source = CachingSkillsSource(_ListingSource())
         first = await source.get_skills(_SOURCE_CTX)
-        assert await source.get_skills(_SOURCE_CTX) is first
+        stale, unaffected = first
 
         client.read_resource.return_value = _make_text_result("Checklist v2")
         with pytest.raises(ValueError, match="byte size"):
-            await first[0].get_resource("references/checklist.md")
+            await stale.get_resource("references/checklist.md")
 
-        if relist_fails:
-            with pytest.raises(ConnectionError, match="listing failed"):
+        if outcome == "fails":
+            with pytest.raises(ConnectionError, match="get failed"):
                 await source.get_skills(_SOURCE_CTX)
             assert list(source._cached_skills.values()) == [first]
+            assert stale._needs_refresh
         else:
             second = await source.get_skills(_SOURCE_CTX)
             assert second is not first
-            assert second[0] is not first[0]
-            assert not listings[-1]._needs_refresh
+            assert first == [stale, unaffected]
+            assert stale.advertised_skill == descriptor
+            if outcome == "replaced":
+                assert len(second) == 2
+                assert second[1] is unaffected
+                replacement = second[0]
+                assert isinstance(replacement, _ListedMCPSkill)
+                assert replacement is not stale
+                assert replacement.advertised_skill == updated
+                assert replacement.server_name == "origin"
+                resource = await replacement.get_resource("references/checklist.md")
+                assert resource is not None
+                assert await resource.read() == "Checklist v2"
+            else:
+                assert second == [unaffected]
             assert await source.get_skills(_SOURCE_CTX) is second
+        assert listings == 1
+        get_skill.assert_awaited_once_with(descriptor.uri)
 
     def test_unsafe_advertised_uri_is_not_logged(
         self, descriptor: MCPListedSkill, caplog: pytest.LogCaptureFixture
