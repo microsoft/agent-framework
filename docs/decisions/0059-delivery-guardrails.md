@@ -21,24 +21,13 @@ thresholds, and approval gates evolve through review.
 - Derive release notes and versions for separately released Python and .NET packages from the
   squash-merged history on `main` alone.
 
-## Considered Options
-
-- Rely on agent instructions and individual reviewer judgment: flexible, but not enforceable.
-- Fix every guardrail in an ADR: explicit, but couples policy tuning to architectural decisions.
-- Record durable principles here and maintain a separate guardrail specification.
-
-For PR titles, which become the squash commits on `main`:
-
-- Keep the free-form `Python:` / `.NET:` prefixes and title-editing automation.
-- Conventional Commits with a free-form scope.
-- Conventional Commits with a `<language>:<target>` scope, validated in CI.
-
 ## Decision Outcome
 
-Choose the separate-specification option. The [delivery guardrails specification](../specs/delivery-guardrails.md)
-defines the rules, enforcement, failure actions, and trust-gate conditions for maintainer review.
-Changes to those details require reviewed specification changes; changes to these architectural
-principles follow the ADR process.
+The delivery setup follows the principles below. The
+[delivery guardrails specification](../specs/delivery-guardrails.md) defines the rules,
+enforcement, failure actions, and trust-gate conditions for maintainer review. Changes to those
+details require reviewed specification changes; changes to these architectural principles follow
+the ADR process.
 
 Product judgment stays human. Enforcement uses deterministic signals; agent output is evidence,
 not authority. Build and publication are deterministic and never agent-driven; agents may at most
