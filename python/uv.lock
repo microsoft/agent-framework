@@ -118,7 +118,7 @@ wheels = [
 
 [[package]]
 name = "agent-framework"
-version = "1.26.0"
+version = "1.27.0"
 source = { virtual = "." }
 dependencies = [
     { name = "agent-framework-core", extra = ["all"] },
@@ -200,7 +200,7 @@ test = [{ name = "agent-framework-orchestrations", editable = "packages/orchestr
 
 [[package]]
 name = "agent-framework-ag-ui"
-version = "1.8.1"
+version = "1.8.2"
 source = { editable = "packages/ag-ui" }
 dependencies = [
     { name = "ag-ui-protocol" },
@@ -269,7 +269,7 @@ dev = [
 
 [[package]]
 name = "agent-framework-azure-ai-search"
-version = "1.0.0b261106"
+version = "1.0.0b261208"
 source = { editable = "packages/azure-ai-search" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -286,7 +286,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-azure-contentunderstanding"
-version = "1.0.0b261106"
+version = "1.0.0b261208"
 source = { editable = "packages/azure-contentunderstanding" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -324,7 +324,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-azure-cosmos-memory"
-version = "1.0.0a261106"
+version = "1.0.0a261208"
 source = { editable = "packages/azure-cosmos-memory" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -355,7 +355,7 @@ dev = [
 
 [[package]]
 name = "agent-framework-azure-documentdb"
-version = "1.0.0a261112"
+version = "1.0.0a261208"
 source = { editable = "packages/azure-documentdb" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -463,7 +463,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-cohere"
-version = "1.0.0a261201"
+version = "1.0.0a261208"
 source = { editable = "packages/cohere" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -499,7 +499,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-core"
-version = "1.26.0"
+version = "1.27.0"
 source = { editable = "packages/core" }
 dependencies = [
     { name = "msgspec" },
@@ -623,7 +623,7 @@ test = [
 
 [[package]]
 name = "agent-framework-declarative"
-version = "1.5.1"
+version = "2.0.0"
 source = { editable = "packages/declarative" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -656,7 +656,7 @@ test = [{ name = "tenacity", specifier = ">=9.1.4,<10" }]
 
 [[package]]
 name = "agent-framework-devui"
-version = "1.0.0b261112"
+version = "1.0.0b261208"
 source = { editable = "packages/devui" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -729,7 +729,7 @@ wheels = [
 
 [[package]]
 name = "agent-framework-foundry"
-version = "1.16.2"
+version = "2.0.0"
 source = { editable = "packages/foundry" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -839,7 +839,7 @@ test = [{ name = "httpx", specifier = ">=0.28,<1" }]
 
 [[package]]
 name = "agent-framework-github-copilot"
-version = "2.2.0"
+version = "2.2.1"
 source = { editable = "packages/github_copilot" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -854,7 +854,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-hosting"
-version = "1.0.0a261106"
+version = "1.0.0a261208"
 source = { editable = "packages/hosting" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -865,7 +865,7 @@ requires-dist = [{ name = "agent-framework-core", editable = "packages/core" }]
 
 [[package]]
 name = "agent-framework-hosting-a2a"
-version = "1.0.0a261106"
+version = "1.0.0a261208"
 source = { editable = "packages/hosting-a2a" }
 dependencies = [
     { name = "a2a-sdk" },
@@ -882,7 +882,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-hosting-mcp"
-version = "1.0.0a261106"
+version = "1.0.0a261208"
 source = { editable = "packages/hosting-mcp" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -903,7 +903,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-hosting-responses"
-version = "1.0.0a261112"
+version = "1.0.0a261208"
 source = { editable = "packages/hosting-responses" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -932,7 +932,7 @@ test = [
 
 [[package]]
 name = "agent-framework-hosting-telegram"
-version = "1.0.0a261106"
+version = "1.0.0a261208"
 source = { editable = "packages/hosting-telegram" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -947,7 +947,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-hyperlight"
-version = "1.0.0b261112"
+version = "1.0.0b261208"
 source = { editable = "packages/hyperlight" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -1013,7 +1013,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-monty"
-version = "1.0.0b261112"
+version = "1.0.0b261208"
 source = { editable = "packages/monty" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -1177,7 +1177,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-redis"
-version = "1.0.0b261112"
+version = "1.0.0b261208"
 source = { editable = "packages/redis" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -1212,7 +1212,7 @@ requires-dist = [
 
 [[package]]
 name = "agent-framework-tools"
-version = "1.0.0b261112"
+version = "1.0.0b261208"
 source = { editable = "packages/tools" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -1832,16 +1832,16 @@ wheels = [
 
 [[package]]
 name = "botocore"
-version = "1.44.18"
+version = "1.44.16"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jmespath" },
     { name = "python-dateutil" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/02/4c/8b1727b2f2ca0de756e4c5c74093a6cf782658179891087af959737cd252/botocore-1.44.18.tar.gz", hash = "sha256:c78f0a2346b4700d77702530d04c1fed525ef0bb9723218eb8a7cfeae07b6b28", size = 17789186, upload-time = "2026-12-02T17:38:20.598Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2e/fa/fac91f7eeb254fdbc9786d8594ac36a9165fd779624488d5d16d2b8ce17c/botocore-1.44.16.tar.gz", hash = "sha256:a3a74e509c939c9ccb4f9f21ac6492aece27700b41ff8eff7c82f49f9f7cff11", size = 17568968, upload-time = "2026-12-01T03:33:55.654Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/98/07/bcaaa60914561acd75f0414ad0cee98228324fc67ee59ceec29525301f06/botocore-1.44.18-py3-none-any.whl", hash = "sha256:300bc45095e810c5d915cefacdd6ea9ef786fe566aa4e221bf0449b4e0e95076", size = 17501549, upload-time = "2026-12-02T17:38:17.946Z" },
+    { url = "https://files.pythonhosted.org/packages/b6/f2/7ef9121f54d1544549258736080f381ef427644b23ed5f4e945c12b073f2/botocore-1.44.16-py3-none-any.whl", hash = "sha256:ce4214fde5f76d3a154284cd9476c31cbaf36d744215bfde31b2b0a5fbcce385", size = 17277375, upload-time = "2026-12-01T03:33:50.211Z" },
 ]
 
 [[package]]

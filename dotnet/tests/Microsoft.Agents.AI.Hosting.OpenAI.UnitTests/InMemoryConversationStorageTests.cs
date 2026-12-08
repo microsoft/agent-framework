@@ -470,6 +470,39 @@ public sealed class InMemoryConversationStorageTests
     }
 
     [Fact]
+    public async Task ListItemsAsync_WithUnknownCursor_UsesFirstPageAsync()
+    {
+        // Arrange
+        using var storage = new InMemoryConversationStorage();
+        await storage.CreateConversationAsync(new Conversation
+        {
+            Id = "conv_cursor",
+            CreatedAt = 1,
+            Metadata = []
+        });
+        await storage.AddItemsAsync("conv_cursor",
+        [
+            new ResponsesUserMessageItemResource { Id = "msg_first", Content = [new ItemContentInputText { Text = "First" }] },
+            new ResponsesUserMessageItemResource { Id = "msg_second", Content = [new ItemContentInputText { Text = "Second" }] }
+        ]);
+
+        // Act
+        var firstPage = await storage.ListItemsAsync("conv_cursor", limit: 1, order: SortOrder.Ascending, after: "msg_removed");
+        var lastPage = await storage.ListItemsAsync("conv_cursor", limit: 1, order: SortOrder.Ascending, after: firstPage.LastId);
+        var emptyPage = await storage.ListItemsAsync("conv_cursor", limit: 1, order: SortOrder.Ascending, after: lastPage.LastId);
+
+        // Assert
+        Assert.Equal("msg_first", Assert.Single(firstPage.Data).Id);
+        Assert.True(firstPage.HasMore);
+        Assert.Equal("msg_second", Assert.Single(lastPage.Data).Id);
+        Assert.False(lastPage.HasMore);
+        Assert.Empty(emptyPage.Data);
+        Assert.Null(emptyPage.FirstId);
+        Assert.Null(emptyPage.LastId);
+        Assert.False(emptyPage.HasMore);
+    }
+
+    [Fact]
     public async Task ListItemsAsync_LimitClamping_ClampsToValidRangeAsync()
     {
         // Arrange

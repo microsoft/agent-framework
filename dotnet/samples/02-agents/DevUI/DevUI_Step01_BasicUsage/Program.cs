@@ -105,7 +105,7 @@ internal static class Program
         {
             var agents = new List<IAgentHostBuilder>() { assistantBuilder, reviewerBuilder }.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
             return AgentWorkflowBuilder.BuildSequential(workflowName: key, agents: agents);
-        }).AddAsAIAgent(includeWorkflowOutputsInResponse: true);
+        }).AddAsAIAgent(new WorkflowAgentOptions { IncludeWorkflowOutputsInResponse = true });
 
         builder.Services.AddOpenAIResponses();
         builder.Services.AddOpenAIConversations();

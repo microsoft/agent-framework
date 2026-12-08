@@ -2,6 +2,8 @@
 
 using System;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using Microsoft.Agents.AI.Workflows.Specialized.Magentic;
 using Microsoft.Extensions.AI;
 
@@ -11,6 +13,34 @@ public class MagenticProgressLedgerTests
 {
     public record KVPair(string key);
     public record AnswerReasonPair(bool answer, string reason);
+
+    /// <summary>A custom ledger slot honors supplied JSON number handling instead of the workflow default.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CustomSlot_ReadsNumericAnswers(bool useCustomOptions)
+    {
+        // Arrange
+        JsonSerializerOptions? options = useCustomOptions
+            ? new JsonSerializerOptions { TypeInfoResolver = new DefaultJsonTypeInfoResolver(), NumberHandling = JsonNumberHandling.Strict }
+            : null;
+        options?.MakeReadOnly();
+        NumericSlot slot = new(options);
+        using JsonDocument document = JsonDocument.Parse("""{"attempt":{"answer":"3"}}""");
+
+        // Act
+        bool hasAnswer = slot.TryGetValueFrom(document.RootElement, out int answer);
+
+        // Assert
+        Assert.Equal(!useCustomOptions, hasAnswer);
+        Assert.Equal(useCustomOptions ? 0 : 3, answer);
+    }
+
+    private sealed record NumericSlot(JsonSerializerOptions? Options)
+        : ProgressLedgerSlot<int>("attempt", "How many attempts have been made?", SerializerOptions: Options)
+    {
+        protected internal override string SchemaType => "number";
+    }
 
     /// <summary>Missing or malformed explanations do not invalidate an otherwise usable answer.</summary>
     [Theory]

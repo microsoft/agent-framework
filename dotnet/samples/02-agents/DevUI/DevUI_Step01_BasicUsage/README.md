@@ -63,7 +63,7 @@ To add DevUI to your ASP.NET Core application:
    {
        var agents = new[] { agent1Builder, agent2Builder }.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
        return AgentWorkflowBuilder.BuildSequential(workflowName: key, agents: agents);
-   }).AddAsAIAgent(includeWorkflowOutputsInResponse: true);
+   }).AddAsAIAgent(new WorkflowAgentOptions { IncludeWorkflowOutputsInResponse = true });
    ```
 
    Set `includeWorkflowOutputsInResponse` to `true` to include the workflow's final output in the

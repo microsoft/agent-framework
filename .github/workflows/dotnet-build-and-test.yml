@@ -522,7 +522,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Match the merge checkout used by dotnet-test. Its parents include the PR base.
+          # Match the merge checkout used by dotnet-test and include its first parent.
           fetch-depth: 2
           persist-credentials: false
       - name: Download merged unit-test coverage
@@ -532,9 +532,8 @@ jobs:
           path: ./TestResults/Reports
       - name: Compare changed lines with global .NET coverage
         shell: pwsh
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: ./dotnet/eng/scripts/Measure-DotnetChangeCoverage.ps1 -ReportPath ./TestResults/Reports/Cobertura.xml -BaseRef $env:PR_BASE_SHA
+        # In a stack, the first parent is the tested merge of the preceding layer.
+        run: ./dotnet/eng/scripts/Measure-DotnetChangeCoverage.ps1 -ReportPath ./TestResults/Reports/Cobertura.xml -BaseRef 'HEAD^1'
 
   dotnet-upload-coverage:
     needs: [paths-filter, dotnet-test]

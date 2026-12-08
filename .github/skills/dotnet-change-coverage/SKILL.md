@@ -60,8 +60,10 @@ executable do not enter the denominator; tests, samples and generated files not 
 - If coverage is below baseline, use the logged `Uncovered:` locations to add or extend unit tests.
   Regenerate coverage in a fresh directory, rerun the comparison, and record the counts in the PR.
 - If no changed lines are executable, record that the comparison is not applicable.
-- If a changed file is missing entirely from the report, treat the result as inconclusive, not as a
-  pass. Check that the full unit suite ran, the report matches the tested tree, and the assembly is
-  instrumented for this target. Explain any remaining target or instrumentation limitation in the PR.
+- A changed file missing from a project that appears in the report has no executable lines, for
+  example a type with only auto-properties, and does not count. If the changed file's whole project is
+  missing from the report, treat the result as inconclusive, not as a pass. Check that the full unit
+  suite ran, the report matches the tested tree, and the assembly is instrumented for this target.
+  Explain any remaining target or instrumentation limitation in the PR.
 
 Remove the temporary coverage output and filtered solution when finished. Do not commit generated reports.

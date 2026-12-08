@@ -110,6 +110,13 @@ jobs:
           python -m pytest scripts/tests/test_run_tasks_in_changed_packages.py --import-mode=importlib -q
         working-directory: ./python
 
+      - name: Run dependency pin-updater tests
+        if: matrix.python-version == '3.13'
+        run: >-
+          uv run --locked --group dev --group tool-runtime
+          python -m pytest scripts/dependencies/tests/test_upgrade_dev_dependencies.py --import-mode=importlib -q
+        working-directory: ./python
+
       # Surface failing tests
       - name: Surface failing tests
         if: always()

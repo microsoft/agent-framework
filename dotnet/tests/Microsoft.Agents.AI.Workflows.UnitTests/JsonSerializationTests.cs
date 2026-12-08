@@ -427,6 +427,53 @@ public class JsonSerializationTests
         Assert.False(result.Is<int>());
     }
 
+    /// <summary>Checkpoint state can be saved again by a host that cannot deserialize its custom payload.</summary>
+    [Fact]
+    public void PortableValue_PreservesOpaquePayloadWhenResavedWithoutTypeMetadata()
+    {
+        // Arrange
+        JsonMarshaller typedMarshaller = new(TestCustomSerializedJsonOptions);
+        JsonMarshaller untypedMarshaller = new();
+        TestJsonSerializable payload = new() { Id = 42, Name = "inventory" };
+        JsonElement original = typedMarshaller.Marshal(new PortableValue(payload));
+
+        // Act
+        PortableValue opaque = untypedMarshaller.Marshal<PortableValue>(original);
+        JsonElement resaved = untypedMarshaller.Marshal(opaque);
+        PortableValue restored = typedMarshaller.Marshal<PortableValue>(resaved);
+
+        // Assert
+        Assert.False(opaque.IsDeserialized);
+        Assert.True(JsonElement.DeepEquals(original, resaved));
+        Assert.Equal(payload, restored.As<TestJsonSerializable>());
+    }
+
+    /// <summary>Independently restored checkpoint values compare by payload before either is materialized.</summary>
+    [Theory]
+    [InlineData("draft", true)]
+    [InlineData("published", false)]
+    public void PortableValue_ComparesIndependentlyRestoredPayloads(string secondName, bool expectedEqual)
+    {
+        // Arrange
+        JsonMarshaller marshaller = new(TestCustomSerializedJsonOptions);
+        PortableValue first = Restore("draft");
+        PortableValue second = Restore(secondName);
+
+        // Act
+        bool equal = first == second;
+
+        // Assert
+        Assert.Equal(expectedEqual, equal);
+        Assert.True(first.IsDelayedDeserialization);
+        Assert.True(second.IsDelayedDeserialization);
+
+        PortableValue Restore(string name)
+        {
+            JsonElement stored = marshaller.Marshal(new PortableValue(new TestJsonSerializable { Id = 17, Name = name }));
+            return marshaller.Marshal<PortableValue>(stored);
+        }
+    }
+
     private static void ValidateExternalRequest(ExternalRequest actual, ExternalRequest expected)
     {
         bool isIdEqual = actual.RequestId == expected.RequestId;

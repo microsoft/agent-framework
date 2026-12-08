@@ -132,6 +132,7 @@
   <Folder Name="/Samples/02-agents/DevUI/">
     <File Path="samples/02-agents/DevUI/README.md" />
     <Project Path="samples/02-agents/DevUI/DevUI_Step01_BasicUsage/DevUI_Step01_BasicUsage.csproj" />
+    <Project Path="samples/02-agents/DevUI/DevUI_Step02_McpApprovals/DevUI_Step02_McpApprovals.csproj" />
   </Folder>
   <Folder Name="/Samples/02-agents/AgentProviders/anthropic/">
     <File Path="samples/02-agents/AgentProviders/anthropic/README.md" />
