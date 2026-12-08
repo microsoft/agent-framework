@@ -11,6 +11,13 @@ $nonExperimentalAssemblies = [System.Collections.Generic.HashSet[string]]::new()
 $assembliesCollection = @(
     'Microsoft.Agents.AI.Abstractions'
     'Microsoft.Agents.AI'
+    'Microsoft.Agents.AI.Anthropic'
+    'Microsoft.Agents.AI.Harness'
+    'Microsoft.Agents.AI.OpenAI'
+    'Microsoft.Agents.AI.Workflows'
+    'Microsoft.Agents.AI.Workflows.Declarative'
+    'Microsoft.Agents.AI.Workflows.Declarative.Mcp'
+    'Microsoft.Agents.AI.Workflows.Generators'
 )
 
 foreach ($assembly in $assembliesCollection) {
