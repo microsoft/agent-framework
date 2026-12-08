@@ -20,12 +20,22 @@ import asyncio
 import os
 from contextlib import AsyncExitStack
 from types import TracebackType
+from typing import Literal
 
 from agent_framework import Agent
 from agent_framework.foundry import FoundryChatClient, FoundryToolbox, ResponsesHostServer, ResponsesRequest
 from azure.ai.agentserver.core import AgentConfig, get_request_context
 from azure.identity.aio import AzureCliCredential, ManagedIdentityCredential
 from dotenv import load_dotenv
+
+
+def _skills_extensions() -> list[Literal["skills"]]:
+    """Opt into MCP Skills when the installed MCP SDK ships it; otherwise the Toolbox uses the legacy index."""
+    try:
+        import mcp.client.extensions.skills  # noqa: F401
+    except ImportError:
+        return []
+    return ["skills"]
 
 
 def create_agent(*, request: ResponsesRequest) -> Agent:
@@ -53,7 +63,7 @@ def create_agent(*, request: ResponsesRequest) -> Agent:
     # One Toolbox per request: listed skills stay bound to the MCP session that listed them, and a
     # shared Toolbox reconnects when another request's call ID differs, invalidating those skills.
     # tools= connects the MCP session; context_providers= reads skills from that same session.
-    toolbox = FoundryToolbox(credential, load_tools=False, extensions=["skills"])
+    toolbox = FoundryToolbox(credential, load_tools=False, extensions=_skills_extensions())
     skills_provider = toolbox.as_skills_provider(disable_load_skill_approval=True)
     client = RequestClient(
         project_endpoint=endpoint,
