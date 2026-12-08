@@ -1205,6 +1205,7 @@ class TestListedMCPSkill:
         source = CachingSkillsSource(_ListingSource())
         first = await source.get_skills(_SOURCE_CTX)
         stale, unaffected = first
+        assert isinstance(stale, _ListedMCPSkill)
 
         client.read_resource.return_value = _make_text_result("Checklist v2")
         with pytest.raises(ValueError, match="byte size"):
@@ -2100,7 +2101,10 @@ class TestMCPSkillsSourceExtensionDiscovery:
         server, _ = self._server()
         async with Client(server, extensions=[Skills()]) as client:
             skills = await MCPSkillsSource(client=client, server_label="docs").get_skills(_SOURCE_CTX)
-            assert [skill.server_name for skill in skills] == ["docs"]
+            assert len(skills) == 1
+            skill = skills[0]
+            assert isinstance(skill, _ListedMCPSkill)
+            assert skill.server_name == "docs"
 
     async def test_resource_limits_abort_the_catalog_before_any_skill_is_published(self) -> None:
         from mcp.client.extensions.skills import Skills

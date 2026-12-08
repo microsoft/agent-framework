@@ -4493,7 +4493,10 @@ class CachingSkillsSource(DelegatingSkillsSource):
         cached = self._cached_skills.get(key)
         if cached is None or self._is_expired(key):
             return None
-        if any(isinstance(skill, _ListedMCPSkill) and skill._needs_refresh for skill in cached):
+        if any(
+            isinstance(skill, _ListedMCPSkill) and skill._needs_refresh  # pyright: ignore[reportPrivateUsage]
+            for skill in cached
+        ):
             return None
         return cached
 
@@ -4514,8 +4517,8 @@ class CachingSkillsSource(DelegatingSkillsSource):
         """
         updated: list[Skill] = []
         for skill in cached:
-            if isinstance(skill, _ListedMCPSkill) and skill._needs_refresh:
-                replacement = await skill._fetch_replacement()
+            if isinstance(skill, _ListedMCPSkill) and skill._needs_refresh:  # pyright: ignore[reportPrivateUsage]
+                replacement = await skill._fetch_replacement()  # pyright: ignore[reportPrivateUsage]
                 if replacement is not None:
                     updated.append(replacement)
             else:
