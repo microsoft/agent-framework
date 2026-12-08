@@ -4395,7 +4395,8 @@ class CachingSkillsSource(DelegatingSkillsSource):
     duration makes every cached list immediately stale, effectively disabling
     caching (the inner source is queried on every call). A failed refresh
     leaves the previous cached list in place and keeps retrying on subsequent
-    calls until one succeeds.
+    calls until one succeeds. A cached list is also re-queried once any of its
+    Skills-extension MCP skills reads content that differs from its listing.
 
     Cache isolation: by default all callers share a single cache bucket. Pass
     a *cache_isolation_key_selector* to derive a cache key from the
@@ -4483,9 +4484,10 @@ class CachingSkillsSource(DelegatingSkillsSource):
     def _get_fresh_cached(self, key: str) -> list[Skill] | None:
         """Return the cached skills for *key* when present and still fresh.
 
-        Returns ``None`` when nothing is cached for *key*, or when a
+        Returns ``None`` when nothing is cached for *key*, when a
         *refresh_interval* is configured and the cached list is older than the
-        interval (so the caller re-queries the inner source).
+        interval, or when a cached MCP skill found content that differs from its
+        listing (so the caller re-queries the inner source).
         """
         cached = self._cached_skills.get(key)
         if cached is None:
@@ -4494,6 +4496,8 @@ class CachingSkillsSource(DelegatingSkillsSource):
             age = time.monotonic() - self._cache_timestamps.get(key, 0.0)
             if age >= self._refresh_interval.total_seconds():
                 return None
+        if any(isinstance(skill, _ListedMCPSkill) and skill._needs_refresh for skill in cached):
+            return None
         return cached
 
     async def _get_lock(self, key: str) -> asyncio.Lock:
@@ -5258,8 +5262,9 @@ class _ListedMCPSkill(MCPSkill):
         self._max_skill_size_bytes = max_skill_size_bytes
         self._resource_metadata: dict[str, _ListedMCPResource] = {}
         self._resource_sizes: dict[str, int] = {}
-        self._verified_resource_sizes: dict[str, int] = {}
         self._accounted_uris: set[str] = {self._advertised_skill.uri}
+        # Set when fetched content differs from this descriptor; CachingSkillsSource then re-lists.
+        self._needs_refresh = False
         self._resource_uris: frozenset[str] | None = None
         if resources != "dynamic":
             self._load_static_manifest(resources)
@@ -5389,50 +5394,30 @@ class _ListedMCPSkill(MCPSkill):
     async def _read_verified_resource(
         self, uri: str
     ) -> tuple[ReadResourceResult, str | bytes, _SkillResultAdapter | None]:
-        """Read and verify a resource, refreshing the descriptor once if content differs from the listing.
+        """Read and verify a resource against this skill's listed descriptor.
 
-        Mirrors .NET's refresh-on-mismatch: the descriptor is re-fetched with ``skills/get`` and the resource is
-        re-read bypassing the SDK response cache. If the refresh fails, the original mismatch is raised.
+        Like .NET, a size, digest, or frontmatter mismatch never changes this skill object.
+        The read fails and the skill is marked for refresh, so a wrapping :class:`CachingSkillsSource`
+        re-lists skills on its next call and returns a new skill object with the updated descriptor.
         """
         try:
-            return await self._read_and_verify(uri, refresh=False)
+            return await self._read_and_verify(uri)
         except _MCPSkillVerificationError as mismatch:
+            self._needs_refresh = True
             _log_mcp_exception(
                 logging.WARNING,
                 mismatch,
-                "MCP skill '%s' content differs from its listing; refreshing the skill: %s",
+                "MCP skill '%s' content differs from its listing; the skill needs to be listed again: %s",
                 self._frontmatter.name,
                 mismatch,
-                redacted_message="MCP skill content differs from its listing; refreshing the skill",
+                redacted_message="MCP skill content differs from its listing; the skill needs to be listed again",
             )
-            try:
-                await self._refresh_advertised_skill()
-            except Exception as refresh_exc:
-                raise mismatch from refresh_exc
-        if uri == self._skill_md_uri:
-            if not self._dynamic_resources and (self._resource_uris is None or uri not in self._resource_uris):
-                raise ValueError(f"MCP skill URI '{uri}' is not present in its refreshed resource manifest.")
-        elif self._resource_uris is not None and uri not in self._resource_uris:
-            raise ValueError(f"MCP resource '{uri}' is not present in its refreshed skill listing.")
-        return await self._read_and_verify(uri, refresh=True)
+            raise
 
-    async def _read_and_verify(
-        self, uri: str, *, refresh: bool
-    ) -> tuple[ReadResourceResult, str | bytes, _SkillResultAdapter | None]:
-        connection = self._connection_provider()
-        if refresh:
-            client = connection.client
-            if client is None:
-                raise RuntimeError("Listed MCP skills require their originating high-level Client.")
-            result = await client.read_resource(uri, cache_mode="refresh")
-        else:
-            result = await connection.read_resource(uri)
+    async def _read_and_verify(self, uri: str) -> tuple[ReadResourceResult, str | bytes, _SkillResultAdapter | None]:
+        result = await self._connection_provider().read_resource(uri)
         content, data = _decode_listed_mcp_resource(result, uri, self._max_skill_size_bytes)
-        # Re-check after the await: a concurrent refresh may have replaced the static manifest.
-        metadata = self._resource_metadata.get(uri)
-        if metadata is None and self._resource_uris is not None and uri != self._skill_md_uri:
-            raise ValueError(f"MCP resource '{uri}' is no longer present in its skill's static manifest.")
-        _verify_listed_mcp_resource(metadata, data)
+        _verify_listed_mcp_resource(self._resource_metadata.get(uri), data)
         if self._is_instructions_resource(uri):
             if not isinstance(content, str):
                 raise ValueError(f"The MCP server returned no text content for SKILL.md resource '{uri}'.")
@@ -5449,7 +5434,6 @@ class _ListedMCPSkill(MCPSkill):
         result_adapter = self._result_adapter_factory(result) if self._result_adapter_factory is not None else None
         self._resource_sizes = sizes
         self._accounted_uris = uris
-        self._verified_resource_sizes[uri] = len(data)
         return result, content, result_adapter
 
     def _load_static_manifest(self, resources: Sequence[MCPListedSkillResource]) -> None:
@@ -5469,42 +5453,6 @@ class _ListedMCPSkill(MCPSkill):
         self._resource_sizes = sizes
         self._accounted_uris = accounted
         self._resource_uris = frozenset(metadata)
-
-    async def _refresh_advertised_skill(self) -> None:
-        """Re-fetch this skill's descriptor with ``skills/get`` and replace the listed metadata."""
-        from mcp.client.extensions.skills import Skills
-
-        client = self._connection_provider().client
-        if client is None:
-            raise RuntimeError("Refreshing a listed MCP skill requires its originating high-level Client.")
-        refreshed = (await client.extension(Skills).get_skill(self._skill_md_uri)).model_copy(deep=True)
-        if refreshed.frontmatter.get("name") != self._advertised_skill.frontmatter.get("name"):
-            raise ValueError(f"MCP skill at '{self._skill_md_uri}' was replaced by a skill with a different name.")
-        if (refreshed.resources == "dynamic") != self._dynamic_resources:
-            raise ValueError(f"MCP skill at '{self._skill_md_uri}' changed between static and dynamic resources.")
-
-        self._apply_refreshed_skill(refreshed)
-
-    def _apply_refreshed_skill(self, refreshed: MCPListedSkill) -> None:
-        # Validate the refreshed frontmatter before committing any state so a failed refresh changes nothing.
-        frontmatter = SkillFrontmatter(
-            name=refreshed.frontmatter["name"],
-            description=refreshed.frontmatter["description"],
-        )
-        previous = self._advertised_skill
-        self._advertised_skill = refreshed
-        try:
-            if refreshed.resources == "dynamic":
-                # Keep already-accepted dynamic reads accounted so a refresh cannot reset the per-skill budget.
-                self._resource_metadata = {}
-                self._resource_uris = None
-            else:
-                self._load_static_manifest(refreshed.resources)
-                self._verified_resource_sizes = {}
-        except Exception:
-            self._advertised_skill = previous
-            raise
-        self._frontmatter = frontmatter
 
 
 _DEFAULT_ARCHIVE_MAX_FILE_COUNT: Final[int] = 20
@@ -6058,8 +6006,11 @@ class MCPSkillsSource(SkillsSource):
     A caller-supplied ``ClientSession`` remains uncached. This wire-response cache
     is separate from :class:`CachingSkillsSource`, which caches the parsed skill list.
     Extension-listed resources are re-verified on every read, including reads served
-    from this cache. When content differs from the listing, the skill descriptor is
-    re-fetched with ``skills/get`` and the resource is re-read bypassing the cache once.
+    from this cache. When content differs from the listing, the read fails and the skill
+    object stays unchanged. Like .NET, the skill is marked for refresh: a wrapping
+    :class:`CachingSkillsSource` re-queries this source on its next call, which lists
+    skills again and returns new skill objects. Unlike .NET, which refreshes only the
+    affected skills with ``skills/get``, Python lists the whole catalog again.
 
     Connection ownership:
         Caller-created Clients must register ``mcp.client.extensions.skills.Skills()``
