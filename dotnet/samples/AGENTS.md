@@ -69,6 +69,8 @@ dotnet/samples/
 2. **One concept per file** in 01-get-started. Each step is a .NET 11
    file-based app (`.cs`) using `#:project` for repository source references
    and versionless `#:package` for external dependencies managed by CPM.
+   `samples/_FileBasedSamples/FileBasedSamples.csproj` automatically discovers
+   and compiles file-based samples as part of `agent-framework-dotnet.slnx`.
 
 3. **Workflows preserved**: 03-workflows/ keeps the upstream folder names
    intact. Do not rename or restructure workflow samples.

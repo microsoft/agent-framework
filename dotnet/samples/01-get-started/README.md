@@ -42,5 +42,5 @@ dotnet run dotnet/samples/01-get-started/01_hello_agent.cs
 ```
 
 These samples reference the local repository source projects via `#:project` directives and use
-shared settings from [Directory.Build.props](Directory.Build.props). To convert any sample into a
-traditional `.csproj` project, run `dotnet project convert <sample>.cs`.
+shared settings from [samples/Directory.Build.props](../Directory.Build.props). To convert any
+sample into a traditional `.csproj` project, run `dotnet project convert <sample>.cs`.

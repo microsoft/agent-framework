@@ -76,7 +76,9 @@ jobs:
           ADDED_MODIFIED: ${{ steps.changed-files.outputs.added_modified }}
         run: |
           csproj_files=()
-          exclude_files=("Experimental.Orchestration.Flow.csproj" "Experimental.Orchestration.Flow.UnitTests.csproj" "Experimental.Orchestration.Flow.IntegrationTests.csproj")
+          # FileBasedSamples.csproj has no C# source files (it only orchestrates ephemeral shims);
+          # file-based .cs samples themselves are discovered and formatted directly below.
+          exclude_files=("Experimental.Orchestration.Flow.csproj" "Experimental.Orchestration.Flow.UnitTests.csproj" "Experimental.Orchestration.Flow.IntegrationTests.csproj" "FileBasedSamples.csproj")
           bom=$'\xef\xbb\xbf'
           set -f
           if [[ ${{ steps.changed-files.outcome }} == 'success' ]]; then

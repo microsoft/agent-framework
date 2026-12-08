@@ -1,0 +1,930 @@
+<Project>
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
+
+  <PropertyGroup>
+    <!-- Single target in plural TargetFrameworks so New-FilteredSolution.ps1 includes this
+         driver on net11.0 and drops it on net10.0 / net472. -->
+    <TargetFrameworks>net11.0</TargetFrameworks>
+    <IsPackable>false</IsPackable>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <SkipCopyBuildProduct>true</SkipCopyBuildProduct>
+    <CopyBuildOutputToOutputDirectory>false</CopyBuildOutputToOutputDirectory>
+    <CopyOutputSymbolsToOutputDirectory>false</CopyOutputSymbolsToOutputDirectory>
+    <!-- Let MSBuild always run incremental checks on generated shims in Visual Studio. -->
+    <DisableFastUpToDateCheck>true</DisableFastUpToDateCheck>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="@(Compile)" />
+    <!-- Pure build-ordering edges so MSBuild finishes compiling all framework source projects
+         before building file-based sample shims with BuildProjectReferences=false. -->
+    <ProjectReference Include="..\..\src\*\*.csproj"
+                      Exclude="..\..\src\Microsoft.Agents.AI.Workflows.Generators\Microsoft.Agents.AI.Workflows.Generators.csproj"
+                      ReferenceOutputAssembly="false"
+                      Private="false" />
+    <ProjectReference Include="..\..\src\Microsoft.Agents.AI.Workflows.Generators\Microsoft.Agents.AI.Workflows.Generators.csproj"
+                      ReferenceOutputAssembly="false"
+                      Private="false"
+                      GlobalPropertiesToRemove="TargetFramework" />
+  </ItemGroup>
+
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
+
+  <!-- Suppress empty assembly compilation; this project only drives file-based sample builds. -->
+  <Target Name="CoreCompile" />
+  <Target Name="CreateManifestResourceNames" />
+
+  <UsingTask TaskName="GenerateFileBasedSampleShims"
+             TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <SamplesRoot ParameterType="System.String" Required="true" />
+      <DotnetRoot ParameterType="System.String" Required="true" />
+      <ShimsRoot ParameterType="System.String" Required="true" />
+      <Configuration ParameterType="System.String" Required="true" />
+      <ForceRebuild ParameterType="System.Boolean" />
+      <Wave1Shims ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+      <Wave2Shims ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+      <ShimsNeedingRestore ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+      <ShimsSolutionPath ParameterType="System.String" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.Collections.Generic" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Linq" />
+      <Using Namespace="System.Security" />
+      <Using Namespace="System.Text" />
+      <Using Namespace="Microsoft.Build.Framework" />
+      <Using Namespace="Microsoft.Build.Utilities" />
+      <Code Type="Fragment" Language="cs">
+<![CDATA[
+string samplesRoot = Path.GetFullPath(SamplesRoot);
+string dotnetRoot = Path.GetFullPath(DotnetRoot);
+string repoRoot = Path.GetDirectoryName(dotnetRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+string shimsRoot = Path.GetFullPath(ShimsRoot);
+Directory.CreateDirectory(shimsRoot);
+
+static string GetRelPath(string baseDir, string fullPath)
+{
+    string normBase = Path.GetFullPath(baseDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+    string normFull = Path.GetFullPath(fullPath);
+    if (normFull.StartsWith(normBase, StringComparison.OrdinalIgnoreCase))
+    {
+        return normFull.Substring(normBase.Length);
+    }
+    Uri baseUri = new Uri(normBase);
+    Uri fullUri = new Uri(normFull);
+    return Uri.UnescapeDataString(baseUri.MakeRelativeUri(fullUri).ToString()).Replace('/', Path.DirectorySeparatorChar);
+}
+
+var skipDirNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+{
+    "bin", "obj", ".git", ".vs", "_FileBasedSamples", "node_modules", "artifacts"
+};
+
+// Recursively discover .cs files outside any .csproj directory cone.
+var candidateFiles = new List<string>();
+var dirStack = new Stack<string>();
+dirStack.Push(samplesRoot);
+while (dirStack.Count > 0)
+{
+    string current = dirStack.Pop();
+    bool hasCsproj = Directory.EnumerateFiles(current, "*.csproj", SearchOption.TopDirectoryOnly).Any();
+    if (hasCsproj)
+    {
+        continue;
+    }
+
+    foreach (string csFile in Directory.EnumerateFiles(current, "*.cs", SearchOption.TopDirectoryOnly))
+    {
+        candidateFiles.Add(Path.GetFullPath(csFile));
+    }
+
+    foreach (string subDir in Directory.EnumerateDirectories(current))
+    {
+        string name = Path.GetFileName(subDir);
+        if (!skipDirNames.Contains(name))
+        {
+            dirStack.Push(subDir);
+        }
+    }
+}
+
+candidateFiles.Sort(StringComparer.OrdinalIgnoreCase);
+
+// Parse leading #: directives from each candidate file.
+static List<(string Kind, string Body)> ParseDirectives(string filePath)
+{
+    var directives = new List<(string Kind, string Body)>();
+    bool inBlockComment = false;
+    bool firstLine = true;
+    foreach (string rawLine in File.ReadLines(filePath))
+    {
+        string line = rawLine;
+        if (firstLine)
+        {
+            firstLine = false;
+            if (line.Length > 0 && line[0] == '\uFEFF')
+            {
+                line = line.Substring(1);
+            }
+            if (line.StartsWith("#!", StringComparison.Ordinal))
+            {
+                continue;
+            }
+        }
+
+        string trimmed = line.Trim();
+        if (inBlockComment)
+        {
+            int endIdx = trimmed.IndexOf("*/", StringComparison.Ordinal);
+            if (endIdx >= 0)
+            {
+                inBlockComment = false;
+                trimmed = trimmed.Substring(endIdx + 2).Trim();
+                if (trimmed.Length == 0)
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                continue;
+            }
+        }
+
+        if (trimmed.Length == 0 || trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            continue;
+        }
+
+        if (trimmed.StartsWith("/*", StringComparison.Ordinal))
+        {
+            int endIdx = trimmed.IndexOf("*/", 2, StringComparison.Ordinal);
+            if (endIdx < 0)
+            {
+                inBlockComment = true;
+            }
+            continue;
+        }
+
+        if (trimmed.StartsWith("#:", StringComparison.Ordinal))
+        {
+            string body = trimmed.Substring(2).Trim();
+            int spaceIdx = -1;
+            for (int i = 0; i < body.Length; i++)
+            {
+                if (char.IsWhiteSpace(body[i]))
+                {
+                    spaceIdx = i;
+                    break;
+                }
+            }
+            if (spaceIdx > 0)
+            {
+                string kind = body.Substring(0, spaceIdx);
+                string rest = body.Substring(spaceIdx + 1).Trim();
+                directives.Add((kind, rest));
+            }
+            continue;
+        }
+
+        // Stop at the first non-trivia C# token or conditional directive.
+        break;
+    }
+
+    return directives;
+}
+
+static List<string> TokenizeDirective(string input)
+{
+    var tokens = new List<string>();
+    var sb = new StringBuilder();
+    bool inQuotes = false;
+    bool hasToken = false;
+    for (int i = 0; i < input.Length; i++)
+    {
+        char c = input[i];
+        if (inQuotes)
+        {
+            if (c == '\\' && i + 1 < input.Length)
+            {
+                char next = input[++i];
+                sb.Append(next switch
+                {
+                    '"' => '"',
+                    '\\' => '\\',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    _ => next
+                });
+            }
+            else if (c == '"')
+            {
+                inQuotes = false;
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+        else if (c == '"')
+        {
+            inQuotes = true;
+            hasToken = true;
+        }
+        else if (char.IsWhiteSpace(c))
+        {
+            if (hasToken)
+            {
+                tokens.Add(sb.ToString());
+                sb.Clear();
+                hasToken = false;
+            }
+        }
+        else
+        {
+            sb.Append(c);
+            hasToken = true;
+        }
+    }
+    if (hasToken)
+    {
+        tokens.Add(sb.ToString());
+    }
+    return tokens;
+}
+
+static string UnquoteValue(string value)
+{
+    if (value.Length >= 2 && value[0] == '"' && value[value.Length - 1] == '"')
+    {
+        var tokens = TokenizeDirective(value);
+        return tokens.Count > 0 ? tokens[0] : string.Empty;
+    }
+    return value;
+}
+
+static string ExpandSimpleMacros(string value, string csDir, string repoRootPath)
+{
+    return value
+        .Replace("$" + "(MSBuildThisFileDirectory)", csDir + Path.DirectorySeparatorChar)
+        .Replace("$" + "(MSBuildProjectDirectory)", csDir)
+        .Replace("$" + "(RepoRoot)", repoRootPath);
+}
+
+static string FindFileUpward(string startDir, string stopDir, string fileName)
+{
+    string dir = Path.GetFullPath(startDir);
+    string normalizedStop = Path.GetFullPath(stopDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    while (!string.IsNullOrEmpty(dir))
+    {
+        string candidate = Path.Combine(dir, fileName);
+        if (File.Exists(candidate))
+        {
+            return candidate;
+        }
+        string normalizedDir = dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.Equals(normalizedDir, normalizedStop, StringComparison.OrdinalIgnoreCase))
+        {
+            break;
+        }
+        dir = Path.GetDirectoryName(dir);
+    }
+    return null;
+}
+
+static string MapIncludeItemType(string path)
+{
+    string ext = Path.GetExtension(path);
+    if (ext.Equals(".cs", StringComparison.OrdinalIgnoreCase)) return "Compile";
+    if (ext.Equals(".resx", StringComparison.OrdinalIgnoreCase)) return "EmbeddedResource";
+    if (ext.Equals(".razor", StringComparison.OrdinalIgnoreCase)) return "Content";
+    if (ext.Equals(".dll", StringComparison.OrdinalIgnoreCase)) return "Reference";
+    return "None";
+}
+
+var parsedByFile = new Dictionary<string, List<(string Kind, string Body)>>(StringComparer.OrdinalIgnoreCase);
+var includedCsFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+foreach (string csFile in candidateFiles)
+{
+    var dirs = ParseDirectives(csFile);
+    if (dirs.Count == 0)
+    {
+        continue;
+    }
+    parsedByFile[csFile] = dirs;
+
+    string csDir = Path.GetDirectoryName(csFile);
+    foreach (var (kind, rest) in dirs)
+    {
+        if (kind.Equals("include", StringComparison.OrdinalIgnoreCase))
+        {
+            var tokens = TokenizeDirective(rest);
+            if (tokens.Count > 0)
+            {
+                string incPath = ExpandSimpleMacros(tokens[0], csDir, repoRoot);
+                if (!incPath.Contains('*') && !incPath.Contains('?'))
+                {
+                    string fullInc = Path.GetFullPath(Path.Combine(csDir, incPath));
+                    if (fullInc.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+                    {
+                        includedCsFiles.Add(fullInc);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Entry points are files with #: directives that are not included as helpers by another file.
+var entryPoints = parsedByFile.Keys
+    .Where(f => !includedCsFiles.Contains(f))
+    .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+    .ToList();
+
+string GetShimProjectPath(string csFile)
+{
+    string relPath = GetRelPath(samplesRoot, csFile);
+    string relNoExt = Path.ChangeExtension(relPath, null);
+    // Use a path-qualified unique project filename so multiple Program.cs samples
+    // never collide on display name inside FileBasedSamples.slnx.
+    string uniqueProjName = relNoExt
+        .Replace('\\', '_')
+        .Replace('/', '_')
+        .Replace(' ', '_');
+    string shimDir = Path.Combine(shimsRoot, relNoExt);
+    return Path.Combine(shimDir, uniqueProjName + ".csproj");
+}
+
+string dotnetPackagesProps = Path.Combine(dotnetRoot, "Directory.Packages.props");
+DateTime packagesPropsMtime = File.Exists(dotnetPackagesProps) ? File.GetLastWriteTimeUtc(dotnetPackagesProps) : DateTime.MinValue;
+string dotnetBuildProps = Path.Combine(dotnetRoot, "Directory.Build.props");
+string samplesBuildProps = Path.Combine(samplesRoot, "Directory.Build.props");
+DateTime sharedPropsMtime = packagesPropsMtime;
+foreach (string propFile in new[] { dotnetBuildProps, samplesBuildProps })
+{
+    if (File.Exists(propFile))
+    {
+        DateTime t = File.GetLastWriteTimeUtc(propFile);
+        if (t > sharedPropsMtime) sharedPropsMtime = t;
+    }
+}
+
+// Compute the newest built framework assembly timestamp so any src/ edit conservatively
+// triggers shim recompilation, while untouched warm builds skip unchanged shims.
+DateTime maxDependencyMtime = sharedPropsMtime;
+string srcRoot = Path.Combine(dotnetRoot, "src");
+if (Directory.Exists(srcRoot))
+{
+    foreach (string projDir in Directory.EnumerateDirectories(srcRoot))
+    {
+        string projName = Path.GetFileName(projDir);
+        foreach (string tfm in new[] { "net11.0", "netstandard2.0" })
+        {
+            string dll = Path.Combine(projDir, "bin", Configuration, tfm, projName + ".dll");
+            if (File.Exists(dll))
+            {
+                DateTime t = File.GetLastWriteTimeUtc(dll);
+                if (t > maxDependencyMtime) maxDependencyMtime = t;
+            }
+        }
+    }
+}
+
+var wave1 = new List<ITaskItem>();
+var wave2 = new List<ITaskItem>();
+var needsRestore = new List<ITaskItem>();
+var activeShimDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+var allShimPaths = new List<string>();
+int skippedUpToDate = 0;
+
+foreach (string csFile in entryPoints)
+{
+    string csDir = Path.GetDirectoryName(csFile);
+    string assemblyName = Path.GetFileNameWithoutExtension(csFile);
+    string shimPath = GetShimProjectPath(csFile);
+    string shimDir = Path.GetDirectoryName(shimPath);
+    Directory.CreateDirectory(shimDir);
+    activeShimDirs.Add(shimDir);
+    allShimPaths.Add(shimPath);
+
+    var directives = parsedByFile[csFile];
+    var sdks = new List<(string Name, string Version)>();
+    var properties = new List<(string Name, string Value)>();
+    var packages = new List<(string Name, string Version, List<(string K, string V)> Meta)>();
+    var projectRefs = new List<(string Path, List<(string K, string V)> Meta)>();
+    var includes = new List<(string ItemType, string Path, List<(string K, string V)> Meta)>();
+    var excludes = new List<(string ItemType, string Path)>();
+    bool hasFileRef = false;
+    bool disableCpmImport = false;
+
+    foreach (var (kind, rest) in directives)
+    {
+        if (kind.Equals("sdk", StringComparison.OrdinalIgnoreCase))
+        {
+            int atIdx = rest.IndexOf('@');
+            if (atIdx > 0)
+            {
+                sdks.Add((UnquoteValue(rest.Substring(0, atIdx).Trim()), UnquoteValue(rest.Substring(atIdx + 1).Trim())));
+            }
+            else
+            {
+                sdks.Add((UnquoteValue(rest.Trim()), null));
+            }
+        }
+        else if (kind.Equals("property", StringComparison.OrdinalIgnoreCase))
+        {
+            int eqIdx = rest.IndexOf('=');
+            if (eqIdx > 0)
+            {
+                string propName = rest.Substring(0, eqIdx).Trim();
+                string propVal = UnquoteValue(rest.Substring(eqIdx + 1).Trim());
+                properties.Add((propName, propVal));
+                if (propName.Equals("ImportDirectoryPackagesProps", StringComparison.OrdinalIgnoreCase) &&
+                    propVal.Equals("false", StringComparison.OrdinalIgnoreCase))
+                {
+                    disableCpmImport = true;
+                }
+            }
+        }
+        else if (kind.Equals("package", StringComparison.OrdinalIgnoreCase))
+        {
+            var tokens = TokenizeDirective(rest);
+            if (tokens.Count > 0)
+            {
+                string pkgSpec = tokens[0];
+                string pkgName = pkgSpec;
+                string pkgVer = null;
+                int atIdx = pkgSpec.IndexOf('@');
+                if (atIdx > 0)
+                {
+                    pkgName = pkgSpec.Substring(0, atIdx);
+                    pkgVer = pkgSpec.Substring(atIdx + 1);
+                }
+                var meta = new List<(string K, string V)>();
+                for (int i = 1; i < tokens.Count; i++)
+                {
+                    int eq = tokens[i].IndexOf('=');
+                    if (eq > 0)
+                    {
+                        meta.Add((tokens[i].Substring(0, eq), tokens[i].Substring(eq + 1)));
+                    }
+                }
+                packages.Add((pkgName, pkgVer, meta));
+            }
+        }
+        else if (kind.Equals("project", StringComparison.OrdinalIgnoreCase))
+        {
+            var tokens = TokenizeDirective(rest);
+            if (tokens.Count > 0)
+            {
+                string rawTarget = ExpandSimpleMacros(tokens[0], csDir, repoRoot);
+                string resolved = Path.GetFullPath(Path.Combine(csDir, rawTarget));
+                if (Directory.Exists(resolved))
+                {
+                    string projFile = Directory.EnumerateFiles(resolved, "*.csproj", SearchOption.TopDirectoryOnly).FirstOrDefault();
+                    if (projFile != null)
+                    {
+                        resolved = projFile;
+                    }
+                }
+                var meta = new List<(string K, string V)>();
+                for (int i = 1; i < tokens.Count; i++)
+                {
+                    int eq = tokens[i].IndexOf('=');
+                    if (eq > 0)
+                    {
+                        meta.Add((tokens[i].Substring(0, eq), tokens[i].Substring(eq + 1)));
+                    }
+                }
+                projectRefs.Add((resolved, meta));
+            }
+        }
+        else if (kind.Equals("ref", StringComparison.OrdinalIgnoreCase))
+        {
+            var tokens = TokenizeDirective(rest);
+            if (tokens.Count > 0)
+            {
+                string rawTarget = ExpandSimpleMacros(tokens[0], csDir, repoRoot);
+                string targetCs = Path.GetFullPath(Path.Combine(csDir, rawTarget));
+                string targetShim = GetShimProjectPath(targetCs);
+                var meta = new List<(string K, string V)>();
+                for (int i = 1; i < tokens.Count; i++)
+                {
+                    int eq = tokens[i].IndexOf('=');
+                    if (eq > 0)
+                    {
+                        meta.Add((tokens[i].Substring(0, eq), tokens[i].Substring(eq + 1)));
+                    }
+                }
+                projectRefs.Add((targetShim, meta));
+                hasFileRef = true;
+            }
+        }
+        else if (kind.Equals("include", StringComparison.OrdinalIgnoreCase))
+        {
+            var tokens = TokenizeDirective(rest);
+            if (tokens.Count > 0)
+            {
+                string rawInc = ExpandSimpleMacros(tokens[0], csDir, repoRoot);
+                string resolved = Path.GetFullPath(Path.Combine(csDir, rawInc));
+                string itemType = MapIncludeItemType(resolved);
+                var meta = new List<(string K, string V)>();
+                for (int i = 1; i < tokens.Count; i++)
+                {
+                    int eq = tokens[i].IndexOf('=');
+                    if (eq > 0)
+                    {
+                        meta.Add((tokens[i].Substring(0, eq), tokens[i].Substring(eq + 1)));
+                    }
+                }
+                includes.Add((itemType, resolved, meta));
+            }
+        }
+        else if (kind.Equals("exclude", StringComparison.OrdinalIgnoreCase))
+        {
+            var tokens = TokenizeDirective(rest);
+            if (tokens.Count > 0)
+            {
+                string rawExc = ExpandSimpleMacros(tokens[0], csDir, repoRoot);
+                string resolved = Path.GetFullPath(Path.Combine(csDir, rawExc));
+                excludes.Add((MapIncludeItemType(resolved), resolved));
+            }
+        }
+    }
+
+    string firstSdkName = sdks.Count > 0 ? sdks[0].Name : "Microsoft.NET.Sdk";
+    string firstSdkVersion = sdks.Count > 0 ? sdks[0].Version : null;
+    bool usingOnlyDefaultSdk = firstSdkName.Equals("Microsoft.NET.Sdk", StringComparison.OrdinalIgnoreCase) && sdks.Count <= 1;
+
+    string nearestBuildProps = FindFileUpward(csDir, dotnetRoot, "Directory.Build.props");
+    string nearestBuildTargets = FindFileUpward(csDir, dotnetRoot, "Directory.Build.targets");
+
+    static string Esc(string s) => SecurityElement.Escape(s) ?? string.Empty;
+
+    string uniqueProjName = Path.GetFileNameWithoutExtension(shimPath);
+    var sb = new StringBuilder();
+    sb.AppendLine("<Project>");
+    sb.AppendLine("  <PropertyGroup>");
+    sb.AppendLine($"    <AssemblyName>{Esc(assemblyName)}</AssemblyName>");
+    sb.AppendLine($"    <PackageId>{Esc(uniqueProjName)}</PackageId>");
+    sb.AppendLine("    <RootNamespace>$" + "(AssemblyName)</RootNamespace>");
+    sb.AppendLine("    <FileBasedProgram>true</FileBasedProgram>");
+    sb.AppendLine($"    <EntryPointFilePath>{Esc(csFile)}</EntryPointFilePath>");
+    sb.AppendLine($"    <EntryPointFileDirectoryPath>{Esc(csDir)}</EntryPointFileDirectoryPath>");
+    sb.AppendLine("    <OutputType>Exe</OutputType>");
+    sb.AppendLine("    <ImplicitUsings>enable</ImplicitUsings>");
+    sb.AppendLine("    <Nullable>enable</Nullable>");
+    sb.AppendLine("    <PublishAot>true</PublishAot>");
+    sb.AppendLine("    <PackAsTool>true</PackAsTool>");
+    sb.AppendLine("    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>");
+    sb.AppendLine("    <DisableDefaultItemsInProjectFolder>true</DisableDefaultItemsInProjectFolder>");
+    if (usingOnlyDefaultSdk)
+    {
+        sb.AppendLine("    <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>");
+        sb.AppendLine("    <EnableDefaultNoneItems>false</EnableDefaultNoneItems>");
+    }
+    if (nearestBuildProps != null)
+    {
+        sb.AppendLine($"    <DirectoryBuildPropsPath>{Esc(nearestBuildProps)}</DirectoryBuildPropsPath>");
+    }
+    if (nearestBuildTargets != null)
+    {
+        sb.AppendLine($"    <DirectoryBuildTargetsPath>{Esc(nearestBuildTargets)}</DirectoryBuildTargetsPath>");
+    }
+    if (disableCpmImport)
+    {
+        sb.AppendLine("    <ImportDirectoryPackagesProps>false</ImportDirectoryPackagesProps>");
+    }
+    sb.AppendLine("  </PropertyGroup>");
+
+    if (firstSdkVersion == null)
+    {
+        sb.AppendLine($"  <Import Project=\"Sdk.props\" Sdk=\"{Esc(firstSdkName)}\" />");
+    }
+    else
+    {
+        sb.AppendLine($"  <Import Project=\"Sdk.props\" Sdk=\"{Esc(firstSdkName)}\" Version=\"{Esc(firstSdkVersion)}\" />");
+    }
+
+    for (int i = 1; i < sdks.Count; i++)
+    {
+        if (sdks[i].Version == null)
+        {
+            sb.AppendLine($"  <Import Project=\"Sdk.props\" Sdk=\"{Esc(sdks[i].Name)}\" />");
+        }
+        else
+        {
+            sb.AppendLine($"  <Import Project=\"Sdk.props\" Sdk=\"{Esc(sdks[i].Name)}\" Version=\"{Esc(sdks[i].Version)}\" />");
+        }
+    }
+
+    sb.AppendLine("  <PropertyGroup>");
+    foreach (var (pName, pVal) in properties)
+    {
+        sb.AppendLine($"    <{pName}>{Esc(pVal)}</{pName}>");
+    }
+    sb.AppendLine("    <Features>$" + "(Features);FileBasedProgram</Features>");
+    sb.AppendLine("  </PropertyGroup>");
+
+    if (includes.Count > 0 || excludes.Count > 0)
+    {
+        sb.AppendLine("  <ItemGroup>");
+        foreach (var (itemType, incPath, meta) in includes)
+        {
+            if (meta.Count == 0)
+            {
+                sb.AppendLine($"    <{itemType} Include=\"{Esc(incPath)}\" />");
+            }
+            else
+            {
+                sb.AppendLine($"    <{itemType} Include=\"{Esc(incPath)}\">");
+                foreach (var (k, v) in meta)
+                {
+                    sb.AppendLine($"      <{k}>{Esc(v)}</{k}>");
+                }
+                sb.AppendLine($"    </{itemType}>");
+            }
+        }
+        foreach (var (itemType, excPath) in excludes)
+        {
+            sb.AppendLine($"    <{itemType} Remove=\"{Esc(excPath)}\" />");
+        }
+        sb.AppendLine("  </ItemGroup>");
+    }
+
+    if (packages.Count > 0)
+    {
+        sb.AppendLine("  <ItemGroup>");
+        foreach (var (pName, pVer, meta) in packages)
+        {
+            string attrs = pVer == null
+                ? $"Include=\"{Esc(pName)}\""
+                : $"Include=\"{Esc(pName)}\" Version=\"{Esc(pVer)}\"";
+            if (meta.Count == 0)
+            {
+                sb.AppendLine($"    <PackageReference {attrs} />");
+            }
+            else
+            {
+                sb.AppendLine($"    <PackageReference {attrs}>");
+                foreach (var (k, v) in meta)
+                {
+                    sb.AppendLine($"      <{k}>{Esc(v)}</{k}>");
+                }
+                sb.AppendLine("    </PackageReference>");
+            }
+        }
+        sb.AppendLine("  </ItemGroup>");
+    }
+
+    if (projectRefs.Count > 0)
+    {
+        sb.AppendLine("  <ItemGroup>");
+        foreach (var (refPath, meta) in projectRefs)
+        {
+            if (meta.Count == 0)
+            {
+                sb.AppendLine($"    <ProjectReference Include=\"{Esc(refPath)}\" />");
+            }
+            else
+            {
+                sb.AppendLine($"    <ProjectReference Include=\"{Esc(refPath)}\">");
+                foreach (var (k, v) in meta)
+                {
+                    sb.AppendLine($"      <{k}>{Esc(v)}</{k}>");
+                }
+                sb.AppendLine("    </ProjectReference>");
+            }
+        }
+        sb.AppendLine("  </ItemGroup>");
+    }
+
+    sb.AppendLine("  <ItemGroup>");
+    sb.AppendLine($"    <Compile Include=\"{Esc(csFile)}\" Exclude=\"@" + "(Compile)\" />");
+    sb.AppendLine($"    <RuntimeHostConfigurationOption Include=\"EntryPointFilePath\" Value=\"{Esc(csFile)}\" />");
+    sb.AppendLine($"    <RuntimeHostConfigurationOption Include=\"EntryPointFileDirectoryPath\" Value=\"{Esc(csDir)}\" />");
+    sb.AppendLine("  </ItemGroup>");
+
+    if (firstSdkVersion == null)
+    {
+        sb.AppendLine($"  <Import Project=\"Sdk.targets\" Sdk=\"{Esc(firstSdkName)}\" />");
+    }
+    else
+    {
+        sb.AppendLine($"  <Import Project=\"Sdk.targets\" Sdk=\"{Esc(firstSdkName)}\" Version=\"{Esc(firstSdkVersion)}\" />");
+    }
+    for (int i = 1; i < sdks.Count; i++)
+    {
+        if (sdks[i].Version == null)
+        {
+            sb.AppendLine($"  <Import Project=\"Sdk.targets\" Sdk=\"{Esc(sdks[i].Name)}\" />");
+        }
+        else
+        {
+            sb.AppendLine($"  <Import Project=\"Sdk.targets\" Sdk=\"{Esc(sdks[i].Name)}\" Version=\"{Esc(sdks[i].Version)}\" />");
+        }
+    }
+
+    sb.AppendLine("</Project>");
+
+    string content = sb.ToString();
+    bool wroteShim = false;
+    if (!File.Exists(shimPath) || !string.Equals(File.ReadAllText(shimPath), content, StringComparison.Ordinal))
+    {
+        File.WriteAllText(shimPath, content, new UTF8Encoding(false));
+        wroteShim = true;
+    }
+
+    string assetsPath = Path.Combine(shimDir, "obj", "project.assets.json");
+    bool shimNeedsRestore = wroteShim || !File.Exists(assetsPath);
+    if (!shimNeedsRestore)
+    {
+        DateTime assetsTime = File.GetLastWriteTimeUtc(assetsPath);
+        DateTime shimTime = File.GetLastWriteTimeUtc(shimPath);
+        DateTime buildPropsTime = nearestBuildProps != null ? File.GetLastWriteTimeUtc(nearestBuildProps) : DateTime.MinValue;
+        if (shimTime > assetsTime || packagesPropsMtime > assetsTime || buildPropsTime > assetsTime)
+        {
+            shimNeedsRestore = true;
+        }
+    }
+
+    string effectiveAssemblyName = assemblyName;
+    foreach (var (pName, pVal) in properties)
+    {
+        if (pName.Equals("AssemblyName", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(pVal))
+        {
+            effectiveAssemblyName = pVal;
+        }
+    }
+
+    string outputDll = Path.Combine(shimDir, "bin", Configuration, "net11.0", effectiveAssemblyName + ".dll");
+    string stampFile = Path.Combine(shimDir, "obj", ".built." + Configuration + ".stamp");
+    bool shimNeedsBuild = ForceRebuild || shimNeedsRestore || !File.Exists(outputDll);
+    if (!shimNeedsBuild)
+    {
+        DateTime outTime = File.GetLastWriteTimeUtc(outputDll);
+        if (File.Exists(stampFile))
+        {
+            DateTime stampTime = File.GetLastWriteTimeUtc(stampFile);
+            if (stampTime > outTime) outTime = stampTime;
+        }
+        DateTime latestInput = maxDependencyMtime;
+        DateTime csTime = File.GetLastWriteTimeUtc(csFile);
+        if (csTime > latestInput) latestInput = csTime;
+        DateTime shimTime = File.GetLastWriteTimeUtc(shimPath);
+        if (shimTime > latestInput) latestInput = shimTime;
+        if (nearestBuildProps != null)
+        {
+            DateTime bpTime = File.GetLastWriteTimeUtc(nearestBuildProps);
+            if (bpTime > latestInput) latestInput = bpTime;
+        }
+        foreach (var (_, incPath, _) in includes)
+        {
+            if (File.Exists(incPath))
+            {
+                DateTime incTime = File.GetLastWriteTimeUtc(incPath);
+                if (incTime > latestInput) latestInput = incTime;
+            }
+            else if (incPath.Contains('*') || incPath.Contains('?'))
+            {
+                // Conservative fallback for wildcard #:include directives.
+                shimNeedsBuild = true;
+                break;
+            }
+        }
+        if (hasFileRef)
+        {
+            // Conservative: rebuild wave-2 #:ref samples if any wave-1 shim is rebuilding.
+            if (wave1.Count > 0)
+            {
+                shimNeedsBuild = true;
+            }
+        }
+        if (latestInput > outTime)
+        {
+            shimNeedsBuild = true;
+        }
+    }
+
+    var item = new TaskItem(shimPath);
+    item.SetMetadata("SourceFile", csFile);
+    item.SetMetadata("StampFile", stampFile);
+    if (shimNeedsRestore)
+    {
+        needsRestore.Add(item);
+    }
+
+    if (shimNeedsBuild)
+    {
+        if (hasFileRef)
+        {
+            wave2.Add(item);
+        }
+        else
+        {
+            wave1.Add(item);
+        }
+    }
+    else
+    {
+        skippedUpToDate++;
+    }
+}
+
+// Clean up any stale shim .csproj files for deleted or moved samples.
+foreach (string existingShim in Directory.EnumerateFiles(shimsRoot, "*.csproj", SearchOption.AllDirectories))
+{
+    string existingDir = Path.GetDirectoryName(existingShim);
+    if (!activeShimDirs.Contains(existingDir))
+    {
+        try
+        {
+            Directory.Delete(existingDir, recursive: true);
+        }
+        catch
+        {
+            // Ignore transient locks during cleanup.
+        }
+    }
+}
+
+// Generate an ephemeral .slnx containing all shims for single-graph NuGet restore.
+string slnxPath = Path.Combine(shimsRoot, "FileBasedSamples.slnx");
+var slnxSb = new StringBuilder();
+slnxSb.AppendLine("<Solution>");
+foreach (string p in allShimPaths)
+{
+    string relToShims = GetRelPath(shimsRoot, p).Replace('\\', '/');
+    slnxSb.AppendLine($"  <Project Path=\"{SecurityElement.Escape(relToShims)}\" />");
+}
+slnxSb.AppendLine("</Solution>");
+string slnxContent = slnxSb.ToString();
+if (!File.Exists(slnxPath) || !string.Equals(File.ReadAllText(slnxPath), slnxContent, StringComparison.Ordinal))
+{
+    File.WriteAllText(slnxPath, slnxContent, new UTF8Encoding(false));
+}
+
+Wave1Shims = wave1.ToArray();
+Wave2Shims = wave2.ToArray();
+ShimsNeedingRestore = needsRestore.ToArray();
+ShimsSolutionPath = slnxPath;
+
+Log.LogMessage(MessageImportance.High, $"FileBasedSamples: {allShimPaths.Count} sample(s) discovered ({needsRestore.Count} needing restore, {wave1.Count + wave2.Count} to build, {skippedUpToDate} up-to-date).");
+]]>
+      </Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="BuildFileBasedSamples" AfterTargets="Build" Condition="'$(TargetFramework)' != ''">
+    <GenerateFileBasedSampleShims
+      SamplesRoot="$(MSBuildThisFileDirectory).."
+      DotnetRoot="$(MSBuildThisFileDirectory)..\.."
+      ShimsRoot="$(BaseIntermediateOutputPath)shims"
+      Configuration="$(Configuration)"
+      ForceRebuild="$([MSBuild]::ValueOrDefault('$(RebuildFileBasedSamples)', 'false'))">
+      <Output TaskParameter="Wave1Shims" ItemName="_Wave1Shims" />
+      <Output TaskParameter="Wave2Shims" ItemName="_Wave2Shims" />
+      <Output TaskParameter="ShimsNeedingRestore" ItemName="_ShimsNeedingRestore" />
+      <Output TaskParameter="ShimsSolutionPath" PropertyName="_ShimsSlnx" />
+    </GenerateFileBasedSampleShims>
+
+    <!-- Single-graph NuGet restore only when shims are missing assets or directives/props changed.
+         RemoveProperties="TargetFramework" prevents leaking this inner build's TargetFramework global property
+         into multi-targeted referenced src/ projects during Restore (which triggers NU1510). -->
+    <MSBuild Condition="'@(_ShimsNeedingRestore)' != ''"
+             Projects="$(_ShimsSlnx)"
+             Targets="Restore"
+             RemoveProperties="TargetFramework"
+             Properties="Configuration=$(Configuration)" />
+
+    <MSBuild Condition="'@(_Wave1Shims)' != ''"
+             Projects="@(_Wave1Shims)"
+             Targets="Build"
+             BuildInParallel="true"
+             RemoveProperties="TargetFramework"
+             Properties="Configuration=$(Configuration);BuildProjectReferences=false;TreatWarningsAsErrors=$(TreatWarningsAsErrors);CopilotSkipCliDownload=$(CopilotSkipCliDownload)" />
+
+    <MSBuild Condition="'@(_Wave2Shims)' != ''"
+             Projects="@(_Wave2Shims)"
+             Targets="Build"
+             BuildInParallel="true"
+             RemoveProperties="TargetFramework"
+             Properties="Configuration=$(Configuration);BuildProjectReferences=false;TreatWarningsAsErrors=$(TreatWarningsAsErrors);CopilotSkipCliDownload=$(CopilotSkipCliDownload)" />
+
+    <Touch Files="@(_Wave1Shims->'%(StampFile)');@(_Wave2Shims->'%(StampFile)')" AlwaysCreate="true" Condition="'@(_Wave1Shims)' != '' OR '@(_Wave2Shims)' != ''" />
+  </Target>
+
+  <Target Name="CleanFileBasedSamples" AfterTargets="Clean" Condition="'$(TargetFramework)' != ''">
+    <RemoveDir Directories="$(BaseIntermediateOutputPath)shims" />
+  </Target>
+</Project>

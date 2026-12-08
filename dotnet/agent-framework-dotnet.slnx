@@ -8,6 +8,7 @@
     <File Path="samples/AGENTS.md" />
     <File Path="samples/README.md" />
     <Project Path="eng/verify-samples/verify-samples.csproj" />
+    <Project Path="samples/_FileBasedSamples/FileBasedSamples.csproj" />
   </Folder>
   <Folder Name="/Samples/01-get-started/">
     <File Path="samples/01-get-started/01_hello_agent.cs" />
@@ -15,7 +16,6 @@
     <File Path="samples/01-get-started/03_multi_turn.cs" />
     <File Path="samples/01-get-started/04_memory.cs" />
     <File Path="samples/01-get-started/05_first_workflow.cs" />
-    <File Path="samples/01-get-started/Directory.Build.props" />
     <File Path="samples/01-get-started/README.md" />
   </Folder>
   <Folder Name="/Samples/02-agents/">
