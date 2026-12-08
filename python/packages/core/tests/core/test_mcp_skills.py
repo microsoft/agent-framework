@@ -1214,6 +1214,46 @@ class TestListedMCPSkill:
         assert "differs from its listing" in caplog.text
         assert "skill://" not in caplog.text
 
+    async def test_refresh_with_invalid_frontmatter_changes_nothing(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        refreshed = descriptor.model_copy(deep=True)
+        refreshed.frontmatter["description"] = "   "
+        refreshed.resources = refreshed.resources[:1]
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        with pytest.raises(ValueError):
+            skill._apply_refreshed_skill(refreshed)
+        assert skill.advertised_skill == descriptor
+        client.read_resource.return_value = _make_text_result("Checklist")
+        assert await skill.get_resource("references/checklist.md") is not None
+
+    def test_unsafe_advertised_uri_is_not_logged(
+        self, descriptor: MCPListedSkill, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        descriptor.uri = "skill://unit-converter/secret-tenant/.%09./SKILL.md"
+        with caplog.at_level(logging.DEBUG), pytest.raises(ValueError, match="unsafe path components"):
+            _ListedMCPSkill(descriptor, server_name="origin", client=AsyncMock(spec=Client))
+        assert "unsafe path components" in caplog.text
+        assert "secret-tenant" not in caplog.text
+
+    async def test_blob_whitespace_is_normalized_across_chunks_and_bounded(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        descriptor.resources = "dynamic"
+        data = bytes(range(256)) * 512
+        encoded = base64.b64encode(data).decode()
+        blob = "\r\n".join(encoded[i : i + 76] for i in range(0, len(encoded), 76))
+        client.read_resource.return_value = ReadResourceResult(
+            contents=[BlobResourceContents(uri="skill://unit-converter/data.bin", blob=blob)]
+        )
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client, max_skill_size_bytes=len(data))
+        resource = await skill.get_resource("data.bin")
+        assert resource is not None
+        assert await resource.read() == data
+        small = _ListedMCPSkill(descriptor, server_name="origin", client=client, max_skill_size_bytes=len(data) - 3)
+        with pytest.raises(ValueError, match="maximum resource size"):
+            await small.get_resource("data.bin")
+
     async def test_skill_md_requires_text_content(self, descriptor: MCPListedSkill, client: AsyncMock) -> None:
         client.read_resource.return_value = _make_blob_result(LISTED_SKILL_MD.encode())
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
@@ -1249,6 +1289,30 @@ class TestListedMCPSkill:
         client.read_resource.return_value = _make_text_result(content)
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
         assert await skill.get_content() == content
+
+    @pytest.mark.parametrize(
+        ("body", "valid"),
+        [
+            pytest.param("", True, id="closing-delimiter-at-end"),
+            pytest.param("\r\n" + "line\r\n" * 10_000, True, id="large-crlf-body"),
+            pytest.param(None, False, id="unterminated"),
+        ],
+    )
+    async def test_skill_md_frontmatter_delimiter_scanning(
+        self, descriptor: MCPListedSkill, client: AsyncMock, body: str | None, valid: bool
+    ) -> None:
+        closing = LISTED_SKILL_MD.index("\n---", 4) + 1
+        content = LISTED_SKILL_MD[:closing] + "---" + body if body is not None else LISTED_SKILL_MD[:closing]
+        assert isinstance(descriptor.resources, list)
+        descriptor.resources[0].size = len(content.encode())
+        descriptor.resources[0].digest = "sha256:" + hashlib.sha256(content.encode()).hexdigest()
+        client.read_resource.return_value = _make_text_result(content)
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        if valid:
+            assert await skill.get_content() == content
+        else:
+            with pytest.raises(ValueError, match="no valid frontmatter"):
+                await skill.get_content()
 
     async def test_skill_md_frontmatter_compares_floats_as_json_doubles(
         self, descriptor: MCPListedSkill, client: AsyncMock

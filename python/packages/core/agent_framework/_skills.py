@@ -5007,7 +5007,7 @@ class MCPSkill(Skill):
             # Control characters anywhere, e.g. "a/\0/b.md", ".\t./x", or ".%09./x".
             or _RESOURCE_CONTROL_CHARS.search(path + suffix)
         ):
-            logger.debug("Rejecting resource name with unsafe path components: %r", name)
+            logger.debug("Rejecting resource name with unsafe path components.")
             return None
         return normalized
 
@@ -5032,6 +5032,7 @@ _MCP_SKILL_DIGEST_RE: Final = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 _MCP_JSON_NUMBER_RE: Final = re.compile(r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z")
 _MCP_LINE_BREAK_RE: Final = re.compile(r"\r\n|\r|\n")
 _BASE64_WHITESPACE_TABLE: Final = str.maketrans("", "", " \t\r\n")
+_BASE64_NORMALIZE_CHUNK_CHARS: Final[int] = 64 * 1024
 
 _McpFrontmatterValue: TypeAlias = (
     str | bool | Decimal | list["_McpFrontmatterValue"] | dict[str, "_McpFrontmatterValue"] | None
@@ -5097,13 +5098,32 @@ def _parse_mcp_frontmatter_value(event: Event, events: Iterator[Event], depth: i
 
 def _extract_mcp_skill_frontmatter(content: str, uri: str) -> str:
     # Like .NET's StringReader.ReadLine, accept CRLF, LF, or CR line breaks around the delimiters.
-    lines = _MCP_LINE_BREAK_RE.split(content)
-    if lines[0].removeprefix("\ufeff").rstrip(" \t") != "---":
+    # Scan line breaks lazily and stop at the closing delimiter so the body never drives allocation.
+    line_breaks = _MCP_LINE_BREAK_RE.finditer(content)
+    first_break = next(line_breaks, None)
+    if first_break is None or content[: first_break.start()].removeprefix("\ufeff").rstrip(" \t") != "---":
         raise ValueError(f"SKILL.md resource '{uri}' has no valid frontmatter.")
-    for index in range(1, len(lines)):
-        if lines[index].rstrip(" \t") == "---":
-            return "".join(f"{line}\n" for line in lines[1:index])
+    frontmatter_start = line_start = first_break.end()
+    for line_break in line_breaks:
+        if content[line_start : line_break.start()].rstrip(" \t") == "---":
+            return _MCP_LINE_BREAK_RE.sub("\n", content[frontmatter_start:line_start])
+        line_start = line_break.end()
+    if content[line_start:].rstrip(" \t") == "---":
+        return _MCP_LINE_BREAK_RE.sub("\n", content[frontmatter_start:line_start])
     raise ValueError(f"SKILL.md resource '{uri}' has no valid frontmatter.")
+
+
+def _normalize_mcp_base64(blob: str, max_encoded_chars: int) -> str | None:
+    """Strip Base64 whitespace in bounded chunks; return None once the encoded length exceeds the limit."""
+    chunks: list[str] = []
+    length = 0
+    for start in range(0, len(blob), _BASE64_NORMALIZE_CHUNK_CHARS):
+        chunk = blob[start : start + _BASE64_NORMALIZE_CHUNK_CHARS].translate(_BASE64_WHITESPACE_TABLE)
+        length += len(chunk)
+        if length > max_encoded_chars:
+            return None
+        chunks.append(chunk)
+    return "".join(chunks)
 
 
 def _parse_mcp_skill_frontmatter(content: str, uri: str) -> dict[str, _McpFrontmatterValue]:
@@ -5164,8 +5184,8 @@ def _decode_listed_mcp_resource(result: ReadResourceResult, uri: str, max_bytes:
             raise ValueError(f"MCP resource '{uri}' contains invalid Unicode text.") from exc
         value: str | bytes = content.text
     elif isinstance(content, BlobResourceContents):
-        blob = content.blob.translate(_BASE64_WHITESPACE_TABLE)
-        if len(blob) > 4 * ((max_bytes + 2) // 3):
+        blob = _normalize_mcp_base64(content.blob, 4 * ((max_bytes + 2) // 3))
+        if blob is None:
             raise ValueError(f"MCP resource '{uri}' exceeds the maximum resource size of {max_bytes} bytes.")
         try:
             data = base64.b64decode(blob, validate=True)
@@ -5466,6 +5486,11 @@ class _ListedMCPSkill(MCPSkill):
         self._apply_refreshed_skill(refreshed)
 
     def _apply_refreshed_skill(self, refreshed: MCPListedSkill) -> None:
+        # Validate the refreshed frontmatter before committing any state so a failed refresh changes nothing.
+        frontmatter = SkillFrontmatter(
+            name=refreshed.frontmatter["name"],
+            description=refreshed.frontmatter["description"],
+        )
         previous = self._advertised_skill
         self._advertised_skill = refreshed
         try:
@@ -5479,10 +5504,7 @@ class _ListedMCPSkill(MCPSkill):
         except Exception:
             self._advertised_skill = previous
             raise
-        self._frontmatter = SkillFrontmatter(
-            name=refreshed.frontmatter["name"],
-            description=refreshed.frontmatter["description"],
-        )
+        self._frontmatter = frontmatter
 
 
 _DEFAULT_ARCHIVE_MAX_FILE_COUNT: Final[int] = 20
