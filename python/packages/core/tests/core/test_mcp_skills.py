@@ -1145,11 +1145,11 @@ class TestListedMCPSkill:
     ) -> None:
         client.read_resource.return_value = _make_text_result("Checklist v2")
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
-        assert not skill._needs_refresh
+        assert not skill.needs_refresh
         for _ in range(2):
             with pytest.raises(ValueError, match="byte size"):
                 await skill.get_resource("references/checklist.md")
-        assert skill._needs_refresh
+        assert skill.needs_refresh
         assert skill.advertised_skill == descriptor
         assert (
             client.read_resource.await_args_list
@@ -1215,7 +1215,7 @@ class TestListedMCPSkill:
             with pytest.raises(ConnectionError, match="get failed"):
                 await source.get_skills(_SOURCE_CTX)
             assert list(source._cached_skills.values()) == [first]
-            assert stale._needs_refresh
+            assert stale.needs_refresh
         else:
             second = await source.get_skills(_SOURCE_CTX)
             assert second is not first

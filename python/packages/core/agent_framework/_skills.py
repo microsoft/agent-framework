@@ -4493,10 +4493,7 @@ class CachingSkillsSource(DelegatingSkillsSource):
         cached = self._cached_skills.get(key)
         if cached is None or self._is_expired(key):
             return None
-        if any(
-            isinstance(skill, _ListedMCPSkill) and skill._needs_refresh  # pyright: ignore[reportPrivateUsage]
-            for skill in cached
-        ):
+        if any(isinstance(skill, _ListedMCPSkill) and skill.needs_refresh for skill in cached):
             return None
         return cached
 
@@ -4517,8 +4514,8 @@ class CachingSkillsSource(DelegatingSkillsSource):
         """
         updated: list[Skill] = []
         for skill in cached:
-            if isinstance(skill, _ListedMCPSkill) and skill._needs_refresh:  # pyright: ignore[reportPrivateUsage]
-                replacement = await skill._fetch_replacement()  # pyright: ignore[reportPrivateUsage]
+            if isinstance(skill, _ListedMCPSkill) and skill.needs_refresh:
+                replacement = await skill.fetch_replacement()
                 if replacement is not None:
                     updated.append(replacement)
             else:
@@ -5300,7 +5297,7 @@ class _ListedMCPSkill(MCPSkill):
         self._resource_sizes: dict[str, int] = {}
         self._accounted_uris: set[str] = {self._advertised_skill.uri}
         # Set when fetched content differs from this descriptor; CachingSkillsSource then refreshes it.
-        self._needs_refresh = False
+        self._stale = False
         self._resource_uris: frozenset[str] | None = None
         if resources != "dynamic":
             self._load_static_manifest(resources)
@@ -5439,7 +5436,7 @@ class _ListedMCPSkill(MCPSkill):
         try:
             return await self._read_and_verify(uri)
         except _MCPSkillVerificationError as mismatch:
-            self._needs_refresh = True
+            self._stale = True
             _log_mcp_exception(
                 logging.WARNING,
                 mismatch,
@@ -5450,7 +5447,12 @@ class _ListedMCPSkill(MCPSkill):
             )
             raise
 
-    async def _fetch_replacement(self) -> _ListedMCPSkill | None:
+    @property
+    def needs_refresh(self) -> bool:
+        """Whether fetched content differed from this descriptor, so the skill must be refreshed."""
+        return self._stale
+
+    async def fetch_replacement(self) -> _ListedMCPSkill | None:
         """Fetch this skill's current descriptor with ``skills/get`` and return a new skill object.
 
         This object is never changed. Returns ``None`` when the server no longer serves the skill
