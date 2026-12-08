@@ -6752,7 +6752,7 @@ class SecureMCPToolProxy:
         """Access the underlying ``MCPTool`` instance."""
         return self._mcp_tool
 
-    def skills_source(self, **archive_options: Any) -> SkillsSource:
+    def skills_source(self, **source_options: Any) -> SkillsSource:
         """Create an MCP Skills source using this proxy's connection and IFC policy.
 
         The source resolves the proxy's current MCP connection for every
@@ -6762,8 +6762,9 @@ class SecureMCPToolProxy:
         :class:`MCPSkillsSource` construction remains unlabeled.
 
         Keyword Args:
-            archive_options: Archive-related ``MCPSkillsSource`` options such
-                as ``archive_resource_extensions`` and size limits. Connection
+            source_options: ``MCPSkillsSource`` options, including
+                ``mcp_skill_discovery_timeout`` and archive options such as
+                ``archive_resource_extensions`` and size limits. Connection
                 and result-adapter options are owned by this proxy.
 
         Returns:
@@ -6778,7 +6779,7 @@ class SecureMCPToolProxy:
         from ._skills import MCPSkillsSource
 
         reserved = {"client", "session_provider", "_result_adapter_factory"}
-        invalid = reserved.intersection(archive_options)
+        invalid = reserved.intersection(source_options)
         if invalid:
             names = ", ".join(sorted(invalid))
             raise TypeError(f"skills_source() owns these option(s): {names}.")
@@ -6799,7 +6800,7 @@ class SecureMCPToolProxy:
         return MCPSkillsSource(
             session_provider=self._current_skills_connection,
             _result_adapter_factory=result_adapter_factory,
-            **archive_options,
+            **source_options,
         )
 
     # -- Internal --
