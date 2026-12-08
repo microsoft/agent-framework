@@ -108,8 +108,8 @@ uv run poe test
   test fixtures in a `test` group.
 - Use `upgrade-dev-dependencies` for repo-wide development and tool dependency
   refreshes; it repins exact dependencies across development groups and
-  `tooling/requirements-*.txt`, refreshes `uv.lock`, and reruns `check` and
-  `typing`.
+  `tooling/requirements-*.txt`, validates pins using the configured uv indexes
+  before writing them, refreshes `uv.lock`, and reruns `check` and `typing`.
 - Upgrade the root uv version manually as one coordinated change across the
   `dev` requirement, `[tool.uv].required-version`, setup workflows, and the
   uv pre-commit revision. Automated dependency updates intentionally ignore

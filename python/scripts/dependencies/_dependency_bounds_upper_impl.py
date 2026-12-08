@@ -1,5 +1,5 @@
 # Copyright (c) Microsoft. All rights reserved.
-# ruff: noqa: S404, S603
+# ruff: file-ignore[suspicious-subprocess-import, subprocess-without-shell-equals-true]
 
 """Raise dependency upper bounds, validate, and persist the latest passing set."""
 
@@ -34,6 +34,7 @@ from scripts.dependencies._dependency_bounds_runtime import (
     next_zero_major_minor_boundary,
     resolve_internal_editables,
 )
+from scripts.dependencies._development_versions import DevelopmentVersionCatalog, VersionSource
 from scripts.task_runner import discover_projects, extract_poe_tasks, project_filter_matches
 
 logger = logging.getLogger(__name__)
@@ -258,7 +259,7 @@ def _exact_pin_version(requirement: Requirement) -> Version | None:
 def _collect_development_pin_replacements(
     pyproject_file: Path,
     *,
-    catalog: VersionCatalog,
+    catalog: VersionSource,
 ) -> dict[str, str]:
     with pyproject_file.open("rb") as f:
         data = tomllib.load(f)
@@ -311,10 +312,8 @@ def _collect_development_pin_replacements(
                 pyproject_file,
             )
             continue
-        # Dev-tool refreshes should follow the selected version source (PyPI by default)
-        # instead of being pinned by the current lockfile. VersionCatalog already falls
-        # back to lock data when PyPI cannot be reached or --version-source=lock is used.
-        latest_version = _select_latest_dev_version(catalog.get(dependency_name))
+        # Use the same uv index and cutoff rules as the direct development-pin updater.
+        latest_version = _select_latest_dev_version(catalog.get(parsed_requirement))
         if latest_version is None:
             continue
         current_exact_version = _exact_pin_version(parsed_requirement)
@@ -951,6 +950,7 @@ def _process_package(
     *,
     workspace_root: Path,
     catalog: VersionCatalog,
+    dev_catalog: VersionSource,
     dependency_filters: set[str] | None,
     dry_run: bool,
     max_candidates: int,
@@ -1009,7 +1009,7 @@ def _process_package(
             if candidate.exists():
                 temp_internal_editables.append(candidate)
 
-        development_replacements = _collect_development_pin_replacements(temp_pyproject, catalog=catalog)
+        development_replacements = _collect_development_pin_replacements(temp_pyproject, catalog=dev_catalog)
         if development_replacements:
             _replace_requirements(temp_pyproject, list(development_replacements.items()))
             print(
@@ -1165,6 +1165,11 @@ def main() -> None:
     workspace_packages = load_workspace_package_configs(workspace_root)
     lock_versions = _load_lock_versions(workspace_root)
     catalog = VersionCatalog(lock_versions=lock_versions, source=args.version_source)
+    dev_catalog = DevelopmentVersionCatalog(
+        workspace_root=workspace_root,
+        lock_versions=lock_versions,
+        source=args.version_source,
+    )
 
     plans: list[PackagePlan] = []
     for project_path in sorted(set(discover_projects(workspace_pyproject))):
@@ -1258,6 +1263,7 @@ def main() -> None:
                 plan,
                 workspace_root=workspace_root,
                 catalog=catalog,
+                dev_catalog=dev_catalog,
                 dependency_filters=dependency_filters,
                 dry_run=args.dry_run,
                 max_candidates=args.max_candidates,

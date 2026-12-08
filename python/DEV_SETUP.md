@@ -324,6 +324,8 @@ See [Dependencies and lockfiles](#dependencies-and-lockfiles) before you raise a
 For repo-wide development dependency refreshes, run `uv run poe upgrade-dev-dependencies` to repin exact
 dependencies in development groups and `tooling/`, refresh
 `uv.lock`, and rerun validation and typing.
+The pin updater uses the configured uv indexes and validates proposed pins before changing the workspace files.
+Universal resolution checks lockability, not installation on every Python version and platform.
 This root task does not update Lab; use `uv lock --upgrade` from `packages/lab` or its dedicated Dependabot updates.
 
 #### `venv`
