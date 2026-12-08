@@ -4396,8 +4396,10 @@ class CachingSkillsSource(DelegatingSkillsSource):
     caching (the inner source is queried on every call). A failed refresh
     leaves the previous cached list in place and keeps retrying on subsequent
     calls until one succeeds. When a Skills-extension MCP skill reads content that
-    differs from its listing, the next call fetches only that skill again with
-    ``skills/get`` and returns a new list; the rest of the cached list is reused.
+    differs from its listing, the next call re-queries the inner source even before
+    the interval elapses, without resetting the list's timestamp. The inner
+    :class:`MCPSkillsSource` then fetches only that skill again with ``skills/get``,
+    and any decorators between them, such as filters, run again on the new list.
 
     Cache isolation: by default all callers share a single cache bucket. Pass
     a *cache_isolation_key_selector* to derive a cache key from the
@@ -4488,7 +4490,7 @@ class CachingSkillsSource(DelegatingSkillsSource):
         Returns ``None`` when nothing is cached for *key*, when a
         *refresh_interval* is configured and the cached list is older than the
         interval, or when a cached MCP skill found content that differs from its
-        listing (so the caller refreshes that skill).
+        listing (so the caller re-queries the inner source, which refreshes that skill).
         """
         cached = self._cached_skills.get(key)
         if cached is None or self._is_expired(key):
@@ -4503,24 +4505,6 @@ class CachingSkillsSource(DelegatingSkillsSource):
             return False
         age = time.monotonic() - self._cache_timestamps.get(key, 0.0)
         return age >= self._refresh_interval.total_seconds()
-
-    @staticmethod
-    async def _refresh_marked_skills(cached: list[Skill]) -> list[Skill]:
-        """Return a new list with each marked MCP skill replaced by its ``skills/get`` descriptor.
-
-        Like .NET, only marked skills are fetched, skills the server no longer serves are
-        removed, and previously returned lists and skill objects stay unchanged. Any failure
-        propagates before the cache is updated, so the previous list remains for a retry.
-        """
-        updated: list[Skill] = []
-        for skill in cached:
-            if isinstance(skill, _ListedMCPSkill) and skill.needs_refresh:
-                replacement = await skill.fetch_replacement()
-                if replacement is not None:
-                    updated.append(replacement)
-            else:
-                updated.append(skill)
-        return updated
 
     async def _get_lock(self, key: str) -> asyncio.Lock:
         """Return the per-key lock, creating it under a guard if needed."""
@@ -4562,17 +4546,14 @@ class CachingSkillsSource(DelegatingSkillsSource):
             if cached is not None:
                 return cached
 
-            cached = self._cached_skills.get(key)
-            if cached is not None and not self._is_expired(key):
-                # Only marked MCP skills are stale; refresh them without re-querying the inner source.
-                # The catalog keeps its original timestamp, as in .NET.
-                refreshed = await self._refresh_marked_skills(cached)
-                self._cached_skills[key] = refreshed
-                return refreshed
-
+            # A cached list that has not expired is only re-queried because an MCP skill in it was
+            # marked for refresh. The inner pipeline refreshes that skill, so filters re-run, and the
+            # list keeps its original timestamp, as in .NET.
+            keep_timestamp = key in self._cached_skills and not self._is_expired(key)
             skills = await self._inner_source.get_skills(context)
             self._cached_skills[key] = skills
-            self._cache_timestamps[key] = time.monotonic()
+            if not keep_timestamp:
+                self._cache_timestamps[key] = time.monotonic()
             return skills
 
 
@@ -5278,6 +5259,7 @@ class _ListedMCPSkill(MCPSkill):
         max_skill_size_bytes: int = _DEFAULT_MCP_SKILL_MAX_TOTAL_BYTES,
         refresh_timeout: int | None = None,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
+        _bypass_cache_uris: frozenset[str] = frozenset(),
     ) -> None:
         self._advertised_skill = advertised_skill.model_copy(deep=True)
         self._listing_client = client
@@ -5296,8 +5278,13 @@ class _ListedMCPSkill(MCPSkill):
         self._resource_metadata: dict[str, _ListedMCPResource] = {}
         self._resource_sizes: dict[str, int] = {}
         self._accounted_uris: set[str] = {self._advertised_skill.uri}
-        # Set when fetched content differs from this descriptor; CachingSkillsSource then refreshes it.
+        # Set when fetched content differs from this descriptor; MCPSkillsSource then refreshes it.
         self._stale = False
+        # URIs whose content differed from the listing, carried into the replacement skill.
+        self._mismatched_uris: set[str] = set()
+        # URIs the previous skill object read with mismatched content. The SDK may still cache
+        # those responses, so the first read of each bypasses the cached response once.
+        self._bypass_cache_uris: set[str] = set(_bypass_cache_uris)
         self._resource_uris: frozenset[str] | None = None
         if resources != "dynamic":
             self._load_static_manifest(resources)
@@ -5430,12 +5417,13 @@ class _ListedMCPSkill(MCPSkill):
         """Read and verify a resource against this skill's listed descriptor.
 
         Like .NET, a size, digest, or frontmatter mismatch never changes this skill object.
-        The read fails and the skill is marked for refresh, so a wrapping :class:`CachingSkillsSource`
-        fetches its current descriptor with ``skills/get`` on its next call and returns a new skill object.
+        The read fails and the skill is marked for refresh, so the next :meth:`MCPSkillsSource.get_skills`
+        call fetches its current descriptor with ``skills/get`` and returns a new skill object.
         """
         try:
             return await self._read_and_verify(uri)
         except _MCPSkillVerificationError as mismatch:
+            self._mismatched_uris.add(uri)
             self._stale = True
             _log_mcp_exception(
                 logging.WARNING,
@@ -5456,7 +5444,9 @@ class _ListedMCPSkill(MCPSkill):
         """Fetch this skill's current descriptor with ``skills/get`` and return a new skill object.
 
         This object is never changed. Returns ``None`` when the server no longer serves the skill
-        (``INVALID_PARAMS`` or resource not found); other errors propagate.
+        (``INVALID_PARAMS`` or resource not found); other errors propagate. The replacement reads
+        each mismatched URI once with ``cache_mode="refresh"``, so a stale SDK-cached response
+        cannot fail it again before its TTL expires.
         """
         from mcp.client.extensions.skills import Skills
         from mcp.shared.exceptions import MCPError as _MCPError
@@ -5479,10 +5469,15 @@ class _ListedMCPSkill(MCPSkill):
             max_skill_size_bytes=self._max_skill_size_bytes,
             refresh_timeout=self._refresh_timeout,
             _result_adapter_factory=self._result_adapter_factory,
+            _bypass_cache_uris=frozenset(self._mismatched_uris),
         )
 
     async def _read_and_verify(self, uri: str) -> tuple[ReadResourceResult, str | bytes, _SkillResultAdapter | None]:
-        result = await self._connection_provider().read_resource(uri)
+        if uri in self._bypass_cache_uris:
+            result = await self._listing_client.read_resource(uri, cache_mode="refresh")
+            self._bypass_cache_uris.discard(uri)
+        else:
+            result = await self._connection_provider().read_resource(uri)
         content, data = _decode_listed_mcp_resource(result, uri, self._max_skill_size_bytes)
         _verify_listed_mcp_resource(self._resource_metadata.get(uri), data)
         if self._is_instructions_resource(uri):
@@ -6074,10 +6069,15 @@ class MCPSkillsSource(SkillsSource):
     is separate from :class:`CachingSkillsSource`, which caches the parsed skill list.
     Extension-listed resources are re-verified on every read, including reads served
     from this cache. When content differs from the listing, the read fails and the skill
-    object stays unchanged. Like .NET, the skill is marked for refresh: a wrapping
-    :class:`CachingSkillsSource` fetches only that skill again with ``skills/get`` on its
-    next call and returns a new list with a new skill object, or without the skill if the
-    server no longer serves it. If that fetch fails, the previous list is kept for a retry.
+    object stays unchanged. Like .NET, the skill is marked for refresh: the next
+    :meth:`get_skills` call on the same Client fetches only that skill again with
+    ``skills/get`` and returns a new list with a new skill object, or without the skill if
+    the server no longer serves it. The new skill reads each mismatched resource once with
+    ``cache_mode="refresh"``, bypassing the stale SDK response. If the fetch fails, the
+    next call retries. A wrapping :class:`CachingSkillsSource` re-queries this source
+    when a cached skill is marked, so decorators between them, such as filters, run again.
+    This source otherwise lists the full catalog on every call; it remembers the last
+    listed skills only to refresh marked ones.
 
     Connection ownership:
         Caller-created Clients must register ``mcp.client.extensions.skills.Skills()``
@@ -6238,6 +6238,8 @@ class MCPSkillsSource(SkillsSource):
         self._mcp_skill_discovery_timeout = mcp_skill_discovery_timeout
         self._max_skill_resources = max_skill_resources
         self._max_skill_size_bytes = max_skill_size_bytes
+        # Last listed skills and the Client they came from; reused only to refresh marked skills.
+        self._listed: tuple[Client, list[Skill]] | None = None
         self._archive_loader = _ArchiveEntryLoader(
             resource_extensions=archive_resource_extensions,
             resource_search_depth=archive_resource_search_depth,
@@ -6272,9 +6274,21 @@ class MCPSkillsSource(SkillsSource):
         connection = self._connection_provider()
         skills_client = connection.skills_extension()
         if skills_client is not None and connection.client is not None:
-            return await self._get_listed_skills(connection.client)
+            client = connection.client
+            listed = self._listed
+            if (
+                listed is not None
+                and listed[0] is client
+                and any(isinstance(skill, _ListedMCPSkill) and skill.needs_refresh for skill in listed[1])
+            ):
+                listed_skills = await self._refresh_marked_skills(listed[1])
+            else:
+                listed_skills = await self._get_listed_skills(client)
+            self._listed = (client, listed_skills)
+            return list(listed_skills)
 
         # Deprecated compatibility fallback; remove with ClientSession support in vNext.
+        self._listed = None
         # Reuse the connection that was checked for Skills so discovery stays on one server.
         index = await self._try_read_index(connection)
 
@@ -6312,6 +6326,24 @@ class MCPSkillsSource(SkillsSource):
 
         logger.info("Successfully loaded %d skills from MCP server", len(skills))
         return skills
+
+    @staticmethod
+    async def _refresh_marked_skills(listed: list[Skill]) -> list[Skill]:
+        """Return a new list with each marked skill replaced by its ``skills/get`` descriptor.
+
+        Like .NET, only marked skills are fetched, skills the server no longer serves are
+        removed, and previously returned lists and skill objects stay unchanged. Any failure
+        propagates before the remembered list changes, so the next call retries.
+        """
+        updated: list[Skill] = []
+        for skill in listed:
+            if isinstance(skill, _ListedMCPSkill) and skill.needs_refresh:
+                replacement = await skill.fetch_replacement()
+                if replacement is not None:
+                    updated.append(replacement)
+            else:
+                updated.append(skill)
+        return updated
 
     async def _get_listed_skills(self, client: Client) -> list[Skill]:
         """List skills through the negotiated extension without falling back to the legacy index."""
