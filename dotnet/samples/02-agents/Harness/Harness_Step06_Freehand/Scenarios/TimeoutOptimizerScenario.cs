@@ -102,21 +102,23 @@ internal sealed class TimeoutOptimizerScenario : IBenchmarkScenario
 
     public async Task<VerificationResult> VerifyAsync(string agentWorkspace, CancellationToken cancellationToken = default)
     {
-        string verifyDir = Path.Combine(Path.GetTempPath(), $"fh-verify-opt-{Guid.NewGuid():N}");
+        string verifyDir = Path.Join(Path.GetTempPath(), $"fh-verify-opt-{Guid.NewGuid():N}");
         Directory.CreateDirectory(verifyDir);
         try
         {
+            // Restore trusted project definitions and tests; copy only allowlisted .cs source files from the agent.
+            WriteTrustedLibraryProject(verifyDir);
             WriteOptimizerTests(verifyDir);
-            ScenarioHelpers.CopySourceTree(Path.Combine(agentWorkspace, "Optimizer"), Path.Combine(verifyDir, "Optimizer"));
+            ScenarioHelpers.CopyCSharpSourcesOnly(Path.Join(agentWorkspace, "Optimizer"), Path.Join(verifyDir, "Optimizer"));
 
-            if (!File.Exists(Path.Combine(verifyDir, "Optimizer", "Optimizer.csproj")))
+            if (!Directory.EnumerateFiles(Path.Join(verifyDir, "Optimizer"), "*.cs", SearchOption.AllDirectories).Any())
             {
-                return new VerificationResult(false, "FAIL (Optimizer/Optimizer.csproj missing)", string.Empty);
+                return new VerificationResult(false, "FAIL (no C# files found under Optimizer/)", string.Empty);
             }
 
             return await ScenarioHelpers.RunDotNetVerifierInDockerAsync(
                 verifyDir,
-                "dotnet run --tl:off --disable-build-servers --project Optimizer.Tests",
+                "Optimizer.Tests",
                 "ALL 5 TESTS PASSED",
                 timeoutSeconds: 120,
                 cancellationToken).ConfigureAwait(false);
@@ -125,6 +127,20 @@ internal sealed class TimeoutOptimizerScenario : IBenchmarkScenario
         {
             ScenarioHelpers.TryDeleteDirectory(verifyDir);
         }
+    }
+
+    private static void WriteTrustedLibraryProject(string workspace)
+    {
+        ScenarioHelpers.WriteText(workspace, "Optimizer/Optimizer.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+                <ImplicitUsings>enable</ImplicitUsings>
+                <Nullable>enable</Nullable>
+                <UseSharedCompilation>false</UseSharedCompilation>
+              </PropertyGroup>
+            </Project>
+            """);
     }
 
     private static void WriteBuggyOptimizer(string workspace)

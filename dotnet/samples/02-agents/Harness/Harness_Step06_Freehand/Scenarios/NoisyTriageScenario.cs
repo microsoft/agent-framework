@@ -155,22 +155,24 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
 
     public async Task<VerificationResult> VerifyAsync(string agentWorkspace, CancellationToken cancellationToken = default)
     {
-        string verifyDir = Path.Combine(Path.GetTempPath(), $"fh-verify-triage-{Guid.NewGuid():N}");
+        string verifyDir = Path.Join(Path.GetTempPath(), $"fh-verify-triage-{Guid.NewGuid():N}");
         Directory.CreateDirectory(verifyDir);
         try
         {
+            // Restore trusted project definitions, tests, and logs; copy only allowlisted .cs source files from the agent.
+            WriteTrustedLibraryProject(verifyDir);
             WriteLogAnalyzerTests(verifyDir);
             WriteSyntheticLogsAndExpected(verifyDir);
-            ScenarioHelpers.CopySourceTree(Path.Combine(agentWorkspace, "LogAnalyzer"), Path.Combine(verifyDir, "LogAnalyzer"));
+            ScenarioHelpers.CopyCSharpSourcesOnly(Path.Join(agentWorkspace, "LogAnalyzer"), Path.Join(verifyDir, "LogAnalyzer"));
 
-            if (!File.Exists(Path.Combine(verifyDir, "LogAnalyzer", "LogAnalyzer.csproj")))
+            if (!Directory.EnumerateFiles(Path.Join(verifyDir, "LogAnalyzer"), "*.cs", SearchOption.AllDirectories).Any())
             {
-                return new VerificationResult(false, "FAIL (LogAnalyzer/LogAnalyzer.csproj missing)", string.Empty);
+                return new VerificationResult(false, "FAIL (no C# files found under LogAnalyzer/)", string.Empty);
             }
 
             return await ScenarioHelpers.RunDotNetVerifierInDockerAsync(
                 verifyDir,
-                "dotnet run --tl:off --disable-build-servers --project LogAnalyzer.Tests",
+                "LogAnalyzer.Tests",
                 "ALL 8 TESTS PASSED",
                 timeoutSeconds: 120,
                 cancellationToken).ConfigureAwait(false);
@@ -179,6 +181,20 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
         {
             ScenarioHelpers.TryDeleteDirectory(verifyDir);
         }
+    }
+
+    private static void WriteTrustedLibraryProject(string workspace)
+    {
+        ScenarioHelpers.WriteText(workspace, "LogAnalyzer/LogAnalyzer.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+                <ImplicitUsings>enable</ImplicitUsings>
+                <Nullable>enable</Nullable>
+                <UseSharedCompilation>false</UseSharedCompilation>
+              </PropertyGroup>
+            </Project>
+            """);
     }
 
     private static void WriteBuggyLogAnalyzer(string workspace)

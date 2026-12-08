@@ -66,7 +66,7 @@ internal static class BenchmarkRunner
 
         foreach (IBenchmarkScenario scenario in AllScenarios)
         {
-            string ws = Path.Combine(Path.GetTempPath(), $"fh-sanity-{scenario.Id}-{Guid.NewGuid():N}");
+            string ws = Path.Join(Path.GetTempPath(), $"fh-sanity-{SanitizePathSegment(scenario.Id)}-{Guid.NewGuid():N}");
             Directory.CreateDirectory(ws);
             try
             {
@@ -115,8 +115,8 @@ internal static class BenchmarkRunner
         CancellationToken cancellationToken = default)
     {
         Directory.CreateDirectory(outputDirectory);
-        string resultsJsonPath = Path.Combine(outputDirectory, "benchmark-results.json");
-        string summaryMdPath = Path.Combine(outputDirectory, "benchmark-summary.md");
+        string resultsJsonPath = Path.Join(outputDirectory, "benchmark-results.json");
+        string summaryMdPath = Path.Join(outputDirectory, "benchmark-summary.md");
 
         List<BenchmarkRunResult> results = [];
         int totalTrials = models.Count * scenarios.Count * arms.Count * rounds;
@@ -190,7 +190,7 @@ internal static class BenchmarkRunner
         int? contextWindowOverride,
         CancellationToken cancellationToken)
     {
-        string workspace = Path.Combine(Path.GetTempPath(), $"fh-bench-{scenario.Id}-{arm}-{Guid.NewGuid():N}");
+        string workspace = Path.Join(Path.GetTempPath(), $"fh-bench-{SanitizePathSegment(scenario.Id)}-{arm}-{Guid.NewGuid():N}");
         Directory.CreateDirectory(workspace);
 
         string taskPrompt = scenario.CreateWorkspace(workspace);
@@ -217,12 +217,18 @@ internal static class BenchmarkRunner
             AgentSession session = await built.Agent.CreateSessionAsync(trialCts.Token).ConfigureAwait(false);
             _ = await built.Agent.RunAsync(taskPrompt, session, cancellationToken: trialCts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
         {
             errorMessage = "Trial wall-clock timeout (10 minutes exceeded).";
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            // Intentionally capture per-trial runtime/API/tool failures so one failed trial records an error row
+            // without aborting the rest of the benchmark matrix.
             errorMessage = $"{ex.GetType().Name}: {ex.Message}";
         }
         finally
@@ -240,7 +246,11 @@ internal static class BenchmarkRunner
         {
             verification = await scenario.VerifyAsync(workspace, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             verification = new VerificationResult(false, $"FAIL (verifier error: {ex.GetType().Name})", ex.Message);
         }
@@ -275,6 +285,18 @@ internal static class BenchmarkRunner
             TranscriptRevertedEdits: built?.FileHistory?.RevertedEditCount ?? 0,
             Compactions: built?.CompactionCounter?.CompactionCount ?? 0,
             ErrorMessage: errorMessage);
+    }
+
+    private static string SanitizePathSegment(string value)
+    {
+        char[] invalid = Path.GetInvalidFileNameChars();
+        StringBuilder sb = new(value.Length);
+        foreach (char c in value)
+        {
+            sb.Append(Array.IndexOf(invalid, c) >= 0 || c is '/' or '\\' or ':' ? '_' : c);
+        }
+
+        return sb.Length == 0 ? "scenario" : sb.ToString();
     }
 
     private static void PrintTrialLine(BenchmarkRunResult r)

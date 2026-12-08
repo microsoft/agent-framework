@@ -3,6 +3,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Harness_Step06_Freehand.Scenarios;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 
@@ -65,18 +66,37 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
     private string? _pendingDiagnostic;
 
     /// <inheritdoc />
+    protected override async ValueTask<IEnumerable<ChatMessage>> InvokingCoreAsync(
+        InvokingContext context,
+        CancellationToken cancellationToken = default)
+    {
+        IEnumerable<ChatMessage> messages = await base.InvokingCoreAsync(context, cancellationToken).ConfigureAwait(false);
+        string? diagnostic = this.ConsumeDiagnostic();
+        if (diagnostic is null)
+        {
+            return messages;
+        }
+
+        // Append the edit-rejection warning AFTER context.RequestMessages (so pending tool call/result
+        // adjacency is preserved) and stamp it as ChatHistory so StoreChatHistoryAsync does not persist it.
+        ChatMessage warning = new ChatMessage(ChatRole.User, diagnostic)
+            .WithAgentRequestMessageSource(AgentRequestMessageSourceType.ChatHistory, this.GetType().FullName!);
+        return messages.Append(warning);
+    }
+
+    /// <inheritdoc />
     protected override async ValueTask<IEnumerable<ChatMessage>> ProvideChatHistoryAsync(
         InvokingContext context,
         CancellationToken cancellationToken = default)
     {
         // Reject symlinks/reparse points so commands inside the container cannot redirect host reads or overwrites
         // outside the workspace.
-        if (IsSymlinkOrReparsePoint(this._workspaceRoot))
+        if (ScenarioHelpers.IsSymlinkOrReparsePoint(this._workspaceRoot))
         {
             throw new InvalidOperationException("Workspace directory cannot be a symbolic link or reparse point.");
         }
 
-        if (IsSymlinkOrReparsePoint(this._transcriptPath))
+        if (ScenarioHelpers.IsSymlinkOrReparsePoint(this._transcriptPath))
         {
             this.ModelEditCount++;
             this.RevertedEditCount++;
@@ -104,13 +124,12 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
             return [];
         }
 
-        byte[]? rawBytes = await TryReadBoundedBytesAsync(this._transcriptPath, MaxTranscriptBytes, cancellationToken).ConfigureAwait(false);
-        if (rawBytes is null)
+        if (!ScenarioHelpers.TryReadBoundedBytes(this._transcriptPath, MaxTranscriptBytes, out byte[] rawBytes, out string readError))
         {
             this.ModelEditCount++;
             this.RevertedEditCount++;
             this.MalformedJsonEditCount++;
-            this._pendingDiagnostic = $"[transcript edit reverted: transcript.jsonl exceeded maximum size ({MaxTranscriptBytes:N0} bytes).]";
+            this._pendingDiagnostic = $"[transcript edit reverted: {readError}]";
             await this.RestoreLastKnownGoodAsync(cancellationToken).ConfigureAwait(false);
             return this._lastKnownGoodMessages;
         }
@@ -194,7 +213,7 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
             return;
         }
 
-        if (IsSymlinkOrReparsePoint(this._workspaceRoot))
+        if (ScenarioHelpers.IsSymlinkOrReparsePoint(this._workspaceRoot))
         {
             throw new InvalidOperationException("Workspace directory cannot be a symbolic link or reparse point.");
         }
@@ -263,54 +282,6 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
         }
 
         this._lastWrittenHash = SHA256.HashData(payload);
-    }
-
-    private static bool IsSymlinkOrReparsePoint(string path)
-    {
-        if (!File.Exists(path) && !Directory.Exists(path))
-        {
-            return false;
-        }
-
-        try
-        {
-            FileSystemInfo info = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
-            return info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0;
-        }
-        catch (IOException)
-        {
-            return true;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return true;
-        }
-    }
-
-    private static async Task<byte[]?> TryReadBoundedBytesAsync(string path, int maxBytes, CancellationToken cancellationToken)
-    {
-        await using FileStream fs = new(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 8192, useAsync: true);
-        using MemoryStream ms = new();
-        byte[] buffer = new byte[8192];
-        int totalRead = 0;
-
-        while (true)
-        {
-            int toRead = Math.Min(buffer.Length, maxBytes - totalRead + 1);
-            int read = await fs.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken).ConfigureAwait(false);
-            if (read == 0)
-            {
-                return ms.ToArray();
-            }
-
-            totalRead += read;
-            if (totalRead > maxBytes)
-            {
-                return null;
-            }
-
-            ms.Write(buffer, 0, read);
-        }
     }
 
     private static bool TryValidateToolCallPairing(

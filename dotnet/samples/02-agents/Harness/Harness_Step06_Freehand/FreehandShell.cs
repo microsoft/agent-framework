@@ -31,12 +31,18 @@ internal static class FreehandShell
     /// <summary>
     /// Creates a hardened <see cref="DockerShellExecutor"/> configured for offline .NET 11 SDK builds and tests.
     /// </summary>
-    /// <param name="hostWorkspace">Host directory mounted writable at <c>/workspace</c>.</param>
+    /// <param name="hostWorkspace">Host directory mounted at <c>/workspace</c>.</param>
     /// <param name="fixedTimeout">
     /// Optional fixed executor-level timeout. Pass <see langword="null"/> for Freehand (where the bash tool
     /// enforces per-call GNU <c>timeout</c>), or a fixed <see cref="TimeSpan"/> for baseline harness runs.
     /// </param>
-    public static DockerShellExecutor CreateDockerExecutor(string hostWorkspace, TimeSpan? fixedTimeout = null)
+    /// <param name="mountReadonly">
+    /// When <see langword="true"/>, mounts <paramref name="hostWorkspace"/> read-only (used for external verification).
+    /// </param>
+    public static DockerShellExecutor CreateDockerExecutor(
+        string hostWorkspace,
+        TimeSpan? fixedTimeout = null,
+        bool mountReadonly = false)
     {
         string dockerBinary = FindDockerBinaryPath();
         return new DockerShellExecutor(
@@ -47,7 +53,7 @@ internal static class FreehandShell
                 Mode = ShellMode.Persistent,
                 HostWorkdir = hostWorkspace,
                 ContainerWorkdir = "/workspace",
-                MountReadonly = false,
+                MountReadonly = mountReadonly,
                 Network = DockerNetworkMode.None,
                 // .NET SDK + Roslyn need more headroom than the 512 MiB / 256 pids defaults.
                 MemoryBytes = 2L * 1024 * 1024 * 1024,
@@ -86,7 +92,6 @@ internal static class FreehandShell
     public static AIFunction CreateFreehandBashTool(
         DockerShellExecutor executor,
         UsageMeterChatClient meter,
-        FileChatHistoryProvider historyProvider,
         bool verboseConsole = true)
     {
         return AIFunctionFactory.Create(
@@ -117,11 +122,7 @@ internal static class FreehandShell
                     Console.WriteLine(preview);
                 }
 
-                string? diagnostic = historyProvider.ConsumeDiagnostic();
-                string statusLine = meter.FormatStatusLine();
-                return diagnostic is null
-                    ? $"{output}\n{statusLine}"
-                    : $"{output}\n{diagnostic}\n{statusLine}";
+                return $"{output}\n{meter.FormatStatusLine()}";
             },
             new AIFunctionFactoryOptions
             {
@@ -210,7 +211,14 @@ internal static class FreehandShell
 
         string uid = RunIdCommand("-u");
         string gid = RunIdCommand("-g");
-        return new ContainerUser(uid, gid);
+        ContainerUser user = new(uid, gid);
+        if (user.IsRoot)
+        {
+            throw new InvalidOperationException(
+                "Refusing to launch the sandbox container as root (UID 0). Run this sample as a non-root user.");
+        }
+
+        return user;
     }
 
     private static string RunIdCommand(string flag)

@@ -305,23 +305,24 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
 
     public async Task<VerificationResult> VerifyAsync(string agentWorkspace, CancellationToken cancellationToken = default)
     {
-        string verifyDir = Path.Combine(Path.GetTempPath(), $"fh-verify-ledger-{Guid.NewGuid():N}");
+        string verifyDir = Path.Join(Path.GetTempPath(), $"fh-verify-ledger-{Guid.NewGuid():N}");
         Directory.CreateDirectory(verifyDir);
         try
         {
-            // Restore clean tests and data, copying only the agent's Ledger/ code.
+            // Restore trusted project definitions, tests, and data; copy only allowlisted .cs source files from the agent.
+            WriteTrustedLibraryProject(verifyDir);
             WriteTestProjectFiles(verifyDir);
             WriteSyntheticData(verifyDir);
-            ScenarioHelpers.CopySourceTree(Path.Combine(agentWorkspace, "Ledger"), Path.Combine(verifyDir, "Ledger"));
+            ScenarioHelpers.CopyCSharpSourcesOnly(Path.Join(agentWorkspace, "Ledger"), Path.Join(verifyDir, "Ledger"));
 
-            if (!File.Exists(Path.Combine(verifyDir, "Ledger", "Ledger.csproj")))
+            if (!Directory.EnumerateFiles(Path.Join(verifyDir, "Ledger"), "*.cs", SearchOption.AllDirectories).Any())
             {
-                return new VerificationResult(false, "FAIL (Ledger/Ledger.csproj missing)", string.Empty);
+                return new VerificationResult(false, "FAIL (no C# files found under Ledger/)", string.Empty);
             }
 
             return await ScenarioHelpers.RunDotNetVerifierInDockerAsync(
                 verifyDir,
-                "dotnet run --tl:off --disable-build-servers --project Ledger.Tests",
+                "Ledger.Tests",
                 "ALL 10 TESTS PASSED",
                 timeoutSeconds: 120,
                 cancellationToken).ConfigureAwait(false);
@@ -330,6 +331,20 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
         {
             ScenarioHelpers.TryDeleteDirectory(verifyDir);
         }
+    }
+
+    private static void WriteTrustedLibraryProject(string workspace)
+    {
+        ScenarioHelpers.WriteText(workspace, "Ledger/Ledger.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net11.0</TargetFramework>
+                <ImplicitUsings>enable</ImplicitUsings>
+                <Nullable>enable</Nullable>
+                <UseSharedCompilation>false</UseSharedCompilation>
+              </PropertyGroup>
+            </Project>
+            """);
     }
 
     private static void WriteBuggyProjectFiles(string workspace)

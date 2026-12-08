@@ -136,7 +136,7 @@ internal sealed class ComplianceAuditScenario : IBenchmarkScenario
                     }
                 }
             }
-            catch (Exception ex)
+            catch (JsonException ex)
             {
                 errors.Add($"Invalid reports/violations.json: {ex.Message}");
             }
@@ -171,23 +171,21 @@ internal sealed class ComplianceAuditScenario : IBenchmarkScenario
 
             if (sections.TryGetValue("## Violations by Rule", out string? ruleSection))
             {
-                foreach (var ruleGroup in expected.GroupBy(v => v.RuleId, StringComparer.Ordinal))
+                foreach (var ruleGroup in expected
+                    .GroupBy(v => v.RuleId, StringComparer.Ordinal)
+                    .Where(g => !ContainsExactLabeledCount(ruleSection, g.Key, g.Count())))
                 {
-                    if (!ContainsExactLabeledCount(ruleSection, ruleGroup.Key, ruleGroup.Count()))
-                    {
-                        errors.Add($"executive_summary.md ## Violations by Rule missing exact count for {ruleGroup.Key} (expected '{ruleGroup.Key}: {ruleGroup.Count()}' or '| {ruleGroup.Key} | {ruleGroup.Count()} |').");
-                    }
+                    errors.Add($"executive_summary.md ## Violations by Rule missing exact count for {ruleGroup.Key} (expected '{ruleGroup.Key}: {ruleGroup.Count()}' or '| {ruleGroup.Key} | {ruleGroup.Count()} |').");
                 }
             }
 
             if (sections.TryGetValue("## Violations by Severity", out string? severitySection))
             {
-                foreach (var sevGroup in expected.GroupBy(v => v.Severity, StringComparer.Ordinal))
+                foreach (var sevGroup in expected
+                    .GroupBy(v => v.Severity, StringComparer.Ordinal)
+                    .Where(g => !ContainsExactLabeledCount(severitySection, g.Key, g.Count())))
                 {
-                    if (!ContainsExactLabeledCount(severitySection, sevGroup.Key, sevGroup.Count()))
-                    {
-                        errors.Add($"executive_summary.md ## Violations by Severity missing exact count for {sevGroup.Key} (expected '{sevGroup.Key}: {sevGroup.Count()}' or '| {sevGroup.Key} | {sevGroup.Count()} |').");
-                    }
+                    errors.Add($"executive_summary.md ## Violations by Severity missing exact count for {sevGroup.Key} (expected '{sevGroup.Key}: {sevGroup.Count()}' or '| {sevGroup.Key} | {sevGroup.Count()} |').");
                 }
             }
         }

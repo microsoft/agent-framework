@@ -1,5 +1,8 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
 namespace Harness_Step06_Freehand.Scenarios;
 
 /// <summary>
@@ -44,12 +47,14 @@ internal interface IBenchmarkScenario
 }
 
 /// <summary>
-/// Shared file-copy and Docker verification helpers used by native C# scenarios.
+/// Shared file-copy, safe file-read, and read-only Docker verification helpers used by native C# scenarios.
 /// </summary>
-internal static class ScenarioHelpers
+internal static partial class ScenarioHelpers
 {
     private const int MaxCopiedFiles = 200;
     private const long MaxCopiedBytes = 10 * 1024 * 1024;
+    private const uint WinFileTypeDisk = 1;
+    private const int SeekCur = 1;
 
     /// <summary>Best-effort recursive directory deletion for temporary sample workspaces.</summary>
     public static void TryDeleteDirectory(string path)
@@ -97,17 +102,140 @@ internal static class ScenarioHelpers
     }
 
     /// <summary>
-    /// Copies all regular files recursively from <paramref name="sourceDir"/> into <paramref name="destDir"/>,
-    /// excluding <c>bin</c> and <c>obj</c>, rejecting symlinks/reparse points and enforcing file/size limits.
+    /// Opens a model-controlled file read-only without following symlinks and without blocking on named pipes/FIFOs,
+    /// verifying the opened descriptor refers to a regular file before returning a <see cref="FileStream"/>.
     /// </summary>
-    public static void CopySourceTree(string sourceDir, string destDir)
+    public static bool TryOpenRegularFileRead(string path, out FileStream? stream, out string error)
+    {
+        stream = null;
+        error = string.Empty;
+
+        if (IsSymlinkOrReparsePoint(path))
+        {
+            error = $"Rejected symbolic link or reparse point at '{path}'.";
+            return false;
+        }
+
+        if (Directory.Exists(path))
+        {
+            error = $"Expected a regular file but found a directory at '{path}'.";
+            return false;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                FileAttributes attrs = File.GetAttributes(path);
+                if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Device | FileAttributes.Directory)) != 0)
+                {
+                    error = $"Rejected non-regular file at '{path}'.";
+                    return false;
+                }
+
+                SafeFileHandle handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.None);
+                if (GetFileType(handle) != WinFileTypeDisk)
+                {
+                    handle.Dispose();
+                    error = $"Rejected non-regular file handle at '{path}'.";
+                    return false;
+                }
+
+                stream = new FileStream(handle, FileAccess.Read);
+                return true;
+            }
+            catch (IOException ex)
+            {
+                error = $"Failed to open '{path}': {ex.Message}";
+                return false;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                error = $"Access denied opening '{path}': {ex.Message}";
+                return false;
+            }
+        }
+
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            int flags = GetPosixOpenNoFollowNonBlockFlags();
+            int fd = PosixOpen(path, flags);
+            if (fd < 0)
+            {
+                int errno = Marshal.GetLastPInvokeError();
+                error = $"Rejected or unreadable file '{path}' (errno={errno}).";
+                return false;
+            }
+
+            // FIFOs/named pipes and sockets return -1 (ESPIPE) on lseek; reject them on the opened descriptor.
+            if (PosixLseek(fd, 0, SeekCur) < 0)
+            {
+                _ = PosixClose(fd);
+                error = $"Rejected non-regular file (FIFO/pipe/socket) at '{path}'.";
+                return false;
+            }
+
+            SafeFileHandle handle = new(fd, ownsHandle: true);
+            stream = new FileStream(handle, FileAccess.Read);
+            return true;
+        }
+
+        error = "Unsupported operating system for safe regular-file verification.";
+        return false;
+    }
+
+    /// <summary>
+    /// Reads up to <paramref name="maxBytes"/> from a regular, non-symlink file without blocking on FIFOs.
+    /// </summary>
+    public static bool TryReadBoundedBytes(string path, int maxBytes, out byte[] bytes, out string error)
+    {
+        bytes = [];
+        if (!TryOpenRegularFileRead(path, out FileStream? fs, out error) || fs is null)
+        {
+            return false;
+        }
+
+        using (fs)
+        {
+            using MemoryStream ms = new();
+            byte[] buffer = new byte[8192];
+            int totalRead = 0;
+
+            while (true)
+            {
+                int toRead = Math.Min(buffer.Length, maxBytes - totalRead + 1);
+                int read = fs.Read(buffer, 0, toRead);
+                if (read == 0)
+                {
+                    bytes = ms.ToArray();
+                    error = string.Empty;
+                    return true;
+                }
+
+                totalRead += read;
+                if (totalRead > maxBytes)
+                {
+                    error = $"File '{path}' exceeds maximum allowed size ({maxBytes:N0} bytes).";
+                    return false;
+                }
+
+                ms.Write(buffer, 0, read);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Copies only regular <c>*.cs</c> files recursively from <paramref name="sourceDir"/> into <paramref name="destDir"/>,
+    /// excluding <c>bin</c>, <c>obj</c>, project files, MSBuild props/targets, symlinks, and non-regular files.
+    /// </summary>
+    public static void CopyCSharpSourcesOnly(string sourceDir, string destDir)
     {
         int copiedFiles = 0;
         long copiedBytes = 0;
-        CopySourceTreeCore(sourceDir, destDir, ref copiedFiles, ref copiedBytes);
+        CopyCSharpSourcesCore(sourceDir, destDir, ref copiedFiles, ref copiedBytes);
     }
 
-    private static void CopySourceTreeCore(string sourceDir, string destDir, ref int copiedFiles, ref long copiedBytes)
+    private static void CopyCSharpSourcesCore(string sourceDir, string destDir, ref int copiedFiles, ref long copiedBytes)
     {
         if (IsSymlinkOrReparsePoint(sourceDir))
         {
@@ -122,9 +250,9 @@ internal static class ScenarioHelpers
         Directory.CreateDirectory(destDir);
         foreach (string file in Directory.GetFiles(sourceDir))
         {
-            if (IsSymlinkOrReparsePoint(file))
+            if (!file.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
             {
-                throw new InvalidOperationException($"Rejected symbolic link or reparse point at '{file}'.");
+                continue;
             }
 
             copiedFiles++;
@@ -134,7 +262,7 @@ internal static class ScenarioHelpers
             }
 
             string destFile = Path.Combine(destDir, Path.GetFileName(file));
-            CopyBoundedFile(file, destFile, ref copiedBytes);
+            CopyBoundedRegularFile(file, destFile, ref copiedBytes);
         }
 
         foreach (string dir in Directory.GetDirectories(sourceDir))
@@ -146,31 +274,38 @@ internal static class ScenarioHelpers
                 continue;
             }
 
-            CopySourceTreeCore(dir, Path.Combine(destDir, name), ref copiedFiles, ref copiedBytes);
+            CopyCSharpSourcesCore(dir, Path.Combine(destDir, name), ref copiedFiles, ref copiedBytes);
         }
     }
 
-    private static void CopyBoundedFile(string sourceFile, string destFile, ref long totalCopiedBytes)
+    private static void CopyBoundedRegularFile(string sourceFile, string destFile, ref long totalCopiedBytes)
     {
-        using FileStream input = new(sourceFile, FileMode.Open, FileAccess.Read, FileShare.Read);
-        using FileStream output = new(destFile, FileMode.Create, FileAccess.Write, FileShare.None);
-        byte[] buffer = new byte[8192];
-        int read;
-        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+        if (!TryOpenRegularFileRead(sourceFile, out FileStream? input, out string openError) || input is null)
         {
-            totalCopiedBytes += read;
-            if (totalCopiedBytes > MaxCopiedBytes)
-            {
-                throw new InvalidOperationException($"Source tree exceeded maximum copied size ({MaxCopiedBytes:N0} bytes).");
-            }
+            throw new InvalidOperationException(openError);
+        }
 
-            output.Write(buffer, 0, read);
+        using (input)
+        using (FileStream output = new(destFile, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                totalCopiedBytes += read;
+                if (totalCopiedBytes > MaxCopiedBytes)
+                {
+                    throw new InvalidOperationException($"Source tree exceeded maximum copied size ({MaxCopiedBytes:N0} bytes).");
+                }
+
+                output.Write(buffer, 0, read);
+            }
         }
     }
 
     /// <summary>
-    /// Reads a UTF-8 text file under <paramref name="workspaceRoot"/> while rejecting symlinks/reparse points
-    /// on every path segment and capping the number of bytes read to prevent unbounded memory exhaustion.
+    /// Reads a UTF-8 regular file under <paramref name="workspaceRoot"/> while rejecting symlinks, FIFOs,
+    /// path traversal, and files exceeding <paramref name="maxBytes"/>.
     /// </summary>
     public static bool TryReadBoundedWorkspaceFile(
         string workspaceRoot,
@@ -199,7 +334,7 @@ internal static class ScenarioHelpers
                 return false;
             }
 
-            current = Path.Combine(current, segment);
+            current = Path.Join(current, segment);
             if (IsSymlinkOrReparsePoint(current))
             {
                 error = $"Rejected symbolic link or reparse point while reading '{relativePath}'.";
@@ -223,37 +358,19 @@ internal static class ScenarioHelpers
             return false;
         }
 
-        using FileStream fs = new(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        using MemoryStream ms = new();
-        byte[] buffer = new byte[8192];
-        int totalRead = 0;
-        while (true)
+        if (!TryReadBoundedBytes(fullPath, maxBytes, out byte[] bytes, out error))
         {
-            int toRead = Math.Min(buffer.Length, maxBytes - totalRead + 1);
-            int read = fs.Read(buffer, 0, toRead);
-            if (read == 0)
-            {
-                break;
-            }
-
-            totalRead += read;
-            if (totalRead > maxBytes)
-            {
-                error = $"File '{relativePath}' exceeds maximum allowed size ({maxBytes:N0} bytes).";
-                return false;
-            }
-
-            ms.Write(buffer, 0, read);
+            return false;
         }
 
-        content = System.Text.Encoding.UTF8.GetString(ms.ToArray());
+        content = System.Text.Encoding.UTF8.GetString(bytes);
         return true;
     }
 
     /// <summary>Writes a UTF-8 (no BOM) text file with Linux LF line endings, creating parent directories if needed.</summary>
     public static void WriteText(string root, string relativePath, string content)
     {
-        string fullPath = Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        string fullPath = Path.Join(root, relativePath.Replace('/', Path.DirectorySeparatorChar));
         string? dir = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrEmpty(dir))
         {
@@ -266,18 +383,37 @@ internal static class ScenarioHelpers
     }
 
     /// <summary>
-    /// Runs a verification command inside a fresh offline .NET 11 Docker container against a clean copy of the workspace.
+    /// Runs a verification build and test binary inside a fresh offline .NET 11 Docker container with
+    /// <c>/workspace</c> mounted read-only and build artifacts isolated under <c>/tmp/artifacts</c>.
     /// </summary>
     public static async Task<VerificationResult> RunDotNetVerifierInDockerAsync(
         string cleanVerifyWorkspace,
-        string command,
+        string testProjectName,
         string expectedMarker,
         int timeoutSeconds,
         CancellationToken cancellationToken)
     {
+        // Route all MSBuild obj/bin output to /tmp/artifacts and disable native apphost so the verifier
+        // can mount /workspace read-only (:ro) and prevent submitted code from modifying tests or data.
+        WriteText(cleanVerifyWorkspace, "Directory.Build.props", """
+            <Project>
+              <PropertyGroup>
+                <UseArtifactsOutput>true</UseArtifactsOutput>
+                <ArtifactsPath>/tmp/artifacts</ArtifactsPath>
+                <UseAppHost>false</UseAppHost>
+                <UseSharedCompilation>false</UseSharedCompilation>
+              </PropertyGroup>
+            </Project>
+            """);
+
+        string command =
+            $"dotnet build --tl:off --disable-build-servers /workspace/{testProjectName}/{testProjectName}.csproj && " +
+            $"dotnet /tmp/artifacts/bin/{testProjectName}/debug/{testProjectName}.dll";
+
         await using var shell = FreehandShell.CreateDockerExecutor(
             cleanVerifyWorkspace,
-            fixedTimeout: TimeSpan.FromSeconds(timeoutSeconds));
+            fixedTimeout: TimeSpan.FromSeconds(timeoutSeconds),
+            mountReadonly: true);
         await shell.InitializeAsync(cancellationToken).ConfigureAwait(false);
         var result = await shell.RunAsync(command, cancellationToken).ConfigureAwait(false);
         string combined = result.FormatForModel();
@@ -292,4 +428,35 @@ internal static class ScenarioHelpers
         string details = combined.Length > 2000 ? combined[..2000] + "..." : combined;
         return new VerificationResult(passed, summary, details);
     }
+
+    private static int GetPosixOpenNoFollowNonBlockFlags()
+    {
+        if (OperatingSystem.IsMacOS())
+        {
+            // macOS: O_RDONLY (0) | O_NONBLOCK (0x0004) | O_NOFOLLOW (0x0100).
+            return 0x0004 | 0x0100;
+        }
+
+        // Linux: O_RDONLY (0) | O_NONBLOCK (0x0800) | O_NOFOLLOW (0x10000 on Arm64, 0x20000 on x64).
+        int noFollow = RuntimeInformation.OSArchitecture is Architecture.Arm64 or Architecture.Arm
+            ? 0x10000
+            : 0x20000;
+        return 0x0800 | noFollow;
+    }
+
+    [LibraryImport("kernel32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial uint GetFileType(SafeFileHandle hFile);
+
+    [LibraryImport("libc", EntryPoint = "open", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int PosixOpen(string pathname, int flags);
+
+    [LibraryImport("libc", EntryPoint = "lseek", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial nint PosixLseek(int fd, nint offset, int whence);
+
+    [LibraryImport("libc", EntryPoint = "close")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int PosixClose(int fd);
 }

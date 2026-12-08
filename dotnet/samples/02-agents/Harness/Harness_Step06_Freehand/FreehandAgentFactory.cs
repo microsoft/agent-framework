@@ -58,7 +58,7 @@ internal sealed class BuiltHarnessRun : IAsyncDisposable
             {
                 await d.DisposeAsync().ConfigureAwait(false);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException or System.ComponentModel.Win32Exception)
             {
                 Console.Error.WriteLine($"Warning: failed to dispose {d.GetType().Name}: {ex.Message}");
             }
@@ -70,7 +70,7 @@ internal sealed class BuiltHarnessRun : IAsyncDisposable
             {
                 d.Dispose();
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException or System.ComponentModel.Win32Exception)
             {
                 Console.Error.WriteLine($"Warning: failed to dispose {d.GetType().Name}: {ex.Message}");
             }
@@ -221,7 +221,7 @@ internal static class FreehandAgentFactory
 
         FileChatHistoryProvider historyProvider = new(Path.Combine(workspace, TranscriptFileName));
         UsageMeterChatClient meter = new(leafClient, pricing, budgetUsd, contextLimitTokens);
-        AIFunction bashTool = FreehandShell.CreateFreehandBashTool(shell, meter, historyProvider, verboseConsole);
+        AIFunction bashTool = FreehandShell.CreateFreehandBashTool(shell, meter, verboseConsole);
 
         // Pass meter directly to AsAIAgent so WithDefaultAgentMiddleware builds:
         //   ... -> FunctionInvokingChatClient -> PerServiceCallChatHistoryPersistingChatClient -> DeferredOpenTelemetryChatClient -> UsageMeterChatClient -> leafClient
