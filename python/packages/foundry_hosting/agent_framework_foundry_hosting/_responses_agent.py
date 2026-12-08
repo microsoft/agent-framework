@@ -808,7 +808,11 @@ def _outbound_approval_ids(
 
 
 def _inbound_mcp_approval_ids(session: AgentSession | None) -> dict[str, str]:
-    """Map issued approval IDs back to the native approval IDs recorded with their decisions."""
+    """Map issued approval IDs back to the native approval IDs recorded with their decisions.
+
+    Hosted ``mcp_call`` output stores its native approval ID in item metadata, so this bounded
+    decision log is only a fallback for items that do not carry that metadata.
+    """
     if session is None:
         return {}
     raw_records = session.state.get(_APPROVAL_DECISIONS_KEY)
@@ -1791,6 +1795,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             session=resolved_session,
             approval_ids=approval_ids,
             include_hosted_approval_requests=uses_agent_server_history,
+            mcp_approval_ids=_inbound_mcp_approval_ids(resolved_session),
         )
         if input_messages is None:
             return original_messages, input_items, None
@@ -1859,8 +1864,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         history_state = state
         rejected_ids: set[str] | None = None
         history_boundary: str | None = None
+        history_session = resolved_session
         if uses_agent_server_history:
-            history_session = resolved_session
             if not stored:
                 previous_id = context.request.get("previous_response_id") if context.request else None
                 history_session_id = context.conversation_id or previous_id
@@ -1902,7 +1907,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             history_items,
             parsed_history,
             custom_parser_enabled=self._parse_input is not None,
-            mcp_approval_ids=_inbound_mcp_approval_ids(resolved_session),
+            mcp_approval_ids=_inbound_mcp_approval_ids(history_session),
         )
         if rejected_ids is not None and stored:
             state[_HOSTED_REJECTED_HISTORY_IDS_KEY] = sorted(rejected_ids)

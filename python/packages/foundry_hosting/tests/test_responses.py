@@ -115,6 +115,7 @@ from agent_framework_foundry_hosting._responses_shared import (
     _create_response_event_stream,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
     _item_to_message,  # pyright: ignore[reportPrivateUsage]
+    _items_to_messages,  # pyright: ignore[reportPrivateUsage]
     _json_safe_to_str,  # pyright: ignore[reportPrivateUsage]
     _output_item_to_message,  # pyright: ignore[reportPrivateUsage]
     _output_items_to_messages,  # pyright: ignore[reportPrivateUsage]
@@ -8813,6 +8814,28 @@ class TestItemToMessage:
         assert msg.contents[0].server_name == "my_server"
         assert msg.contents[0].tool_name == "search"
 
+    async def test_mcp_call_maps_issued_approval_request_id_to_native(self) -> None:
+        from azure.ai.agentserver.responses.models import ItemMcpToolCall
+
+        items = [
+            ItemMcpToolCall({
+                "type": "mcp_call",
+                "id": f"mcp-{suffix}",
+                "server_label": "my_server",
+                "name": "search",
+                "arguments": '{"q": "test"}',
+                "approval_request_id": wire_id,
+            })
+            for suffix, wire_id in (("known", "mcpr_issued"), ("unknown", "mcpr_forged"))
+        ]
+        messages = _items_to_messages(items, mcp_approval_ids={"mcpr_issued": "native-a"})
+        calls = {
+            content.call_id: content.additional_properties.get("approval_request_id")
+            for message in messages
+            for content in message.contents
+        }
+        assert calls == {"mcp-known": "native-a", "mcp-unknown": None}
+
     async def test_mcp_call_with_output_reconstructs_mcp_result_content(self) -> None:
         from azure.ai.agentserver.responses.models import ItemMcpToolCall
 
@@ -12382,8 +12405,9 @@ class TestFunctionApprovalRoundTrip:
         assert stored_calls == set(expected)
 
     @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("follow_up", ["stored", "decision_log_truncated", "unstored"])
     async def test_inbound_mcp_call_maps_issued_approval_request_id_to_native(
-        self, stream: bool, approval_session: Callable[[Content], AgentSession]
+        self, stream: bool, follow_up: str, approval_session: Callable[[Content], AgentSession]
     ) -> None:
         from agent_framework._tools import _store_pending_approval_requests
 
@@ -12417,7 +12441,8 @@ class TestFunctionApprovalRoundTrip:
             return ResponseStream(updates(), finalizer=AgentResponse.from_updates)
 
         agent.run = MagicMock(side_effect=run)
-        server = _make_server(agent, session_store=SessionStore())
+        store = SessionStore()
+        server = _make_server(agent, session_store=store)
         first = (await _post(server)).json()
         [wire_id] = [item["id"] for item in first["output"] if item["type"] == "mcp_approval_request"]
         approved = (
@@ -12430,10 +12455,25 @@ class TestFunctionApprovalRoundTrip:
             )
         ).json()
         assert approved["status"] == "completed", approved
+        assert "native-a" not in json.dumps(approved)
+        assert "native-a" not in json.dumps((await _get_response(server, approved["id"])).json())
+        if follow_up == "decision_log_truncated":
+            saved = await store.get(approved["id"])
+            assert saved is not None
+            saved.state[_APPROVAL_DECISIONS_KEY] = [
+                {"request_id": f"old-{index}", "approval_request_id": f"mcpr_old_{index}"}
+                for index in range(_MAX_APPROVAL_DECISIONS)
+            ]
+            await store.set(approved["id"], saved)
 
         final = await _post_json(
             server,
-            {"input": "next", "previous_response_id": approved["id"], "stream": stream},
+            {
+                "input": "next",
+                "previous_response_id": approved["id"],
+                "stream": stream,
+                **({"store": False} if follow_up == "unstored" else {}),
+            },
         )
         final_body = _parse_sse_events(final.text)[-1]["data"]["response"] if stream else final.json()
         assert final_body["status"] == "completed", final_body
@@ -12444,6 +12484,73 @@ class TestFunctionApprovalRoundTrip:
             if content.type == "mcp_server_tool_call"
         }
         assert calls == {"mcp-a": "native-a"}
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_denied_approval_is_not_linked_to_an_mcp_call(
+        self, stream: bool, approval_session: Callable[[Content], AgentSession]
+    ) -> None:
+        from agent_framework._tools import _store_pending_approval_requests
+
+        requests = [
+            _make_function_approval_request_content(request_id=f"native-{suffix}", call_id=f"call-{suffix}")
+            for suffix in ("a", "b")
+        ]
+        approved_call = Content.from_mcp_server_tool_call(
+            call_id="mcp-a",
+            tool_name="delete_file",
+            server_name="my_server",
+            arguments='{"path": "/foo"}',
+            raw_representation={"approval_request_id": "native-a"},
+        )
+        agent = _make_agent()
+        decisions: dict[str | None, bool | None] = {}
+
+        def run(*args: Any, **kwargs: Any) -> ResponseStream[AgentResponseUpdate, AgentResponse]:
+            session = kwargs["session"]
+            if agent.run.call_count == 1:
+                _store_pending_approval_requests(session, requests)
+                contents: list[Content] = list(requests)
+            else:
+                _store_pending_approval_requests(session, [])
+                decisions.update(
+                    (content.id, content.approved)
+                    for message in (args[0] if args else kwargs["messages"])
+                    for content in message.contents
+                    if content.type == "function_approval_response"
+                )
+                contents = [
+                    approved_call,
+                    Content.from_mcp_server_tool_result(call_id="mcp-a", output=[Content.from_text("ok")]),
+                ]
+
+            async def updates() -> AsyncIterator[AgentResponseUpdate]:
+                for content in contents:
+                    yield AgentResponseUpdate(role="assistant", contents=[content])
+
+            return ResponseStream(updates(), finalizer=AgentResponse.from_updates)
+
+        agent.run = MagicMock(side_effect=run)
+        server = _make_server(agent, session_store=SessionStore())
+        first = (await _post(server)).json()
+        approved_id, denied_id = [item["id"] for item in first["output"] if item["type"] == "mcp_approval_request"]
+        final = await _post_json(
+            server,
+            {
+                "input": [
+                    {"type": "mcp_approval_response", "approval_request_id": approved_id, "approve": True},
+                    {"type": "mcp_approval_response", "approval_request_id": denied_id, "approve": False},
+                ],
+                "previous_response_id": first["id"],
+                "stream": stream,
+            },
+        )
+        final_body = _parse_sse_events(final.text)[-1]["data"]["response"] if stream else final.json()
+        assert final_body["status"] == "completed", final_body
+        assert decisions == {"native-a": True, "native-b": False}
+        links = [item.get("approval_request_id") for item in final_body["output"] if item["type"] == "mcp_call"]
+        assert links == [approved_id]
+        stored = (await _get_response(server, final_body["id"])).json()
+        assert denied_id not in json.dumps(stored["output"])
 
     async def test_provider_background_recovery_preserves_mcp_approval_request_id(
         self,
