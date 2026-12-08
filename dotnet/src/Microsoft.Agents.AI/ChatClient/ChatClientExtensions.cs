@@ -68,7 +68,7 @@ public static class ChatClientExtensions
         // it sits above FICC in the pipeline. ChatClientBuilder.Build applies factories in reverse order,
         // making the first Use() call outermost. By adding this decorator here, the resulting pipeline is:
         //   [ApprovalResponseBindingChatClient] → ApprovalNotRequiredFunctionBypassingChatClient → [InvocableFunctionBypassingChatClient] → FunctionInvokingChatClient
-        //     → [MessageInjectingChatClient] → [PerServiceCallChatHistoryPersistingChatClient] → [AuthorNameAttributingChatClient]
+        //     → [MessageInjectingChatClient] → [PerServiceCallChatHistoryPersistingChatClient] → [PromptCachePreservingChatClient]
         //     → DeferredOpenTelemetryChatClient → leaf IChatClient
         // This allows the decorator to intercept FICC's responses and remove approval requests for tools
         // that don't actually require approval, storing them for automatic re-injection on the next request.
@@ -128,14 +128,14 @@ public static class ChatClientExtensions
             chatBuilder.Use(innerClient => new PerServiceCallChatHistoryPersistingChatClient(innerClient));
         }
 
-        // AuthorNameAttributingChatClient is injected when the agent has a name. It is registered after
-        // PerServiceCallChatHistoryPersistingChatClient (if present) so that it sits below FunctionInvokingChatClient and
-        // the persistence decorator. It sets the agent's name on each response message as soon as the service returns it,
-        // so the messages FunctionInvokingChatClient sends back within a run, the messages persisted to chat history, and
-        // the messages replayed on later runs all carry the same author name and the request prefix stays stable.
-        if (options?.Name is not null)
+        // PromptCachePreservingChatClient sits below FunctionInvokingChatClient and PerServiceCallChatHistoryPersistingChatClient
+        // (and above DeferredOpenTelemetryChatClient) so response-level normalizations such as setting AuthorName happen as each
+        // service response arrives. Without this, FICC resends unnamed intermediate tool-call messages inside the loop while chat
+        // history replays them named on the next turn, breaking provider prompt-cache prefixes; per-service-call persistence also
+        // clones or stores responses before end-of-run stamping runs. Skip wrapping when already present to avoid redundant layers.
+        if (options?.Name is not null && chatClient.GetService<PromptCachePreservingChatClient>() is null)
         {
-            chatBuilder.Use(innerClient => new AuthorNameAttributingChatClient(innerClient));
+            chatBuilder.Use(innerClient => new PromptCachePreservingChatClient(innerClient));
         }
 
         // DeferredOpenTelemetryChatClient is registered last so it sits as the innermost decorator, directly

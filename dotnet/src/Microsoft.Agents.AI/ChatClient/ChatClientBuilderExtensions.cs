@@ -282,39 +282,4 @@ public static class ChatClientBuilderExtensions
         return builder.Use((innerClient, services) =>
             new InvocableFunctionBypassingChatClient(innerClient, loggerFactory ?? services.GetService<ILoggerFactory>()));
     }
-
-    /// <summary>
-    /// Adds an <see cref="AuthorNameAttributingChatClient"/> to the chat client pipeline.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// This decorator sets <see cref="ChatMessage.AuthorName"/> to the agent's name on each response message as soon as the
-    /// service returns it. It should be positioned between the <see cref="FunctionInvokingChatClient"/> and the leaf
-    /// <see cref="IChatClient"/> in the pipeline, below the <see cref="PerServiceCallChatHistoryPersistingChatClient"/> if
-    /// present. The <see cref="ChatClientAgent"/> also sets the author name on its response messages at the end of a run, but
-    /// by then the <see cref="FunctionInvokingChatClient"/> has already sent the run's intermediate assistant messages, such as
-    /// tool calls, back to the service without it. Setting the name as each response arrives keeps the messages sent within a
-    /// run identical to the ones replayed from chat history on later runs, so services that serialize the author name see a
-    /// stable request prefix and can reuse their prompt cache.
-    /// </para>
-    /// <para>
-    /// This extension method is intended for use with custom chat client stacks when
-    /// <see cref="ChatClientAgentOptions.UseProvidedChatClientAsIs"/> is <see langword="true"/>.
-    /// When <see cref="ChatClientAgentOptions.UseProvidedChatClientAsIs"/> is <see langword="false"/> (the default),
-    /// the <see cref="ChatClientAgent"/> automatically includes this decorator in the pipeline when
-    /// <see cref="ChatClientAgentOptions.Name"/> is set.
-    /// </para>
-    /// <para>
-    /// The name is read from the <see cref="ChatClientAgent"/> in <see cref="AIAgent.CurrentRunContext"/>. When invoked outside
-    /// of an agent run, or when the agent has no name, the decorator passes responses through unchanged. An author name that is
-    /// already set is not overwritten.
-    /// </para>
-    /// </remarks>
-    /// <param name="builder">The <see cref="ChatClientBuilder"/> to add the decorator to.</param>
-    /// <returns>The <paramref name="builder"/> for chaining.</returns>
-    [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
-    public static ChatClientBuilder UseAuthorNameAttribution(this ChatClientBuilder builder)
-    {
-        return builder.Use(innerClient => new AuthorNameAttributingChatClient(innerClient));
-    }
 }

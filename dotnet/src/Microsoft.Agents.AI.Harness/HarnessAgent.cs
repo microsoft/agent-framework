@@ -275,13 +275,13 @@ public sealed class HarnessAgent : DelegatingAIAgent
             chatClientBuilder = chatClientBuilder.UseAIContextProviders(compactionProvider);
         }
 
-        // Registered below per-service-call persistence and compaction so that each response message carries the agent's
-        // name as soon as the service returns it. This keeps the messages re-sent within the function invocation loop
-        // identical to the ones replayed from chat history on later runs. The harness uses UseProvidedChatClientAsIs, so this
-        // is added manually here rather than via the default ChatClientAgent pipeline.
-        if (options?.Name is not null)
+        // Registered below per-service-call persistence and compaction so each service response is normalized (such as
+        // stamping AuthorName) as soon as the model returns it. This keeps in-loop messages identical to messages replayed
+        // from chat history on later turns so provider prompt caches stay valid, and prevents persistence/compaction clones
+        // from losing AuthorName. HarnessAgent uses UseProvidedChatClientAsIs, so this is added directly here.
+        if (options?.Name is not null && chatClient.GetService<PromptCachePreservingChatClient>() is null)
         {
-            chatClientBuilder = chatClientBuilder.UseAuthorNameAttribution();
+            chatClientBuilder = chatClientBuilder.Use(innerClient => new PromptCachePreservingChatClient(innerClient));
         }
 
         if (options?.DisableOpenTelemetry is not true)

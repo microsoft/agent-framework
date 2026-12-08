@@ -378,8 +378,8 @@ public class HarnessAgentTests
     }
 
     /// <summary>
-    /// Verify that the tool-call message carries the agent's name both when the function invocation loop sends it back
-    /// to the service within the run and when chat history replays it on the next run, with and without compaction.
+    /// Verify that the assistant tool-call message carries the agent's author name both when the function invocation loop
+    /// re-sends it within the run and when chat history replays it on the next run, with and without compaction.
     /// </summary>
     [Theory]
     [InlineData(false, false)]
@@ -400,7 +400,7 @@ public class HarnessAgentTests
 
         ChatResponse Respond(IEnumerable<ChatMessage> messages)
         {
-            // Capture the author name as sent; the message instance may be modified after the call.
+            // Snapshot AuthorName at send time because the message instance may be mutated after the call returns.
             sentToolCallAuthorNames.Add(messages.SingleOrDefault(m => m.Contents.OfType<FunctionCallContent>().Any())?.AuthorName);
             return responses[callCount++];
         }
@@ -452,8 +452,83 @@ public class HarnessAgentTests
             }
         }
 
-        // Assert — call 1 has no tool call yet, call 2 re-sends it within the run, and call 3 replays it from chat history.
+        // Assert - call 1 has no tool call yet, call 2 re-sends it in-loop, and call 3 replays it from chat history.
         Assert.Equal(new string?[] { null, "TestAgent", "TestAgent" }, sentToolCallAuthorNames);
+    }
+
+    /// <summary>
+    /// Verify that an unnamed HarnessAgent leaves AuthorName null across in-loop and replayed calls.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Pipeline_WithoutName_LeavesToolCallAuthorNameNullAsync(bool streaming)
+    {
+        // Arrange
+        ChatResponse[] responses =
+        [
+            new(new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("call1", "GetWeather")])),
+            new(new ChatMessage(ChatRole.Assistant, "It is sunny.")),
+            new(new ChatMessage(ChatRole.Assistant, "You are welcome.")),
+        ];
+        int callCount = 0;
+        List<string?> sentToolCallAuthorNames = [];
+
+        ChatResponse Respond(IEnumerable<ChatMessage> messages)
+        {
+            sentToolCallAuthorNames.Add(messages.SingleOrDefault(m => m.Contents.OfType<FunctionCallContent>().Any())?.AuthorName);
+            return responses[callCount++];
+        }
+
+        static async IAsyncEnumerable<ChatResponseUpdate> StreamAsync(ChatResponse response)
+        {
+            await Task.Yield();
+            foreach (var update in response.ToChatResponseUpdates())
+            {
+                yield return update;
+            }
+        }
+
+        var mockClient = new Mock<IChatClient>();
+        mockClient
+            .Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IEnumerable<ChatMessage> messages, ChatOptions? _, CancellationToken _) => Respond(messages));
+        mockClient
+            .Setup(c => c.GetStreamingResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .Returns((IEnumerable<ChatMessage> messages, ChatOptions? _, CancellationToken _) => StreamAsync(Respond(messages)));
+
+        var options = CreateAllDisabledOptions();
+        options.Name = null;
+        options.DisableCompaction = true;
+        options.ChatOptions = new ChatOptions { Tools = [AIFunctionFactory.Create(() => "Sunny", "GetWeather")] };
+
+        var agent = new HarnessAgent(mockClient.Object, options);
+        var session = await agent.CreateSessionAsync();
+
+        // Act
+        foreach (string input in new[] { "What is the weather?", "Thanks!" })
+        {
+            if (streaming)
+            {
+                await foreach (var update in agent.RunStreamingAsync([new ChatMessage(ChatRole.User, input)], session))
+                {
+                    Assert.NotNull(update);
+                }
+            }
+            else
+            {
+                await agent.RunAsync([new ChatMessage(ChatRole.User, input)], session);
+            }
+        }
+
+        // Assert
+        Assert.Equal(new string?[] { null, null, null }, sentToolCallAuthorNames);
     }
 
     #endregion
