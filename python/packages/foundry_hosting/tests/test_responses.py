@@ -12532,7 +12532,7 @@ class TestFunctionApprovalRoundTrip:
         agent.run = MagicMock(side_effect=run)
         server = _make_server(agent, session_store=SessionStore())
         first = (await _post(server)).json()
-        approved_id, denied_id = [item["id"] for item in first["output"] if item["type"] == "mcp_approval_request"]
+        approved_id, denied_id = (item["id"] for item in first["output"] if item["type"] == "mcp_approval_request")
         final = await _post_json(
             server,
             {
