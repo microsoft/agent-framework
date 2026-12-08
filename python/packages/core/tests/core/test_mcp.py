@@ -7461,6 +7461,7 @@ async def test_mcp_tool_sampling_callback_always_passes_max_tokens():
 
 @pytest.mark.parametrize("transport", ["stdio", "http"])
 async def test_connect_enables_no_extensions_by_default(transport: str) -> None:
+    tool: MCPTool
     if transport == "stdio":
         tool = MCPStdioTool(name="test", command="test-command", load_tools=False, load_prompts=False)
     else:
@@ -7477,6 +7478,7 @@ async def test_connect_enables_no_extensions_by_default(transport: str) -> None:
 
 @pytest.mark.parametrize("transport", ["stdio", "http"])
 async def test_connect_maps_skills_extension_on_framework_created_client(transport: str) -> None:
+    tool: MCPTool
     if transport == "stdio":
         tool = MCPStdioTool(
             name="test",
@@ -7515,6 +7517,18 @@ def test_extensions_reject_caller_owned_connection(connection: str) -> None:
 
     with pytest.raises(ValueError, match="cannot be combined"):
         MCPStreamableHTTPTool(name="test", extensions=[MCPSkillsExtension()], **connection_kwargs)
+
+
+def test_extensions_reject_assigned_caller_session() -> None:
+    tool = MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", extensions=[MCPSkillsExtension()])
+
+    with pytest.raises(ValueError, match="cannot be combined"):
+        tool.session = Mock(spec=ClientSession)
+
+    assert tool.session is None
+    with pytest.warns(DeprecationWarning):
+        tool.session = None
+    assert tool.session is None
 
 
 def test_extensions_reject_unsupported_extension() -> None:

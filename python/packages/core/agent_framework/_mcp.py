@@ -1482,6 +1482,8 @@ class MCPTool:
         .. deprecated::
             Use a high-level ``mcp.Client`` via ``mcp_client=``.
         """
+        if value is not None and self._extensions:
+            raise ValueError("`extensions` cannot be combined with `mcp_client` or `session`.")
         connection = self._connection
         if connection is not None and connection.client is not None:
             raise ValueError(
