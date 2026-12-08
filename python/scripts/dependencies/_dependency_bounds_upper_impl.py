@@ -312,10 +312,6 @@ def _collect_development_pin_replacements(
                 pyproject_file,
             )
             continue
-        # Use the same uv index and cutoff rules as the direct development-pin updater.
-        latest_version = _select_latest_dev_version(catalog.get(parsed_requirement))
-        if latest_version is None:
-            continue
         current_exact_version = _exact_pin_version(parsed_requirement)
         if current_exact_version is None:
             continue
@@ -326,6 +322,18 @@ def _collect_development_pin_replacements(
                 pyproject_file,
             )
             continue
+        if dependency_name == OPENTELEMETRY_SDK and AZURE_MONITOR_OPENTELEMETRY in parsed_development_requirements:
+            logger.info(
+                "Skipping %s in %s because %s currently pins the SDK version.",
+                dependency_name,
+                pyproject_file,
+                AZURE_MONITOR_OPENTELEMETRY,
+            )
+            continue
+        # Use the same uv index and cutoff rules as the direct development-pin updater.
+        latest_version = _select_latest_dev_version(catalog.get(parsed_requirement))
+        if latest_version is None:
+            continue
         if latest_version < current_exact_version:
             logger.info(
                 "Skipping %s in %s because selected version %s is older than current pin %s.",
@@ -333,18 +341,6 @@ def _collect_development_pin_replacements(
                 pyproject_file,
                 latest_version,
                 current_exact_version,
-            )
-            continue
-        if (
-            dependency_name == OPENTELEMETRY_SDK
-            and AZURE_MONITOR_OPENTELEMETRY in parsed_development_requirements
-            and latest_version != current_exact_version
-        ):
-            logger.info(
-                "Skipping %s in %s because %s currently pins the SDK version.",
-                dependency_name,
-                pyproject_file,
-                AZURE_MONITOR_OPENTELEMETRY,
             )
             continue
 

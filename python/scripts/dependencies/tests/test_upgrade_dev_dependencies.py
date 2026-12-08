@@ -3,7 +3,7 @@
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from packaging.requirements import Requirement
@@ -45,7 +45,7 @@ def test_collect_tool_requirement_replacements_preserves_extras_and_markers(tmp_
     }
 
 
-def test_collect_development_pins_skips_coordinated_uv_upgrade(tmp_path: Path) -> None:
+def test_collect_development_pins_filters_before_resolving(tmp_path: Path) -> None:
     pyproject_file = tmp_path / "pyproject.toml"
     pyproject_file.write_text(
         """
@@ -54,17 +54,25 @@ name = "test-project"
 version = "1.0.0"
 
 [dependency-groups]
-dev = ["uv==0.12.23", "poethepoet==0.48.0"]
+dev = [
+    "mcp>=1.0",
+    "uv==0.12.23",
+    "opentelemetry-sdk==1.32.0",
+    "azure-monitor-opentelemetry==1.6.0",
+    "poethepoet==0.48.0",
+]
 """
     )
-    catalog = _VersionCatalog({
-        "poethepoet": ["0.48.0", "0.49.0"],
-        "uv": ["0.12.23", "0.12.24"],
-    })
+    catalog = Mock()
+    catalog.get.return_value = [Version("0.48.0"), Version("0.49.0")]
 
     replacements = _collect_development_pin_replacements(pyproject_file, catalog=catalog)
 
     assert replacements == {"poethepoet==0.48.0": "poethepoet==0.49.0"}
+    assert catalog.get.call_args_list == [
+        call(Requirement("azure-monitor-opentelemetry==1.6.0")),
+        call(Requirement("poethepoet==0.48.0")),
+    ]
 
 
 def test_apply_tool_requirement_replacements_preserves_includes_and_comments(tmp_path: Path) -> None:
