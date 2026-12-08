@@ -113,6 +113,8 @@ _MODEL_OUTPUT_KIND_KEY = "model_output_kind"
 _MODEL_OUTPUT_REFUSAL = "refusal"
 _NATIVE_APPROVAL_ID_KEY = "agent_framework_approval_id"
 _NATIVE_APPROVAL_SESSION_KEY = "agent_framework_approval_session_id"
+# Server-only mcp_call item metadata: native approval ID behind the issued ``approval_request_id``.
+_NATIVE_MCP_APPROVAL_ID_KEY = "agent_framework_mcp_approval_id"
 _NATIVE_APPROVAL_CORRELATION_PREFIX = "agent-framework-approval-v1:"
 _NATIVE_APPROVAL_OCCURRENCE_KEY = "_foundry_approval_occurrence"
 # Private session state: caller-facing approval wire ID -> issued native request and occurrence.
@@ -1202,7 +1204,7 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
                 name=content.tool_name or "",
                 item_id=content.call_id,
             )
-            self._mcp_approval_request_id = self._outbound_mcp_approval_id(content)
+            self._begin_mcp_approval_identity(mcp_call, content)
             yield self._with_mcp_approval_identity(mcp_call, mcp_call.emit_added())
             async for event in mcp_call.arguments(_json_safe_to_str(content.arguments)):
                 yield event
@@ -1637,17 +1639,24 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
         )
         self._active_type = "mcp_server_tool_call"
         self._active_id = content.call_id or f"{content.server_name or 'default'}::{content.tool_name}"
-        self._mcp_approval_request_id = self._outbound_mcp_approval_id(content)
+        self._begin_mcp_approval_identity(self._mcp_builder, content)
         yield self._with_mcp_approval_identity(self._mcp_builder, self._mcp_builder.emit_added())
 
     def set_approval_wire_ids(self, approval_wire_ids: Mapping[str, str]) -> None:
         """Map native approval request IDs to the caller-facing approval item IDs that hosting issued."""
         self._approval_wire_ids = dict(approval_wire_ids)
 
-    def _outbound_mcp_approval_id(self, content: Content) -> str | None:
-        """Return the issued approval ID for a provider MCP call, only through its explicit approval reference."""
+    def _begin_mcp_approval_identity(self, builder: OutputItemMcpCallBuilder, content: Content) -> None:
+        """Select the issued approval ID for a provider MCP call, only through its explicit approval reference.
+
+        The native ID is kept in server-only item metadata so stored history can map the issued ID back
+        without relying on the bounded approval decision log.
+        """
         native_id = _mcp_approval_request_id(content)
-        return self._approval_wire_ids.get(native_id) if isinstance(native_id, str) and native_id else None
+        wire_id = self._approval_wire_ids.get(native_id) if native_id is not None else None
+        self._mcp_approval_request_id = wire_id
+        if native_id is not None and wire_id is not None:
+            builder.internal_metadata[_NATIVE_MCP_APPROVAL_ID_KEY] = native_id
 
     def _with_mcp_approval_identity(
         self, builder: OutputItemMcpCallBuilder, event: ResponseStreamEvent
@@ -1895,6 +1904,7 @@ def _items_to_messages(  # pyright: ignore[reportUnusedFunction]
     session: AgentSession | None = None,
     approval_ids: Mapping[str, str] | None = None,
     include_hosted_approval_requests: bool = False,
+    mcp_approval_ids: Mapping[str, str] | None = None,
 ) -> list[Message]:
     """Convert input items and restore native context for current approval decisions.
 
@@ -1906,6 +1916,7 @@ def _items_to_messages(  # pyright: ignore[reportUnusedFunction]
         approval_ids: Transport-only mapping from stored wire IDs to native request IDs.
         include_hosted_approval_requests: Replay hosted requests when hosting owns the stateless
             model transcript. Agent-managed or service-side history supplies its own context.
+        mcp_approval_ids: Issued approval IDs mapped to the native approval IDs referenced by ``mcp_call`` items.
 
     Returns:
         Native request context followed by the supported input messages.
@@ -1923,7 +1934,9 @@ def _items_to_messages(  # pyright: ignore[reportUnusedFunction]
             # pairs; hosted snapshots belong only in the host-managed stateless transcript.
             messages.append(Message(role="assistant", contents=requests))
     for item in input_items:
-        messages.append(_item_to_message(item, session=session, approval_ids=approval_ids))
+        messages.append(
+            _item_to_message(item, session=session, approval_ids=approval_ids, mcp_approval_ids=mcp_approval_ids)
+        )
     return messages
 
 
@@ -2020,6 +2033,7 @@ def _item_to_message(
     *,
     session: AgentSession | None = None,
     approval_ids: Mapping[str, str] | None = None,
+    mcp_approval_ids: Mapping[str, str] | None = None,
     _item_type_name: Literal["Item", "OutputItem"] = "Item",
 ) -> Message:
     """Converts an Item to a Message.
@@ -2028,6 +2042,9 @@ def _item_to_message(
         item: The Item to convert.
         session: Native session holding the agent's authoritative pending requests.
         approval_ids: Transport-only mapping from stored wire IDs to native request IDs.
+        mcp_approval_ids: Issued approval IDs mapped to the native approval IDs that ``mcp_call`` items
+            reference, used when the item does not carry its native ID in server-only metadata. An
+            unmapped reference is dropped rather than forwarded as a native ID.
         _item_type_name: The item type name to include in unsupported-type errors.
 
     Returns:
@@ -2095,12 +2112,26 @@ def _item_to_message(
         return Message(role="assistant", contents=_reasoning_item_to_contents(item))
 
     if item["type"] == "mcp_call":
+        wire_approval_id = cast(Mapping[str, Any], item).get("approval_request_id")
+        native_approval_id: str | None = None
+        if isinstance(wire_approval_id, str) and wire_approval_id:
+            raw_metadata = cast(Mapping[str, Any], item).get("internal_metadata")
+            stored_native_id = (
+                cast(Mapping[str, Any], raw_metadata).get(_NATIVE_MCP_APPROVAL_ID_KEY)
+                if isinstance(raw_metadata, Mapping)
+                else None
+            )
+            if isinstance(stored_native_id, str) and stored_native_id:
+                native_approval_id = stored_native_id
+            elif mcp_approval_ids is not None:
+                native_approval_id = mcp_approval_ids.get(wire_approval_id)
         contents = [
             Content.from_mcp_server_tool_call(
                 item["id"],
                 item["name"],
                 server_name=item["server_label"],
                 arguments=item["arguments"],
+                additional_properties={"approval_request_id": native_approval_id} if native_approval_id else None,
             )
         ]
         if (output := item.get("output")) is not None:
@@ -2339,6 +2370,8 @@ def _item_to_message(
 
 def _output_items_to_messages(  # pyright: ignore[reportUnusedFunction]
     history: Sequence[OutputItem],
+    *,
+    mcp_approval_ids: Mapping[str, str] | None = None,
 ) -> list[Message]:
     """Converts a sequence of OutputItem objects to a list of Message objects.
 
@@ -2348,6 +2381,9 @@ def _output_items_to_messages(  # pyright: ignore[reportUnusedFunction]
     Args:
         history (Sequence[OutputItem]): The sequence of OutputItem objects to convert.
 
+    Keyword Args:
+        mcp_approval_ids: Issued approval IDs mapped to the native approval IDs referenced by ``mcp_call`` items.
+
     Returns:
         list[Message]: The list of Message objects.
     """
@@ -2355,7 +2391,7 @@ def _output_items_to_messages(  # pyright: ignore[reportUnusedFunction]
     for item in history:
         if item["type"] in ("mcp_approval_request", "mcp_approval_response"):
             continue
-        messages.append(_output_item_to_message(item))
+        messages.append(_output_item_to_message(item, mcp_approval_ids=mcp_approval_ids))
     return messages
 
 
@@ -2449,12 +2485,18 @@ def _native_approval_id(  # pyright: ignore[reportUnusedFunction]
     return request_id
 
 
-def _output_item_to_message(item: OutputItem, *, session: AgentSession | None = None) -> Message:
+def _output_item_to_message(
+    item: OutputItem,
+    *,
+    session: AgentSession | None = None,
+    mcp_approval_ids: Mapping[str, str] | None = None,
+) -> Message:
     """Converts an OutputItem to a Message.
 
     Args:
         item (OutputItem): The OutputItem to convert.
         session: Native session holding the agent's authoritative pending requests.
+        mcp_approval_ids: Issued approval IDs mapped to the native approval IDs referenced by ``mcp_call`` items.
 
     Returns:
         Message: The converted Message.
@@ -2489,6 +2531,7 @@ def _output_item_to_message(item: OutputItem, *, session: AgentSession | None = 
     return _item_to_message(
         cast(Item, item),
         session=session,
+        mcp_approval_ids=mcp_approval_ids,
         _item_type_name="OutputItem",
     )
 

@@ -231,6 +231,39 @@ class _Approvals(Executor):
         await ctx.yield_output(f"{request.id}:{response.approved}")
 
 
+class _McpApproval(Executor):
+    def __init__(self) -> None:
+        super().__init__("mcp_approval")
+
+    @handler
+    async def start(self, message: str, ctx: WorkflowContext[str, AgentResponse]) -> None:
+        call = Content.from_function_call(
+            "mcpr-provider-1",
+            "search",
+            arguments={"q": message},
+            hosted=True,
+            server_name="docs",
+            additional_properties={"server_label": "docs"},
+        )
+        await ctx.request_info(
+            Content.from_function_approval_request("mcpr-provider-1", call), Content, request_id="mcp-request"
+        )
+
+    @response_handler
+    async def decide(self, request: Content, response: Content, ctx: WorkflowContext[str, AgentResponse]) -> None:
+        if not response.approved:
+            await ctx.yield_output("denied")
+            return
+        call = Content.from_mcp_server_tool_call(
+            "mcp-call-1",
+            "search",
+            server_name="docs",
+            arguments={"q": "x"},
+            raw_representation={"approval_request_id": request.id},
+        )
+        await ctx.yield_output(AgentResponse(messages=[Message("assistant", [call])]))
+
+
 class _Progress(Executor):
     def __init__(self, started: asyncio.Event, release: asyncio.Event, stopped: asyncio.Event) -> None:
         super().__init__("progress")
@@ -1120,6 +1153,67 @@ async def test_approval_wire_ids_bind_only_to_exact_pending_checkpoint() -> None
     assert _texts(completed) == ["first:True", "second:False"]
     replay = await _post(server, full, previous_response_id=first["id"])
     assert replay["status"] == "failed"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_workflow_mcp_call_carries_issued_approval_request_id(stream: bool) -> None:
+    server = _server(lambda request: _build(_McpApproval()), parser=_parse_text)
+    first = await _post(server, "docs")
+    assert first["status"] == "completed", first
+    [approval] = [item for item in first["output"] if item["type"] == "mcp_approval_request"]
+    assert approval["id"] != "mcpr-provider-1"
+    reply = [{"type": "mcp_approval_response", "approval_request_id": approval["id"], "approve": True}]
+
+    response = await _post_raw(server, reply, previous_response_id=first["id"], stream=stream)
+
+    assert response.status_code == 200, response.text
+    if stream:
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        streamed = [
+            event["item"]
+            for event in events
+            if event["type"] in ("response.output_item.added", "response.output_item.done")
+            and event["item"]["type"] == "mcp_call"
+        ]
+        assert [item["approval_request_id"] for item in streamed] == [approval["id"], approval["id"]]
+        body = events[-1]["response"]
+    else:
+        body = response.json()
+    assert body["status"] == "completed", body
+    [mcp_call] = [item for item in body["output"] if item["type"] == "mcp_call"]
+    assert mcp_call["approval_request_id"] == approval["id"]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+        stored = (
+            await client.get(
+                f"/responses/{body['id']}",
+                params={"agent_session_id": "sandbox"},
+                headers={"x-agent-user-id": "user", "x-agent-foundry-call-id": "call"},
+            )
+        ).json()
+    [stored_call] = [item for item in stored["output"] if item["type"] == "mcp_call"]
+    assert stored_call["approval_request_id"] == approval["id"]
+    assert "internal_metadata" not in stored
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_workflow_denied_approval_is_not_linked_to_an_mcp_call(stream: bool) -> None:
+    server = _server(lambda request: _build(_McpApproval()), parser=_parse_text)
+    first = await _post(server, "docs")
+    [approval] = [item for item in first["output"] if item["type"] == "mcp_approval_request"]
+    reply = [{"type": "mcp_approval_response", "approval_request_id": approval["id"], "approve": False}]
+
+    response = await _post_raw(server, reply, previous_response_id=first["id"], stream=stream)
+
+    assert response.status_code == 200, response.text
+    if stream:
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert not any(event.get("item", {}).get("type") == "mcp_call" for event in events)
+        body = events[-1]["response"]
+    else:
+        body = response.json()
+    assert body["status"] == "completed", body
+    assert [item["type"] for item in body["output"]] == ["message"]
+    assert approval["id"] not in json.dumps(body["output"])
 
 
 async def test_partial_conversation_approval_batch_is_rejected_before_claiming_the_checkpoint() -> None:

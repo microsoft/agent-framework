@@ -2661,13 +2661,24 @@ class RawOpenAIChatClient(
             case "mcp_server_tool_call":
                 if not content.call_id:
                     return {}
-                return {
+                mcp_call: dict[str, Any] = {
                     "type": "mcp_call",
                     "id": content.call_id,
                     "server_label": content.server_name or "",
                     "name": content.tool_name or "",
                     "arguments": self._stringify_mcp_arguments(content.arguments),
                 }
+                approval_request_id = (content.additional_properties or {}).get("approval_request_id")
+                if not isinstance(approval_request_id, str):
+                    raw = content.raw_representation
+                    approval_request_id = (
+                        cast(Mapping[str, Any], raw).get("approval_request_id")
+                        if isinstance(raw, Mapping)
+                        else getattr(raw, "approval_request_id", None)
+                    )
+                if isinstance(approval_request_id, str) and approval_request_id:
+                    mcp_call["approval_request_id"] = approval_request_id
+                return mcp_call
             case "mcp_server_tool_result":
                 if not content.call_id:
                     return {}

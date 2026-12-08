@@ -11790,6 +11790,41 @@ def test_prepare_messages_for_openai_serializes_mcp_server_tool_call_as_mcp_call
     assert "output" not in item or item["output"] is None
 
 
+@pytest.mark.parametrize(
+    ("additional_properties", "raw_representation", "expected"),
+    [
+        ({"approval_request_id": "mcpr_native"}, None, "mcpr_native"),
+        (None, MagicMock(approval_request_id="mcpr_raw"), "mcpr_raw"),
+        (None, {"approval_request_id": "mcpr_raw_dict"}, "mcpr_raw_dict"),
+        (None, None, None),
+    ],
+)
+def test_prepare_messages_for_openai_serializes_mcp_call_approval_request_id(
+    additional_properties: dict[str, Any] | None, raw_representation: Any, expected: str | None
+) -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    messages = [
+        Message(
+            role="assistant",
+            contents=[
+                Content.from_mcp_server_tool_call(
+                    call_id="mcp_abc123",
+                    tool_name="search",
+                    server_name="api_specs",
+                    arguments='{"q": "cats"}',
+                    additional_properties=additional_properties,
+                    raw_representation=raw_representation,
+                )
+            ],
+        ),
+    ]
+
+    result = client._prepare_messages_for_openai(messages, request_uses_service_side_storage=False)
+
+    [item] = [item for item in result if isinstance(item, dict) and item.get("type") == "mcp_call"]
+    assert item.get("approval_request_id") == expected
+
+
 def test_prepare_messages_for_openai_coalesces_mcp_call_and_result_into_single_item() -> None:
     """An mcp_server_tool_call followed by an mcp_server_tool_result with the
     same call_id (in same or separate Messages) must produce ONE mcp_call
