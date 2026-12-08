@@ -1444,8 +1444,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         server, reads = self._server(list_skills=list_skills)
         async with Client(server, extensions=[Skills()]) as client:
-            source = MCPSkillsSource(client=client, mcp_skill_discovery_timeout=0.01)
-            with pytest.raises(TimeoutError, match="mcp_skill_discovery_timeout=0.01 seconds"):
+            source = MCPSkillsSource(client=client, mcp_skill_discovery_timeout=1)
+            with pytest.raises(TimeoutError, match="mcp_skill_discovery_timeout=1 seconds"):
                 await source.get_skills(_SOURCE_CTX)
 
         assert reads == []
@@ -1598,9 +1598,9 @@ class TestMCPSkillsSourceExtensionDiscovery:
         with pytest.raises(ValueError, match="max_discovery_items must be positive or None"):
             MCPSkillsSource(client=AsyncMock(), max_discovery_items=value)
 
-    @pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
-    def test_skill_discovery_timeout_must_be_finite_and_positive_or_none(self, value: float) -> None:
-        with pytest.raises(ValueError, match="mcp_skill_discovery_timeout must be finite and positive or None"):
+    @pytest.mark.parametrize("value", [0, -1, 0.5, float("nan"), float("inf"), True])
+    def test_skill_discovery_timeout_must_be_positive_integer_or_none(self, value: Any) -> None:
+        with pytest.raises(ValueError, match="mcp_skill_discovery_timeout must be a positive integer or None"):
             MCPSkillsSource(client=AsyncMock(), mcp_skill_discovery_timeout=value)
 
     def test_secure_proxy_forwards_skill_discovery_timeout(self) -> None:
@@ -1611,7 +1611,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
             MCPTool(name="skills")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         )
 
-        with pytest.raises(ValueError, match="mcp_skill_discovery_timeout must be finite and positive or None"):
+        with pytest.raises(ValueError, match="mcp_skill_discovery_timeout must be a positive integer or None"):
             proxy.skills_source(mcp_skill_discovery_timeout=0)
 
 

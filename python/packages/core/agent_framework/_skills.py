@@ -51,7 +51,6 @@ import inspect
 import io
 import json
 import logging
-import math
 import os
 import re
 import time
@@ -5112,7 +5111,7 @@ _DEFAULT_ARCHIVE_MAX_SIZE_BYTES: Final[int] = 1 * 1024 * 1024
 _DEFAULT_ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES: Final[int] = 1 * 1024 * 1024
 """Default maximum total uncompressed size, in bytes, of all files extracted from an archive skill."""
 
-_DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS: Final[float] = 10.0
+_DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS: Final[int] = 10
 """Default total time allowed for retrieving the MCP skills catalog."""
 
 _ARCHIVE_READ_BUFFER_SIZE: Final[int] = 81920
@@ -5715,7 +5714,7 @@ class MCPSkillsSource(SkillsSource):
         session_provider: Callable[[], Client | ClientSession] | None = None,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
         max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
-        mcp_skill_discovery_timeout: float | None = _DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS,
+        mcp_skill_discovery_timeout: int | None = _DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS,
         archive_resource_extensions: tuple[str, ...] | None = None,
         archive_resource_search_depth: int = DEFAULT_SEARCH_DEPTH,
         archive_max_file_count: int = _DEFAULT_ARCHIVE_MAX_FILE_COUNT,
@@ -5746,7 +5745,7 @@ class MCPSkillsSource(SkillsSource):
                 fetches every page before the limit applies, so it bounds what
                 is published, not network traffic. Entries beyond the limit are
                 dropped with a warning.
-            mcp_skill_discovery_timeout: Maximum time in seconds for the SDK to fetch
+            mcp_skill_discovery_timeout: Maximum time in whole seconds for the SDK to fetch
                 the complete ``skills/list`` catalog, including all pages. Defaults
                 to 10 seconds; ``None`` disables the timeout and should be used only
                 with trusted servers. This bounds elapsed time, not the size or
@@ -5771,14 +5770,16 @@ class MCPSkillsSource(SkillsSource):
         Raises:
             ValueError: If both or neither of *client* and *session_provider* are provided.
                 Also raised if *max_discovery_items* is non-positive or
-                *mcp_skill_discovery_timeout* is non-positive/non-finite (unless ``None``).
+                *mcp_skill_discovery_timeout* is not a positive integer or ``None``.
         """
         if max_discovery_items is not None and max_discovery_items <= 0:
             raise ValueError("max_discovery_items must be positive or None.")
         if mcp_skill_discovery_timeout is not None and (
-            not math.isfinite(mcp_skill_discovery_timeout) or mcp_skill_discovery_timeout <= 0
+            isinstance(mcp_skill_discovery_timeout, bool)
+            or not isinstance(mcp_skill_discovery_timeout, int)
+            or mcp_skill_discovery_timeout <= 0
         ):
-            raise ValueError("mcp_skill_discovery_timeout must be finite and positive or None.")
+            raise ValueError("mcp_skill_discovery_timeout must be a positive integer or None.")
 
         self._connection_provider = _resolve_mcp_connection_provider(client, session_provider)
         self._result_adapter_factory = _result_adapter_factory
