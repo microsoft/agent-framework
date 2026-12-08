@@ -173,7 +173,7 @@ internal static class FreehandShell
         {
             string? found = pathEnv
                 .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Select(segment => Path.Combine(segment, binaryName))
+                .Select(segment => Path.Join(segment, binaryName))
                 .FirstOrDefault(File.Exists);
             if (found is not null)
             {

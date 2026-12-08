@@ -219,7 +219,7 @@ internal static class FreehandAgentFactory
         DockerShellExecutor shell = FreehandShell.CreateDockerExecutor(workspace, fixedTimeout: null);
         await shell.InitializeAsync(cancellationToken).ConfigureAwait(false);
 
-        FileChatHistoryProvider historyProvider = new(Path.Combine(workspace, TranscriptFileName));
+        FileChatHistoryProvider historyProvider = new(Path.Join(workspace, TranscriptFileName));
         UsageMeterChatClient meter = new(leafClient, pricing, budgetUsd, contextLimitTokens);
         AIFunction bashTool = FreehandShell.CreateFreehandBashTool(shell, meter, verboseConsole);
 
@@ -279,9 +279,9 @@ internal static class FreehandAgentFactory
                 maxOutputTokens: ReservedOutputTokens));
 
         // Isolate FileMemoryStore and empty skills dir in temp directories outside /workspace so they never pollute task output.
-        string auxDir = Path.Combine(Path.GetTempPath(), $"fh-harness-aux-{Guid.NewGuid():N}");
-        string memoryDir = Path.Combine(auxDir, "memory");
-        string skillsDir = Path.Combine(auxDir, "skills");
+        string auxDir = Path.Join(Path.GetTempPath(), $"fh-harness-aux-{Guid.NewGuid():N}");
+        string memoryDir = Path.Join(auxDir, "memory");
+        string skillsDir = Path.Join(auxDir, "skills");
         Directory.CreateDirectory(memoryDir);
         Directory.CreateDirectory(skillsDir);
 
@@ -293,7 +293,8 @@ internal static class FreehandAgentFactory
             // Start AgentModeProvider in autonomous "execute" mode so headless runs do not pause waiting for user approval.
             AgentModeProviderOptions = new AgentModeProviderOptions { DefaultMode = "execute" },
             FileMemoryStore = new FileSystemAgentFileStore(memoryDir),
-            FileAccessStore = new FileSystemAgentFileStore(workspace),
+            // Use BoundedWorkspaceFileStore so auto-approved file_access_* reads reject symlinks, FIFOs, and oversized files.
+            FileAccessStore = new BoundedWorkspaceFileStore(workspace),
             AgentSkillsSource = new AgentFileSkillsSource(skillsDir),
             ToolApprovalAgentOptions = new ToolApprovalAgentOptions
             {

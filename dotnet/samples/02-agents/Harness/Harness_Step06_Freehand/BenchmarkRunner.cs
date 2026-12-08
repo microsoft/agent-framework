@@ -56,13 +56,14 @@ internal static class BenchmarkRunner
     ];
 
     /// <summary>
-    /// Verifies offline (without any LLM calls) that every generated scenario starts failing AND passes
-    /// 100% inside the Linux .NET 11 Docker container when its reference solution is applied.
+    /// Verifies offline (without any LLM calls) both deterministic <see cref="FileChatHistoryProvider"/>
+    /// edit/recovery behavior AND that all four scenarios start failing and pass 100% with reference solutions.
     /// </summary>
     public static async Task<int> VerifyScenariosAsync(CancellationToken cancellationToken = default)
     {
+        int failures = await HistoryRecoverySelfTests.RunAllAsync(cancellationToken).ConfigureAwait(false);
+
         Console.WriteLine("Verifying all 4 native C# (.NET 11) scenarios (initial FAIL + reference PASS)...");
-        int failures = 0;
 
         foreach (IBenchmarkScenario scenario in AllScenarios)
         {

@@ -309,10 +309,11 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
         Directory.CreateDirectory(verifyDir);
         try
         {
-            // Restore trusted project definitions, tests, and data; copy only allowlisted .cs source files from the agent.
+            // Restore trusted project definitions, inputs, and a JSON driver; omit expected_report.json so
+            // submitted code cannot read or spoof expected outputs, and assert everything on the host.
             WriteTrustedLibraryProject(verifyDir);
-            WriteTestProjectFiles(verifyDir);
-            WriteSyntheticData(verifyDir);
+            WriteTestFixturesOnly(verifyDir);
+            string expectedReportJson = WriteSyntheticInputsAndComputeExpectedJson(verifyDir, writeExpectedFile: false);
             ScenarioHelpers.CopyCSharpSourcesOnly(Path.Join(agentWorkspace, "Ledger"), Path.Join(verifyDir, "Ledger"));
 
             if (!Directory.EnumerateFiles(Path.Join(verifyDir, "Ledger"), "*.cs", SearchOption.AllDirectories).Any())
@@ -320,17 +321,171 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
                 return new VerificationResult(false, "FAIL (no C# files found under Ledger/)", string.Empty);
             }
 
-            return await ScenarioHelpers.RunDotNetVerifierInDockerAsync(
+            WriteVerifyDriver(verifyDir);
+
+            var (ranCleanly, payloadJson, diag) = await ScenarioHelpers.RunDotNetJsonDriverInDockerAsync(
                 verifyDir,
-                "Ledger.Tests",
-                "ALL 10 TESTS PASSED",
+                "Ledger.VerifyDriver",
+                "__BEGIN_LEDGER_VERIFY__",
+                "__END_LEDGER_VERIFY__",
                 timeoutSeconds: 120,
                 cancellationToken).ConfigureAwait(false);
+
+            if (!ranCleanly || payloadJson is null)
+            {
+                return new VerificationResult(false, "FAIL (ledger verifier driver failed)", diag);
+            }
+
+            return EvaluateLedgerDriverOutput(payloadJson, expectedReportJson);
         }
         finally
         {
             ScenarioHelpers.TryDeleteDirectory(verifyDir);
         }
+    }
+
+    private static void WriteVerifyDriver(string verifyDir)
+    {
+        ScenarioHelpers.WriteText(verifyDir, "Ledger.VerifyDriver/Ledger.VerifyDriver.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <OutputType>Exe</OutputType>
+                <TargetFramework>net11.0</TargetFramework>
+                <ImplicitUsings>enable</ImplicitUsings>
+                <Nullable>enable</Nullable>
+                <UseSharedCompilation>false</UseSharedCompilation>
+              </PropertyGroup>
+              <ItemGroup>
+                <ProjectReference Include="..\Ledger\Ledger.csproj" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        ScenarioHelpers.WriteText(verifyDir, "Ledger.VerifyDriver/Program.cs", """
+            using System.Text.Json;
+            using Ledger;
+
+            string testsDir = Path.GetFullPath("Ledger.Tests");
+            string dataDir = Path.GetFullPath("data");
+            var smallTxs = Parsing.LoadTransactions(Path.Combine(testsDir, "small.csv"));
+            var smallRates = Rates.LoadRates(Path.Combine(testsDir, "rates.csv"));
+
+            var payload = new
+            {
+                ParseDate = Parsing.ParseDate("2025-03-31").ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+                ParseAmount = Parsing.ParseAmount("-12.50"),
+                SmallIds = smallTxs.Select(t => t.Id).ToArray(),
+                NormalizedAlias = Categories.NormalizeCategory("flights"),
+                UsdToEur = Money.ToEur(100.00m, 0.92m),
+                HalfUp = Money.ToEur(0.50m, 1.17m),
+                JanRate = Rates.RateFor(smallRates, new DateOnly(2025, 1, 15), "USD"),
+                SmallMonthly = Reports.MonthlyTotals(smallTxs, smallRates),
+                SmallTop2 = Reports.TopCategories(smallTxs, smallRates, n: 2),
+                FullReport = Reports.BuildReport(dataDir),
+            };
+
+            Console.WriteLine("__BEGIN_LEDGER_VERIFY__");
+            Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = false }));
+            Console.WriteLine("__END_LEDGER_VERIFY__");
+            """);
+    }
+
+    private static VerificationResult EvaluateLedgerDriverOutput(string payloadJson, string expectedReportJson)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(payloadJson);
+            JsonElement root = doc.RootElement;
+            List<string> errors = [];
+
+            if (!string.Equals(root.GetProperty("ParseDate").GetString(), "2025-03-31", StringComparison.Ordinal))
+            {
+                errors.Add("ParseDate_Iso mismatch");
+            }
+
+            if (root.GetProperty("ParseAmount").GetDecimal() != -12.50m)
+            {
+                errors.Add("ParseAmount_Refund mismatch");
+            }
+
+            string ids = string.Join(',', root.GetProperty("SmallIds").EnumerateArray().Select(e => e.GetString()));
+            if (!string.Equals(ids, "t1,t2,t3,t4,t5", StringComparison.Ordinal))
+            {
+                errors.Add($"LoadTransactions_DuplicatesSkipped mismatch: {ids}");
+            }
+
+            if (!string.Equals(root.GetProperty("NormalizedAlias").GetString(), "travel", StringComparison.Ordinal))
+            {
+                errors.Add("NormalizeCategory_Alias mismatch");
+            }
+
+            if (root.GetProperty("UsdToEur").GetDecimal() != 92.00m)
+            {
+                errors.Add("ToEur_UsdToEur mismatch");
+            }
+
+            if (root.GetProperty("HalfUp").GetDecimal() != 0.59m)
+            {
+                errors.Add("ToEur_RoundsHalfUp mismatch");
+            }
+
+            if (root.GetProperty("JanRate").GetDecimal() != 0.92m)
+            {
+                errors.Add("RateFor_JanuaryRate mismatch");
+            }
+
+            JsonElement smallMonthly = root.GetProperty("SmallMonthly");
+            if (!smallMonthly.TryGetProperty("2025-01", out var m1) || m1.GetDecimal() != 102.00m
+                || !smallMonthly.TryGetProperty("2025-02", out var m2) || m2.GetDecimal() != -4.41m
+                || !smallMonthly.TryGetProperty("2025-03", out var m3) || m3.GetDecimal() != 1040.00m
+                || smallMonthly.EnumerateObject().Count() != 3)
+            {
+                errors.Add($"MonthlyTotals_Small mismatch: {smallMonthly.GetRawText()}");
+            }
+
+            string top2 = string.Join(',', root.GetProperty("SmallTop2").EnumerateArray().Select(e => e.GetString()));
+            if (!string.Equals(top2, "software,travel", StringComparison.Ordinal))
+            {
+                errors.Add($"TopCategories_Small mismatch: {top2}");
+            }
+
+            string actualReportJson = JsonSerializer.Serialize(root.GetProperty("FullReport"), s_jsonIndented).Trim();
+            if (!string.Equals(expectedReportJson.Trim(), actualReportJson, StringComparison.Ordinal))
+            {
+                errors.Add("FullYearReport_Integration mismatch against host ground truth.");
+            }
+
+            return errors.Count == 0
+                ? new VerificationResult(true, "PASS (ALL 10 CHECKS VERIFIED ON HOST)", string.Empty)
+                : new VerificationResult(false, $"FAIL ({errors.Count} host assertion(s) failed)", string.Join('\n', errors));
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            return new VerificationResult(false, $"FAIL (invalid verifier JSON: {ex.Message})", payloadJson.Length > 500 ? payloadJson[..500] : payloadJson);
+        }
+    }
+
+    private static void WriteTestFixturesOnly(string workspace)
+    {
+        ScenarioHelpers.WriteText(workspace, "Ledger.Tests/small.csv", """
+            id,date,amount,currency,category
+            t1,2025-01-15,10.00,EUR,groceries
+            t2,2025-01-20,100.00,USD,travel
+            t3,2025-02-03,-5.00,EUR,food
+            t4,2025-02-28,0.50,GBP,dining
+            t2,2025-01-20,100.00,USD,travel
+            t5,2025-03-01,1040.00,EUR,saas
+            """);
+
+        ScenarioHelpers.WriteText(workspace, "Ledger.Tests/rates.csv", """
+            month,currency,rate
+            2025-01,USD,0.92
+            2025-01,GBP,1.17
+            2025-02,USD,0.92
+            2025-02,GBP,1.17
+            2025-03,USD,0.92
+            2025-03,GBP,1.17
+            """);
     }
 
     private static void WriteTrustedLibraryProject(string workspace)
@@ -822,7 +977,10 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             """);
     }
 
-    private static void WriteSyntheticData(string workspace)
+    private static void WriteSyntheticData(string workspace) =>
+        _ = WriteSyntheticInputsAndComputeExpectedJson(workspace, writeExpectedFile: true);
+
+    private static string WriteSyntheticInputsAndComputeExpectedJson(string workspace, bool writeExpectedFile)
     {
         Random rng = new(2612);
         List<(string Month, string Currency, decimal Rate)> rates = GenerateRates(rng);
@@ -873,10 +1031,16 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
                 .AppendLine(r.Rate.ToString("0.0000", CultureInfo.InvariantCulture));
         }
 
+        string expectedJson = JsonSerializer.Serialize(report, s_jsonIndented);
         ScenarioHelpers.WriteText(workspace, "data/transactions.csv", txCsv.ToString());
         ScenarioHelpers.WriteText(workspace, "data/rates.csv", rateCsv.ToString());
         ScenarioHelpers.WriteText(workspace, "data/budgets.json", JsonSerializer.Serialize(budgets, s_jsonIndented));
-        ScenarioHelpers.WriteText(workspace, "data/expected_report.json", JsonSerializer.Serialize(report, s_jsonIndented));
+        if (writeExpectedFile)
+        {
+            ScenarioHelpers.WriteText(workspace, "data/expected_report.json", expectedJson);
+        }
+
+        return expectedJson;
     }
 
     private static List<(string Month, string Currency, decimal Rate)> GenerateRates(Random rng)

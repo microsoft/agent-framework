@@ -261,20 +261,31 @@ internal static partial class ScenarioHelpers
                 throw new InvalidOperationException($"Source tree exceeded maximum copied file limit ({MaxCopiedFiles}).");
             }
 
-            string destFile = Path.Combine(destDir, Path.GetFileName(file));
+            string fileName = Path.GetFileName(file);
+            if (string.IsNullOrEmpty(fileName) || Path.IsPathRooted(fileName))
+            {
+                throw new InvalidOperationException($"Invalid source file name '{fileName}'.");
+            }
+
+            string destFile = Path.Join(destDir, fileName);
             CopyBoundedRegularFile(file, destFile, ref copiedBytes);
         }
 
         foreach (string dir in Directory.GetDirectories(sourceDir))
         {
             string name = Path.GetFileName(dir);
+            if (string.IsNullOrEmpty(name) || Path.IsPathRooted(name))
+            {
+                throw new InvalidOperationException($"Invalid subdirectory name '{name}'.");
+            }
+
             if (string.Equals(name, "bin", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(name, "obj", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            CopyCSharpSourcesCore(dir, Path.Combine(destDir, name), ref copiedFiles, ref copiedBytes);
+            CopyCSharpSourcesCore(dir, Path.Join(destDir, name), ref copiedFiles, ref copiedBytes);
         }
     }
 
@@ -383,13 +394,15 @@ internal static partial class ScenarioHelpers
     }
 
     /// <summary>
-    /// Runs a verification build and test binary inside a fresh offline .NET 11 Docker container with
-    /// <c>/workspace</c> mounted read-only and build artifacts isolated under <c>/tmp/artifacts</c>.
+    /// Runs a verification driver inside a fresh offline .NET 11 Docker container with <c>/workspace</c> mounted
+    /// read-only and returns the raw JSON payload emitted between <paramref name="beginMarker"/> and
+    /// <paramref name="endMarker"/> so all assertions execute on the trusted host process.
     /// </summary>
-    public static async Task<VerificationResult> RunDotNetVerifierInDockerAsync(
+    public static async Task<(bool RanCleanly, string? JsonPayload, string Diagnostic)> RunDotNetJsonDriverInDockerAsync(
         string cleanVerifyWorkspace,
-        string testProjectName,
-        string expectedMarker,
+        string driverProjectName,
+        string beginMarker,
+        string endMarker,
         int timeoutSeconds,
         CancellationToken cancellationToken)
     {
@@ -407,8 +420,8 @@ internal static partial class ScenarioHelpers
             """);
 
         string command =
-            $"dotnet build --tl:off --disable-build-servers /workspace/{testProjectName}/{testProjectName}.csproj && " +
-            $"dotnet /tmp/artifacts/bin/{testProjectName}/debug/{testProjectName}.dll";
+            $"dotnet build --tl:off --disable-build-servers /workspace/{driverProjectName}/{driverProjectName}.csproj && " +
+            $"dotnet /tmp/artifacts/bin/{driverProjectName}/debug/{driverProjectName}.dll";
 
         await using var shell = FreehandShell.CreateDockerExecutor(
             cleanVerifyWorkspace,
@@ -417,16 +430,27 @@ internal static partial class ScenarioHelpers
         await shell.InitializeAsync(cancellationToken).ConfigureAwait(false);
         var result = await shell.RunAsync(command, cancellationToken).ConfigureAwait(false);
         string combined = result.FormatForModel();
-        bool passed = !result.TimedOut
-            && result.ExitCode == 0
-            && result.Stdout.Contains(expectedMarker, StringComparison.Ordinal);
-        string summary = passed
-            ? $"PASS ({expectedMarker})"
-            : result.TimedOut
-                ? $"FAIL (verifier timed out after {timeoutSeconds}s)"
-                : $"FAIL (exit code {result.ExitCode})";
-        string details = combined.Length > 2000 ? combined[..2000] + "..." : combined;
-        return new VerificationResult(passed, summary, details);
+        string truncated = combined.Length > 2000 ? combined[..2000] + "..." : combined;
+
+        if (result.TimedOut)
+        {
+            return (false, null, $"verifier timed out after {timeoutSeconds}s\n{truncated}");
+        }
+
+        if (result.ExitCode != 0)
+        {
+            return (false, null, $"exit code {result.ExitCode}\n{truncated}");
+        }
+
+        int start = result.Stdout.IndexOf(beginMarker, StringComparison.Ordinal);
+        int end = start >= 0 ? result.Stdout.IndexOf(endMarker, start + beginMarker.Length, StringComparison.Ordinal) : -1;
+        if (start < 0 || end < 0)
+        {
+            return (false, null, $"driver output missing result payload\n{truncated}");
+        }
+
+        string json = result.Stdout[(start + beginMarker.Length)..end].Trim();
+        return (true, json, truncated);
     }
 
     private static int GetPosixOpenNoFollowNonBlockFlags()
@@ -437,9 +461,10 @@ internal static partial class ScenarioHelpers
             return 0x0004 | 0x0100;
         }
 
-        // Linux: O_RDONLY (0) | O_NONBLOCK (0x0800) | O_NOFOLLOW (0x10000 on Arm64, 0x20000 on x64).
-        int noFollow = RuntimeInformation.OSArchitecture is Architecture.Arm64 or Architecture.Arm
-            ? 0x10000
+        // Linux: O_RDONLY (0) | O_NONBLOCK (0x0800) | O_NOFOLLOW (0x8000 on Arm/Arm64, 0x20000 on x64).
+        // Use ProcessArchitecture because these flags are passed to the current process's libc.
+        int noFollow = RuntimeInformation.ProcessArchitecture is Architecture.Arm64 or Architecture.Arm
+            ? 0x8000
             : 0x20000;
         return 0x0800 | noFollow;
     }

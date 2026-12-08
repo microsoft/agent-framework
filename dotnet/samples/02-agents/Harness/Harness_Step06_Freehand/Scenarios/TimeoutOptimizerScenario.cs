@@ -1,5 +1,9 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.Json;
+
 namespace Harness_Step06_Freehand.Scenarios;
 
 /// <summary>
@@ -106,9 +110,9 @@ internal sealed class TimeoutOptimizerScenario : IBenchmarkScenario
         Directory.CreateDirectory(verifyDir);
         try
         {
-            // Restore trusted project definitions and tests; copy only allowlisted .cs source files from the agent.
+            // Restore trusted project definition and emit computed outputs on a fresh verification-only seed
+            // so submitted code cannot spoof hardcoded markers or answers; assert everything on the host.
             WriteTrustedLibraryProject(verifyDir);
-            WriteOptimizerTests(verifyDir);
             ScenarioHelpers.CopyCSharpSourcesOnly(Path.Join(agentWorkspace, "Optimizer"), Path.Join(verifyDir, "Optimizer"));
 
             if (!Directory.EnumerateFiles(Path.Join(verifyDir, "Optimizer"), "*.cs", SearchOption.AllDirectories).Any())
@@ -116,17 +120,239 @@ internal sealed class TimeoutOptimizerScenario : IBenchmarkScenario
                 return new VerificationResult(false, "FAIL (no C# files found under Optimizer/)", string.Empty);
             }
 
-            return await ScenarioHelpers.RunDotNetVerifierInDockerAsync(
+            int baseSeed = RandomNumberGenerator.GetInt32(10_000, 900_000);
+            WriteVerifyDriver(verifyDir, baseSeed);
+
+            var (ranCleanly, payloadJson, diag) = await ScenarioHelpers.RunDotNetJsonDriverInDockerAsync(
                 verifyDir,
-                "Optimizer.Tests",
-                "ALL 5 TESTS PASSED",
+                "Optimizer.VerifyDriver",
+                "__BEGIN_OPT_VERIFY__",
+                "__END_OPT_VERIFY__",
                 timeoutSeconds: 120,
                 cancellationToken).ConfigureAwait(false);
+
+            if (!ranCleanly || payloadJson is null)
+            {
+                return new VerificationResult(false, "FAIL (optimizer verifier driver failed)", diag);
+            }
+
+            return EvaluateOptimizerDriverOutput(payloadJson, baseSeed);
         }
         finally
         {
             ScenarioHelpers.TryDeleteDirectory(verifyDir);
         }
+    }
+
+    private static void WriteVerifyDriver(string verifyDir, int baseSeed)
+    {
+        ScenarioHelpers.WriteText(verifyDir, "Optimizer.VerifyDriver/Optimizer.VerifyDriver.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <OutputType>Exe</OutputType>
+                <TargetFramework>net11.0</TargetFramework>
+                <ImplicitUsings>enable</ImplicitUsings>
+                <Nullable>enable</Nullable>
+                <UseSharedCompilation>false</UseSharedCompilation>
+              </PropertyGroup>
+              <ItemGroup>
+                <ProjectReference Include="..\Optimizer\Optimizer.csproj" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        string seedLiteral = baseSeed.ToString(CultureInfo.InvariantCulture);
+        ScenarioHelpers.WriteText(verifyDir, "Optimizer.VerifyDriver/Program.cs", $$"""
+            using System.Text.Json;
+            using Optimizer;
+
+            double[] alphas = [0.05, 0.15, 0.30, 0.50, 0.70, 0.90];
+            int[] windows = [2, 4, 6, 8, 12];
+            int baseSeed = {{seedLiteral}};
+
+            double std = Calibrator.SampleStdDev([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]);
+            double[] forecasts = Calibrator.ForecastSeries([10.0, 20.0, 30.0, 40.0, 50.0], alpha: 0.5, warmupWindow: 2);
+            CalibrationResult tieBest = Calibrator.SelectBestConfig(Enumerable.Repeat(42.0, 20).ToArray(), [0.8, 0.2, 0.5], [5, 2, 4]);
+            CalibrationResult sineBest = Calibrator.SelectBestConfig(BuildSeries(baseSeed, 400), [0.1, 0.3, 0.6, 0.9], [3, 5, 10]);
+
+            double sumRmse = 0.0;
+            double sumStd = 0.0;
+            for (int fold = 1; fold <= 4; fold++)
+            {
+                CalibrationResult r = Calibrator.SelectBestConfig(BuildSeries(baseSeed + fold, 4_000), alphas, windows);
+                sumRmse += r.Rmse;
+                sumStd += r.ResidualStdDev;
+            }
+
+            var payload = new
+            {
+                SampleStdDev = std,
+                Forecasts = forecasts,
+                TieAlpha = tieBest.Alpha,
+                TieWindow = tieBest.Window,
+                SineAlpha = sineBest.Alpha,
+                SineWindow = sineBest.Window,
+                SineRmse = sineBest.Rmse,
+                MeanFoldRmse = sumRmse / 4.0,
+                MeanFoldStd = sumStd / 4.0,
+            };
+
+            Console.WriteLine("__BEGIN_OPT_VERIFY__");
+            Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions { NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals }));
+            Console.WriteLine("__END_OPT_VERIFY__");
+
+            static double[] BuildSeries(int seed, int length)
+            {
+                Random rng = new(seed);
+                double[] values = new double[length];
+                double level = 100.0;
+                for (int i = 0; i < length; i++)
+                {
+                    level += Math.Sin(i * 0.07) * 1.5 + (rng.NextDouble() - 0.5) * 0.8;
+                    values[i] = level;
+                }
+
+                return values;
+            }
+            """);
+    }
+
+    private static VerificationResult EvaluateOptimizerDriverOutput(string payloadJson, int baseSeed)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(payloadJson);
+            JsonElement root = doc.RootElement;
+            List<string> errors = [];
+
+            static bool TryReadFiniteDouble(JsonElement el, out double value)
+            {
+                if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out value) && double.IsFinite(value))
+                {
+                    return true;
+                }
+
+                value = double.NaN;
+                return false;
+            }
+
+            void CheckClose(string name, double expected, JsonElement actualEl, double tol = 1e-9)
+            {
+                if (!TryReadFiniteDouble(actualEl, out double actual) || Math.Abs(expected - actual) > tol)
+                {
+                    errors.Add($"{name}: expected {expected:G12}, got {actualEl.GetRawText()}");
+                }
+            }
+
+            CheckClose("SampleStdDev", Math.Sqrt(32.0 / 7.0), root.GetProperty("SampleStdDev"));
+
+            JsonElement forecasts = root.GetProperty("Forecasts");
+            if (forecasts.GetArrayLength() != 3)
+            {
+                errors.Add($"Forecasts length expected 3, got {forecasts.GetArrayLength()}");
+            }
+            else
+            {
+                CheckClose("Forecasts[0]", 15.0, forecasts[0]);
+                CheckClose("Forecasts[1]", 22.5, forecasts[1]);
+                CheckClose("Forecasts[2]", 31.25, forecasts[2]);
+            }
+
+            CheckClose("TieAlpha", 0.2, root.GetProperty("TieAlpha"));
+            if (root.GetProperty("TieWindow").GetInt32() != 2)
+            {
+                errors.Add($"TieWindow expected 2, got {root.GetProperty("TieWindow").GetInt32()}");
+            }
+
+            var expectedSine = HostReferenceBest(HostBuildSeries(baseSeed, 400), [0.1, 0.3, 0.6, 0.9], [3, 5, 10]);
+            CheckClose("SineAlpha", expectedSine.Alpha, root.GetProperty("SineAlpha"));
+            if (root.GetProperty("SineWindow").GetInt32() != expectedSine.Window)
+            {
+                errors.Add($"SineWindow expected {expectedSine.Window}, got {root.GetProperty("SineWindow").GetInt32()}");
+            }
+
+            CheckClose("SineRmse", expectedSine.Rmse, root.GetProperty("SineRmse"), tol: 1e-6);
+
+            double[] alphas = [0.05, 0.15, 0.30, 0.50, 0.70, 0.90];
+            int[] windows = [2, 4, 6, 8, 12];
+            double expRmse = 0.0;
+            double expStd = 0.0;
+            for (int fold = 1; fold <= 4; fold++)
+            {
+                var r = HostReferenceBest(HostBuildSeries(baseSeed + fold, 4_000), alphas, windows);
+                expRmse += r.Rmse;
+                expStd += r.Std;
+            }
+
+            CheckClose("MeanFoldRmse", expRmse / 4.0, root.GetProperty("MeanFoldRmse"), tol: 1e-6);
+            CheckClose("MeanFoldStd", expStd / 4.0, root.GetProperty("MeanFoldStd"), tol: 1e-6);
+
+            return errors.Count == 0
+                ? new VerificationResult(true, "PASS (ALL 5 CHECKS VERIFIED ON HOST)", string.Empty)
+                : new VerificationResult(false, $"FAIL ({errors.Count} host assertion(s) failed)", string.Join('\n', errors));
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            return new VerificationResult(false, $"FAIL (invalid verifier JSON: {ex.Message})", payloadJson.Length > 500 ? payloadJson[..500] : payloadJson);
+        }
+    }
+
+    private static double[] HostBuildSeries(int seed, int length)
+    {
+        Random rng = new(seed);
+        double[] values = new double[length];
+        double level = 100.0;
+        for (int i = 0; i < length; i++)
+        {
+            level += Math.Sin(i * 0.07) * 1.5 + (rng.NextDouble() - 0.5) * 0.8;
+            values[i] = level;
+        }
+
+        return values;
+    }
+
+    private static (double Alpha, int Window, double Rmse, double Std) HostReferenceBest(double[] series, double[] alphas, int[] windows)
+    {
+        double bestRmse = double.MaxValue;
+        double bestStd = 0.0;
+        double bestAlpha = double.MaxValue;
+        int bestWindow = int.MaxValue;
+        foreach (double alpha in alphas)
+        {
+            foreach (int window in windows)
+            {
+                double level = 0.0;
+                for (int i = 0; i < window; i++) { level += series[i]; }
+                level /= window;
+                int count = series.Length - window;
+                double[] errs = new double[count];
+                double mse = 0.0;
+                for (int i = window; i < series.Length; i++)
+                {
+                    double err = series[i] - level;
+                    errs[i - window] = err;
+                    mse += err * err;
+                    level = alpha * series[i] + (1.0 - alpha) * level;
+                }
+
+                double rmse = Math.Sqrt(mse / count);
+                double mean = errs.Average();
+                double sq = 0.0;
+                foreach (double e in errs) { sq += (e - mean) * (e - mean); }
+                double std = Math.Sqrt(sq / (count - 1));
+                bool better = rmse < bestRmse - 1e-12
+                    || (Math.Abs(rmse - bestRmse) <= 1e-12 && (alpha < bestAlpha || (alpha == bestAlpha && window < bestWindow)));
+                if (better)
+                {
+                    bestRmse = rmse;
+                    bestStd = std;
+                    bestAlpha = alpha;
+                    bestWindow = window;
+                }
+            }
+        }
+
+        return (bestAlpha, bestWindow, bestRmse, bestStd);
     }
 
     private static void WriteTrustedLibraryProject(string workspace)

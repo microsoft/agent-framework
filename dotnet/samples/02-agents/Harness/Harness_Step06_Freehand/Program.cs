@@ -57,7 +57,7 @@ if (args.Any(a => string.Equals(a, "--benchmark", StringComparison.OrdinalIgnore
     int rounds = ParseIntArg(args, "--rounds", defaultValue: 1);
     int? contextWindowOverride = ParseOptionalIntArg(args, "--context-window");
     ReasoningEffort? effort = ParseEffortArg(args, "--effort");
-    string outDir = GetArgValue(args, "--out") ?? Path.Combine(Path.GetTempPath(), $"freehand-maf-bench-{DateTime.UtcNow:yyyyMMdd-HHmmss}");
+    string outDir = GetArgValue(args, "--out") ?? Path.Join(Path.GetTempPath(), $"freehand-maf-bench-{DateTime.UtcNow:yyyyMMdd-HHmmss}");
 
     await BenchmarkRunner.RunMatrixAsync(
         projectClient,
@@ -76,7 +76,7 @@ return await RunSingleFreehandDemoAsync(projectClient, defaultModel);
 static async Task<int> RunSingleFreehandDemoAsync(AIProjectClient projectClient, string modelDeployment)
 {
     LedgerRepairScenario scenario = new();
-    string workspace = Path.Combine(Path.GetTempPath(), $"freehand-csharp-{Guid.NewGuid():N}");
+    string workspace = Path.Join(Path.GetTempPath(), $"freehand-csharp-{Guid.NewGuid():N}");
     Directory.CreateDirectory(workspace);
 
     string taskPrompt = scenario.CreateWorkspace(workspace);
@@ -112,7 +112,7 @@ static async Task<int> RunSingleFreehandDemoAsync(AIProjectClient projectClient,
     }
 
     // The workspace is kept for inspection. Its files are model-written: do not run them on the host.
-    Console.WriteLine($"Final transcript: {Path.Combine(workspace, FreehandAgentFactory.TranscriptFileName)}");
+    Console.WriteLine($"Final transcript: {Path.Join(workspace, FreehandAgentFactory.TranscriptFileName)}");
     return verification.Passed ? 0 : 1;
 }
 

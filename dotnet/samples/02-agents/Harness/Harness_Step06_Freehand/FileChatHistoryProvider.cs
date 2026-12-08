@@ -249,7 +249,7 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
         }
 
         byte[] payload = s_utf8NoBom.GetBytes(sb.ToString());
-        string tempPath = Path.Combine(this._workspaceRoot, $".transcript.{Guid.NewGuid():N}.tmp");
+        string tempPath = Path.Join(this._workspaceRoot, $".transcript.{Guid.NewGuid():N}.tmp");
         try
         {
             await using (FileStream fs = new(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 4096, useAsync: true))

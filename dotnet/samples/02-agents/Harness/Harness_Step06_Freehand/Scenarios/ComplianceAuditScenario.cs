@@ -68,7 +68,7 @@ internal sealed class ComplianceAuditScenario : IBenchmarkScenario
     public Task<VerificationResult> VerifyAsync(string agentWorkspace, CancellationToken cancellationToken = default)
     {
         // Recompute deterministic ground truth in memory.
-        string temp = Path.Combine(Path.GetTempPath(), $"fh-verify-audit-{Guid.NewGuid():N}");
+        string temp = Path.Join(Path.GetTempPath(), $"fh-verify-audit-{Guid.NewGuid():N}");
         Directory.CreateDirectory(temp);
         List<ViolationRecord> expected;
         try

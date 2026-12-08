@@ -159,10 +159,10 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
         Directory.CreateDirectory(verifyDir);
         try
         {
-            // Restore trusted project definitions, tests, and logs; copy only allowlisted .cs source files from the agent.
+            // Restore trusted project definition and logs (omitting expected_sla.json/expected_meta.json)
+            // and run a JSON driver so all assertions execute on the host outside the submitted-code process.
             WriteTrustedLibraryProject(verifyDir);
-            WriteLogAnalyzerTests(verifyDir);
-            WriteSyntheticLogsAndExpected(verifyDir);
+            var (expectedSlaJson, expectedTotalTraces) = WriteSyntheticLogsAndComputeExpected(verifyDir, writeExpectedFiles: false);
             ScenarioHelpers.CopyCSharpSourcesOnly(Path.Join(agentWorkspace, "LogAnalyzer"), Path.Join(verifyDir, "LogAnalyzer"));
 
             if (!Directory.EnumerateFiles(Path.Join(verifyDir, "LogAnalyzer"), "*.cs", SearchOption.AllDirectories).Any())
@@ -170,16 +170,161 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
                 return new VerificationResult(false, "FAIL (no C# files found under LogAnalyzer/)", string.Empty);
             }
 
-            return await ScenarioHelpers.RunDotNetVerifierInDockerAsync(
+            WriteVerifyDriver(verifyDir);
+
+            var (ranCleanly, payloadJson, diag) = await ScenarioHelpers.RunDotNetJsonDriverInDockerAsync(
                 verifyDir,
-                "LogAnalyzer.Tests",
-                "ALL 8 TESTS PASSED",
+                "LogAnalyzer.VerifyDriver",
+                "__BEGIN_TRIAGE_VERIFY__",
+                "__END_TRIAGE_VERIFY__",
                 timeoutSeconds: 120,
                 cancellationToken).ConfigureAwait(false);
+
+            if (!ranCleanly || payloadJson is null)
+            {
+                return new VerificationResult(false, "FAIL (log analyzer verifier driver failed)", diag);
+            }
+
+            return EvaluateTriageDriverOutput(payloadJson, expectedSlaJson, expectedTotalTraces);
         }
         finally
         {
             ScenarioHelpers.TryDeleteDirectory(verifyDir);
+        }
+    }
+
+    private static void WriteVerifyDriver(string verifyDir)
+    {
+        ScenarioHelpers.WriteText(verifyDir, "LogAnalyzer.VerifyDriver/LogAnalyzer.VerifyDriver.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <OutputType>Exe</OutputType>
+                <TargetFramework>net11.0</TargetFramework>
+                <ImplicitUsings>enable</ImplicitUsings>
+                <Nullable>enable</Nullable>
+                <UseSharedCompilation>false</UseSharedCompilation>
+              </PropertyGroup>
+              <ItemGroup>
+                <ProjectReference Include="..\LogAnalyzer\LogAnalyzer.csproj" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        ScenarioHelpers.WriteText(verifyDir, "LogAnalyzer.VerifyDriver/Program.cs", """
+            using System.Globalization;
+            using System.Text.Json;
+            using LogAnalyzer;
+
+            string logsDir = Path.GetFullPath("logs");
+            bool tzOk = LogParser.TryParseLine("2026-05-01T01:30:00+02:00 service=gateway trace_id=tr-1 status=200 duration_ms=40 path=/api user=u1", out LogSpan? tzSpan);
+            bool upperOk = LogParser.TryParseLine("2026-05-01T10:00:00Z service=worker TRACE_ID=tr-2 status=502 duration_ms=120 path=/job user=u2", out LogSpan? upperSpan);
+            bool stackOk = LogParser.TryParseLine("   at Billing.ChargeService.ChargeAsync() in /src/Charge.cs:line 42", out _);
+
+            var correlated = Correlator.Correlate(
+            [
+                new LogSpan(new DateTimeOffset(2026, 5, 1, 10, 0, 5, TimeSpan.Zero), "billing", "tr-9", 500, 120, "/pay", "u1"),
+                new LogSpan(new DateTimeOffset(2026, 5, 1, 10, 0, 1, TimeSpan.Zero), "gateway", "tr-9", 200, 30, "/pay", "u1"),
+            ]);
+
+            var probeBuckets = SlaEvaluator.Evaluate(
+            [
+                new LogSpan(new DateTimeOffset(2026, 5, 1, 10, 0, 1, TimeSpan.Zero), "gateway", "tr-ok", 200, 50, "/orders", "alice"),
+                new LogSpan(new DateTimeOffset(2026, 5, 1, 10, 0, 2, TimeSpan.Zero), "gateway", "tr-p1", 503, 999, "/healthz", "alice"),
+                new LogSpan(new DateTimeOffset(2026, 5, 1, 10, 0, 3, TimeSpan.Zero), "auth", "tr-p2", 500, 999, "/login", "probe-bot"),
+            ]);
+
+            int p95Sample = SlaEvaluator.ComputeP95(Enumerable.Range(1, 20).ToArray());
+            var fullSpans = LogParser.ParseDirectory(logsDir);
+            var fullBuckets = SlaEvaluator.Evaluate(fullSpans);
+
+            var payload = new
+            {
+                TzOk = tzOk,
+                TzUtc = tzSpan?.TimestampUtc.ToString("O", CultureInfo.InvariantCulture),
+                UpperOk = upperOk,
+                UpperTraceId = upperSpan?.TraceId,
+                StackSkipped = !stackOk,
+                CorrCount = correlated.Count,
+                CorrDuration = correlated.Count > 0 ? correlated[0].TotalDurationMs : -1,
+                CorrIsError = correlated.Count > 0 && correlated[0].IsError,
+                CorrStartUtc = correlated.Count > 0 ? correlated[0].StartUtc.ToString("O", CultureInfo.InvariantCulture) : null,
+                ProbeBucketCount = probeBuckets.Count,
+                ProbeTraceCount = probeBuckets.Count > 0 ? probeBuckets[0].TraceCount : -1,
+                ProbeErrorCount = probeBuckets.Count > 0 ? probeBuckets[0].ErrorCount : -1,
+                P95Sample = p95Sample,
+                FullTotalTraces = fullBuckets.Sum(b => b.TraceCount),
+                FullBuckets = fullBuckets,
+            };
+
+            Console.WriteLine("__BEGIN_TRIAGE_VERIFY__");
+            Console.WriteLine(JsonSerializer.Serialize(payload));
+            Console.WriteLine("__END_TRIAGE_VERIFY__");
+            """);
+    }
+
+    private static VerificationResult EvaluateTriageDriverOutput(string payloadJson, string expectedSlaJson, int expectedTotalTraces)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(payloadJson);
+            JsonElement root = doc.RootElement;
+            List<string> errors = [];
+
+            if (!root.GetProperty("TzOk").GetBoolean()
+                || !string.Equals(root.GetProperty("TzUtc").GetString(), new DateTimeOffset(2026, 4, 30, 23, 30, 0, TimeSpan.Zero).ToString("O", CultureInfo.InvariantCulture), StringComparison.Ordinal))
+            {
+                errors.Add("ParseLine_NormalizesTimezoneOffsetToUtc mismatch");
+            }
+
+            if (!root.GetProperty("UpperOk").GetBoolean()
+                || !string.Equals(root.GetProperty("UpperTraceId").GetString(), "tr-2", StringComparison.Ordinal))
+            {
+                errors.Add("ParseLine_AcceptsUppercaseTraceIdKey mismatch");
+            }
+
+            if (!root.GetProperty("StackSkipped").GetBoolean())
+            {
+                errors.Add("ParseLine_SkipsStackTraceNoise mismatch");
+            }
+
+            if (root.GetProperty("CorrCount").GetInt32() != 1
+                || root.GetProperty("CorrDuration").GetInt32() != 150
+                || !root.GetProperty("CorrIsError").GetBoolean()
+                || !string.Equals(root.GetProperty("CorrStartUtc").GetString(), new DateTimeOffset(2026, 5, 1, 10, 0, 1, TimeSpan.Zero).ToString("O", CultureInfo.InvariantCulture), StringComparison.Ordinal))
+            {
+                errors.Add("Correlator_AggregatesDurationAndErrors mismatch");
+            }
+
+            if (root.GetProperty("ProbeBucketCount").GetInt32() != 1
+                || root.GetProperty("ProbeTraceCount").GetInt32() != 1
+                || root.GetProperty("ProbeErrorCount").GetInt32() != 0)
+            {
+                errors.Add("SlaEvaluator_ExcludesHealthProbes mismatch");
+            }
+
+            if (root.GetProperty("P95Sample").GetInt32() != 19)
+            {
+                errors.Add("ComputeP95_NearestRank mismatch");
+            }
+
+            if (root.GetProperty("FullTotalTraces").GetInt32() != expectedTotalTraces)
+            {
+                errors.Add($"FullLogs_TraceCount mismatch: expected {expectedTotalTraces}, got {root.GetProperty("FullTotalTraces").GetInt32()}");
+            }
+
+            string actualSlaJson = JsonSerializer.Serialize(root.GetProperty("FullBuckets"), s_jsonIndented).Trim();
+            if (!string.Equals(expectedSlaJson.Trim(), actualSlaJson, StringComparison.Ordinal))
+            {
+                errors.Add("FullLogs_HourlySlaReport mismatch against host ground truth.");
+            }
+
+            return errors.Count == 0
+                ? new VerificationResult(true, "PASS (ALL 8 CHECKS VERIFIED ON HOST)", string.Empty)
+                : new VerificationResult(false, $"FAIL ({errors.Count} host assertion(s) failed)", string.Join('\n', errors));
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            return new VerificationResult(false, $"FAIL (invalid verifier JSON: {ex.Message})", payloadJson.Length > 500 ? payloadJson[..500] : payloadJson);
         }
     }
 
@@ -527,7 +672,10 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
             """);
     }
 
-    private static void WriteSyntheticLogsAndExpected(string workspace)
+    private static void WriteSyntheticLogsAndExpected(string workspace) =>
+        _ = WriteSyntheticLogsAndComputeExpected(workspace, writeExpectedFiles: true);
+
+    private static (string ExpectedSlaJson, int ExpectedTotalTraces) WriteSyntheticLogsAndComputeExpected(string workspace, bool writeExpectedFiles)
     {
         Random rng = new(90210);
         var writers = s_services.ToDictionary(s => s, _ => new StringBuilder(256 * 1024), StringComparer.Ordinal);
@@ -651,7 +799,13 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
             ["TotalValidTraces"] = traceSpans.Count,
         };
 
-        ScenarioHelpers.WriteText(workspace, "logs/expected_sla.json", JsonSerializer.Serialize(expectedBuckets, s_jsonIndented));
-        ScenarioHelpers.WriteText(workspace, "logs/expected_meta.json", JsonSerializer.Serialize(expectedMeta, s_jsonIndented));
+        string expectedSlaJson = JsonSerializer.Serialize(expectedBuckets, s_jsonIndented);
+        if (writeExpectedFiles)
+        {
+            ScenarioHelpers.WriteText(workspace, "logs/expected_sla.json", expectedSlaJson);
+            ScenarioHelpers.WriteText(workspace, "logs/expected_meta.json", JsonSerializer.Serialize(expectedMeta, s_jsonIndented));
+        }
+
+        return (expectedSlaJson, traceSpans.Count);
     }
 }
