@@ -1,5 +1,6 @@
 # Categories for GitHub's generated release notes. PR labels come from the PR title
 # (see CONTRIBUTING.md#pull-request-titles); a PR is listed under the first matching category.
+# Guardrail RL-3: release notes are grouped by the type from the merge header.
 changelog:
   categories:
     - title: Breaking changes

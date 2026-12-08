@@ -10,6 +10,7 @@ const {
 const FORMAT = '<type>(<language>:<target>)[!]: <description>';
 const GUIDE = 'https://github.com/microsoft/agent-framework/blob/main/CONTRIBUTING.md#pull-request-titles';
 
+// Guardrail PA-2: validate the PR title against the convention.
 /**
  * Check a title against labels and changed files. Returns { errors, warnings, parsed }.
  * Pass `files: null` when the changed-file list is incomplete; the file-based checks are then skipped.
@@ -25,6 +26,7 @@ function validatePullRequest({ title, labels = [], files = [], packages }) {
   if (/\[BREAKING\]/i.test(title)) {
     errors.push('Mark breaking changes with `!` before the colon, not `[BREAKING]`, e.g. `feat(python:core)!: …`.');
   }
+  // Guardrail CE-5: the `breaking change` label requires `!` in the title.
   const hasBreakingLabel = labels.some((label) => label.toLowerCase() === BREAKING_CHANGE_LABEL);
   if (hasBreakingLabel && !parsed.breaking) {
     errors.push(`The PR has the \`${BREAKING_CHANGE_LABEL}\` label but the title has no \`!\`. `
@@ -72,6 +74,7 @@ function validatePullRequest({ title, labels = [], files = [], packages }) {
   }
 
   const listed = (language, name) => resolved.some((match) => match.language === language && match.name === name);
+  // Guardrail RL-2: packages are selected by changed paths; a missing scope is only a warning.
   const uncovered = new Set();
   for (const change of changes) {
     if (parsed.languages.includes(change.language) && change.targets.length > 0
@@ -103,6 +106,7 @@ async function listChangedFiles(github, context, pullRequest) {
   return files.flatMap((file) => [file.filename, file.previous_filename].filter(Boolean));
 }
 
+// Guardrail RM-6: recheck every queued PR's title at merge time.
 /**
  * Find every PR in a merge group. The head ref names the last queued PR. Earlier PRs in the same
  * group are found from the `(#N)` suffix of the squash commits between the group's base and head.
