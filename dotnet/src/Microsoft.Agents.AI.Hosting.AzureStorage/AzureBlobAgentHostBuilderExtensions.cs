@@ -45,7 +45,6 @@ public static class AzureBlobAgentHostBuilderExtensions
         return builder.WithAzureBlobSessionStore(
             (_, _) => containerClient,
             options,
-            ServiceLifetime.Singleton,
             configureIsolation);
     }
 
@@ -57,11 +56,11 @@ public static class AzureBlobAgentHostBuilderExtensions
     /// A factory that receives the service provider and stable hosted agent registration name.
     /// </param>
     /// <param name="options">Optional session store configuration.</param>
-    /// <param name="lifetime">The dependency injection lifetime of the registered session store.</param>
     /// <param name="configureIsolation">
     /// An optional callback that changes the isolation settings of this agent's session store.
     /// By default, the caller's isolation key is added to every session key and is required.
     /// </param>
+    /// <param name="lifetime">The dependency injection lifetime of the registered session store.</param>
     /// <returns>The supplied <paramref name="builder"/>.</returns>
     /// <remarks>
     /// By default, isolation requires an <see cref="IsolationKeyProvider"/> that
@@ -73,8 +72,8 @@ public static class AzureBlobAgentHostBuilderExtensions
         this IAgentHostBuilder builder,
         Func<IServiceProvider, string, BlobContainerClient> createBlobContainerClient,
         AzureBlobAgentSessionStoreOptions? options = null,
-        ServiceLifetime lifetime = ServiceLifetime.Singleton,
-        Action<AgentSessionIsolationOptions>? configureIsolation = null)
+        Action<AgentSessionIsolationOptions>? configureIsolation = null,
+        ServiceLifetime lifetime = ServiceLifetime.Singleton)
     {
         Throw.IfNull(builder);
         Throw.IfNull(createBlobContainerClient);
@@ -89,7 +88,7 @@ public static class AzureBlobAgentHostBuilderExtensions
                     options,
                     serviceProvider.GetService<ILoggerFactory>());
             },
-            lifetime,
-            configureIsolation);
+            configureIsolation,
+            lifetime);
     }
 }

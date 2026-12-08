@@ -120,13 +120,13 @@ public static class ResponsesHostApplicationBuilderExtensions
     /// <code>
     /// builder.AddFoundryResponses(
     ///     sp => new MyAgent(sp.GetRequiredService&lt;MyDbContext&gt;()),
-    ///     ServiceLifetime.Scoped);
+    ///     lifetime: ServiceLifetime.Scoped);
     /// </code>
     /// </remarks>
     /// <param name="host">The host application builder.</param>
     /// <param name="agentFactory">Creates the agent from the service provider of the root or of the current response run.</param>
-    /// <param name="lifetime">How long a created agent is reused. Defaults to <see cref="ServiceLifetime.Singleton"/>.</param>
     /// <param name="options">Optional hosting behavior. Required inputs belong on the extension method parameters.</param>
+    /// <param name="lifetime">How long a created agent is reused. Defaults to <see cref="ServiceLifetime.Singleton"/>.</param>
     /// <returns>The host application builder for chaining.</returns>
     /// <exception cref="InvalidOperationException">
     /// <c>AddFoundryResponses</c> was already called for <paramref name="host"/>, or another protocol registration
@@ -135,8 +135,8 @@ public static class ResponsesHostApplicationBuilderExtensions
     public static IHostApplicationBuilder AddFoundryResponses(
         this IHostApplicationBuilder host,
         Func<IServiceProvider, AIAgent> agentFactory,
-        ServiceLifetime lifetime = ServiceLifetime.Singleton,
-        FoundryResponsesServerOptions? options = null)
+        FoundryResponsesServerOptions? options = null,
+        ServiceLifetime lifetime = ServiceLifetime.Singleton)
     {
         _ = Throw.IfNull(host);
 
