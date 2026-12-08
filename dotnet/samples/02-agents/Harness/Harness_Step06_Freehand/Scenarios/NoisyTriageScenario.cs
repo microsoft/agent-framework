@@ -177,7 +177,7 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
         }
         finally
         {
-            try { Directory.Delete(verifyDir, recursive: true); } catch { }
+            ScenarioHelpers.TryDeleteDirectory(verifyDir);
         }
     }
 
@@ -535,7 +535,7 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
             for (int hop = 0; hop < hopCount; hop++)
             {
                 string service = s_services[(i + hop) % s_services.Length];
-                DateTimeOffset hopUtc = startUtc.AddSeconds(hop * 2);
+                DateTimeOffset hopUtc = startUtc.AddSeconds(hop * 2.0);
 
                 // Emit mixed timezone offsets on gateway and auth logs.
                 string tsText;

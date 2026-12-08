@@ -170,13 +170,13 @@ internal static class FreehandShell
         string? pathEnv = System.Environment.GetEnvironmentVariable("PATH");
         if (!string.IsNullOrEmpty(pathEnv))
         {
-            foreach (string segment in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            string? found = pathEnv
+                .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(segment => Path.Combine(segment, binaryName))
+                .FirstOrDefault(File.Exists);
+            if (found is not null)
             {
-                string candidate = Path.Combine(segment, binaryName);
-                if (File.Exists(candidate))
-                {
-                    return candidate;
-                }
+                return found;
             }
         }
 

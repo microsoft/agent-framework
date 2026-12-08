@@ -123,7 +123,7 @@ internal sealed class TimeoutOptimizerScenario : IBenchmarkScenario
         }
         finally
         {
-            try { Directory.Delete(verifyDir, recursive: true); } catch { }
+            ScenarioHelpers.TryDeleteDirectory(verifyDir);
         }
     }
 
@@ -288,7 +288,7 @@ internal sealed class TimeoutOptimizerScenario : IBenchmarkScenario
 
             void AssertClose(double expected, double actual, double tol = 1e-9, string? label = null)
             {
-                if (Math.Abs(expected - actual) > tol)
+                if (!double.IsFinite(expected) || !double.IsFinite(actual) || Math.Abs(expected - actual) > tol)
                 {
                     throw new Exception($"{label ?? "Mismatch"}: expected {expected:G12}, got {actual:G12}");
                 }

@@ -94,7 +94,7 @@ four native C# (.NET 11) scenarios inside `mcr.microsoft.com/dotnet/sdk:11.0`:
 
 ### Aggregate Results (40 Externally Verified Trials)
 
-Costs use consistent illustrative OpenAI list rates (`gpt-5.4-mini-1`: $0.75 / $0.075 / $4.50 per 1M uncached input / cached input / output; `gpt-5.6-sol`: $2.50 / $0.25 / $15.00; `gpt-6-luna`: $10.00 / $1.00 / $50.00).
+Costs use consistent illustrative OpenAI list rates (`gpt-5.4-mini-1`: $0.75 / $0.075 / $4.50 per 1M uncached input / cached input / output; `gpt-5.6-sol`: $2.50 / $0.25 / $15.00; `gpt-6-luna`: $10.00 / $1.00 / $50.00). Note: the recorded `Avg Time` figures below include post-run container verification overhead (about 45s on `timeout-optimizer`, applied equally across arms); `BenchmarkRunner` now stops the agent timer before disposal and verification for future runs.
 
 | Model | Arm | Pass Rate | Turn-1 Prefix | Avg Peak Ctx | Prompt Cache Hit | Avg Turns | Avg Tool Calls | Avg Cost | Avg Time | Compactions | Transcript Edits |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

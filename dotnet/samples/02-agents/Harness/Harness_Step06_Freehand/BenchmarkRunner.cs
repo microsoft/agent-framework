@@ -93,7 +93,7 @@ internal static class BenchmarkRunner
             }
             finally
             {
-                try { Directory.Delete(ws, recursive: true); } catch { }
+                ScenarioHelpers.TryDeleteDirectory(ws);
             }
         }
 
@@ -227,6 +227,8 @@ internal static class BenchmarkRunner
         }
         finally
         {
+            // Freeze agent elapsed time before container teardown and external verification.
+            built?.Meter.StopTimer();
             if (built is not null)
             {
                 await built.DisposeAsync().ConfigureAwait(false);
@@ -244,7 +246,7 @@ internal static class BenchmarkRunner
         }
         finally
         {
-            try { Directory.Delete(workspace, recursive: true); } catch { }
+            ScenarioHelpers.TryDeleteDirectory(workspace);
         }
 
         UsageMeterChatClient? meter = built?.Meter;

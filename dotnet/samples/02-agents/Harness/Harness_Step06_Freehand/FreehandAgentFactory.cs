@@ -54,17 +54,31 @@ internal sealed class BuiltHarnessRun : IAsyncDisposable
     {
         foreach (IAsyncDisposable d in this._asyncDisposables)
         {
-            try { await d.DisposeAsync().ConfigureAwait(false); } catch { }
+            try
+            {
+                await d.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Warning: failed to dispose {d.GetType().Name}: {ex.Message}");
+            }
         }
 
         foreach (IDisposable d in this._disposables)
         {
-            try { d.Dispose(); } catch { }
+            try
+            {
+                d.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Warning: failed to dispose {d.GetType().Name}: {ex.Message}");
+            }
         }
 
         foreach (string dir in this._tempDirsToDelete)
         {
-            try { Directory.Delete(dir, recursive: true); } catch { }
+            Scenarios.ScenarioHelpers.TryDeleteDirectory(dir);
         }
     }
 }

@@ -128,8 +128,11 @@ internal sealed class UsageMeterChatClient : DelegatingChatClient
     /// <summary>Gets a value indicating whether the run stopped because pending context exceeded the limit.</summary>
     public bool ContextLimitExceeded { get; private set; }
 
-    /// <summary>Gets elapsed wall-clock time since this meter was constructed.</summary>
+    /// <summary>Gets elapsed wall-clock time since this meter was constructed (frozen once <see cref="StopTimer"/> is called).</summary>
     public TimeSpan Elapsed => this._stopwatch.Elapsed;
+
+    /// <summary>Stops the elapsed timer so subsequent disposal or external verification time is excluded.</summary>
+    public void StopTimer() => this._stopwatch.Stop();
 
     /// <summary>Gets the estimated cumulative USD cost using the configured <see cref="ModelPricing"/>.</summary>
     public double EstimatedCostUsd
@@ -241,12 +244,9 @@ internal sealed class UsageMeterChatClient : DelegatingChatClient
     {
         foreach (ChatMessage msg in messages)
         {
-            foreach (AIContent content in msg.Contents)
+            foreach (FunctionCallContent call in msg.Contents.OfType<FunctionCallContent>())
             {
-                if (content is FunctionCallContent call)
-                {
-                    this.RecordToolCall(call.Name);
-                }
+                this.RecordToolCall(call.Name);
             }
         }
 

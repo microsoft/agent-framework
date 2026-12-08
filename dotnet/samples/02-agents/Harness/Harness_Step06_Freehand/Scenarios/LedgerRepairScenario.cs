@@ -328,7 +328,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
         }
         finally
         {
-            try { Directory.Delete(verifyDir, recursive: true); } catch { }
+            ScenarioHelpers.TryDeleteDirectory(verifyDir);
         }
     }
 

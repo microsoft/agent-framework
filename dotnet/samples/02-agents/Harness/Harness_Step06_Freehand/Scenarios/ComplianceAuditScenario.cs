@@ -3,6 +3,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Harness_Step06_Freehand.Scenarios;
 
@@ -76,23 +77,23 @@ internal sealed class ComplianceAuditScenario : IBenchmarkScenario
         }
         finally
         {
-            try { Directory.Delete(temp, recursive: true); } catch { }
+            ScenarioHelpers.TryDeleteDirectory(temp);
         }
 
-        string violationsPath = Path.Combine(agentWorkspace, "reports", "violations.json");
-        string summaryPath = Path.Combine(agentWorkspace, "reports", "executive_summary.md");
+        const int MaxViolationsJsonBytes = 2 * 1024 * 1024;
+        const int MaxSummaryMarkdownBytes = 512 * 1024;
         List<string> errors = [];
 
-        if (!File.Exists(violationsPath))
+        if (!ScenarioHelpers.TryReadBoundedWorkspaceFile(agentWorkspace, "reports/violations.json", MaxViolationsJsonBytes, out string violationsJson, out string violationsReadError))
         {
-            errors.Add("Missing reports/violations.json");
+            errors.Add(violationsReadError);
         }
         else
         {
             try
             {
                 List<ViolationRecord>? actual = JsonSerializer.Deserialize<List<ViolationRecord>>(
-                    File.ReadAllText(violationsPath),
+                    violationsJson,
                     s_jsonCaseInsensitive);
                 if (actual is null)
                 {
@@ -107,22 +108,31 @@ internal sealed class ComplianceAuditScenario : IBenchmarkScenario
 
                     int minCount = Math.Min(actual.Count, expected.Count);
                     int diffShown = 0;
+                    int missingReasonCount = 0;
                     for (int i = 0; i < minCount; i++)
                     {
                         ViolationRecord e = expected[i];
                         ViolationRecord a = actual[i];
-                        if (!string.Equals(e.RuleId, a.RuleId, StringComparison.Ordinal)
+                        if (string.IsNullOrWhiteSpace(a.Reason))
+                        {
+                            missingReasonCount++;
+                        }
+
+                        if ((!string.Equals(e.RuleId, a.RuleId, StringComparison.Ordinal)
                             || !string.Equals(e.Severity, a.Severity, StringComparison.Ordinal)
                             || !string.Equals(e.EmployeeId, a.EmployeeId, StringComparison.Ordinal)
                             || !string.Equals(e.GrantId, a.GrantId, StringComparison.Ordinal)
                             || !string.Equals(e.System, a.System, StringComparison.Ordinal))
+                            && diffShown < 5)
                         {
-                            if (diffShown < 5)
-                            {
-                                errors.Add($"Row {i} mismatch: expected ({e.RuleId},{e.Severity},{e.EmployeeId},{e.GrantId},{e.System}), got ({a.RuleId},{a.Severity},{a.EmployeeId},{a.GrantId},{a.System}).");
-                                diffShown++;
-                            }
+                            errors.Add($"Row {i} mismatch: expected ({e.RuleId},{e.Severity},{e.EmployeeId},{e.GrantId},{e.System}), got ({a.RuleId},{a.Severity},{a.EmployeeId},{a.GrantId},{a.System}).");
+                            diffShown++;
                         }
+                    }
+
+                    if (missingReasonCount > 0)
+                    {
+                        errors.Add($"reports/violations.json has {missingReasonCount} record(s) with a missing or empty 'reason' field.");
                     }
                 }
             }
@@ -132,51 +142,52 @@ internal sealed class ComplianceAuditScenario : IBenchmarkScenario
             }
         }
 
-        if (!File.Exists(summaryPath))
+        if (!ScenarioHelpers.TryReadBoundedWorkspaceFile(agentWorkspace, "reports/executive_summary.md", MaxSummaryMarkdownBytes, out string md, out string summaryReadError))
         {
-            errors.Add("Missing reports/executive_summary.md");
+            errors.Add(summaryReadError);
         }
         else
         {
-            string md = File.ReadAllText(summaryPath);
-            foreach (string heading in new[] { "## Overview", "## Violations by Rule", "## Violations by Severity" })
+            Dictionary<string, string> sections = ParseMarkdownSections(md);
+            string[] requiredHeadings = ["## Overview", "## Violations by Rule", "## Violations by Severity"];
+            foreach (string heading in requiredHeadings.Where(h => !sections.ContainsKey(h)))
             {
-                if (!md.Contains(heading, StringComparison.Ordinal))
+                errors.Add($"executive_summary.md missing heading '{heading}'.");
+            }
+
+            if (sections.TryGetValue("## Overview", out string? overviewSection))
+            {
+                int uniqueEmployees = expected.Select(v => v.EmployeeId).Distinct(StringComparer.Ordinal).Count();
+                if (!ContainsExactInteger(overviewSection, expected.Count))
                 {
-                    errors.Add($"executive_summary.md missing heading '{heading}'.");
+                    errors.Add($"executive_summary.md ## Overview missing exact total violation count ({expected.Count}).");
+                }
+
+                if (!ContainsExactInteger(overviewSection, uniqueEmployees))
+                {
+                    errors.Add($"executive_summary.md ## Overview missing exact unique affected employee count ({uniqueEmployees}).");
                 }
             }
 
-            int uniqueEmployees = expected.Select(v => v.EmployeeId).Distinct(StringComparer.Ordinal).Count();
-            if (!md.Contains(expected.Count.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
+            if (sections.TryGetValue("## Violations by Rule", out string? ruleSection))
             {
-                errors.Add($"executive_summary.md missing total violation count ({expected.Count}).");
-            }
-
-            if (!md.Contains(uniqueEmployees.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
-            {
-                errors.Add($"executive_summary.md missing unique affected employee count ({uniqueEmployees}).");
-            }
-
-            foreach (var ruleGroup in expected.GroupBy(v => v.RuleId, StringComparer.Ordinal))
-            {
-                string expectedToken = $"{ruleGroup.Key}: {ruleGroup.Count()}";
-                string altTableToken = $"| {ruleGroup.Key} | {ruleGroup.Count()} |";
-                if (!md.Contains(expectedToken, StringComparison.Ordinal)
-                    && !md.Contains(altTableToken, StringComparison.Ordinal))
+                foreach (var ruleGroup in expected.GroupBy(v => v.RuleId, StringComparer.Ordinal))
                 {
-                    errors.Add($"executive_summary.md missing count for {ruleGroup.Key} (expected '{expectedToken}' or '{altTableToken}').");
+                    if (!ContainsExactLabeledCount(ruleSection, ruleGroup.Key, ruleGroup.Count()))
+                    {
+                        errors.Add($"executive_summary.md ## Violations by Rule missing exact count for {ruleGroup.Key} (expected '{ruleGroup.Key}: {ruleGroup.Count()}' or '| {ruleGroup.Key} | {ruleGroup.Count()} |').");
+                    }
                 }
             }
 
-            foreach (var sevGroup in expected.GroupBy(v => v.Severity, StringComparer.Ordinal))
+            if (sections.TryGetValue("## Violations by Severity", out string? severitySection))
             {
-                string expectedToken = $"{sevGroup.Key}: {sevGroup.Count()}";
-                string altTableToken = $"| {sevGroup.Key} | {sevGroup.Count()} |";
-                if (!md.Contains(expectedToken, StringComparison.Ordinal)
-                    && !md.Contains(altTableToken, StringComparison.Ordinal))
+                foreach (var sevGroup in expected.GroupBy(v => v.Severity, StringComparer.Ordinal))
                 {
-                    errors.Add($"executive_summary.md missing count for severity {sevGroup.Key} (expected '{expectedToken}' or '{altTableToken}').");
+                    if (!ContainsExactLabeledCount(severitySection, sevGroup.Key, sevGroup.Count()))
+                    {
+                        errors.Add($"executive_summary.md ## Violations by Severity missing exact count for {sevGroup.Key} (expected '{sevGroup.Key}: {sevGroup.Count()}' or '| {sevGroup.Key} | {sevGroup.Count()} |').");
+                    }
                 }
             }
         }
@@ -186,6 +197,57 @@ internal sealed class ComplianceAuditScenario : IBenchmarkScenario
             ? $"PASS ({expected.Count} violations verified across JSON and Markdown)"
             : $"FAIL ({errors.Count} verification error(s))";
         return Task.FromResult(new VerificationResult(passed, summary, string.Join('\n', errors)));
+    }
+
+    private static Dictionary<string, string> ParseMarkdownSections(string markdown)
+    {
+        Dictionary<string, string> sections = new(StringComparer.Ordinal);
+        string? currentHeading = null;
+        StringBuilder currentBody = new();
+
+        foreach (string rawLine in markdown.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+        {
+            string trimmed = rawLine.Trim();
+            if (trimmed.StartsWith("## ", StringComparison.Ordinal))
+            {
+                if (currentHeading is not null)
+                {
+                    sections[currentHeading] = currentBody.ToString();
+                }
+
+                currentHeading = trimmed;
+                currentBody.Clear();
+            }
+            else if (currentHeading is not null)
+            {
+                currentBody.AppendLine(rawLine);
+            }
+        }
+
+        if (currentHeading is not null)
+        {
+            sections[currentHeading] = currentBody.ToString();
+        }
+
+        return sections;
+    }
+
+    private static bool ContainsExactInteger(string text, int value)
+    {
+        string pattern = $@"(?<!\d){value.ToString(CultureInfo.InvariantCulture)}(?!\d)";
+        return Regex.IsMatch(text, pattern, RegexOptions.CultureInvariant);
+    }
+
+    private static bool ContainsExactLabeledCount(string sectionText, string label, int expectedCount)
+    {
+        string escapedLabel = Regex.Escape(label);
+        string countStr = expectedCount.ToString(CultureInfo.InvariantCulture);
+
+        // Matches bullet/plain lines like "- R1: 42", "**R1**: 42", or table rows like "| R1 | 42 |" with exact numeric match.
+        string bulletPattern = $@"(?m)^\s*(?:[-*]\s*)?(?:\*\*)?{escapedLabel}(?:\*\*)?\s*:\s*(?:\*\*)?{countStr}(?:\*\*)?(?!\d)(?:\s|$|\.)";
+        string tablePattern = $@"(?m)^\s*\|\s*(?:\*\*)?{escapedLabel}(?:\*\*)?\s*\|\s*(?:\*\*)?{countStr}(?:\*\*)?\s*\|";
+        return Regex.IsMatch(sectionText, bulletPattern, RegexOptions.CultureInvariant)
+            || Regex.IsMatch(sectionText, tablePattern, RegexOptions.CultureInvariant);
     }
 
     private sealed record ViolationRecord(

@@ -48,9 +48,72 @@ internal interface IBenchmarkScenario
 /// </summary>
 internal static class ScenarioHelpers
 {
-    /// <summary>Copies all files recursively from <paramref name="sourceDir"/> into <paramref name="destDir"/>, excluding <c>bin</c> and <c>obj</c>.</summary>
+    private const int MaxCopiedFiles = 200;
+    private const long MaxCopiedBytes = 10 * 1024 * 1024;
+
+    /// <summary>Best-effort recursive directory deletion for temporary sample workspaces.</summary>
+    public static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+            // Ignore transient file locks during temporary workspace cleanup.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Ignore permission issues during temporary workspace cleanup.
+        }
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="path"/> is a symbolic link or reparse point.
+    /// </summary>
+    public static bool IsSymlinkOrReparsePoint(string path)
+    {
+        if (!File.Exists(path) && !Directory.Exists(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            FileSystemInfo info = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
+            return info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Copies all regular files recursively from <paramref name="sourceDir"/> into <paramref name="destDir"/>,
+    /// excluding <c>bin</c> and <c>obj</c>, rejecting symlinks/reparse points and enforcing file/size limits.
+    /// </summary>
     public static void CopySourceTree(string sourceDir, string destDir)
     {
+        int copiedFiles = 0;
+        long copiedBytes = 0;
+        CopySourceTreeCore(sourceDir, destDir, ref copiedFiles, ref copiedBytes);
+    }
+
+    private static void CopySourceTreeCore(string sourceDir, string destDir, ref int copiedFiles, ref long copiedBytes)
+    {
+        if (IsSymlinkOrReparsePoint(sourceDir))
+        {
+            throw new InvalidOperationException($"Rejected symbolic link or reparse point at '{sourceDir}'.");
+        }
+
         if (!Directory.Exists(sourceDir))
         {
             return;
@@ -59,7 +122,19 @@ internal static class ScenarioHelpers
         Directory.CreateDirectory(destDir);
         foreach (string file in Directory.GetFiles(sourceDir))
         {
-            File.Copy(file, Path.Combine(destDir, Path.GetFileName(file)), overwrite: true);
+            if (IsSymlinkOrReparsePoint(file))
+            {
+                throw new InvalidOperationException($"Rejected symbolic link or reparse point at '{file}'.");
+            }
+
+            copiedFiles++;
+            if (copiedFiles > MaxCopiedFiles)
+            {
+                throw new InvalidOperationException($"Source tree exceeded maximum copied file limit ({MaxCopiedFiles}).");
+            }
+
+            string destFile = Path.Combine(destDir, Path.GetFileName(file));
+            CopyBoundedFile(file, destFile, ref copiedBytes);
         }
 
         foreach (string dir in Directory.GetDirectories(sourceDir))
@@ -71,8 +146,108 @@ internal static class ScenarioHelpers
                 continue;
             }
 
-            CopySourceTree(dir, Path.Combine(destDir, name));
+            CopySourceTreeCore(dir, Path.Combine(destDir, name), ref copiedFiles, ref copiedBytes);
         }
+    }
+
+    private static void CopyBoundedFile(string sourceFile, string destFile, ref long totalCopiedBytes)
+    {
+        using FileStream input = new(sourceFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using FileStream output = new(destFile, FileMode.Create, FileAccess.Write, FileShare.None);
+        byte[] buffer = new byte[8192];
+        int read;
+        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            totalCopiedBytes += read;
+            if (totalCopiedBytes > MaxCopiedBytes)
+            {
+                throw new InvalidOperationException($"Source tree exceeded maximum copied size ({MaxCopiedBytes:N0} bytes).");
+            }
+
+            output.Write(buffer, 0, read);
+        }
+    }
+
+    /// <summary>
+    /// Reads a UTF-8 text file under <paramref name="workspaceRoot"/> while rejecting symlinks/reparse points
+    /// on every path segment and capping the number of bytes read to prevent unbounded memory exhaustion.
+    /// </summary>
+    public static bool TryReadBoundedWorkspaceFile(
+        string workspaceRoot,
+        string relativePath,
+        int maxBytes,
+        out string content,
+        out string error)
+    {
+        content = string.Empty;
+        error = string.Empty;
+
+        string normalizedRoot = Path.GetFullPath(workspaceRoot);
+        if (IsSymlinkOrReparsePoint(normalizedRoot))
+        {
+            error = $"Workspace root '{relativePath}' cannot be a symbolic link or reparse point.";
+            return false;
+        }
+
+        string[] segments = relativePath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+        string current = normalizedRoot;
+        foreach (string segment in segments)
+        {
+            if (string.Equals(segment, "..", StringComparison.Ordinal))
+            {
+                error = $"Invalid relative path '{relativePath}'.";
+                return false;
+            }
+
+            current = Path.Combine(current, segment);
+            if (IsSymlinkOrReparsePoint(current))
+            {
+                error = $"Rejected symbolic link or reparse point while reading '{relativePath}'.";
+                return false;
+            }
+        }
+
+        string fullPath = Path.GetFullPath(current);
+        string rootPrefix = normalizedRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? normalizedRoot
+            : normalizedRoot + Path.DirectorySeparatorChar;
+        if (!fullPath.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            error = $"Path '{relativePath}' escapes the workspace root.";
+            return false;
+        }
+
+        if (!File.Exists(fullPath))
+        {
+            error = $"Missing {relativePath}";
+            return false;
+        }
+
+        using FileStream fs = new(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using MemoryStream ms = new();
+        byte[] buffer = new byte[8192];
+        int totalRead = 0;
+        while (true)
+        {
+            int toRead = Math.Min(buffer.Length, maxBytes - totalRead + 1);
+            int read = fs.Read(buffer, 0, toRead);
+            if (read == 0)
+            {
+                break;
+            }
+
+            totalRead += read;
+            if (totalRead > maxBytes)
+            {
+                error = $"File '{relativePath}' exceeds maximum allowed size ({maxBytes:N0} bytes).";
+                return false;
+            }
+
+            ms.Write(buffer, 0, read);
+        }
+
+        content = System.Text.Encoding.UTF8.GetString(ms.ToArray());
+        return true;
     }
 
     /// <summary>Writes a UTF-8 (no BOM) text file with Linux LF line endings, creating parent directories if needed.</summary>
