@@ -57,6 +57,7 @@ tool-markdown = [
 [tool.uv]
 package = false
 prerelease = "if-necessary"
+preview-features = ["index-exclude-newer"]
 required-version = "==0.13.7"
 # Security floors for transitive dependencies.
 override-dependencies = [
@@ -70,6 +71,12 @@ environments = [
     "sys_platform == 'linux'",
     "sys_platform == 'win32'"
 ]
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+exclude-newer = "7 days"
 
 [tool.uv.workspace]
 members = [ "packages/*" ]
