@@ -9,7 +9,7 @@ who supplies the agent's model history:
 | [service_history.py](service_history.py) | `"inference_service"` | Only new input goes to the model; its private `service_session_id` persists for later turns. |
 | [agent_history.py](agent_history.py) | `"agent_managed"` | This agent opts into `InMemoryHistoryProvider` with `default_options={"store": False}`; another `"agent_managed"` configuration with `store=True` can use service history instead. |
 | [options.py](options.py) | `"host_managed"` | The hook removes the caller's token limit so the agent default is used. |
-| [provider_background.py](provider_background.py) | `"inference_service"` | `background_source="inference_service"` opts into provider background with a private recovery token. |
+| [provider_background.py](provider_background.py) | `"inference_service"` | `background_source="inference_service"` opts into provider background; `background_recovery=True` permits recovery after a saved token. |
 
 For the same two stored requests—first **"My name is Ada"**, then **"What is my name?"** with the first
 response's `previous_response_id`—the modes differ at the *model* boundary. `main.py` replays both
@@ -48,8 +48,12 @@ agent or external history provider cannot guarantee that boundary, the host reje
 background runs inside AgentServer even if the chat client cannot run in the background. Without durable inner
 continuation, a process crash can leave such a response unfinished. The optional
 [provider_background.py](provider_background.py) opts a storing Responses client into its *separate* background
-mode: only this mode persists the provider's private token and polls it until completion/recovery. It is incompatible
-with steering. Polls keep the original model options and `background=True`, including when a tool loop submits
+mode. The host persists the provider's token privately while polling. `background_recovery=True` permits recovery
+after a host restart only once that token has been saved; with the default `False`, the host does not resume the
+provider continuation after a restart. This is a reliability option, not an access-control feature. Recovery can
+replay work after the last saved token, so local tools with side effects must be
+idempotent. It is incompatible with steering. Polls keep the original model
+options and `background=True`, including when a tool loop submits
 its next leg. Each new private token is saved with the completed tool transcript and usage; recovery replays only
 output that was not checkpointed. Saved final output can finish an interrupted outer response without another
 provider call, even if that response already committed the conversation head. A crash between a local tool side

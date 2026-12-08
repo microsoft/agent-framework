@@ -29,7 +29,7 @@ def main() -> None:
         agent=create_agent,
         history_source="inference_service",
         background_source="inference_service",
-        resilient_background=True,
+        background_recovery=True,
     ).run()
 
 

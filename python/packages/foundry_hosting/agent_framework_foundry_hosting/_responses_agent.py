@@ -198,10 +198,10 @@ def _validate_agent_configuration(
     *,
     background_source: Literal["host_managed", "inference_service"] = "host_managed",
 ) -> _AgentConfiguration:
-    resilient_background = bool(options and options.resilient_background)
-    if resilient_background and background_source != "inference_service":
+    background_recovery = bool(options and options.resilient_background)
+    if background_recovery and background_source != "inference_service":
         raise RuntimeError(
-            "resilient_background=True requires background_source='inference_service' for regular agents. "
+            "background_recovery=True requires background_source='inference_service' for regular agents. "
             "Use ResponsesWorkflowHostServer for checkpoint-based workflow recovery."
         )
     if background_source == "inference_service" and (
@@ -936,7 +936,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         sse_keep_alive_interval_seconds: int | None = None,
         shutdown_grace_period_seconds: int = 10,
         on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
-        resilient_background: bool = False,
+        background_recovery: bool = False,
         parse_input: Callable[
             [ResponsesRequest], ParsedHostedAgentRequest[Any] | Awaitable[ParsedHostedAgentRequest[Any]]
         ]
@@ -1012,11 +1012,13 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 drains in-flight responses and before hosting closes the agent. Handlers registered later
                 with `shutdown_handler` run after it. A failing handler is logged and does not
                 prevent later handlers or host cleanup.
-            resilient_background: Permit SDK recovery of eligible outer background responses,
-                defaulting to `False`. The SDK's `resilient_background` setting is provider-independent.
-                This regular-agent adapter currently recovers only saved inference-service continuations,
-                so it requires inference-service history and background. This does not start background
-                execution or guarantee exactly-once effects.
+            background_recovery: Permit SDK recovery of eligible stored background responses,
+                defaulting to `False`. This does not start background execution or guarantee recovery or
+                exactly-once effects. Regular agents currently recover only saved inference-service
+                continuations, so this requires inference-service history and background. Native workflows
+                recover from checkpoints using this Responses option. `set_resilient_tasks_enabled` configures
+                the process-wide Invocations task runtime; it is not required for Responses hosts, so MAF leaves
+                that setting unchanged.
             parse_input: Sync or async parser receiving the `ResponsesRequest` and returning `ParsedHostedAgentRequest`.
                 Without a parser, the host converts this turn's Responses `input` (including approval replies)
                 and passes no run options; request settings such as `temperature` or `tools` are not forwarded.
@@ -1051,7 +1053,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             3. The server owns the supplied agent instance and may add hosting-specific providers.
                Do not reuse the same agent with another host or invoke it directly after construction.
                An agent returned by a callable belongs to that request.
-            4. `resilient_background=True` supports regular agents configured with
+            4. `background_recovery=True` supports regular agents configured with
                `history_source="inference_service", background_source="inference_service"`.
                For provider background, only a saved private continuation token can be polled after a crash;
                a crash before the token is saved cannot be replayed safely.
@@ -1076,9 +1078,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             raise ValueError("Provider background requires history_source='inference_service'.")
         if max_history_items is not None and history_source != "host_managed":
             raise ValueError("max_history_items requires history_source='host_managed'.")
-        if resilient_background and background_source != "inference_service":
+        if background_recovery and background_source != "inference_service":
             raise ValueError(
-                "resilient_background=True requires history_source='inference_service' and "
+                "background_recovery=True requires history_source='inference_service' and "
                 "background_source='inference_service' for regular agents."
             )
         validate_agent_source(agent)
@@ -1091,7 +1093,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             max_history_items=max_history_items,
             sse_keep_alive_interval_seconds=sse_keep_alive_interval_seconds,
             shutdown_grace_period_seconds=shutdown_grace_period_seconds,
-            resilient_background=resilient_background,
+            background_recovery=background_recovery,
         )
 
         resolved_agent = agent if is_agent(agent) else None
@@ -1123,7 +1125,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         self._uses_agent_server_history = (
             configuration.agent_server_history if configuration is not None else history_source == "host_managed"
         )
-        self._resilient_background = resilient_background
+        self._background_recovery = background_recovery
         if resolved_agent is not None and configuration is not None:
             _initialize_agent_history(resolved_agent, configuration)
 
@@ -2329,7 +2331,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                         private_metadata = _hosted_internal_metadata(response_event_stream)
                         private_metadata[_HOSTED_PROVIDER_OUTPUT_COUNT_KEY] = output_count
                         private_metadata[_HOSTED_PROVIDER_USAGE_KEY] = tracker.usage_details
-                        if self._resilient_background:
+                        if self._background_recovery:
                             yield response_event_stream.checkpoint()
             else:
                 inner_stream = agent.run(stream=True, **run_kwargs)  # type: ignore[reportUnknownMemberType]
@@ -2512,10 +2514,10 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     )
                 return False
             if context.shutdown.is_set():
-                if has_token and self._resilient_background:
+                if has_token and self._background_recovery:
                     await context.exit_for_recovery()
                 if has_token:
-                    raise RuntimeError("Provider background recovery requires resilient_background=True.")
+                    raise RuntimeError("Provider background recovery requires background_recovery=True.")
                 raise _PublicResponseFailure(
                     RuntimeError(
                         "Provider background submission stopped before its token was saved; cannot safely retry it."

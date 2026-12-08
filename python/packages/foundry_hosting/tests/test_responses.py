@@ -2119,10 +2119,10 @@ class TestResponsesHostServerInit:
             default_options={"store": True},
         )
 
-        with pytest.raises(ValueError, match="resilient_background"):
+        with pytest.raises(ValueError, match="background_recovery"):
             ResponsesHostServer(
                 agent,
-                resilient_background=True,
+                background_recovery=True,
             )
 
         assert agent.default_options["store"] is True
@@ -2132,11 +2132,11 @@ class TestResponsesHostServerInit:
         agent = _make_agent(
             response=AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("hi")])])
         )
-        with pytest.raises(ValueError, match="resilient_background"):
+        with pytest.raises(ValueError, match="background_recovery"):
             ResponsesHostServer(
                 agent,
                 response_store=FileResponseStore(storage_dir=tmp_path),
-                resilient_background=True,
+                background_recovery=True,
             )
 
     def test_init_rejects_removed_options(self) -> None:
@@ -3556,7 +3556,7 @@ class TestAgentSessionPersistence:
             session_store=SessionStore(),
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
         )
         request = CreateResponse(input="hello", store=True, background=True)
@@ -3604,7 +3604,7 @@ class TestAgentSessionPersistence:
             session_store=SessionStore(),
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
         )
         request = CreateResponse(input="hello", store=True, background=True)
@@ -3666,7 +3666,7 @@ class TestAgentSessionPersistence:
             session_store=SessionStore(),
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
         )
         request = CreateResponse(input="hello", store=True, background=True)
@@ -3716,7 +3716,7 @@ class TestAgentSessionPersistence:
             session_store=store,
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
             parse_input=_temperature_turn,
         )
@@ -3791,7 +3791,7 @@ class TestAgentSessionPersistence:
             session_store=store,
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
         )
         context = ResponseContext(
@@ -3827,7 +3827,7 @@ class TestAgentSessionPersistence:
             session_store=SessionStore(),
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
         )
         request = CreateResponse(input="hello", store=True, background=True)
@@ -3871,7 +3871,7 @@ class TestAgentSessionPersistence:
             session_store=store,
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
         )
         request = CreateResponse(
@@ -3903,7 +3903,7 @@ class TestAgentSessionPersistence:
             session_store=store,
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
         )
         recovered_context = ResponseContext(response_id="outer-recover", mode_flags=MagicMock())
@@ -3955,7 +3955,7 @@ class TestAgentSessionPersistence:
             session_store=store,
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
         )
         request = CreateResponse(input="request", store=True, background=True)
@@ -4030,7 +4030,7 @@ class TestAgentSessionPersistence:
                 agent,
                 history_source="inference_service",
                 background_source="inference_service",
-                resilient_background=True,
+                background_recovery=True,
                 response_store=FileResponseStore(storage_dir=tmp_path),
                 parse_input=_temperature_turn,
             )
@@ -4117,7 +4117,7 @@ class TestAgentSessionPersistence:
                 agent,
                 history_source="inference_service",
                 background_source="inference_service",
-                resilient_background=True,
+                background_recovery=True,
                 response_store=FileResponseStore(storage_dir=tmp_path),
             )
 
@@ -4307,7 +4307,7 @@ class TestAgentSessionPersistence:
             session_store=store,
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
             parse_input=_temperature_turn,
         )
@@ -4451,7 +4451,7 @@ class TestAgentSessionPersistence:
             session_store=store,
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
         )
         response_id = f"outer-{stage}-{interruption}"
@@ -4567,7 +4567,7 @@ class TestAgentSessionPersistence:
                 agent,
                 history_source="inference_service",
                 background_source="inference_service",
-                resilient_background=True,
+                background_recovery=True,
                 response_store=FileResponseStore(storage_dir=tmp_path),
             )
 
@@ -4676,7 +4676,7 @@ class TestAgentSessionPersistence:
                 session_store=store,
                 history_source="inference_service",
                 background_source="inference_service",
-                resilient_background=True,
+                background_recovery=True,
                 response_store=FileResponseStore(storage_dir=tmp_path),
             )
 
@@ -4755,7 +4755,7 @@ class TestAgentSessionPersistence:
             session_store=FailingTokenStore() if phase == "save" else SessionStore(),
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
         )
         request = CreateResponse(input="hello", store=True, background=True)
@@ -11002,7 +11002,7 @@ class TestFunctionApprovalRoundTrip:
             session_store=store,
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
         )
         request = CreateResponse(input="hello", store=True, background=True)
@@ -12454,7 +12454,7 @@ class TestFunctionApprovalRoundTrip:
             session_store=store,
             history_source="inference_service",
             background_source="inference_service",
-            resilient_background=True,
+            background_recovery=True,
             response_store=FileResponseStore(storage_dir=tmp_path),
         )
         with patch.object(

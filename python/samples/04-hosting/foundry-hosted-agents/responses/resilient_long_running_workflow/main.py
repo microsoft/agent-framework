@@ -14,7 +14,6 @@ from agent_framework.foundry import (
     ResponsesWorkflowHostServer,
     WorkflowTurn,
 )
-from azure.ai.agentserver.core.tasks import set_resilient_tasks_enabled
 from pydantic import BaseModel, Field
 
 
@@ -63,15 +62,13 @@ def parse_input(request: ResponsesRequest) -> WorkflowTurn[CountdownRequest]:
 
 
 def main() -> None:
-    # The application's explicit SDK task opt-in is separate from output checkpointing.
-    set_resilient_tasks_enabled(True)
     ResponsesWorkflowHostServer(
         workflow=build_workflow,
         parse_input=parse_input,
         checkpoint_store_provider=CheckpointStoreProvider(
             allowed_checkpoint_types=[f"{CountdownRequest.__module__}:{CountdownRequest.__qualname__}"],
         ),
-        resilient_background=True,
+        background_recovery=True,
     ).run()
 
 
