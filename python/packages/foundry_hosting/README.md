@@ -932,6 +932,16 @@ native pending request snapshot. Hosting resolves the wire metadata through the
 scoped response provider, independently of model-history limits, then delegates
 binding and consumption to Core. Native workflow authority remains in its exact checkpoint.
 
+**Known limitation: an approved call can run more than once.** The hosts do not guarantee
+that an approved function runs exactly once. The host saves session snapshots under both the
+response ID and the conversation ID, and each snapshot can still show the same approval as pending.
+A client that switches between a `previous_response_id` chain and a named conversation, or that
+continues from an older response, can approve and run the same function again. Separate workers
+that load different snapshots can do the same. A function also stays pending until the run completes
+and the session is saved, so if the host stops while the approved function runs, a retry can run it
+again (#10650). Make functions with side effects idempotent, or deduplicate them in the application,
+for example with the approval or call ID.
+
 **Continuation batches (#9530):** `ResponsesHostServer` requires one decision for
 every unanswered MCP approval already issued to the client. A complete batch may
 mix approvals and rejections. Middleware-queued approvals are issued one at a time,

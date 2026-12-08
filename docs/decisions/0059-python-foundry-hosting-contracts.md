@@ -216,6 +216,10 @@ exports without silently migrating old pending work or wire records without occu
 This migration preserves Core's existing session-level guarantees. Durable single-consumption across
 workers and independently restored old snapshots requires separate native session-store coordination.
 Do not implement that guarantee in a hosting-specific approval manager.
+Until then, document that an approved function can run more than once: when a client switches between
+a response chain and a conversation, continues from an older snapshot, or retries after the host stops
+during dispatch and before the session is saved. A durable dispatched or outcome-unknown state is
+tracked in #10650.
 
 For #9530, both Responses hosts require complete MCP approval batches. The agent host validates all
 unanswered approvals already issued to the client before agent initialization or dispatch and rejects
