@@ -29,6 +29,15 @@ from azure.identity.aio import AzureCliCredential, ManagedIdentityCredential
 from dotenv import load_dotenv
 
 
+def _skills_extensions() -> list[MCPSkillsExtension]:
+    """Opt into MCP Skills when the installed MCP SDK ships it; otherwise the Toolbox uses the legacy index."""
+    try:
+        import mcp.client.extensions.skills  # noqa: F401
+    except ImportError:
+        return []
+    return [MCPSkillsExtension()]
+
+
 def create_agent() -> Agent:
     """Keep skill caches, credentials and the MCP lifecycle request-owned."""
     endpoint = os.environ["FOUNDRY_PROJECT_ENDPOINT"]
@@ -54,7 +63,7 @@ def create_agent() -> Agent:
     # One Toolbox per request: listed skills stay bound to the MCP session that listed them, and a
     # shared Toolbox reconnects when another request's call ID differs, invalidating those skills.
     # tools= connects the MCP session; context_providers= reads skills from that same session.
-    toolbox = FoundryToolbox(credential, load_tools=False, extensions=[MCPSkillsExtension()])
+    toolbox = FoundryToolbox(credential, load_tools=False, extensions=_skills_extensions())
     skills_provider = toolbox.as_skills_provider(disable_load_skill_approval=True)
     client = RequestClient(
         project_endpoint=endpoint,

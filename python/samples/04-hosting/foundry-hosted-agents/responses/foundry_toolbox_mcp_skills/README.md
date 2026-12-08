@@ -23,8 +23,8 @@ The `FoundryToolbox` is attached to the agent and its skills are exposed through
 
 [`main.py`](main.py) uses `FoundryChatClient` from the Agent Framework to create an OpenAI-compatible Responses client. It then:
 
-1. Constructs a `FoundryToolbox(credential, load_tools=False, extensions=[MCPSkillsExtension()])`. The toolbox resolves its MCP endpoint from `TOOLBOX_ENDPOINT`, authenticates every request with the credential, and forwards the platform per-request call-id. `load_tools=False` keeps the toolbox's tools hidden so only its Agent Skills are surfaced.
-2. Calls `toolbox.as_skills_provider()`, which uses the Skills extension when advertised by the server, otherwise reading the legacy `skill://index.json` resource.
+1. Constructs a `FoundryToolbox(credential, load_tools=False, extensions=...)`, registering `MCPSkillsExtension()` only when the installed MCP SDK includes Skills. The toolbox resolves its MCP endpoint from `TOOLBOX_ENDPOINT`, authenticates every request with the credential, and forwards the platform per-request call-id. `load_tools=False` keeps the toolbox's tools hidden so only its Agent Skills are surfaced.
+2. Calls `toolbox.as_skills_provider()`, which uses the Skills extension when it is registered and advertised by the server, otherwise reading the legacy `skill://index.json` resource.
 3. Passes the toolbox via `tools=` **and** the provider via `context_providers=`. The `tools=` wiring connects the MCP session (the connection the provider reads from); the `context_providers=` wiring runs the advertise/load logic over that session. Both are required — see [main.py](main.py) for the full implementation.
 
 ### Agent hosting
@@ -67,7 +67,7 @@ Each file includes a unique `*-CANARY-*` token that the model is asked to echo, 
 ## Prerequisites
 
 - Python 3.12+
-- An MCP SDK build containing the Skills extension. The repository currently uses a development SDK pin; the sample requires that capability when run outside the workspace too.
+- Optional: an MCP SDK build containing the Skills extension. Published MCP releases don't include it yet (the repository uses a development SDK pin); without it, the sample reads the legacy `skill://index.json`.
 - A Microsoft Foundry project with a deployed model (e.g., `gpt-5`)
 - **Azure Developer CLI (`azd`)** 1.25+ with the unified Foundry extension bundle:
   ```bash

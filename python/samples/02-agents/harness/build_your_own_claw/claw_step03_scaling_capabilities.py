@@ -189,9 +189,9 @@ async def _build_skills_provider(stack: AsyncExitStack) -> SkillsProvider:
 
     toolbox_url = os.environ.get("FOUNDRY_TOOLBOX_MCP_SERVER_URL")
     if toolbox_url:
-        credential = stack.enter_context(AzureCliCredential())
+        # The stack keeps the Toolbox's MCP connection open for the agent's lifetime.
         toolbox = await stack.enter_async_context(
-            FoundryToolbox(credential, url=toolbox_url, load_tools=False, extensions=[MCPSkillsExtension()])
+            FoundryToolbox(AzureCliCredential(), url=toolbox_url, load_tools=False, extensions=_skills_extensions())
         )
         sources.append(toolbox.skills_source())
         print("Foundry skills enabled (Toolbox MCP).")
@@ -200,6 +200,15 @@ async def _build_skills_provider(stack: AsyncExitStack) -> SkillsProvider:
 
     source: SkillsSource = sources[0] if len(sources) == 1 else AggregatingSkillsSource(sources)
     return SkillsProvider(DeduplicatingSkillsSource(source))
+
+
+def _skills_extensions() -> list[MCPSkillsExtension]:
+    """Opt into MCP Skills when the installed MCP SDK ships it; otherwise the Toolbox uses the legacy index."""
+    try:
+        import mcp.client.extensions.skills  # noqa: F401
+    except ImportError:
+        return []
+    return [MCPSkillsExtension()]
 
 
 # </skills>

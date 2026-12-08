@@ -1119,6 +1119,27 @@ async def test_listed_skill_fails_after_identity_reconnect_without_downgrade() -
         await toolbox.close()
 
 
+async def test_cached_extension_skills_relist_after_same_identity_reconnect() -> None:
+    server = _ToolboxLoopbackServer(skills_extension=True)
+    toolbox = FoundryToolbox(
+        _FakeCredential(),  # type: ignore
+        url="https://h/toolboxes/tb/mcp",
+        load_tools=False,
+        extensions=[MCPSkillsExtension()],
+    )
+    await _attach_loopback_transport(toolbox, server)
+    try:
+        await _run_with_request_context("CALL-A", toolbox.connect)
+        source = toolbox.as_skills_provider()._source
+        await _run_with_request_context("CALL-A", lambda: source.get_skills(_source_context()))
+        await _run_with_request_context("CALL-A", lambda: toolbox.connect(reset=True))
+        skills = await _run_with_request_context("CALL-A", lambda: source.get_skills(_source_context()))
+        assert "Body" in await _run_with_request_context("CALL-A", skills[0].get_content)
+        assert len(server.requests_for("skills/list")) == 2
+    finally:
+        await toolbox.close()
+
+
 async def test_secure_toolbox_skills_preserve_identity_scope_and_result_label() -> None:
     from agent_framework.security import SecureMCPToolProxy
 
@@ -1253,7 +1274,7 @@ def test_as_skills_provider_forwards_limits() -> None:
     )
     with patch.object(toolbox, "skills_source", wraps=toolbox.skills_source) as factory:
         toolbox.as_skills_provider(disable_caching=True)
-        factory.assert_called_with(MCPSkillsSourceOptions())
+        factory.assert_called_with(MCPSkillsSourceOptions(max_discovery_items=1_000, mcp_skill_discovery_timeout=10))
         toolbox.as_skills_provider(
             disable_caching=True,
             max_discovery_items=None,
@@ -1274,7 +1295,7 @@ def test_as_skills_provider_forwards_limits() -> None:
             )
         )
         toolbox.as_skills_provider(disable_caching=True, mcp_skill_discovery_timeout=5)
-        factory.assert_called_with(MCPSkillsSourceOptions(mcp_skill_discovery_timeout=5))
+        factory.assert_called_with(MCPSkillsSourceOptions(max_discovery_items=1_000, mcp_skill_discovery_timeout=5))
 
 
 @pytest.mark.parametrize("value", [0, -1])
