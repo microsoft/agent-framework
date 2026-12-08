@@ -89,11 +89,11 @@ from yaml.nodes import MappingNode, Node, ScalarNode
 from ._feature_stage import ExperimentalFeature, experimental
 from ._filesystem import _is_link_or_reparse_point  # pyright: ignore[reportPrivateUsage]
 from ._mcp import (
-    _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
-    _as_mcp_connection,
-    _log_mcp_exception,
-    _MCPConnection,
-)  # pyright: ignore[reportPrivateUsage]
+    _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,  # pyright: ignore[reportPrivateUsage]
+    _as_mcp_connection,  # pyright: ignore[reportPrivateUsage]
+    _log_mcp_exception,  # pyright: ignore[reportPrivateUsage]
+    _MCPConnection,  # pyright: ignore[reportPrivateUsage]
+)
 from ._middleware import FunctionInvocationContext
 from ._sessions import ContextProvider
 from ._telemetry import FeatureIndex, mark_feature_used
@@ -5029,7 +5029,7 @@ class _ListedMCPSkill(MCPSkill):
         self._dynamic_resources = resources == "dynamic"
         self._server_name = server_name
         self._resource_uris: frozenset[str] | None = (
-            None if self._dynamic_resources else frozenset(resource.uri for resource in resources)
+            None if resources == "dynamic" else frozenset(resource.uri for resource in resources)
         )
         super().__init__(
             frontmatter=SkillFrontmatter(
