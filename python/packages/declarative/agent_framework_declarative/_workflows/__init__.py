@@ -12,10 +12,13 @@ Graph-based execution enables:
 - Full integration with the workflow runtime
 """
 
+from agent_framework import register_checkpoint_type
+
 from ._declarative_base import (
     DECLARATIVE_STATE_KEY,
     ActionComplete,
     ActionTrigger,
+    ConditionResult as _ConditionResult,
     ConversationData,
     DeclarativeActionExecutor,
     DeclarativeMessage,
@@ -165,3 +168,23 @@ __all__ = [
     "WorkflowFactory",
     "WorkflowState",
 ]
+
+# Declarative types that cross restricted checkpoint deserialization boundaries.
+for _checkpoint_type in (
+    ActionTrigger,
+    ActionComplete,
+    _ConditionResult,
+    LoopIterationResult,
+    LoopControl,
+    ExternalInputRequest,
+    ExternalInputResponse,
+    AgentExternalInputRequest,
+    AgentExternalInputResponse,
+    ToolApprovalRequest,
+    ToolApprovalResponse,
+    MCPToolApprovalRequest,
+    ExternalLoopState,
+):
+    register_checkpoint_type(_checkpoint_type)
+
+del _checkpoint_type
