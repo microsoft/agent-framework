@@ -1090,32 +1090,35 @@ async def test_output_item_tracker_emits_native_web_search_call_action() -> None
     ]
 
 
-@pytest.mark.parametrize("arguments", [None, {"type": "unknown"}, {"type": "find_in_page", "url": "https://x.test"}])
+@pytest.mark.parametrize(
+    "arguments",
+    [None, {}, {"type": "unknown"}, {"type": []}, {"type": "find_in_page", "url": "https://x.test"}],
+)
 @pytest.mark.parametrize("with_result", [False, True])
-async def test_output_item_tracker_rejects_web_search_without_an_action(
-    arguments: dict[str, str] | None, with_result: bool
+async def test_output_item_tracker_omits_web_search_without_a_valid_action(
+    arguments: dict[str, Any] | None, with_result: bool
 ) -> None:
     call = Content.from_search_tool_call(_WEB_SEARCH_ID, tool_name="web_search", arguments=arguments)
     contents = [call]
     if with_result:
-        contents.append(Content.from_search_tool_result(_WEB_SEARCH_ID, tool_name="web_search", result={}))
+        contents.append(Content.from_search_tool_result(_WEB_SEARCH_ID, tool_name="web_search", result={"action": {}}))
     stream = ResponseEventStream(response_id="resp_search")
     stream.emit_created()
     stream.emit_in_progress()
     tracker = _OutputItemTracker(stream)
 
-    with pytest.raises(ValueError, match="web search.*action"):
-        for content in contents:
-            _ = [event async for event in tracker.handle(content)]
-        list(tracker.close(finalize_search=True))
+    for content in contents:
+        _ = [event async for event in tracker.handle(content)]
+    list(tracker.close(finalize_search=True))
 
     assert stream.response["output"] == []
 
 
-async def test_web_search_uses_call_action_when_result_has_no_action() -> None:
+@pytest.mark.parametrize("result_action", [{}, {"type": "invalid"}])
+async def test_web_search_uses_call_action_when_result_action_is_invalid(result_action: dict[str, str]) -> None:
     action = {"type": "search", "query": "kestrel"}
     call = Content.from_search_tool_call(_WEB_SEARCH_ID, tool_name="web_search", arguments=action)
-    result = Content.from_search_tool_result(_WEB_SEARCH_ID, tool_name="web_search", result={"action": {}})
+    result = Content.from_search_tool_result(_WEB_SEARCH_ID, tool_name="web_search", result={"action": result_action})
 
     events, _ = await _tracker_events([call, result])
 
@@ -5877,12 +5880,15 @@ class TestNonStreaming:
 
     @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
     @pytest.mark.parametrize("with_result", [False, True])
-    async def test_web_search_without_action_fails_instead_of_emitting_invalid_output(
+    async def test_web_search_without_valid_action_is_omitted_without_failing_response(
         self, stream: bool, with_result: bool
     ) -> None:
         contents = [Content.from_search_tool_call(_WEB_SEARCH_ID, tool_name="web_search")]
         if with_result:
-            contents.append(Content.from_search_tool_result(_WEB_SEARCH_ID, tool_name="web_search", result={}))
+            contents.append(
+                Content.from_search_tool_result(_WEB_SEARCH_ID, tool_name="web_search", result={"action": {}})
+            )
+        contents.append(Content.from_text("answer"))
         agent = _make_agent(stream_updates=[AgentResponseUpdate(contents=contents, role="assistant")])
 
         resp = await _post(_make_server(agent), stream=stream)
@@ -5890,11 +5896,12 @@ class TestNonStreaming:
         assert resp.status_code == 200
         if stream:
             events = _parse_sse_events(resp.text)
-            body = next(event["data"]["response"] for event in events if event["event"] == "response.failed")
+            body = next(event["data"]["response"] for event in events if event["event"] == "response.completed")
         else:
             body = resp.json()
-        assert body["status"] == "failed"
-        assert body["output"] == []
+        assert body["status"] == "completed"
+        assert [item["type"] for item in body["output"]] == ["message"]
+        assert body["output"][0]["content"][0]["text"] == "answer"
 
     @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
     @pytest.mark.parametrize(

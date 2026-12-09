@@ -44,6 +44,7 @@ results are unavailable (missing or `None`), the client instead sends the known 
 assistant text. This avoids a lookup of a provider item that was never stored, without inventing empty results.
 Known-empty or populated file-search results and web-search actions retain their native replay form.
 Service-side continuation does not resend these search items.
+Web-search history without a valid provider action is omitted during stateless replay.
 
 A search call that follows a reasoning item is replayed only together with that reasoning item, as function calls
 already are. That requires the item's encrypted reasoning content (`Content.protected_data`) in the saved history;

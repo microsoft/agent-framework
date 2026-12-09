@@ -4145,6 +4145,37 @@ def test_native_search_replay_preserves_call_queries_when_result_metadata_is_emp
     TypeAdapter(ResponseInputItemParam).validate_python(replay[0])
 
 
+def test_stateless_web_search_replay_omits_item_without_a_valid_action() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    contents = [
+        Content.from_text_reasoning(id="rs_missing", text="reasoning"),
+        Content.from_search_tool_call("ws_1", tool_name="web_search", arguments={}),
+        Content.from_search_tool_result("ws_1", tool_name="web_search", result={"action": {}}),
+        Content.from_text("answer"),
+    ]
+    messages = [Message("assistant", contents)]
+
+    replay = client._prepare_messages_for_openai(messages, request_uses_service_side_storage=False)
+
+    assert [item["type"] for item in replay] == ["message"]
+    assert "answer" in str(replay[0]["content"])
+    assert messages[0].contents == contents
+
+
+def test_stateless_web_search_replay_uses_valid_call_action_when_result_action_is_invalid() -> None:
+    client = OpenAIChatClient(model="test-model", api_key="test-key")
+    action = {"type": "search", "query": "kestrel"}
+    call = Content.from_search_tool_call("ws_1", tool_name="web_search", arguments=action)
+    result = Content.from_search_tool_result("ws_1", tool_name="web_search", result={"action": {"type": "invalid"}})
+
+    replay = client._prepare_messages_for_openai(
+        [Message("assistant", [call, result])], request_uses_service_side_storage=False
+    )
+
+    assert replay == [{"type": "web_search_call", "id": "ws_1", "status": "completed", "action": action}]
+    TypeAdapter(ResponseInputItemParam).validate_python(replay[0])
+
+
 @pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
 @pytest.mark.parametrize("content_type", ["call", "result"])
 @pytest.mark.parametrize("stream", [False, True])
