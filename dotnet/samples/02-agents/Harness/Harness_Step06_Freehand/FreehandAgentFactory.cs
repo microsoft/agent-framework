@@ -293,8 +293,9 @@ internal static class FreehandAgentFactory
             // Start AgentModeProvider in autonomous "execute" mode so headless runs do not pause waiting for user approval.
             AgentModeProviderOptions = new AgentModeProviderOptions { DefaultMode = "execute" },
             FileMemoryStore = new FileSystemAgentFileStore(memoryDir),
-            // Use BoundedWorkspaceFileStore so auto-approved file_access_* reads reject symlinks, FIFOs, and oversized files.
-            FileAccessStore = new BoundedWorkspaceFileStore(workspace),
+            // Run file_access_* operations inside the Docker container so parent-directory symlinks or FIFOs
+            // stay trapped inside Docker's namespace, memory, PID, and timeout boundaries.
+            FileAccessStore = new DockerWorkspaceFileStore(shell),
             AgentSkillsSource = new AgentFileSkillsSource(skillsDir),
             ToolApprovalAgentOptions = new ToolApprovalAgentOptions
             {

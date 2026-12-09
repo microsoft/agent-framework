@@ -94,7 +94,8 @@ internal sealed class TimeoutOptimizerScenario : IBenchmarkScenario
                             bool better = best is null
                                 || candidate.Rmse < best.Rmse - 1e-12
                                 || (Math.Abs(candidate.Rmse - best.Rmse) <= 1e-12
-                                    && (candidate.Alpha < best.Alpha || (candidate.Alpha == best.Alpha && candidate.Window < best.Window)));
+                                    && (candidate.Alpha < best.Alpha - 1e-12
+                                        || (Math.Abs(candidate.Alpha - best.Alpha) <= 1e-12 && candidate.Window < best.Window)));
                             if (better) { best = candidate; }
                         }
                     }
@@ -341,7 +342,9 @@ internal sealed class TimeoutOptimizerScenario : IBenchmarkScenario
                 foreach (double e in errs) { sq += (e - mean) * (e - mean); }
                 double std = Math.Sqrt(sq / (count - 1));
                 bool better = rmse < bestRmse - 1e-12
-                    || (Math.Abs(rmse - bestRmse) <= 1e-12 && (alpha < bestAlpha || (alpha == bestAlpha && window < bestWindow)));
+                    || (Math.Abs(rmse - bestRmse) <= 1e-12
+                        && (alpha < bestAlpha - 1e-12
+                            || (Math.Abs(alpha - bestAlpha) <= 1e-12 && window < bestWindow)));
                 if (better)
                 {
                     bestRmse = rmse;
@@ -693,7 +696,9 @@ internal sealed class TimeoutOptimizerScenario : IBenchmarkScenario
                         foreach (double e in errs) { sq += (e - mean) * (e - mean); }
                         double std = Math.Sqrt(sq / (count - 1));
                         bool better = rmse < bestRmse - 1e-12
-                            || (Math.Abs(rmse - bestRmse) <= 1e-12 && (alpha < bestAlpha || (alpha == bestAlpha && window < bestWindow)));
+                            || (Math.Abs(rmse - bestRmse) <= 1e-12
+                                && (alpha < bestAlpha - 1e-12
+                                    || (Math.Abs(alpha - bestAlpha) <= 1e-12 && window < bestWindow)));
                         if (better)
                         {
                             bestRmse = rmse;
