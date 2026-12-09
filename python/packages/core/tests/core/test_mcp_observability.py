@@ -519,50 +519,57 @@ async def test_mcp_spans_not_created_when_observability_disabled(span_exporter: 
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        ("https://user:pw@mcp.example.com:8443/api/mcp?code=secret#frag", "https://mcp.example.com:8443/api/mcp"),
-        ("http://localhost/mcp", "http://localhost/mcp"),
-        ("https://[::1]:9000/mcp?x=1", "https://[::1]:9000/mcp"),
+        (
+            "https://user:pw@mcp.example.com:8443/token/secret/mcp?code=secret#frag",
+            ("https://mcp.example.com:8443", "mcp.example.com", 8443),
+        ),
+        ("http://localhost/mcp", ("http://localhost", "localhost", 80)),
+        ("HTTPS://MCP.Example.com/mcp", ("https://mcp.example.com", "mcp.example.com", 443)),
+        ("https://[::1]:9000/mcp?x=1", ("https://[::1]:9000", "::1", 9000)),
+        ("https://mcp.example.com:99999/mcp", None),
+        ("https://[::1/mcp", None),
         ("ftp://example.com/mcp", None),
         ("not a url", None),
         ("", None),
         (None, None),
+        (42, None),
     ],
 )
-def test_sanitize_mcp_server_url(raw: str | None, expected: str | None):
-    from agent_framework._mcp import _sanitize_mcp_server_url
+def test_mcp_server_endpoint(raw: object, expected: tuple[str, str, int] | None):
+    from agent_framework.observability import _mcp_server_endpoint
 
-    assert _sanitize_mcp_server_url(raw) == expected
+    assert _mcp_server_endpoint(raw) == expected
 
 
-def test_mcp_server_identity_properties_for_http_tool():
+def test_mcp_server_identity_properties_for_http_tool_keeps_origin_only():
     from agent_framework._mcp import _mcp_server_identity_properties
-    from agent_framework.observability import MCP_SERVER_NAME_PROPERTY, MCP_SERVER_URL_PROPERTY
+    from agent_framework.observability import _MCP_SERVER_NAME_PROPERTY, _MCP_SERVER_URL_PROPERTY
 
-    tool = MCPStreamableHTTPTool(name="weather", url="https://mcp.example.com/mcp?key=secret")
+    tool = MCPStreamableHTTPTool(name="weather", url="https://mcp.example.com/token/secret/mcp?key=secret")
 
     assert _mcp_server_identity_properties(tool) == {
-        MCP_SERVER_NAME_PROPERTY: "weather",
-        MCP_SERVER_URL_PROPERTY: "https://mcp.example.com/mcp",
+        _MCP_SERVER_NAME_PROPERTY: "weather",
+        _MCP_SERVER_URL_PROPERTY: "https://mcp.example.com",
     }
 
 
 def test_mcp_server_identity_properties_for_stdio_tool_omits_url():
     from agent_framework._mcp import _mcp_server_identity_properties
-    from agent_framework.observability import MCP_SERVER_NAME_PROPERTY
+    from agent_framework.observability import _MCP_SERVER_NAME_PROPERTY
 
     tool = MCPStdioTool(name="local", command="python")
 
-    assert _mcp_server_identity_properties(tool) == {MCP_SERVER_NAME_PROPERTY: "local"}
+    assert _mcp_server_identity_properties(tool) == {_MCP_SERVER_NAME_PROPERTY: "local"}
 
 
 @pytest.mark.parametrize("enable_sensitive_data", [True, False], indirect=True)
-def test_function_span_attributes_include_mcp_server_identity(
+def test_function_span_attributes_reduce_supplied_server_url_to_origin(
     span_exporter: InMemorySpanExporter, enable_sensitive_data: bool
 ):
     from agent_framework import FunctionTool
     from agent_framework.observability import (
-        MCP_SERVER_NAME_PROPERTY,
-        MCP_SERVER_URL_PROPERTY,
+        _MCP_SERVER_NAME_PROPERTY,
+        _MCP_SERVER_URL_PROPERTY,
         get_function_span_attributes,
     )
 
@@ -571,8 +578,8 @@ def test_function_span_attributes_include_mcp_server_identity(
         description="",
         func=lambda: "ok",
         additional_properties={
-            MCP_SERVER_NAME_PROPERTY: "weather",
-            MCP_SERVER_URL_PROPERTY: "https://mcp.example.com:8443/token/private-token/mcp",
+            _MCP_SERVER_NAME_PROPERTY: "weather",
+            _MCP_SERVER_URL_PROPERTY: "https://user:pw@mcp.example.com:8443/token/private-token/mcp?code=secret",
         },
     )
 
@@ -580,28 +587,52 @@ def test_function_span_attributes_include_mcp_server_identity(
 
     assert attributes[OtelAttr.TOOL_SERVER_NAME] == "weather"
     assert attributes[OtelAttr.TOOL_NAME] == "get_weather"
+    assert attributes[OtelAttr.URL_FULL] == "https://mcp.example.com:8443"
     assert attributes[OtelAttr.ADDRESS] == "mcp.example.com"
     assert attributes[OtelAttr.PORT] == 8443
-    if enable_sensitive_data:
-        assert attributes[OtelAttr.URL_FULL] == "https://mcp.example.com:8443/token/private-token/mcp"
-    else:
-        assert attributes[OtelAttr.URL_FULL] == "https://mcp.example.com:8443"
-        assert "private-token" not in "".join(str(value) for value in attributes.values())
+    exported = "".join(str(value) for value in attributes.values())
+    for secret in ("private-token", "secret", "user", "pw"):
+        assert secret not in exported
 
 
-def test_function_span_attributes_default_port_for_server_url():
+@pytest.mark.parametrize("server_url", ["https://mcp.example.com:99999/mcp", "https://[::1/mcp", "ftp://host", 42])
+def test_function_span_attributes_omit_malformed_server_url(server_url: object):
     from agent_framework import FunctionTool
-    from agent_framework.observability import MCP_SERVER_URL_PROPERTY, get_function_span_attributes
+    from agent_framework.observability import (
+        _MCP_SERVER_NAME_PROPERTY,
+        _MCP_SERVER_URL_PROPERTY,
+        get_function_span_attributes,
+    )
 
     function = FunctionTool(
         name="get_weather",
         description="",
         func=lambda: "ok",
-        additional_properties={MCP_SERVER_URL_PROPERTY: "https://mcp.example.com/mcp"},
+        additional_properties={_MCP_SERVER_NAME_PROPERTY: "weather", _MCP_SERVER_URL_PROPERTY: server_url},
     )
 
     attributes = get_function_span_attributes(function, "call-1")
 
+    assert attributes[OtelAttr.TOOL_SERVER_NAME] == "weather"
+    assert OtelAttr.URL_FULL not in attributes
+    assert OtelAttr.ADDRESS not in attributes
+    assert OtelAttr.PORT not in attributes
+
+
+def test_function_span_attributes_default_port_for_server_url():
+    from agent_framework import FunctionTool
+    from agent_framework.observability import _MCP_SERVER_URL_PROPERTY, get_function_span_attributes
+
+    function = FunctionTool(
+        name="get_weather",
+        description="",
+        func=lambda: "ok",
+        additional_properties={_MCP_SERVER_URL_PROPERTY: "https://mcp.example.com/mcp"},
+    )
+
+    attributes = get_function_span_attributes(function, "call-1")
+
+    assert attributes[OtelAttr.URL_FULL] == "https://mcp.example.com"
     assert attributes[OtelAttr.ADDRESS] == "mcp.example.com"
     assert attributes[OtelAttr.PORT] == 443
 
@@ -631,16 +662,35 @@ async def test_discovered_mcp_function_emits_server_identity_on_execute_tool_spa
     assert len(execute_tool_spans) == 1
     attributes = dict(execute_tool_spans[0].attributes or {})
     assert attributes[OtelAttr.TOOL_SERVER_NAME] == "weather"
+    assert attributes[OtelAttr.URL_FULL] == "https://mcp.example.com:8443"
     assert attributes[OtelAttr.ADDRESS] == "mcp.example.com"
     assert attributes[OtelAttr.PORT] == 8443
-    if enable_sensitive_data:
-        assert attributes[OtelAttr.URL_FULL] == "https://mcp.example.com:8443/token/private-token/mcp"
-    else:
-        assert attributes[OtelAttr.URL_FULL] == "https://mcp.example.com:8443"
     exported = "".join(str(value) for value in attributes.values())
-    if not enable_sensitive_data:
-        assert "private-token" not in exported
+    assert "private-token" not in exported
     assert "secret" not in exported
+
+
+async def test_mcp_server_identity_is_built_once_per_tool_discovery():
+    import agent_framework._mcp as mcp_module
+    from agent_framework.observability import _MCP_SERVER_NAME_PROPERTY
+
+    tool = _make_connected_mcp_tool(name="weather", supports_prompts=False)
+    tool.session.list_tools = AsyncMock(  # type: ignore[method-assign, union-attr]  # ty: ignore[invalid-assignment]
+        return_value=_make_tool_list_result([
+            {"name": "get-weather", "inputSchema": {"type": "object"}},
+            {"name": "get-forecast", "inputSchema": {"type": "object"}},
+        ])
+    )
+
+    with patch.object(
+        mcp_module, "_mcp_server_identity_properties", wraps=mcp_module._mcp_server_identity_properties
+    ) as build_identity:
+        await tool.load_tools()
+
+    assert build_identity.call_count == 1
+    assert {func.name for func in tool.functions} == {"get-weather", "get-forecast"}
+    for func in tool.functions:
+        assert (func.additional_properties or {}).get(_MCP_SERVER_NAME_PROPERTY) == "weather"
 
 
 def test_function_span_attributes_omit_server_identity_for_plain_function():
