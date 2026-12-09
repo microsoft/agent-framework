@@ -26,7 +26,7 @@ levers while keeping safety boundaries on the host:
 
 ## Prerequisites
 
-- [.NET 10 SDK](https://dotnet.microsoft.com/download) (or newer) to build and run the host sample.
+- [.NET 11 SDK](https://dotnet.microsoft.com/download) (required by `dotnet/global.json` when building inside this repository) and the .NET 10 runtime (needed by this sample's `net10.0` host).
 - Docker Desktop or Docker Engine capable of running Linux containers (`mcr.microsoft.com/dotnet/sdk:11.0` is pulled automatically if not cached).
 - A Microsoft Foundry project endpoint and Azure CLI login (`az login`).
 

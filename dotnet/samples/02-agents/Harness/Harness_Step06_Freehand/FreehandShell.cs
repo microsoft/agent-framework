@@ -53,7 +53,8 @@ internal static class FreehandShell
                 User = ResolveContainerUser(),
                 ReadOnlyRoot = true,
                 UnsafeExtraRunArgs = ["--cpus", "2"],
-                Timeout = null, // Enforced per command via GNU timeout inside the container.
+                // Host-side outer safety ceiling above the per-call GNU timeout (which handles per-command deadlines).
+                Timeout = TimeSpan.FromSeconds(MaxTimeoutSeconds + 30),
                 MaxOutputBytes = OutputLimitBytes,
                 // Keep all dotnet/NuGet scratch files under the writable /tmp tmpfs and disable persistent
                 // MSBuild/Roslyn background servers so commands exit cleanly inside a read-only container.
@@ -143,30 +144,48 @@ internal static class FreehandShell
 
         const string InnerExec =
             "bash --noprofile --norc -c '" +
-            "[ -f /tmp/.fh_env ] && source /tmp/.fh_env 2>/dev/null || true; " +
-            "[ -f /tmp/.fh_pwd ] && cd \"$(cat /tmp/.fh_pwd)\" 2>/dev/null || true; " +
-            "trap \"pwd > /tmp/.fh_pwd; export -p | grep -Ev \\\"^declare -x (PWD|OLDPWD|SHLVL|_|BASH.*|EUID|UID|PPID|GROUPS)=\\\" > /tmp/.fh_env 2>/dev/null || true\" EXIT; " +
-            "source /tmp/.fh_cmd.sh'";
+            "[ -f /tmp/.fh_env ] && [ ! -L /tmp/.fh_env ] && source /tmp/.fh_env 2>/dev/null || true; " +
+            "[ -f /tmp/.fh_pwd ] && [ ! -L /tmp/.fh_pwd ] && cd \"$(cat /tmp/.fh_pwd)\" 2>/dev/null || true; " +
+            "trap \"pwd > \\\"$__FH_DIR/pwd.tmp\\\" && rm -rf /tmp/.fh_pwd && mv -fT \\\"$__FH_DIR/pwd.tmp\\\" /tmp/.fh_pwd 2>/dev/null || true; " +
+            "export -p | grep -Ev \\\"^declare -x (PWD|OLDPWD|SHLVL|_|BASH.*|EUID|UID|PPID|GROUPS|__FH_DIR)=\\\" > \\\"$__FH_DIR/env.tmp\\\" 2>/dev/null && rm -rf /tmp/.fh_env && mv -fT \\\"$__FH_DIR/env.tmp\\\" /tmp/.fh_env 2>/dev/null || true\" EXIT; " +
+            "source \"$__FH_DIR/cmd.sh\"'";
 
         string runnerScript = string.Create(
             CultureInfo.InvariantCulture,
-            $"{{ {{ {{ {InnerExec}; echo $? > /tmp/.fh_rc; }} 2>&1 1>&3 | perl /tmp/.fh_cap.pl {ContainerStreamCapBytes} >&2; }} 3>&1 | perl /tmp/.fh_cap.pl {ContainerStreamCapBytes}; }}\n");
+            $"{{ {{ {{ {InnerExec}; echo $? > \"$__FH_DIR/rc\"; }} 2>&1 1>&3 | perl \"$__FH_DIR/cap.pl\" {ContainerStreamCapBytes} >&2; }} 3>&1 | perl \"$__FH_DIR/cap.pl\" {ContainerStreamCapBytes}; }}\n");
         string runnerEncoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(runnerScript));
 
-        // Wrap GNU timeout around the full capture runner script so lingering background children holding
-        // stdout/stderr pipes open are killed when the deadline expires.
+        // Perform ALL staging inside the GNU timeout-bounded process using a fresh mktemp -d directory so
+        // no file operations happen before timeout starts and a prior command cannot pre-plant a FIFO at
+        // predictable staging paths. Also enforce a host-side watchdog deadline on executor.RunAsync.
+        const string StagedExecScript =
+            "__fh_d=\"$(mktemp -d /tmp/.fh.XXXXXX)\" || exit 1; " +
+            "trap \"rm -rf \\\"$__fh_d\\\"\" EXIT; " +
+            "printf \"%s\" \"$1\" | base64 -d > \"$__fh_d/cmd.sh\" || exit 1; " +
+            "printf \"%s\" \"$2\" | base64 -d > \"$__fh_d/cap.pl\" || exit 1; " +
+            "printf \"%s\" \"$3\" | base64 -d > \"$__fh_d/run.sh\" || exit 1; " +
+            "__FH_DIR=\"$__fh_d\" bash --noprofile --norc \"$__fh_d/run.sh\"; " +
+            "exit \"$(cat \"$__fh_d/rc\" 2>/dev/null || echo 1)\"";
+
         string wrapped =
-            $"printf '%s' '{encoded}' | base64 -d > /tmp/.fh_cmd.sh && " +
-            $"printf '%s' '{filterEncoded}' | base64 -d > /tmp/.fh_cap.pl && " +
-            $"printf '%s' '{runnerEncoded}' | base64 -d > /tmp/.fh_run.sh && " +
-            "rm -f /tmp/.fh_rc && " +
-            string.Create(CultureInfo.InvariantCulture, $"timeout --signal=INT --kill-after=5 {effectiveSeconds} bash --noprofile --norc /tmp/.fh_run.sh; ") +
+            string.Create(CultureInfo.InvariantCulture, $"timeout --signal=INT --kill-after=5 {effectiveSeconds} ") +
+            $"bash --noprofile --norc -c '{StagedExecScript}' _ '{encoded}' '{filterEncoded}' '{runnerEncoded}'; " +
             "__fh_to=$?; " +
             "if [ \"$__fh_to\" -eq 124 ] || [ \"$__fh_to\" -eq 137 ]; then (exit 124); " +
-            "else (exit \"$(cat /tmp/.fh_rc 2>/dev/null || echo \"$__fh_to\")\"); fi";
+            "else (exit \"$__fh_to\"); fi";
 
-        ShellResult result = await executor.RunAsync(wrapped, cancellationToken).ConfigureAwait(false);
-        return result.ExitCode == 124 ? result with { TimedOut = true } : result;
+        using CancellationTokenSource watchdogCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        watchdogCts.CancelAfter(TimeSpan.FromSeconds(effectiveSeconds + 20));
+        try
+        {
+            ShellResult result = await executor.RunAsync(wrapped, watchdogCts.Token).ConfigureAwait(false);
+            return result.ExitCode == 124 ? result with { TimedOut = true } : result;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && watchdogCts.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Command exceeded the host-side watchdog limit ({effectiveSeconds + 20}s).");
+        }
     }
 
     private static string FindDockerBinaryPath()

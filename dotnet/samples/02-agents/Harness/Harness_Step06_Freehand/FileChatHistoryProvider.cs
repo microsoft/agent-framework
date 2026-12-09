@@ -92,6 +92,15 @@ internal sealed partial class FileChatHistoryProvider : ChatHistoryProvider
             return this._lastKnownGoodMessages;
         }
 
+        if (Directory.Exists(this._transcriptPath))
+        {
+            this.ModelEditCount++;
+            this.RevertedEditCount++;
+            this._pendingDiagnostic = "[transcript edit reverted: transcript.jsonl cannot be a directory.]";
+            await this.RestoreLastKnownGoodAsync(cancellationToken).ConfigureAwait(false);
+            return this._lastKnownGoodMessages;
+        }
+
         if (!File.Exists(this._transcriptPath))
         {
             // If a previously persisted transcript was deleted during a tool call, restore the last known valid
@@ -236,6 +245,21 @@ internal sealed partial class FileChatHistoryProvider : ChatHistoryProvider
                 await fs.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
 
+            // File.Move cannot overwrite an existing directory (or directory symlink). Remove a directory symlink
+            // itself or quarantine an unexpected real directory aside before restoring the transcript file.
+            if (Directory.Exists(this._transcriptPath))
+            {
+                if (IsSymlinkOrReparsePoint(this._transcriptPath))
+                {
+                    Directory.Delete(this._transcriptPath, recursive: false);
+                }
+                else
+                {
+                    string quarantinePath = Path.Join(this._workspaceRoot, $".transcript.unexpected-dir.{Guid.NewGuid():N}");
+                    Directory.Move(this._transcriptPath, quarantinePath);
+                }
+            }
+
             File.Move(tempPath, this._transcriptPath, overwrite: true);
         }
         catch
@@ -303,7 +327,11 @@ internal sealed partial class FileChatHistoryProvider : ChatHistoryProvider
 
             foreach (string callId in callIds)
             {
-                openCallIds.Add(callId);
+                if (!openCallIds.Add(callId))
+                {
+                    error = $"duplicate unresolved tool call ID '{callId}'.";
+                    return false;
+                }
             }
         }
 
