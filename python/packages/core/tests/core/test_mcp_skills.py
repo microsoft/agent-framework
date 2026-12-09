@@ -33,7 +33,6 @@ from mcp.types import (
 from agent_framework import (
     CachingSkillsSource,
     FileSkill,
-    FilteringSkillsSource,
     InlineSkill,
     MCPSkill,
     MCPSkillResource,
@@ -1130,31 +1129,47 @@ class TestListedMCPSkill:
     async def test_integrity_failure_does_not_cache_resource(
         self, descriptor: MCPListedSkill, client: AsyncMock, invalid: str, error: str
     ) -> None:
-        client.read_resource.side_effect = [_make_text_result(invalid), _make_text_result("Checklist")]
+        client.read_resource.side_effect = [
+            _make_text_result(invalid),
+            _make_text_result(invalid),
+            _make_text_result("Checklist"),
+        ]
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
         with pytest.raises(ValueError, match=error):
             await skill.get_resource("references/checklist.md")
         resource = await skill.get_resource("references/checklist.md")
         assert resource is not None
         assert await resource.read() == "Checklist"
-        assert client.read_resource.await_count == 2
+        assert client.read_resource.await_count == 3
 
-    async def test_integrity_mismatch_fails_without_changing_skill(
+    async def test_persistent_mismatch_fails_after_one_refresh_read_without_changing_skill(
         self, descriptor: MCPListedSkill, client: AsyncMock
     ) -> None:
         client.read_resource.return_value = _make_text_result("Checklist v2")
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
-        assert not skill.needs_refresh
-        for _ in range(2):
-            with pytest.raises(ValueError, match="byte size"):
-                await skill.get_resource("references/checklist.md")
-        assert skill.needs_refresh
+        with pytest.raises(ValueError, match="byte size"):
+            await skill.get_resource("references/checklist.md")
         assert skill.advertised_skill == descriptor
-        assert (
-            client.read_resource.await_args_list
-            == [call("skill://unit-converter/references/checklist.md", cache_mode="use")] * 2
-        )
+        uri = "skill://unit-converter/references/checklist.md"
+        assert client.read_resource.await_args_list == [
+            call(uri, cache_mode="use"),
+            call(uri, cache_mode="refresh"),
+        ]
         client.extension.assert_not_called()
+
+    async def test_stale_sdk_response_is_replaced_by_one_refresh_read(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        client.read_resource.side_effect = [_make_text_result("Checklist v0"), _make_text_result("Checklist")]
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        resource = await skill.get_resource("references/checklist.md")
+        assert resource is not None
+        assert await resource.read() == "Checklist"
+        uri = "skill://unit-converter/references/checklist.md"
+        assert client.read_resource.await_args_list == [
+            call(uri, cache_mode="use"),
+            call(uri, cache_mode="refresh"),
+        ]
 
     async def test_mismatch_logs_redact_resource_uri(
         self, descriptor: MCPListedSkill, client: AsyncMock, caplog: pytest.LogCaptureFixture
@@ -1389,12 +1404,16 @@ class TestListedMCPSkill:
     ) -> None:
         descriptor.resources = "dynamic"
         invalid = LISTED_SKILL_MD.replace("owner: example", "owner: changed")
-        client.read_resource.side_effect = [_make_text_result(invalid), _make_text_result(LISTED_SKILL_MD)]
+        client.read_resource.side_effect = [
+            _make_text_result(invalid),
+            _make_text_result(invalid),
+            _make_text_result(LISTED_SKILL_MD),
+        ]
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client, max_skill_size_bytes=200)
         with pytest.raises(ValueError, match="frontmatter that differs"):
             await skill.get_content()
         assert await skill.get_content() == LISTED_SKILL_MD
-        assert client.read_resource.await_count == 2
+        assert client.read_resource.await_count == 3
 
     async def test_dynamic_repeated_reads_do_not_double_count_budget(
         self, descriptor: MCPListedSkill, client: AsyncMock
@@ -1501,12 +1520,11 @@ class TestListedMCPSkill:
         with pytest.raises(ValueError, match="maximum resource size"):
             await skill.get_resource("data.bin")
 
-    async def test_invalid_sdk_cached_response_is_reverified_until_expiry(self, descriptor: MCPListedSkill) -> None:
+    async def test_stale_sdk_cached_response_is_refreshed_once(self, descriptor: MCPListedSkill) -> None:
         from mcp.client.caching import CacheConfig
         from mcp.server import Server, ServerRequestContext
         from mcp.types import ReadResourceRequestParams
 
-        now = [100.0]
         content = LISTED_SKILL_MD.replace("Body content", "Body xontent")
         reads = 0
 
@@ -1517,21 +1535,49 @@ class TestListedMCPSkill:
             reads += 1
             return ReadResourceResult(
                 contents=[TextResourceContents(uri=str(params.uri), text=content)],
-                ttl_ms=1000,
+                ttl_ms=60_000,
                 cache_scope="private",
             )
 
         server = Server("cached-skills", on_read_resource=read_resource)
-        async with Client(server, cache=CacheConfig(clock=lambda: now[0])) as client:
+        async with Client(server, cache=CacheConfig()) as client:
+            # An earlier read cached content that no longer matches the listing.
+            await client.read_resource(descriptor.uri)
+            content = LISTED_SKILL_MD
+            skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+            assert await skill.get_content() == LISTED_SKILL_MD
+            assert reads == 2
+            # The refresh read replaced the cached response, so later reads are served from the cache.
+            assert await skill.get_content() == LISTED_SKILL_MD
+            assert reads == 2
+
+    async def test_persistent_mismatch_with_sdk_cache_fails_after_one_refresh(self, descriptor: MCPListedSkill) -> None:
+        from mcp.client.caching import CacheConfig
+        from mcp.server import Server, ServerRequestContext
+        from mcp.types import ReadResourceRequestParams
+
+        reads = 0
+
+        async def read_resource(
+            _ctx: ServerRequestContext[Any], params: ReadResourceRequestParams
+        ) -> ReadResourceResult:
+            nonlocal reads
+            reads += 1
+            return ReadResourceResult(
+                contents=[
+                    TextResourceContents(
+                        uri=str(params.uri), text=LISTED_SKILL_MD.replace("Body content", "Body xontent")
+                    )
+                ],
+                ttl_ms=60_000,
+                cache_scope="private",
+            )
+
+        server = Server("cached-skills", on_read_resource=read_resource)
+        async with Client(server, cache=CacheConfig()) as client:
             skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
             with pytest.raises(ValueError, match="SHA-256"):
                 await skill.get_content()
-            content = LISTED_SKILL_MD
-            with pytest.raises(ValueError, match="SHA-256"):
-                await skill.get_content()
-            assert reads == 1
-            now[0] += 2
-            assert await skill.get_content() == LISTED_SKILL_MD
             assert reads == 2
 
     async def test_sdk_private_cache_isolated_between_originating_clients(self, descriptor: MCPListedSkill) -> None:
@@ -2301,208 +2347,34 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         assert reads == [skill_md_uri, nested_resource_uri]
 
-    @pytest.mark.parametrize("outcome", ["replaced", "invalid-params", "not-found", "fails"])
-    async def test_caching_source_refreshes_only_marked_skill(self, outcome: str) -> None:
+    async def test_outdated_listing_recovers_on_the_next_listing(self) -> None:
         from mcp.client.extensions.skills import Skills
-        from mcp.shared.skills import GetSkillParams, GetSkillResult, ListSkillsResult
+        from mcp.shared.skills import ListSkillsResult
 
-        updated = make_listed_skill(checklist="Checklist v2")
-        listings: list[str] = []
-        fetched: list[str] = []
+        listings = [make_listed_skill(), make_listed_skill(checklist="Checklist v2")]
+        listed: list[int] = []
 
         async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
-            listings.append("list")
-            return ListSkillsResult(skills=[make_listed_skill(), make_listed_skill("other", dynamic=True)])
+            listed.append(len(listed))
+            return ListSkillsResult(skills=[listings[min(len(listed) - 1, 1)]])
 
-        async def get_skill(_ctx: Any, params: GetSkillParams) -> GetSkillResult:
-            fetched.append(params.uri)
-            if outcome == "invalid-params":
-                raise MCPError(INVALID_PARAMS, "unknown skill")
-            if outcome == "not-found":
-                raise MCPError(-32002, "not found")
-            if outcome == "fails":
-                raise RuntimeError("get failed")
-            return GetSkillResult(skill=updated)
-
-        server, _ = make_skills_server(self._RESOURCES, list_skills=list_skills, get_skill=get_skill)
-        stale_result = _make_text_result("Checklist v2", uri=self._CHECKLIST_URI)
-        async with Client(server, extensions=[Skills()]) as client:
-            source = CachingSkillsSource(MCPSkillsSource(client=client))
-            first = await source.get_skills(_SOURCE_CTX)
-            stale, unaffected = first
-            assert isinstance(stale, _ListedMCPSkill)
-
-            with patch.object(client, "read_resource", AsyncMock(return_value=stale_result)):
-                with pytest.raises(ValueError, match="byte size"):
-                    await stale.get_resource("references/checklist.md")
-
-                if outcome == "fails":
-                    with pytest.raises(MCPError):
-                        await source.get_skills(_SOURCE_CTX)
-                    assert list(source._cached_skills.values()) == [first]  # pyright: ignore[reportPrivateUsage]
-                    assert stale.needs_refresh
-                else:
-                    second = await source.get_skills(_SOURCE_CTX)
-                    assert second is not first
-                    assert first == [stale, unaffected]
-                    assert stale.advertised_skill == make_listed_skill()
-                    if outcome == "replaced":
-                        assert len(second) == 2
-                        assert second[1] is unaffected
-                        replacement = second[0]
-                        assert isinstance(replacement, _ListedMCPSkill)
-                        assert replacement is not stale
-                        assert replacement.advertised_skill == updated
-                        assert replacement.server_name == "catalog"
-                        resource = await replacement.get_resource("references/checklist.md")
-                        assert resource is not None
-                        assert await resource.read() == "Checklist v2"
-                    else:
-                        assert second == [unaffected]
-                    assert await source.get_skills(_SOURCE_CTX) is second
-        assert listings == ["list"]
-        assert fetched == [stale.skill_uri]
-
-    async def test_refreshed_skill_passes_through_filters_below_the_cache(self) -> None:
-        from mcp.client.extensions.skills import Skills
-        from mcp.shared.skills import GetSkillResult
-
-        async def get_skill(_ctx: Any, _params: Any) -> GetSkillResult:
-            return GetSkillResult(skill=make_listed_skill(checklist="Checklist v2", description="Internal only."))
-
-        server, _ = make_skills_server(self._RESOURCES, get_skill=get_skill)
-        async with Client(server, extensions=[Skills()]) as client:
-            source = CachingSkillsSource(
-                FilteringSkillsSource(
-                    MCPSkillsSource(client=client),
-                    predicate=lambda skill, _context: "Internal" not in skill.frontmatter.description,
-                )
-            )
-            first = await source.get_skills(_SOURCE_CTX)
-            [stale] = first
-            assert isinstance(stale, _ListedMCPSkill)
-            stale_result = _make_text_result("Checklist v2", uri=self._CHECKLIST_URI)
-            with (
-                patch.object(client, "read_resource", AsyncMock(return_value=stale_result)),
-                pytest.raises(ValueError, match="byte size"),
-            ):
-                await stale.get_resource("references/checklist.md")
-
-            assert await source.get_skills(_SOURCE_CTX) == []
-
-    async def test_unwrapped_source_refreshes_marked_skill_without_relisting(self) -> None:
-        from mcp.client.extensions.skills import Skills
-        from mcp.shared.skills import GetSkillResult, ListSkillsResult
-
-        listings: list[str] = []
-        fetched: list[str] = []
-
-        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
-            listings.append("list")
-            return ListSkillsResult(skills=[make_listed_skill()])
-
-        async def get_skill(_ctx: Any, params: Any) -> GetSkillResult:
-            fetched.append(params.uri)
-            return GetSkillResult(skill=make_listed_skill(checklist="Checklist v2"))
-
-        server, _ = make_skills_server(self._RESOURCES, list_skills=list_skills, get_skill=get_skill)
+        server, _ = make_skills_server(
+            {**self._RESOURCES, self._CHECKLIST_URI: "Checklist v2"}, list_skills=list_skills
+        )
         async with Client(server, extensions=[Skills()]) as client:
             source = MCPSkillsSource(client=client)
-            [stale] = await source.get_skills(_SOURCE_CTX)
-            assert isinstance(stale, _ListedMCPSkill)
-            stale_result = _make_text_result("Checklist v2", uri=self._CHECKLIST_URI)
-            with (
-                patch.object(client, "read_resource", AsyncMock(return_value=stale_result)),
-                pytest.raises(ValueError, match="byte size"),
-            ):
-                await stale.get_resource("references/checklist.md")
+            [outdated] = await source.get_skills(_SOURCE_CTX)
+            assert isinstance(outdated, _ListedMCPSkill)
+            with pytest.raises(ValueError, match="byte size"):
+                await outdated.get_resource("references/checklist.md")
+            assert outdated.advertised_skill == make_listed_skill()
 
-            [replacement] = await source.get_skills(_SOURCE_CTX)
-            assert replacement is not stale
-            assert listings == ["list"]
-            assert fetched == [stale.skill_uri]
-
-            # Without marked skills, the next call lists the full catalog again.
-            await source.get_skills(_SOURCE_CTX)
-            assert listings == ["list", "list"]
-            assert fetched == [stale.skill_uri]
-
-    async def test_marked_skill_from_previous_client_is_not_refreshed_on_new_client(self) -> None:
-        from mcp.client.extensions.skills import Skills
-        from mcp.shared.skills import GetSkillResult, ListSkillsResult
-
-        listings: list[str] = []
-        fetched: list[str] = []
-
-        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
-            listings.append("list")
-            return ListSkillsResult(skills=[make_listed_skill()])
-
-        async def get_skill(_ctx: Any, params: Any) -> GetSkillResult:
-            fetched.append(params.uri)
-            return GetSkillResult(skill=make_listed_skill())
-
-        server, _ = make_skills_server(self._RESOURCES, list_skills=list_skills, get_skill=get_skill)
-        async with Client(server, extensions=[Skills()]) as first_client:
-            current = {"client": first_client}
-            source = MCPSkillsSource(session_provider=lambda: current["client"])
-            [stale] = await source.get_skills(_SOURCE_CTX)
-            assert isinstance(stale, _ListedMCPSkill)
-            stale_result = _make_text_result("Checklist v2", uri=self._CHECKLIST_URI)
-            with (
-                patch.object(first_client, "read_resource", AsyncMock(return_value=stale_result)),
-                pytest.raises(ValueError, match="byte size"),
-            ):
-                await stale.get_resource("references/checklist.md")
-
-            async with Client(server, extensions=[Skills()]) as second_client:
-                current["client"] = second_client
-                [relisted] = await source.get_skills(_SOURCE_CTX)
-
-        assert relisted is not stale
-        assert listings == ["list", "list"]
-        assert fetched == []
-
-    async def test_replacement_reads_mismatched_resource_once_bypassing_stale_sdk_cache(self) -> None:
-        from mcp.client.extensions.skills import Skills
-        from mcp.shared.skills import GetSkillResult, ListSkillsResult
-
-        # The listing already describes v2, but the SDK still caches the v1 response.
-        current = make_listed_skill(checklist="Checklist v2")
-
-        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
-            return ListSkillsResult(skills=[current])
-
-        async def get_skill(_ctx: Any, _params: Any) -> GetSkillResult:
-            return GetSkillResult(skill=current)
-
-        sdk_cache = {self._CHECKLIST_URI: CHECKLIST_TEXT}
-
-        async def read_resource(uri: str, *, cache_mode: str) -> ReadResourceResult:
-            if cache_mode == "refresh":
-                sdk_cache[uri] = "Checklist v2"
-            return _make_text_result(sdk_cache[uri], uri=uri)
-
-        server, _ = make_skills_server(self._RESOURCES, list_skills=list_skills, get_skill=get_skill)
-        async with Client(server, extensions=[Skills()]) as client:
-            read_mock = AsyncMock(side_effect=read_resource)
-            with patch.object(client, "read_resource", read_mock):
-                source = MCPSkillsSource(client=client)
-                [stale] = await source.get_skills(_SOURCE_CTX)
-                with pytest.raises(ValueError, match="byte size"):
-                    await stale.get_resource("references/checklist.md")
-
-                [replacement] = await source.get_skills(_SOURCE_CTX)
-                for _ in range(2):
-                    resource = await replacement.get_resource("references/checklist.md")
-                    assert resource is not None
-                    assert await resource.read() == "Checklist v2"
-
-        assert read_mock.await_args_list == [
-            call(self._CHECKLIST_URI, cache_mode="use"),
-            call(self._CHECKLIST_URI, cache_mode="refresh"),
-            call(self._CHECKLIST_URI, cache_mode="use"),
-        ]
+            [current] = await source.get_skills(_SOURCE_CTX)
+            assert current is not outdated
+            resource = await current.get_resource("references/checklist.md")
+            assert resource is not None
+            assert await resource.read() == "Checklist v2"
+        assert listed == [0, 1]
 
     @pytest.mark.parametrize(
         ("option", "value", "message"),

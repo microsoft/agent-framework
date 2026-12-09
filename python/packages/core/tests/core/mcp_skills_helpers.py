@@ -30,7 +30,6 @@ def make_listed_skill(
     *,
     dynamic: bool = False,
     checklist: str = CHECKLIST_TEXT,
-    description: str | None = None,
 ) -> MCPListedSkill:
     """Build a listed skill with a static SKILL.md and checklist manifest, or a dynamic one.
 
@@ -45,7 +44,7 @@ def make_listed_skill(
         ]
     return MCPListedSkill(
         uri=skill_md_uri,
-        frontmatter={"name": name, "description": description or f"The {name} skill."},
+        frontmatter={"name": name, "description": f"The {name} skill."},
         resources=resources,
     )
 
@@ -55,7 +54,6 @@ def make_skills_server(
     *,
     advertise: bool = True,
     list_skills: Callable[..., Any] | None = None,
-    get_skill: Callable[..., Any] | None = None,
 ) -> tuple[MCPServer, list[str]]:
     """Build an in-memory MCP server exposing ``resources`` and optionally the Skills extension.
 
@@ -67,13 +65,11 @@ def make_skills_server(
     async def default_list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
         return ListSkillsResult(skills=[listed])
 
-    async def default_get_skill(_ctx: Any, _params: Any) -> GetSkillResult:
+    async def get_skill(_ctx: Any, _params: Any) -> GetSkillResult:
         return GetSkillResult(skill=listed)
 
     extensions = (
-        [ServerSkills(list_skills=list_skills or default_list_skills, get_skill=get_skill or default_get_skill)]
-        if advertise
-        else []
+        [ServerSkills(list_skills=list_skills or default_list_skills, get_skill=get_skill)] if advertise else []
     )
     server = MCPServer("catalog", extensions=extensions)
 
