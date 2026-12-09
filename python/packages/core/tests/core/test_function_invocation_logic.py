@@ -52,6 +52,8 @@ from agent_framework._middleware import (
     MiddlewareTermination,
 )
 
+from .function_invocation_helpers import run_chat_response
+
 _EXPECTED_FUNCTION_INVOCATION_LIMIT_FALLBACK_TEXT = (
     "Function invocation limit reached before a final answer could be produced."
 )
@@ -12616,16 +12618,14 @@ async def test_oauth_consent_with_multiple_terminal_results_is_a_tool_failure(
     session = AgentSession()
     updates: list[ChatResponseUpdate] = []
 
-    async def run(messages: list[Message]) -> ChatResponse:
-        if not streaming:
-            return await chat_client_base.get_response(messages, options=options, client_kwargs={"session": session})
-        stream = chat_client_base.get_response(
-            messages, stream=True, options=options, client_kwargs={"session": session}
-        )
-        updates.extend([update async for update in stream])
-        return await stream.get_final_response()
-
-    response = await run([Message("user", contents=["Run the tools."])])
+    response = await run_chat_response(
+        chat_client_base,
+        [Message("user", contents=["Run the tools."])],
+        streaming=streaming,
+        options=options,
+        session=session,
+        updates=updates,
+    )
     if approval_resume:
         decisions = [
             content.to_function_approval_response(approved=True)
@@ -12636,7 +12636,14 @@ async def test_oauth_consent_with_multiple_terminal_results_is_a_tool_failure(
         assert len(decisions) == 2
         assert len(requests) == 1
         options["conversation_id"] = "service-calls"
-        response = await run([Message("user", contents=decisions)])
+        response = await run_chat_response(
+            chat_client_base,
+            [Message("user", contents=decisions)],
+            streaming=streaming,
+            options=options,
+            session=session,
+            updates=updates,
+        )
 
     assert response.messages[-1].text == "done"
     assert len(requests) == 2
