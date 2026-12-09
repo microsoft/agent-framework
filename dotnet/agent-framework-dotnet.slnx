@@ -30,6 +30,7 @@
     <Project Path="samples/02-agents/AgentProviders/azure/Agent_With_AzureOpenAIResponses_ComputerUse/Agent_With_AzureOpenAIResponses_ComputerUse.csproj" />
     <Project Path="samples/02-agents/AgentProviders/custom/Agent_With_CustomImplementation/Agent_With_CustomImplementation.csproj" />
     <Project Path="samples/02-agents/AgentProviders/dapr/Agent_With_Dapr/Agent_With_Dapr.csproj" />
+    <Project Path="samples/02-agents/AgentProviders/foundry-local/Agent_With_FoundryLocal/Agent_With_FoundryLocal.csproj" />
     <Project Path="samples/02-agents/AgentProviders/microsoft-copilot/Agent_With_MicrosoftCopilot/Agent_With_MicrosoftCopilot.csproj" />
     <Project Path="samples/02-agents/AgentProviders/microsoft-copilot/Agent_With_MicrosoftCopilot_BYOK/Agent_With_MicrosoftCopilot_BYOK.csproj" />
     <Project Path="samples/02-agents/AgentProviders/google-gemini/Agent_With_GoogleGemini/Agent_With_GoogleGemini.csproj" />
@@ -132,6 +133,7 @@
   <Folder Name="/Samples/02-agents/DevUI/">
     <File Path="samples/02-agents/DevUI/README.md" />
     <Project Path="samples/02-agents/DevUI/DevUI_Step01_BasicUsage/DevUI_Step01_BasicUsage.csproj" />
+    <Project Path="samples/02-agents/DevUI/DevUI_Step02_McpApprovals/DevUI_Step02_McpApprovals.csproj" />
   </Folder>
   <Folder Name="/Samples/02-agents/AgentProviders/anthropic/">
     <File Path="samples/02-agents/AgentProviders/anthropic/README.md" />
@@ -372,6 +374,9 @@
   </Folder>
   <Folder Name="/Samples/04-hosting/FoundryHostedAgents/responses/Hosted-ToolboxMcpSkills/">
     <Project Path="samples/04-hosting/FoundryHostedAgents/responses/Hosted-ToolboxMcpSkills/HostedToolboxMcpSkills.csproj" />
+  </Folder>
+  <Folder Name="/Samples/04-hosting/FoundryHostedAgents/responses/Hosted-WorkIQ/">
+    <Project Path="samples/04-hosting/FoundryHostedAgents/responses/Hosted-WorkIQ/HostedWorkIQ.csproj" />
   </Folder>
   <Folder Name="/Samples/04-hosting/FoundryHostedAgents/responses/Hosted-AzureSearchRag/">
     <Project Path="samples/04-hosting/FoundryHostedAgents/responses/Hosted-AzureSearchRag/HostedAzureSearchRag.csproj" />
