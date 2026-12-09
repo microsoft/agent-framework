@@ -4227,8 +4227,10 @@ def test_stateless_search_reasoning_validation_distinguishes_tools_with_the_same
 @pytest.mark.parametrize("tool_name", ["file_search", "web_search"])
 def test_stateless_search_replay_serializes_shared_provider_item_once(tool_name: str) -> None:
     client = OpenAIChatClient(model="test-model", api_key="test-key")
-    arguments = {"queries": ["kestrel"]} if tool_name == "file_search" else {"type": "search", "query": "kestrel"}
-    result_payload = {"results": []} if tool_name == "file_search" else {"action": arguments}
+    arguments: dict[str, Any] = (
+        {"queries": ["kestrel"]} if tool_name == "file_search" else {"type": "search", "query": "kestrel"}
+    )
+    result_payload: dict[str, Any] = {"results": []} if tool_name == "file_search" else {"action": arguments}
     raw_item = {"type": f"{tool_name}_call", "id": "search_1", "status": "completed", **result_payload}
     call = Content.from_search_tool_call(
         "search_1", tool_name=tool_name, arguments=arguments, raw_representation=raw_item
