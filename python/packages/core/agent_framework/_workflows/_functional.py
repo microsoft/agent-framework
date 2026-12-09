@@ -807,21 +807,24 @@ class RunContext:
             WorkflowInterrupted: Raised internally on initial execution
                 (not visible to workflow authors).
             ValueError: If ``request_id`` is omitted and there is no active
-                workflow or step scope.
+                workflow or step scope, unless the run was restored from a
+                checkpoint created before scoped request IDs.
         """
         self._raise_if_current_task_interrupted()
         if request_id is None:
-            scope = _active_request_info_scope.get()
-            if scope is None or scope.context is not self or not scope.active:
-                raise ValueError(
-                    "request_info() was called without an active workflow or step scope. "
-                    "Pass an explicit, stable request_id for calls without an active scope."
-                )
-            if self._uses_scoped_request_info_ids:
-                rid = self._get_scoped_auto_request_info_id(scope)
-            else:
+            if not self._uses_scoped_request_info_ids:
+                # Runs restored from pre-scoped checkpoints keep run-order IDs so requests issued
+                # before the upgrade can still be answered.
                 rid = f"auto::{self._auto_request_info_index}"
                 self._auto_request_info_index += 1
+            else:
+                scope = _active_request_info_scope.get()
+                if scope is None or scope.context is not self or not scope.active:
+                    raise ValueError(
+                        "request_info() was called without an active workflow or step scope. "
+                        "Pass an explicit, stable request_id for calls without an active scope."
+                    )
+                rid = self._get_scoped_auto_request_info_id(scope)
         else:
             rid = request_id
 

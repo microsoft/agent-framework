@@ -5025,10 +5025,7 @@ class TestDeterministicAutoRequestId:
         assert not any(event.type == "request_info" for event in request_events)
 
     @pytest.mark.parametrize("stream", [False, True])
-    @pytest.mark.parametrize("legacy_checkpoint", [False, True])
-    async def test_auto_request_id_without_active_scope_does_not_consume_response(
-        self, stream: bool, legacy_checkpoint: bool
-    ):
+    async def test_auto_request_id_without_active_scope_does_not_consume_response(self, stream: bool):
         storage = InMemoryCheckpointStorage()
 
         async def run_workflow(_: int, ctx: RunContext) -> str:
@@ -5042,26 +5039,58 @@ class TestDeterministicAutoRequestId:
         paused = await wf.run(1)
         assert paused.get_request_info_events()[0].request_id == "first"
 
-        checkpoint_id = None
-        if legacy_checkpoint:
-            checkpoint = (await storage.list_checkpoints(workflow_name=wf.name))[-1]
-            checkpoint.state.pop("_auto_request_info_ids_by_scope")
-            checkpoint.state.pop("_auto_request_info_index")
-            checkpoint.graph_signature_hash = wf._legacy_graph_signature_hash  # pyright: ignore[reportPrivateUsage]
-            checkpoint_id = await storage.save(checkpoint)
-            wf = workflow()(run_workflow).build(checkpoint_storage=storage)
-
         responses = {"first": "answer", "auto::0": "must not be reused"}
         request_events: list[WorkflowEvent[Any]] = []
         if stream:
             with pytest.raises(ValueError, match="without an active workflow or step scope.*request_id"):
-                async for event in wf.run(responses=responses, checkpoint_id=checkpoint_id, stream=True):
+                async for event in wf.run(responses=responses, stream=True):
                     request_events.append(event)
         else:
             with pytest.raises(ValueError, match="without an active workflow or step scope.*request_id"):
-                await wf.run(responses=responses, checkpoint_id=checkpoint_id)
+                await wf.run(responses=responses)
 
         assert not any(event.type == "request_info" for event in request_events)
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_legacy_checkpoint_paused_at_unscoped_auto_request_can_be_answered(self, stream: bool):
+        from agent_framework import WorkflowCheckpoint
+
+        storage = InMemoryCheckpointStorage()
+
+        async def run_workflow(_: int, ctx: RunContext) -> str:
+            return await asyncio.create_task(
+                ctx.request_info("isolated", response_type=str),
+                context=contextvars.Context(),
+            )
+
+        wf = workflow()(run_workflow).build(checkpoint_storage=storage)
+        # A checkpoint written by a release that predates scoped request IDs, paused at auto::0.
+        checkpoint = WorkflowCheckpoint(
+            workflow_name=wf.name,
+            graph_signature_hash=wf._legacy_graph_signature_hash,  # pyright: ignore[reportPrivateUsage]
+            state={"_step_cache": {}, "_step_cache_auto_request_info_counts": {}, "_original_message": 1},
+            pending_request_info_events={
+                "auto::0": WorkflowEvent.request_info(
+                    request_id="auto::0",
+                    source_executor_id=wf.name,
+                    request_data="isolated",
+                    response_type=str,
+                )
+            },
+        )
+        checkpoint_id = await storage.save(checkpoint)
+
+        responses = {"auto::0": "answer"}
+        if stream:
+            events = [event async for event in wf.run(checkpoint_id=checkpoint_id, responses=responses, stream=True)]
+            outputs = [event.data for event in events if event.type == "output"]
+            assert not any(event.type == "request_info" for event in events)
+        else:
+            result = await wf.run(checkpoint_id=checkpoint_id, responses=responses)
+            assert result.get_final_state() == WorkflowRunState.IDLE
+            outputs = result.get_outputs()
+
+        assert outputs == ["answer"]
 
     @pytest.mark.parametrize("resume_from_checkpoint", [False, True])
     async def test_explicit_request_id_without_active_scope_replays(self, resume_from_checkpoint: bool):
