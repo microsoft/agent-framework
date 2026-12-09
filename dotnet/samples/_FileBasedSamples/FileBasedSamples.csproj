@@ -821,9 +821,9 @@ Log.LogMessage(MessageImportance.High, $"FileBasedSamples: {allShimPaths.Count} 
 
   <Target Name="BuildFileBasedSamples" AfterTargets="Build" Condition="'$(TargetFramework)' != ''">
     <GenerateFileBasedSampleShims
-      SamplesRoot="$(MSBuildThisFileDirectory).."
-      DotnetRoot="$(MSBuildThisFileDirectory)..\.."
-      ShimsRoot="$(BaseIntermediateOutputPath)shims">
+      SamplesRoot="$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', '..'))"
+      DotnetRoot="$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', '..', '..'))"
+      ShimsRoot="$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(BaseIntermediateOutputPath)', 'shims'))">
       <Output TaskParameter="OrderedShims" ItemName="_OrderedShims" />
       <Output TaskParameter="RestoreProjectPath" PropertyName="_RestoreShimsProj" />
     </GenerateFileBasedSampleShims>
@@ -854,6 +854,6 @@ Log.LogMessage(MessageImportance.High, $"FileBasedSamples: {allShimPaths.Count} 
   </Target>
 
   <Target Name="CleanFileBasedSamples" AfterTargets="Clean" Condition="'$(TargetFramework)' != ''">
-    <RemoveDir Directories="$(BaseIntermediateOutputPath)shims" />
+    <RemoveDir Directories="$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(BaseIntermediateOutputPath)', 'shims'))" />
   </Target>
 </Project>
