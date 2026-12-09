@@ -623,18 +623,23 @@ class FoundryToolbox(MCPStreamableHTTPTool):
 
                 from agent_framework import MCPSkillsExtension
 
-                toolbox = FoundryToolbox(credential, load_tools=False, extensions=[MCPSkillsExtension()])
-                agent = Agent(
-                    client=FoundryChatClient(credential=credential),
-                    # ``tools=toolbox`` connects the MCP session; ``load_tools=False``
-                    # keeps its tools hidden so only its skills are surfaced.
-                    tools=toolbox,
-                    # ``disable_load_skill_approval`` lets the hosted agent load
-                    # skills without an approval round-trip (no AgentSession needed).
-                    context_providers=[toolbox.as_skills_provider(disable_load_skill_approval=True)],
-                    default_options={"store": False},
-                )
-                await ResponsesHostServer(agent).run_async()
+                def create_agent() -> Agent:
+                    # Listed skills stay bound to the Client that listed them, so build
+                    # one Toolbox per request rather than sharing it across requests.
+                    toolbox = FoundryToolbox(credential, load_tools=False, extensions=[MCPSkillsExtension()])
+                    return Agent(
+                        client=FoundryChatClient(credential=credential),
+                        # ``tools=toolbox`` connects the MCP session; ``load_tools=False``
+                        # keeps its tools hidden so only its skills are surfaced.
+                        tools=toolbox,
+                        # ``disable_load_skill_approval`` lets the hosted agent load
+                        # skills without an approval round-trip (no AgentSession needed).
+                        context_providers=[toolbox.as_skills_provider(disable_load_skill_approval=True)],
+                        default_options={"store": False},
+                    )
+
+
+                await ResponsesHostServer(agent=create_agent).run_async()
         """
         source_options: dict[str, Any] = {
             "max_discovery_items": max_discovery_items,
