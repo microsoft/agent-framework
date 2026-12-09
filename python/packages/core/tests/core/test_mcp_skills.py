@@ -900,6 +900,17 @@ class TestListedMCPSkill:
             assert await skill.get_resource(unsafe) is None
         client.read_resource.assert_awaited_once()
 
+    async def test_dynamic_manifest_escapes_resource_path_segments(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        descriptor.resources = "dynamic"
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+
+        assert await skill.get_resource("references/my notes #1.md") is not None
+        client.read_resource.assert_awaited_once_with(
+            "skill://unit-converter/references/my%20notes%20%231.md", cache_mode="use"
+        )
+
 
 class TestMCPSkillsSource:
     """Tests for MCPSkillsSource."""

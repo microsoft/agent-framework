@@ -5072,7 +5072,7 @@ class _ListedMCPSkill(MCPSkill):
         """Fetch a safe relative resource, requiring exact manifest membership for static descriptors.
 
         Dynamic descriptors have no manifest, so any safe relative path within the
-        skill directory is read on demand.
+        skill directory is read on demand, with each path segment percent-encoded.
         """
         if not name or not name.strip():
             return None
@@ -5080,10 +5080,11 @@ class _ListedMCPSkill(MCPSkill):
         normalized = self._validate_resource_name(name)
         if normalized is None:
             return None
-        if self._resource_uris is None:
-            return await super().get_resource(name)
 
         escaped = self._skill_root_uri + "/".join(quote(segment, safe="") for segment in normalized.split("/"))
+        if self._resource_uris is None:
+            return await self._read_resource(escaped, name)
+
         raw = self._skill_root_uri + normalized
         if escaped in self._resource_uris:
             uri = escaped
