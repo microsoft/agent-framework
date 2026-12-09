@@ -1102,6 +1102,54 @@ public sealed class ToolResultReductionCompactionStrategyTests
         Assert.Equal([null, "12345"], observed);
     }
 
+    [Theory]
+    [InlineData(1.2345678901234567d)]
+    [InlineData(1e30d)]
+    public async Task CompactionProviderWithClrDoubleResultPreservesCursorAcrossSessionSerializationAsync(double originalValue)
+    {
+        // Arrange — ID-less CLR double result exercising precision and out-of-decimal-range round-trip
+        int reducerCalls = 0;
+        ToolResultReductionCompactionStrategy strategy = new(
+            (context, _) => new ValueTask<FunctionResultContent?>(context.CreateReducedResult($"reduced-{++reducerCalls}")),
+            CompactionTriggers.Always);
+        CompactionProvider provider = new(strategy);
+        Mock<AIAgent> mockAgent = new() { CallBase = true };
+        ChatClientAgentSession session = new();
+
+        List<ChatMessage> turn1 =
+        [
+            new ChatMessage(ChatRole.User, "Compute"),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "compute")]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", originalValue)]),
+        ];
+
+        await provider.InvokingAsync(new AIContextProvider.InvokingContext(
+            mockAgent.Object,
+            session,
+            new AIContext { Messages = turn1 }));
+
+        // Act — serialize/deserialize session and invoke Turn 2 with the live CLR double result
+        JsonElement serialized = session.Serialize();
+        ChatClientAgentSession restoredSession = ChatClientAgentSession.Deserialize(serialized);
+
+        AIContext turn2Result = await provider.InvokingAsync(new AIContextProvider.InvokingContext(
+            mockAgent.Object,
+            restoredSession,
+            new AIContext
+            {
+                Messages =
+                [
+                    .. turn1,
+                    new ChatMessage(ChatRole.Assistant, "Done."),
+                    new ChatMessage(ChatRole.User, "Next"),
+                ],
+            }));
+
+        // Assert — cursor matched the deserialized JsonElement against live CLR double; reducer ran once
+        Assert.Equal(1, reducerCalls);
+        Assert.Equal("reduced-1", ((FunctionResultContent)turn2Result.Messages!.ElementAt(2).Contents[0]).Result?.ToString());
+    }
+
     private sealed class ScriptedChatClient(Func<IEnumerable<ChatMessage>, ChatResponse> handler) : IChatClient
     {
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)

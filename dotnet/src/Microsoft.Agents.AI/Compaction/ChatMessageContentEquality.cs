@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
@@ -192,12 +193,53 @@ internal static class ChatMessageContentEquality
             JsonValueKind.String => value is string text && string.Equals(element.GetString(), text, StringComparison.Ordinal),
             JsonValueKind.True => value is true,
             JsonValueKind.False => value is false,
-            JsonValueKind.Number => value is IConvertible and not string and not bool and not char and not DateTime
-                && element.TryGetDecimal(out decimal jsonNumber)
-                && TryConvertToDecimal(value, out decimal objectNumber)
-                && jsonNumber == objectNumber,
+            JsonValueKind.Number => JsonNumberEqualsObject(element, value),
             _ => false,
         };
+
+    private static bool JsonNumberEqualsObject(JsonElement element, object value)
+    {
+        // Finite floating-point values can lose precision or overflow when converted to decimal, so
+        // compare them via the exact JSON token representation written by Utf8JsonWriter.
+        if (value is double doubleValue)
+        {
+            return !double.IsNaN(doubleValue) && !double.IsInfinity(doubleValue) &&
+                NormalizeJsonNumber(element.GetRawText()) == NormalizeJsonNumber(FormatJsonNumber(doubleValue));
+        }
+
+        if (value is float floatValue)
+        {
+            return !float.IsNaN(floatValue) && !float.IsInfinity(floatValue) &&
+                NormalizeJsonNumber(element.GetRawText()) == NormalizeJsonNumber(FormatJsonNumber(floatValue));
+        }
+
+        return value is IConvertible and not string and not bool and not char and not DateTime
+            && element.TryGetDecimal(out decimal jsonNumber)
+            && TryConvertToDecimal(value, out decimal objectNumber)
+            && jsonNumber == objectNumber;
+    }
+
+    private static string FormatJsonNumber(double value)
+    {
+        using MemoryStream stream = new(32);
+        using (Utf8JsonWriter writer = new(stream))
+        {
+            writer.WriteNumberValue(value);
+        }
+
+        return Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length);
+    }
+
+    private static string FormatJsonNumber(float value)
+    {
+        using MemoryStream stream = new(24);
+        using (Utf8JsonWriter writer = new(stream))
+        {
+            writer.WriteNumberValue(value);
+        }
+
+        return Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length);
+    }
 
     private static bool TryConvertToDecimal(object value, out decimal result)
     {

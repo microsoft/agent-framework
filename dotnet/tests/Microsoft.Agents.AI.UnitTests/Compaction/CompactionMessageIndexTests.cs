@@ -1885,13 +1885,17 @@ public class CompactionMessageIndexTests
         Assert.True(ChatMessageContentEquality.ValuesEqual(boolTrue.RootElement, JsonDocument.Parse("true").RootElement));
         Assert.True(ChatMessageContentEquality.ValuesEqual(jsonNull.RootElement, JsonDocument.Parse("null").RootElement));
 
-        // JsonElement to CLR primitive equality (and overflow/type mismatch safety)
+        // JsonElement to CLR primitive equality (including finite double/float precision & range)
         Assert.True(ChatMessageContentEquality.ValuesEqual(strHello.RootElement, "hello"));
         Assert.True(ChatMessageContentEquality.ValuesEqual("hello", strHello.RootElement));
         Assert.True(ChatMessageContentEquality.ValuesEqual(boolTrue.RootElement, true));
         Assert.True(ChatMessageContentEquality.ValuesEqual(boolFalse.RootElement, false));
         Assert.True(ChatMessageContentEquality.ValuesEqual(num42.RootElement, 42));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(JsonDocument.Parse("1.2345678901234567").RootElement, 1.2345678901234567d));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(sciA.RootElement, 1e30d));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(JsonDocument.Parse("1.5").RootElement, 1.5f));
         Assert.False(ChatMessageContentEquality.ValuesEqual(num42.RootElement, double.NaN));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(num42.RootElement, float.PositiveInfinity));
         Assert.False(ChatMessageContentEquality.ValuesEqual(obj1.RootElement, "not-an-object"));
     }
 

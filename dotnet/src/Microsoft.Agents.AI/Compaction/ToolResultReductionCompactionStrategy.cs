@@ -431,9 +431,9 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
             return;
         }
 
-        foreach (string stage in serializedStages!.Split('\n'))
+        foreach (string stage in serializedStages!.Split(['\n'], StringSplitOptions.RemoveEmptyEntries))
         {
-            if (stage.Length > 0 && !target.Contains(stage))
+            if (!target.Contains(stage))
             {
                 target.Add(stage);
             }
