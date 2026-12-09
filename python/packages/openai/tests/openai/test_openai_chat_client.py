@@ -2248,6 +2248,7 @@ async def test_stateless_reasoning_group_without_encrypted_content_is_rejected_b
     assert "call_one" in message
     assert "call_two" in message
     assert "required reasoning replay data is missing or invalid" in message
+    assert "encrypted reasoning content" in message
     assert "service-side continuation" in message
     assert "atomic compaction" in message
     create.assert_not_awaited()

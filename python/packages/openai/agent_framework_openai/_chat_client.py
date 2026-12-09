@@ -2141,8 +2141,9 @@ class RawOpenAIChatClient(
         if invalid_groups:
             raise ChatClientInvalidRequestException(
                 f"Stateless replay cannot reconstruct {'; '.join(invalid_groups)} because required reasoning replay "
-                "data is missing or invalid. Use service-side continuation or explicitly configured atomic "
-                "compaction to exclude each complete reasoning/tool-call group."
+                "data is missing or invalid. Keep the encrypted reasoning content of each reasoning item in the "
+                "saved history, use service-side continuation, or use explicitly configured atomic compaction to "
+                "exclude each complete reasoning/tool-call group."
             )
 
     def _prepare_message_for_openai(

@@ -45,6 +45,14 @@ assistant text. This avoids a lookup of a provider item that was never stored, w
 Known-empty or populated file-search results and web-search actions retain their native replay form.
 Service-side continuation does not resend these search items.
 
+A search call that follows a reasoning item is replayed only together with that reasoning item, as function calls
+already are. That requires the item's encrypted reasoning content (`Content.protected_data`) in the saved history;
+the client requests it on every request that does not use service-side continuation. If the history no longer holds
+it, for example because it was saved by a store that drops the field, the client raises
+`ChatClientInvalidRequestException` before sending anything. Earlier versions sent that request without the search
+call. To continue such a conversation, use service-side continuation, or remove the reasoning item together with its
+search call and result from the history.
+
 ## Hosted function results
 
 `OpenAIChatClient` parses hosted `function_call_output` items in both streaming and non-streaming responses.
