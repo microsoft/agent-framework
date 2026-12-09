@@ -28,6 +28,7 @@ from agent_framework.exceptions import UserInputRequiredException
 from ._approval_lifecycle import (
     ApprovalExecutionOwner,
     ApprovalLifecycle,
+    ApprovalOccurrenceIdentity,
     ApprovalOutcome,
     ApprovalStatus,
     AuthorizedExecution,
@@ -71,6 +72,7 @@ class InRunApprovalExecution:
         self.client = client
         self._local: dict[str, AuthorizedExecution] = {}
         self._hosted: dict[str, AuthorizedExecution] = {}
+        self._paused: dict[ApprovalOccurrenceIdentity, tuple[AuthorizedExecution, list[Content]]] = {}
         self.function_middleware = _ApprovalFunctionMiddleware(self)
         self.chat_middleware = _ApprovalChatMiddleware(self)
 
@@ -135,6 +137,26 @@ class InRunApprovalExecution:
                 if intent is not None and self.lifecycle.get(intent.identity).status is ApprovalStatus.CLAIMED:
                     self.lifecycle.begin_execution(intent, owner=intent.owner)
 
+    def record_pause(self, intent: AuthorizedExecution, requests: list[Content]) -> None:
+        """Remember that an execution paused for user input without a terminal result of its own.
+
+        The function loop and outer function middleware build the final result group after this
+        middleware returns, so the occurrence stays executing until the run shows the outcome.
+        """
+        self._paused[intent.identity] = (intent, requests)
+
+    def defer_unsettled_pauses(self) -> None:
+        """Return paused executions that the run did not settle to pending."""
+        paused, self._paused = self._paused, {}
+        for intent, requests in paused.values():
+            try:
+                occurrence = self.lifecycle.get(intent.identity)
+            except KeyError:
+                # A terminal outcome may have expired before the enclosing stream closes.
+                continue
+            if occurrence.status is ApprovalStatus.EXECUTING:
+                self.lifecycle.defer(intent, requests, owner=intent.owner)
+
     def retain_collected_decisions(self) -> None:
         """Preserve grants retained by the wrapped Agent's approval middleware."""
         state = self.session.state.get(_TOOL_APPROVAL_STATE_KEY)
@@ -176,7 +198,7 @@ class _ApprovalFunctionMiddleware(FunctionMiddleware):
             await call_next()
         except UserInputRequiredException as exc:
             if intent is not None and not any(content.type == "function_result" for content in exc.contents):
-                self._execution.lifecycle.defer(intent, list(exc.contents), owner=intent.owner)
+                self._execution.record_pause(intent, list(exc.contents))
             raise
 
 
