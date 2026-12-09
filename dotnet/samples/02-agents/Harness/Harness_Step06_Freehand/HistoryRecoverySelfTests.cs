@@ -29,6 +29,7 @@ internal static class HistoryRecoverySelfTests
             ("UnmatchedOlderPair_RevertsAndInjectsImmediateDiagnostic", TestUnmatchedOlderPairAsync),
             ("RemovedPendingCall_RevertsAndInjectsImmediateDiagnostic", TestRemovedPendingCallAsync),
             ("MissingTrailingNewline_DoesNotCorruptNextAppend", TestMissingTrailingNewlineAsync),
+            ("ComplianceAuditVerifier_RejectsSwappedOverviewCounts", TestComplianceSwappedOverviewCountsRejectedAsync),
         ];
 
         foreach (var (name, test) in tests)
@@ -184,6 +185,34 @@ internal static class HistoryRecoverySelfTests
                 AssertTrue(dispatches.Count == 3, $"Expected 3 model dispatches, got {dispatches.Count}.");
             },
             ct).ConfigureAwait(false);
+    }
+
+    private static async Task TestComplianceSwappedOverviewCountsRejectedAsync(CancellationToken ct)
+    {
+        string tempDir = Path.Join(Path.GetTempPath(), $"fh-comp-swap-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            ComplianceAuditScenario scenario = new();
+            _ = scenario.CreateWorkspace(tempDir);
+            scenario.ApplyReferenceSolution(tempDir);
+
+            // Swap the total violations (242) and unique affected employees (145) numbers in ## Overview.
+            string summaryPath = Path.Join(tempDir, "reports", "executive_summary.md");
+            string md = File.ReadAllText(summaryPath, s_utf8NoBom);
+            string swapped = md
+                .Replace("Total violations: 242", "Total violations: 145", StringComparison.Ordinal)
+                .Replace("Unique affected employees: 145", "Unique affected employees: 242", StringComparison.Ordinal);
+            AssertTrue(!string.Equals(md, swapped, StringComparison.Ordinal), "Failed to swap overview counts in test fixture.");
+            File.WriteAllText(summaryPath, swapped, s_utf8NoBom);
+
+            VerificationResult result = await scenario.VerifyAsync(tempDir, ct).ConfigureAwait(false);
+            AssertTrue(!result.Passed, "ComplianceAuditScenario verifier unexpectedly accepted swapped Overview counts.");
+        }
+        finally
+        {
+            ScenarioHelpers.TryDeleteDirectory(tempDir);
+        }
     }
 
     private static async Task RunLoopScenarioAsync(

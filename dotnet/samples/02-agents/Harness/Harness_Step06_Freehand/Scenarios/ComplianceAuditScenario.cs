@@ -158,14 +158,14 @@ internal sealed class ComplianceAuditScenario : IBenchmarkScenario
             if (sections.TryGetValue("## Overview", out string? overviewSection))
             {
                 int uniqueEmployees = expected.Select(v => v.EmployeeId).Distinct(StringComparer.Ordinal).Count();
-                if (!ContainsExactInteger(overviewSection, expected.Count))
+                if (!ContainsLabeledOverviewCount(overviewSection, "violation", expected.Count))
                 {
-                    errors.Add($"executive_summary.md ## Overview missing exact total violation count ({expected.Count}).");
+                    errors.Add($"executive_summary.md ## Overview missing labeled total violation count ({expected.Count}).");
                 }
 
-                if (!ContainsExactInteger(overviewSection, uniqueEmployees))
+                if (!ContainsLabeledOverviewCount(overviewSection, "employee", uniqueEmployees))
                 {
-                    errors.Add($"executive_summary.md ## Overview missing exact unique affected employee count ({uniqueEmployees}).");
+                    errors.Add($"executive_summary.md ## Overview missing labeled unique affected employee count ({uniqueEmployees}).");
                 }
             }
 
@@ -230,10 +230,14 @@ internal sealed class ComplianceAuditScenario : IBenchmarkScenario
         return sections;
     }
 
-    private static bool ContainsExactInteger(string text, int value)
+    private static bool ContainsLabeledOverviewCount(string sectionText, string keyword, int value)
     {
-        string pattern = $@"(?<!\d){value.ToString(CultureInfo.InvariantCulture)}(?!\d)";
-        return Regex.IsMatch(text, pattern, RegexOptions.CultureInvariant);
+        // Require the keyword and exact integer on the same line (ignoring numbers that belong to other labels)
+        // so swapping total violations and unique affected employees cannot pass verification.
+        string escapedKeyword = Regex.Escape(keyword);
+        string countStr = value.ToString(CultureInfo.InvariantCulture);
+        string linePattern = $@"(?im)^[^\n]*{escapedKeyword}[^\n]*(?<!\d){countStr}(?!\d)";
+        return Regex.IsMatch(sectionText, linePattern, RegexOptions.CultureInvariant);
     }
 
     private static bool ContainsExactLabeledCount(string sectionText, string label, int expectedCount)

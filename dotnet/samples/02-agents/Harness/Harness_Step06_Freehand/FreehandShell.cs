@@ -221,15 +221,29 @@ internal static class FreehandShell
               "source /tmp/.fh_cmd.sh'"
             : "bash --noprofile --norc /tmp/.fh_cmd.sh";
 
+        // Preserve a bounded head + rolling tail inside the container via a tiny perl filter so both initial
+        // context and final test summaries/errors survive truncation without crossing ShellSession's host buffer limit.
+        const string HeadTailPerl =
+            "binmode STDIN; binmode STDOUT; " +
+            "my $lim = shift @ARGV; my $half = int($lim / 2); " +
+            "my ($head, $tail, $buf, $trunc) = ('', '', '', 0); " +
+            "while (read(STDIN, $buf, 4096)) { " +
+            "  if (length($head) < $half) { my $n = $half - length($head); $head .= substr($buf, 0, $n); $buf = substr($buf, $n); } " +
+            "  if (length($buf)) { $tail .= $buf; if (length($tail) > $half) { $trunc = 1; $tail = substr($tail, -$half); } } " +
+            "} " +
+            "print $head; print \"\\n... [truncated] ...\\n\" if $trunc; print $tail;";
+        string filterEncoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(HeadTailPerl));
+
         string runnerScript = string.Create(
             CultureInfo.InvariantCulture,
-            $"{{ {{ {{ {innerExec}; echo $? > /tmp/.fh_rc; }} 2>&1 1>&3 | {{ head -c {maxStderrBytes} >&2; cat >/dev/null; }}; }} 3>&1 | {{ head -c {maxStdoutBytes}; cat >/dev/null; }}; }}\n");
+            $"{{ {{ {{ {innerExec}; echo $? > /tmp/.fh_rc; }} 2>&1 1>&3 | perl /tmp/.fh_cap.pl {maxStderrBytes} >&2; }} 3>&1 | perl /tmp/.fh_cap.pl {maxStdoutBytes}; }}\n");
         string runnerEncoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(runnerScript));
 
-        // Base64-encode both user command and runner script to eliminate nested quoting bugs.
+        // Base64-encode user command, stream cap filter, and runner script to eliminate nested quoting bugs.
         // GNU timeout returns 124 on initial signal and 137 if --kill-after had to send SIGKILL.
         string wrapped =
             $"printf '%s' '{encoded}' | base64 -d > /tmp/.fh_cmd.sh && " +
+            $"printf '%s' '{filterEncoded}' | base64 -d > /tmp/.fh_cap.pl && " +
             $"printf '%s' '{runnerEncoded}' | base64 -d > /tmp/.fh_run.sh && " +
             "rm -f /tmp/.fh_rc && " +
             string.Create(CultureInfo.InvariantCulture, $"timeout --signal=INT --kill-after=5 {effectiveSeconds} bash --noprofile --norc /tmp/.fh_run.sh; ") +
