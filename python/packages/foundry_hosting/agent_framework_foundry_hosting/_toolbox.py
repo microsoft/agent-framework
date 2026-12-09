@@ -623,6 +623,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
 
                 from agent_framework import MCPSkillsExtension
 
+
                 def create_agent() -> Agent:
                     # Listed skills stay bound to the Client that listed them, so build
                     # one Toolbox per request rather than sharing it across requests.
