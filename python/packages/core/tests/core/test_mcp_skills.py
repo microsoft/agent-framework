@@ -1040,10 +1040,8 @@ class TestListedMCPSkill:
         )
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
 
-        import agent_framework._skills as skills_module
-
         with (
-            patch.object(skills_module, "_fully_unquote", wraps=skills_module._fully_unquote) as unquote,
+            patch("agent_framework._skills._fully_unquote", wraps=_fully_unquote) as unquote,
             pytest.raises(ValueError, match="metadata exceeds"),
         ):
             await skill.list_directory()
