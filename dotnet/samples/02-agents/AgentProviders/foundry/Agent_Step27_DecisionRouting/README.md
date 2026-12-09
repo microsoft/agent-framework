@@ -2,13 +2,14 @@
 
 This sample routes each request of a Microsoft Foundry agent between a fast model deployment and a reasoning model
 deployment using the OpenAI `DecisionsClient` obtained from `ProjectOpenAIClient` through
-`GetDecisionsClient().AsIDecisionClient(...)`, `DecisionDefinition<TResult>`, and `RoutingChatClient`.
+`GetProjectDecisionsClient().AsIDecisionClient(...)` (from `Microsoft.Extensions.AI.OpenAI`),
+`DecisionDefinition<TResult>`, and `RoutingChatClient`.
 
 ## How it works
 
 1. `DecisionDefinition<RouteDecision>` declares a `Choice` question over `Route.Fast` and `Route.Reasoning`.
-2. `openAIClient.GetDecisionsClient().AsIDecisionClient(decisionModel)` creates an `IDecisionClient` over the project's
-   OpenAI `DecisionsClient`.
+2. `openAIClient.GetProjectDecisionsClient().AsIDecisionClient(decisionModel)` creates an `IDecisionClient` using
+   `Microsoft.Extensions.AI.OpenAI` over the Foundry resource's OpenAI `DecisionsClient`.
 3. `RoutingChatClient.Create(...)` evaluates each incoming conversation with `decisionClient.GetDecisionAsync(...)` and
    routes the request to the chosen Foundry Responses `IChatClient`.
 

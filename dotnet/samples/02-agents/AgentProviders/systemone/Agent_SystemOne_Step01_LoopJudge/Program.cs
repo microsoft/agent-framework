@@ -3,8 +3,7 @@
 // This sample uses a System One decision model (Microsoft-Decision-1.1 on Microsoft Foundry by default) as the judge of
 // a LoopAgent. A Foundry agent writes the answer. After each answer, the decision model checks every criterion with its
 // own yes or no question, and the loop sends the agent the criteria that are still missing, until the answer meets all
-// of them. The judge uses the decision API proposed for Microsoft.Extensions.AI: an IDecisionClient and a typed
-// DecisionDefinition.
+// of them. The judge uses Microsoft.Extensions.AI's decision API: an IDecisionClient and a typed DecisionDefinition.
 
 #pragma warning disable MAAI001 // LoopAgent and DelegateLoopEvaluator are experimental.
 #pragma warning disable MEAI001 // The decision API is experimental.

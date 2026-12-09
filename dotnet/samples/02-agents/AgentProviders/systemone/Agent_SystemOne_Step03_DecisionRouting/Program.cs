@@ -3,8 +3,8 @@
 // This sample routes each request of an agent to a fast model or a reasoning model, and a System One decision model
 // (Microsoft-Decision-1.1 on Microsoft Foundry by default) chooses the route. RoutingChatClient from
 // Microsoft.Extensions.AI asks a selector which chat client handles each call, and the selector asks the System One
-// model a Choice question through the decision API proposed for Microsoft.Extensions.AI. The agent itself is an
-// ordinary agent over the router.
+// model a Choice question through Microsoft.Extensions.AI's decision API. The agent itself is an ordinary agent over
+// the router.
 
 #pragma warning disable MEAI001 // RoutingChatClient and the decision API are experimental.
 
@@ -44,7 +44,7 @@ using RoutingChatClient router = RoutingChatClient.Create(async (context, cancel
 {
     var state = new RoutingState([.. context.Messages.Select(message => new RoutingMessage(message.Role.Value, message.Text))]);
     DecisionResponse<RouteDecision> decision = await decisionClient.GetDecisionAsync(state, routing, cancellationToken: cancellationToken);
-    IReadOnlyDictionary<Route, double> distribution = decision.GetDistribution(result => result.Route);
+    IReadOnlyDictionary<Route, double> distribution = decision.GetChoiceDistribution(result => result.Route);
 
     Route route = decision.Result.Route;
     double fastProbability = distribution.TryGetValue(Route.Fast, out double fastValue) ? fastValue : 0d;

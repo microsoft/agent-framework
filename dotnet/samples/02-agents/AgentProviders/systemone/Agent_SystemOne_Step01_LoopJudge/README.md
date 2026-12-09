@@ -2,10 +2,7 @@
 
 This sample uses a System One decision model (`Microsoft-Decision-1.1` on Microsoft Foundry by default) as the judge of
 a `LoopAgent`. A Foundry agent writes the answer, and the decision model decides whether the answer is complete. The
-judge uses the decision API proposed for Microsoft.Extensions.AI
-([dotnet/extensions#7795](https://github.com/dotnet/extensions/pull/7795) and
-[#7796](https://github.com/dotnet/extensions/pull/7796)), which `Microsoft.Agents.AI.Abstractions` (Layer 1) and
-`Microsoft.Agents.AI` (Layer 2) carry until it ships: the shared sample-local
+judge uses the decision API in `Microsoft.Extensions.AI`: the shared sample-local
 [`SystemOneDecisionClient`](../SystemOneDecisionClient.cs) adapts the community `TypeSafe.AI.Sdk` NuGet package to
 `IDecisionClient`, and the criteria are a typed `DecisionDefinition<Verdict>`. Any other `IDecisionClient` (such as
 OpenAI or Foundry Decisions via `AsIDecisionClient(...)`, or TypeSafe via `new TypeSafeClient(apiKey).AsIDecisionClient()`)
@@ -43,8 +40,8 @@ DecisionDefinition<Verdict> criteria = DecisionDefinition<Verdict>.Create(builde
 ```
 
 The state is a `JudgedAnswer(Request, Answer)` record, so the questions can refer to its fields in backticks. One call
-answers every criterion and returns a `Verdict` with the probabilities, plus the complete decision response as
-`Response`:
+answers every criterion and returns a `DecisionResponse<Verdict>` (which derives from `DecisionResponse`) with the
+probabilities on `Result`:
 
 ```csharp
 DecisionResponse<Verdict> decision = await judge.GetDecisionAsync(new JudgedAnswer(request, answer), criteria);

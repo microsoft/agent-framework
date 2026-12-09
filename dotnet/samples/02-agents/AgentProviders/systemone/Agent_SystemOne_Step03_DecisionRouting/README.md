@@ -1,12 +1,9 @@
 # Routing an agent's requests with a System One decision model
 
 This sample routes each request of an agent to a fast model or a reasoning model, and a System One decision model
-(`Microsoft-Decision-1.1` on Microsoft Foundry by default) chooses the route. It combines `RoutingChatClient` from
-Microsoft.Extensions.AI with the decision API proposed for Microsoft.Extensions.AI
-([dotnet/extensions#7795](https://github.com/dotnet/extensions/pull/7795) and
-[#7796](https://github.com/dotnet/extensions/pull/7796)), which `Microsoft.Agents.AI.Abstractions` (Layer 1) and
-`Microsoft.Agents.AI` (Layer 2) carry until it ships. It adapts the community `TypeSafe.AI.Sdk` NuGet package to
-`IDecisionClient` via the shared sample-local [`SystemOneDecisionClient`](../SystemOneDecisionClient.cs).
+(`Microsoft-Decision-1.1` on Microsoft Foundry by default) chooses the route. It combines `RoutingChatClient` and the
+decision API in `Microsoft.Extensions.AI`, adapting the community `TypeSafe.AI.Sdk` NuGet package to `IDecisionClient`
+via the shared sample-local [`SystemOneDecisionClient`](../SystemOneDecisionClient.cs).
 
 ## How it works
 
@@ -40,7 +37,7 @@ RoutingChatClient router = RoutingChatClient.Create(async (context, cancellation
 AIAgent agent = router.AsAIAgent(name: "Assistant", instructions: "...");
 ```
 
-The agent knows nothing about the routing. The decision also returns the whole distribution (`GetDistribution`), so
+The agent knows nothing about the routing. The decision also returns the whole distribution (`GetChoiceDistribution`), so
 the application can see how certain the route is, and could, for example, prefer the reasoning model when the choice
 is close.
 

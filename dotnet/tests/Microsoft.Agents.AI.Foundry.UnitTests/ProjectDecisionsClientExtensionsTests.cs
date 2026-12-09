@@ -3,6 +3,7 @@
 using System;
 using System.ClientModel;
 using System.ClientModel.Primitives;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -30,73 +31,58 @@ public sealed class ProjectDecisionsClientExtensionsTests
     private static readonly Uri s_expectedResourceOpenAIEndpoint = new("https://test.services.ai.azure.com/openai/v1");
 
     [Fact]
-    public void DecisionsClient_AsIDecisionClient_WithNullClient_ThrowsArgumentNullException()
+    public void GetProjectDecisionsClient_WithNullClient_ThrowsArgumentNullException()
     {
         // Act & Assert
         ArgumentNullException exception = Assert.Throws<ArgumentNullException>(() =>
-            ((DecisionsClient)null!).AsIDecisionClient());
+            ((ProjectOpenAIClient)null!).GetProjectDecisionsClient());
 
-        Assert.Equal("decisionsClient", exception.ParamName);
+        Assert.Equal("projectOpenAIClient", exception.ParamName);
     }
 
-    [Fact]
-    public void DecisionsClient_WithFoundryProjectEndpoint_NormalizesToResourceOpenAIEndpoint()
+    [Theory]
+    [InlineData("https://test.services.ai.azure.com/api/projects/test")]
+    [InlineData("https://test.services.ai.azure.com/api/projects/test/")]
+    public void GetProjectDecisionsClient_WithFoundryProjectEndpoint_NormalizesToResourceOpenAIEndpoint(string projectEndpoint)
     {
         // Arrange
-        DecisionsClient projectDecisionsClient = new ProjectOpenAIClient(s_projectEndpoint, new FakeAuthenticationTokenProvider())
-            .GetDecisionsClient();
+        ProjectOpenAIClient projectOpenAIClient = new(new Uri(projectEndpoint), new FakeAuthenticationTokenProvider());
+        DecisionsClient baseDecisionsClient = projectOpenAIClient.GetDecisionsClient();
 
         // Act
-        using IDecisionClient client = projectDecisionsClient.AsIDecisionClient("gpt-6-luna");
-        DecisionClientMetadata? metadata = client.GetService<DecisionClientMetadata>();
-        DecisionsClient? innerClient = client.GetService<DecisionsClient>();
+        DecisionsClient normalizedClient = projectOpenAIClient.GetProjectDecisionsClient();
+        using IDecisionClient decisionClient = normalizedClient.AsIDecisionClient("gpt-6-luna");
+        DecisionClientMetadata? metadata = decisionClient.GetService<DecisionClientMetadata>();
 
         // Assert
+        Assert.Equal(s_expectedResourceOpenAIEndpoint, normalizedClient.Endpoint);
+        Assert.Same(baseDecisionsClient.Pipeline, normalizedClient.Pipeline);
         Assert.NotNull(metadata);
         Assert.Equal("openai", metadata.ProviderName);
         Assert.Equal(s_expectedResourceOpenAIEndpoint, metadata.ProviderUri);
         Assert.Equal("gpt-6-luna", metadata.DefaultModelId);
         Assert.Equal([DecisionKind.Binary, DecisionKind.Choice, DecisionKind.Score], metadata.SupportedKinds);
-        Assert.NotNull(innerClient);
-        Assert.Equal(s_expectedResourceOpenAIEndpoint, innerClient.Endpoint);
-        Assert.Same(projectDecisionsClient.Pipeline, innerClient.Pipeline);
-    }
-
-    [Theory]
-    [InlineData("https://test.services.ai.azure.com/api/projects/test/openai/v1")]
-    [InlineData("https://test.services.ai.azure.com/api/projects/test/openai/v1/")]
-    public void DecisionsClient_WithFoundryProjectEndpoint_NormalizesTrailingSlashVariants(string endpoint)
-    {
-        // Arrange
-        DecisionsClient decisionsClient = new(new ApiKeyCredential("test-key"), new DecisionsClientOptions { Endpoint = new Uri(endpoint) });
-
-        // Act
-        using IDecisionClient client = decisionsClient.AsIDecisionClient("gpt-6-luna");
-        DecisionsClient? innerClient = client.GetService<DecisionsClient>();
-
-        // Assert
-        Assert.NotNull(innerClient);
-        Assert.Equal(s_expectedResourceOpenAIEndpoint, innerClient.Endpoint);
-        Assert.Same(decisionsClient.Pipeline, innerClient.Pipeline);
+        Assert.Same(normalizedClient, decisionClient.GetService<DecisionsClient>());
     }
 
     [Fact]
-    public void DecisionsClient_WithNonProjectEndpoint_PassesOriginalClientThroughUntouched()
+    public void GetProjectDecisionsClient_WithNonProjectEndpoint_PassesOriginalClientThroughUntouched()
     {
         // Arrange
         Uri customEndpoint = new("https://api.example.com/v1");
-        DecisionsClient decisionsClient = new(new ApiKeyCredential("test-key"), new DecisionsClientOptions { Endpoint = customEndpoint });
+        DecisionsClient customDecisionsClient = new(new ApiKeyCredential("test-key"), new DecisionsClientOptions { Endpoint = customEndpoint });
+        ProjectOpenAIClient projectOpenAIClient = new StubProjectOpenAIClient(customDecisionsClient);
 
         // Act
-        using IDecisionClient client = decisionsClient.AsIDecisionClient("gpt-6-luna");
+        DecisionsClient result = projectOpenAIClient.GetProjectDecisionsClient();
 
         // Assert
-        Assert.Same(decisionsClient, client.GetService<DecisionsClient>());
-        Assert.Equal(customEndpoint, client.GetService<DecisionClientMetadata>()?.ProviderUri);
+        Assert.Same(customDecisionsClient, result);
+        Assert.Equal(customEndpoint, result.Endpoint);
     }
 
     [Fact]
-    public async Task DecisionsClient_WithFoundryProjectEndpoint_PostsToResourceDecisionsRoutePreservingPipelineAndAuthAsync()
+    public async Task GetProjectDecisionsClient_AsIDecisionClient_PostsToResourceDecisionsRoutePreservingPipelineAndAuthAsync()
     {
         // Arrange
         const string ResponseJson = """
@@ -120,7 +106,7 @@ public sealed class ProjectDecisionsClientExtensionsTests
             new TestTokenCredential("test-foundry-token"),
             new AIProjectClientOptions { Transport = new HttpClientPipelineTransport(httpClient) });
 
-        using IDecisionClient client = projectClient.GetProjectOpenAIClient().GetDecisionsClient().AsIDecisionClient("gpt-6-luna");
+        using IDecisionClient client = projectClient.GetProjectOpenAIClient().GetProjectDecisionsClient().AsIDecisionClient("gpt-6-luna");
         using JsonDocument state = JsonDocument.Parse("""{ "ticket": "I was charged twice." }""");
         DecisionRequest request = new([new BinaryDecisionQuestion("refund", "Is the customer asking for a refund?")])
         {
@@ -144,6 +130,11 @@ public sealed class ProjectDecisionsClientExtensionsTests
         Assert.Equal(0.92, answer.TrueProbability);
     }
 
+    private sealed class StubProjectOpenAIClient(DecisionsClient decisionsClient) : ProjectOpenAIClient
+    {
+        public override DecisionsClient GetDecisionsClient() => decisionsClient;
+    }
+
     private sealed class CapturingHttpHandler(string responseJson) : HttpMessageHandler
     {
         public Uri? LastRequestUri { get; private set; }
@@ -155,7 +146,7 @@ public sealed class ProjectDecisionsClientExtensionsTests
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             this.LastRequestUri = request.RequestUri;
-            this.LastAuthorizationHeader = request.Headers.TryGetValues("Authorization", out System.Collections.Generic.IEnumerable<string>? authValues)
+            this.LastAuthorizationHeader = request.Headers.TryGetValues("Authorization", out IEnumerable<string>? authValues)
                 ? string.Join(",", authValues)
                 : null;
             this.LastRequestBody = request.Content is not null

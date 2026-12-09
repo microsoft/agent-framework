@@ -1,13 +1,10 @@
 # A System One decision as an agent tool
 
-This sample gives a Foundry agent a decision as a tool, with the decision API proposed for Microsoft.Extensions.AI
-([dotnet/extensions#7795](https://github.com/dotnet/extensions/pull/7795) and
-[#7796](https://github.com/dotnet/extensions/pull/7796)), which `Microsoft.Agents.AI.Abstractions` (Layer 1) and
-`Microsoft.Agents.AI` (Layer 2) carry until it ships. It targets Microsoft Foundry's `Microsoft-Decision-1.1` System One
-endpoint (`/providers/microsoft/v1/systemone`) with `DefaultAzureCredential` by default, adapting the community
-`TypeSafe.AI.Sdk` NuGet package to MEAI's `IDecisionClient` via the shared sample-local
-[`SystemOneDecisionClient`](../SystemOneDecisionClient.cs). The agent triages support tickets: it calls the tool with the
-ticket, and replies from the typed result.
+This sample gives a Foundry agent a decision as a tool using the decision API in `Microsoft.Extensions.AI`. It targets
+Microsoft Foundry's `Microsoft-Decision-1.1` System One endpoint (`/providers/microsoft/v1/systemone`) with
+`DefaultAzureCredential` by default, adapting the community `TypeSafe.AI.Sdk` NuGet package to MEAI's `IDecisionClient`
+via the shared sample-local [`SystemOneDecisionClient`](../SystemOneDecisionClient.cs). The agent triages support
+tickets: it calls the tool with the ticket, and replies from the typed result.
 
 ## How it works
 

@@ -1,6 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
-// This sample gives a Foundry agent a decision as a tool, with the decision API proposed for Microsoft.Extensions.AI.
+// This sample gives a Foundry agent a decision as a tool, with Microsoft.Extensions.AI's decision API.
 // The application fixes the questions in a typed DecisionDefinition, and the agent only passes the ticket: a System One
 // decision model (Microsoft-Decision-1.1 on Microsoft Foundry by default) answers the questions, and the agent replies
 // from the typed result. The same tool is then answered by a local IDecisionClient, without changing the agent.

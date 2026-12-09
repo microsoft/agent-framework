@@ -1,7 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 // This sample routes each request of a Microsoft Foundry agent between a fast model and a reasoning model using
-// ProjectOpenAIClient.GetDecisionsClient().AsIDecisionClient(...), DecisionDefinition<TResult>, and
+// ProjectOpenAIClient.GetProjectDecisionsClient().AsIDecisionClient(...), DecisionDefinition<TResult>, and
 // RoutingChatClient.
 
 #pragma warning disable MEAI001 // RoutingChatClient and the decision API are experimental.
@@ -33,14 +33,14 @@ using IChatClient fast = openAIClient.GetResponsesClient().AsIChatClientWithStor
 using IChatClient reasoning = openAIClient.GetResponsesClient().AsIChatClientWithStoredOutputDisabled(reasoningModel);
 Dictionary<Route, IChatClient> clients = new() { [Route.Fast] = fast, [Route.Reasoning] = reasoning };
 
-using IDecisionClient decisionClient = openAIClient.GetDecisionsClient().AsIDecisionClient(decisionModel);
+using IDecisionClient decisionClient = openAIClient.GetProjectDecisionsClient().AsIDecisionClient(decisionModel);
 
 // 3. Route each agent call by asking the decision client which model should handle the conversation.
 using RoutingChatClient router = RoutingChatClient.Create(async (context, cancellationToken) =>
 {
     var state = new RoutingState([.. context.Messages.Select(message => new RoutingMessage(message.Role.Value, message.Text))]);
     DecisionResponse<RouteDecision> decision = await decisionClient.GetDecisionAsync(state, routing, cancellationToken: cancellationToken);
-    IReadOnlyDictionary<Route, double> distribution = decision.GetDistribution(result => result.Route);
+    IReadOnlyDictionary<Route, double> distribution = decision.GetChoiceDistribution(result => result.Route);
 
     Route route = decision.Result.Route;
     double fastProbability = distribution.TryGetValue(Route.Fast, out double fastValue) ? fastValue : 0d;

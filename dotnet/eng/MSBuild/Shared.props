@@ -62,7 +62,4 @@
   <ItemGroup Condition="'$(InjectSharedPromptCache)' == 'true'">
     <Compile Include="$(MSBuildThisFileDirectory)\..\..\src\Shared\PromptCache\*.cs" LinkBase="Shared\PromptCache" />
   </ItemGroup>
-  <ItemGroup Condition="'$(InjectSharedOpenAIDecisions)' == 'true'">
-    <Compile Include="$(MSBuildThisFileDirectory)\..\..\src\Shared\OpenAIDecisions\*.cs" LinkBase="Shared\OpenAIDecisions" />
-  </ItemGroup>
 </Project>

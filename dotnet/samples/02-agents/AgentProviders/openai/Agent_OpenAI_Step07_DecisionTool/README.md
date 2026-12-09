@@ -1,10 +1,8 @@
 # OpenAI Decision Tool
 
 This sample gives an OpenAI Responses agent a typed decision tool backed by OpenAI's Decisions API through the
-provider-neutral `IDecisionClient` abstraction proposed for Microsoft.Extensions.AI
-([dotnet/extensions#7795](https://github.com/dotnet/extensions/pull/7795),
-[#7796](https://github.com/dotnet/extensions/pull/7796), and
-[#7957](https://github.com/dotnet/extensions/pull/7957)).
+provider-neutral `IDecisionClient` abstraction and OpenAI adapter in `Microsoft.Extensions.AI` and
+`Microsoft.Extensions.AI.OpenAI`.
 
 ## How it works
 

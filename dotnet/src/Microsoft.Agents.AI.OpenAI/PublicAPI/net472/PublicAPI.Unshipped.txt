@@ -1,3 +1,1 @@
 ﻿#nullable enable
-[MEAI001]static Microsoft.Extensions.AI.OpenAIDecisionClientExtensions.AsIDecisionClient(this OpenAI.Decisions.DecisionsClient! decisionsClient, string? defaultModelId = null) -> Microsoft.Extensions.AI.IDecisionClient!
-Microsoft.Extensions.AI.OpenAIDecisionClientExtensions

@@ -8,8 +8,8 @@
   <PropertyGroup>
     <!-- Aspire -->
     <AspireVersion>17.0.0</AspireVersion>
-    <BCLVersion>11.0.0</BCLVersion>
-    <ExtensionsVersion>11.0.1</ExtensionsVersion>
+    <BCLVersion>11.0.1</BCLVersion>
+    <ExtensionsVersion>11.1.0</ExtensionsVersion>
   </PropertyGroup>
   <ItemGroup>
     <!-- Aspire.* -->
