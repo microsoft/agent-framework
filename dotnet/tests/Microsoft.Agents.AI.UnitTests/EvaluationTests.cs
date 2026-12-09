@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
@@ -16,6 +17,49 @@ namespace Microsoft.Agents.AI.UnitTests;
 /// </summary>
 public sealed class EvaluationTests
 {
+    /// <summary>Without a user turn, the conversation is evaluated as a response to an empty query.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SplitConversation_NoUserTurnPreservesAllResponseMessages(bool full)
+    {
+        // Arrange
+        ChatMessage[] conversation =
+        [
+            new(ChatRole.System, "Report the state of the batch."),
+            new(ChatRole.Assistant, "The batch completed."),
+        ];
+        var splitter = full ? ConversationSplitters.Full : ConversationSplitters.LastTurn;
+
+        // Act
+        var (query, response) = splitter.Split(conversation);
+
+        // Assert
+        Assert.Empty(query);
+        Assert.Equal(conversation, response);
+    }
+
+    /// <summary>A completed item passes only when every evaluator explicitly reports a pass.</summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(null, false)]
+    public void DetailedItemPassRequiresAllEvaluatorDecisions(bool? secondDecision, bool expectedPassed)
+    {
+        // Arrange
+        EvalItemResult complete = new("evaluated", "completed",
+            [new EvalScoreResult("relevance", 4, Passed: true), new EvalScoreResult("clarity", 4, secondDecision)]);
+        EvalItemResult noScores = new("no-results", "completed", []);
+
+        // Act
+        bool completePassed = complete.IsPassed;
+        bool noScoresPassed = noScores.IsPassed;
+
+        // Assert
+        Assert.Equal(expectedPassed, completePassed);
+        Assert.False(noScoresPassed);
+    }
+
     private static EvalItem CreateItem(
         string query = "What is the weather?",
         string response = "The weather in Seattle is sunny and 72°F.",
@@ -465,6 +509,33 @@ public sealed class EvaluationTests
     }
 
     [Fact]
+    public void AssertAllPassed_WithReportAndSubResults_IdentifiesOnlyFailingAgents()
+    {
+        // Arrange
+        var passing = new AgentEvaluationResults("test", [new EvaluationResult(new BooleanMetric("check", true))]);
+        var failing = new AgentEvaluationResults("test", [new EvaluationResult(new BooleanMetric("check", false))]);
+        var reportUrl = new Uri("https://example.com/evaluations/weather");
+        var results = new AgentEvaluationResults("workflow", [])
+        {
+            ReportUrl = reportUrl,
+            SubResults = new Dictionary<string, AgentEvaluationResults>
+            {
+                ["forecast"] = passing,
+                ["summary"] = failing,
+            },
+        };
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => results.AssertAllPassed("Weather evaluation failed."));
+
+        // Assert
+        Assert.StartsWith("Weather evaluation failed.", exception.Message);
+        Assert.Contains(reportUrl.AbsoluteUri, exception.Message);
+        Assert.Contains("Failed agents: summary.", exception.Message);
+        Assert.DoesNotContain("forecast", exception.Message);
+    }
+
+    [Fact]
     public void AgentEvaluationResults_NumericMetric_HighScorePasses()
     {
         // Arrange
@@ -791,6 +862,29 @@ public sealed class EvaluationTests
         results.AssertDimensionScoreAtLeast("optional", 3.0);
     }
 
+    /// <summary>A dimension marked applicable cannot pass a score gate without a numeric score.</summary>
+    [Fact]
+    public void AssertDimensionScoreAtLeast_ApplicableNullScoreReportsOffender()
+    {
+        // Arrange
+        var detailed = new EvalItemResult("item-1", "pass",
+        [
+            new EvalScoreResult("writing", 1.0, Passed: true)
+            {
+                Dimensions = [new RubricScore("clarity", Score: null, Applicable: true, Weight: 1, Reason: "not scored")],
+            },
+        ]);
+        var results = BuildResultsWithDetailed(detailed);
+
+        // Act
+        var error = Assert.Throws<InvalidOperationException>(
+            () => results.AssertDimensionScoreAtLeast("clarity", 3.0, evaluator: "writing", requireApplicable: true));
+
+        // Assert
+        Assert.Contains("item-1/writing/clarity=null", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("not applicable", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AssertDimensionScoreAtLeast_RequireApplicable_ThrowsWhenMissing()
     {
@@ -837,6 +931,43 @@ public sealed class EvaluationTests
         Assert.Contains("not found", ex.Message);
     }
 
+    /// <summary>Workflow-level gates find dimension data in child results and respect evaluator filtering.</summary>
+    [Fact]
+    public void AssertDimensionScoreAtLeast_UsesMatchingChildEvaluator()
+    {
+        // Arrange
+        var child = BuildResultsWithDetailed(new EvalItemResult("draft-1", "completed",
+        [
+            new EvalScoreResult("writing", 0.9, Passed: true)
+            {
+                Dimensions = [new RubricScore("clarity", Score: 4, Applicable: true, Weight: 1, Reason: "clear")],
+            },
+            new EvalScoreResult("policy", 0.4, Passed: false)
+            {
+                Dimensions = [new RubricScore("clarity", Score: 2, Applicable: true, Weight: 1, Reason: "unclear")],
+            },
+        ]));
+        var top = new AgentEvaluationResults("workflow", [])
+        {
+            SubResults = new Dictionary<string, AgentEvaluationResults>
+            {
+                ["empty"] = BuildResultsWithDetailed(),
+                ["writer"] = child,
+            },
+        };
+
+        // Act
+        top.AssertDimensionScoreAtLeast("clarity", 3, evaluator: "writing");
+        var low = Assert.Throws<InvalidOperationException>(() => top.AssertDimensionScoreAtLeast("clarity", 3, evaluator: "policy"));
+        var missing = Assert.Throws<InvalidOperationException>(() => top.AssertDimensionScoreAtLeast("accuracy", 3, evaluator: "writing"));
+
+        // Assert
+        Assert.Contains("draft-1/policy/clarity=2", low.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("not found", low.Message, StringComparison.Ordinal);
+        Assert.Contains("Dimension 'accuracy' was not found", missing.Message, StringComparison.Ordinal);
+        Assert.Contains("evaluator 'writing'", missing.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AssertNoFailedItems_AllPassing_DoesNotThrow()
     {
@@ -866,6 +997,24 @@ public sealed class EvaluationTests
         var ex = Assert.Throws<InvalidOperationException>(() => results.AssertNoFailedItems());
         Assert.Contains("item-1:fail", ex.Message);
         Assert.Contains("item-2:errored", ex.Message);
+    }
+
+    /// <summary>A large evaluation failure reports representative items and the number omitted.</summary>
+    [Fact]
+    public void AssertNoFailedItems_SummarizesLongFailureList()
+    {
+        // Arrange
+        var results = BuildResultsWithDetailed(
+            Enumerable.Range(1, 8).Select(i => new EvalItemResult($"example-{i}", "fail", [new EvalScoreResult("relevance", 0.2, Passed: false)])).ToArray());
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => results.AssertNoFailedItems());
+
+        // Assert
+        Assert.Contains("example-1:fail", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("example-5:fail", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("example-6:fail", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("(+3 more)", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1374,8 +1523,91 @@ public sealed class EvaluationTests
     }
 
     // ---------------------------------------------------------------
-    // BuildItemsFromResponses validation tests
+    // Agent evaluation orchestration tests
     // ---------------------------------------------------------------
+
+    [Fact]
+    public async Task EvaluateAsync_WithRepetitions_SharesRunsAcrossEvaluatorsAsync()
+    {
+        // Arrange
+        var queries = new[] { "Seattle weather?", "Portland weather?" };
+        var outputs = new[] { "Sunny", "Rainy" };
+        var tool = AIFunctionFactory.Create(() => "forecast", "get_forecast");
+        var agent = new TestAIAgent
+        {
+            GetServiceFunc = (type, _) => type == typeof(ChatOptions) ? new ChatOptions { Tools = [tool] } : null,
+        };
+        var requests = new List<string>();
+        agent.RunAsyncFunc = (messages, _, _, _) =>
+        {
+            var message = Assert.Single(messages);
+            Assert.Equal(ChatRole.User, message.Role);
+            requests.Add(message.Text);
+            var output = Array.IndexOf(queries, message.Text);
+            return Task.FromResult(new AgentResponse(
+            [
+                new(ChatRole.Assistant, [new FunctionCallContent("call-1", "get_forecast")]),
+                new(ChatRole.Tool, [new FunctionResultContent("call-1", outputs[output])]),
+                new(ChatRole.Assistant, outputs[output]),
+            ]));
+        };
+        IAgentEvaluator[] evaluators =
+        [
+            new LocalEvaluator(EvalChecks.ContainsExpected()),
+            new LocalEvaluator(EvalChecks.ToolCallArgsMatch()),
+        ];
+        var expectedCall = new ExpectedToolCall("get_forecast");
+
+        // Act
+        var results = await agent.EvaluateAsync(queries, evaluators,
+            expectedOutput: outputs,
+            expectedToolCalls: [[expectedCall], [expectedCall]],
+            splitter: ConversationSplitters.Full,
+            numRepetitions: 2);
+
+        // Assert
+        Assert.Equal([queries[0], queries[1], queries[0], queries[1]], requests);
+        Assert.Equal(2, results.Count);
+        Assert.All(results, result =>
+        {
+            Assert.True(result.AllPassed);
+            Assert.Equal(4, result.Total);
+            Assert.NotNull(result.InputItems);
+            Assert.Equal(requests, result.InputItems.Select(item => item.Query));
+            Assert.All(result.InputItems, item =>
+            {
+                Assert.Same(tool, Assert.Single(item.Tools!));
+                Assert.Same(ConversationSplitters.Full, item.Splitter);
+            });
+        });
+    }
+
+    [Fact]
+    public async Task EvaluateAsync_WithExistingResponse_PassesItToMeaiWithoutRunningAgentAsync()
+    {
+        // Arrange
+        var agent = new TestAIAgent();
+        using var chatClient = new StubChatClient();
+        var configuration = new ChatConfiguration(chatClient);
+        var evaluator = new StubEvaluator();
+        var reply = new ChatMessage(ChatRole.Assistant, "Sunny");
+        var expectedCall = new ExpectedToolCall("get_forecast");
+
+        // Act
+        var results = await agent.EvaluateAsync([new AgentResponse(reply)], ["Seattle weather?"], evaluator, configuration,
+            expectedOutput: ["Sunny"], expectedToolCalls: [[expectedCall]]);
+
+        // Assert
+        var (messages, response, receivedConfiguration) = Assert.Single(evaluator.Calls);
+        var query = Assert.Single(messages);
+        Assert.Equal(ChatRole.User, query.Role);
+        Assert.Equal("Seattle weather?", query.Text);
+        Assert.Same(reply, Assert.Single(response.Messages));
+        Assert.Same(configuration, receivedConfiguration);
+        var item = Assert.Single(results.InputItems!);
+        Assert.Equal("Sunny", item.ExpectedOutput);
+        Assert.Equal(expectedCall, Assert.Single(item.ExpectedToolCalls!));
+    }
 
     [Fact]
     public void BuildEvalItem_SetsPropertiesCorrectly()
@@ -1667,6 +1899,42 @@ public sealed class EvaluationTests
         };
         var result = check(item);
         Assert.False(result.Passed);
+    }
+
+    [Fact]
+    public void ToolCallArgsMatch_MatchesTypedExpectationsAgainstJsonArguments()
+    {
+        // Arrange
+        using var json = JsonDocument.Parse("""{"city":"Seattle","scale":1.5,"includeWind":true,"includeRain":false,"hours":[9,12]}""");
+        var arguments = json.RootElement.EnumerateObject()
+            .ToDictionary(property => property.Name, property => (object?)property.Value);
+        var item = CreateItem(conversation:
+        [
+            new(ChatRole.User, "Forecast for Seattle"),
+            new(ChatRole.Assistant, [new FunctionCallContent("call-1", "get_forecast", arguments)]),
+            new(ChatRole.Tool, [new FunctionResultContent("call-1", "Sunny")]),
+            new(ChatRole.Assistant, "Sunny"),
+        ]);
+        var expected = new Dictionary<string, object>
+        {
+            ["city"] = "Seattle",
+            ["scale"] = 1.5,
+            ["includeWind"] = true,
+            ["includeRain"] = false,
+            ["hours"] = "[9,12]",
+        };
+        item.ExpectedToolCalls = [new ExpectedToolCall("get_forecast", expected)];
+        var check = EvalChecks.ToolCallArgsMatch();
+
+        // Act
+        var match = check(item);
+        expected["includeRain"] = true;
+        var mismatch = check(item);
+
+        // Assert
+        Assert.True(match.Passed, match.Reason);
+        Assert.False(mismatch.Passed);
+        Assert.Contains("get_forecast: args mismatch", mismatch.Reason);
     }
 
     [Fact]

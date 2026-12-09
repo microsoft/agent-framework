@@ -60,10 +60,10 @@ public sealed class ObservabilityTests : IDisposable
     {
         // Create the executors
         Func<string, string> uppercaseFunc = s => s.ToUpperInvariant();
-        var uppercase = uppercaseFunc.BindAsExecutor("UppercaseExecutor");
+        var uppercase = uppercaseFunc.BindAsExecutor("UppercaseExecutor", threadsafe: true);
 
         Func<string, string> reverseFunc = s => new string(s.Reverse().ToArray());
-        var reverse = reverseFunc.BindAsExecutor("ReverseTextExecutor");
+        var reverse = reverseFunc.BindAsExecutor("ReverseTextExecutor", threadsafe: true);
 
         // Build the workflow by connecting executors sequentially
         WorkflowBuilder builder = new(uppercase);
@@ -373,6 +373,52 @@ public sealed class ObservabilityTests : IDisposable
         var tags = capturedActivities[0].Tags.ToDictionary(t => t.Key, t => t.Value);
         Assert.Contains(Tags.WorkflowId, tags);
         Assert.Contains(Tags.WorkflowDefinition, tags);
+    }
+
+    /// <summary>A build span carries the configured workflow description for diagnostics.</summary>
+    [Fact]
+    public void WorkflowBuildActivity_ReportsConfiguredDescription()
+    {
+        // Arrange
+        const string Description = "Prepares an inventory summary.";
+        using var root = new Activity("WorkflowBuildDescriptionTest").Start();
+        Func<string, string> echo = text => text;
+        var start = echo.BindAsExecutor("inventory");
+        var builder = new WorkflowBuilder(start).WithDescription(Description).WithOpenTelemetry();
+
+        // Act
+        _ = builder.Build();
+
+        // Assert
+        var build = Assert.Single(this._capturedActivities, activity => activity.RootId == root.RootId &&
+            activity.OperationName == ActivityNames.WorkflowBuild);
+        Assert.Equal(Description, build.GetTagItem(Tags.WorkflowDescription));
+    }
+
+    /// <summary>A failed validation records the cause on the build activity without signaling completion.</summary>
+    [Fact]
+    public void WorkflowBuildActivity_ReportsValidationFailure()
+    {
+        // Arrange
+        using var root = new Activity("WorkflowBuildValidationTest").Start();
+        Func<string, string> echo = text => text;
+        var start = echo.BindAsExecutor("start");
+        var builder = new WorkflowBuilder(start)
+            .BindExecutor(echo.BindAsExecutor("unreachable"))
+            .WithOpenTelemetry();
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => builder.Build());
+
+        // Assert
+        var build = Assert.Single(this._capturedActivities, activity => activity.RootId == root.RootId &&
+            activity.OperationName == ActivityNames.WorkflowBuild);
+        Assert.Equal(ActivityStatusCode.Error, build.Status);
+        Assert.Equal(exception.Message, build.StatusDescription);
+        var error = Assert.Single(build.Events, evt => evt.Name == EventNames.BuildError);
+        Assert.Equal(exception.Message, Assert.Single(error.Tags, tag => tag.Key == Tags.BuildErrorMessage).Value);
+        Assert.Equal(typeof(InvalidOperationException).FullName, Assert.Single(error.Tags, tag => tag.Key == Tags.BuildErrorType).Value);
+        Assert.DoesNotContain(build.Events, evt => evt.Name is EventNames.BuildValidationCompleted or EventNames.BuildCompleted);
     }
 
     [Fact]

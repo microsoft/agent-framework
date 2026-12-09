@@ -34,60 +34,15 @@ from agent_framework.orchestrations import (
     HandoffBuilder,
     SequentialBuilder,
 )
+from tests.workflow.kwargs_helpers import (
+    ApprovalKwargsAgent,
+    FanOutExecutor,
+    KwargsCapturingAgent,
+    ScriptedApprovalClient,
+)
 
 if TYPE_CHECKING:
     from _pytest.logging import LogCaptureFixture
-
-
-# Track kwargs received by tools during test execution
-class _KwargsCapturingAgent(BaseAgent):
-    """Test agent that captures kwargs passed to run."""
-
-    captured_kwargs: list[dict[str, Any]]
-
-    def __init__(self, name: str = "test_agent") -> None:
-        super().__init__(name=name, description="Test agent for kwargs capture")
-        self.captured_kwargs = []
-
-    @overload
-    def run(
-        self,
-        messages: AgentRunInputs | None = ...,
-        *,
-        stream: Literal[False] = ...,
-        session: AgentSession | None = ...,
-        **kwargs: Any,
-    ) -> Awaitable[AgentResponse[Any]]: ...
-    @overload
-    def run(
-        self,
-        messages: AgentRunInputs | None = ...,
-        *,
-        stream: Literal[True],
-        session: AgentSession | None = ...,
-        **kwargs: Any,
-    ) -> ResponseStream[AgentResponseUpdate, AgentResponse[Any]]: ...
-
-    def run(
-        self,
-        messages: AgentRunInputs | None = None,
-        *,
-        stream: bool = False,
-        session: AgentSession | None = None,
-        **kwargs: Any,
-    ) -> Awaitable[AgentResponse[Any]] | ResponseStream[AgentResponseUpdate, AgentResponse[Any]]:
-        self.captured_kwargs.append(dict(kwargs))
-        if stream:
-
-            async def _stream() -> AsyncIterable[AgentResponseUpdate]:
-                yield AgentResponseUpdate(contents=[Content.from_text(text=f"{self.name} response")])
-
-            return ResponseStream(_stream(), finalizer=AgentResponse.from_updates)
-
-        async def _run() -> AgentResponse:
-            return AgentResponse(messages=[Message("assistant", [f"{self.name} response"])])
-
-        return _run()
 
 
 # region Sequential Builder Tests
@@ -95,7 +50,7 @@ class _KwargsCapturingAgent(BaseAgent):
 
 async def test_sequential_kwargs_flow_to_agent() -> None:
     """Test that function_invocation_kwargs passed to SequentialBuilder workflow flow through to agent."""
-    agent = _KwargsCapturingAgent(name="seq_agent")
+    agent = KwargsCapturingAgent(name="seq_agent")
     workflow = SequentialBuilder(participants=[agent]).build()
 
     fi_kwargs = {"endpoint": "https://api.example.com", "version": "v1"}
@@ -116,8 +71,8 @@ async def test_sequential_kwargs_flow_to_agent() -> None:
 
 async def test_sequential_kwargs_flow_to_multiple_agents() -> None:
     """Test that function_invocation_kwargs flow to all agents in a sequential workflow."""
-    agent1 = _KwargsCapturingAgent(name="agent1")
-    agent2 = _KwargsCapturingAgent(name="agent2")
+    agent1 = KwargsCapturingAgent(name="agent1")
+    agent2 = KwargsCapturingAgent(name="agent2")
     workflow = SequentialBuilder(participants=[agent1, agent2]).build()
 
     fi_kwargs = {"key": "value"}
@@ -135,7 +90,7 @@ async def test_sequential_kwargs_flow_to_multiple_agents() -> None:
 
 async def test_sequential_run_kwargs_flow() -> None:
     """Test that function_invocation_kwargs flow through workflow.run() (non-streaming)."""
-    agent = _KwargsCapturingAgent(name="run_agent")
+    agent = KwargsCapturingAgent(name="run_agent")
     workflow = SequentialBuilder(participants=[agent]).build()
 
     _ = await workflow.run("test message", function_invocation_kwargs={"test": True})
@@ -146,7 +101,7 @@ async def test_sequential_run_kwargs_flow() -> None:
 
 async def test_sequential_run_non_streaming_kwargs_flow() -> None:
     """Test workflow.run(function_invocation_kwargs=...) non-streaming path."""
-    agent = _KwargsCapturingAgent(name="options_agent")
+    agent = KwargsCapturingAgent(name="options_agent")
     workflow = SequentialBuilder(participants=[agent]).build()
 
     fi_kwargs = {"session_id": "abc123"}
@@ -168,8 +123,8 @@ async def test_sequential_run_non_streaming_kwargs_flow() -> None:
 
 async def test_concurrent_kwargs_flow_to_agents() -> None:
     """Test that function_invocation_kwargs flow to all agents in a concurrent workflow."""
-    agent1 = _KwargsCapturingAgent(name="concurrent1")
-    agent2 = _KwargsCapturingAgent(name="concurrent2")
+    agent1 = KwargsCapturingAgent(name="concurrent1")
+    agent2 = KwargsCapturingAgent(name="concurrent2")
     workflow = ConcurrentBuilder(participants=[agent1, agent2]).build()
 
     fi_kwargs = {"batch_id": "123"}
@@ -199,8 +154,8 @@ async def test_concurrent_kwargs_flow_to_agents() -> None:
 
 async def test_groupchat_kwargs_flow_to_agents() -> None:
     """Test that function_invocation_kwargs flow to agents in a group chat workflow."""
-    agent1 = _KwargsCapturingAgent(name="chat1")
-    agent2 = _KwargsCapturingAgent(name="chat2")
+    agent1 = KwargsCapturingAgent(name="chat1")
+    agent2 = KwargsCapturingAgent(name="chat2")
 
     # Simple selector that takes GroupChatStateSnapshot
     turn_count = 0
@@ -301,7 +256,7 @@ async def test_empty_kwargs_stored_as_empty_dict() -> None:
 
 async def test_kwargs_with_complex_nested_data() -> None:
     """Test that complex nested data structures flow through correctly via function_invocation_kwargs."""
-    agent = _KwargsCapturingAgent(name="nested_test")
+    agent = KwargsCapturingAgent(name="nested_test")
     workflow = SequentialBuilder(participants=[agent]).build()
 
     complex_data = {
@@ -413,7 +368,7 @@ async def test_kwargs_reset_context_stores_empty_dict() -> None:
     This exercises the `elif reset_context` branch that ensures WORKFLOW_RUN_KWARGS_KEY
     is always populated after a fresh run, even when no kwargs are provided.
     """
-    agent = _KwargsCapturingAgent(name="reset_ctx_test")
+    agent = KwargsCapturingAgent(name="reset_ctx_test")
 
     workflow = SequentialBuilder(participants=[agent]).build()
 
@@ -437,8 +392,8 @@ async def test_kwargs_reset_context_stores_empty_dict() -> None:
 @pytest.mark.xfail(reason="Handoff workflow does not yet propagate kwargs to agents")
 async def test_handoff_kwargs_flow_to_agents() -> None:
     """Test that function_invocation_kwargs flow to agents in a handoff workflow."""
-    agent1 = _KwargsCapturingAgent(name="coordinator")
-    agent2 = _KwargsCapturingAgent(name="specialist")
+    agent1 = KwargsCapturingAgent(name="coordinator")
+    agent2 = KwargsCapturingAgent(name="specialist")
 
     workflow = (
         HandoffBuilder(termination_condition=lambda conv: len(conv) >= 4)
@@ -501,7 +456,7 @@ async def test_magentic_kwargs_flow_to_agents() -> None:
         async def prepare_final_answer(self, magentic_context: MagenticContext) -> Message:
             return Message(role="assistant", contents=["Final answer"], author_name="manager")
 
-    agent = _KwargsCapturingAgent(name="agent1")
+    agent = KwargsCapturingAgent(name="agent1")
     manager = _MockManager()
 
     workflow = MagenticBuilder(participants=[agent], manager=manager).build()
@@ -551,7 +506,7 @@ async def test_magentic_kwargs_stored_in_state() -> None:
         async def prepare_final_answer(self, magentic_context: MagenticContext) -> Message:
             return Message(role="assistant", contents=["Final"], author_name="manager")
 
-    agent = _KwargsCapturingAgent(name="agent1")
+    agent = KwargsCapturingAgent(name="agent1")
     manager = _MockManager()
 
     magentic_workflow = MagenticBuilder(participants=[agent], manager=manager).build()
@@ -575,7 +530,7 @@ async def test_magentic_kwargs_stored_in_state() -> None:
 
 async def test_workflow_as_agent_run_propagates_kwargs_to_underlying_agent() -> None:
     """Test that function_invocation_kwargs passed to workflow_agent.run() flow through to the underlying agents."""
-    agent = _KwargsCapturingAgent(name="inner_agent")
+    agent = KwargsCapturingAgent(name="inner_agent")
     workflow = SequentialBuilder(participants=[agent]).build()
     workflow_agent = workflow.as_agent(name="TestWorkflowAgent")
 
@@ -594,7 +549,7 @@ async def test_workflow_as_agent_run_propagates_kwargs_to_underlying_agent() -> 
 
 async def test_workflow_as_agent_run_normalizes_tools_for_underlying_agent() -> None:
     """Tools passed to workflow.as_agent().run() are normalized before reaching the underlying agent."""
-    agent = _KwargsCapturingAgent(name="inner_agent")
+    agent = KwargsCapturingAgent(name="inner_agent")
     workflow = SequentialBuilder(participants=[agent]).build()
     workflow_agent = workflow.as_agent(name="TestWorkflowAgent")
 
@@ -755,7 +710,7 @@ async def test_workflow_cancellation_normalizes_tools_for_resumed_agent() -> Non
 
 async def test_workflow_as_agent_run_stream_propagates_kwargs_to_underlying_agent() -> None:
     """Test that function_invocation_kwargs passed to workflow_agent.run(stream=True) flow through."""
-    agent = _KwargsCapturingAgent(name="inner_agent")
+    agent = KwargsCapturingAgent(name="inner_agent")
     workflow = SequentialBuilder(participants=[agent]).build()
     workflow_agent = workflow.as_agent(name="TestWorkflowAgent")
 
@@ -776,8 +731,8 @@ async def test_workflow_as_agent_run_stream_propagates_kwargs_to_underlying_agen
 
 async def test_workflow_as_agent_propagates_kwargs_to_multiple_agents() -> None:
     """Test that function_invocation_kwargs flow to all agents when using workflow.as_agent()."""
-    agent1 = _KwargsCapturingAgent(name="agent1")
-    agent2 = _KwargsCapturingAgent(name="agent2")
+    agent1 = KwargsCapturingAgent(name="agent1")
+    agent2 = KwargsCapturingAgent(name="agent2")
     workflow = SequentialBuilder(participants=[agent1, agent2]).build()
     workflow_agent = workflow.as_agent(name="MultiAgentWorkflow")
 
@@ -794,7 +749,7 @@ async def test_workflow_as_agent_propagates_kwargs_to_multiple_agents() -> None:
 
 async def test_workflow_as_agent_kwargs_with_complex_nested_data() -> None:
     """Test that complex nested data structures flow through correctly via as_agent()."""
-    agent = _KwargsCapturingAgent(name="nested_agent")
+    agent = KwargsCapturingAgent(name="nested_agent")
     workflow = SequentialBuilder(participants=[agent]).build()
     workflow_agent = workflow.as_agent(name="NestedDataWorkflow")
 
@@ -856,7 +811,7 @@ async def test_runtime_tools_are_not_written_to_checkpoints(tmp_path) -> None:
     """Request-scoped tools do not enter serialized workflow state."""
     from agent_framework import FileCheckpointStorage
 
-    agent = _KwargsCapturingAgent(name="checkpoint_agent")
+    agent = KwargsCapturingAgent(name="checkpoint_agent")
     workflow = SequentialBuilder(participants=[agent]).build()
     storage = FileCheckpointStorage(tmp_path)
     runtime_tool = lambda: None  # noqa: E731
@@ -884,9 +839,9 @@ async def test_collision_free_kwargs_survive_file_checkpoint_restore(tmp_path: A
         ],
     )
 
-    def build_workflow() -> tuple[Any, _KwargsCapturingAgent, _KwargsCapturingAgent]:
-        global_agent = _KwargsCapturingAgent(name="__global__")
-        sibling = _KwargsCapturingAgent(name="sibling")
+    def build_workflow() -> tuple[Any, KwargsCapturingAgent, KwargsCapturingAgent]:
+        global_agent = KwargsCapturingAgent(name="__global__")
+        sibling = KwargsCapturingAgent(name="sibling")
         workflow = (
             SequentialBuilder(participants=[global_agent, sibling], checkpoint_storage=storage)
             .with_request_info(agents=[global_agent])
@@ -961,9 +916,9 @@ async def test_legacy_kwargs_file_checkpoint_remains_readable(
         ],
     )
 
-    def build_workflow() -> tuple[Any, _KwargsCapturingAgent]:
-        first = _KwargsCapturingAgent(name="first")
-        sibling = _KwargsCapturingAgent(name="sibling")
+    def build_workflow() -> tuple[Any, KwargsCapturingAgent]:
+        first = KwargsCapturingAgent(name="first")
+        sibling = KwargsCapturingAgent(name="sibling")
         workflow = (
             SequentialBuilder(participants=[first, sibling], checkpoint_storage=storage)
             .with_request_info(agents=[first])
@@ -1016,7 +971,7 @@ async def test_subworkflow_kwargs_propagation() -> None:
     from agent_framework._workflows._workflow_executor import WorkflowExecutor
 
     # Create an agent inside the subworkflow that captures kwargs
-    inner_agent = _KwargsCapturingAgent(name="inner_agent")
+    inner_agent = KwargsCapturingAgent(name="inner_agent")
 
     # Build the inner (sub) workflow with the agent
     inner_workflow = SequentialBuilder(participants=[inner_agent]).build()
@@ -1054,7 +1009,7 @@ async def test_subworkflow_tools_propagation() -> None:
     """Tools passed to a parent workflow reach agents inside a nested workflow."""
     from agent_framework._workflows._workflow_executor import WorkflowExecutor
 
-    inner_agent = _KwargsCapturingAgent(name="inner_agent")
+    inner_agent = KwargsCapturingAgent(name="inner_agent")
     inner_workflow = SequentialBuilder(participants=[inner_agent]).build()
     subworkflow_executor = WorkflowExecutor(workflow=inner_workflow, id="subworkflow_executor")
     outer_workflow = SequentialBuilder(participants=[subworkflow_executor]).build()
@@ -1292,7 +1247,7 @@ async def test_subworkflow_cancellation_kwargs_reach_downstream_agent(kwargs_sha
             del request_id
             await ctx.send_message([Message("user", ["Continue after cancellation"])])
 
-    agent = _KwargsCapturingAgent(name="downstream")
+    agent = KwargsCapturingAgent(name="downstream")
     requester = RequestingExecutor(id="child-requester")
     child = WorkflowBuilder(start_executor=requester).add_edge(requester, AgentExecutor(agent)).build()
     parent = WorkflowBuilder(start_executor=WorkflowExecutor(child, id="child", propagate_request=True)).build()
@@ -1308,6 +1263,128 @@ async def test_subworkflow_cancellation_kwargs_reach_downstream_agent(kwargs_sha
         {"phase": "old"} if kwargs_shape == "omitted" else {}
     )
     assert agent.captured_kwargs[0].get("client_kwargs") == ({"model": "old"} if kwargs_shape == "omitted" else None)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize("nested", [False, True], ids=["one-level", "two-level"])
+@pytest.mark.parametrize(
+    ("function_replacement", "client_replacement", "expected_function", "expected_client"),
+    [
+        ({"token": "new"}, {"token": "new"}, {"token": "new"}, {"token": "new"}),
+        ({"token": "new"}, None, {"token": "new"}, None),
+        (None, {"token": "new"}, None, {"token": "new"}),
+        ({}, {}, {}, {}),
+        (None, None, {"token": "old"}, {"token": "old"}),
+    ],
+    ids=["both", "function-only", "client-only", "empty", "omitted"],
+)
+async def test_subworkflow_response_replaces_child_invocation_kwargs(
+    stream: bool,
+    nested: bool,
+    function_replacement: dict[str, Any] | None,
+    client_replacement: dict[str, Any] | None,
+    expected_function: dict[str, Any] | None,
+    expected_client: dict[str, Any] | None,
+) -> None:
+    """An approval response resumes a nested agent with the parent's current kwargs."""
+    from agent_framework import WorkflowBuilder
+    from agent_framework._workflows._workflow_executor import WorkflowExecutor
+
+    agent = ApprovalKwargsAgent()
+    wrapped = WorkflowExecutor(WorkflowBuilder(start_executor=agent).build(), id="child", propagate_request=True)
+    if nested:
+        wrapped = WorkflowExecutor(WorkflowBuilder(start_executor=wrapped).build(), id="middle", propagate_request=True)
+    parent = WorkflowBuilder(start_executor=wrapped).build()
+    paused = await parent.run(
+        [Message("user", ["go"])],
+        function_invocation_kwargs={"token": "old"},
+        client_kwargs={"token": "old"},
+    )
+    [request] = paused.get_request_info_events()
+    responses = {request.request_id: request.data.to_function_approval_response(True)}
+    replacements: dict[str, Any] = {}
+    if function_replacement is not None:
+        replacements["function_invocation_kwargs"] = function_replacement
+    if client_replacement is not None:
+        replacements["client_kwargs"] = client_replacement
+
+    if stream:
+        async for _ in parent.run(responses=responses, stream=True, **replacements):
+            pass
+    else:
+        await parent.run(responses=responses, **replacements)
+
+    assert agent.captured_kwargs[1].get("function_invocation_kwargs") == expected_function
+    assert agent.captured_kwargs[1].get("client_kwargs") == expected_client
+
+
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "plain"])
+async def test_subworkflow_response_scopes_parent_routed_kwargs_away_from_child(typed: bool) -> None:
+    """Parent-sibling kwargs do not reach a same-ID child executor when a response resumes it."""
+    from agent_framework import AgentExecutor, WorkflowBuilder
+    from agent_framework._workflows._workflow_executor import WorkflowExecutor
+
+    parent_agent = KwargsCapturingAgent(name="parent_agent")
+    child_agent = ApprovalKwargsAgent(name="child_agent")
+    child = WorkflowBuilder(start_executor=AgentExecutor(child_agent, id="shared")).build()
+    dispatcher = FanOutExecutor(id="dispatcher")
+    parent = (
+        WorkflowBuilder(start_executor=dispatcher)
+        .add_fan_out_edges(
+            dispatcher,
+            [AgentExecutor(parent_agent, id="shared"), WorkflowExecutor(child, id="nested", propagate_request=True)],
+        )
+        .build()
+    )
+    executor_kwargs = {"shared": {"token": "parent-only"}}
+    old: Mapping[str, Any] | WorkflowInvocationKwargs = (
+        WorkflowInvocationKwargs(executor_kwargs=executor_kwargs) if typed else executor_kwargs
+    )
+    paused = await parent.run("go", function_invocation_kwargs=old)
+    [request] = paused.get_request_info_events()
+    new_executor_kwargs = {"shared": {"token": "new-parent-only"}}
+    new: Mapping[str, Any] | WorkflowInvocationKwargs = (
+        WorkflowInvocationKwargs(executor_kwargs=new_executor_kwargs) if typed else new_executor_kwargs
+    )
+
+    await parent.run(
+        responses={request.request_id: request.data.to_function_approval_response(True)},
+        function_invocation_kwargs=new,
+    )
+
+    assert child_agent.captured_kwargs[1].get("function_invocation_kwargs") == {}
+
+
+async def test_subworkflow_response_updates_tool_credentials_for_real_agent() -> None:
+    """A real Agent executes an approved tool with the credentials supplied on the response."""
+
+    from agent_framework import (
+        Agent,
+        FunctionInvocationContext,
+        WorkflowBuilder,
+        tool,
+    )
+    from agent_framework._workflows._workflow_executor import WorkflowExecutor
+
+    tokens: list[str] = []
+
+    @tool(name="write", approval_mode="always_require")
+    def write(ctx: FunctionInvocationContext) -> str:
+        tokens.append(ctx.kwargs["token"])
+        return "written"
+
+    agent = Agent(client=ScriptedApprovalClient(), name="writer", tools=[write])
+    child = WorkflowBuilder(start_executor=agent).build()
+    parent = WorkflowBuilder(start_executor=WorkflowExecutor(child, id="child", propagate_request=True)).build()
+    paused = await parent.run([Message("user", ["go"])], function_invocation_kwargs={"token": "admin"})
+    [request] = paused.get_request_info_events()
+
+    await parent.run(
+        responses={request.request_id: request.data.to_function_approval_response(True)},
+        function_invocation_kwargs={"token": "viewer"},
+    )
+
+    assert tokens == ["viewer"]
 
 
 async def test_subworkflow_kwargs_accessible_via_state() -> None:
@@ -1373,7 +1450,7 @@ async def test_nested_subworkflow_kwargs_propagation() -> None:
     from agent_framework._workflows._workflow_executor import WorkflowExecutor
 
     # Innermost agent
-    inner_agent = _KwargsCapturingAgent(name="deeply_nested_agent")
+    inner_agent = KwargsCapturingAgent(name="deeply_nested_agent")
 
     # Build inner workflow
     inner_workflow = SequentialBuilder(participants=[inner_agent]).build()
@@ -1408,8 +1485,8 @@ async def test_mixed_kwargs_route_through_subworkflow() -> None:
     """Mixed kwargs preserve global values and child executor-specific routing."""
     from agent_framework._workflows._workflow_executor import WorkflowExecutor
 
-    inner_agent1 = _KwargsCapturingAgent(name="inner_agent1")
-    inner_agent2 = _KwargsCapturingAgent(name="inner_agent2")
+    inner_agent1 = KwargsCapturingAgent(name="inner_agent1")
+    inner_agent2 = KwargsCapturingAgent(name="inner_agent2")
     inner_workflow = SequentialBuilder(participants=[inner_agent1, inner_agent2]).build()
     subworkflow_executor = WorkflowExecutor(workflow=inner_workflow, id="subworkflow")
     outer_workflow = SequentialBuilder(participants=[subworkflow_executor]).build()
@@ -1448,9 +1525,9 @@ async def test_parent_executor_kwargs_do_not_route_to_same_id_in_subworkflow(
         async def fan_out(self, message: str, ctx: WorkflowContext[str]) -> None:
             await ctx.send_message(message)
 
-    parent_agent = _KwargsCapturingAgent(name="parent_agent")
-    child_collision = _KwargsCapturingAgent(name="child_collision")
-    child_target = _KwargsCapturingAgent(name="child_target")
+    parent_agent = KwargsCapturingAgent(name="parent_agent")
+    child_collision = KwargsCapturingAgent(name="child_collision")
+    child_target = KwargsCapturingAgent(name="child_target")
     child = SequentialBuilder(
         participants=[
             AgentExecutor(child_collision, id="shared"),
@@ -1496,8 +1573,8 @@ async def test_non_mapping_parent_executor_kwargs_do_not_become_child_globals(
         async def fan_out(self, message: str, ctx: WorkflowContext[str]) -> None:
             await ctx.send_message(message)
 
-    parent_agent = _KwargsCapturingAgent(name="parent")
-    child_agent = _KwargsCapturingAgent(name="child")
+    parent_agent = KwargsCapturingAgent(name="parent")
+    child_agent = KwargsCapturingAgent(name="child")
     child = SequentialBuilder(participants=[child_agent]).build()
     dispatcher = _FanOut(id="dispatcher")
     parent_executor = AgentExecutor(parent_agent, id="parent")
@@ -1535,8 +1612,8 @@ async def test_legacy_mixed_global_survives_parent_key_filtering(
         async def fan_out(self, message: str, ctx: WorkflowContext[str]) -> None:
             await ctx.send_message(message)
 
-    parent_agent = _KwargsCapturingAgent(name="parent")
-    child_agent = _KwargsCapturingAgent(name="child")
+    parent_agent = KwargsCapturingAgent(name="parent")
+    child_agent = KwargsCapturingAgent(name="child")
     child = SequentialBuilder(participants=[child_agent]).build()
     dispatcher = _FanOut(id="dispatcher")
     parent_executor = AgentExecutor(parent_agent, id="parent")
@@ -1584,9 +1661,9 @@ async def test_transparent_subworkflow_preserves_only_its_own_parent_key(kwargs_
         async def fan_out(self, message: str, ctx: WorkflowContext[str]) -> None:
             await ctx.send_message(message)
 
-    wrapped_agent = _KwargsCapturingAgent(name="wrapped")
-    internal_collision = _KwargsCapturingAgent(name="internal_collision")
-    outer_internal = _KwargsCapturingAgent(name="outer_internal")
+    wrapped_agent = KwargsCapturingAgent(name="wrapped")
+    internal_collision = KwargsCapturingAgent(name="internal_collision")
+    outer_internal = KwargsCapturingAgent(name="outer_internal")
     child = SequentialBuilder(
         participants=[
             AgentExecutor(wrapped_agent, id="wrapped"),
@@ -1622,7 +1699,7 @@ async def test_transparent_subworkflow_preserves_agent_name_alias(kwargs_channel
     from agent_framework import AgentExecutor
     from agent_framework._workflows._workflow_executor import WorkflowExecutor
 
-    wrapped_agent = _KwargsCapturingAgent(name="wrapped")
+    wrapped_agent = KwargsCapturingAgent(name="wrapped")
     child = SequentialBuilder(
         participants=[
             AgentExecutor(wrapped_agent, id="wrapped_executor"),
@@ -1648,8 +1725,8 @@ async def test_legacy_mixed_kwargs_route_through_subworkflow(kwargs_channel: str
     """A child graph reclassifies preserved legacy mixed input against its executor IDs."""
     from agent_framework._workflows._workflow_executor import WorkflowExecutor
 
-    inner1 = _KwargsCapturingAgent(name="inner1")
-    inner2 = _KwargsCapturingAgent(name="inner2")
+    inner1 = KwargsCapturingAgent(name="inner1")
+    inner2 = KwargsCapturingAgent(name="inner2")
     child = SequentialBuilder(participants=[inner1, inner2]).build()
     parent = SequentialBuilder(participants=[WorkflowExecutor(child, id="subworkflow")]).build()
     invocation_kwargs = {
@@ -1675,8 +1752,8 @@ async def test_real_global_executor_collision_routes_through_subworkflow(kwargs_
     """A child workflow preserves a real __global__ executor namespace."""
     from agent_framework._workflows._workflow_executor import WorkflowExecutor
 
-    actual_global = _KwargsCapturingAgent(name="__global__")
-    sibling = _KwargsCapturingAgent(name="sibling")
+    actual_global = KwargsCapturingAgent(name="__global__")
+    sibling = KwargsCapturingAgent(name="sibling")
     child = SequentialBuilder(participants=[actual_global, sibling]).build()
     parent = SequentialBuilder(participants=[WorkflowExecutor(child, id="subworkflow")]).build()
     expected: tuple[dict[str, Any] | None, dict[str, Any] | None]
@@ -1710,8 +1787,8 @@ async def test_real_global_executor_collision_routes_through_subworkflow(kwargs_
 
 async def test_function_and_client_kwargs_together() -> None:
     """Both function_invocation_kwargs and client_kwargs can be provided in the same call."""
-    agent1 = _KwargsCapturingAgent(name="agent1")
-    agent2 = _KwargsCapturingAgent(name="agent2")
+    agent1 = KwargsCapturingAgent(name="agent1")
+    agent2 = KwargsCapturingAgent(name="agent2")
     workflow = SequentialBuilder(participants=[agent1, agent2]).build()
 
     fi_kwargs = {"tool_param": "tool_value"}
@@ -1815,7 +1892,7 @@ async def test_invocation_kwargs_compatibility_boundaries(
     caplog: "LogCaptureFixture",
 ) -> None:
     """Preserve legacy boundaries while separating a real __global__ executor."""
-    agents = [_KwargsCapturingAgent(name=executor_id) for executor_id in executor_ids]
+    agents = [KwargsCapturingAgent(name=executor_id) for executor_id in executor_ids]
     workflow = SequentialBuilder(participants=agents).build()
 
     if kwargs_channel == "function_invocation_kwargs":
@@ -1844,8 +1921,8 @@ async def test_invocation_kwargs_compatibility_boundaries(
 
 async def test_global_function_invocation_kwargs_flow_to_all_agents() -> None:
     """Global function_invocation_kwargs should be received by all agents in a sequential workflow."""
-    agent1 = _KwargsCapturingAgent(name="agent1")
-    agent2 = _KwargsCapturingAgent(name="agent2")
+    agent1 = KwargsCapturingAgent(name="agent1")
+    agent2 = KwargsCapturingAgent(name="agent2")
     workflow = SequentialBuilder(participants=[agent1, agent2]).build()
 
     fi_kwargs = {"tool_param": "shared_value"}
@@ -1867,8 +1944,8 @@ async def test_global_function_invocation_kwargs_flow_to_all_agents() -> None:
 
 async def test_per_executor_function_invocation_kwargs_routes_to_correct_agent() -> None:
     """Per-executor function_invocation_kwargs should only be received by the targeted agent."""
-    agent1 = _KwargsCapturingAgent(name="agent1")
-    agent2 = _KwargsCapturingAgent(name="agent2")
+    agent1 = KwargsCapturingAgent(name="agent1")
+    agent2 = KwargsCapturingAgent(name="agent2")
     workflow = SequentialBuilder(participants=[agent1, agent2]).build()
 
     # Per-executor: keys match agent names (which are used as executor IDs)
@@ -1897,8 +1974,8 @@ async def test_explicit_agent_name_routes_to_executor_id(kwargs_channel: str) ->
     """An explicitly executor-scoped agent name aliases its executor ID."""
     from agent_framework import AgentExecutor
 
-    agent1 = _KwargsCapturingAgent(name="agent1")
-    agent2 = _KwargsCapturingAgent(name="agent2")
+    agent1 = KwargsCapturingAgent(name="agent1")
+    agent2 = KwargsCapturingAgent(name="agent2")
     workflow = SequentialBuilder(
         participants=[
             AgentExecutor(agent1, id="executor1"),
@@ -1925,8 +2002,8 @@ async def test_plain_agent_name_key_remains_global_with_explicit_executor_id(kwa
     """A plain application kwarg matching an agent name does not trigger executor routing."""
     from agent_framework import AgentExecutor
 
-    agent1 = _KwargsCapturingAgent(name="agent1")
-    agent2 = _KwargsCapturingAgent(name="agent2")
+    agent1 = KwargsCapturingAgent(name="agent1")
+    agent2 = KwargsCapturingAgent(name="agent2")
     workflow = SequentialBuilder(
         participants=[
             AgentExecutor(agent1, id="executor1"),
@@ -1949,8 +2026,8 @@ async def test_explicit_global_agent_name_alias_targets_executor(kwargs_channel:
     """An agent named __global__ can be explicitly targeted through a different executor ID."""
     from agent_framework import AgentExecutor
 
-    global_agent = _KwargsCapturingAgent(name="__global__")
-    sibling = _KwargsCapturingAgent(name="sibling")
+    global_agent = KwargsCapturingAgent(name="__global__")
+    sibling = KwargsCapturingAgent(name="sibling")
     workflow = SequentialBuilder(
         participants=[
             AgentExecutor(global_agent, id="global_agent"),
@@ -1970,8 +2047,8 @@ async def test_explicit_global_agent_name_alias_targets_executor(kwargs_channel:
 
 async def test_global_and_per_executor_function_invocation_kwargs_are_merged() -> None:
     """Global function kwargs are merged with executor-specific overrides."""
-    agent1 = _KwargsCapturingAgent(name="agent1")
-    agent2 = _KwargsCapturingAgent(name="agent2")
+    agent1 = KwargsCapturingAgent(name="agent1")
+    agent2 = KwargsCapturingAgent(name="agent2")
     workflow = SequentialBuilder(participants=[agent1, agent2]).build()
 
     fi_kwargs = WorkflowInvocationKwargs(
@@ -1999,8 +2076,8 @@ async def test_global_and_per_executor_function_invocation_kwargs_are_merged() -
 
 async def test_per_executor_kwargs_unmatched_agent_gets_none() -> None:
     """An agent not targeted in per-executor kwargs should receive None for that kwarg."""
-    agent1 = _KwargsCapturingAgent(name="agent1")
-    agent2 = _KwargsCapturingAgent(name="agent2")
+    agent1 = KwargsCapturingAgent(name="agent1")
+    agent2 = KwargsCapturingAgent(name="agent2")
     workflow = SequentialBuilder(participants=[agent1, agent2]).build()
 
     # Only agent1 is targeted
@@ -2022,8 +2099,8 @@ async def test_per_executor_kwargs_unmatched_agent_gets_none() -> None:
 
 async def test_global_client_kwargs_flow_to_all_agents() -> None:
     """Global client_kwargs should be received by all agents."""
-    agent1 = _KwargsCapturingAgent(name="agent1")
-    agent2 = _KwargsCapturingAgent(name="agent2")
+    agent1 = KwargsCapturingAgent(name="agent1")
+    agent2 = KwargsCapturingAgent(name="agent2")
     workflow = SequentialBuilder(participants=[agent1, agent2]).build()
 
     ci_kwargs = {"temperature": 0.5}
@@ -2044,8 +2121,8 @@ async def test_global_client_kwargs_flow_to_all_agents() -> None:
 
 async def test_per_executor_client_kwargs_routes_correctly() -> None:
     """Per-executor client_kwargs should only be received by the targeted agent."""
-    agent1 = _KwargsCapturingAgent(name="agent1")
-    agent2 = _KwargsCapturingAgent(name="agent2")
+    agent1 = KwargsCapturingAgent(name="agent1")
+    agent2 = KwargsCapturingAgent(name="agent2")
     workflow = SequentialBuilder(participants=[agent1, agent2]).build()
 
     ci_kwargs = {
@@ -2069,8 +2146,8 @@ async def test_per_executor_client_kwargs_routes_correctly() -> None:
 
 async def test_global_and_per_executor_client_kwargs_are_merged() -> None:
     """Global client kwargs are merged with executor-specific overrides."""
-    agent1 = _KwargsCapturingAgent(name="agent1")
-    agent2 = _KwargsCapturingAgent(name="agent2")
+    agent1 = KwargsCapturingAgent(name="agent1")
+    agent2 = KwargsCapturingAgent(name="agent2")
     workflow = SequentialBuilder(participants=[agent1, agent2]).build()
 
     ci_kwargs = WorkflowInvocationKwargs(
@@ -2100,7 +2177,7 @@ async def test_resolve_invocation_kwargs_logs_per_executor(caplog: "LogCaptureFi
     """Workflow._resolve_invocation_kwargs logs info when per-executor format is detected."""
     import logging
 
-    agent = _KwargsCapturingAgent(name="agent1")
+    agent = KwargsCapturingAgent(name="agent1")
     workflow = SequentialBuilder(participants=[agent]).build()
 
     with caplog.at_level(logging.INFO):
@@ -2120,7 +2197,7 @@ async def test_resolve_invocation_kwargs_logs_global(caplog: "LogCaptureFixture"
     """Workflow._resolve_invocation_kwargs logs info when global format is detected."""
     import logging
 
-    agent = _KwargsCapturingAgent(name="agent1")
+    agent = KwargsCapturingAgent(name="agent1")
     workflow = SequentialBuilder(participants=[agent]).build()
 
     with caplog.at_level(logging.INFO):
@@ -2138,7 +2215,7 @@ async def test_resolve_invocation_kwargs_logs_global(caplog: "LogCaptureFixture"
 
 async def test_empty_function_invocation_kwargs_clears_previous() -> None:
     """Passing function_invocation_kwargs={} should clear previously stored kwargs on a new run."""
-    agent = _KwargsCapturingAgent(name="clearing_agent")
+    agent = KwargsCapturingAgent(name="clearing_agent")
     workflow = SequentialBuilder(participants=[agent]).build()
 
     # First run: provide kwargs
@@ -2164,7 +2241,7 @@ async def test_empty_function_invocation_kwargs_clears_previous() -> None:
 
 async def test_empty_client_kwargs_clears_previous() -> None:
     """Passing client_kwargs={} should clear previously stored kwargs on a new run."""
-    agent = _KwargsCapturingAgent(name="clearing_agent")
+    agent = KwargsCapturingAgent(name="clearing_agent")
     workflow = SequentialBuilder(participants=[agent]).build()
 
     # First run: provide kwargs

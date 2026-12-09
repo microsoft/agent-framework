@@ -22,6 +22,8 @@ from agent_framework import (
     WorkflowRunResult,
 )
 from agent_framework._telemetry import mark_feature_used
+from agent_framework._types import _parse_data_uri  # pyright: ignore[reportPrivateUsage]
+from agent_framework.exceptions import ContentError
 from agent_framework_hosting import AgentRunArgs
 from google.protobuf.json_format import MessageToDict, ParseDict
 from google.protobuf.struct_pb2 import Value
@@ -58,7 +60,17 @@ def _mode_allowed(mode: str, normalized_modes: Collection[str]) -> bool:
     )
 
 
-def _part_mode(part: Part) -> str | None:
+def _url_media_type(url: str) -> str:
+    """Return the media type a URL declares itself, or the binary mode when it declares none."""
+    if url[:5].lower() == "data:":
+        try:
+            return _parse_data_uri(url).media_type
+        except ContentError:
+            return _BINARY_MODE
+    return _BINARY_MODE
+
+
+def _part_mode(part: Part, direction: str) -> str | None:
     match part.WhichOneof("content"):
         case "text":
             return _TEXT_MODE
@@ -67,7 +79,11 @@ def _part_mode(part: Part) -> str | None:
         case "raw":
             return part.media_type or _BINARY_MODE
         case "url":
-            return part.media_type or None
+            if part.media_type:
+                return part.media_type
+            # A caller-supplied URL without a media type could point anywhere, so it must
+            # not bypass input modes. Agent output keeps untyped URLs unchecked.
+            return _url_media_type(part.url) if direction == "input" else None
         case _:
             return None
 
@@ -75,7 +91,7 @@ def _part_mode(part: Part) -> str | None:
 def _validate_part_modes(parts: Sequence[Part], allowed_modes: Collection[str], direction: str) -> None:
     normalized_modes = _normalized_modes(allowed_modes)
     for part in parts:
-        mode = _part_mode(part)
+        mode = _part_mode(part, direction)
         if mode is None:
             continue
         if _mode_allowed(mode, normalized_modes):

@@ -1,11 +1,11 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
-// Foundry Toolbox via MCP (Streamable HTTP).
+// Foundry Toolbox with tool search via MCP (Streamable HTTP).
 //
-// Point an `McpClient` at a Foundry Toolbox's MCP endpoint. The agent
-// discovers the toolbox's tools at runtime and invokes them locally.
+// Creates a Foundry Toolbox version with tool search enabled (`ToolSearchToolboxTool`)
+// and points an `McpClient` at that version's MCP endpoint. The model initially sees
+// `tool_search` and `call_tool`, then discovers and invokes matching toolbox tools on demand.
 
-using System.ClientModel;
 using System.Net.Http.Headers;
 using Azure.AI.Projects;
 using Azure.AI.Projects.Agents;
@@ -17,20 +17,23 @@ using ModelContextProtocol.Client;
 using OpenAI.Responses;
 
 #pragma warning disable OPENAI001 // Experimental API
-#pragma warning disable AAIP001  // AgentToolboxes is experimental
 
 // Name of the toolbox to create and connect to.
 const string ToolboxName = "research_toolbox";
-const string Query = "What tools do you have access to?";
+const string Query = "Find the REST API documentation for Azure Container Apps session pools.";
 
 string endpoint = Environment.GetEnvironmentVariable("FOUNDRY_PROJECT_ENDPOINT")
     ?? throw new InvalidOperationException("FOUNDRY_PROJECT_ENDPOINT is not set.");
 string deploymentName = Environment.GetEnvironmentVariable("FOUNDRY_MODEL") ?? "gpt-5.4-mini";
 
+// WARNING: DefaultAzureCredential is convenient for development but requires careful consideration in production.
+// In production, consider using a specific credential (e.g., ManagedIdentityCredential) to avoid
+// latency issues, unintended credential probing, and potential security risks from fallback mechanisms.
 TokenCredential credential = new DefaultAzureCredential();
+AIProjectClient aiProjectClient = new(new Uri(endpoint), credential);
 
-// Comment out if the toolbox already exists in your Foundry project.
-var toolboxEndpoint = await CreateSampleToolboxAsync(ToolboxName, endpoint, credential);
+// Connect to the newly created version so the tool-search configuration is unambiguous.
+string toolboxEndpoint = await CreateSampleToolboxAsync(aiProjectClient, ToolboxName, endpoint);
 
 // Inject a fresh Azure AI bearer token on every MCP request.
 using var httpClient = new HttpClient(new BearerTokenHandler(credential, "https://ai.azure.com/.default")
@@ -47,6 +50,8 @@ await using McpClient mcpClient = await McpClient.CreateAsync(
             Endpoint = new Uri(toolboxEndpoint),
             Name = "foundry_toolbox",
             TransportMode = HttpTransportMode.StreamableHttp,
+            // Keep the preview feature header on direct Toolbox MCP proxy calls to match
+            // Foundry's toolbox MCP contract alongside the GA management-plane SDK calls.
             AdditionalHeaders = new Dictionary<string, string>
             {
                 ["Foundry-Features"] = "Toolboxes=V1Preview",
@@ -57,14 +62,10 @@ await using McpClient mcpClient = await McpClient.CreateAsync(
 IList<McpClientTool> mcpTools = await mcpClient.ListToolsAsync();
 Console.WriteLine($"Toolbox MCP tools available: {string.Join(", ", mcpTools.Select(t => t.Name))}");
 
-// WARNING: DefaultAzureCredential is convenient for development but requires careful consideration in production.
-// In production, consider using a specific credential (e.g., ManagedIdentityCredential) to avoid
-// latency issues, unintended credential probing, and potential security risks from fallback mechanisms.
-AIProjectClient aiProjectClient = new(new Uri(endpoint), credential);
-
 AIAgent agent = aiProjectClient.AsAIAgent(
     model: deploymentName,
-    instructions: "You are a helpful assistant. Use the available toolbox tools to answer the user.",
+    instructions: "You are a helpful assistant. Use the available toolbox tools to answer the user. "
+        + "If you need a capability that is not in your current tool list, call tool_search to discover relevant tools before answering.",
     name: "ToolboxMcpAgent",
     tools: [.. mcpTools.Cast<AITool>()]);
 
@@ -72,30 +73,21 @@ Console.WriteLine($"\nUser: {Query}\n");
 Console.WriteLine($"Assistant: {await agent.RunAsync(Query)}");
 
 // ---------------------------------------------------------------------------
-// Helper: create (or replace) a sample toolbox so the sample runs end-to-end
+// Helper: create a sample toolbox version so the sample runs end-to-end
 // ---------------------------------------------------------------------------
-static async Task<string> CreateSampleToolboxAsync(string name, string endpoint, TokenCredential credential)
+static async Task<string> CreateSampleToolboxAsync(AIProjectClient aiProjectClient, string name, string endpoint)
 {
     // Toolboxes are normally configured in the Foundry portal or a deployment
     // script, not the application itself. This helper exists so the sample can
     // be run end-to-end without first setting a toolbox up by hand.
+    // Existing versions are preserved rather than deleted so shared toolboxes stay intact.
+    AgentToolboxes toolboxClient = aiProjectClient.AgentAdministrationClient.GetAgentToolboxes();
 
-    var adminClient = new AgentAdministrationClient(new Uri(endpoint), credential);
-    var toolboxClient = adminClient.GetAgentToolboxes();
-
-    // Delete existing toolbox if present (ignore 404).
-    try
-    {
-        await toolboxClient.DeleteAsync(name);
-        Console.WriteLine($"Deleted existing toolbox '{name}'");
-    }
-    catch (ClientResultException ex) when (ex.Status == 404)
-    {
-        // Toolbox does not exist — nothing to delete.
-    }
-
-    // Create a fresh version with a single MCP tool.
-    MCPToolboxTool mcpTool = new("api-specs")
+    // Enable discovery through tool_search and invocation through call_tool.
+    // Underlying MCP tools stay hidden from the model's initial context until searched.
+    // To always surface a specific tool or boost its search ranking, configure:
+    // mcpTool.ToolConfigs["<tool_name>"] = new ToolConfig { Pin = true, AdditionalSearchText = "..." };
+    McpToolboxTool mcpTool = new("api-specs")
     {
         ServerUri = new Uri("https://gitmcp.io/Azure/azure-rest-api-specs"),
         ToolCallApprovalPolicy = new McpToolCallApprovalPolicy(DefaultMcpToolCallApprovalPolicy.NeverRequireApproval),
@@ -103,11 +95,11 @@ static async Task<string> CreateSampleToolboxAsync(string name, string endpoint,
 
     ToolboxVersion created = (await toolboxClient.CreateVersionAsync(
         name: name,
-        tools: [mcpTool],
-        description: "Sample toolbox with an MCP tool — created by Agent_Step25 sample.")).Value;
+        tools: [mcpTool, new ToolSearchToolboxTool()],
+        description: "Sample toolbox with tool search, created by Agent_Step25 sample.")).Value;
 
     Console.WriteLine($"Created toolbox '{created.Name}' v{created.Version} ({created.Tools.Count} tool(s))");
-    return $"{endpoint}/toolboxes/{created.Name}/mcp?api-version=v{created.Version}";
+    return $"{endpoint.TrimEnd('/')}/toolboxes/{created.Name}/versions/{created.Version}/mcp?api-version=v1";
 }
 
 // ---------------------------------------------------------------------------

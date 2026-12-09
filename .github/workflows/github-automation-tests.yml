@@ -9,7 +9,10 @@ on:
       - ".github/workflows/python-api-compatibility.yml"
       - ".github/workflows/python-test-coverage.yml"
       - ".github/workflows/github-automation-tests.yml"
-      - ".github/workflows/devflow-fix-ci.yml"
+      - ".github/workflows/label-pr.yml"
+      - ".github/workflows/label-pr-trigger.yml"
+      - ".github/workflows/label-issues.yml"
+      - ".github/workflows/label-title-prefix.yml"
       - ".github/workflows/issue-plan.md"
       - ".github/workflows/issue-plan.lock.yml"
       - ".github/workflows/issue-routing.md"
@@ -30,7 +33,10 @@ on:
       - ".github/workflows/python-api-compatibility.yml"
       - ".github/workflows/python-test-coverage.yml"
       - ".github/workflows/github-automation-tests.yml"
-      - ".github/workflows/devflow-fix-ci.yml"
+      - ".github/workflows/label-pr.yml"
+      - ".github/workflows/label-pr-trigger.yml"
+      - ".github/workflows/label-issues.yml"
+      - ".github/workflows/label-title-prefix.yml"
       - ".github/workflows/issue-plan.md"
       - ".github/workflows/issue-plan.lock.yml"
       - ".github/workflows/issue-routing.md"
@@ -59,7 +65,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version-file: "python/pyproject.toml"
 
@@ -100,7 +106,10 @@ jobs:
           PY
           )"
 
-          uv --no-config run \
+          env -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL -u UV_EXTRA_INDEX_URL -u UV_FIND_LINKS \
+            uv --no-config run \
             --no-project \
+            --default-index https://pypi.org/simple \
+            --exclude-newer "7 days" \
             --with "$griffe_requirement" \
             python "$GITHUB_WORKSPACE/.github/tests/test_python_api_compatibility.py"

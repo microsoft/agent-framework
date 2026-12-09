@@ -13,6 +13,59 @@ import agent_framework.observability as observability
 from agent_framework import Agent
 
 
+@pytest.mark.parametrize("logs_api", ["public", "legacy"])
+def test_observability_imports_without_sdk_with_both_logs_apis(logs_api: str) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent(
+                """
+                import builtins
+                import sys
+                from types import ModuleType
+
+                real_import = builtins.__import__
+
+                def import_without_sdk(name, globals=None, locals=None, fromlist=(), level=0):
+                    if name == "opentelemetry.sdk" or name.startswith("opentelemetry.sdk."):
+                        raise ModuleNotFoundError("No module named 'opentelemetry.sdk'", name="opentelemetry.sdk")
+                    return real_import(name, globals, locals, fromlist, level)
+
+                builtins.__import__ = import_without_sdk
+                calls = []
+                expected_logger = object()
+                if sys.argv[1] == "public":
+                    logs = ModuleType("opentelemetry.logs")
+                    def get_logger(name, *, version):
+                        calls.append((name, version))
+                        return expected_logger
+                else:
+                    logs = ModuleType("opentelemetry._logs")
+                    sys.modules["opentelemetry.logs"] = None
+                    def get_logger(name, *, instrumenting_library_version):
+                        calls.append((name, instrumenting_library_version))
+                        return expected_logger
+                logs.get_logger = get_logger
+                sys.modules[logs.__name__] = logs
+
+                import agent_framework
+                import agent_framework.observability as observability
+
+                assert calls == [("agent_framework", agent_framework.__version__)]
+                assert observability.otel_event_logger is expected_logger
+                assert not any(name.startswith("opentelemetry.sdk") for name in sys.modules)
+                """
+            ),
+            logs_api,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
 def _hide_otel_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
     import builtins
 

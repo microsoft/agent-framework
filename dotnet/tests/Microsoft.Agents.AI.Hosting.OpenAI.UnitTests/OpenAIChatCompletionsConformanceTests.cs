@@ -693,7 +693,7 @@ public sealed class OpenAIChatCompletionsConformanceTests : ConformanceTestBase
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         builder.Services.AddKeyedSingleton<IChatClient>("chat-client", failingChatClient);
-        builder.AddAIAgent("failing-agent", "You are a helpful assistant.", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent("failing-agent", "You are a helpful assistant.", chatClientServiceKey: "chat-client");
         builder.AddOpenAIChatCompletions();
 
         await using WebApplication app = builder.Build();

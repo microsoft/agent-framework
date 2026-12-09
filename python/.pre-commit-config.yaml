@@ -61,10 +61,9 @@ repos:
         args: ["-c", "pyproject.toml"]
         additional_dependencies: ["bandit[toml]"]
   - repo: https://github.com/astral-sh/uv-pre-commit
-    # uv version.
     rev: 0.13.7
     hooks:
-      # Update the uv lockfile
       - id: uv-lock
-        name: Update uv lockfile
-        files: pyproject.toml
+        name: Check uv lockfile is up to date
+        args: [--check]
+        files: (^|/)(pyproject\.toml|uv\.lock)$

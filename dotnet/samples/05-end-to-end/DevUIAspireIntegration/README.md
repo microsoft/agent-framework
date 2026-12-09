@@ -18,7 +18,7 @@ The WriterAgent is configured with HTTPS redirection so the Aspire DevUI integra
 
 ## Microsoft Foundry configuration
 
-The sample requires a Microsoft Foundry resource with a deployed `gpt-4.1` model. You have two options:
+Both agent services use the OpenAI SDK through Aspire to connect to the Microsoft Foundry resource. They expect a `gpt-4.1` model deployment named `gpt41`. You have two options:
 
 ### Option 1: Connect to an existing Foundry resource
 
@@ -56,18 +56,18 @@ Remove or comment out the `AsExisting` block in `DevUIIntegration.AppHost/Progra
 
 Aspire will provision a new Microsoft Foundry resource on startup. The DevUI resource uses `.WaitFor(foundry)` transitively through the agent services, so the frontend won't become available until provisioning completes. This can take several minutes on first run.
 
-You still need to fill in the `Azure` section of `appsettings.json` (subscription, location, etc.) so Aspire knows where to create the resource.
+Fill in the `Azure` section of `appsettings.json` (subscription, location, etc.) so Aspire knows where to create the resource. Once the resource is ready, create the `gpt41` deployment before sending a request to either agent.
 
 ## Agent name matching with `WithAgentService`
 
-When connecting agent services to DevUI in the AppHost, you must pass the correct agent name via the `agents:` parameter. **This name must match the name used in `AddAIAgent(...)` inside each agent service's `Program.cs` — not the Aspire resource name.**
+When connecting agent services to DevUI in the AppHost, you must pass the correct agent name via the `agents:` parameter. **This name must match the name used in `AddChatClientAgent(...)` or `AddAIAgent(...)` inside each agent service's `Program.cs` — not the Aspire resource name.**
 
 For example, the WriterAgent Aspire resource is named `"writer-agent"`, but the agent is registered as `"writer"`:
 
 ```csharp
 // WriterAgent/Program.cs
-builder.AddAIAgent("writer", "You write short stories ...");
-//                  ^^^^^^^^ this is the agent name
+builder.AddChatClientAgent("writer", "You write short stories ...");
+//                         ^^^^^^^^ this is the agent name
 ```
 
 ```csharp
@@ -81,7 +81,7 @@ The AppHost must use these exact names:
 ```csharp
 // DevUIIntegration.AppHost/Program.cs
 builder.AddDevUI("devui")
-    .WithAgentService(writerAgent, agents: [new("writer")])   // ✅ matches AddAIAgent("writer", ...)
+    .WithAgentService(writerAgent, agents: [new("writer")])   // ✅ matches AddChatClientAgent("writer", ...)
     .WithAgentService(editorAgent, agents: [new("editor")])   // ✅ matches AddAIAgent("editor", ...)
     .WaitFor(writerAgent)
     .WaitFor(editorAgent);
@@ -89,7 +89,7 @@ builder.AddDevUI("devui")
 
 Using the wrong name (e.g., `new("writer-agent")` instead of `new("writer")`) will cause the aggregator to send an entity ID the backend doesn't recognize, resulting in 404 errors when interacting with the agent.
 
-If you omit the `agents:` parameter entirely, the aggregator defaults to a single agent named after the Aspire resource (e.g., `"writer-agent"`). Since agent services don't expose a `/v1/entities` discovery endpoint, **the Aspire resource name must exactly match the agent name registered via `AddAIAgent(...)` in the service's `Program.cs`**.
+If you omit the `agents:` parameter entirely, the aggregator defaults to a single agent named after the Aspire resource (e.g., `"writer-agent"`). Since agent services don't expose a `/v1/entities` discovery endpoint, **the Aspire resource name must exactly match the agent name registered via `AddChatClientAgent(...)` or `AddAIAgent(...)` in the service's `Program.cs`**.
 
 ## Running the sample
 

@@ -11,6 +11,7 @@ using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Workflows.Checkpointing;
+using Microsoft.Agents.AI.Workflows.Declarative.Events;
 using Microsoft.Agents.AI.Workflows.Declarative.Interpreter;
 using Microsoft.Agents.AI.Workflows.Declarative.Kit;
 using Microsoft.Agents.AI.Workflows.Declarative.PowerFx;
@@ -633,6 +634,245 @@ public sealed class DeclarativeWorkflowTest(ITestOutputHelper output) : Workflow
         this.AssertExecuted(expectedId);
     }
 
+    /// <summary>
+    /// Verifies that a batch assignment runs before its successor and exposes both values to it.
+    /// </summary>
+    [Fact]
+    public async Task BatchAssignmentProvidesValuesToNextActionAsync()
+    {
+        // Arrange
+        using StringReader reader = new("""
+            kind: Workflow
+            trigger:
+              kind: OnConversationStart
+              id: batch_workflow
+              actions:
+                - kind: SetMultipleVariables
+                  id: assign_batch
+                  assignments:
+                    - variable: Local.Item
+                      value: notebook
+                    - variable: Local.Quantity
+                      value: =2 + 3
+                - kind: SendActivity
+                  id: report_batch
+                  activity: "{Local.Item}: {Local.Quantity}"
+            """);
+        Workflow workflow = DeclarativeWorkflowBuilder.Build<string>(reader, new(new MockAgentProvider().Object));
+
+        // Act
+        await using StreamingRun run = await InProcessExecution.RunStreamingAsync(workflow, "start");
+        await foreach (WorkflowEvent workflowEvent in run.WatchStreamAsync())
+        {
+            this.WorkflowEvents.Add(workflowEvent);
+        }
+
+        // Assert
+        Assert.DoesNotContain(this.WorkflowEvents, evt => evt is WorkflowErrorEvent or ExecutorFailedEvent);
+        this.AssertExecuted("assign_batch");
+        this.AssertExecuted("report_batch");
+        this.AssertMessage("notebook: 5");
+    }
+
+    /// <summary>
+    /// Verifies that a workflow waits for external input and passes the captured reply to its next action.
+    /// </summary>
+    [Fact]
+    public async Task ExternalInputResumesWithCapturedReplyAsync()
+    {
+        // Arrange
+        using StringReader reader = new("""
+            kind: Workflow
+            trigger:
+              kind: OnConversationStart
+              id: reply_workflow
+              actions:
+                - kind: RequestExternalInput
+                  id: await_reply
+                  variable: Local.Replies
+                - kind: SendActivity
+                  id: report_reply
+                  activity: "Received {First(Local.Replies).Text}"
+            """);
+        Workflow workflow = DeclarativeWorkflowBuilder.Build<string>(reader, new(new MockAgentProvider().Object));
+
+        // Act
+        await using StreamingRun run = await InProcessExecution.RunStreamingAsync(workflow, "start");
+        await foreach (WorkflowEvent workflowEvent in run.WatchStreamAsync(blockOnPendingRequest: false))
+        {
+            this.WorkflowEvents.Add(workflowEvent);
+        }
+
+        RequestInfoEvent request = Assert.Single(this.WorkflowEvents.OfType<RequestInfoEvent>());
+        Assert.IsType<ExternalInputRequest>(request.Request.Data.As<ExternalInputRequest>());
+        Assert.Empty(this.WorkflowEvents.OfType<MessageActivityEvent>());
+        await run.SendResponseAsync(request.Request.CreateResponse(new ExternalInputResponse(new ChatMessage(ChatRole.User, "notebook"))));
+        await foreach (WorkflowEvent workflowEvent in run.WatchStreamAsync(blockOnPendingRequest: false))
+        {
+            this.WorkflowEvents.Add(workflowEvent);
+        }
+
+        // Assert
+        Assert.DoesNotContain(this.WorkflowEvents, evt => evt is WorkflowErrorEvent or ExecutorFailedEvent);
+        this.AssertExecuted("await_reply");
+        this.AssertExecuted("report_reply");
+        this.AssertMessage("Received notebook");
+    }
+
+    /// <summary>Routes a declarative function call to the caller and resumes the workflow with its result.</summary>
+    [Fact]
+    public async Task FunctionToolResumesWithCapturedResultAsync()
+    {
+        // Arrange
+        using StringReader reader = new("""
+            kind: Workflow
+            trigger:
+              kind: OnConversationStart
+              id: inventory_workflow
+              actions:
+                - kind: InvokeFunctionTool
+                  id: lookup_stock
+                  functionName: lookup_stock
+                  conversationId: =System.ConversationId
+                  arguments:
+                    item: notebook
+                  output:
+                    autoSend: false
+                    result: Local.Availability
+                - kind: SendActivity
+                  id: report_availability
+                  activity: "Availability: {Local.Availability}"
+            """);
+        Workflow workflow = DeclarativeWorkflowBuilder.Build<string>(reader, new(new MockAgentProvider().Object));
+
+        // Act
+        await using StreamingRun run = await InProcessExecution.RunStreamingAsync(workflow, "start");
+        await foreach (WorkflowEvent workflowEvent in run.WatchStreamAsync(blockOnPendingRequest: false))
+        {
+            this.WorkflowEvents.Add(workflowEvent);
+        }
+
+        var request = Assert.Single(this.WorkflowEvents.OfType<RequestInfoEvent>());
+        var input = Assert.IsType<ExternalInputRequest>(request.Request.Data.As<ExternalInputRequest>());
+        var call = Assert.IsType<FunctionCallContent>(Assert.Single(Assert.Single(input.AgentResponse.Messages).Contents));
+        Assert.Equal("lookup_stock", call.Name);
+        Assert.NotNull(call.Arguments);
+        Assert.Equal("notebook", call.Arguments["item"].NormalizePortableValue());
+        Assert.Empty(this.WorkflowEvents.OfType<MessageActivityEvent>());
+
+        var result = new ChatMessage(ChatRole.Tool, [new FunctionResultContent(call.CallId, "in stock")]);
+        await run.SendResponseAsync(request.Request.CreateResponse(new ExternalInputResponse(result)));
+        await foreach (WorkflowEvent workflowEvent in run.WatchStreamAsync(blockOnPendingRequest: false))
+        {
+            this.WorkflowEvents.Add(workflowEvent);
+        }
+
+        // Assert
+        Assert.DoesNotContain(this.WorkflowEvents, evt => evt is WorkflowErrorEvent or ExecutorFailedEvent);
+        Assert.Single(this.WorkflowEvents.OfType<RequestInfoEvent>());
+        this.AssertExecuted("report_availability");
+        this.AssertMessage("Availability: in stock");
+    }
+
+    /// <summary>A declarative action that needs a host handler fails during graph construction when none is configured.</summary>
+    [Theory]
+    [InlineData("HttpRequestAction", "url: https://inventory.example.test/items\n      method: GET", nameof(DeclarativeWorkflowOptions.HttpRequestHandler))]
+    [InlineData("InvokeMcpTool", "serverUrl: https://inventory.example.test/mcp\n      toolName: lookup_stock", nameof(DeclarativeWorkflowOptions.McpToolHandler))]
+    public void BuildReportsMissingHostHandler(string actionKind, string actionProperties, string optionName)
+    {
+        // Arrange
+        using StringReader reader = new($$"""
+            kind: Workflow
+            trigger:
+              kind: OnConversationStart
+              id: inventory_workflow
+              actions:
+                - kind: {{actionKind}}
+                  id: lookup
+                  {{actionProperties}}
+            """);
+        DeclarativeWorkflowOptions options = new(new MockAgentProvider().Object);
+
+        // Act
+        var exception = Assert.Throws<DeclarativeModelException>(() => DeclarativeWorkflowBuilder.Build<string>(reader, options));
+
+        // Assert
+        Assert.Contains(optionName, exception.Message, StringComparison.Ordinal);
+        Assert.Contains(actionKind, exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A mocked inventory lookup completes inline or, if approval is declined, resumes without invoking the handler.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task McpToolRoutesToFollowingActionAfterCompletionAsync(bool requireApproval)
+    {
+        // Arrange
+        const string ServerUrl = "https://inventory.example.test/mcp";
+        const string ToolName = "lookup_stock";
+        using StringReader reader = new($$"""
+            kind: Workflow
+            trigger:
+              kind: OnConversationStart
+              id: inventory_workflow
+              actions:
+                - kind: InvokeMcpTool
+                  id: lookup
+                  serverUrl: {{ServerUrl}}
+                  toolName: {{ToolName}}
+                  requireApproval: {{(requireApproval ? "true" : "false")}}
+                  arguments:
+                    item: notebook
+                  output:
+                    autoSend: false
+                - kind: SendActivity
+                  id: report_completion
+                  activity: "Lookup finished"
+            """);
+        Mock<IMcpToolHandler> handler = new(MockBehavior.Strict);
+        handler.Setup(h => h.InvokeToolAsync(
+                ServerUrl, null, ToolName,
+                It.Is<IDictionary<string, object?>?>(args => HasExpectedLookupArguments(args)),
+                It.IsAny<IDictionary<string, string>?>(), null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new McpServerToolResultContent("lookup-result") { Outputs = [new TextContent("in stock")] });
+        Workflow workflow = DeclarativeWorkflowBuilder.Build<string>(reader,
+            new(new MockAgentProvider().Object) { McpToolHandler = handler.Object });
+
+        // Act
+        await using StreamingRun run = await InProcessExecution.RunStreamingAsync(workflow, "start");
+        await foreach (WorkflowEvent workflowEvent in run.WatchStreamAsync(blockOnPendingRequest: false))
+        {
+            this.WorkflowEvents.Add(workflowEvent);
+        }
+
+        if (requireApproval)
+        {
+            RequestInfoEvent request = Assert.Single(this.WorkflowEvents.OfType<RequestInfoEvent>());
+            Assert.Empty(this.WorkflowEvents.OfType<MessageActivityEvent>());
+            ExternalInputRequest input = Assert.IsType<ExternalInputRequest>(request.Request.Data.As<ExternalInputRequest>());
+            ToolApprovalRequestContent approval = Assert.Single(input.AgentResponse.Messages
+                .SelectMany(message => message.Contents).OfType<ToolApprovalRequestContent>());
+            ChatMessage denial = new(ChatRole.User, [approval.CreateResponse(approved: false)]);
+            await run.SendResponseAsync(request.Request.CreateResponse(new ExternalInputResponse(denial)));
+            await foreach (WorkflowEvent workflowEvent in run.WatchStreamAsync(blockOnPendingRequest: false))
+            {
+                this.WorkflowEvents.Add(workflowEvent);
+            }
+        }
+
+        // Assert
+        Assert.DoesNotContain(this.WorkflowEvents, evt => evt is WorkflowErrorEvent or ExecutorFailedEvent);
+        Assert.Contains(this.WorkflowEvents.OfType<DeclarativeActionCompletedEvent>(),
+            evt => string.Equals(evt.ActionId, "lookup", StringComparison.Ordinal));
+        Assert.Equal(requireApproval ? 1 : 0, this.WorkflowEvents.OfType<RequestInfoEvent>().Count());
+        Assert.Single(this.WorkflowEvents.OfType<MessageActivityEvent>());
+        this.AssertMessage("Lookup finished");
+        Assert.Equal(requireApproval ? 0 : 1, handler.Invocations.Count);
+    }
+
+    private static bool HasExpectedLookupArguments(IDictionary<string, object?>? arguments) =>
+        arguments?.Count == 1 && arguments.TryGetValue("item", out object? item) && Equals("notebook", item);
+
     [Theory]
     [InlineData(typeof(ActivateExternalTrigger.Builder))]
     [InlineData(typeof(AdaptiveCardPrompt.Builder))]
@@ -649,6 +889,10 @@ public sealed class DeclarativeWorkflowTest(ITestOutputHelper output) : Workflow
     [InlineData(typeof(InvokeConnectorAction.Builder))]
     [InlineData(typeof(InvokeMcpToolAction.Builder))]
     [InlineData(typeof(VoiceAuthenticate.Builder))]
+    [InlineData(typeof(VoiceAuthBiometricStep.Builder))]
+    [InlineData(typeof(VoiceAuthConsentStep.Builder))]
+    [InlineData(typeof(VoiceAuthOtpCollectStep.Builder))]
+    [InlineData(typeof(VoiceAuthOtpNotifyStep.Builder))]
     [InlineData(typeof(InvokeCustomModelAction.Builder))]
     [InlineData(typeof(InvokeFlowAction.Builder))]
     [InlineData(typeof(InvokeSkillAction.Builder))]
@@ -690,6 +934,46 @@ public sealed class DeclarativeWorkflowTest(ITestOutputHelper output) : Workflow
         WorkflowElementWalker walker = new(visitor);
         walker.Visit(dialog);
         Assert.True(visitor.HasUnsupportedActions);
+    }
+
+    /// <summary>
+    /// Cancelling a dialog terminates its current path instead of executing later sibling actions.
+    /// </summary>
+    [Theory]
+    [InlineData("CancelDialog")]
+    [InlineData("CancelAllDialogs")]
+    public async Task CancelActionsStopFollowingSiblingsAsync(string actionKind)
+    {
+        // Arrange
+        using StringReader reader = new($$"""
+            kind: Workflow
+            trigger:
+              kind: OnConversationStart
+              id: cancellation_workflow
+              actions:
+                - kind: SendActivity
+                  id: before_cancel
+                  activity: "Before cancellation"
+                - kind: {{actionKind}}
+                  id: cancel
+                - kind: SendActivity
+                  id: after_cancel
+                  activity: "After cancellation"
+            """);
+        Workflow workflow = DeclarativeWorkflowBuilder.Build<string>(reader, new(new MockAgentProvider().Object));
+
+        // Act
+        await using StreamingRun run = await InProcessExecution.RunStreamingAsync(workflow, "start");
+        await foreach (WorkflowEvent workflowEvent in run.WatchStreamAsync())
+        {
+            this.WorkflowEvents.Add(workflowEvent);
+        }
+
+        // Assert
+        Assert.DoesNotContain(this.WorkflowEvents, evt => evt is WorkflowErrorEvent or ExecutorFailedEvent);
+        this.AssertExecuted("cancel");
+        Assert.Single(this.WorkflowEvents.OfType<MessageActivityEvent>());
+        this.AssertMessage("Before cancellation");
     }
 
     [Fact]
