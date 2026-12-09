@@ -70,11 +70,13 @@ internal static partial class CompactionLogMessages
     /// </summary>
     [LoggerMessage(
         Level = LogLevel.Debug,
-        Message = "CompactionProvider compaction applied: messages {BeforeMessages}→{AfterMessages}.")]
+        Message = "CompactionProvider compaction applied: messages {BeforeMessages}→{AfterMessages}, tokens {BeforeTokens}→{AfterTokens}.")]
     public static partial void LogCompactionProviderApplied(
         this ILogger logger,
         int beforeMessages,
-        int afterMessages);
+        int afterMessages,
+        int beforeTokens,
+        int afterTokens);
 
     /// <summary>
     /// Logs when a summarization LLM call is starting.

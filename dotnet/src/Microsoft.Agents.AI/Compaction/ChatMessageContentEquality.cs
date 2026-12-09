@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Text.Json;
 using Microsoft.Extensions.AI;
 
 namespace Microsoft.Agents.AI.Compaction;
@@ -122,7 +123,7 @@ internal static class ChatMessageContentEquality
 
     private static bool FunctionResultContentEquals(FunctionResultContent a, FunctionResultContent b) =>
         string.Equals(a.CallId, b.CallId, StringComparison.Ordinal) &&
-        Equals(a.Result, b.Result);
+        ValuesEqual(a.Result, b.Result);
 
     private static bool ArgumentsEqual(IDictionary<string, object?>? left, IDictionary<string, object?>? right)
     {
@@ -143,13 +144,36 @@ internal static class ChatMessageContentEquality
 
         foreach (KeyValuePair<string, object?> entry in left)
         {
-            if (!right.TryGetValue(entry.Key, out object? value) || !Equals(entry.Value, value))
+            if (!right.TryGetValue(entry.Key, out object? value) || !ValuesEqual(entry.Value, value))
             {
                 return false;
             }
         }
 
         return true;
+    }
+
+    internal static bool ValuesEqual(object? left, object? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left is null || right is null)
+        {
+            return false;
+        }
+
+        // JsonElement does not override Equals for value equality, so independently deserialized
+        // elements with identical JSON would otherwise break cursor matching when MessageId is null.
+        if (left is JsonElement leftJson && right is JsonElement rightJson)
+        {
+            return leftJson.ValueKind == rightJson.ValueKind &&
+                string.Equals(leftJson.GetRawText(), rightJson.GetRawText(), StringComparison.Ordinal);
+        }
+
+        return Equals(left, right);
     }
 
     private static bool HostedFileContentEquals(HostedFileContent a, HostedFileContent b) =>

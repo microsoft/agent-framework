@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
@@ -48,10 +49,13 @@ public sealed class CompactionMessageIndex
         this.Groups = Throw.IfNull(groups, nameof(groups));
         this.Tokenizer = tokenizer;
 
-        // Restore turn counter and last processed message from the groups
+        // Restore turn counter and last processed message from the groups.
+        // Only raw (non-derived, non-Summary) groups correspond to input messages passed to Update();
+        // skipping derived replacements prevents Update() from failing to locate the last raw message
+        // and triggering a full index rebuild.
         for (int index = groups.Count - 1; index >= 0; --index)
         {
-            if (this._lastProcessedMessage is null && this.Groups[index].Kind != CompactionGroupKind.Summary)
+            if (this._lastProcessedMessage is null && IsRawGroup(this.Groups[index]) && this.Groups[index].Messages.Count > 0)
             {
                 IReadOnlyList<ChatMessage> groupMessages = this.Groups[index].Messages;
                 this._lastProcessedMessage = groupMessages[^1];
@@ -178,6 +182,31 @@ public sealed class CompactionMessageIndex
     {
         int index = startIndex;
 
+        // If a previous invocation ended on an assistant tool-call message and the appended delta
+        // starts with its tool result(s), merge them into the trailing raw ToolCall group so the
+        // assistant call and tool results remain grouped atomically.
+        if (index < messages.Count &&
+            messages[index].Role == ChatRole.Tool &&
+            this.TryFindTrailingOpenToolCallGroupIndex(out int trailingToolGroupIndex))
+        {
+            CompactionMessageGroup existingGroup = this.Groups[trailingToolGroupIndex];
+            List<ChatMessage> mergedMessages = [.. existingGroup.Messages];
+
+            while (index < messages.Count &&
+                   (messages[index].Role == ChatRole.Tool ||
+                    (messages[index].Role == ChatRole.Assistant && HasOnlyReasoning(messages[index]))))
+            {
+                mergedMessages.Add(messages[index]);
+                index++;
+            }
+
+            this.Groups[trailingToolGroupIndex] = CreateGroup(
+                CompactionGroupKind.ToolCall,
+                mergedMessages,
+                this.Tokenizer,
+                existingGroup.TurnIndex);
+        }
+
         while (index < messages.Count)
         {
             ChatMessage message = messages[index];
@@ -280,9 +309,53 @@ public sealed class CompactionMessageIndex
     /// <returns>The newly created <see cref="CompactionMessageGroup"/>.</returns>
     public CompactionMessageGroup InsertGroup(int index, CompactionGroupKind kind, IReadOnlyList<ChatMessage> messages, int? turnIndex = null)
     {
-        CompactionMessageGroup group = CreateGroup(kind, messages, this.Tokenizer, turnIndex);
+        Throw.IfNull(messages);
+
+        // Groups inserted directly by compaction strategies are derived artifacts rather than raw input
+        // messages, so they must not inflate RawMessageCount or displace _lastProcessedMessage.
+        CompactionMessageGroup group = CreateGroup(kind, messages, this.Tokenizer, turnIndex, isDerived: true);
         this.Groups.Insert(index, group);
         return group;
+    }
+
+    /// <summary>
+    /// Excludes the group at the specified index and inserts a derived replacement group immediately after it,
+    /// preserving the original group's turn index and raw message tracking.
+    /// </summary>
+    /// <param name="index">The zero-based index of the group to replace.</param>
+    /// <param name="kind">The kind of the replacement message group.</param>
+    /// <param name="messages">The messages in the replacement group.</param>
+    /// <param name="excludeReason">An optional reason recorded on the excluded original group.</param>
+    /// <returns>The newly created derived replacement <see cref="CompactionMessageGroup"/>.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="index"/> is outside the bounds of <see cref="Groups"/>.</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="messages"/> is <see langword="null"/>.</exception>
+    public CompactionMessageGroup ReplaceGroup(int index, CompactionGroupKind kind, IReadOnlyList<ChatMessage> messages, string? excludeReason = null)
+    {
+        if ((uint)index >= (uint)this.Groups.Count)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index));
+        }
+
+        Throw.IfNull(messages);
+
+        CompactionMessageGroup original = this.Groups[index];
+        original.IsExcluded = true;
+        original.ExcludeReason = excludeReason;
+
+        CompactionMessageGroup replacement = CreateGroup(kind, messages, this.Tokenizer, original.TurnIndex, isDerived: true);
+        this.Groups.Insert(index + 1, replacement);
+        return replacement;
+    }
+
+    /// <summary>
+    /// Replaces an existing derived group in place with updated messages and recomputed byte/token counts.
+    /// </summary>
+    internal CompactionMessageGroup UpdateDerivedGroup(int index, CompactionGroupKind kind, IReadOnlyList<ChatMessage> messages)
+    {
+        CompactionMessageGroup existing = this.Groups[index];
+        CompactionMessageGroup updated = CreateGroup(kind, messages, this.Tokenizer, existing.TurnIndex, isDerived: true);
+        this.Groups[index] = updated;
+        return updated;
     }
 
     /// <summary>
@@ -295,7 +368,9 @@ public sealed class CompactionMessageIndex
     /// <returns>The newly created <see cref="CompactionMessageGroup"/>.</returns>
     public CompactionMessageGroup AddGroup(CompactionGroupKind kind, IReadOnlyList<ChatMessage> messages, int? turnIndex = null)
     {
-        CompactionMessageGroup group = CreateGroup(kind, messages, this.Tokenizer, turnIndex);
+        Throw.IfNull(messages);
+
+        CompactionMessageGroup group = CreateGroup(kind, messages, this.Tokenizer, turnIndex, isDerived: true);
         this.Groups.Add(group);
         return group;
     }
@@ -369,9 +444,9 @@ public sealed class CompactionMessageIndex
     public int IncludedNonSystemGroupCount => this.Groups.Count(group => !group.IsExcluded && group.Kind != CompactionGroupKind.System);
 
     /// <summary>
-    /// Gets the total number of original messages (that are not summaries).
+    /// Gets the total number of original messages (excluding summaries and compaction-derived replacement groups).
     /// </summary>
-    public int RawMessageCount => this.Groups.Where(group => group.Kind != CompactionGroupKind.Summary).Sum(group => group.MessageCount);
+    public int RawMessageCount => this.Groups.Where(IsRawGroup).Sum(group => group.MessageCount);
 
     /// <summary>
     /// Returns all groups that belong to the specified user turn.
@@ -475,14 +550,14 @@ public sealed class CompactionMessageIndex
                     foreach (KeyValuePair<string, object?> arg in call.Arguments)
                     {
                         callBytes += GetStringByteCount(arg.Key);
-                        callBytes += GetStringByteCount(arg.Value?.ToString());
+                        callBytes += EstimateObjectByteCount(arg.Value);
                     }
                 }
 
                 return callBytes;
 
             case FunctionResultContent result:
-                return GetStringByteCount(result.CallId) + GetStringByteCount(result.Result?.ToString());
+                return GetStringByteCount(result.CallId) + EstimateObjectByteCount(result.Result);
 
             case ErrorContent error:
                 return GetStringByteCount(error.Message) + GetStringByteCount(error.ErrorCode) + GetStringByteCount(error.Details);
@@ -495,17 +570,110 @@ public sealed class CompactionMessageIndex
         }
     }
 
+    private const int MaxObjectEstimationDepth = 8;
+
+    private bool TryFindTrailingOpenToolCallGroupIndex(out int groupIndex)
+    {
+        for (int i = this.Groups.Count - 1; i >= 0; i--)
+        {
+            CompactionMessageGroup group = this.Groups[i];
+            if (IsRawGroup(group))
+            {
+                if (!group.IsExcluded && group.Kind == CompactionGroupKind.ToolCall)
+                {
+                    groupIndex = i;
+                    return true;
+                }
+
+                break;
+            }
+        }
+
+        groupIndex = -1;
+        return false;
+    }
+
+    private static int EstimateObjectByteCount(object? value, int depth = 0)
+    {
+        if (value is null)
+        {
+            return 0;
+        }
+
+        switch (value)
+        {
+            case string text:
+                return GetStringByteCount(text);
+
+            case JsonElement jsonElement:
+                return GetStringByteCount(jsonElement.GetRawText());
+
+            case byte[] bytes:
+                return bytes.Length;
+
+            case AIContent aiContent:
+                return ComputeContentByteCount(aiContent);
+        }
+
+        if (depth >= MaxObjectEstimationDepth)
+        {
+            return GetStringByteCount(value.ToString());
+        }
+
+        if (value is IDictionary dictionary)
+        {
+            int total = 0;
+            foreach (DictionaryEntry entry in dictionary)
+            {
+                total += EstimateObjectByteCount(entry.Key, depth + 1);
+                total += EstimateObjectByteCount(entry.Value, depth + 1);
+            }
+
+            return total;
+        }
+
+        if (value is IEnumerable enumerable)
+        {
+            int total = 0;
+            foreach (object? item in enumerable)
+            {
+                total += EstimateObjectByteCount(item, depth + 1);
+            }
+
+            return total;
+        }
+
+        return GetStringByteCount(value.ToString());
+    }
+
     private static int GetStringByteCount(string? value) =>
         value is { Length: > 0 } ? Encoding.UTF8.GetByteCount(value) : 0;
 
-    private static CompactionMessageGroup CreateGroup(CompactionGroupKind kind, IReadOnlyList<ChatMessage> messages, Tokenizer? tokenizer, int? turnIndex)
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="group"/> represents original input messages
+    /// rather than a compaction-derived replacement or summary group.
+    /// </summary>
+    /// <remarks>
+    /// Both <see cref="CompactionMessageGroup.IsDerived"/> and <see cref="CompactionGroupKind.Summary"/>
+    /// are checked so serialized summary groups created before <see cref="CompactionMessageGroup.IsDerived"/>
+    /// existed are still recognized as non-raw.
+    /// </remarks>
+    internal static bool IsRawGroup(CompactionMessageGroup group) =>
+        !group.IsDerived && group.Kind != CompactionGroupKind.Summary;
+
+    private static CompactionMessageGroup CreateGroup(
+        CompactionGroupKind kind,
+        IReadOnlyList<ChatMessage> messages,
+        Tokenizer? tokenizer,
+        int? turnIndex,
+        bool isDerived = false)
     {
         int byteCount = ComputeByteCount(messages);
         int tokenCount = tokenizer is not null
             ? ComputeTokenCount(messages, tokenizer)
             : byteCount / 4;
 
-        return new CompactionMessageGroup(kind, messages, byteCount, tokenCount, turnIndex);
+        return new CompactionMessageGroup(kind, messages, byteCount, tokenCount, turnIndex, isDerived);
     }
 
     private static bool HasToolCalls(ChatMessage message)
