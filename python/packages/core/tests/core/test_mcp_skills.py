@@ -1149,6 +1149,28 @@ class TestListedMCPSkill:
         assert listing["directory"] == "templates"
         assert listing["entries"] == [{"path": "templates/basic.md", "type": "file"}]
 
+    @pytest.mark.parametrize(
+        "skill_uri",
+        ["skill://catalog/unit-converter//SKILL.md", "skill://catalog/unit-converter%2F/SKILL.md"],
+    )
+    async def test_directory_listing_rejects_roots_with_empty_segments(
+        self, descriptor: MCPListedSkill, client: AsyncMock, skill_uri: str
+    ) -> None:
+        from types import SimpleNamespace
+
+        from mcp.shared.skills import EXTENSION_ID
+
+        descriptor.uri = skill_uri
+        descriptor.resources = "dynamic"
+        client.server_capabilities = SimpleNamespace(extensions={EXTENSION_ID: {"directoryRead": True}})
+        read_directory = AsyncMock(return_value=[])
+        client.extension.return_value = SimpleNamespace(read_directory=read_directory)
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+
+        with pytest.raises(ValueError, match="cannot be represented safely"):
+            await skill.list_directory()
+        read_directory.assert_not_awaited()
+
     async def test_directory_listing_enforces_entry_and_declared_size_limits(
         self, descriptor: MCPListedSkill, client: AsyncMock
     ) -> None:

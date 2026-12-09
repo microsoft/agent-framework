@@ -5424,11 +5424,22 @@ class _ListedMCPSkill(MCPSkill):
             if directory_path_size > _MAX_MCP_SKILL_DIRECTORY_LISTING_BYTES:
                 raise ValueError("MCP skill directory path exceeds the directory listing metadata limit.")
 
-        root_uri = self._skill_root_uri.rstrip("/")
+        root_uri = self._skill_root_uri.removesuffix("/")
         uri = f"{root_uri}/{relative_directory}" if relative_directory else root_uri
         directory_parts = urlsplit(uri)
         skill_parts = urlsplit(self._skill_md_uri)
-        skill_root_path = skill_parts.path.removesuffix(f"/{self._SKILL_MD_SUFFIX}").rstrip("/")
+        skill_root_path = skill_parts.path.removesuffix(f"/{self._SKILL_MD_SUFFIX}")
+        root_decoded = _fully_unquote(skill_root_path)
+        # Collapsing empty segments would widen the listing to a parent namespace, so fail closed.
+        if (
+            root_decoded is None
+            or root_uri.endswith("/")
+            or "//" in skill_root_path
+            or skill_root_path.endswith("/")
+            or "//" in root_decoded
+            or root_decoded.endswith("/")
+        ):
+            raise ValueError("MCP skill root cannot be represented safely for directory reads.")
         parent_path = directory_parts.path.rstrip("/")
         if (
             not directory_parts.scheme
@@ -5457,11 +5468,9 @@ class _ListedMCPSkill(MCPSkill):
             ) from ex
 
         parent_decoded = _fully_unquote(parent_path)
-        root_decoded = _fully_unquote(skill_root_path)
-        if parent_decoded is None or root_decoded is None:
+        if parent_decoded is None:
             raise ValueError("MCP skill directory URI exceeds the maximum percent-decoding depth.")
         parent_decoded = parent_decoded.rstrip("/")
-        root_decoded = root_decoded.rstrip("/")
         if parent_decoded != root_decoded and not parent_decoded.startswith(f"{root_decoded}/"):
             raise ValueError("MCP skill directory URI is outside the decoded skill root.")
 
