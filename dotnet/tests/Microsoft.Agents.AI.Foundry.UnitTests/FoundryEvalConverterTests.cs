@@ -297,8 +297,28 @@ public sealed class FoundryEvalConverterTests
     public void BuildTestingCriteria_ToolEvaluator_IncludesToolDefinitions()
     {
         var criteria = FoundryEvalConverter.BuildTestingCriteria(
-            ["tool_call_accuracy"], "gpt-4o-mini", includeDataMapping: true);
+            ["tool_call_accuracy"], "gpt-4o-mini", includeDataMapping: true, includeToolDefinitions: true);
 
+        Assert.Single(criteria);
+        var mapping = criteria[0].DataMapping;
+        Assert.NotNull(mapping);
+        Assert.True(mapping.ContainsKey("tool_definitions"));
+        Assert.Equal("{{item.tool_definitions}}", mapping["tool_definitions"]);
+    }
+
+    [Theory]
+    [InlineData("intent_resolution")]
+    [InlineData("task_adherence")]
+    [InlineData("task_completion")]
+    [InlineData("task_navigation_efficiency")]
+    public void BuildTestingCriteria_AgentToolEvaluator_IncludesToolDefinitions(string evaluator)
+    {
+        // Arrange
+        // Act
+        var criteria = FoundryEvalConverter.BuildTestingCriteria(
+            [evaluator], "gpt-4o-mini", includeDataMapping: true, includeToolDefinitions: true);
+
+        // Assert
         Assert.Single(criteria);
         var mapping = criteria[0].DataMapping;
         Assert.NotNull(mapping);
