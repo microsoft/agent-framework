@@ -453,10 +453,20 @@ internal static partial class ScenarioHelpers
 
         await using var shell = FreehandShell.CreateDockerExecutor(
             cleanVerifyWorkspace,
-            fixedTimeout: TimeSpan.FromSeconds(timeoutSeconds),
-            mountReadonly: true);
+            fixedTimeout: null,
+            mountReadonly: true,
+            maxOutputBytes: 2 * 1024 * 1024);
         await shell.InitializeAsync(cancellationToken).ConfigureAwait(false);
-        var result = await shell.RunAsync(command, cancellationToken).ConfigureAwait(false);
+        // Bound both stdout (2 MiB for JSON payload) and stderr (64 KiB) inside the container before bytes cross to host.
+        var result = await FreehandShell.RunBoundedInContainerAsync(
+            shell,
+            command,
+            timeoutSeconds: timeoutSeconds,
+            defaultTimeoutSeconds: timeoutSeconds,
+            maxStdoutBytes: 2 * 1024 * 1024,
+            maxStderrBytes: FreehandShell.ContainerStreamCapBytes,
+            persistState: false,
+            cancellationToken).ConfigureAwait(false);
         string combined = result.FormatForModel();
         string truncated = combined.Length > 2000 ? combined[..2000] + "..." : combined;
 

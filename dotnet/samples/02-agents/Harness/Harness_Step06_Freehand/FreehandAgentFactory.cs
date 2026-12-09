@@ -327,7 +327,7 @@ internal static class FreehandAgentFactory
             ChatOptions = new ChatOptions
             {
                 Instructions = DefaultHarnessSupplementalInstructions,
-                Tools = [shell.AsAIFunction(name: "run_shell", requireApproval: false)],
+                Tools = [FreehandShell.CreateFixedTimeoutShellTool(shell, (int)DockerShellExecutor.DefaultTimeout.TotalSeconds, name: "run_shell")],
                 Reasoning = reasoning,
             },
         });
@@ -382,7 +382,7 @@ internal static class FreehandAgentFactory
             DisableOpenTelemetry = true,
             ChatOptions = new ChatOptions
             {
-                Tools = [shell.AsAIFunction(name: "run_shell", requireApproval: false)],
+                Tools = [FreehandShell.CreateFixedTimeoutShellTool(shell, FreehandShell.DefaultTimeoutSeconds, name: "run_shell")],
                 Reasoning = reasoning,
             },
         });

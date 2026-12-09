@@ -243,7 +243,7 @@ internal static class BenchmarkRunner
                 {
                     await built.DisposeAndVerifyShutdownAsync(cancellationToken).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (Exception ex) when (ex is not OutOfMemoryException && (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
                 {
                     containerShutdownVerified = false;
                     errorMessage ??= $"{ex.GetType().Name}: {ex.Message}";

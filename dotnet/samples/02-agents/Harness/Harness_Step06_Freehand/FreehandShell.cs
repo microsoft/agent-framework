@@ -28,6 +28,9 @@ internal static class FreehandShell
     /// <summary>Per-stream (stdout and stderr) output truncation cap in bytes.</summary>
     public const int OutputLimitBytes = 16_000;
 
+    /// <summary>Container-side hard stream capture cap in bytes before data crosses the pipe to the host.</summary>
+    public const int ContainerStreamCapBytes = 64 * 1024;
+
     /// <summary>
     /// Creates a hardened <see cref="DockerShellExecutor"/> configured for offline .NET 11 SDK builds and tests.
     /// </summary>
@@ -39,10 +42,12 @@ internal static class FreehandShell
     /// <param name="mountReadonly">
     /// When <see langword="true"/>, mounts <paramref name="hostWorkspace"/> read-only (used for external verification).
     /// </param>
+    /// <param name="maxOutputBytes">Per-stream truncation limit passed to <see cref="DockerShellExecutorOptions.MaxOutputBytes"/>.</param>
     public static DockerShellExecutor CreateDockerExecutor(
         string hostWorkspace,
         TimeSpan? fixedTimeout = null,
-        bool mountReadonly = false)
+        bool mountReadonly = false,
+        int maxOutputBytes = OutputLimitBytes)
     {
         string dockerBinary = FindDockerBinaryPath();
         return new DockerShellExecutor(
@@ -62,7 +67,7 @@ internal static class FreehandShell
                 ReadOnlyRoot = true,
                 UnsafeExtraRunArgs = ["--cpus", "2"],
                 Timeout = fixedTimeout,
-                MaxOutputBytes = OutputLimitBytes,
+                MaxOutputBytes = maxOutputBytes,
                 // Keep all dotnet/NuGet scratch files under the writable /tmp tmpfs and disable persistent
                 // MSBuild/Roslyn background servers so commands exit cleanly inside a read-only container.
                 Environment = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -132,14 +137,70 @@ internal static class FreehandShell
     }
 
     /// <summary>
-    /// Executes <paramref name="command"/> inside <paramref name="executor"/> under a per-call GNU <c>timeout</c>
-    /// while preserving working directory and exported variables across calls.
+    /// Builds a fixed-timeout shell tool backed by <paramref name="executor"/> that bounds both stdout and stderr
+    /// inside the container before crossing the host pipe (matching <see cref="CreateFreehandBashTool"/> stream safety).
     /// </summary>
-    public static async Task<ShellResult> RunWithPerCallTimeoutAsync(
+    public static AIFunction CreateFixedTimeoutShellTool(
+        DockerShellExecutor executor,
+        int fixedTimeoutSeconds,
+        string name = "run_shell")
+    {
+        return AIFunctionFactory.Create(
+            async (
+                [Description("The shell command to execute inside /workspace.")] string command,
+                CancellationToken cancellationToken = default) =>
+            {
+                ShellResult result = await RunBoundedInContainerAsync(
+                    executor,
+                    command,
+                    timeoutSeconds: fixedTimeoutSeconds,
+                    defaultTimeoutSeconds: fixedTimeoutSeconds,
+                    maxStdoutBytes: ContainerStreamCapBytes,
+                    maxStderrBytes: ContainerStreamCapBytes,
+                    persistState: true,
+                    cancellationToken).ConfigureAwait(false);
+                return result.FormatForModel();
+            },
+            new AIFunctionFactoryOptions
+            {
+                Name = name,
+                Description = "Execute a single shell command inside the configured Docker container at /workspace and return its stdout, stderr, and exit code.",
+            });
+    }
+
+    /// <summary>
+    /// Executes <paramref name="command"/> inside <paramref name="executor"/> under a per-call GNU <c>timeout</c>
+    /// while preserving working directory and exported variables across calls and bounding both stdout and stderr
+    /// inside the container before bytes reach the host process.
+    /// </summary>
+    public static Task<ShellResult> RunWithPerCallTimeoutAsync(
         DockerShellExecutor executor,
         string command,
         double? timeoutSeconds,
         int defaultTimeoutSeconds,
+        CancellationToken cancellationToken) =>
+        RunBoundedInContainerAsync(
+            executor,
+            command,
+            timeoutSeconds,
+            defaultTimeoutSeconds,
+            maxStdoutBytes: ContainerStreamCapBytes,
+            maxStderrBytes: ContainerStreamCapBytes,
+            persistState: true,
+            cancellationToken);
+
+    /// <summary>
+    /// Executes <paramref name="command"/> inside <paramref name="executor"/> with synchronous container-side
+    /// byte limits on both stdout and stderr so unbounded stderr cannot exhaust host memory in <c>ShellSession</c>.
+    /// </summary>
+    public static async Task<ShellResult> RunBoundedInContainerAsync(
+        DockerShellExecutor executor,
+        string command,
+        double? timeoutSeconds,
+        int defaultTimeoutSeconds,
+        int maxStdoutBytes,
+        int maxStderrBytes,
+        bool persistState,
         CancellationToken cancellationToken)
     {
         int effectiveSeconds = timeoutSeconds.HasValue
@@ -149,14 +210,26 @@ internal static class FreehandShell
         // Base64-encode the command so arbitrary quotes, newlines, heredocs, and C# code pass verbatim.
         string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(command));
 
+        string innerBash = persistState
+            ? "bash --noprofile --norc -c '" +
+              "[ -f /tmp/.fh_env ] && source /tmp/.fh_env 2>/dev/null || true; " +
+              "[ -f /tmp/.fh_pwd ] && cd \"$(cat /tmp/.fh_pwd)\" 2>/dev/null || true; " +
+              "trap \"pwd > /tmp/.fh_pwd; export -p | grep -Ev \\\"^declare -x (PWD|OLDPWD|SHLVL|_|BASH.*|EUID|UID|PPID|GROUPS)=\\\" > /tmp/.fh_env 2>/dev/null || true\" EXIT; " +
+              "source /tmp/.fh_cmd.sh'"
+            : "bash --noprofile --norc /tmp/.fh_cmd.sh";
+
+        // Synchronously cap both stdout and stderr inside the container (draining excess bytes to /dev/null)
+        // before bytes cross the docker exec pipe to the host, while preserving exact exit code via /tmp/.fh_rc.
         string wrapped =
-            $"printf '%s' '{encoded}' | base64 -d > /tmp/.fh_cmd.sh && " +
+            $"printf '%s' '{encoded}' | base64 -d > /tmp/.fh_cmd.sh && rm -f /tmp/.fh_rc && " +
+            "{ { { " +
             string.Create(CultureInfo.InvariantCulture, $"timeout --signal=INT --kill-after=5 {effectiveSeconds} ") +
-            "bash --noprofile --norc -c '" +
-            "[ -f /tmp/.fh_env ] && source /tmp/.fh_env 2>/dev/null || true; " +
-            "[ -f /tmp/.fh_pwd ] && cd \"$(cat /tmp/.fh_pwd)\" 2>/dev/null || true; " +
-            "trap \"pwd > /tmp/.fh_pwd; export -p | grep -Ev \\\"^declare -x (PWD|OLDPWD|SHLVL|_|BASH.*|EUID|UID|PPID|GROUPS)=\\\" > /tmp/.fh_env 2>/dev/null || true\" EXIT; " +
-            "source /tmp/.fh_cmd.sh'";
+            innerBash +
+            "; echo $? > /tmp/.fh_rc; } 2>&1 1>&3 | { " +
+            string.Create(CultureInfo.InvariantCulture, $"head -c {maxStderrBytes} >&2; cat >/dev/null; ") +
+            "}; } 3>&1 | { " +
+            string.Create(CultureInfo.InvariantCulture, $"head -c {maxStdoutBytes}; cat >/dev/null; ") +
+            "}; }; return \"$(cat /tmp/.fh_rc 2>/dev/null || echo 1)\" 2>/dev/null || (exit \"$(cat /tmp/.fh_rc 2>/dev/null || echo 1)\")";
 
         ShellResult result = await executor.RunAsync(wrapped, cancellationToken).ConfigureAwait(false);
         return result.ExitCode == 124 ? result with { TimedOut = true } : result;
@@ -199,7 +272,7 @@ internal static class FreehandShell
 
     /// <summary>
     /// Verifies that the container owned by <paramref name="executor"/> has stopped and been removed,
-    /// attempting a forced removal if still present and throwing if shutdown cannot be confirmed.
+    /// querying Docker explicitly (failing closed on daemon/query errors) and forcing removal if still present.
     /// </summary>
     public static async Task EnsureContainerStoppedAsync(DockerShellExecutor executor, CancellationToken cancellationToken = default)
     {
@@ -207,14 +280,19 @@ internal static class FreehandShell
         string dockerBinary = executor.DockerBinaryPath;
         string containerName = executor.ContainerName;
 
-        // First check if the container is already gone (expected after DockerShellExecutor.DisposeAsync).
+        // Require a successful docker ps query before treating an empty result as proof the container is gone.
         if (!await ContainerExistsAsync(dockerBinary, containerName, cancellationToken).ConfigureAwait(false))
         {
             return;
         }
 
-        // Best-effort forced removal if best-effort teardown in DockerShellExecutor did not complete.
-        _ = await RunDockerHelperAsync(dockerBinary, ["rm", "-f", containerName], cancellationToken).ConfigureAwait(false);
+        // Forced removal if best-effort teardown in DockerShellExecutor did not complete.
+        var (rmExit, rmOut, rmErr) = await RunDockerHelperAsync(dockerBinary, ["rm", "-f", containerName], cancellationToken).ConfigureAwait(false);
+        if (rmExit != 0 && await ContainerExistsAsync(dockerBinary, containerName, cancellationToken).ConfigureAwait(false))
+        {
+            throw new InvalidOperationException(
+                $"Failed to remove sandbox container '{containerName}' (exit {rmExit}): {rmErr.Trim()} {rmOut.Trim()}".Trim());
+        }
 
         if (await ContainerExistsAsync(dockerBinary, containerName, cancellationToken).ConfigureAwait(false))
         {
@@ -225,14 +303,21 @@ internal static class FreehandShell
 
     private static async Task<bool> ContainerExistsAsync(string dockerBinary, string containerName, CancellationToken cancellationToken)
     {
-        var (exitCode, stdout) = await RunDockerHelperAsync(
+        var (exitCode, stdout, stderr) = await RunDockerHelperAsync(
             dockerBinary,
-            ["inspect", "-f", "{{.State.Running}}", containerName],
+            ["ps", "-a", "--filter", $"name=^/{containerName}$", "--format", "{{.ID}}"],
             cancellationToken).ConfigureAwait(false);
-        return exitCode == 0 && !string.IsNullOrWhiteSpace(stdout);
+
+        if (exitCode != 0)
+        {
+            throw new InvalidOperationException(
+                $"Cannot confirm shutdown of sandbox container '{containerName}' because 'docker ps' failed (exit {exitCode}): {stderr.Trim()}");
+        }
+
+        return !string.IsNullOrWhiteSpace(stdout);
     }
 
-    private static async Task<(int ExitCode, string Stdout)> RunDockerHelperAsync(
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunDockerHelperAsync(
         string dockerBinary,
         string[] args,
         CancellationToken cancellationToken)
@@ -254,12 +339,47 @@ internal static class FreehandShell
             ?? throw new IOException($"Failed to start '{dockerBinary}'.");
         using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
-        Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
-        Task<string> stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
-        await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+
+        Task<string> stdoutTask = ReadBoundedStreamAsync(proc.StandardOutput.BaseStream, 64 * 1024, timeoutCts.Token);
+        Task<string> stderrTask = ReadBoundedStreamAsync(proc.StandardError.BaseStream, 64 * 1024, timeoutCts.Token);
+
+        try
+        {
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch (InvalidOperationException) { /* Already exited. */ }
+            throw new TimeoutException($"Docker helper command timed out after 15 seconds: {string.Join(' ', args)}");
+        }
+
         string stdout = await stdoutTask.ConfigureAwait(false);
-        _ = await stderrTask.ConfigureAwait(false);
-        return (proc.ExitCode, stdout);
+        string stderr = await stderrTask.ConfigureAwait(false);
+        return (proc.ExitCode, stdout, stderr);
+    }
+
+    private static async Task<string> ReadBoundedStreamAsync(Stream stream, int maxBytes, CancellationToken ct)
+    {
+        using MemoryStream ms = new();
+        byte[] buffer = new byte[4096];
+        int total = 0;
+        while (true)
+        {
+            int read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            if (total < maxBytes)
+            {
+                int copy = Math.Min(read, maxBytes - total);
+                ms.Write(buffer, 0, copy);
+                total += copy;
+            }
+        }
+
+        return Encoding.UTF8.GetString(ms.ToArray());
     }
 
     /// <summary>
