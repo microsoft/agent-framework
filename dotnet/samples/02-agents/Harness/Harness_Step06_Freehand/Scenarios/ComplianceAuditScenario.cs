@@ -158,12 +158,12 @@ internal sealed class ComplianceAuditScenario : IBenchmarkScenario
             if (sections.TryGetValue("## Overview", out string? overviewSection))
             {
                 int uniqueEmployees = expected.Select(v => v.EmployeeId).Distinct(StringComparer.Ordinal).Count();
-                if (!ContainsLabeledOverviewCount(overviewSection, "violation", expected.Count))
+                if (!ContainsLabeledOverviewCount(overviewSection, "violation", "employee", expected.Count))
                 {
                     errors.Add($"executive_summary.md ## Overview missing labeled total violation count ({expected.Count}).");
                 }
 
-                if (!ContainsLabeledOverviewCount(overviewSection, "employee", uniqueEmployees))
+                if (!ContainsLabeledOverviewCount(overviewSection, "employee", "violation", uniqueEmployees))
                 {
                     errors.Add($"executive_summary.md ## Overview missing labeled unique affected employee count ({uniqueEmployees}).");
                 }
@@ -230,14 +230,30 @@ internal sealed class ComplianceAuditScenario : IBenchmarkScenario
         return sections;
     }
 
-    private static bool ContainsLabeledOverviewCount(string sectionText, string keyword, int value)
+    private static bool ContainsLabeledOverviewCount(string sectionText, string keyword, string otherKeyword, int value)
     {
-        // Require the keyword and exact integer on the same line (ignoring numbers that belong to other labels)
-        // so swapping total violations and unique affected employees cannot pass verification.
+        // Accept both label-first ("Total violations: 242") and count-first ("242 total violations") wording,
+        // including single-sentence prose, while ensuring the count is bound to its own label and not swapped.
         string escapedKeyword = Regex.Escape(keyword);
         string countStr = value.ToString(CultureInfo.InvariantCulture);
-        string linePattern = $@"(?im)^[^\n]*{escapedKeyword}[^\n]*(?<!\d){countStr}(?!\d)";
-        return Regex.IsMatch(sectionText, linePattern, RegexOptions.CultureInvariant);
+        string exactNumberPattern = $@"(?<!\d){countStr}(?!\d)";
+        string strictPhrasePattern =
+            $@"(?i)(?:{escapedKeyword}s?(?:\*\*)?\s*[:|]\s*(?:\*\*)?{exactNumberPattern}|" +
+            $@"{exactNumberPattern}\s+(?:\*\*)?(?:total\s+|unique\s+|affected\s+)*{escapedKeyword}s?\b)";
+
+        if (Regex.IsMatch(sectionText, strictPhrasePattern, RegexOptions.CultureInvariant))
+        {
+            return true;
+        }
+
+        // Fall back to matching a dedicated line containing the keyword and exact count without the other label.
+        return sectionText
+            .Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Split('\n')
+            .Any(line =>
+                line.Contains(keyword, StringComparison.OrdinalIgnoreCase)
+                && !line.Contains(otherKeyword, StringComparison.OrdinalIgnoreCase)
+                && Regex.IsMatch(line, exactNumberPattern, RegexOptions.CultureInvariant));
     }
 
     private static bool ContainsExactLabeledCount(string sectionText, string label, int expectedCount)

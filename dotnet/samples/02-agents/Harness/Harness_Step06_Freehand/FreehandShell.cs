@@ -223,15 +223,18 @@ internal static class FreehandShell
 
         // Preserve a bounded head + rolling tail inside the container via a tiny perl filter so both initial
         // context and final test summaries/errors survive truncation without crossing ShellSession's host buffer limit.
+        // Install a SIGINT/SIGTERM handler so timed-out commands flush all buffered diagnostics before exit.
         const string HeadTailPerl =
-            "binmode STDIN; binmode STDOUT; " +
+            "$| = 1; binmode STDIN; binmode STDOUT; " +
             "my $lim = shift @ARGV; my $half = int($lim / 2); " +
-            "my ($head, $tail, $buf, $trunc) = ('', '', '', 0); " +
+            "my ($head, $tail, $buf, $trunc, $flushed) = ('', '', '', 0, 0); " +
+            "my $flush = sub { return if $flushed; $flushed = 1; print $head; print \"\\n... [truncated] ...\\n\" if $trunc; print $tail; }; " +
+            "$SIG{INT} = $SIG{TERM} = sub { $flush->(); exit 0; }; " +
             "while (read(STDIN, $buf, 4096)) { " +
             "  if (length($head) < $half) { my $n = $half - length($head); $head .= substr($buf, 0, $n); $buf = substr($buf, $n); } " +
             "  if (length($buf)) { $tail .= $buf; if (length($tail) > $half) { $trunc = 1; $tail = substr($tail, -$half); } } " +
             "} " +
-            "print $head; print \"\\n... [truncated] ...\\n\" if $trunc; print $tail;";
+            "$flush->();";
         string filterEncoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(HeadTailPerl));
 
         string runnerScript = string.Create(

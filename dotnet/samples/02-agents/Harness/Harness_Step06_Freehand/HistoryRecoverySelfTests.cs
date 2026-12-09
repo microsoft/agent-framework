@@ -208,6 +208,14 @@ internal static class HistoryRecoverySelfTests
 
             VerificationResult result = await scenario.VerifyAsync(tempDir, ct).ConfigureAwait(false);
             AssertTrue(!result.Passed, "ComplianceAuditScenario verifier unexpectedly accepted swapped Overview counts.");
+
+            // Verify count-before-label phrasing ("242 total violations", "145 unique affected employees") is accepted.
+            string countFirst = md
+                .Replace("- Total violations: 242", "- 242 total violations", StringComparison.Ordinal)
+                .Replace("- Unique affected employees: 145", "- 145 unique affected employees", StringComparison.Ordinal);
+            File.WriteAllText(summaryPath, countFirst, s_utf8NoBom);
+            VerificationResult countFirstResult = await scenario.VerifyAsync(tempDir, ct).ConfigureAwait(false);
+            AssertTrue(countFirstResult.Passed, $"ComplianceAuditScenario verifier rejected valid count-before-label wording: {countFirstResult.Details}");
         }
         finally
         {
