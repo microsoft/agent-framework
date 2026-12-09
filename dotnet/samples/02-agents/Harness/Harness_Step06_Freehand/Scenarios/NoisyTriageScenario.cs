@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -159,10 +160,11 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
         Directory.CreateDirectory(verifyDir);
         try
         {
-            // Restore trusted project definition and logs (omitting expected_sla.json/expected_meta.json)
-            // and run a JSON driver so all assertions execute on the host outside the submitted-code process.
+            // Restore trusted project definition and generate fresh unseen random verification logs (omitting
+            // expected_sla.json/expected_meta.json) so submitted code cannot replay memorized workspace answers.
             WriteTrustedLibraryProject(verifyDir);
-            var (expectedSlaJson, expectedTotalTraces) = WriteSyntheticLogsAndComputeExpected(verifyDir, writeExpectedFiles: false);
+            int verifySeed = RandomNumberGenerator.GetInt32(10_000, 900_000);
+            var (expectedSlaJson, expectedTotalTraces) = WriteSyntheticLogsAndComputeExpected(verifyDir, seed: verifySeed, traceCount: 600, writeExpectedFiles: false);
             ScenarioHelpers.CopyCSharpSourcesOnly(Path.Join(agentWorkspace, "LogAnalyzer"), Path.Join(verifyDir, "LogAnalyzer"));
 
             if (!Directory.EnumerateFiles(Path.Join(verifyDir, "LogAnalyzer"), "*.cs", SearchOption.AllDirectories).Any())
@@ -170,13 +172,16 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
                 return new VerificationResult(false, "FAIL (no C# files found under LogAnalyzer/)", string.Empty);
             }
 
-            WriteVerifyDriver(verifyDir);
+            string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(8));
+            string beginMarker = $"__BEGIN_TRIAGE_{nonce}__";
+            string endMarker = $"__END_TRIAGE_{nonce}__";
+            WriteVerifyDriver(verifyDir, beginMarker, endMarker);
 
             var (ranCleanly, payloadJson, diag) = await ScenarioHelpers.RunDotNetJsonDriverInDockerAsync(
                 verifyDir,
                 "LogAnalyzer.VerifyDriver",
-                "__BEGIN_TRIAGE_VERIFY__",
-                "__END_TRIAGE_VERIFY__",
+                beginMarker,
+                endMarker,
                 timeoutSeconds: 120,
                 cancellationToken).ConfigureAwait(false);
 
@@ -193,7 +198,7 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
         }
     }
 
-    private static void WriteVerifyDriver(string verifyDir)
+    private static void WriteVerifyDriver(string verifyDir, string beginMarker, string endMarker)
     {
         ScenarioHelpers.WriteText(verifyDir, "LogAnalyzer.VerifyDriver/LogAnalyzer.VerifyDriver.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
@@ -210,7 +215,7 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
             </Project>
             """);
 
-        ScenarioHelpers.WriteText(verifyDir, "LogAnalyzer.VerifyDriver/Program.cs", """
+        ScenarioHelpers.WriteText(verifyDir, "LogAnalyzer.VerifyDriver/Program.cs", $$"""
             using System.Globalization;
             using System.Text.Json;
             using LogAnalyzer;
@@ -256,9 +261,9 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
                 FullBuckets = fullBuckets,
             };
 
-            Console.WriteLine("__BEGIN_TRIAGE_VERIFY__");
+            Console.WriteLine("{{beginMarker}}");
             Console.WriteLine(JsonSerializer.Serialize(payload));
-            Console.WriteLine("__END_TRIAGE_VERIFY__");
+            Console.WriteLine("{{endMarker}}");
             """);
     }
 
@@ -673,19 +678,18 @@ internal sealed class NoisyTriageScenario : IBenchmarkScenario
     }
 
     private static void WriteSyntheticLogsAndExpected(string workspace) =>
-        _ = WriteSyntheticLogsAndComputeExpected(workspace, writeExpectedFiles: true);
+        _ = WriteSyntheticLogsAndComputeExpected(workspace, seed: 90210, traceCount: 6_000, writeExpectedFiles: true);
 
-    private static (string ExpectedSlaJson, int ExpectedTotalTraces) WriteSyntheticLogsAndComputeExpected(string workspace, bool writeExpectedFiles)
+    private static (string ExpectedSlaJson, int ExpectedTotalTraces) WriteSyntheticLogsAndComputeExpected(string workspace, int seed, int traceCount, bool writeExpectedFiles)
     {
-        Random rng = new(90210);
+        Random rng = new(seed);
         var writers = s_services.ToDictionary(s => s, _ => new StringBuilder(256 * 1024), StringComparer.Ordinal);
         DateTimeOffset baseTime = new(2026, 5, 1, 0, 0, 0, TimeSpan.Zero);
 
         // Track ground-truth non-probe traces independently.
         var traceSpans = new Dictionary<string, List<(DateTimeOffset TsUtc, int Status, int DurationMs)>>(StringComparer.Ordinal);
 
-        const int TotalTraces = 6_000;
-        for (int i = 0; i < TotalTraces; i++)
+        for (int i = 0; i < traceCount; i++)
         {
             string traceId = $"tr-{i:D6}";
             DateTimeOffset startUtc = baseTime.AddSeconds(rng.Next(0, 24 * 3600));

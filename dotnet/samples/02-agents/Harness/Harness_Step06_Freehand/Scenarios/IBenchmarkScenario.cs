@@ -6,9 +6,9 @@ using Microsoft.Win32.SafeHandles;
 namespace Harness_Step06_Freehand.Scenarios;
 
 /// <summary>
-/// Result returned by an external, tamper-resistant scenario verifier after an agent finishes running.
+/// Result returned by an external scenario verifier after an agent finishes running.
 /// </summary>
-/// <param name="Passed">Whether every assertion in the external verifier passed.</param>
+/// <param name="Passed">Whether every host-side assertion in the verifier passed.</param>
 /// <param name="Summary">Short one-line human-readable summary of the verification outcome.</param>
 /// <param name="Details">Detailed verifier output (truncated if long) for diagnostics.</param>
 internal sealed record VerificationResult(bool Passed, string Summary, string Details);
@@ -41,7 +41,8 @@ internal interface IBenchmarkScenario
     void ApplyReferenceSolution(string workspace);
 
     /// <summary>
-    /// Independently verifies the agent's final workspace without trusting any test or data files the agent could have edited.
+    /// Independently verifies the agent's final workspace on fresh unseen verification inputs without trusting
+    /// any test or data files the agent could have edited.
     /// </summary>
     Task<VerificationResult> VerifyAsync(string agentWorkspace, CancellationToken cancellationToken = default);
 }
@@ -52,6 +53,8 @@ internal interface IBenchmarkScenario
 internal static partial class ScenarioHelpers
 {
     private const int MaxCopiedFiles = 200;
+    private const int MaxVisitedEntries = 500;
+    private const int MaxTraversalDepth = 16;
     private const long MaxCopiedBytes = 10 * 1024 * 1024;
     private const uint WinFileTypeDisk = 1;
     private const int SeekCur = 1;
@@ -226,17 +229,30 @@ internal static partial class ScenarioHelpers
 
     /// <summary>
     /// Copies only regular <c>*.cs</c> files recursively from <paramref name="sourceDir"/> into <paramref name="destDir"/>,
-    /// excluding <c>bin</c>, <c>obj</c>, project files, MSBuild props/targets, symlinks, and non-regular files.
+    /// excluding <c>bin</c>, <c>obj</c>, project files, MSBuild props/targets, symlinks, and non-regular files,
+    /// while bounding traversal depth, total visited entries, copied files, and total bytes.
     /// </summary>
     public static void CopyCSharpSourcesOnly(string sourceDir, string destDir)
     {
         int copiedFiles = 0;
+        int visitedEntries = 0;
         long copiedBytes = 0;
-        CopyCSharpSourcesCore(sourceDir, destDir, ref copiedFiles, ref copiedBytes);
+        CopyCSharpSourcesCore(sourceDir, destDir, depth: 0, ref visitedEntries, ref copiedFiles, ref copiedBytes);
     }
 
-    private static void CopyCSharpSourcesCore(string sourceDir, string destDir, ref int copiedFiles, ref long copiedBytes)
+    private static void CopyCSharpSourcesCore(
+        string sourceDir,
+        string destDir,
+        int depth,
+        ref int visitedEntries,
+        ref int copiedFiles,
+        ref long copiedBytes)
     {
+        if (depth > MaxTraversalDepth)
+        {
+            throw new InvalidOperationException($"Source tree exceeded maximum directory depth ({MaxTraversalDepth}).");
+        }
+
         if (IsSymlinkOrReparsePoint(sourceDir))
         {
             throw new InvalidOperationException($"Rejected symbolic link or reparse point at '{sourceDir}'.");
@@ -247,9 +263,21 @@ internal static partial class ScenarioHelpers
             return;
         }
 
-        Directory.CreateDirectory(destDir);
-        foreach (string file in Directory.GetFiles(sourceDir))
+        visitedEntries++;
+        if (visitedEntries > MaxVisitedEntries)
         {
+            throw new InvalidOperationException($"Source tree exceeded maximum visited entries limit ({MaxVisitedEntries}).");
+        }
+
+        Directory.CreateDirectory(destDir);
+        foreach (string file in Directory.EnumerateFiles(sourceDir))
+        {
+            visitedEntries++;
+            if (visitedEntries > MaxVisitedEntries)
+            {
+                throw new InvalidOperationException($"Source tree exceeded maximum visited entries limit ({MaxVisitedEntries}).");
+            }
+
             if (!file.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
@@ -271,7 +299,7 @@ internal static partial class ScenarioHelpers
             CopyBoundedRegularFile(file, destFile, ref copiedBytes);
         }
 
-        foreach (string dir in Directory.GetDirectories(sourceDir))
+        foreach (string dir in Directory.EnumerateDirectories(sourceDir))
         {
             string name = Path.GetFileName(dir);
             if (string.IsNullOrEmpty(name) || Path.IsPathRooted(name))
@@ -285,7 +313,7 @@ internal static partial class ScenarioHelpers
                 continue;
             }
 
-            CopyCSharpSourcesCore(dir, Path.Join(destDir, name), ref copiedFiles, ref copiedBytes);
+            CopyCSharpSourcesCore(dir, Path.Join(destDir, name), depth + 1, ref visitedEntries, ref copiedFiles, ref copiedBytes);
         }
     }
 
@@ -447,6 +475,13 @@ internal static partial class ScenarioHelpers
         if (start < 0 || end < 0)
         {
             return (false, null, $"driver output missing result payload\n{truncated}");
+        }
+
+        // Reject duplicate markers so earlier injected stdout cannot shadow the driver's real payload.
+        if (result.Stdout.IndexOf(beginMarker, start + beginMarker.Length, StringComparison.Ordinal) >= 0
+            || result.Stdout.IndexOf(endMarker, end + endMarker.Length, StringComparison.Ordinal) >= 0)
+        {
+            return (false, null, $"driver output contained duplicate result markers\n{truncated}");
         }
 
         string json = result.Stdout[(start + beginMarker.Length)..end].Trim();

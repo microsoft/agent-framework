@@ -122,13 +122,16 @@ internal sealed class TimeoutOptimizerScenario : IBenchmarkScenario
             }
 
             int baseSeed = RandomNumberGenerator.GetInt32(10_000, 900_000);
-            WriteVerifyDriver(verifyDir, baseSeed);
+            string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(8));
+            string beginMarker = $"__BEGIN_OPT_{nonce}__";
+            string endMarker = $"__END_OPT_{nonce}__";
+            WriteVerifyDriver(verifyDir, baseSeed, beginMarker, endMarker);
 
             var (ranCleanly, payloadJson, diag) = await ScenarioHelpers.RunDotNetJsonDriverInDockerAsync(
                 verifyDir,
                 "Optimizer.VerifyDriver",
-                "__BEGIN_OPT_VERIFY__",
-                "__END_OPT_VERIFY__",
+                beginMarker,
+                endMarker,
                 timeoutSeconds: 120,
                 cancellationToken).ConfigureAwait(false);
 
@@ -145,7 +148,7 @@ internal sealed class TimeoutOptimizerScenario : IBenchmarkScenario
         }
     }
 
-    private static void WriteVerifyDriver(string verifyDir, int baseSeed)
+    private static void WriteVerifyDriver(string verifyDir, int baseSeed, string beginMarker, string endMarker)
     {
         ScenarioHelpers.WriteText(verifyDir, "Optimizer.VerifyDriver/Optimizer.VerifyDriver.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
@@ -198,9 +201,9 @@ internal sealed class TimeoutOptimizerScenario : IBenchmarkScenario
                 MeanFoldStd = sumStd / 4.0,
             };
 
-            Console.WriteLine("__BEGIN_OPT_VERIFY__");
+            Console.WriteLine("{{beginMarker}}");
             Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions { NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals }));
-            Console.WriteLine("__END_OPT_VERIFY__");
+            Console.WriteLine("{{endMarker}}");
 
             static double[] BuildSeries(int seed, int length)
             {

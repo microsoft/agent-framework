@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -309,11 +310,12 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
         Directory.CreateDirectory(verifyDir);
         try
         {
-            // Restore trusted project definitions, inputs, and a JSON driver; omit expected_report.json so
-            // submitted code cannot read or spoof expected outputs, and assert everything on the host.
+            // Restore trusted project definitions and generate fresh unseen random verification inputs (omitting
+            // expected_report.json) so submitted code cannot replay memorized answers from the agent workspace.
             WriteTrustedLibraryProject(verifyDir);
             WriteTestFixturesOnly(verifyDir);
-            string expectedReportJson = WriteSyntheticInputsAndComputeExpectedJson(verifyDir, writeExpectedFile: false);
+            int verifySeed = RandomNumberGenerator.GetInt32(10_000, 900_000);
+            string expectedReportJson = WriteSyntheticInputsAndComputeExpectedJson(verifyDir, seed: verifySeed, count: 2_500, writeExpectedFile: false);
             ScenarioHelpers.CopyCSharpSourcesOnly(Path.Join(agentWorkspace, "Ledger"), Path.Join(verifyDir, "Ledger"));
 
             if (!Directory.EnumerateFiles(Path.Join(verifyDir, "Ledger"), "*.cs", SearchOption.AllDirectories).Any())
@@ -321,13 +323,16 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
                 return new VerificationResult(false, "FAIL (no C# files found under Ledger/)", string.Empty);
             }
 
-            WriteVerifyDriver(verifyDir);
+            string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(8));
+            string beginMarker = $"__BEGIN_LEDGER_{nonce}__";
+            string endMarker = $"__END_LEDGER_{nonce}__";
+            WriteVerifyDriver(verifyDir, beginMarker, endMarker);
 
             var (ranCleanly, payloadJson, diag) = await ScenarioHelpers.RunDotNetJsonDriverInDockerAsync(
                 verifyDir,
                 "Ledger.VerifyDriver",
-                "__BEGIN_LEDGER_VERIFY__",
-                "__END_LEDGER_VERIFY__",
+                beginMarker,
+                endMarker,
                 timeoutSeconds: 120,
                 cancellationToken).ConfigureAwait(false);
 
@@ -344,7 +349,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
         }
     }
 
-    private static void WriteVerifyDriver(string verifyDir)
+    private static void WriteVerifyDriver(string verifyDir, string beginMarker, string endMarker)
     {
         ScenarioHelpers.WriteText(verifyDir, "Ledger.VerifyDriver/Ledger.VerifyDriver.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
@@ -361,7 +366,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             </Project>
             """);
 
-        ScenarioHelpers.WriteText(verifyDir, "Ledger.VerifyDriver/Program.cs", """
+        ScenarioHelpers.WriteText(verifyDir, "Ledger.VerifyDriver/Program.cs", $$"""
             using System.Text.Json;
             using Ledger;
 
@@ -384,9 +389,9 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
                 FullReport = Reports.BuildReport(dataDir),
             };
 
-            Console.WriteLine("__BEGIN_LEDGER_VERIFY__");
+            Console.WriteLine("{{beginMarker}}");
             Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = false }));
-            Console.WriteLine("__END_LEDGER_VERIFY__");
+            Console.WriteLine("{{endMarker}}");
             """);
     }
 
@@ -978,13 +983,13 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
     }
 
     private static void WriteSyntheticData(string workspace) =>
-        _ = WriteSyntheticInputsAndComputeExpectedJson(workspace, writeExpectedFile: true);
+        _ = WriteSyntheticInputsAndComputeExpectedJson(workspace, seed: 2612, count: TransactionCount, writeExpectedFile: true);
 
-    private static string WriteSyntheticInputsAndComputeExpectedJson(string workspace, bool writeExpectedFile)
+    private static string WriteSyntheticInputsAndComputeExpectedJson(string workspace, int seed, int count, bool writeExpectedFile)
     {
-        Random rng = new(2612);
+        Random rng = new(seed);
         List<(string Month, string Currency, decimal Rate)> rates = GenerateRates(rng);
-        List<(string Id, string Date, string Amount, string Currency, string Category)> rows = GenerateRows(rng, TransactionCount);
+        List<(string Id, string Date, string Amount, string Currency, string Category)> rows = GenerateRows(rng, count);
 
         var (monthly, daily, categories) = ComputeCorrectTotals(rows, rates);
         Dictionary<string, string> budgets = ComputeMonthlyBudgets(categories);
