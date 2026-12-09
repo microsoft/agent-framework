@@ -18,6 +18,16 @@ Always follow the repository PR template at
 [`.github/pull_request_template.md`](../../../../.github/pull_request_template.md). Keep its
 exact structure and headings. Fill every section:
 
+### PR title
+Use a Conventional Commits title:
+`<type>(<language>:<target>)[!]: <description>`, for example
+`fix(python:core-mcp): handle empty tool list` or
+`feat(dotnet:workflows-declarative): add action`. The target is the package
+(`core`, `abstractions`, `ai`, …) with an optional dash-separated feature. Use
+no scope only for changes outside `python/` and `dotnet/`, such as `ci: ...`.
+Do not add `Python:`, `.NET:`, or `[BREAKING]` prefixes. See
+[CONTRIBUTING.md](../../../../CONTRIBUTING.md#pull-request-titles).
+
 ### `### Motivation & Context`
 Explain *why* the change is needed: the problem it solves and the scenario it
 contributes to. Describe the net change relative to `main` — this is implied, so
@@ -69,11 +79,8 @@ Check every item that applies. Confirm that the PR links to an agreed issue or
 documents a trivial-change or repository-automation exception. For the
 breaking-change item:
 - Leave **"This is not a breaking change."** checked for the common case.
-- If the change **is** breaking, add the `breaking change` label **or** put
-  `[BREAKING]` in the title prefix, before or after a language prefix such as
-  `Python:` or `.NET:` — workflows keep the label and the title prefix in sync
-  automatically (see `.github/workflows/label-title-prefix.yml` and
-  `.github/workflows/label-pr.yml`).
+- If the change **is** breaking, add `!` before the colon in the PR title, for
+  example `feat(python:core)!: ...`. A workflow adds the `breaking change` label.
 
 ### Do not
 - Do **not** add ad-hoc sections such as "Validation" or "Tests run"; CI/CD and

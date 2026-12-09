@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { it } = require('node:test');
 const {
-  resolveWorkflowRunPullRequests, inspectWorkflowRunPullRequests, syncPullRequestTitle,
+  resolveWorkflowRunPullRequests, inspectWorkflowRunPullRequests, syncPullRequestLabels,
 } = require('../scripts/pr_label_writer.js');
 
 // Mirrors @actions/github's Context, where repo is a getter that object spread does not copy.
@@ -131,22 +131,51 @@ it('rejects workflow runs that did not come from pull_request', async () => {
   }), /pull_request run/);
 });
 
-it('syncs the breaking change label and title for one PR', async () => {
-  const added = [];
-  const titles = [];
+function labelGithub(title, labels) {
+  const calls = { added: [], removed: [] };
   const github = {
     rest: {
       pulls: {
         get: async ({ owner, repo, pull_number }) => {
           assert.deepEqual([owner, repo, pull_number], ['microsoft', 'agent-framework', 7]);
-          return { data: { number: 7, title: '[BREAKING] change', labels: [{ name: 'python' }] } };
+          return { data: { number: 7, title, labels: labels.map((name) => ({ name })) } };
         },
-        update: async ({ pull_number, title }) => { titles.push([pull_number, title]); },
+        update: async () => { throw new Error('Titles must not be edited'); },
       },
-      issues: { addLabels: async ({ issue_number, labels }) => { added.push([issue_number, ...labels]); } },
+      issues: {
+        addLabels: async ({ issue_number, labels: added }) => { calls.added.push([issue_number, ...added]); },
+        removeLabel: async ({ issue_number, name }) => { calls.removed.push([issue_number, name]); },
+      },
     },
   };
-  await syncPullRequestTitle({ github, context: new Context(), core, pullNumber: 7 });
-  assert.deepEqual(added, [[7, 'breaking change']]);
-  assert.deepEqual(titles, [[7, 'Python: [BREAKING] change']]);
+  return { github, calls };
+}
+
+it('adds labels from the title and removes a stale type label', async () => {
+  const { github, calls } = labelGithub('feat(python,dotnet:core,abstractions)!: change', ['python', 'type: fix', 'breaking change']);
+  await syncPullRequestLabels({ github, context: new Context(), core, pullNumber: 7 });
+  assert.deepEqual(calls.added, [[7, '.NET'], [7, 'type: feat']]);
+  assert.deepEqual(calls.removed, [[7, 'type: fix']]);
+});
+
+it('keeps labels when the title does not parse', async () => {
+  const { github, calls } = labelGithub('Python: [BREAKING] change', ['type: fix']);
+  await syncPullRequestLabels({ github, context: new Context(), core, pullNumber: 7 });
+  assert.deepEqual(calls.added, [[7, 'breaking change']]);
+  assert.deepEqual(calls.removed, []);
+});
+
+it('keeps other labels when the type label cannot be created', async () => {
+  const { github, calls } = labelGithub('fix(python:core)!: change', []);
+  const addLabels = github.rest.issues.addLabels;
+  github.rest.issues.addLabels = async (params) => {
+    if (params.labels.includes('type: fix')) throw new Error('403');
+    return addLabels(params);
+  };
+  const warnings = [];
+  await syncPullRequestLabels({
+    github, context: new Context(), core: { ...core, warning: (message) => warnings.push(message) }, pullNumber: 7,
+  });
+  assert.deepEqual(calls.added, [[7, 'python', 'breaking change']]);
+  assert.equal(warnings.length, 1);
 });

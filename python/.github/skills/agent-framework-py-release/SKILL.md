@@ -177,11 +177,12 @@ Locate `## [Unreleased]` and the top existing release header. INSERT a new secti
 
 `<release-label>` is the released-tier target if any released package is bumping (e.g. `1.7.0`), or the date stamp (e.g. `1.0.0b260528`) if the release is prerelease-only. Reflect the user's framing.
 
-**Categorization heuristics (read commit subject + PR title/body):**
+**Categorization heuristics (read the Conventional Commits PR title + body; the `python:<target>` scope names the package, and `!` or the `breaking change` label marks a breaking change):**
 - **Added**: new public APIs, new packages, new samples, `feat(...)`, new re-exports from `agent_framework`, new capabilities surfaced from underlying SDKs
 - **Changed**: metadata/classifier corrections, dependency upgrades, test infra changes, signature adjustments on existing APIs, renames, doc updates, lifecycle transitions
 - **Fixed**: `fix(...)`, bug/crash/regression repairs, noise reduction (e.g. stop emitting spurious warnings), protocol-compliance fixes
-- **Removed**: deprecations/deletions (use `[BREAKING]` prefix if breaking)
+- **Removed**: deprecations/deletions
+- Mark every entry whose PR title has `!` (or the `breaking change` label) with `[BREAKING]`. The package stage, not `!`, decides the version bump: alpha, beta, and RC packages do not take a major bump.
 
 **Entry format:**
 - `- **agent-framework-<pkg>**: <subject, grammar-normalized> ([#NNNN](https://github.com/microsoft/agent-framework/pull/NNNN))`
@@ -459,7 +460,7 @@ git commit -m "<message>"   # succeeds
 
 ```bash
 git commit -m "$(cat <<'EOF'
-Bump Python package versions for <release-label> release
+chore(python:meta): bump package versions for <release-label>
 
 <One paragraph explaining:
  - which packages bumped and why (CHANGELOG-driven)

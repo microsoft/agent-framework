@@ -35,9 +35,9 @@ jobs:
             const labels = await planIssueLabels({ context });
             core.setOutput('labels', JSON.stringify(labels));
 
-  # Apply the planned labels, infer a missing type, and update the title.
+  # Apply the planned labels. Issue titles are plain descriptions; the issue type comes from the template.
   apply_labels:
-    name: "Issue: apply labels and type"
+    name: "Issue: apply labels"
     needs: plan_labels
     runs-on: ubuntu-latest
     permissions:
@@ -48,16 +48,12 @@ jobs:
       - name: Checkout scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: |
-            .github/scripts/issue_labels.js
-            .github/scripts/set_missing_issue_type.js
-            .github/scripts/title_prefix.js
+          sparse-checkout: .github/scripts/issue_labels.js
           fetch-depth: 1
           persist-credentials: false
 
       # Add triage before optional labels so an optional-label failure does not undo it.
       - name: Add labels
-        id: labels
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           LABELS: ${{ needs.plan_labels.outputs.labels }}
@@ -66,20 +62,3 @@ jobs:
             const { addIssueLabels } = require('./.github/scripts/issue_labels.js');
             await addIssueLabels({ github, context, labels: process.env.LABELS });
 
-      # Set a missing issue type from the title after labels are applied.
-      # GITHUB_TOKEN type updates do not trigger Issue Routing.
-      - name: Set missing issue type
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          script: |
-            const setMissingIssueType = require('./.github/scripts/set_missing_issue_type.js');
-            await setMissingIssueType({ github, context, core });
-
-      # GITHUB_TOKEN label events do not start label-title-prefix.yml.
-      - name: Add title prefixes
-        if: ${{ !cancelled() && steps.labels.outcome == 'success' }}
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          script: |
-            const { syncTitleFromLabels } = require('./.github/scripts/title_prefix.js');
-            await syncTitleFromLabels({ github, context, core });
