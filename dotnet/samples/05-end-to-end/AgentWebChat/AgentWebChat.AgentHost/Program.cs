@@ -49,16 +49,11 @@ builder.AddOpenAIResponses();
 // To enable multi-turn conversations, register a session store explicitly, e.g.:
 // agentBuilder.WithInMemorySessionStore();
 
-var pirateAgentBuilder = builder.AddAIAgent("pirate", (sp, name) =>
-{
-    return new ChatClientAgent(
-        name: name,
-        description: "An agent that speaks like a pirate.",
-        instructions: "You are a pirate. Speak like a pirate",
-        tools: [new CustomAITool(), new CustomFunctionTool()],
-        chatClient: sp.GetRequiredKeyedService<IChatClient>("chat-model"),
-        services: sp);
-});
+var pirateAgentBuilder = builder.AddChatClientAgent("pirate",
+    instructions: "You are a pirate. Speak like a pirate",
+    description: "An agent that speaks like a pirate.",
+    tools: [new CustomAITool(), new CustomFunctionTool()],
+    chatClientServiceKey: "chat-model");
 
 // Set both environment variables to replace development-only in-memory storage with Azure Blob Storage.
 string? blobConnectionString = Environment.GetEnvironmentVariable("AZURE_STORAGE_BLOB_CONNECTION_STRING");
