@@ -1641,13 +1641,12 @@ class TestListedMCPSkill:
         from mcp.types import ReadResourceRequestParams
 
         content = LISTED_SKILL_MD.replace("Body content", "Body xontent")
-        reads = 0
+        reads: list[str] = []
 
         async def read_resource(
             _ctx: ServerRequestContext[Any], params: ReadResourceRequestParams
         ) -> ReadResourceResult:
-            nonlocal reads
-            reads += 1
+            reads.append(str(params.uri))
             return ReadResourceResult(
                 contents=[TextResourceContents(uri=str(params.uri), text=content)],
                 ttl_ms=60_000,
@@ -1661,23 +1660,22 @@ class TestListedMCPSkill:
             content = LISTED_SKILL_MD
             skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
             assert await skill.get_content() == LISTED_SKILL_MD
-            assert reads == 2
+            assert len(reads) == 2
             # The refresh read replaced the cached response, so later reads are served from the cache.
             assert await skill.get_content() == LISTED_SKILL_MD
-            assert reads == 2
+            assert len(reads) == 2
 
     async def test_persistent_mismatch_with_sdk_cache_fails_after_one_refresh(self, descriptor: MCPListedSkill) -> None:
         from mcp.client.caching import CacheConfig
         from mcp.server import Server, ServerRequestContext
         from mcp.types import ReadResourceRequestParams
 
-        reads = 0
+        reads: list[str] = []
 
         async def read_resource(
             _ctx: ServerRequestContext[Any], params: ReadResourceRequestParams
         ) -> ReadResourceResult:
-            nonlocal reads
-            reads += 1
+            reads.append(str(params.uri))
             return ReadResourceResult(
                 contents=[
                     TextResourceContents(
@@ -1693,7 +1691,7 @@ class TestListedMCPSkill:
             skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
             with pytest.raises(ValueError, match="SHA-256"):
                 await skill.get_content()
-            assert reads == 2
+            assert len(reads) == 2
 
     async def test_sdk_private_cache_isolated_between_originating_clients(self, descriptor: MCPListedSkill) -> None:
         from mcp.client.caching import CacheConfig, InMemoryResponseCacheStore
