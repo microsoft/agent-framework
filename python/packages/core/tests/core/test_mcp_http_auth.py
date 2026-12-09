@@ -51,12 +51,25 @@ async def mcp_http_client_factory() -> AsyncIterator[MCPHTTPClientFactory]:
         headers: dict[str, str] = {}
         result: dict[str, Any] = {}
         if method == "server/discover" and protocol_version == "2026-07-28":
-            result = {"supportedVersions": [protocol_version], "capabilities": {"tools": {}, "prompts": {}}}
+            result = {
+                "supportedVersions": [protocol_version],
+                "capabilities": {
+                    "tools": {},
+                    "prompts": {},
+                    "resources": {},
+                    "extensions": {"io.modelcontextprotocol/skills": {}},
+                },
+            }
         elif method == "initialize":
             headers["mcp-session-id"] = f"session-{principal}"
             result = {
                 "protocolVersion": protocol_version or body["params"]["protocolVersion"],
-                "capabilities": {"tools": {}, "prompts": {}},
+                "capabilities": {
+                    "tools": {},
+                    "prompts": {},
+                    "resources": {},
+                    "extensions": {"io.modelcontextprotocol/skills": {}},
+                },
                 "serverInfo": {"name": "auth-test", "version": "1"},
             }
         elif method == "tools/list":
@@ -107,7 +120,10 @@ async def mcp_http_client_factory() -> AsyncIterator[MCPHTTPClientFactory]:
                 "description": principal,
                 "messages": [{"role": "user", "content": {"type": "text", "text": f"{principal}:{topic}"}}],
             }
-        if protocol_version == "2026-07-28" and method in ("tools/list", "prompts/list"):
+        elif method == "skills/list":
+            await asyncio.sleep(0)
+            result = {"skills": []}
+        if protocol_version == "2026-07-28" and method in ("tools/list", "prompts/list", "skills/list"):
             result.update(resultType="complete", cacheScope="private", ttlMs=0)
         if protocol_version == "2026-07-28" and method in ("tools/call", "prompts/get"):
             result["resultType"] = "complete"
@@ -627,6 +643,67 @@ async def test_direct_prompt_resolves_current_identity_instead_of_reusing_previo
         finally:
             principal.reset(token)
     assert _requests_for_method(requests, "prompts/get")[0].headers["Authorization"] == "token-b"
+    assert len(_requests_for_method(requests, "initialize")) == 2
+
+
+@pytest.mark.parametrize("bridge", ["tool", "secure_proxy"])
+async def test_skills_source_reads_resolve_current_identity(mcp_http_server: MCPHTTPServer, bridge: str) -> None:
+    from agent_framework import SkillsSourceContext
+    from agent_framework.security import SecureMCPToolProxy
+
+    client, requests, _ = mcp_http_server
+    principal = ContextVar("skills_principal", default="token-a")
+    tool = MCPStreamableHTTPTool(
+        name="skills",
+        url="https://mcp.example/mcp",
+        http_client=client,
+        load_prompts=False,
+        extensions=["skills"],
+        header_provider=lambda _: {"Authorization": principal.get()},
+    )
+    source = tool.skills_source() if bridge == "tool" else SecureMCPToolProxy(tool).skills_source()
+    async with tool:
+        token = principal.set("token-b")
+        try:
+            assert await source.get_skills(SkillsSourceContext(agent=Mock())) == []
+        finally:
+            principal.reset(token)
+        assert tool._header_operations == 0
+    listings = _requests_for_method(requests, "skills/list")
+    assert [request.headers["Authorization"] for request in listings] == ["token-b"]
+    assert listings[0].headers["mcp-session-id"] == "session-token-b"
+    assert len(_requests_for_method(requests, "initialize")) == 2
+
+
+async def test_skills_source_read_blocks_reconnect_until_complete(
+    mcp_http_client_factory: MCPHTTPClientFactory,
+) -> None:
+    from agent_framework import SkillsSourceContext
+
+    create_client, requests, _ = mcp_http_client_factory
+    barrier = MCPHTTPBarrier("skills/list")
+    tool = MCPStreamableHTTPTool(
+        name="skills",
+        url="https://mcp.example/mcp",
+        http_client=create_client(before_request=barrier.before_request),
+        load_prompts=False,
+        extensions=["skills"],
+        header_provider=lambda _: {"Authorization": "token-a"},
+    )
+    async with tool, asyncio.timeout(5):
+        read = asyncio.create_task(tool.skills_source().get_skills(SkillsSourceContext(agent=Mock())))
+        reconnect: asyncio.Task[None] | None = None
+        try:
+            await barrier.next_request()
+            reconnect = asyncio.create_task(tool.connect(reset=True))
+            await asyncio.sleep(0.05)
+            assert not reconnect.done()
+            assert len(_requests_for_method(requests, "initialize")) == 1
+        finally:
+            barrier.release.set()
+            assert await read == []
+            if reconnect is not None:
+                await reconnect
     assert len(_requests_for_method(requests, "initialize")) == 2
 
 
@@ -1811,7 +1888,7 @@ async def test_discovery_failure_retry_starts_a_fresh_session(
             headers["mcp-session-id"] = f"session-{initialize_count}"
             result = {
                 "protocolVersion": body["params"]["protocolVersion"],
-                "capabilities": {"tools": {}, "prompts": {}},
+                "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
                 "serverInfo": {"name": "discovery-test", "version": "1"},
             }
         elif method == "tools/list":
