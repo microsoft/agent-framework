@@ -81,6 +81,25 @@ public sealed class ProjectDecisionsClientExtensionsTests
         Assert.Equal(customEndpoint, result.Endpoint);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("/api/projects/test/openai/v1")]
+    public void GetProjectDecisionsClient_WithNullOrRelativeEndpoint_PassesOriginalClientThroughUntouched(string? endpointText)
+    {
+        // Arrange
+        Uri? nonAbsoluteEndpoint = endpointText is null ? null : new Uri(endpointText, UriKind.Relative);
+        DecisionsClient stubDecisionsClient = new StubEndpointDecisionsClient(
+            ClientPipeline.Create(),
+            nonAbsoluteEndpoint);
+        ProjectOpenAIClient projectOpenAIClient = new StubProjectOpenAIClient(stubDecisionsClient);
+
+        // Act
+        DecisionsClient result = projectOpenAIClient.GetProjectDecisionsClient();
+
+        // Assert
+        Assert.Same(stubDecisionsClient, result);
+    }
+
     [Fact]
     public async Task GetProjectDecisionsClient_AsIDecisionClient_PostsToResourceDecisionsRoutePreservingPipelineAndAuthAsync()
     {
@@ -133,6 +152,12 @@ public sealed class ProjectDecisionsClientExtensionsTests
     private sealed class StubProjectOpenAIClient(DecisionsClient decisionsClient) : ProjectOpenAIClient
     {
         public override DecisionsClient GetDecisionsClient() => decisionsClient;
+    }
+
+    private sealed class StubEndpointDecisionsClient(ClientPipeline pipeline, Uri? endpoint)
+        : DecisionsClient(pipeline, new DecisionsClientOptions())
+    {
+        public override Uri Endpoint => endpoint!;
     }
 
     private sealed class CapturingHttpHandler(string responseJson) : HttpMessageHandler
