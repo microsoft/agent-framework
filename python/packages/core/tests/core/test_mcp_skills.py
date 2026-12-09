@@ -1180,7 +1180,7 @@ class TestListedMCPSkill:
         client.server_capabilities = SimpleNamespace(extensions={EXTENSION_ID: {"directoryRead": True}})
 
         async def slow_read_directory(_uri: str) -> list[Resource]:
-            await asyncio.sleep(0.02)
+            await asyncio.Event().wait()
             return []
 
         client.extension.return_value = SimpleNamespace(read_directory=AsyncMock(side_effect=slow_read_directory))
@@ -1188,7 +1188,7 @@ class TestListedMCPSkill:
             descriptor,
             server_name="origin",
             client=client,
-            directory_read_timeout=0.001,
+            directory_read_timeout=1,
         )
         with pytest.raises(TimeoutError, match="directory listing exceeded"):
             await skill.list_directory()
