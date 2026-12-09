@@ -1118,6 +1118,33 @@ class TestListedMCPSkill:
 
         assert skill._directory_resource_uris == {"skill://unit-converter/first.txt"}
 
+    async def test_directory_listing_trailing_slash_returns_readable_paths(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        from types import SimpleNamespace
+
+        from mcp.shared.skills import EXTENSION_ID
+
+        descriptor.resources = "dynamic"
+        client.server_capabilities = SimpleNamespace(extensions={EXTENSION_ID: {"directoryRead": True}})
+        read_directory = AsyncMock(
+            return_value=[
+                Resource(
+                    uri="skill://unit-converter/templates/basic.md",
+                    name="basic.md",
+                    mime_type="text/markdown",
+                )
+            ]
+        )
+        client.extension.return_value = SimpleNamespace(read_directory=read_directory)
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+
+        listing = json.loads(await skill.list_directory("templates/"))
+
+        read_directory.assert_awaited_once_with("skill://unit-converter/templates")
+        assert listing["directory"] == "templates"
+        assert listing["entries"] == [{"path": "templates/basic.md", "type": "file"}]
+
     async def test_directory_listing_enforces_entry_and_declared_size_limits(
         self, descriptor: MCPListedSkill, client: AsyncMock
     ) -> None:
@@ -1134,8 +1161,10 @@ class TestListedMCPSkill:
                     name=f"file-{index}.txt",
                     mime_type="text/plain",
                 )
-                for index in range(3)
+                for index in range(2)
             ]
+            # The count limit must reject before any per-entry URI validation.
+            + [Resource(uri="skill://other-skill/escape.txt", name="escape.txt", mime_type="text/plain")]
         )
         client.extension.return_value = SimpleNamespace(read_directory=oversized_entries)
         count_limited = _ListedMCPSkill(

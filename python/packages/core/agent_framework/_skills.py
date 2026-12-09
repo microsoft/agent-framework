@@ -5416,7 +5416,7 @@ class _ListedMCPSkill(MCPSkill):
             validated_directory = self._validate_resource_name(directory_path)
             if validated_directory is None or re.search(r"[?#]", validated_directory):
                 raise ValueError("MCP skill directory path contains unsafe path components.")
-            relative_directory = validated_directory
+            relative_directory = validated_directory.rstrip("/")
             try:
                 directory_path_size = len(relative_directory.encode("utf-8"))
             except UnicodeEncodeError as ex:
@@ -5465,7 +5465,11 @@ class _ListedMCPSkill(MCPSkill):
         if parent_decoded != root_decoded and not parent_decoded.startswith(f"{root_decoded}/"):
             raise ValueError("MCP skill directory URI is outside the decoded skill root.")
 
+        if len(resources) > self._max_skill_resources:
+            raise ValueError(f"MCP skill directory listing exceeds max_skill_resources={self._max_skill_resources}.")
+
         literal_prefix = f"{parent_path}/" if parent_path else "/"
+        root_prefix = f"{skill_root_path}/" if skill_root_path else "/"
         decoded_prefix = f"{parent_decoded}/" if parent_decoded else "/"
         entries: list[dict[str, str | int]] = []
         seen_uris: set[str] = set()
@@ -5512,7 +5516,7 @@ class _ListedMCPSkill(MCPSkill):
             if self._is_instructions_resource(resource.uri):
                 continue
             entry: dict[str, str | int] = {
-                "path": relative_path if not relative_directory else f"{relative_directory}/{relative_path}",
+                "path": child.path[len(root_prefix) :],
                 "type": "directory" if resource.mime_type == "inode/directory" else "file",
             }
             if resource.mime_type != "inode/directory" and resource.size is not None:
@@ -5520,10 +5524,7 @@ class _ListedMCPSkill(MCPSkill):
             entries.append(entry)
 
         directory_uris = self._directory_resource_uris | seen_uris
-        if (
-            len(resources) > self._max_skill_resources
-            or len(self._accounted_uris | directory_uris) > self._max_skill_resources
-        ):
+        if len(self._accounted_uris | directory_uris) > self._max_skill_resources:
             raise ValueError(f"MCP skill directory listing exceeds max_skill_resources={self._max_skill_resources}.")
         sizes = self._resource_sizes.copy()
         for resource_uri, size in directory_sizes.items():
