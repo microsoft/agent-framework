@@ -19,7 +19,6 @@ import httpx2 as httpx
 import pytest
 from agent_framework import (
     Agent,
-    CachingSkillsSource,
     FunctionInvocationContext,
     MCPSkillsExtension,
     MCPSkillsSource,
@@ -1067,7 +1066,7 @@ async def test_cancelled_extension_discovery_releases_identity_admission() -> No
         await toolbox.close()
 
 
-async def test_extension_refresh_uses_listing_identity() -> None:
+async def test_extension_refresh_read_uses_listing_identity() -> None:
     server = _ToolboxLoopbackServer(skills_extension=True)
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
@@ -1078,21 +1077,18 @@ async def test_extension_refresh_uses_listing_identity() -> None:
     await _attach_loopback_transport(toolbox, server)
     try:
         await _run_with_request_context("CALL-A", toolbox.connect)
-        source = CachingSkillsSource(toolbox.skills_source())
-        skills = await _run_with_request_context("CALL-A", lambda: source.get_skills(_source_context()))
+        skills = await _run_with_request_context(
+            "CALL-A", lambda: toolbox.skills_source().get_skills(_source_context())
+        )
         server.bad_skill_reads = 1
+        assert "Body" in await _run_with_request_context("CALL-A", skills[0].get_content)
+        server.bad_skill_reads = 2
         with pytest.raises(ValueError, match="differs from its advertisement"):
             await _run_with_request_context("CALL-A", skills[0].get_content)
-        refreshed = await _run_with_request_context("CALL-A", lambda: source.get_skills(_source_context()))
-        assert refreshed[0] is not skills[0]
-        assert "Body" in await _run_with_request_context("CALL-A", refreshed[0].get_content)
-        assert [r.headers["x-agent-foundry-call-id"] for r in server.requests_for("skills/get")] == ["CALL-A"]
-        assert [r.headers["x-agent-foundry-call-id"] for r in server.requests_for("resources/read")] == [
-            "CALL-A",
-            "CALL-A",
-        ]
+        assert not server.requests_for("skills/get")
+        assert [r.headers["x-agent-foundry-call-id"] for r in server.requests_for("resources/read")] == ["CALL-A"] * 4
         with pytest.raises(RuntimeError):
-            await _run_with_request_context("CALL-B", refreshed[0].get_content)
+            await _run_with_request_context("CALL-B", skills[0].get_content)
     finally:
         await toolbox.close()
 

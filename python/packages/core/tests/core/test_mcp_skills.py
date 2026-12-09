@@ -2030,8 +2030,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
     async def test_operation_scope_reconciles_connection_before_discovery_and_reads(self) -> None:
         from mcp.client.extensions.skills import Skills
 
-        old_server, _ = self._server(advertise=False)
-        new_server, reads = self._server()
+        old_server, _ = make_skills_server(self._RESOURCES, advertise=False)
+        new_server, reads = make_skills_server(self._RESOURCES)
         async with Client(old_server) as old_client, Client(new_server, extensions=[Skills()]) as new_client:
             current = [old_client]
             scopes: list[str] = []
@@ -2050,7 +2050,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
             skill = skills[0]
             assert isinstance(skill, _ListedMCPSkill)
             assert skill.server_name == "catalog"
-            assert await skill.get_content() == SAMPLE_SKILL_MD
+            assert await skill.get_content() == make_skill_md()
             resource = await skill.get_resource("references/checklist.md")
             assert resource is not None
             assert await resource.read() == "Checklist"
