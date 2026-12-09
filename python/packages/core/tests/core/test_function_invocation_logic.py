@@ -11870,6 +11870,372 @@ async def test_oauth_mixed_pause_retains_partial_input_and_budget(
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize(
+    ("pending_kind", "with_session"),
+    [("host", False), ("computer", False), ("computer", True)],
+    ids=["host-no-session", "computer-no-session", "computer-session"],
+)
+async def test_oauth_consent_is_not_settled_beside_pending_host_or_computer_call(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+    pending_kind: str,
+    with_session: bool,
+) -> None:
+    """A Host-owned or computer call in the same model turn keeps the batch out of consent reconciliation."""
+    from agent_framework._tools import _PENDING_MIXED_PAUSE_BATCH_KEY
+    from agent_framework.exceptions import UserInputRequiredException
+
+    executions: list[str] = []
+    requests: list[dict[str, Any]] = []
+
+    @chat_middleware
+    async def record_requests(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        requests.append({"options": dict(context.options or {}), "messages": copy.deepcopy(context.messages)})
+        await call_next()
+
+    @tool
+    async def completed_tool() -> str:
+        executions.append("completed")
+        return "preserved-result"
+
+    @tool
+    async def consent_tool() -> str:
+        executions.append("consent")
+        raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
+
+    host_tool = FunctionTool(name="host_tool", func=None, description="Handled by the caller")
+    pending_call = (
+        Content.from_function_call("pending", "host_tool", arguments={}, id="occurrence-pending")
+        if pending_kind == "host"
+        else Content.from_computer_tool_call(id="computer-item", call_id="pending", actions=[{"type": "screenshot"}])
+    )
+    calls = [
+        pending_call,
+        Content.from_function_call("completed", "completed_tool", arguments={}, id="occurrence-completed"),
+        Content.from_function_call("consent", "consent_tool", arguments={}, id="occurrence-consent"),
+    ]
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=calls, conversation_id="service-calls")],
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=calls)], conversation_id="service-calls"),
+        ]
+    options: ChatOptions = {"tools": [host_tool, completed_tool, consent_tool]}
+    session = AgentSession() if with_session else None
+    client_kwargs: dict[str, Any] = {"session": session} if session is not None else {}
+    updates: list[ChatResponseUpdate] = []
+    if streaming:
+        stream = chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])],
+            stream=True,
+            options=options,
+            client_kwargs=client_kwargs,
+        )
+        updates = [update async for update in stream]
+        response = await stream.get_final_response()
+    else:
+        response = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])], options=options, client_kwargs=client_kwargs
+        )
+
+    assert len(requests) == 1
+    assert executions == ["completed", "consent"]
+    contents = [content for message in response.messages for content in message.contents]
+    assert [
+        content.call_id
+        for content in contents
+        if content.type in ("function_call", "computer_tool_call") and content.user_input_request
+    ] == ["pending"]
+    results = [content for content in contents if content.type == "function_result"]
+    assert [(result.call_id, result.id) for result in results] == [
+        ("completed", "occurrence-completed"),
+        ("consent", "occurrence-consent"),
+    ]
+    assert results[0].result == "preserved-result"
+    assert "OAuth consent is required" in results[1].result
+    assert [content.consent_link for content in contents if content.type == "oauth_consent_request"] == [
+        "https://consent.example.com/authorize"
+    ]
+    assert response.conversation_id == "service-calls"
+    if streaming:
+        streamed = [content for update in updates for content in update.contents]
+        assert [content.call_id for content in streamed if content.type == "function_result"] == [
+            "completed",
+            "consent",
+        ]
+        assert sum(content.type == "oauth_consent_request" for content in streamed) == 1
+        assert {update.conversation_id for update in updates if update.conversation_id is not None} == {"service-calls"}
+    if session is not None:
+        assert session.service_session_id == "service-calls"
+        assert _PENDING_MIXED_PAUSE_BATCH_KEY not in (session.state.get("tool_approval") or {})
+
+    # The returned response is the pending transcript: the caller submits its results with the pending result.
+    options["conversation_id"] = "service-calls"
+    pending_result = (
+        Content.from_function_result("pending", result="host-result")
+        if pending_kind == "host"
+        else Content.from_computer_tool_result(call_id="pending", screenshot=Content.from_data(b"png", "image/png"))
+    )
+    resume = Message("tool", contents=[pending_result, *results])
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])],
+        ]
+        final = await chat_client_base.get_response(
+            [resume], stream=True, options=options, client_kwargs=client_kwargs
+        ).get_final_response()
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=["done"])]),
+        ]
+        final = await chat_client_base.get_response([resume], options=options, client_kwargs=client_kwargs)
+    assert final.messages[-1].text == "done"
+    assert len(requests) == 2
+    assert requests[1]["options"].get("tool_choice") != "none"
+    submitted = [
+        content
+        for message in requests[1]["messages"]
+        for content in message.contents
+        if content.type in ("function_result", "computer_tool_result")
+    ]
+    assert [(content.type, content.call_id) for content in submitted] == [
+        ("function_result" if pending_kind == "host" else "computer_tool_result", "pending"),
+        ("function_result", "completed"),
+        ("function_result", "consent"),
+    ]
+    assert executions == ["completed", "consent"]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+async def test_oauth_consent_settles_beside_service_issued_approval_request(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+) -> None:
+    """A service-issued approval request keeps its provider protocol and does not hold back reconciliation."""
+    from agent_framework.exceptions import UserInputRequiredException
+
+    requests: list[dict[str, Any]] = []
+
+    @chat_middleware
+    async def record_requests(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        requests.append({"options": dict(context.options or {}), "messages": copy.deepcopy(context.messages)})
+        await call_next()
+        if len(requests) == 2:
+            context.result = settlement
+
+    @tool
+    async def completed_tool() -> str:
+        return "preserved-result"
+
+    @tool
+    async def consent_tool() -> str:
+        raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
+
+    calls = [
+        Content.from_function_approval_request(
+            id="service-approval",
+            function_call=Content.from_function_call("service-approval", "hosted_search", arguments={}, hosted=True),
+        ),
+        Content.from_function_call("completed", "completed_tool", arguments={}),
+        Content.from_function_call("consent", "consent_tool", arguments={}),
+    ]
+    settlement = ChatResponse(
+        messages=[Message("assistant", contents=["hidden settlement reply"])],
+        response_id="resp_settled",
+        conversation_id="resp_settled",
+    )
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=calls, conversation_id="resp_calls")],
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=calls)], conversation_id="resp_calls"),
+        ]
+    options: ChatOptions = {"tools": [completed_tool, consent_tool]}
+    session = AgentSession()
+    if streaming:
+        response = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])],
+            stream=True,
+            options=options,
+            client_kwargs={"session": session},
+        ).get_final_response()
+    else:
+        response = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])], options=options, client_kwargs={"session": session}
+        )
+
+    assert len(requests) == 2
+    assert requests[1]["options"]["tool_choice"] == "none"
+    submitted = [content for message in requests[1]["messages"] for content in message.contents]
+    assert [(content.type, content.call_id) for content in submitted] == [
+        ("function_result", "completed"),
+        ("function_result", "consent"),
+    ]
+    contents = [content for message in response.messages for content in message.contents]
+    assert [content.id for content in contents if content.type == "function_approval_request"] == ["service-approval"]
+    assert sum(content.type == "oauth_consent_request" for content in contents) == 1
+    assert response.conversation_id == session.service_session_id == "resp_settled"
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+async def test_oauth_consent_with_host_call_and_session_settles_complete_batch_after_host_result(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+) -> None:
+    """A caller session defers the consent tool until the Host result arrives, then one complete batch settles."""
+    from agent_framework.exceptions import UserInputRequiredException
+
+    executions = 0
+    requests: list[dict[str, Any]] = []
+
+    @chat_middleware
+    async def record_requests(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        requests.append({"options": dict(context.options or {}), "messages": copy.deepcopy(context.messages)})
+        await call_next()
+        if len(requests) == 2:
+            context.result = settlement
+
+    @tool
+    async def consent_tool() -> str:
+        nonlocal executions
+        executions += 1
+        raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
+
+    host_tool = FunctionTool(name="host_tool", func=None, description="Handled by the caller")
+    calls = [
+        Content.from_function_call("host", "host_tool", arguments={}, id="occurrence-host"),
+        Content.from_function_call("consent", "consent_tool", arguments={}, id="occurrence-consent"),
+    ]
+    settlement = ChatResponse(
+        messages=[Message("assistant", contents=["hidden settlement reply"])],
+        response_id="resp_settled",
+        conversation_id="resp_settled",
+    )
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=calls, conversation_id="resp_calls")],
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=calls)], conversation_id="resp_calls"),
+        ]
+    options: ChatOptions = {"tools": [host_tool, consent_tool]}
+    session = AgentSession()
+    if streaming:
+        first = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])],
+            stream=True,
+            options=options,
+            client_kwargs={"session": session},
+        ).get_final_response()
+    else:
+        first = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])], options=options, client_kwargs={"session": session}
+        )
+
+    assert len(requests) == 1
+    assert executions == 0
+    first_contents = [content for message in first.messages for content in message.contents]
+    assert [
+        content.call_id for content in first_contents if content.type == "function_call" and content.user_input_request
+    ] == ["host"]
+    assert not any(content.type in ("function_result", "oauth_consent_request") for content in first_contents)
+
+    session = AgentSession.from_dict(session.to_dict())
+    options["conversation_id"] = "resp_calls"
+    host_result = Message("tool", contents=[Content.from_function_result("host", result="host-result")])
+    updates: list[ChatResponseUpdate] = []
+    if streaming:
+        stream = chat_client_base.get_response(
+            [host_result], stream=True, options=options, client_kwargs={"session": session}
+        )
+        updates = [update async for update in stream]
+        second = await stream.get_final_response()
+    else:
+        second = await chat_client_base.get_response([host_result], options=options, client_kwargs={"session": session})
+
+    assert executions == 1
+    assert len(requests) == 2
+    assert requests[1]["options"]["conversation_id"] == "resp_calls"
+    assert requests[1]["options"]["tool_choice"] == "none"
+    submitted = [content for message in requests[1]["messages"] for content in message.contents]
+    assert [(content.type, content.call_id) for content in submitted] == [
+        ("function_result", "host"),
+        ("function_result", "consent"),
+    ]
+    assert submitted[0].result == "host-result"
+    assert [
+        content.consent_link
+        for message in second.messages
+        for content in message.contents
+        if content.type == "oauth_consent_request"
+    ] == ["https://consent.example.com/authorize"]
+    if streaming:
+        assert any(content.type == "oauth_consent_request" for update in updates for content in update.contents)
+    assert second.conversation_id == session.service_session_id == "resp_settled"
+    assert "hidden settlement reply" not in second.text
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize("with_context_provider", [False, True], ids=["no-provider", "context-provider"])
+async def test_agent_run_without_session_returns_oauth_consent_beside_host_call(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+    with_context_provider: bool,
+) -> None:
+    """Agent.run without a caller session pauses once, also when Agent creates its own session for providers."""
+    from agent_framework import ContextProvider
+    from agent_framework.exceptions import UserInputRequiredException
+
+    @tool
+    async def consent_tool() -> str:
+        raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
+
+    host_tool = FunctionTool(name="host_tool", func=None, description="Handled by the caller")
+    calls = [
+        Content.from_function_call("host", "host_tool", arguments={}, id="occurrence-host"),
+        Content.from_function_call("consent", "consent_tool", arguments={}, id="occurrence-consent"),
+    ]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=calls, conversation_id="service-calls")],
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=calls)], conversation_id="service-calls"),
+        ]
+    agent = Agent(
+        client=chat_client_base,
+        tools=[host_tool, consent_tool],
+        context_providers=[ContextProvider(source_id="test-provider")] if with_context_provider else None,
+    )
+    if streaming:
+        stream = agent.run("Run the tools.", stream=True)
+        async for _ in stream:
+            pass
+        response = await stream.get_final_response()
+    else:
+        response = await agent.run("Run the tools.")
+
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    contents = [content for message in response.messages for content in message.contents]
+    assert [
+        content.call_id for content in contents if content.type == "function_call" and content.user_input_request
+    ] == ["host"]
+    assert [content.call_id for content in contents if content.type == "function_result"] == ["consent"]
+    assert [content.consent_link for content in contents if content.type == "oauth_consent_request"] == [
+        "https://consent.example.com/authorize"
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
 @pytest.mark.parametrize("approval_resume", [False, True], ids=["ordinary", "approved-replay"])
 async def test_oauth_consent_reconciles_real_results_and_advances_service_history(
     chat_client_base: SupportsChatGetResponse,
@@ -12159,16 +12525,15 @@ async def test_provider_oauth_consent_is_not_locally_settled(
     assert [content.type for message in response.messages for content in message.contents] == ["oauth_consent_request"]
 
 
-@pytest.mark.parametrize("duplicate_result", [False, True])
 async def test_oauth_consent_supplied_terminal_result_stays_single_and_immutable(
-    chat_client_base: SupportsChatGetResponse, duplicate_result: bool
+    chat_client_base: SupportsChatGetResponse,
 ) -> None:
     from agent_framework.exceptions import UserInputRequiredException
 
-    contents = [Content.from_function_result("unbound", result="custom consent result", id="caller-result")]
-    if duplicate_result:
-        contents.append(Content.from_function_result("other", result="duplicate"))
-    contents.append(Content.from_oauth_consent_request("https://consent.example.com/authorize"))
+    contents = [
+        Content.from_function_result("unbound", result="custom consent result", id="caller-result"),
+        Content.from_oauth_consent_request("https://consent.example.com/authorize"),
+    ]
     original = [content.to_dict() for content in contents]
 
     @tool(approval_mode="never_require")
@@ -12185,26 +12550,112 @@ async def test_oauth_consent_supplied_terminal_result_stays_single_and_immutable
             ]
         )
     ]
-    if duplicate_result:
-        with pytest.raises(ValueError, match="at most one terminal function result") as failure:
-            await chat_client_base.get_response(
-                [Message("user", contents=["run"])], options={"tools": [request_consent]}
-            )
-        assert isinstance(failure.value.__cause__, UserInputRequiredException)
+    response = await chat_client_base.get_response(
+        [Message("user", contents=["run"])], options={"tools": [request_consent]}
+    )
+    results = [
+        content for message in response.messages for content in message.contents if content.type == "function_result"
+    ]
+    assert [(result.call_id, result.id, result.result) for result in results] == [
+        ("bound", "occurrence", "custom consent result")
+    ]
+    assert [content.to_dict() for content in contents] == original
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize("approval_resume", [False, True], ids=["ordinary", "approved-replay"])
+async def test_oauth_consent_with_multiple_terminal_results_is_a_tool_failure(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+    approval_resume: bool,
+) -> None:
+    """A consent interruption with more than one terminal result fails its own call and nothing else."""
+    from agent_framework.exceptions import UserInputRequiredException
+
+    requests: list[dict[str, Any]] = []
+    supplied = [
+        Content.from_function_result("unbound", result="first"),
+        Content.from_function_result("unbound", result="second"),
+        Content.from_oauth_consent_request("https://consent.example.com/authorize"),
+    ]
+    original = [content.to_dict() for content in supplied]
+
+    @chat_middleware
+    async def record_requests(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        requests.append({"options": dict(context.options or {}), "messages": copy.deepcopy(context.messages)})
+        await call_next()
+
+    @tool(approval_mode="always_require" if approval_resume else "never_require")
+    async def completed_tool() -> str:
+        return "preserved-result"
+
+    @tool(approval_mode="always_require" if approval_resume else "never_require")
+    async def malformed_tool() -> str:
+        raise UserInputRequiredException(supplied)
+
+    calls = [
+        Content.from_function_call("completed", "completed_tool", arguments={}),
+        Content.from_function_call("malformed", "malformed_tool", arguments={}),
+    ]
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=calls, conversation_id="service-calls")],
+            [
+                ChatResponseUpdate(
+                    role="assistant", contents=[Content.from_text("done")], conversation_id="service-done"
+                )
+            ],
+        ]
     else:
-        response = await chat_client_base.get_response(
-            [Message("user", contents=["run"])], options={"tools": [request_consent]}
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=calls)], conversation_id="service-calls"),
+            ChatResponse(messages=[Message("assistant", contents=["done"])], conversation_id="service-done"),
+        ]
+    options: ChatOptions = {"tools": [completed_tool, malformed_tool]}
+    session = AgentSession()
+    updates: list[ChatResponseUpdate] = []
+
+    async def run(messages: list[Message]) -> ChatResponse:
+        if not streaming:
+            return await chat_client_base.get_response(messages, options=options, client_kwargs={"session": session})
+        stream = chat_client_base.get_response(
+            messages, stream=True, options=options, client_kwargs={"session": session}
         )
-        results = [
-            content
+        updates.extend([update async for update in stream])
+        return await stream.get_final_response()
+
+    response = await run([Message("user", contents=["Run the tools."])])
+    if approval_resume:
+        decisions = [
+            content.to_function_approval_response(approved=True)
             for message in response.messages
             for content in message.contents
-            if content.type == "function_result"
+            if content.type == "function_approval_request"
         ]
-        assert [(result.call_id, result.id, result.result) for result in results] == [
-            ("bound", "occurrence", "custom consent result")
-        ]
-    assert [content.to_dict() for content in contents] == original
+        assert len(decisions) == 2
+        assert len(requests) == 1
+        options["conversation_id"] = "service-calls"
+        response = await run([Message("user", contents=decisions)])
+
+    assert response.messages[-1].text == "done"
+    assert len(requests) == 2
+    assert requests[1]["options"].get("tool_choice") != "none"
+    submitted = [
+        content
+        for message in requests[1]["messages"]
+        for content in message.contents
+        if content.type == "function_result"
+    ]
+    assert [(content.call_id, content.result) for content in submitted] == [
+        ("completed", "preserved-result"),
+        ("malformed", "Error: Function failed."),
+    ]
+    assert submitted[1].exception == "An OAuth consent interruption must contain at most one terminal function result."
+    returned = [content for message in response.messages for content in message.contents]
+    streamed = [content for update in updates for content in update.contents]
+    assert not any(content.type == "oauth_consent_request" for content in (*returned, *streamed))
+    assert [content.to_dict() for content in supplied] == original
 
 
 async def test_user_input_request_propagates_through_as_tool(chat_client_base: SupportsChatGetResponse):
