@@ -5475,6 +5475,11 @@ class _ListedMCPSkill(MCPSkill):
         seen_uris: set[str] = set()
         directory_sizes = self._directory_resource_sizes.copy()
         for resource in resources:
+            # Reject oversized URIs before parsing or percent-decoding server-controlled strings.
+            if len(resource.uri) > _MAX_MCP_SKILL_DIRECTORY_LISTING_BYTES:
+                raise ValueError(
+                    f"MCP skill directory listing metadata exceeds {_MAX_MCP_SKILL_DIRECTORY_LISTING_BYTES} bytes."
+                )
             if _RESOURCE_CONTROL_CHARS.search(resource.uri):
                 raise ValueError("MCP directory listing contains an invalid child URI.")
             try:

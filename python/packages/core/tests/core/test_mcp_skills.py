@@ -1040,8 +1040,14 @@ class TestListedMCPSkill:
         )
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
 
-        with pytest.raises(ValueError, match="metadata exceeds"):
+        import agent_framework._skills as skills_module
+
+        with (
+            patch.object(skills_module, "_fully_unquote", wraps=skills_module._fully_unquote) as unquote,
+            pytest.raises(ValueError, match="metadata exceeds"),
+        ):
             await skill.list_directory()
+        assert all("x" * 1024 not in unquote_call.args[0] for unquote_call in unquote.call_args_list)
 
     async def test_directory_listing_enforces_cumulative_limits(
         self, descriptor: MCPListedSkill, client: AsyncMock
