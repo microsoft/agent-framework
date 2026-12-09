@@ -85,7 +85,7 @@ factory and a lifetime instead:
 ```csharp
 builder.AddFoundryResponses(
     sp => new MyAgent(sp.GetRequiredService<MyDbContext>()),
-    ServiceLifetime.Scoped);
+    lifetime: ServiceLifetime.Scoped);
 ```
 
 The agent is never registered in dependency injection, but the factory receives a service provider to
@@ -105,7 +105,7 @@ agent. The factory must return the unwrapped agent:
 ```csharp
 builder.AddFoundryResponses(
     _ => workflow.AsAIAgent(name: "triage"),
-    ServiceLifetime.Scoped);
+    lifetime: ServiceLifetime.Scoped);
 ```
 
 Return an unwrapped scoped or transient agent to let hosting own both lifetimes. If the factory supplies

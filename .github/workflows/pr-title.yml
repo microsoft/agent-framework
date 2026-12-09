@@ -1,0 +1,77 @@
+# Check that the PR title follows the Conventional Commits convention in CONTRIBUTING.md.
+#
+# The squash commit on main uses the PR title, so the title is what release notes and
+# future release tooling read. This workflow only reads; label-pr.yml adds labels from the title.
+#
+# The title and labels are always read from the API, so reruns check the current title. On
+# merge_group, every PR in the group is checked again, so a title edited after the PR was queued
+# is still checked before it becomes the squash commit. When the API cannot list all changed
+# files (more than 3,000), the scope is not compared with the files and a warning is shown.
+#
+# Scripts are loaded from the base branch. Package manifests are read from both the base branch
+# and the PR, so new and renamed packages are valid scopes. Until the scripts exist on the base
+# branch, the PR's own copy is used.
+
+name: PR title
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+  merge_group:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    # This name is in IGNORED_NAMES in merge-gatekeeper.yml. Add it to the branch ruleset to enforce it.
+    name: Conventional PR title
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout base scripts and package manifests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_sha }}
+          path: base
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/
+            /python/packages/*/pyproject.toml
+            /dotnet/src/*/*.csproj
+
+      - name: Checkout PR package manifests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: head
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/
+            /python/packages/*/pyproject.toml
+            /dotnet/src/*/*.csproj
+
+      - name: Check PR title
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const workspace = process.env.GITHUB_WORKSPACE;
+            const roots = ['base', 'head'].map((name) => path.join(workspace, name));
+            const baseScript = path.join(roots[0], '.github/scripts/pr_title.js');
+            const headScript = path.join(roots[1], '.github/scripts/pr_title.js');
+            const script = [baseScript, headScript].find((candidate) => fs.existsSync(candidate));
+            if (!script) {
+              core.notice('No PR title check exists on this branch yet; skipping.');
+              return;
+            }
+            const { checkPullRequestTitle } = require(script);
+            await checkPullRequestTitle({ github, context, core, roots });

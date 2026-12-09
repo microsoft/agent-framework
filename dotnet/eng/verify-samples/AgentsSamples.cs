@@ -924,6 +924,14 @@ internal static class AgentsSamples
 
         new SampleDefinition
         {
+            Name = "Agent_With_FoundryLocal",
+            ProjectPath = "samples/02-agents/AgentProviders/foundry-local/Agent_With_FoundryLocal",
+            OptionalEnvironmentVariables = ["FOUNDRY_LOCAL_MODEL"],
+            SkipReason = "Requires local Foundry Local runtime and model download.",
+        },
+
+        new SampleDefinition
+        {
             Name = "Agent_With_ONNX",
             ProjectPath = "samples/02-agents/AgentProviders/onnx/Agent_With_ONNX",
             RequiredEnvironmentVariables = ["ONNX_MODEL_PATH"],
