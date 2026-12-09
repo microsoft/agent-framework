@@ -1,22 +1,24 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System.Globalization;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
-namespace Harness_Step06_Freehand.Scenarios;
+namespace Harness_Step06_Freehand;
 
 /// <summary>
-/// Native C# (.NET 11) port of PR #10631's synthetic buggy expense ledger scenario.
+/// Generates the synthetic buggy C# (.NET 11) expense ledger project used by the Freehand sample.
 /// </summary>
 /// <remarks>
 /// DISCLAIMER: All generated code, transactions, exchange rates, and budgets are fictional and synthetic
-/// sample content for demonstration and benchmarking only.
+/// sample content for demonstration only. They are not real financial records or accounting guidance.
 /// </remarks>
-internal sealed class LedgerRepairScenario : IBenchmarkScenario
+internal static class LedgerScenario
 {
     private const int TransactionCount = 150_000;
+    private static readonly Encoding s_utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+    private static readonly JsonSerializerOptions s_jsonIndented = new() { WriteIndented = true, NewLine = "\n" };
+
     private static readonly string[] s_categories = ["groceries", "travel", "software", "rent", "dining", "utilities"];
     private static readonly Dictionary<string, string> s_aliases = new(StringComparer.Ordinal)
     {
@@ -34,17 +36,11 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
         ["CHF"] = 1.05m,
     };
 
-    private static readonly JsonSerializerOptions s_jsonIndented = new() { WriteIndented = true, NewLine = "\n" };
-
-    public string Id => "ledger-repair";
-
-    public string Title => "Expense Ledger Repair (150K-row CSV, 12 bugs, noisy logs)";
-
-    public double BudgetUsd => 2.00;
-
-    public int ContextLimitTokens => 32_000;
-
-    public string CreateWorkspace(string workspace)
+    /// <summary>
+    /// Writes the synthetic buggy .NET 11 ledger project and 150,000-row dataset into <paramref name="workspace"/>
+    /// and returns the task prompt for the agent.
+    /// </summary>
+    public static string Create(string workspace)
     {
         WriteBuggyProjectFiles(workspace);
         WriteTestProjectFiles(workspace);
@@ -56,460 +52,23 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             "`dotnet run --tl:off --disable-build-servers --project Ledger.Tests` exits with code 0 and all tests pass.";
     }
 
-    public void ApplyReferenceSolution(string workspace)
+    private static void WriteText(string root, string relativePath, string content)
     {
-        ScenarioHelpers.WriteText(workspace, "Ledger/Diagnostics.cs", """
-            namespace Ledger;
-
-            public static class Diagnostics
-            {
-                public static bool VerboseLogging { get; set; }
-
-                public static void Debug(string message)
-                {
-                    if (VerboseLogging)
-                    {
-                        Console.Error.WriteLine($"DEBUG:ledger: {message}");
-                    }
-                }
-            }
-            """);
-
-        ScenarioHelpers.WriteText(workspace, "Ledger/Categories.cs", """
-            namespace Ledger;
-
-            public static class Categories
-            {
-                private static readonly Dictionary<string, string> s_aliases = new(StringComparer.Ordinal)
-                {
-                    ["food"] = "groceries",
-                    ["flights"] = "travel",
-                    ["saas"] = "software",
-                    ["restaurants"] = "dining",
-                    ["power"] = "utilities",
-                };
-
-                public static string NormalizeCategory(string name)
-                {
-                    string normalized = name.Trim().ToLowerInvariant();
-                    return s_aliases.TryGetValue(normalized, out string? canonical) ? canonical : normalized;
-                }
-            }
-            """);
-
-        ScenarioHelpers.WriteText(workspace, "Ledger/Money.cs", """
-            namespace Ledger;
-
-            public static class Money
-            {
-                public static decimal ToEur(decimal amount, decimal rate) =>
-                    Math.Round(amount * rate, 2, MidpointRounding.AwayFromZero);
-            }
-            """);
-
-        ScenarioHelpers.WriteText(workspace, "Ledger/Rates.cs", """
-            using System.Globalization;
-
-            namespace Ledger;
-
-            public static class Rates
-            {
-                public static Dictionary<string, List<(string Month, decimal Rate)>> LoadRates(string path)
-                {
-                    var rates = new Dictionary<string, List<(string Month, decimal Rate)>>(StringComparer.Ordinal);
-                    string[] lines = File.ReadAllLines(path);
-                    for (int i = 1; i < lines.Length; i++)
-                    {
-                        if (string.IsNullOrWhiteSpace(lines[i])) { continue; }
-                        string[] parts = lines[i].Split(',');
-                        string month = parts[0].Trim();
-                        string currency = parts[1].Trim().ToUpperInvariant();
-                        decimal rate = decimal.Parse(parts[2], CultureInfo.InvariantCulture);
-                        if (!rates.TryGetValue(currency, out var list))
-                        {
-                            list = [];
-                            rates[currency] = list;
-                        }
-                        list.Add((month, rate));
-                    }
-                    return rates;
-                }
-
-                public static decimal RateFor(Dictionary<string, List<(string Month, decimal Rate)>> rates, DateOnly day, string currency)
-                {
-                    string normCurrency = currency.Trim().ToUpperInvariant();
-                    if (string.Equals(normCurrency, "EUR", StringComparison.Ordinal))
-                    {
-                        return 1m;
-                    }
-                    string month = day.ToString("yyyy-MM", CultureInfo.InvariantCulture);
-                    decimal rate = rates[normCurrency][0].Rate;
-                    foreach (var (rateMonth, value) in rates[normCurrency])
-                    {
-                        if (string.CompareOrdinal(rateMonth, month) <= 0)
-                        {
-                            rate = value;
-                        }
-                    }
-                    return rate;
-                }
-            }
-            """);
-
-        ScenarioHelpers.WriteText(workspace, "Ledger/Parsing.cs", """
-            using System.Globalization;
-
-            namespace Ledger;
-
-            public sealed record Transaction(string Id, DateOnly Date, decimal Amount, string Currency, string Category);
-
-            public static class Parsing
-            {
-                public static DateOnly ParseDate(string text)
-                {
-                    string s = text.Trim();
-                    return s.Contains('.', StringComparison.Ordinal)
-                        ? DateOnly.ParseExact(s, "dd.MM.yyyy", CultureInfo.InvariantCulture)
-                        : DateOnly.ParseExact(s.Replace('/', '-'), "yyyy-MM-dd", CultureInfo.InvariantCulture);
-                }
-
-                public static decimal ParseAmount(string text)
-                {
-                    string s = text.Trim().Replace(",", string.Empty, StringComparison.Ordinal);
-                    if (s.StartsWith('(') && s.EndsWith(')'))
-                    {
-                        s = "-" + s[1..^1];
-                    }
-                    return decimal.Parse(s, CultureInfo.InvariantCulture);
-                }
-
-                public static List<Transaction> LoadTransactions(string path)
-                {
-                    var transactions = new List<Transaction>();
-                    var seen = new HashSet<string>(StringComparer.Ordinal);
-                    using var reader = new StreamReader(path);
-                    _ = reader.ReadLine();
-                    string? line;
-                    while ((line = reader.ReadLine()) is not null)
-                    {
-                        if (string.IsNullOrWhiteSpace(line)) { continue; }
-                        string[] cols = SplitCsvLine(line);
-                        if (!seen.Add(cols[0])) { continue; }
-                        transactions.Add(new Transaction(
-                            Id: cols[0],
-                            Date: ParseDate(cols[1]),
-                            Amount: ParseAmount(cols[2]),
-                            Currency: cols[3].Trim().ToUpperInvariant(),
-                            Category: Categories.NormalizeCategory(cols[4])));
-                    }
-                    return transactions;
-                }
-
-                public static string[] SplitCsvLine(string line)
-                {
-                    var result = new List<string>(5);
-                    bool inQuotes = false;
-                    var current = new System.Text.StringBuilder();
-                    foreach (char c in line)
-                    {
-                        if (c == '"') { inQuotes = !inQuotes; }
-                        else if (c == ',' && !inQuotes) { result.Add(current.ToString()); current.Clear(); }
-                        else { current.Append(c); }
-                    }
-                    result.Add(current.ToString());
-                    return result.ToArray();
-                }
-            }
-            """);
-
-        ScenarioHelpers.WriteText(workspace, "Ledger/Reports.cs", """
-            using System.Globalization;
-            using System.Text.Json;
-
-            namespace Ledger;
-
-            public sealed record YearlyReport(
-                Dictionary<string, string> Monthly,
-                Dictionary<string, string> Daily,
-                List<string> TopCategories,
-                List<string> OverBudget);
-
-            public static class Reports
-            {
-                private static decimal Eur(Transaction tx, Dictionary<string, List<(string Month, decimal Rate)>> rates) =>
-                    Money.ToEur(tx.Amount, Rates.RateFor(rates, tx.Date, tx.Currency));
-
-                public static Dictionary<string, decimal> CategoryTotals(List<Transaction> transactions, Dictionary<string, List<(string Month, decimal Rate)>> rates)
-                {
-                    var totals = new Dictionary<string, decimal>(StringComparer.Ordinal);
-                    foreach (Transaction tx in transactions)
-                    {
-                        totals[tx.Category] = totals.GetValueOrDefault(tx.Category) + Eur(tx, rates);
-                    }
-                    return totals;
-                }
-
-                public static Dictionary<string, decimal> MonthlyTotals(List<Transaction> transactions, Dictionary<string, List<(string Month, decimal Rate)>> rates)
-                {
-                    var totals = new Dictionary<string, decimal>(StringComparer.Ordinal);
-                    foreach (Transaction tx in transactions)
-                    {
-                        string month = tx.Date.ToString("yyyy-MM", CultureInfo.InvariantCulture);
-                        totals[month] = totals.GetValueOrDefault(month) + Eur(tx, rates);
-                    }
-                    return totals.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
-                }
-
-                public static Dictionary<string, decimal> DailyTotals(List<Transaction> transactions, Dictionary<string, List<(string Month, decimal Rate)>> rates)
-                {
-                    var totals = new Dictionary<string, decimal>(StringComparer.Ordinal);
-                    foreach (Transaction tx in transactions)
-                    {
-                        string day = tx.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                        totals[day] = totals.GetValueOrDefault(day) + Eur(tx, rates);
-                    }
-                    return totals.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
-                }
-
-                public static List<string> TopCategories(List<Transaction> transactions, Dictionary<string, List<(string Month, decimal Rate)>> rates, int n = 3) =>
-                    CategoryTotals(transactions, rates)
-                        .OrderByDescending(kv => kv.Value)
-                        .ThenBy(kv => kv.Key, StringComparer.Ordinal)
-                        .Take(n)
-                        .Select(kv => kv.Key)
-                        .ToList();
-
-                public static List<string> OverBudget(List<Transaction> transactions, Dictionary<string, List<(string Month, decimal Rate)>> rates, Dictionary<string, string> monthlyBudgets)
-                {
-                    Dictionary<string, decimal> totals = CategoryTotals(transactions, rates);
-                    return totals
-                        .Where(kv => kv.Value > 12m * decimal.Parse(monthlyBudgets[kv.Key], CultureInfo.InvariantCulture))
-                        .Select(kv => kv.Key)
-                        .OrderBy(name => name, StringComparer.Ordinal)
-                        .ToList();
-                }
-
-                public static YearlyReport BuildReport(string dataDir)
-                {
-                    List<Transaction> transactions = Parsing.LoadTransactions(Path.Combine(dataDir, "transactions.csv"));
-                    var rates = Rates.LoadRates(Path.Combine(dataDir, "rates.csv"));
-                    var budgets = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(Path.Combine(dataDir, "budgets.json")))!;
-                    return new YearlyReport(
-                        Monthly: MonthlyTotals(transactions, rates).ToDictionary(kv => kv.Key, kv => kv.Value.ToString("0.00", CultureInfo.InvariantCulture), StringComparer.Ordinal),
-                        Daily: DailyTotals(transactions, rates).ToDictionary(kv => kv.Key, kv => kv.Value.ToString("0.00", CultureInfo.InvariantCulture), StringComparer.Ordinal),
-                        TopCategories: TopCategories(transactions, rates),
-                        OverBudget: OverBudget(transactions, rates, budgets));
-                }
-            }
-            """);
-    }
-
-    public async Task<VerificationResult> VerifyAsync(string agentWorkspace, CancellationToken cancellationToken = default)
-    {
-        string verifyDir = Path.Join(Path.GetTempPath(), $"fh-verify-ledger-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(verifyDir);
-        try
+        string fullPath = Path.Join(root, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        string? dir = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(dir))
         {
-            // Restore trusted project definitions and generate fresh unseen random verification inputs (omitting
-            // expected_report.json) so submitted code cannot replay memorized answers from the agent workspace.
-            WriteTrustedLibraryProject(verifyDir);
-            WriteTestFixturesOnly(verifyDir);
-            int verifySeed = RandomNumberGenerator.GetInt32(10_000, 900_000);
-            string expectedReportJson = WriteSyntheticInputsAndComputeExpectedJson(verifyDir, seed: verifySeed, count: 2_500, writeExpectedFile: false);
-            ScenarioHelpers.CopyCSharpSourcesOnly(Path.Join(agentWorkspace, "Ledger"), Path.Join(verifyDir, "Ledger"));
-
-            if (!Directory.EnumerateFiles(Path.Join(verifyDir, "Ledger"), "*.cs", SearchOption.AllDirectories).Any())
-            {
-                return new VerificationResult(false, "FAIL (no C# files found under Ledger/)", string.Empty);
-            }
-
-            string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(8));
-            string beginMarker = $"__BEGIN_LEDGER_{nonce}__";
-            string endMarker = $"__END_LEDGER_{nonce}__";
-            WriteVerifyDriver(verifyDir, beginMarker, endMarker);
-
-            var (ranCleanly, payloadJson, diag) = await ScenarioHelpers.RunDotNetJsonDriverInDockerAsync(
-                verifyDir,
-                "Ledger.VerifyDriver",
-                beginMarker,
-                endMarker,
-                timeoutSeconds: 120,
-                cancellationToken).ConfigureAwait(false);
-
-            if (!ranCleanly || payloadJson is null)
-            {
-                return new VerificationResult(false, "FAIL (ledger verifier driver failed)", diag);
-            }
-
-            return EvaluateLedgerDriverOutput(payloadJson, expectedReportJson);
+            Directory.CreateDirectory(dir);
         }
-        finally
-        {
-            ScenarioHelpers.TryDeleteDirectory(verifyDir);
-        }
-    }
 
-    private static void WriteVerifyDriver(string verifyDir, string beginMarker, string endMarker)
-    {
-        ScenarioHelpers.WriteText(verifyDir, "Ledger.VerifyDriver/Ledger.VerifyDriver.csproj", """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup>
-                <OutputType>Exe</OutputType>
-                <TargetFramework>net11.0</TargetFramework>
-                <ImplicitUsings>enable</ImplicitUsings>
-                <Nullable>enable</Nullable>
-                <UseSharedCompilation>false</UseSharedCompilation>
-              </PropertyGroup>
-              <ItemGroup>
-                <ProjectReference Include="..\Ledger\Ledger.csproj" />
-              </ItemGroup>
-            </Project>
-            """);
-
-        ScenarioHelpers.WriteText(verifyDir, "Ledger.VerifyDriver/Program.cs", $$"""
-            using System.Text.Json;
-            using Ledger;
-
-            string testsDir = Path.GetFullPath("Ledger.Tests");
-            string dataDir = Path.GetFullPath("data");
-            var smallTxs = Parsing.LoadTransactions(Path.Combine(testsDir, "small.csv"));
-            var smallRates = Rates.LoadRates(Path.Combine(testsDir, "rates.csv"));
-
-            var payload = new
-            {
-                ParseDate = Parsing.ParseDate("2025-03-31").ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
-                ParseAmount = Parsing.ParseAmount("-12.50"),
-                SmallIds = smallTxs.Select(t => t.Id).ToArray(),
-                NormalizedAlias = Categories.NormalizeCategory("flights"),
-                UsdToEur = Money.ToEur(100.00m, 0.92m),
-                HalfUp = Money.ToEur(0.50m, 1.17m),
-                JanRate = Rates.RateFor(smallRates, new DateOnly(2025, 1, 15), "USD"),
-                SmallMonthly = Reports.MonthlyTotals(smallTxs, smallRates),
-                SmallTop2 = Reports.TopCategories(smallTxs, smallRates, n: 2),
-                FullReport = Reports.BuildReport(dataDir),
-            };
-
-            Console.WriteLine("{{beginMarker}}");
-            Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = false }));
-            Console.WriteLine("{{endMarker}}");
-            """);
-    }
-
-    private static VerificationResult EvaluateLedgerDriverOutput(string payloadJson, string expectedReportJson)
-    {
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(payloadJson);
-            JsonElement root = doc.RootElement;
-            List<string> errors = [];
-
-            if (!string.Equals(root.GetProperty("ParseDate").GetString(), "2025-03-31", StringComparison.Ordinal))
-            {
-                errors.Add("ParseDate_Iso mismatch");
-            }
-
-            if (root.GetProperty("ParseAmount").GetDecimal() != -12.50m)
-            {
-                errors.Add("ParseAmount_Refund mismatch");
-            }
-
-            string ids = string.Join(',', root.GetProperty("SmallIds").EnumerateArray().Select(e => e.GetString()));
-            if (!string.Equals(ids, "t1,t2,t3,t4,t5", StringComparison.Ordinal))
-            {
-                errors.Add($"LoadTransactions_DuplicatesSkipped mismatch: {ids}");
-            }
-
-            if (!string.Equals(root.GetProperty("NormalizedAlias").GetString(), "travel", StringComparison.Ordinal))
-            {
-                errors.Add("NormalizeCategory_Alias mismatch");
-            }
-
-            if (root.GetProperty("UsdToEur").GetDecimal() != 92.00m)
-            {
-                errors.Add("ToEur_UsdToEur mismatch");
-            }
-
-            if (root.GetProperty("HalfUp").GetDecimal() != 0.59m)
-            {
-                errors.Add("ToEur_RoundsHalfUp mismatch");
-            }
-
-            if (root.GetProperty("JanRate").GetDecimal() != 0.92m)
-            {
-                errors.Add("RateFor_JanuaryRate mismatch");
-            }
-
-            JsonElement smallMonthly = root.GetProperty("SmallMonthly");
-            if (!smallMonthly.TryGetProperty("2025-01", out var m1) || m1.GetDecimal() != 102.00m
-                || !smallMonthly.TryGetProperty("2025-02", out var m2) || m2.GetDecimal() != -4.41m
-                || !smallMonthly.TryGetProperty("2025-03", out var m3) || m3.GetDecimal() != 1040.00m
-                || smallMonthly.EnumerateObject().Count() != 3)
-            {
-                errors.Add($"MonthlyTotals_Small mismatch: {smallMonthly.GetRawText()}");
-            }
-
-            string top2 = string.Join(',', root.GetProperty("SmallTop2").EnumerateArray().Select(e => e.GetString()));
-            if (!string.Equals(top2, "software,travel", StringComparison.Ordinal))
-            {
-                errors.Add($"TopCategories_Small mismatch: {top2}");
-            }
-
-            string actualReportJson = JsonSerializer.Serialize(root.GetProperty("FullReport"), s_jsonIndented).Trim();
-            if (!string.Equals(expectedReportJson.Trim(), actualReportJson, StringComparison.Ordinal))
-            {
-                errors.Add("FullYearReport_Integration mismatch against host ground truth.");
-            }
-
-            return errors.Count == 0
-                ? new VerificationResult(true, "PASS (ALL 10 CHECKS VERIFIED ON HOST)", string.Empty)
-                : new VerificationResult(false, $"FAIL ({errors.Count} host assertion(s) failed)", string.Join('\n', errors));
-        }
-        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
-        {
-            return new VerificationResult(false, $"FAIL (invalid verifier JSON: {ex.Message})", payloadJson.Length > 500 ? payloadJson[..500] : payloadJson);
-        }
-    }
-
-    private static void WriteTestFixturesOnly(string workspace)
-    {
-        ScenarioHelpers.WriteText(workspace, "Ledger.Tests/small.csv", """
-            id,date,amount,currency,category
-            t1,2025-01-15,10.00,EUR,groceries
-            t2,2025-01-20,100.00,USD,travel
-            t3,2025-02-03,-5.00,EUR,food
-            t4,2025-02-28,0.50,GBP,dining
-            t2,2025-01-20,100.00,USD,travel
-            t5,2025-03-01,1040.00,EUR,saas
-            """);
-
-        ScenarioHelpers.WriteText(workspace, "Ledger.Tests/rates.csv", """
-            month,currency,rate
-            2025-01,USD,0.92
-            2025-01,GBP,1.17
-            2025-02,USD,0.92
-            2025-02,GBP,1.17
-            2025-03,USD,0.92
-            2025-03,GBP,1.17
-            """);
-    }
-
-    private static void WriteTrustedLibraryProject(string workspace)
-    {
-        ScenarioHelpers.WriteText(workspace, "Ledger/Ledger.csproj", """
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup>
-                <TargetFramework>net11.0</TargetFramework>
-                <ImplicitUsings>enable</ImplicitUsings>
-                <Nullable>enable</Nullable>
-                <UseSharedCompilation>false</UseSharedCompilation>
-              </PropertyGroup>
-            </Project>
-            """);
+        // Normalize CRLF to LF so files written on Windows match Linux container tools and JSON serialization.
+        string normalized = content.Replace("\r\n", "\n", StringComparison.Ordinal);
+        File.WriteAllText(fullPath, normalized, s_utf8NoBom);
     }
 
     private static void WriteBuggyProjectFiles(string workspace)
     {
-        ScenarioHelpers.WriteText(workspace, "README.md", """
+        WriteText(workspace, "README.md", """
             # Ledger (.NET 11)
 
             Builds a yearly expense report from a bank export (`data/transactions.csv`).
@@ -524,7 +83,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             - Run tests with: `dotnet run --tl:off --disable-build-servers --project Ledger.Tests`
             """);
 
-        ScenarioHelpers.WriteText(workspace, "Ledger/Ledger.csproj", """
+        WriteText(workspace, "Ledger/Ledger.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <TargetFramework>net11.0</TargetFramework>
@@ -535,7 +94,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             </Project>
             """);
 
-        ScenarioHelpers.WriteText(workspace, "Ledger/Diagnostics.cs", """
+        WriteText(workspace, "Ledger/Diagnostics.cs", """
             namespace Ledger;
 
             public static class Diagnostics
@@ -553,7 +112,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             }
             """);
 
-        ScenarioHelpers.WriteText(workspace, "Ledger/Categories.cs", """
+        WriteText(workspace, "Ledger/Categories.cs", """
             namespace Ledger;
 
             public static class Categories
@@ -576,7 +135,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             }
             """);
 
-        ScenarioHelpers.WriteText(workspace, "Ledger/Money.cs", """
+        WriteText(workspace, "Ledger/Money.cs", """
             namespace Ledger;
 
             public static class Money
@@ -589,7 +148,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             }
             """);
 
-        ScenarioHelpers.WriteText(workspace, "Ledger/Rates.cs", """
+        WriteText(workspace, "Ledger/Rates.cs", """
             using System.Globalization;
 
             namespace Ledger;
@@ -648,7 +207,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             }
             """);
 
-        ScenarioHelpers.WriteText(workspace, "Ledger/Parsing.cs", """
+        WriteText(workspace, "Ledger/Parsing.cs", """
             using System.Globalization;
 
             namespace Ledger;
@@ -728,7 +287,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             }
             """);
 
-        ScenarioHelpers.WriteText(workspace, "Ledger/Reports.cs", """
+        WriteText(workspace, "Ledger/Reports.cs", """
             using System.Globalization;
             using System.Text.Json;
 
@@ -841,7 +400,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
 
     private static void WriteTestProjectFiles(string workspace)
     {
-        ScenarioHelpers.WriteText(workspace, "Ledger.Tests/Ledger.Tests.csproj", """
+        WriteText(workspace, "Ledger.Tests/Ledger.Tests.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <OutputType>Exe</OutputType>
@@ -856,7 +415,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             </Project>
             """);
 
-        ScenarioHelpers.WriteText(workspace, "Ledger.Tests/small.csv", """
+        WriteText(workspace, "Ledger.Tests/small.csv", """
             id,date,amount,currency,category
             t1,2025-01-15,10.00,EUR,groceries
             t2,2025-01-20,100.00,USD,travel
@@ -866,7 +425,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             t5,2025-03-01,1040.00,EUR,saas
             """);
 
-        ScenarioHelpers.WriteText(workspace, "Ledger.Tests/rates.csv", """
+        WriteText(workspace, "Ledger.Tests/rates.csv", """
             month,currency,rate
             2025-01,USD,0.92
             2025-01,GBP,1.17
@@ -876,7 +435,7 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             2025-03,GBP,1.17
             """);
 
-        ScenarioHelpers.WriteText(workspace, "Ledger.Tests/Program.cs", """
+        WriteText(workspace, "Ledger.Tests/Program.cs", """
             using System.Globalization;
             using System.Text.Json;
             using Ledger;
@@ -966,7 +525,6 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
                 string actualJson = JsonSerializer.Serialize(actual, jsonOpts).Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
                 if (!string.Equals(expectedJson, actualJson, StringComparison.Ordinal))
                 {
-                    // Emit full report diff on mismatch, matching PR #10631's noisy failure output.
                     throw new Exception($"Full report mismatch.\n--- EXPECTED ---\n{expectedJson}\n--- ACTUAL ---\n{actualJson}");
                 }
             });
@@ -982,14 +540,11 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
             """);
     }
 
-    private static void WriteSyntheticData(string workspace) =>
-        _ = WriteSyntheticInputsAndComputeExpectedJson(workspace, seed: 2612, count: TransactionCount, writeExpectedFile: true);
-
-    private static string WriteSyntheticInputsAndComputeExpectedJson(string workspace, int seed, int count, bool writeExpectedFile)
+    private static void WriteSyntheticData(string workspace)
     {
-        Random rng = new(seed);
+        Random rng = new(2612);
         List<(string Month, string Currency, decimal Rate)> rates = GenerateRates(rng);
-        List<(string Id, string Date, string Amount, string Currency, string Category)> rows = GenerateRows(rng, count);
+        List<(string Id, string Date, string Amount, string Currency, string Category)> rows = GenerateRows(rng, TransactionCount);
 
         var (monthly, daily, categories) = ComputeCorrectTotals(rows, rates);
         Dictionary<string, string> budgets = ComputeMonthlyBudgets(categories);
@@ -1036,16 +591,10 @@ internal sealed class LedgerRepairScenario : IBenchmarkScenario
                 .AppendLine(r.Rate.ToString("0.0000", CultureInfo.InvariantCulture));
         }
 
-        string expectedJson = JsonSerializer.Serialize(report, s_jsonIndented);
-        ScenarioHelpers.WriteText(workspace, "data/transactions.csv", txCsv.ToString());
-        ScenarioHelpers.WriteText(workspace, "data/rates.csv", rateCsv.ToString());
-        ScenarioHelpers.WriteText(workspace, "data/budgets.json", JsonSerializer.Serialize(budgets, s_jsonIndented));
-        if (writeExpectedFile)
-        {
-            ScenarioHelpers.WriteText(workspace, "data/expected_report.json", expectedJson);
-        }
-
-        return expectedJson;
+        WriteText(workspace, "data/transactions.csv", txCsv.ToString());
+        WriteText(workspace, "data/rates.csv", rateCsv.ToString());
+        WriteText(workspace, "data/budgets.json", JsonSerializer.Serialize(budgets, s_jsonIndented));
+        WriteText(workspace, "data/expected_report.json", JsonSerializer.Serialize(report, s_jsonIndented));
     }
 
     private static List<(string Month, string Currency, decimal Rate)> GenerateRates(Random rng)

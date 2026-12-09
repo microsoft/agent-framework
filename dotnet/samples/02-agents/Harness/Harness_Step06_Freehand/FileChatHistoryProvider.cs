@@ -1,11 +1,12 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Harness_Step06_Freehand.Scenarios;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
+using Microsoft.Win32.SafeHandles;
 
 namespace Harness_Step06_Freehand;
 
@@ -15,21 +16,24 @@ namespace Harness_Step06_Freehand;
 /// </summary>
 /// <remarks>
 /// Because the file lives inside the writable sandbox workspace, the model can read, prune, or condense
-/// its own conversation history with shell commands. If an edit produces malformed JSON or drops a pending
-/// tool call whose result is about to be sent, the provider reverts the file to the last known valid
-/// snapshot and surfaces a diagnostic note instead of crashing the run.
+/// its own conversation history with shell commands. If an edit produces malformed JSON, deletes the file,
+/// breaks tool-call/result pairing, or substitutes a symlink/non-regular file, the provider reverts the file
+/// to the last known valid snapshot and appends a diagnostic note for the immediate next model call.
 /// </remarks>
-internal sealed class FileChatHistoryProvider : ChatHistoryProvider
+internal sealed partial class FileChatHistoryProvider : ChatHistoryProvider
 {
-    // UTF-8 without BOM so POSIX tools (awk, sed, perl, bash) inside the Linux container parse line 1 cleanly.
+    // UTF-8 without BOM so POSIX tools inside the Linux container parse line 1 cleanly.
     private static readonly Encoding s_utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
     private const int MaxTranscriptBytes = 16 * 1024 * 1024;
+    private const uint WinFileTypeDisk = 1;
+    private const int SeekCur = 1;
 
     private readonly string _transcriptPath;
     private readonly string _workspaceRoot;
     private byte[]? _lastWrittenHash;
     private List<string> _lastKnownGoodLines = [];
     private List<ChatMessage> _lastKnownGoodMessages = [];
+    private string? _pendingDiagnostic;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="FileChatHistoryProvider"/> class.
@@ -46,24 +50,8 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
     /// <summary>Gets the number of times the transcript on disk changed between turns (model edits).</summary>
     public int ModelEditCount { get; private set; }
 
-    /// <summary>Gets the number of model edits reverted because of malformed JSON or orphaned pending tool calls.</summary>
+    /// <summary>Gets the number of model edits reverted because of invalid JSON, deletion, or broken tool-call pairing.</summary>
     public int RevertedEditCount { get; private set; }
-
-    /// <summary>Gets the number of reverted edits caused by invalid JSON.</summary>
-    public int MalformedJsonEditCount { get; private set; }
-
-    /// <summary>Gets the number of reverted edits caused by removing an unresolved pending tool call.</summary>
-    public int OrphanedToolCallEditCount { get; private set; }
-
-    /// <summary>Gets and clears the most recent edit diagnostic note, if any.</summary>
-    public string? ConsumeDiagnostic()
-    {
-        string? note = this._pendingDiagnostic;
-        this._pendingDiagnostic = null;
-        return note;
-    }
-
-    private string? _pendingDiagnostic;
 
     /// <inheritdoc />
     protected override async ValueTask<IEnumerable<ChatMessage>> InvokingCoreAsync(
@@ -71,14 +59,15 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
         CancellationToken cancellationToken = default)
     {
         IEnumerable<ChatMessage> messages = await base.InvokingCoreAsync(context, cancellationToken).ConfigureAwait(false);
-        string? diagnostic = this.ConsumeDiagnostic();
+        string? diagnostic = this._pendingDiagnostic;
+        this._pendingDiagnostic = null;
         if (diagnostic is null)
         {
             return messages;
         }
 
-        // Append the edit-rejection warning AFTER context.RequestMessages (so pending tool call/result
-        // adjacency is preserved) and stamp it as ChatHistory so StoreChatHistoryAsync does not persist it.
+        // Append the edit-rejection warning AFTER context.RequestMessages (preserving pending tool call/result
+        // adjacency) and stamp it as ChatHistory so StoreChatHistoryAsync does not persist it.
         ChatMessage warning = new ChatMessage(ChatRole.User, diagnostic)
             .WithAgentRequestMessageSource(AgentRequestMessageSourceType.ChatHistory, this.GetType().FullName!);
         return messages.Append(warning);
@@ -89,18 +78,15 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
         InvokingContext context,
         CancellationToken cancellationToken = default)
     {
-        // Reject symlinks/reparse points so commands inside the container cannot redirect host reads or overwrites
-        // outside the workspace.
-        if (ScenarioHelpers.IsSymlinkOrReparsePoint(this._workspaceRoot))
+        if (IsSymlinkOrReparsePoint(this._workspaceRoot))
         {
             throw new InvalidOperationException("Workspace directory cannot be a symbolic link or reparse point.");
         }
 
-        if (ScenarioHelpers.IsSymlinkOrReparsePoint(this._transcriptPath))
+        if (IsSymlinkOrReparsePoint(this._transcriptPath))
         {
             this.ModelEditCount++;
             this.RevertedEditCount++;
-            this.MalformedJsonEditCount++;
             this._pendingDiagnostic = "[transcript edit reverted: transcript.jsonl cannot be a symbolic link.]";
             await this.RestoreLastKnownGoodAsync(cancellationToken).ConfigureAwait(false);
             return this._lastKnownGoodMessages;
@@ -114,7 +100,6 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
             {
                 this.ModelEditCount++;
                 this.RevertedEditCount++;
-                this.OrphanedToolCallEditCount++;
                 this._pendingDiagnostic =
                     "[transcript edit reverted: transcript.jsonl was deleted. Keep the file and preserve unresolved tool calls.]";
                 await this.RestoreLastKnownGoodAsync(cancellationToken).ConfigureAwait(false);
@@ -124,11 +109,10 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
             return [];
         }
 
-        if (!ScenarioHelpers.TryReadBoundedBytes(this._transcriptPath, MaxTranscriptBytes, out byte[] rawBytes, out string readError))
+        if (!TryReadBoundedRegularFile(this._transcriptPath, MaxTranscriptBytes, out byte[] rawBytes, out string readError))
         {
             this.ModelEditCount++;
             this.RevertedEditCount++;
-            this.MalformedJsonEditCount++;
             this._pendingDiagnostic = $"[transcript edit reverted: {readError}]";
             await this.RestoreLastKnownGoodAsync(cancellationToken).ConfigureAwait(false);
             return this._lastKnownGoodMessages;
@@ -136,7 +120,6 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
 
         byte[] currentHash = SHA256.HashData(rawBytes);
         bool editedByModel = this._lastWrittenHash is not null && !currentHash.AsSpan().SequenceEqual(this._lastWrittenHash);
-
         if (editedByModel)
         {
             this.ModelEditCount++;
@@ -166,7 +149,6 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
             if (editedByModel)
             {
                 this.RevertedEditCount++;
-                this.MalformedJsonEditCount++;
                 this._pendingDiagnostic = $"[transcript edit reverted: invalid JSON ({ex.Message}). Keep one valid JSON object per line.]";
                 await this.RestoreLastKnownGoodAsync(cancellationToken).ConfigureAwait(false);
                 return this._lastKnownGoodMessages;
@@ -180,7 +162,6 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
         if (editedByModel && !TryValidateToolCallPairing(parsedMessages, context.RequestMessages, out string? pairingError))
         {
             this.RevertedEditCount++;
-            this.OrphanedToolCallEditCount++;
             this._pendingDiagnostic =
                 $"[transcript edit reverted: {pairingError} Preserve unresolved tool calls and both sides of every retained call/result pair.]";
             await this.RestoreLastKnownGoodAsync(cancellationToken).ConfigureAwait(false);
@@ -213,25 +194,22 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
             return;
         }
 
-        if (ScenarioHelpers.IsSymlinkOrReparsePoint(this._workspaceRoot))
+        if (IsSymlinkOrReparsePoint(this._workspaceRoot))
         {
             throw new InvalidOperationException("Workspace directory cannot be a symbolic link or reparse point.");
         }
 
         Directory.CreateDirectory(this._workspaceRoot);
 
-        List<string> appendedLines = [];
         foreach (ChatMessage message in newMessages)
         {
-            appendedLines.Add(JsonSerializer.Serialize(message, AgentAbstractionsJsonUtilities.DefaultOptions));
+            this._lastKnownGoodLines.Add(JsonSerializer.Serialize(message, AgentAbstractionsJsonUtilities.DefaultOptions));
         }
 
-        // Re-serialize known-good lines + newly persisted lines and replace atomically via a temp file.
-        // Atomic rename replaces a symlink entry itself rather than following it to a host target, and
-        // guarantees every line is terminated by '\n' even if a prior model edit omitted the final newline.
-        this._lastKnownGoodLines.AddRange(appendedLines);
         this._lastKnownGoodMessages.AddRange(newMessages);
 
+        // Replace via atomic temp-file move so a symlink cannot redirect writes outside the workspace
+        // and missing trailing newlines from a prior model edit cannot corrupt subsequent lines.
         await this.WriteLinesAtomicallyAsync(this._lastKnownGoodLines, cancellationToken).ConfigureAwait(false);
     }
 
@@ -308,7 +286,6 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
                 .Where(id => !string.IsNullOrEmpty(id))
                 .ToList()!;
 
-            // Any non-tool message arriving while earlier tool calls are still unresolved breaks API ordering.
             if (resultIds.Count == 0 && openCallIds.Count > 0)
             {
                 error = $"unmatched tool call(s) ({string.Join(", ", openCallIds)}) before next message.";
@@ -339,4 +316,171 @@ internal sealed class FileChatHistoryProvider : ChatHistoryProvider
         error = null;
         return true;
     }
+
+    private static bool IsSymlinkOrReparsePoint(string path)
+    {
+        if (!File.Exists(path) && !Directory.Exists(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            FileSystemInfo info = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
+            return info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    private static bool TryReadBoundedRegularFile(string path, int maxBytes, out byte[] bytes, out string error)
+    {
+        bytes = [];
+        if (!TryOpenRegularFileRead(path, out FileStream? fs, out error) || fs is null)
+        {
+            return false;
+        }
+
+        using (fs)
+        using (MemoryStream ms = new())
+        {
+            byte[] buffer = new byte[8192];
+            int totalRead = 0;
+            while (true)
+            {
+                int toRead = Math.Min(buffer.Length, maxBytes - totalRead + 1);
+                int read = fs.Read(buffer, 0, toRead);
+                if (read == 0)
+                {
+                    bytes = ms.ToArray();
+                    error = string.Empty;
+                    return true;
+                }
+
+                totalRead += read;
+                if (totalRead > maxBytes)
+                {
+                    error = $"transcript.jsonl exceeds maximum allowed size ({maxBytes:N0} bytes).";
+                    return false;
+                }
+
+                ms.Write(buffer, 0, read);
+            }
+        }
+    }
+
+    private static bool TryOpenRegularFileRead(string path, out FileStream? stream, out string error)
+    {
+        stream = null;
+        error = string.Empty;
+
+        if (IsSymlinkOrReparsePoint(path))
+        {
+            error = "transcript.jsonl cannot be a symbolic link or reparse point.";
+            return false;
+        }
+
+        if (Directory.Exists(path))
+        {
+            error = "transcript.jsonl cannot be a directory.";
+            return false;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                FileAttributes attrs = File.GetAttributes(path);
+                if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Device | FileAttributes.Directory)) != 0)
+                {
+                    error = "transcript.jsonl must be a regular file.";
+                    return false;
+                }
+
+                SafeFileHandle handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.None);
+                if (GetFileType(handle) != WinFileTypeDisk)
+                {
+                    handle.Dispose();
+                    error = "transcript.jsonl must be a regular file.";
+                    return false;
+                }
+
+                stream = new FileStream(handle, FileAccess.Read);
+                return true;
+            }
+            catch (IOException ex)
+            {
+                error = $"failed to open transcript.jsonl ({ex.Message}).";
+                return false;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                error = $"access denied opening transcript.jsonl ({ex.Message}).";
+                return false;
+            }
+        }
+
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            int fd = PosixOpen(path, GetPosixOpenNoFollowNonBlockFlags());
+            if (fd < 0)
+            {
+                int errno = Marshal.GetLastPInvokeError();
+                error = $"rejected or unreadable transcript.jsonl (errno={errno}).";
+                return false;
+            }
+
+            // FIFOs/named pipes and sockets return -1 (ESPIPE) on lseek; reject them without blocking.
+            if (PosixLseek(fd, 0, SeekCur) < 0)
+            {
+                _ = PosixClose(fd);
+                error = "transcript.jsonl cannot be a FIFO, pipe, or socket.";
+                return false;
+            }
+
+            SafeFileHandle handle = new(fd, ownsHandle: true);
+            stream = new FileStream(handle, FileAccess.Read);
+            return true;
+        }
+
+        error = "unsupported operating system for safe transcript verification.";
+        return false;
+    }
+
+    private static int GetPosixOpenNoFollowNonBlockFlags()
+    {
+        if (OperatingSystem.IsMacOS())
+        {
+            // macOS: O_RDONLY (0) | O_NONBLOCK (0x0004) | O_NOFOLLOW (0x0100).
+            return 0x0004 | 0x0100;
+        }
+
+        // Linux: O_RDONLY (0) | O_NONBLOCK (0x0800) | O_NOFOLLOW (0x8000 on Arm/Arm64 per arch/arm64/include/uapi/asm/fcntl.h, 0x20000 on x64).
+        int noFollow = RuntimeInformation.ProcessArchitecture is Architecture.Arm64 or Architecture.Arm
+            ? 0x8000
+            : 0x20000;
+        return 0x0800 | noFollow;
+    }
+
+    [LibraryImport("kernel32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static partial uint GetFileType(SafeFileHandle hFile);
+
+    [LibraryImport("libc", EntryPoint = "open", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int PosixOpen(string pathname, int flags);
+
+    [LibraryImport("libc", EntryPoint = "lseek", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial nint PosixLseek(int fd, nint offset, int whence);
+
+    [LibraryImport("libc", EntryPoint = "close")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int PosixClose(int fd);
 }

@@ -1,45 +1,51 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
-// Minimal Freehand-inspired harness sample and MAF HarnessAgent benchmark in C#.
+// Minimal Freehand-inspired harness sample in C#.
 //
 // Based on "Freehand: The Bitter Lesson Comes to Agent Harnesses" (arXiv:2612.02442;
 // https://microsoft.github.io/FreeHand/). Demonstrates composing the three Freehand levers
-// using existing Microsoft Agent Framework building blocks:
+// using existing Microsoft Agent Framework building blocks (without HarnessAgent):
 //
 //   1. A shell: one `bash(command, timeout_s)` tool backed by DockerShellExecutor in an offline
 //      .NET 11 SDK container, using GNU timeout inside the container for model-chosen per-call timeouts.
 //   2. Model-editable memory: conversation history stored as JSON Lines (`transcript.jsonl`) inside
 //      the workspace by `FileChatHistoryProvider`, reloaded on every service call via
-//      `PerServiceCallChatHistoryPersistingChatClient` with `StoredOutputEnabled = false`.
-//   3. A meter: `UsageMeterChatClient` inner to history persistence so pre-call budget and context
-//      checks inspect the reconstructed (and model-edited) transcript, plus a one-line status footer
-//      appended to every tool result.
-//
-// Modes:
-//   dotnet run                       Run the single Freehand demo on the native C# ledger task.
-//   dotnet run -- --verify-scenarios Offline self-check confirming all 4 scenarios start failing.
-//   dotnet run -- --benchmark        Compare Freehand vs DefaultHarness vs LeanHarness across models and tasks.
+//      `RequirePerServiceCallChatHistoryPersistence = true` with server-side storage disabled (`store = false`).
+//   3. A meter: composable `UsageMeterChatClient` middleware (`DelegatingChatClient`) registered via
+//      `.AsBuilder().UseUsageMeter(...)` inner to per-service-call history persistence, enforcing budget
+//      and estimated context limits before model dispatch and appending a one-line status footer to
+//      every tool result.
 //
 // Environment variables:
 //   FOUNDRY_PROJECT_ENDPOINT - Microsoft Foundry project endpoint.
-//   FOUNDRY_MODEL            - Default model deployment name (used in demo mode).
+//   FOUNDRY_MODEL            - Model deployment name (defaults to "gpt-5.4-mini").
+
+#pragma warning disable OPENAI001 // Responses API preview types.
 
 using System.ClientModel.Primitives;
+using Azure.AI.Extensions.OpenAI;
 using Azure.AI.Projects;
 using Azure.Identity;
 using Harness_Step06_Freehand;
-using Harness_Step06_Freehand.Scenarios;
 using Microsoft.Agents.AI;
+using Microsoft.Agents.AI.Tools.Shell;
 using Microsoft.Extensions.AI;
 
-if (args.Any(a => string.Equals(a, "--verify-scenarios", StringComparison.OrdinalIgnoreCase)))
-{
-    return await BenchmarkRunner.VerifyScenariosAsync();
-}
+const double BudgetUsd = 1.00;
+const int ContextLimitTokens = 32_000;
+const int MaxIterations = 500;
+const string TranscriptFileName = "transcript.jsonl";
 
 string endpoint = Environment.GetEnvironmentVariable("FOUNDRY_PROJECT_ENDPOINT")
     ?? throw new InvalidOperationException("FOUNDRY_PROJECT_ENDPOINT is not set.");
-string defaultModel = Environment.GetEnvironmentVariable("FOUNDRY_MODEL") ?? "gpt-5.4-mini-1";
+string deploymentName = Environment.GetEnvironmentVariable("FOUNDRY_MODEL") ?? "gpt-5.4-mini";
+
+string workspace = Path.Join(Path.GetTempPath(), $"freehand-csharp-{Guid.NewGuid():N}");
+Directory.CreateDirectory(workspace);
+
+string taskPrompt = LedgerScenario.Create(workspace);
+Console.WriteLine($"Model:     {deploymentName}");
+Console.WriteLine($"Workspace: {workspace}");
 
 // WARNING: DefaultAzureCredential is convenient for development but requires careful consideration in production.
 // In production, consider using a specific credential (e.g., ManagedIdentityCredential) to avoid
@@ -47,181 +53,80 @@ string defaultModel = Environment.GetEnvironmentVariable("FOUNDRY_MODEL") ?? "gp
 AIProjectClient projectClient = new(
     new Uri(endpoint),
     new DefaultAzureCredential(),
-    new AIProjectClientOptions { RetryPolicy = new ClientRetryPolicy(6) });
+    new AIProjectClientOptions { RetryPolicy = new ClientRetryPolicy(3) });
 
-if (args.Any(a => string.Equals(a, "--benchmark", StringComparison.OrdinalIgnoreCase)))
+// Adjust ModelPricing.Default to match your provider, deployment tier, and pricing agreement.
+UsageMeter meter = new(ModelPricing.Default, BudgetUsd, ContextLimitTokens);
+FileChatHistoryProvider historyProvider = new(Path.Join(workspace, TranscriptFileName));
+
+await using DockerShellExecutor shell = FreehandShell.CreateDockerExecutor(workspace);
+await shell.InitializeAsync();
+
+AIFunction bashTool = FreehandShell.CreateFreehandBashTool(shell, meter);
+
+// Disable server-side response storage (store = false) and include encrypted reasoning content so
+// local edits to transcript.jsonl remain the authoritative conversation history across model calls.
+// Register UsageMeterChatClient middleware via ChatClientBuilder so it runs INNER to
+// PerServiceCallChatHistoryPersistingChatClient and inspects the reconstructed (and edited) transcript.
+IChatClient meteredChatClient = projectClient
+    .GetProjectOpenAIClient()
+    .GetResponsesClient()
+    .AsIChatClientWithStoredOutputDisabled(deploymentName)
+    .AsBuilder()
+    .UseUsageMeter(meter)
+    .Build();
+
+ChatClientAgent agent = meteredChatClient.AsAIAgent(new ChatClientAgentOptions
 {
-    List<string> models = ParseCsvArg(args, "--models", [defaultModel]);
-    List<HarnessArm> arms = ParseArmsArg(args, "--arms");
-    List<IBenchmarkScenario> scenarios = ParseScenariosArg(args, "--tasks");
-    int rounds = ParseIntArg(args, "--rounds", defaultValue: 1);
-    int? contextWindowOverride = ParseOptionalIntArg(args, "--context-window");
-    ReasoningEffort? effort = ParseEffortArg(args, "--effort");
-    string outDir = GetArgValue(args, "--out") ?? Path.Join(Path.GetTempPath(), $"freehand-maf-bench-{DateTime.UtcNow:yyyyMMdd-HHmmss}");
-
-    await BenchmarkRunner.RunMatrixAsync(
-        projectClient,
-        models,
-        arms,
-        scenarios,
-        rounds,
-        effort,
-        outDir,
-        contextWindowOverride);
-    return 0;
-}
-
-return await RunSingleFreehandDemoAsync(projectClient, defaultModel);
-
-static async Task<int> RunSingleFreehandDemoAsync(AIProjectClient projectClient, string modelDeployment)
-{
-    LedgerRepairScenario scenario = new();
-    string workspace = Path.Join(Path.GetTempPath(), $"freehand-csharp-{Guid.NewGuid():N}");
-    Directory.CreateDirectory(workspace);
-
-    string taskPrompt = scenario.CreateWorkspace(workspace);
-    Console.WriteLine($"Model:     {modelDeployment}");
-    Console.WriteLine($"Workspace: {workspace}");
-    Console.WriteLine($"Task:      {scenario.Title}");
-
-    // Dispose the writable agent container and verify shutdown before host-side verification reads the workspace,
-    // failing closed if the container could still be mutating files.
-    BuiltHarnessRun built = await FreehandAgentFactory.CreateAsync(
-        HarnessArm.Freehand,
-        projectClient,
-        modelDeployment,
-        workspace,
-        scenario.BudgetUsd,
-        scenario.ContextLimitTokens,
-        reasoningEffort: null,
-        verboseConsole: true);
-    try
+    Name = "Freehand",
+    ChatHistoryProvider = historyProvider,
+    RequirePerServiceCallChatHistoryPersistence = true,
+    ChatOptions = new ChatOptions
     {
-        AgentSession session = await built.Agent.CreateSessionAsync();
-        AgentResponse response = await built.Agent.RunAsync(taskPrompt, session);
-        built.Meter.StopTimer();
+        Instructions = BuildFreehandPrompt(),
+        Tools = [bashTool],
+    },
+});
 
-        Console.WriteLine($"\nFreehand:\n{response.Text}");
-        Console.WriteLine(built.Meter.FormatStatusLine());
-        Console.WriteLine(
-            $"Transcript edits: {built.FileHistory?.ModelEditCount ?? 0} " +
-            $"(reverted: {built.FileHistory?.RevertedEditCount ?? 0})");
-    }
-    finally
-    {
-        await built.DisposeAndVerifyShutdownAsync();
-    }
+// Raise the iteration cap after construction so budget and context limits govern termination instead of a low turn cap.
+FunctionInvokingChatClient ficc = agent.GetService<FunctionInvokingChatClient>()
+    ?? throw new InvalidOperationException("Expected ChatClientAgent to configure a FunctionInvokingChatClient.");
+ficc.MaximumIterationsPerRequest = MaxIterations;
 
-    // Verify with an independent read-only copy of tests and data so we never rely on model self-reporting.
-    VerificationResult verification = await scenario.VerifyAsync(workspace);
-    Console.WriteLine($"External verification: {verification.Summary}");
-    if (!verification.Passed && !string.IsNullOrWhiteSpace(verification.Details))
-    {
-        Console.WriteLine(verification.Details);
-    }
+AgentSession session = await agent.CreateSessionAsync();
+AgentResponse response = await agent.RunAsync(taskPrompt, session);
+meter.StopTimer();
 
-    // The workspace is kept for inspection. Its files are model-written: do not run them on the host.
-    Console.WriteLine($"Final transcript: {Path.Join(workspace, FreehandAgentFactory.TranscriptFileName)}");
-    return verification.Passed ? 0 : 1;
-}
+Console.WriteLine($"\nFreehand:\n{response.Text}");
+Console.WriteLine(meter.FormatStatusLine());
+Console.WriteLine($"Transcript edits: {historyProvider.ModelEditCount} (reverted: {historyProvider.RevertedEditCount})");
 
-static string? GetArgValue(string[] arguments, string flag)
-{
-    for (int i = 0; i < arguments.Length - 1; i++)
-    {
-        if (string.Equals(arguments[i], flag, StringComparison.OrdinalIgnoreCase))
-        {
-            return arguments[i + 1];
-        }
-    }
+// The workspace is kept for inspection. Its files are model-written: do not run them on the host.
+Console.WriteLine($"Final transcript: {Path.Join(workspace, TranscriptFileName)}");
 
-    return null;
-}
+// A ~200-word descriptive prompt explaining only how the Freehand runtime works.
+// No workflow steps, no behavioral rules, no tool-selection prescriptions, and no runtime reminders.
+static string BuildFreehandPrompt() =>
+    $"""
+    You are running inside a minimal agent runtime in a .NET 11 SDK Linux container.
 
-static List<string> ParseCsvArg(string[] arguments, string flag, IReadOnlyList<string> defaults)
-{
-    string? raw = GetArgValue(arguments, flag);
-    if (string.IsNullOrWhiteSpace(raw))
-    {
-        return [.. defaults];
-    }
+    How the runtime works:
+    - You have one tool, `bash`, which runs a command in a persistent shell inside `/workspace`
+      (no network access). The default timeout is {FreehandShell.DefaultTimeoutSeconds} seconds;
+      pass `timeout_s` (1 to {FreehandShell.MaxTimeoutSeconds}) to override it per command.
+      The working directory and exported variables persist between calls. Output above
+      {FreehandShell.OutputLimitBytes:N0} bytes per stream is truncated in the middle.
+    - Each turn, the runtime sends your context to the model and runs the tool calls you make.
+      When you reply without calling a tool, the run ends and that reply is your final answer.
+    - Your context is the JSON Lines file `/workspace/{TranscriptFileName}`. Each line is one
+      serialized message (role + contents). The assistant tool-call message is saved before
+      `bash` executes. If you edit the transcript during a tool call, preserve unresolved tool
+      calls and both sides of every retained call/result pair; invalid edits are reverted.
+      The runtime reloads your edited file before the next model call.
+    - Every tool result ends with a status line: turn number, context size against the context
+      limit, cumulative tokens, estimated cost against the budget, and elapsed time. The run
+      stops when the budget is used up, or before a model call whose context would exceed the limit.
 
-    return raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
-}
-
-static int ParseIntArg(string[] arguments, string flag, int defaultValue)
-{
-    string? raw = GetArgValue(arguments, flag);
-    return int.TryParse(raw, out int value) && value > 0 ? value : defaultValue;
-}
-
-static int? ParseOptionalIntArg(string[] arguments, string flag)
-{
-    string? raw = GetArgValue(arguments, flag);
-    return int.TryParse(raw, out int value) && value > 0 ? value : null;
-}
-
-static ReasoningEffort? ParseEffortArg(string[] arguments, string flag)
-{
-    string? raw = GetArgValue(arguments, flag);
-    if (string.IsNullOrWhiteSpace(raw))
-    {
-        return null;
-    }
-
-    return raw.ToUpperInvariant() switch
-    {
-        "NONE" => ReasoningEffort.None,
-        "LOW" => ReasoningEffort.Low,
-        "MEDIUM" => ReasoningEffort.Medium,
-        "HIGH" => ReasoningEffort.High,
-        _ => throw new ArgumentException($"Unsupported --effort value '{raw}'. Use none, low, medium, or high."),
-    };
-}
-
-static List<HarnessArm> ParseArmsArg(string[] arguments, string flag)
-{
-    string? raw = GetArgValue(arguments, flag);
-    if (string.IsNullOrWhiteSpace(raw))
-    {
-        return [HarnessArm.DefaultHarness, HarnessArm.LeanHarness, HarnessArm.Freehand];
-    }
-
-    List<HarnessArm> result = [];
-    foreach (string token in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-    {
-        if (!Enum.TryParse(token, ignoreCase: true, out HarnessArm parsed))
-        {
-            throw new ArgumentException($"Unknown arm '{token}'. Valid values: DefaultHarness, LeanHarness, Freehand.");
-        }
-
-        result.Add(parsed);
-    }
-
-    return result;
-}
-
-static List<IBenchmarkScenario> ParseScenariosArg(string[] arguments, string flag)
-{
-    string? raw = GetArgValue(arguments, flag);
-    if (string.IsNullOrWhiteSpace(raw))
-    {
-        return [.. BenchmarkRunner.AllScenarios];
-    }
-
-    Dictionary<string, IBenchmarkScenario> map = BenchmarkRunner.AllScenarios
-        .ToDictionary(s => s.Id, StringComparer.OrdinalIgnoreCase);
-
-    List<IBenchmarkScenario> result = [];
-    foreach (string token in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-    {
-        if (!map.TryGetValue(token, out IBenchmarkScenario? scenario))
-        {
-            throw new ArgumentException($"Unknown task '{token}'. Valid values: {string.Join(", ", map.Keys)}.");
-        }
-
-        result.Add(scenario);
-    }
-
-    return result;
-}
+    Nothing else is decided for you. How you approach the task, which commands or scripts you
+    write, and how you manage your context are all yours to decide.
+    """;
