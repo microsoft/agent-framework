@@ -51,9 +51,9 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
     private static readonly IReadOnlyDictionary<string, ToolResultReducer> s_emptyReducers =
         new Dictionary<string, ToolResultReducer>(0, StringComparer.Ordinal);
 
-    // Deterministic stage identifier persisted on each reduced FunctionResultContent so repeated
-    // passes, session JSON round-trips, and later pipeline stages all remember which stages ran.
-    private readonly string _stageId;
+    // Marker persisted on each reduced FunctionResultContent so repeated passes, session JSON
+    // round-trips, and later pipeline stages all remember which reduction stages already ran.
+    private readonly string _stageMarker;
 
     /// <summary>
     /// The default minimum number of most-recent non-system groups to preserve untouched.
@@ -74,7 +74,7 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
     public ToolResultReductionCompactionStrategy(
         ToolResultReducer reducer,
         CompactionTrigger trigger)
-        : this(reducer, trigger, DefaultMinimumPreserved, target: null)
+        : this(reducer, trigger, DefaultMinimumPreserved, target: null, stageId: null)
     {
     }
 
@@ -100,12 +100,44 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
         CompactionTrigger trigger,
         int minimumPreservedGroups,
         CompactionTrigger? target)
+        : this(reducer, trigger, minimumPreservedGroups, target, stageId: null)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ToolResultReductionCompactionStrategy"/> class
+    /// using a single reducer applied to all tool results with explicit preservation, target, and stage identity settings.
+    /// </summary>
+    /// <param name="reducer">
+    /// The <see cref="ToolResultReducer"/> invoked for each <see cref="FunctionResultContent"/>.
+    /// </param>
+    /// <param name="trigger">
+    /// The <see cref="CompactionTrigger"/> that controls when reduction proceeds.
+    /// </param>
+    /// <param name="minimumPreservedGroups">
+    /// The minimum number of most-recent non-system message groups to preserve untouched.
+    /// </param>
+    /// <param name="target">
+    /// An optional target condition that controls when reduction stops. When <see langword="null"/>,
+    /// defaults to the inverse of <paramref name="trigger"/>.
+    /// </param>
+    /// <param name="stageId">
+    /// An optional serialization-stable identifier for this reduction stage. Provide a distinct value when
+    /// composing multiple factory-created strategy instances that share the same reducer delegate method.
+    /// When <see langword="null"/>, a deterministic identifier is derived from the configured reducers and preservation floor.
+    /// </param>
+    public ToolResultReductionCompactionStrategy(
+        ToolResultReducer reducer,
+        CompactionTrigger trigger,
+        int minimumPreservedGroups,
+        CompactionTrigger? target,
+        string? stageId)
         : base(trigger, target)
     {
         this.DefaultReducer = Throw.IfNull(reducer);
         this.ToolResultReducers = s_emptyReducers;
         this.MinimumPreservedGroups = EnsureNonNegative(minimumPreservedGroups);
-        this._stageId = this.BuildStageId();
+        (this.StageId, this._stageMarker) = this.ResolveStageIdentity(stageId);
     }
 
     /// <summary>
@@ -130,18 +162,24 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
     /// An optional fallback <see cref="ToolResultReducer"/> applied when a tool name is not present
     /// in <paramref name="toolResultReducers"/>. When <see langword="null"/>, unregistered tools are left untouched.
     /// </param>
+    /// <param name="stageId">
+    /// An optional serialization-stable identifier for this reduction stage. Provide a distinct value when
+    /// composing multiple factory-created strategy instances that share the same reducer delegate method.
+    /// When <see langword="null"/>, a deterministic identifier is derived from the configured reducers and preservation floor.
+    /// </param>
     public ToolResultReductionCompactionStrategy(
         IReadOnlyDictionary<string, ToolResultReducer> toolResultReducers,
         CompactionTrigger trigger,
         int minimumPreservedGroups = DefaultMinimumPreserved,
         CompactionTrigger? target = null,
-        ToolResultReducer? defaultReducer = null)
+        ToolResultReducer? defaultReducer = null,
+        string? stageId = null)
         : base(trigger, target)
     {
         this.ToolResultReducers = CopyReducers(Throw.IfNull(toolResultReducers));
         this.DefaultReducer = defaultReducer;
         this.MinimumPreservedGroups = EnsureNonNegative(minimumPreservedGroups);
-        this._stageId = this.BuildStageId();
+        (this.StageId, this._stageMarker) = this.ResolveStageIdentity(stageId);
     }
 
     /// <summary>
@@ -159,6 +197,12 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
     /// <see cref="ToolResultReducers"/>.
     /// </summary>
     public ToolResultReducer? DefaultReducer { get; }
+
+    /// <summary>
+    /// Gets the serialization-stable identifier used to track which tool results have already been
+    /// reduced by this strategy stage.
+    /// </summary>
+    public string StageId { get; }
 
     /// <inheritdoc/>
     protected override async ValueTask<bool> CompactCoreAsync(CompactionMessageIndex index, ILogger logger, CancellationToken cancellationToken)
@@ -351,8 +395,8 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
         // preserve earlier stages' completion state across turns and session round-trips.
         string? existingStages = GetReducedStages(candidate) ?? GetReducedStages(original);
         properties[ReducedStagesPropertyKey] = string.IsNullOrEmpty(existingStages)
-            ? this._stageId
-            : $"{existingStages}\n{this._stageId}";
+            ? this._stageMarker
+            : $"{existingStages}\n{this._stageMarker}";
 
         normalized.AdditionalProperties = properties;
         return normalized;
@@ -368,13 +412,31 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
 
         foreach (string stage in stages!.Split('\n'))
         {
-            if (string.Equals(stage, this._stageId, StringComparison.Ordinal))
+            if (string.Equals(stage, this._stageMarker, StringComparison.Ordinal))
             {
                 return true;
             }
         }
 
         return false;
+    }
+
+    private (string StageId, string StageMarker) ResolveStageIdentity(string? stageId)
+    {
+        if (stageId is not null)
+        {
+            Throw.IfNullOrWhitespace(stageId);
+            if (stageId.IndexOfAny(['\r', '\n']) >= 0)
+            {
+                throw new ArgumentException("Stage identifier cannot contain line breaks.", nameof(stageId));
+            }
+
+            // Prefix explicit stage markers internally so they never collide with auto-generated "v1:" IDs.
+            return (stageId, $"custom:{stageId}");
+        }
+
+        string generated = this.BuildStageId();
+        return (generated, generated);
     }
 
     private static string? GetReducedStages(FunctionResultContent content)

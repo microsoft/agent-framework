@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -578,6 +579,43 @@ public sealed class CompactionProviderTests
     }
 
     [Fact]
+    public async Task InvokingAsyncPreservesExternalSourceAcrossTwoStageReductionChainOnFirstTurnAsync()
+    {
+        // Arrange — two reduction stages run in one pipeline on a brand-new External tool exchange
+        ToolResultReductionCompactionStrategy stage1 = new(
+            (context, _) => new ValueTask<FunctionResultContent?>(context.CreateReducedResult("stage-1-result")),
+            CompactionTriggers.Always);
+        ToolResultReductionCompactionStrategy stage2 = new(
+            (context, _) => new ValueTask<FunctionResultContent?>(context.CreateReducedResult("stage-2-result")),
+            CompactionTriggers.Always);
+        PipelineCompactionStrategy pipeline = new(stage1, stage2);
+        CompactionProvider provider = new(pipeline);
+
+        Mock<AIAgent> mockAgent = new() { CallBase = true };
+        TestAgentSession session = new();
+
+        List<ChatMessage> messages =
+        [
+            new ChatMessage(ChatRole.User, "Search"),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", "original-large-payload")]),
+        ];
+
+        // Act — Turn 1 runs Stage 1 then Stage 2
+        AIContext result = await provider.InvokingAsync(new AIContextProvider.InvokingContext(
+            mockAgent.Object,
+            session,
+            new AIContext { Messages = messages }));
+
+        // Assert — final Stage 2 replacement still carries External source on Turn 1 so history storage persists it
+        List<ChatMessage> resultList = [.. result.Messages!];
+        Assert.Equal(3, resultList.Count);
+        Assert.Equal("stage-2-result", ((FunctionResultContent)resultList[2].Contents[0]).Result);
+        Assert.Equal(AgentRequestMessageSourceType.External, resultList[1].GetAgentRequestMessageSourceType());
+        Assert.Equal(AgentRequestMessageSourceType.External, resultList[2].GetAgentRequestMessageSourceType());
+    }
+
+    [Fact]
     public async Task InvokingAsyncDoesNotMutateCallerAdditionalPropertiesAcrossPassesAsync()
     {
         // Arrange — caller messages carry pre-existing AdditionalProperties (exposes shallow ChatMessage.Clone leak)
@@ -804,7 +842,6 @@ public sealed class CompactionProviderTests
         protected override ValueTask<bool> CompactCoreAsync(CompactionMessageIndex index, ILogger logger, CancellationToken cancellationToken)
         {
             int seenToolGroups = 0;
-            int offset = 0;
             List<int> toolGroupIndices = [];
             for (int i = 0; i < index.Groups.Count; i++)
             {
@@ -814,9 +851,8 @@ public sealed class CompactionProviderTests
                 }
             }
 
-            foreach (int originalIdx in toolGroupIndices)
+            foreach (int idx in toolGroupIndices.Select((originalIdx, offset) => originalIdx + offset))
             {
-                int idx = originalIdx + offset;
                 seenToolGroups++;
                 if (seenToolGroups == 2 && shouldThrowOnSecond())
                 {
@@ -830,7 +866,6 @@ public sealed class CompactionProviderTests
                 toolClone.Contents = [new FunctionResultContent(originalResult.CallId, "reduced")];
 
                 index.ReplaceGroup(idx, CompactionGroupKind.ToolCall, [callClone, toolClone], "Reduced");
-                offset++;
             }
 
             return new ValueTask<bool>(seenToolGroups > 0);

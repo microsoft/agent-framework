@@ -241,13 +241,30 @@ public sealed class CompactionProvider : AIContextProvider
             bool shouldStampDerivedGroupAsChatHistory = false;
             if (isDerivedGroup)
             {
-                shouldStampDerivedGroupAsChatHistory =
-                    group.Kind == CompactionGroupKind.Summary
-                    || groupIndex == 0
-                    || !messageIndex.Groups[groupIndex - 1].IsExcluded
-                    || !CompactionMessageIndex.IsRawGroup(messageIndex.Groups[groupIndex - 1])
-                    || messageIndex.Groups[groupIndex - 1].Messages.All(
-                        m => m.GetAgentRequestMessageSourceType() == AgentRequestMessageSourceType.ChatHistory);
+                if (group.Kind == CompactionGroupKind.Summary)
+                {
+                    shouldStampDerivedGroupAsChatHistory = true;
+                }
+                else
+                {
+                    // Walk back across any excluded intermediate derived groups (for example in a
+                    // multi-stage reduction pipeline) to resolve source attribution from the original raw group.
+                    int originIndex = groupIndex - 1;
+                    while (originIndex >= 0
+                        && messageIndex.Groups[originIndex].IsExcluded
+                        && messageIndex.Groups[originIndex].IsDerived
+                        && messageIndex.Groups[originIndex].Kind != CompactionGroupKind.Summary)
+                    {
+                        originIndex--;
+                    }
+
+                    shouldStampDerivedGroupAsChatHistory =
+                        originIndex < 0
+                        || !messageIndex.Groups[originIndex].IsExcluded
+                        || !CompactionMessageIndex.IsRawGroup(messageIndex.Groups[originIndex])
+                        || messageIndex.Groups[originIndex].Messages.All(
+                            m => m.GetAgentRequestMessageSourceType() == AgentRequestMessageSourceType.ChatHistory);
+                }
             }
 
             foreach (ChatMessage message in group.Messages)

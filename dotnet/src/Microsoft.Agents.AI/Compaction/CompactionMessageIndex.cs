@@ -182,29 +182,52 @@ public sealed class CompactionMessageIndex
     {
         int index = startIndex;
 
-        // If a previous invocation ended on an assistant tool-call message and the appended delta
-        // starts with its tool result(s), merge them into the trailing raw ToolCall group so the
-        // assistant call and tool results remain grouped atomically.
+        // If a previous invocation ended on an assistant tool-call message (or a reduced partial
+        // parallel tool-call exchange) and the appended delta starts with tool result(s), merge them
+        // into the trailing raw ToolCall group and, when that raw group has an active derived ToolCall
+        // replacement, into the active replacement as well so late parallel results are not orphaned.
         if (index < messages.Count &&
             messages[index].Role == ChatRole.Tool &&
-            this.TryFindTrailingOpenToolCallGroupIndex(out int trailingToolGroupIndex))
+            this.TryFindTrailingOpenToolCallGroups(out int rawToolGroupIndex, out int activeDerivedToolGroupIndex))
         {
-            CompactionMessageGroup existingGroup = this.Groups[trailingToolGroupIndex];
-            List<ChatMessage> mergedMessages = [.. existingGroup.Messages];
-
+            List<ChatMessage> deltaMessages = [];
             while (index < messages.Count &&
                    (messages[index].Role == ChatRole.Tool ||
                     (messages[index].Role == ChatRole.Assistant && HasOnlyReasoning(messages[index]))))
             {
-                mergedMessages.Add(messages[index]);
+                deltaMessages.Add(messages[index]);
                 index++;
             }
 
-            this.Groups[trailingToolGroupIndex] = CreateGroup(
+            CompactionMessageGroup existingRawGroup = this.Groups[rawToolGroupIndex];
+            List<ChatMessage> mergedRawMessages = [.. existingRawGroup.Messages, .. deltaMessages];
+            CompactionMessageGroup updatedRawGroup = CreateGroup(
                 CompactionGroupKind.ToolCall,
-                mergedMessages,
+                mergedRawMessages,
                 this.Tokenizer,
-                existingGroup.TurnIndex);
+                existingRawGroup.TurnIndex);
+            updatedRawGroup.IsExcluded = existingRawGroup.IsExcluded;
+            updatedRawGroup.ExcludeReason = existingRawGroup.ExcludeReason;
+            this.Groups[rawToolGroupIndex] = updatedRawGroup;
+
+            if (activeDerivedToolGroupIndex >= 0)
+            {
+                CompactionMessageGroup existingDerivedGroup = this.Groups[activeDerivedToolGroupIndex];
+                List<ChatMessage> mergedDerivedMessages = [.. existingDerivedGroup.Messages];
+                for (int d = 0; d < deltaMessages.Count; d++)
+                {
+                    ChatMessage deltaClone = deltaMessages[d].Clone();
+                    deltaClone.AdditionalProperties = deltaMessages[d].AdditionalProperties?.Clone();
+                    mergedDerivedMessages.Add(deltaClone);
+                }
+
+                this.Groups[activeDerivedToolGroupIndex] = CreateGroup(
+                    CompactionGroupKind.ToolCall,
+                    mergedDerivedMessages,
+                    this.Tokenizer,
+                    existingDerivedGroup.TurnIndex,
+                    isDerived: true);
+            }
         }
 
         while (index < messages.Count)
@@ -527,7 +550,7 @@ public sealed class CompactionMessageIndex
         return total;
     }
 
-    private static int ComputeContentByteCount(AIContent content)
+    private static int ComputeContentByteCount(AIContent content, int depth = 0)
     {
         switch (content)
         {
@@ -550,14 +573,14 @@ public sealed class CompactionMessageIndex
                     foreach (KeyValuePair<string, object?> arg in call.Arguments)
                     {
                         callBytes += GetStringByteCount(arg.Key);
-                        callBytes += EstimateObjectByteCount(arg.Value);
+                        callBytes += EstimateObjectByteCount(arg.Value, depth + 1);
                     }
                 }
 
                 return callBytes;
 
             case FunctionResultContent result:
-                return GetStringByteCount(result.CallId) + EstimateObjectByteCount(result.Result);
+                return GetStringByteCount(result.CallId) + EstimateObjectByteCount(result.Result, depth + 1);
 
             case ErrorContent error:
                 return GetStringByteCount(error.Message) + GetStringByteCount(error.ErrorCode) + GetStringByteCount(error.Details);
@@ -572,24 +595,43 @@ public sealed class CompactionMessageIndex
 
     private const int MaxObjectEstimationDepth = 8;
 
-    private bool TryFindTrailingOpenToolCallGroupIndex(out int groupIndex)
+    private bool TryFindTrailingOpenToolCallGroups(out int rawGroupIndex, out int activeDerivedGroupIndex)
     {
         for (int i = this.Groups.Count - 1; i >= 0; i--)
         {
             CompactionMessageGroup group = this.Groups[i];
             if (IsRawGroup(group))
             {
-                if (!group.IsExcluded && group.Kind == CompactionGroupKind.ToolCall)
+                if (group.Kind == CompactionGroupKind.ToolCall)
                 {
-                    groupIndex = i;
-                    return true;
+                    if (!group.IsExcluded)
+                    {
+                        rawGroupIndex = i;
+                        activeDerivedGroupIndex = -1;
+                        return true;
+                    }
+
+                    // If the raw ToolCall group was replaced by a structure-preserving derived ToolCall
+                    // group (for example after reducing an earlier parallel result), locate the active
+                    // derived replacement so late results merge into both raw tracking and active output.
+                    for (int j = this.Groups.Count - 1; j > i; j--)
+                    {
+                        CompactionMessageGroup candidate = this.Groups[j];
+                        if (!candidate.IsExcluded && candidate.IsDerived && candidate.Kind == CompactionGroupKind.ToolCall)
+                        {
+                            rawGroupIndex = i;
+                            activeDerivedGroupIndex = j;
+                            return true;
+                        }
+                    }
                 }
 
                 break;
             }
         }
 
-        groupIndex = -1;
+        rawGroupIndex = -1;
+        activeDerivedGroupIndex = -1;
         return false;
     }
 
@@ -610,14 +652,19 @@ public sealed class CompactionMessageIndex
 
             case byte[] bytes:
                 return bytes.Length;
-
-            case AIContent aiContent:
-                return ComputeContentByteCount(aiContent);
         }
 
+        // Enforce the recursion bound before traversing AIContent, dictionaries, or enumerables
+        // so cyclic graphs (such as a FunctionResultContent inside its own List<object> payload)
+        // cannot cause a StackOverflowException.
         if (depth >= MaxObjectEstimationDepth)
         {
             return GetStringByteCount(value.ToString());
+        }
+
+        if (value is AIContent aiContent)
+        {
+            return ComputeContentByteCount(aiContent, depth + 1);
         }
 
         if (value is IDictionary dictionary)

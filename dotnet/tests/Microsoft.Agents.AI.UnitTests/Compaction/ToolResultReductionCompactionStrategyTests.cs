@@ -35,6 +35,9 @@ public sealed class ToolResultReductionCompactionStrategyTests
         Assert.Throws<ArgumentNullException>(() => new ToolResultReductionCompactionStrategy(nullReducers, CompactionTriggers.Always));
         Assert.Throws<ArgumentNullException>(() => new ToolResultReductionCompactionStrategy(reducers, null!));
         Assert.Throws<ArgumentException>(() => new ToolResultReductionCompactionStrategy(reducersWithNull, CompactionTriggers.Always));
+        Assert.Throws<ArgumentException>(() => new ToolResultReductionCompactionStrategy(ReducerAsync, CompactionTriggers.Always, 0, null, "   "));
+        Assert.Throws<ArgumentException>(() => new ToolResultReductionCompactionStrategy(ReducerAsync, CompactionTriggers.Always, 0, null, "stage\n1"));
+        Assert.Throws<ArgumentException>(() => new ToolResultReductionCompactionStrategy(reducers, CompactionTriggers.Always, stageId: "stage\r1"));
     }
 
     [Fact]
@@ -814,6 +817,123 @@ public sealed class ToolResultReductionCompactionStrategyTests
         List<ChatMessage> afterPass2 = [.. index.GetIncludedMessages()];
         Assert.Equal("ok", ((FunctionResultContent)afterPass2[2].Contents[0]).Result);
         Assert.Equal("ok", ((FunctionResultContent)afterPass2[3].Contents[0]).Result);
+    }
+
+    [Fact]
+    public async Task PipelineFactoryCreatedStagesWithExplicitStageIdsDoNotCollideAsync()
+    {
+        // Arrange — factory produces two strategy instances sharing the exact same closure method with different captured limits
+        List<int> appliedLimits = [];
+        ToolResultReductionCompactionStrategy CreateStage(int maxChars, string stageId) =>
+            new(
+                (context, _) =>
+                {
+                    appliedLimits.Add(maxChars);
+                    string text = context.GetResultAsString() ?? string.Empty;
+                    return new ValueTask<FunctionResultContent?>(
+                        text.Length <= maxChars ? null : context.CreateReducedResult(text[..maxChars]));
+                },
+                CompactionTriggers.Always,
+                minimumPreservedGroups: 0,
+                target: null,
+                stageId: stageId);
+
+        ToolResultReductionCompactionStrategy stage1 = CreateStage(maxChars: 20, stageId: "soft-limit");
+        ToolResultReductionCompactionStrategy stage2 = CreateStage(maxChars: 8, stageId: "tight-limit");
+        Assert.Equal("soft-limit", stage1.StageId);
+        Assert.Equal("tight-limit", stage2.StageId);
+
+        PipelineCompactionStrategy pipeline = new(stage1, stage2);
+        CompactionProvider provider = new(pipeline);
+        Mock<AIAgent> mockAgent = new() { CallBase = true };
+        ChatClientAgentSession session = new();
+
+        List<ChatMessage> turn1Messages =
+        [
+            new ChatMessage(ChatRole.User, "Search"),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")]),
+        ];
+
+        // Act — Turn 1 runs both factory-created stages; after session round-trip, Turn 2 skips both
+        AIContext turn1Result = await provider.InvokingAsync(new AIContextProvider.InvokingContext(
+            mockAgent.Object,
+            session,
+            new AIContext { Messages = turn1Messages }));
+
+        JsonElement serialized = session.Serialize();
+        ChatClientAgentSession restoredSession = ChatClientAgentSession.Deserialize(serialized);
+
+        AIContext turn2Result = await provider.InvokingAsync(new AIContextProvider.InvokingContext(
+            mockAgent.Object,
+            restoredSession,
+            new AIContext
+            {
+                Messages =
+                [
+                    .. turn1Messages,
+                    new ChatMessage(ChatRole.Assistant, "Done."),
+                    new ChatMessage(ChatRole.User, "Next"),
+                ],
+            }));
+
+        // Assert — both stages ran once on Turn 1, and neither re-ran after deserialization on Turn 2
+        Assert.Equal([20, 8], appliedLimits);
+        Assert.Equal("01234567", ((FunctionResultContent)turn1Result.Messages!.ElementAt(2).Contents[0]).Result);
+        Assert.Equal("01234567", ((FunctionResultContent)turn2Result.Messages!.ElementAt(2).Contents[0]).Result?.ToString());
+    }
+
+    [Fact]
+    public async Task CompactionProviderWithFormattedJsonElementDoesNotRebuildAfterSessionRoundTripAsync()
+    {
+        // Arrange — pretty-printed JSON payload on Turn 1 (null MessageId); session serialization rewrites it compact
+        int reducerCalls = 0;
+        ToolResultReductionCompactionStrategy strategy = new(
+            (context, _) => new ValueTask<FunctionResultContent?>(context.CreateReducedResult($"reduced-{++reducerCalls}")),
+            CompactionTriggers.Always);
+        CompactionProvider provider = new(strategy);
+        Mock<AIAgent> mockAgent = new() { CallBase = true };
+        ChatClientAgentSession session = new();
+
+        const string PrettyJson = "{\n  \"hits\": 1,\n  \"items\": [ \"a\", \"b\" ]\n}";
+        using JsonDocument prettyDoc1 = JsonDocument.Parse(PrettyJson);
+        using JsonDocument prettyDoc2 = JsonDocument.Parse(PrettyJson);
+
+        await provider.InvokingAsync(new AIContextProvider.InvokingContext(
+            mockAgent.Object,
+            session,
+            new AIContext
+            {
+                Messages =
+                [
+                    new ChatMessage(ChatRole.User, "Search"),
+                    new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]),
+                    new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", prettyDoc1.RootElement.Clone())]),
+                ],
+            }));
+
+        // Act — serialize/deserialize session (which compacts JSON whitespace) and supply pretty JSON again on Turn 2
+        JsonElement serialized = session.Serialize();
+        ChatClientAgentSession restoredSession = ChatClientAgentSession.Deserialize(serialized);
+
+        AIContext turn2Result = await provider.InvokingAsync(new AIContextProvider.InvokingContext(
+            mockAgent.Object,
+            restoredSession,
+            new AIContext
+            {
+                Messages =
+                [
+                    new ChatMessage(ChatRole.User, "Search"),
+                    new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]),
+                    new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", prettyDoc2.RootElement.Clone())]),
+                    new ChatMessage(ChatRole.Assistant, "Answer."),
+                    new ChatMessage(ChatRole.User, "Follow-up"),
+                ],
+            }));
+
+        // Assert — cursor matched structurally despite formatting rewrite; reducer did not re-run
+        Assert.Equal(1, reducerCalls);
+        Assert.Equal("reduced-1", ((FunctionResultContent)turn2Result.Messages!.ElementAt(2).Contents[0]).Result?.ToString());
     }
 
     private sealed class ScriptedChatClient(Func<IEnumerable<ChatMessage>, ChatResponse> handler) : IChatClient

@@ -153,6 +153,8 @@ internal static class ChatMessageContentEquality
         return true;
     }
 
+    private const int MaxJsonComparisonDepth = 64;
+
     internal static bool ValuesEqual(object? left, object? right)
     {
         if (ReferenceEquals(left, right))
@@ -165,15 +167,127 @@ internal static class ChatMessageContentEquality
             return false;
         }
 
-        // JsonElement does not override Equals for value equality, so independently deserialized
-        // elements with identical JSON would otherwise break cursor matching when MessageId is null.
-        if (left is JsonElement leftJson && right is JsonElement rightJson)
+        // JsonElement does not override Equals for value equality, formatting may differ after
+        // session serialization, and CLR primitives stored in object? properties deserialize back as JsonElement.
+        if (left is JsonElement leftJson)
         {
-            return leftJson.ValueKind == rightJson.ValueKind &&
-                string.Equals(leftJson.GetRawText(), rightJson.GetRawText(), StringComparison.Ordinal);
+            return right is JsonElement rightJson
+                ? JsonElementsEqual(leftJson, rightJson)
+                : JsonElementEqualsObject(leftJson, right);
+        }
+
+        if (right is JsonElement rightOnlyJson)
+        {
+            return JsonElementEqualsObject(rightOnlyJson, left);
         }
 
         return Equals(left, right);
+    }
+
+    private static bool JsonElementEqualsObject(JsonElement element, object value) =>
+        element.ValueKind switch
+        {
+            JsonValueKind.String => value is string text && string.Equals(element.GetString(), text, StringComparison.Ordinal),
+            JsonValueKind.True => value is true,
+            JsonValueKind.False => value is false,
+            JsonValueKind.Number => JsonNumberEqualsObject(element, value),
+            _ => false,
+        };
+
+    private static bool JsonNumberEqualsObject(JsonElement element, object value) =>
+        value switch
+        {
+            byte b => element.TryGetDecimal(out decimal d) && d == b,
+            sbyte sb => element.TryGetDecimal(out decimal d) && d == sb,
+            short s => element.TryGetDecimal(out decimal d) && d == s,
+            ushort us => element.TryGetDecimal(out decimal d) && d == us,
+            int i => element.TryGetDecimal(out decimal d) && d == i,
+            uint ui => element.TryGetDecimal(out decimal d) && d == ui,
+            long l => element.TryGetDecimal(out decimal d) && d == l,
+            ulong ul => element.TryGetDecimal(out decimal d) && d == ul,
+            decimal dec => element.TryGetDecimal(out decimal d) && d == dec,
+            float f => element.TryGetDouble(out double dbl) && dbl.Equals(f),
+            double dblVal => element.TryGetDouble(out double dbl) && dbl.Equals(dblVal),
+            _ => false,
+        };
+
+    private static bool JsonElementsEqual(JsonElement left, JsonElement right, int depth = 0)
+    {
+        if (left.ValueKind != right.ValueKind)
+        {
+            return false;
+        }
+
+        if (depth >= MaxJsonComparisonDepth)
+        {
+            return string.Equals(left.GetRawText(), right.GetRawText(), StringComparison.Ordinal);
+        }
+
+        switch (left.ValueKind)
+        {
+            case JsonValueKind.Object:
+                int leftCount = 0;
+                foreach (JsonProperty property in left.EnumerateObject())
+                {
+                    leftCount++;
+                    if (!right.TryGetProperty(property.Name, out JsonElement rightValue) ||
+                        !JsonElementsEqual(property.Value, rightValue, depth + 1))
+                    {
+                        return false;
+                    }
+                }
+
+                int rightCount = 0;
+                foreach (JsonProperty _ in right.EnumerateObject())
+                {
+                    rightCount++;
+                }
+
+                return leftCount == rightCount;
+
+            case JsonValueKind.Array:
+                if (left.GetArrayLength() != right.GetArrayLength())
+                {
+                    return false;
+                }
+
+                JsonElement.ArrayEnumerator leftEnum = left.EnumerateArray();
+                JsonElement.ArrayEnumerator rightEnum = right.EnumerateArray();
+                while (leftEnum.MoveNext() && rightEnum.MoveNext())
+                {
+                    if (!JsonElementsEqual(leftEnum.Current, rightEnum.Current, depth + 1))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+
+            case JsonValueKind.String:
+                return string.Equals(left.GetString(), right.GetString(), StringComparison.Ordinal);
+
+            case JsonValueKind.Number:
+                if (left.TryGetDecimal(out decimal leftDecimal) && right.TryGetDecimal(out decimal rightDecimal))
+                {
+                    return leftDecimal == rightDecimal;
+                }
+
+                if (left.TryGetDouble(out double leftDouble) && right.TryGetDouble(out double rightDouble))
+                {
+                    return leftDouble == rightDouble;
+                }
+
+                return string.Equals(left.GetRawText(), right.GetRawText(), StringComparison.Ordinal);
+
+            case JsonValueKind.True:
+            case JsonValueKind.False:
+            case JsonValueKind.Null:
+            case JsonValueKind.Undefined:
+                return true;
+
+            default:
+                return string.Equals(left.GetRawText(), right.GetRawText(), StringComparison.Ordinal);
+        }
     }
 
     private static bool HostedFileContentEquals(HostedFileContent a, HostedFileContent b) =>
