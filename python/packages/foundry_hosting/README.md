@@ -27,8 +27,8 @@ the split does not promote them.
   provider-specific `ChatOptions` extensions for typed option keys.
 - In Responses parsers, replace `request.request` with `request.raw_request` or `request.options`. The input and
   workflow response helpers are now synchronous.
-- The default Responses parser accepts only user messages and replies to host-issued requests. Use `parse_input` to
-  accept other input; see [Responses input policy](#responses-input-policy).
+- The default Responses parser accepts only user messages and approval replies. Use `parse_input` to accept other
+  input, including the result of a tool that the caller runs; see [Responses input policy](#responses-input-policy).
 - OAuth consent links default to known Foundry origins. `FoundryToolbox` rejects non-Foundry endpoints unless
   `allow_non_foundry_endpoint=True` is set.
 - Native workflow hosts no longer pass `session_id`, `user_id`, and `call_id` as tool runtime kwargs. Read trusted
@@ -523,23 +523,58 @@ track, or store data against the selected history contract.
 Without `parse_input`, the Responses host accepts only input that a user may write:
 
 - a string `input`, or `message` items with the `user` role;
-- replies to requests this host issued: `mcp_approval_response` (and its `mcp_approval_request`) for an approval,
-  and `function_call_output` or `computer_call_output` for a pending user-input or computer-use call. Approval
-  replies are bound to the native pending request. With `history_source="host_managed"`, each call output must
-  answer a call that this host issued in the conversation and that has no output yet; any other call output fails
-  the response. With the other history sources the host does not hold the transcript, so the inference service
-  or the agent's history provider pairs the output with its call.
+- approval replies: `mcp_approval_response` (and its `mcp_approval_request`). The host binds each reply to the
+  native pending request.
 
 Every other item is rejected with HTTP 400 (`invalid_value`) before a response is created, stored or streamed:
 `system`, `developer` and `assistant` messages, `function_call`, `computer_call`, `mcp_call` and other tool-call
-items, reasoning items, and `item_reference` items, which can resolve to any stored item. A caller who could send
-these items would be able to replace the agent's instructions or invent tool calls and results.
+items, call outputs, reasoning items, and `item_reference` items, which can resolve to any stored item. A caller
+who could send these items would be able to replace the agent's instructions or invent tool calls and results.
+
+*Call output* is Responses protocol terminology for the result of a tool call that the caller ran: a
+`function_call_output` or `computer_call_output` item. The host translates it to MAF `*_result` content in a
+`tool` role message: `function_result` and `computer_tool_result` respectively.
+
+#### Tools that the caller runs need `parse_input`
+
+An agent can hand a tool call to the caller instead of running it: a declaration-only function tool, a tool that
+asks the user for input, computer use, or a tool that the caller defined in the request. The caller runs the tool
+and returns the result as a call output. The default policy rejects call outputs, so the host of such an agent
+must supply `parse_input` and accept them there:
+
+```python
+def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+    # `tool` messages carry the caller's tool results (`function_result`, `computer_tool_result`).
+    messages = request.get_input_messages(allowed_roles={"user", "tool"})
+    return ParsedHostedAgentRequest(messages=messages, options={})
+```
+
+This is a deliberate opt-in, because the host cannot tell whose call a tool result answers. In the transcript, a
+call that the agent handed to the caller looks the same as a call that the host runs itself and that an earlier
+turn left without a result, for example a turn that failed after the model issued the call. Know what you accept
+before you write this parser:
+
+- **The host does not check a tool result against the transcript.** It does not verify that the result answers a
+  call this host issued, that the call still has no result, or that the caller was meant to run that tool. A
+  caller can therefore also supply the result of a host-run call that was left open, and the model will trust it.
+  The inference service or the agent's history provider pairs results with calls and may refuse a result that
+  matches no call, but that is not a security check. Decide whether this is acceptable for every tool the agent
+  has.
+- **The host still protects approvals.** A tool result for a call that waits for approval fails the response with
+  `invalid_prompt`, for every history source and for `store=false` turns, and the approval stays pending. The
+  caller sends the decision (`mcp_approval_response`), and the host then runs the tool itself. The host keeps no
+  session for the rejected response, so continue from the response that issued the approval request.
+
+When the agent asks the caller to run a tool and the host has no `parse_input`, the turn fails with `server_error`
+and a message that names `parse_input`: the caller could never return the result. The host recognizes these calls
+by their user-input request, so an agent that returns a bare tool call (for example with the function loop
+disabled) is not caught this way; the caller's call output is still rejected with HTTP 400.
 
 The AgentServer SDK stores the input of a turn even when the host then fails that turn, and returns it as history
 for the next one. Host-managed history therefore replays stored caller input only when the selected parser
-accepted it: an item the default policy rejects, an input a custom parser did not return messages for, and a call
-output with no pending call are all left out. This check identifies host output by the `response_id` that the AgentServer SDK
-records on every output item.
+accepted it: an item the default policy rejects and an input a custom parser did not return messages for are
+left out. This check identifies host output by the `response_id` that the AgentServer SDK records on every output
+item.
 
 To accept more, or less, convert the input in `parse_input`. `request.get_input_messages()` converts the current
 turn without applying the host's default input policy. Pass `allowed_roles` and/or `allowed_content_types` to filter
@@ -672,7 +707,9 @@ logging is enabled.
 The Responses host emits native `computer_call` and `computer_call_output` items, including ordered `actions`,
 screenshots, and typed safety checks. It restores `computer_call_output` from request input and both items from
 prior response history as
-`Content.from_computer_tool_call(...)` and `Content.from_computer_tool_result(...)`. The application must review
+`Content.from_computer_tool_call(...)` and `Content.from_computer_tool_result(...)`. The caller runs the actions
+and returns the `computer_call_output`, so a computer-use host needs a `parse_input` that accepts tool results; see
+[Tools that the caller runs need `parse_input`](#tools-that-the-caller-runs-need-parse_input). The application must review
 `pending_safety_checks` before executing actions and return a screenshot `Content` with explicit
 `acknowledged_safety_checks`; the host never acknowledges checks automatically. Results correlate to calls by
 `call_id`. When an upstream provider's item ID does not meet AgentServer's ID format, the host assigns a valid
@@ -969,9 +1006,10 @@ mix approvals and rejections. Middleware-queued approvals are issued one at a ti
 so clients answer the current issued batch before continuing with the next
 approval. Missing, duplicate, unknown, stale, or mismatched decisions fail before
 the agent runs, without changing the pending session. Do not combine an approval
-reply with a new user message. A batch may include
-`function_call_output` items; partial function-output continuations without approval
-replies retain their existing agent-host behavior. `ResponsesWorkflowHostServer`
+reply with a new user message. With a `parse_input` that accepts tool results, a batch
+may include `function_call_output` items for calls that the caller runs; partial
+function-output continuations without approval replies retain their existing
+agent-host behavior. `ResponsesWorkflowHostServer`
 requires the complete pending workflow batch, including MCP approvals and function
 outputs. Native Invocations workflows also require their complete pending reply batch.
 
