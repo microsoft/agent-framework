@@ -22,8 +22,9 @@ function validatePullRequest({ title, labels = [], files = [], packages }) {
     return { errors: [parsed.error], warnings, parsed };
   }
 
-  if (/\[BREAKING\]/i.test(title)) {
-    errors.push('Mark breaking changes with `!` before the colon, not `[BREAKING]`, e.g. `feat(python:core)!: …`.');
+  if (/^\[BREAKING\](?=\s|$)/i.test(parsed.description)) {
+    errors.push('Mark breaking changes with `!` before the colon, not a leading `[BREAKING]` description marker, '
+      + 'e.g. `feat(python:core)!: …`.');
   }
   const hasBreakingLabel = labels.some((label) => label.toLowerCase() === BREAKING_CHANGE_LABEL);
   if (hasBreakingLabel && !parsed.breaking) {

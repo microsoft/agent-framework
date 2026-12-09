@@ -101,15 +101,3 @@ jobs:
         with:
           repo-token: ${{ github.token }}
           pr-number: ${{ matrix.pr_number }}
-
-      # Add language, type and breaking change labels from the Conventional Commits title.
-      # GITHUB_TOKEN label events do not start label-pr-trigger.yml again.
-      - name: "PR: add labels from title"
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          PR_NUMBER: ${{ matrix.pr_number }}
-        with:
-          github-token: ${{ github.token }}
-          script: |
-            const { syncPullRequestLabels } = require('./.github/scripts/pr_label_writer.js');
-            await syncPullRequestLabels({ github, context, core, pullNumber: Number(process.env.PR_NUMBER) });

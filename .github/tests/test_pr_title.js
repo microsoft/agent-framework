@@ -114,6 +114,12 @@ describe('validatePullRequest', () => {
     assert.match(validate('fix(python:core): [BREAKING] x', ['python/packages/core/x.py']).errors.join(), /`!`/);
   });
 
+  it('allows literal [BREAKING] mentions after the description starts', () => {
+    const files = ['python/packages/core/x.py'];
+    assert.deepEqual(validate('fix(python:core): escape [BREAKING] in release notes', files).errors, []);
+    assert.deepEqual(validate('fix(python:core)!: mention [BREAKING] in release notes', files).errors, []);
+  });
+
   it('requires ! when the breaking change label is present', () => {
     const errors = validate('fix(python:core): x', ['python/packages/core/x.py'], ['breaking change']).errors;
     assert.match(errors.join(), /remove the label/);

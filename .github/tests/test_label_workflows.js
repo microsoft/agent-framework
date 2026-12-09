@@ -8,6 +8,7 @@ const { it } = require('node:test');
 const issueWorkflow = readFileSync(path.join(__dirname, '../workflows/label-issues.yml'), 'utf8');
 const prWorkflow = readFileSync(path.join(__dirname, '../workflows/label-pr.yml'), 'utf8');
 const prTriggerWorkflow = readFileSync(path.join(__dirname, '../workflows/label-pr-trigger.yml'), 'utf8');
+const prTitleLabelWorkflow = readFileSync(path.join(__dirname, '../workflows/label-pr-title.yml'), 'utf8');
 const titleWorkflow = readFileSync(path.join(__dirname, '../workflows/pr-title.yml'), 'utf8');
 const apiWorkflow = readFileSync(path.join(__dirname, '../workflows/python-api-compatibility.yml'), 'utf8');
 const mutationJob = issueWorkflow.slice(issueWorkflow.indexOf('\n  apply_labels:'));
@@ -50,10 +51,23 @@ it('writes PR labels only from a default-branch workflow_run', () => {
   );
   assert.match(prWorkflow, /await inspectWorkflowRunPullRequests\(\{ github, context, core \}\)/);
   assert.match(prWorkflow, /pr-number: \$\{\{ matrix\.pr_number \}\}/);
-  assert.match(prWorkflow, /await syncPullRequestLabels\(\{ github, context, core, pullNumber: /);
+  assert.doesNotMatch(prWorkflow, /syncPullRequestLabels/);
   for (const workflow of [mutationJob, prWorkflow, titleWorkflow]) {
     assert.doesNotMatch(workflow, /createWorkflowDispatch|actions: write/);
   }
+});
+
+it('labels PR titles with trusted metadata-only code when workflow files change', () => {
+  assert.match(prTitleLabelWorkflow, /^  pull_request_target:\n/m);
+  assert.match(prTitleLabelWorkflow, /^    types: \[opened, synchronize, reopened, edited, labeled, unlabeled\]$/m);
+  assert.match(prTitleLabelWorkflow, /^permissions: \{\}$/m);
+  assert.match(prTitleLabelWorkflow, /contents: read/);
+  assert.match(prTitleLabelWorkflow, /pull-requests: write/);
+  assert.match(prTitleLabelWorkflow, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
+  assert.match(prTitleLabelWorkflow, /persist-credentials: false/);
+  assert.match(prTitleLabelWorkflow,
+    /await syncPullRequestLabels\(\{ github, context, core, pullNumber: context\.payload\.pull_request\.number \}\)/);
+  assert.doesNotMatch(prTitleLabelWorkflow, /actions\/labeler|workflow_run|download-artifact|pull_request\.head/);
 });
 
 it('gates PR write jobs on a separate read-only file check', () => {
@@ -134,6 +148,15 @@ it('runs automation tests when the Dependabot configuration changes', () => {
     const trigger = workflow.match(new RegExp(`^  ${event}:\\n((?:    .*\\n|      .*\\n)+)`, 'm'));
     assert.ok(trigger, `Missing ${event} trigger`);
     assert.match(trigger[1], /^      - "\.github\/dependabot\.yml"$/m);
+  }
+});
+
+it('runs automation tests when the title-label workflow changes', () => {
+  const workflow = readFileSync(path.join(__dirname, '../workflows/github-automation-tests.yml'), 'utf8');
+  for (const event of ['pull_request', 'push']) {
+    const trigger = workflow.match(new RegExp(`^  ${event}:\\n((?:    .*\\n|      .*\\n)+)`, 'm'));
+    assert.ok(trigger, `Missing ${event} trigger`);
+    assert.match(trigger[1], /^      - "\.github\/workflows\/label-pr-title\.yml"$/m);
   }
 });
 
