@@ -23,7 +23,6 @@ const SCOPE = new RegExp(`^(?<languages>[a-z]+(?:,[a-z]+)*):(?<targets>${KEBAB}(
 const LEGACY_BREAKING = /^(?:(?:Python|\.NET):\s*)*\[BREAKING\](?=\s|$)/i;
 const BANG = /^[A-Za-z]+(?:\([^()]*\))?!: /;
 
-// Guardrail PA-2: parse the Conventional Commit PR title.
 /** Parse a PR title. Returns { ok: true, ... } or { ok: false, error }. */
 function parseTitle(title) {
   const trimmed = (title ?? '').trim();
@@ -192,7 +191,6 @@ function labelsForTitle(title) {
     labels.push(...parsed.languages.map((language) => LANGUAGE_LABELS[language]));
     labels.push(`${TYPE_LABEL_PREFIX}${parsed.type}`);
   }
-  // Guardrail CE-5: `!` in the title adds the `breaking change` label.
   if (isBreakingTitle(title)) {
     labels.push(BREAKING_CHANGE_LABEL);
   }

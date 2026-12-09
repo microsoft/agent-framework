@@ -12,7 +12,6 @@
 # and the PR, so new and renamed packages are valid scopes. Until the scripts exist on the base
 # branch, the PR's own copy is used.
 
-# Guardrail PA-2: Conventional Commit PR title is required (advisory first).
 name: PR title
 on:
   pull_request:
@@ -34,7 +33,6 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      # Guardrail RF-1: scripts come from the protected base with a read-only token, never the PR head.
       - name: Checkout base scripts and package manifests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,7 +68,6 @@ jobs:
             const roots = ['base', 'head'].map((name) => path.join(workspace, name));
             const baseScript = path.join(roots[0], '.github/scripts/pr_title.js');
             const headScript = path.join(roots[1], '.github/scripts/pr_title.js');
-            // Guardrail RF-1: prefer the base copy; the head copy is only a bootstrap fallback.
             const script = [baseScript, headScript].find((candidate) => fs.existsSync(candidate));
             if (!script) {
               core.notice('No PR title check exists on this branch yet; skipping.');
