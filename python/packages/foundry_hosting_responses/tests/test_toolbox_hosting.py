@@ -20,7 +20,6 @@ import pytest
 from agent_framework import (
     Agent,
     AgentSession,
-    CachingSkillsSource,
     Content,
     FunctionInvocationContext,
     FunctionMiddleware,
@@ -63,7 +62,6 @@ from azure.ai.agentserver.core import (
 )
 from azure.ai.agentserver.responses import InMemoryResponseProvider
 from mcp import MCPError
-from mcp.client.session import ClientSession
 from mcp.types import Prompt, Tool
 from pydantic import AnyUrl
 
@@ -1753,7 +1751,11 @@ async def test_skills_source_requires_connection() -> None:
 
 async def test_direct_skills_source_rebinds_legacy_reads_to_current_identity() -> None:
     server = _ToolboxLoopbackServer()
-    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/toolboxes/tb/mcp", load_tools=False)  # type: ignore
+    toolbox = FoundryToolbox(
+        _FakeCredential(),  # type: ignore
+        url="https://h.services.ai.azure.com/toolboxes/tb/mcp",
+        load_tools=False,
+    )
     await _attach_loopback_transport(toolbox, server)
     try:
         await _run_with_request_context("CALL-A", toolbox.connect)
@@ -1878,7 +1880,7 @@ async def test_cancelled_extension_discovery_releases_identity_admission() -> No
         await toolbox.close()
 
 
-async def test_extension_refresh_uses_listing_identity() -> None:
+async def test_extension_refresh_read_uses_listing_identity() -> None:
     server = _ToolboxLoopbackServer(skills_extension=True)
     toolbox = FoundryToolbox(
         _FakeCredential(),  # type: ignore
@@ -1889,21 +1891,18 @@ async def test_extension_refresh_uses_listing_identity() -> None:
     await _attach_loopback_transport(toolbox, server)
     try:
         await _run_with_request_context("CALL-A", toolbox.connect)
-        source = CachingSkillsSource(toolbox.skills_source())
-        skills = await _run_with_request_context("CALL-A", lambda: source.get_skills(_source_context()))
+        skills = await _run_with_request_context(
+            "CALL-A", lambda: toolbox.skills_source().get_skills(_source_context())
+        )
         server.bad_skill_reads = 1
+        assert "Body" in await _run_with_request_context("CALL-A", skills[0].get_content)
+        server.bad_skill_reads = 2
         with pytest.raises(ValueError, match="differs from its advertisement"):
             await _run_with_request_context("CALL-A", skills[0].get_content)
-        refreshed = await _run_with_request_context("CALL-A", lambda: source.get_skills(_source_context()))
-        assert refreshed[0] is not skills[0]
-        assert "Body" in await _run_with_request_context("CALL-A", refreshed[0].get_content)
-        assert [r.headers["x-agent-foundry-call-id"] for r in server.requests_for("skills/get")] == ["CALL-A"]
-        assert [r.headers["x-agent-foundry-call-id"] for r in server.requests_for("resources/read")] == [
-            "CALL-A",
-            "CALL-A",
-        ]
+        assert not server.requests_for("skills/get")
+        assert [r.headers["x-agent-foundry-call-id"] for r in server.requests_for("resources/read")] == ["CALL-A"] * 4
         with pytest.raises(RuntimeError):
-            await _run_with_request_context("CALL-B", refreshed[0].get_content)
+            await _run_with_request_context("CALL-B", skills[0].get_content)
     finally:
         await toolbox.close()
 
