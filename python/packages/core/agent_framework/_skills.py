@@ -80,7 +80,7 @@ from typing import (
     get_type_hints,
     runtime_checkable,
 )
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import yaml
 from typing_extensions import Sentinel
@@ -4913,6 +4913,10 @@ class MCPSkill(Skill):
             return None
 
         uri = self._skill_root_uri + normalized
+        return await self._read_resource(uri, name)
+
+    async def _read_resource(self, uri: str, name: str) -> SkillResource | None:
+        """Read a resource URI and wrap its result."""
         try:
             result = await self._connection_provider().read_resource(uri)
         except Exception as ex:
@@ -5049,10 +5053,22 @@ class _ListedMCPSkill(MCPSkill):
 
     async def get_resource(self, name: str) -> SkillResource | None:
         """Fetch a relative resource only when its exact URI is in the static manifest."""
+        if not name or not name.strip():
+            return None
+
         normalized = self._validate_resource_name(name)
         if normalized is None:
             return None
-        if self._skill_root_uri + normalized not in self._resource_uris:
+
+        escaped = self._skill_root_uri + "/".join(quote(segment, safe="") for segment in normalized.split("/"))
+        raw = self._skill_root_uri + normalized
+        if escaped in self._resource_uris:
+            uri = escaped
+        elif raw in self._resource_uris:
+            uri = raw
+        else:
+            uri = None
+        if uri is None:
             from .observability import OBSERVABILITY_SETTINGS
 
             if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
@@ -5060,7 +5076,7 @@ class _ListedMCPSkill(MCPSkill):
             else:
                 logger.debug("Rejecting an MCP skill resource absent from its static manifest.")
             return None
-        return await super().get_resource(name)
+        return await self._read_resource(uri, name)
 
 
 _DEFAULT_ARCHIVE_MAX_FILE_COUNT: Final[int] = 20

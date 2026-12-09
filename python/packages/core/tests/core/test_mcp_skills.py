@@ -746,6 +746,25 @@ class TestListedMCPSkill:
         assert client.read_resource.await_count == 1
 
     @pytest.mark.parametrize(
+        ("name", "listed_uri"),
+        [
+            ("references/guide to AI.md", "skill://unit-converter/references/guide%20to%20AI.md"),
+            ("references/naïve.md", "skill://unit-converter/references/na%C3%AFve.md"),
+            ("references/guide%20to%20AI.md", "skill://unit-converter/references/guide%20to%20AI.md"),
+            ("references/plain name.md", "skill://unit-converter/references/plain name.md"),
+        ],
+    )
+    async def test_resource_names_match_escaped_or_literal_manifest_uri(
+        self, descriptor: MCPListedSkill, client: AsyncMock, name: str, listed_uri: str
+    ) -> None:
+        assert isinstance(descriptor.resources, list)
+        descriptor.resources.append(MCPListedSkillResource(uri=listed_uri, digest="sha256:" + "0" * 64, size=1))
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+
+        assert await skill.get_resource(name) is not None
+        client.read_resource.assert_awaited_once_with(listed_uri, cache_mode="use")
+
+    @pytest.mark.parametrize(
         "name",
         [
             "",
