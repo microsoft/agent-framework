@@ -1531,7 +1531,10 @@ class MCPTool:
         The source resolves the tool's current connection on every discovery, so
         a new discovery after a reconnect uses the new connection. Skills it lists
         carry this tool's ``name`` as their server identity and stay bound to the
-        Client they were listed on.
+        Client they were listed on. On :class:`MCPStreamableHTTPTool`, every skill
+        request resolves headers and waits for connection admission like a prompt
+        call: ``header_provider`` receives empty runtime kwargs, and a header
+        identity change reconnects before the request is sent.
 
         Discovery uses ``skills/list`` only when the Client registered the SDK
         ``Skills()`` extension and the server advertises it. Framework-created
@@ -5236,6 +5239,27 @@ class MCPStreamableHTTPTool(MCPTool):
         headers = self._effective_headers({})
         with self._http_headers(headers):
             return await super().get_prompt(prompt_name, **kwargs)
+
+    def _skills_operation_scope(self) -> _MCPSkillsOperationScope:
+        return self._skills_http_operation
+
+    def _skills_operation_headers(self) -> dict[str, str]:
+        """Resolve headers for an MCP Skills request, which has no caller runtime kwargs."""
+        return self._effective_headers({})
+
+    def _skills_admission_required(self, headers: Mapping[str, str]) -> bool:
+        return True
+
+    @asynccontextmanager
+    async def _skills_http_operation(self) -> AsyncGenerator[None]:
+        """Run an MCP Skills request under this tool's header admission, like tool and prompt calls."""
+        headers = self._skills_operation_headers()
+        if not self._skills_admission_required(headers):
+            yield
+            return
+        with self._http_headers(headers):
+            async with self._http_operation():
+                yield
 
     async def _prepare_for_run(self, kwargs: Mapping[str, Any]) -> None:
         if not self.is_connected:
