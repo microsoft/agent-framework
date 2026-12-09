@@ -141,10 +141,12 @@ server = ResponsesHostServer(agent=agent)
 
 The host uses its built-in input handling; there is no default callback to import or register. This default:
 
-- Accepts a string or user-role messages, as well as replies to requests the host issued. It rejects caller-written
-  system, developer, or assistant messages, tool calls, reasoning, and `item_reference` items with HTTP 400 before
-  response creation. Host-managed call outputs must match an outstanding host-issued call; approval replies are
-  bound to native pending state.
+- Accepts a string or user-role messages, as well as approval replies, which are bound to native pending state.
+  It rejects caller-written system, developer, or assistant messages, tool calls, call outputs, reasoning, and
+  `item_reference` items with HTTP 400 before response creation. A call output is the Responses protocol item for
+  a caller-supplied tool result (`function_call_output` or `computer_call_output`), which the host translates to
+  MAF `*_result` content. An agent with tools that the caller runs therefore needs a parser; see
+  [Tools that the caller runs require a parser](#tools-that-the-caller-runs-require-a-parser).
 - Processes outer protocol fields such as `store`, `stream`, `background`, `conversation`, and
   `previous_response_id`. Fields such as `model` and `metadata` may be consumed by the outer protocol without
   becoming inner agent options.
@@ -250,6 +252,33 @@ if callers must not use that access. Input helpers do not load prior history or 
 `ResponsesRequest` also exposes trusted `scope`, `response_id`, `conversation_id`, `is_recovery`, and forwarded,
 lowercase `x-client-*` values in `client_headers`. Those client headers remain untrusted. Item references are
 resolved before a custom parser/factory runs; the synchronous helpers perform no I/O.
+
+### Tools that the caller runs require a parser
+
+Some agents hand tool calls to the caller: declaration-only function tools, tools that ask the user for input,
+computer use, or tools that the caller defines in the request. The caller runs the tool and returns the result as
+a `function_call_output` or `computer_call_output` item. The default input rejects these items with HTTP 400, and
+without a parser a turn in which the agent asks the caller to run a tool fails with `server_error` and a message
+that names `parse_input`.
+
+Supply a parser that accepts `tool` messages, which carry `function_result` and `computer_tool_result` content:
+
+```python
+def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
+    messages = request.get_input_messages(allowed_roles={"user", "tool"})
+    return ParsedHostedAgentRequest(messages=messages, options={})
+```
+
+Make this choice deliberately. The host cannot tell a call that the agent handed to the caller from a call that
+the host runs itself and that an earlier turn, for example a failed one, left without a result. With such a
+parser the host does not check a tool result against the transcript, so a caller can answer either kind of call.
+The one check that remains in both modes protects approvals: a tool result for a call that waits for approval
+fails the response with `invalid_prompt`, and the approval stays pending. The package README describes the
+[trade-off](README.md#tools-that-the-caller-runs-need-parse_input) in full.
+
+Host-managed conversations that already hold caller tool results do not carry over. The default policy leaves the
+stored results out of the history, and a newly added parser rejects history that was stored before it tracked
+parsed input. Start new conversations for these agents.
 
 ### `extra_fields` is not a renamed `unsupported_options`
 
@@ -722,6 +751,8 @@ Run these checks against the migrated application's actual host/client combinati
   must not silently change inference or storage. Test malformed parser values and intentional client errors.
 - Exercise accepted and rejected roles/content/references. Confirm a custom parser does not inadvertently restore
   caller-written instructions or tool calls. Check default-parser `extra_fields` behavior separately.
+- If the agent has tools that the caller runs, test the full round trip with the parser that accepts tool
+  results, and confirm that a tool result for a call that waits for approval is rejected.
 - For Invocations, test the migrated `messages` body or deliberate compatibility parser, JSON success/errors,
   fragmented SSE, heartbeat comments, finalization/persistence failures, and absence of `done` on failure.
 - For every selected history mode, run a stored two-turn conversation and a `store=false` request. Verify the

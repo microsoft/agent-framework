@@ -194,6 +194,7 @@ def native_approval_agent(request: pytest.FixtureRequest) -> tuple[Agent, list[s
     fixture_param: Any = getattr(request, "param", ("/safe",))
     with_middleware = isinstance(fixture_param, Mapping) and fixture_param.get("middleware") is True
     with_usage = isinstance(fixture_param, Mapping) and fixture_param.get("usage") is True
+    with_service_history = isinstance(fixture_param, Mapping) and fixture_param.get("service_history") is True
     paths: tuple[str, ...] = tuple(fixture_param["paths"]) if isinstance(fixture_param, Mapping) else fixture_param
 
     @tool(approval_mode="always_require")
@@ -203,6 +204,9 @@ def native_approval_agent(request: pytest.FixtureRequest) -> tuple[Agent, list[s
         return "deleted"
 
     class ApprovalClient(FunctionInvocationLayer[ChatOptions], BaseChatClient[ChatOptions]):
+        # Service-managed history requires a storing client that returns a service continuation ID.
+        STORES_BY_DEFAULT = with_service_history
+
         def _inner_get_response(
             self, *, messages: Sequence[Message], stream: bool, options: Mapping[str, Any], **kwargs: Any
         ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
@@ -222,7 +226,11 @@ def native_approval_agent(request: pytest.FixtureRequest) -> tuple[Agent, list[s
             )
 
             async def updates() -> AsyncIterator[ChatResponseUpdate]:
-                yield ChatResponseUpdate(role="assistant", contents=contents)
+                yield ChatResponseUpdate(
+                    role="assistant",
+                    contents=contents,
+                    conversation_id=f"resp_service_{len(calls)}" if with_service_history else None,
+                )
                 if with_usage:
                     yield ChatResponseUpdate(
                         contents=[

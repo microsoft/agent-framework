@@ -2,9 +2,9 @@
 
 """Accept every Responses input item the standard conversion supports.
 
-By default, `ResponsesHostServer` rejects input other than user messages and replies to requests the
-host itself issued. This parser opts in to everything: system and developer messages, assistant
-turns, tool calls and tool results all reach the model exactly as the caller sent them.
+By default, `ResponsesHostServer` rejects input other than user messages and approval replies. This
+parser opts in to everything: system and developer messages, assistant turns, tool calls and tool
+results all reach the model exactly as the caller sent them.
 
 Use it only when every caller is trusted to write the transcript, for example another service of
 yours that replays a full conversation on each request. A caller that controls these items can

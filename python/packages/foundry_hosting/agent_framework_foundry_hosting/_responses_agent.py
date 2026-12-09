@@ -46,7 +46,6 @@ from agent_framework import (
 from agent_framework._telemetry import mark_feature_used
 from agent_framework._tools import (
     _load_collected_approval_response_ids,  # pyright: ignore[reportPrivateUsage]
-    _load_mixed_pause_host_calls,  # pyright: ignore[reportPrivateUsage]
     _load_pending_approval_ids,  # pyright: ignore[reportPrivateUsage]
     _load_pending_approval_requests,  # pyright: ignore[reportPrivateUsage]
     _load_queued_approval_ids,  # pyright: ignore[reportPrivateUsage]
@@ -147,16 +146,18 @@ _NATIVE_APPROVAL_CONTENT_TYPES = frozenset({"function_approval_request", "functi
 _PENDING_APPROVAL_DECISIONS_KEY = "_foundry_pending_approval_decisions"
 # The AgentServer protocol classifies every error response; a rejected request is the caller's error.
 _ERROR_SOURCE_HEADER = "x-platform-error-source"
-# Besides user messages, default input may only answer a request this host issued. Approval controls are
-# bound to native pending state; call outputs are bound to an unanswered host-issued call when hosting
-# owns the transcript. Item references are rejected because they resolve to arbitrary stored items.
-_DEFAULT_INPUT_ITEM_TYPES = frozenset({
-    "mcp_approval_request",
-    "mcp_approval_response",
-    "function_call_output",
-    "computer_call_output",
-})
-_CALL_TYPE_BY_OUTPUT_TYPE = {"function_call_output": "function_call", "computer_call_output": "computer_call"}
+# Besides user messages, default input may only answer an approval request this host issued. Approval
+# controls are bound to native pending state. A tool result from the caller (a Responses call output) is
+# not default input: the host cannot tell a call that the caller must run from a call that the host runs
+# and that an earlier turn left without a result. Item references are rejected because they resolve to
+# arbitrary stored items.
+_DEFAULT_INPUT_ITEM_TYPES = frozenset({"mcp_approval_request", "mcp_approval_response"})
+# Requests that the caller answers with a decision or a sign-in, not with a tool result.
+_NON_RESULT_REQUEST_CONTENT_TYPES = _NATIVE_APPROVAL_CONTENT_TYPES | {"oauth_consent_request"}
+_CALLER_RUN_TOOL_WITHOUT_PARSER_MESSAGE = (
+    "The agent asked the caller to run a tool, but this host accepts a tool result from the caller only "
+    "with parse_input. Supply parse_input to ResponsesHostServer to host tools that the caller runs."
+)
 _MAX_DEFERRED_APPROVAL_UPDATES = 4096
 _MAX_DEFERRED_APPROVAL_BYTES = 4 * 1024 * 1024
 
@@ -848,10 +849,10 @@ def _arguments_sha256(arguments: object) -> str:
 
 
 def _validate_default_input_items(items: Sequence[Any]) -> None:
-    """Accept only user messages and replies to host-issued requests as default caller input.
+    """Accept only user messages and approval replies as default caller input.
 
-    Other roles and item types let a caller write instructions, assistant turns, or tool calls
-    into the model transcript. Hosts that want them must convert the input in ``parse_input``.
+    Other roles and item types let a caller write instructions, assistant turns, tool calls, or tool
+    results into the model transcript. Hosts that want them must convert the input in ``parse_input``.
     """
     for item in items:
         if not isinstance(item, Mapping):
@@ -866,8 +867,8 @@ def _validate_default_input_items(items: Sequence[Any]) -> None:
                 )
         elif not isinstance(item_type, str) or item_type not in _DEFAULT_INPUT_ITEM_TYPES:
             raise ValueError(
-                "The default Responses input accepts only user messages and replies to pending approval, "
-                "user-input, or computer-use requests. Supply parse_input to accept other input items."
+                "The default Responses input accepts only user messages and approval replies. Supply parse_input "
+                "to accept other input items, such as the result of a tool that the caller runs."
             )
 
 
@@ -885,28 +886,18 @@ def _validate_input_file_sizes(items: Sequence[Any]) -> None:
 
 def _accepted_history_items(
     history: Sequence[OutputItem], parsed_input_history: Mapping[str, Any], *, custom_parser_enabled: bool
-) -> tuple[list[OutputItem], set[tuple[str, str]]]:
-    """Drop stored caller input the host never accepted and return the unanswered host-issued calls.
+) -> list[OutputItem]:
+    """Drop stored caller input the host never accepted.
 
     The SDK stores a turn's input even when the host then fails that turn, and returns it as history on
-    the next one. Host output carries the ``response_id`` of the response that produced it; caller input
-    does not. Caller input is replayed only when the selected parser accepted it: a parsed-input marker
-    with a custom parser, the default input policy otherwise. A call output is also kept only when it
-    answers a host-issued call that has no output yet.
+    the next one. Host output carries the ``response_id`` of the response that produced it. An item
+    without one is caller input, which is replayed only when the selected parser accepted it: a
+    parsed-input marker with a custom parser, the default input policy otherwise.
     """
     accepted: list[OutputItem] = []
-    open_calls: set[tuple[str, str]] = set()
     for item in history:
         item_data = cast(Mapping[str, Any], item)
-        item_type = item_data.get("type")
-        call_id = item_data.get("call_id")
-        call_type = _CALL_TYPE_BY_OUTPUT_TYPE.get(item_type) if isinstance(item_type, str) else None
         if item_data.get("response_id"):
-            if isinstance(call_id, str):
-                if item_type in ("function_call", "computer_call"):
-                    open_calls.add((cast(str, item_type), call_id))
-                elif call_type is not None:
-                    open_calls.discard((call_type, call_id))
             accepted.append(item)
             continue
 
@@ -914,41 +905,31 @@ def _accepted_history_items(
         if isinstance(item_id, str) and item_id in parsed_input_history:
             accepted.append(item)
         elif custom_parser_enabled:
-            if item_type == "message" and item_data.get("role") == "user":
+            if item_data.get("type") == "message" and item_data.get("role") == "user":
                 # Fails closed below: this may predate parsed-history tracking.
                 accepted.append(item)
             else:
                 logger.warning("Skipped a stored Responses input item that the input parser did not accept.")
-                continue
         else:
             try:
                 _validate_default_input_items((item,))
             except ValueError:
                 logger.warning("Skipped a stored Responses input item that the default input policy rejects.")
                 continue
-            if call_type is not None and (not isinstance(call_id, str) or (call_type, call_id) not in open_calls):
-                logger.warning("Skipped a stored call output that answers no pending host-issued call.")
-                continue
             accepted.append(item)
-        if call_type is not None and isinstance(call_id, str):
-            open_calls.discard((call_type, call_id))
-    return accepted, open_calls
+    return accepted
 
 
-def _bind_call_outputs(input_items: Sequence[Any], open_calls: set[tuple[str, str]]) -> None:
-    """Require each caller call output to answer one unanswered host-issued call from the transcript."""
-    remaining = set(open_calls)
-    for item in input_items:
-        item_data = cast(Mapping[str, Any], item)
-        call_type = _CALL_TYPE_BY_OUTPUT_TYPE.get(cast(str, item_data.get("type")))
-        if call_type is None:
-            continue
-        call = (call_type, item_data.get("call_id"))
-        if call not in remaining:
-            raise _PublicResponseFailure(
-                ValueError("A call output must answer a pending call from this conversation exactly once.")
-            )
-        remaining.discard(cast(tuple[str, str], call))
+def _track_caller_run_calls(caller_run_calls: set[str], updates: Sequence[AgentResponseUpdate]) -> None:
+    """Track the calls that the agent asks the caller to run and that have no result in this turn."""
+    for update in updates:
+        for content in update.contents:
+            if content.call_id is None:
+                continue
+            if content.user_input_request and content.type not in _NON_RESULT_REQUEST_CONTENT_TYPES:
+                caller_run_calls.add(content.call_id)
+            elif content.type.endswith("_result"):
+                caller_run_calls.discard(content.call_id)
 
 
 class ResponsesHostServer(ResponsesAgentServerHost):
@@ -1055,8 +1036,19 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 the process-wide Invocations task runtime; it is not required for Responses hosts, so MAF leaves
                 that setting unchanged.
             parse_input: Sync or async parser receiving the `ResponsesRequest` and returning `ParsedHostedAgentRequest`.
-                Without a parser, the host converts this turn's Responses `input` (including approval replies)
-                and passes no run options; request settings such as `temperature` or `tools` are not forwarded.
+                Without a parser, the host accepts only user messages and approval replies as this turn's
+                Responses `input` and passes no run options; request settings such as `temperature` or `tools`
+                are not forwarded.
+                A parser is required when the caller runs tools for the agent: declaration-only function tools,
+                tools that ask the user for input, computer use, or tools that the caller defines. The caller
+                returns each result as a `function_call_output` or `computer_call_output` item, which becomes
+                `function_result` or `computer_tool_result` content in a `tool` message. The default input
+                rejects these items with HTTP 400, and without a parser a turn in which the agent asks the caller
+                to run a tool fails. Accepting tool results is the developer's decision because of an ambiguity:
+                the host does not check a tool result against the transcript, so a caller can also answer a call
+                that the host runs itself and that an earlier turn, for example a failed one, left without a
+                result. With or without a parser, the host rejects a tool result for a call that waits for
+                approval.
                 A parser's `ParsedHostedAgentRequest.messages` replace this turn's converted input;
                 host-managed history is still prepended. Use `request.get_input_messages()` to reuse
                 the standard conversion.
@@ -1394,6 +1386,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             )
             turn = await self._parse_turn(request, hosted_request)
             approval_turn = await self._preflight_approval_batch(request, context, self._configuration, turn)
+            await self._reject_results_for_approval_calls(request, context, turn, approval_turn)
             try:
                 if self._agent is not None:
                     agent = self._agent
@@ -1741,6 +1734,48 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             ),
         )
 
+    async def _reject_results_for_approval_calls(
+        self,
+        request: CreateResponse,
+        context: ResponseContext,
+        turn: ParsedHostedAgentRequest[Any] | None,
+        approval_turn: _PreparedApprovalTurn | None,
+    ) -> None:
+        """Reject a parsed tool result for a call that the host runs only after its approval.
+
+        Approvals are host authority with either parser: the caller sends the decision, not the result.
+        Only a parser can accept a tool result from the caller. This runs before the host saves a session
+        for the response, so a later turn cannot continue from the rejected response and replay its input.
+        """
+        if turn is None or context.is_recovery:
+            return
+        result_call_ids = {
+            content.call_id
+            for message in normalize_messages(turn.messages)
+            for content in message.contents
+            if content.call_id is not None and content.type.endswith("_result")
+        }
+        if not result_call_ids:
+            return
+        if approval_turn is not None:
+            session = approval_turn.session
+        else:
+            # The session that owns the history holds the pending approvals, also for an unstored turn.
+            session_id = context.conversation_id or request.get("previous_response_id")
+            if session_id is None:
+                return
+            session_storage = self._session_storage_provider.get_store(
+                config=self.config, platform_context=get_request_context()
+            )
+            session = await session_storage.get(session_id)
+        if any(
+            pending.function_call is not None and pending.function_call.call_id in result_call_ids
+            for pending in _load_pending_approval_requests(session).values()
+        ):
+            raise _InvalidPromptFailure(
+                ValueError("A tool call that waits for approval cannot be answered with a tool result.")
+            )
+
     async def _load_request_input(
         self,
         context: ResponseContext,
@@ -1892,17 +1927,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         if not isinstance(raw_parsed_history, Mapping) or any(not isinstance(key, str) for key in raw_parsed_history):
             raise _PublicResponseFailure(ValueError("Stored parsed Responses history state is invalid."))
         parsed_history = dict(raw_parsed_history)
-        history_items, open_calls = _accepted_history_items(
+        history_items = _accepted_history_items(
             history_items, parsed_history, custom_parser_enabled=self._parse_input is not None
         )
-        if self._parse_input is None and uses_agent_server_history:
-            for (call_type, call_id), pending in _load_mixed_pause_host_calls(resolved_session).items():
-                wire_call_type = "computer_call" if call_type == "computer_tool_call" else call_type
-                call = (wire_call_type, call_id)
-                open_calls.discard(call)
-                if pending:
-                    open_calls.add(call)
-            _bind_call_outputs(current_input_items, open_calls)
         history_messages = _history_items_to_messages(
             history_items,
             parsed_history,
@@ -2226,6 +2253,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             deferred_updates: list[AgentResponseUpdate] = []
             deferred_bytes = 0
             streamed_usage = False
+            # Calls that the agent asks the caller to run. Only a host with ``parse_input`` can accept their results.
+            caller_run_calls: set[str] = set()
 
             async def publish_updates(
                 update_batch: Sequence[AgentResponseUpdate],
@@ -2234,6 +2263,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 usage_already_recorded: bool = False,
             ) -> AsyncGenerator[ResponseStreamEvent]:
                 projected_updates = list(update_batch)
+                if self._parse_input is None:
+                    _track_caller_run_calls(caller_run_calls, update_batch)
                 approval_wire_ids: dict[str, str] = {}
                 approval_locations = [
                     (update_index, content_index, content)
@@ -2426,6 +2457,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     )
                 async for event in publish_updates(deferred_updates, usage_already_recorded=True):
                     yield event
+            if caller_run_calls and not cancellation_signal.is_set() and not context.shutdown.is_set():
+                # Default input rejects the result of such a call, so the caller could never continue this turn.
+                raise _PublicResponseFailure(RuntimeError(_CALLER_RUN_TOOL_WITHOUT_PARSER_MESSAGE))
         except (asyncio.CancelledError, GeneratorExit):
             request_interrupted = True
             raise
