@@ -71,11 +71,25 @@ forwarded implicitly as run options. An `extra_fields` policy (`warn` by default
 reports them. Explicit run options come only from a custom parser's `ParsedHostedAgentRequest.options` (agents) or
 `WorkflowTurn.client_kwargs` (workflows); there is no separate option hook.
 Default agent parsers accept only input a user may author. The Responses default accepts user-role messages and
-replies to requests the host issued (approval responses, and outputs for pending user-input or computer-use calls);
-the Invocations default accepts user-role text. Other roles and item types (`system`, `developer`, `assistant`,
-tool calls, reasoning, item references) are rejected with HTTP 400 before a response is created or stored. The AgentServer Responses SDK
-also stores the input of a turn that the host fails later, so host-managed history replays stored caller input only
-when the selected parser accepted it, and keeps a call output only when it answers an unanswered host-issued call.
+approval replies; the Invocations default accepts user-role text. Other roles and item types (`system`, `developer`,
+`assistant`, tool calls, call outputs, reasoning, item references) are rejected with HTTP 400 before a response is
+created or stored.
+"Call output" is Responses protocol terminology for the result of a tool call that the caller ran: a
+`function_call_output` or `computer_call_output` item, which the host translates to Agent Framework `*_result` content
+(`function_result` or `computer_tool_result`) in a `tool` role message. The default rejects call outputs because the
+host cannot tell a call that the agent handed to the caller from a call that the host runs itself and that an earlier
+turn, for example a failed one, left without a result; binding a call output to an unanswered call in the transcript
+accepts both. A host whose agent has caller-run tools (declaration-only or user-input function tools, computer use,
+caller-defined tools) therefore supplies `parse_input` and accepts tool results there, which makes that ambiguity an
+explicit developer decision. With a parser the host does not bind a tool result to the transcript. Without one, a turn
+in which the agent asks the caller to run a tool fails with an error that names `parse_input`, because the caller could
+never return the result.
+In both parser modes approvals stay host authority: the caller sends the decision and the host runs the tool. A tool
+result for a call that waits for approval fails the request before the agent is resolved or a session is saved, for
+every history source, because pending approvals live in the native session; no later turn can continue from the
+rejected response.
+The AgentServer Responses SDK also stores the input of a turn that the host fails later, so host-managed history
+replays stored caller input only when the selected parser accepted it.
 For named conversations, failed turns are excluded using the last committed session head, including after a later
 successful retry or a continuation from that response ID; the history limit applies after this exclusion.
 Host output is identified by the `response_id` the AgentServer Responses SDK records on output items. There is no host switch that widens this policy: a developer who wants more converts
@@ -234,8 +248,8 @@ unanswered approvals already issued to the client before agent initialization or
 missing, duplicate, unknown, stale, or mismatched replies without changing pending approval state. A
 complete batch may mix approvals and rejections but not new user messages. Approvals queued by
 `ToolApprovalMiddleware` are issued one at a time; each response can reveal the next approval. Existing
-agent-host partial `function_call_output` continuations remain supported. Native workflows require a
-complete batch of all pending replies.
+agent-host partial `function_call_output` continuations remain supported for hosts that accept tool results
+through `parse_input`. Native workflows require a complete batch of all pending replies.
 
 Clients must submit every decision in the currently issued MCP batch together, then check the next
 response for additional approvals. Retry an invalid batch against the original continuation.

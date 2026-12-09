@@ -39,7 +39,12 @@ from mcp.client.session import ClientSession
 from mcp.types import Prompt, Tool
 from pydantic import AnyUrl
 
-from agent_framework_foundry_hosting import FoundryToolbox, ResponsesHostServer
+from agent_framework_foundry_hosting import (
+    FoundryToolbox,
+    ParsedHostedAgentRequest,
+    ResponsesHostServer,
+    ResponsesRequest,
+)
 from agent_framework_foundry_hosting._feature_usage import FeatureIndex
 from agent_framework_foundry_hosting._toolbox import (
     _FoundryToolboxSkillsSource,
@@ -2177,6 +2182,7 @@ async def test_toolbox_oauth_consent_preserves_a_mixed_pending_batch(
     history_source: Literal["host_managed", "inference_service"],
     pending_kind: Literal["input", "approval"],
     approval_resume: bool,
+    passthrough_parse_input: Callable[[ResponsesRequest], Awaitable[ParsedHostedAgentRequest[Any]]],
 ) -> None:
     mcp = ToolboxConsentServer()
     mcp.tools = [
@@ -2195,6 +2201,8 @@ async def test_toolbox_oauth_consent_preserves_a_mixed_pending_batch(
             history_source=history_source,
             response_store=InMemoryResponseProvider(),
             agent_session_store_provider=sessions,
+            # The caller supplies the requested input as a tool result, which default input rejects.
+            parse_input=passthrough_parse_input if pending_kind == "input" else None,
         )
         first, _ = await post_consent_response(host, {"input": "Run the tools", "stream": stream})
         if approval_resume:

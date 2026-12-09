@@ -9,14 +9,12 @@ Dockerfile, `azure.yaml` and other deployment files; see the [basic sample](../b
 Without `parse_input`, a Responses request may contain only:
 
 - a string `input`, or `message` items with the `user` role;
-- replies to requests this host issued: `mcp_approval_response` for an approval, and
-  `function_call_output` or `computer_call_output` for a pending user-input or computer-use call.
+- approval replies: `mcp_approval_response` for an approval request this host issued.
 
 Anything else is rejected with HTTP 400 before a response is created: `system`, `developer` and
-`assistant` messages, `function_call` and other tool-call items, reasoning items and item
-references. A caller who could send those would be able to override the agent's instructions or
-invent tool results. With host-managed history, a call output must also answer a call the host
-issued and that has no output yet.
+`assistant` messages, `function_call` and other tool-call items, `function_call_output` and
+`computer_call_output` items, reasoning items and item references. A caller who could send those
+would be able to override the agent's instructions or invent tool results.
 
 User messages are converted as sent. That includes `input_image` and `input_file` content that
 names a `file_id` or a URL: the host does not fetch them, but the model provider reads them with the
@@ -46,8 +44,14 @@ Select or validate the settings you permit, as the options sample does. `request
 original payload for custom parsing. Unknown fields are not automatically repacked into an inner `extra_body`.
 
 Approval replies are always validated and restored by the host, so a parser does not handle them.
-A parser that filters by role or content type does see `function_call_output` replies (as `tool`
-messages with `function_result` content); allow them if your agent asks the user for input.
+
+An agent whose tools the caller runs (declaration-only function tools, tools that ask the user for
+input, computer use) needs a parser, because the default rejects the caller's `function_call_output`
+and `computer_call_output` items. A parser sees them as `tool` messages with `function_result` or
+`computer_tool_result` content; allow the `tool` role to accept them. The host does not check such a
+result against the transcript, so read
+[Tools that the caller runs need `parse_input`](../../../../../packages/foundry_hosting/README.md#tools-that-the-caller-runs-need-parse_input)
+before you do. The host does reject a tool result for a call that waits for approval.
 
 With `history_source="host_managed"`, later turns replay the messages your parser returned, not the
 original request items. Input from a turn your parser rejected is not replayed.
