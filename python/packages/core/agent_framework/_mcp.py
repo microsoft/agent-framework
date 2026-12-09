@@ -52,9 +52,10 @@ from ._types import (
 )
 from .exceptions import ToolException, ToolExecutionException
 from .observability import (
-    MCP_SERVER_NAME_PROPERTY,
-    MCP_SERVER_URL_PROPERTY,
+    _MCP_SERVER_NAME_PROPERTY,  # pyright: ignore[reportPrivateUsage]
+    _MCP_SERVER_URL_PROPERTY,  # pyright: ignore[reportPrivateUsage]
     OtelAttr,
+    _mcp_server_endpoint,  # pyright: ignore[reportPrivateUsage]
     create_mcp_client_span,
     set_mcp_span_error,
 )
@@ -901,43 +902,18 @@ def _get_input_model_from_mcp_prompt(prompt: types.Prompt) -> dict[str, Any]:
     return schema
 
 
-def _sanitize_mcp_server_url(url: str | None) -> str | None:
-    """Return an http(s) URL without user info, query string or fragment, else ``None``.
-
-    Query strings and user info commonly carry secrets (API keys, SAS tokens, function keys), so only the
-    scheme, host, port and path are ever copied onto a span.
-    """
-    if not isinstance(url, str) or not url:
-        return None
-    from urllib.parse import urlsplit
-
-    try:
-        parts = urlsplit(url.strip())
-        host = parts.hostname
-        port = parts.port
-    except ValueError:
-        return None
-    if parts.scheme not in {"http", "https"} or not host:
-        return None
-    netloc = f"[{host}]" if ":" in host else host
-    if port is not None:
-        netloc = f"{netloc}:{port}"
-    return f"{parts.scheme}://{netloc}{parts.path}"
-
-
-def _mcp_server_identity_properties(tool: Any) -> dict[str, str]:
+def _mcp_server_identity_properties(tool: MCPTool) -> dict[str, str]:
     """Build the ``additional_properties`` entries that identify the MCP server behind an MCP function.
 
     These feed ``microsoft.tool.server.name`` and ``url.full`` on the ``execute_tool`` span. Values that are
-    unavailable (for example, a stdio server has no URL) are omitted.
+    unavailable (for example, a stdio server has no URL) are omitted. Only the URL's origin is stored.
     """
     properties: dict[str, str] = {}
-    name = getattr(tool, "name", None)
-    if isinstance(name, str) and name:
-        properties[MCP_SERVER_NAME_PROPERTY] = name
-    url = _sanitize_mcp_server_url(getattr(tool, "url", None))
-    if url:
-        properties[MCP_SERVER_URL_PROPERTY] = url
+    if tool.name:
+        properties[_MCP_SERVER_NAME_PROPERTY] = tool.name
+    endpoint = _mcp_server_endpoint(tool.url) if isinstance(tool, MCPStreamableHTTPTool) else None
+    if endpoint is not None:
+        properties[_MCP_SERVER_URL_PROPERTY] = endpoint[0]
     return properties
 
 
@@ -3507,6 +3483,7 @@ class MCPTool:
         tool_annotations_by_name: dict[str, Any] = {}
         tool_approval_updates: dict[str, Literal["always_require", "never_require"]] = {}
         items_loaded = 0
+        server_identity = _mcp_server_identity_properties(self)
 
         def stage_tool_page(tool_list: types.ListToolsResult) -> None:
             nonlocal items_loaded
@@ -3598,7 +3575,7 @@ class MCPTool:
                         _MCP_REMOTE_NAME_KEY: tool.name,
                         _MCP_NORMALIZED_NAME_KEY: normalized_name,
                         _MCP_IS_TOOL_KEY: True,
-                        **_mcp_server_identity_properties(self),
+                        **server_identity,
                     },
                 )
                 new_functions.append(func)

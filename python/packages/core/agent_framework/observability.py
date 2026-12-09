@@ -2707,11 +2707,33 @@ class AgentTelemetryLayer:
 # MCP server it calls. ``get_function_span_attributes`` reads them to stamp ``microsoft.tool.server.name`` and
 # ``url.full`` on the ``execute_tool`` span, plus the standard ``server.address`` and ``server.port`` derived from
 # the URL. The name is the client-configured ``MCPTool.name`` (an alias), not the remote service's own
-# ``service.name``, so it is deliberately not mapped to ``server.service.name``. The URL is stored already
-# stripped of credentials and query string; its path is dropped at emit time unless sensitive-data capture is
-# enabled.
-MCP_SERVER_NAME_PROPERTY = "_mcp_server_name"
-MCP_SERVER_URL_PROPERTY = "_mcp_server_url"
+# ``service.name``, so it is deliberately not mapped to ``server.service.name``. Only the URL's origin is ever
+# recorded; see ``_mcp_server_endpoint``.
+_MCP_SERVER_NAME_PROPERTY = "_mcp_server_name"
+_MCP_SERVER_URL_PROPERTY = "_mcp_server_url"
+
+
+def _mcp_server_endpoint(url: object) -> tuple[str, str, int] | None:
+    """Return ``(origin, host, port)`` for an http(s) MCP server URL, else ``None``.
+
+    User info, path, query and fragment can all carry credentials (for example ``/token/<secret>/mcp`` or
+    ``?code=<key>``), so only the scheme, host and port are kept. Malformed URLs yield ``None`` instead of
+    raising, so they can never prevent a tool from running.
+    """
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parts = urlparse(url.strip())
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in {"http", "https"} or not host:
+        return None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return f"{parts.scheme}://{netloc}", host, port or (443 if parts.scheme == "https" else 80)
 
 
 def get_function_span_attributes(function: FunctionTool, tool_call_id: str | None = None) -> dict[str, Any]:
@@ -2733,28 +2755,14 @@ def get_function_span_attributes(function: FunctionTool, tool_call_id: str | Non
     if function.description:
         attributes[OtelAttr.TOOL_DESCRIPTION] = function.description
     properties = function.additional_properties or {}
-    server_name = properties.get(MCP_SERVER_NAME_PROPERTY)
+    server_name = properties.get(_MCP_SERVER_NAME_PROPERTY)
     if isinstance(server_name, str) and server_name:
         attributes[OtelAttr.TOOL_SERVER_NAME] = server_name
-    server_url = properties.get(MCP_SERVER_URL_PROPERTY)
-    if isinstance(server_url, str) and server_url:
-        # The path can embed credentials (for example ``/token/<secret>/mcp``), so it is only emitted when
-        # sensitive-data capture is enabled. Otherwise only scheme, host and port are recorded.
-        if not OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
-            server_url = _strip_url_path(server_url)
-        attributes[OtelAttr.URL_FULL] = server_url
-        # Standard endpoint attributes, consistent with the MCP client spans. Neither carries the path.
-        parsed = urlparse(server_url)
-        if parsed.hostname:
-            attributes[OtelAttr.ADDRESS] = parsed.hostname
-            attributes[OtelAttr.PORT] = parsed.port or (443 if parsed.scheme == "https" else 80)
+    # Re-validated here so a caller-supplied or modified value is also reduced to its origin, or omitted.
+    endpoint = _mcp_server_endpoint(properties.get(_MCP_SERVER_URL_PROPERTY))
+    if endpoint is not None:
+        attributes[OtelAttr.URL_FULL], attributes[OtelAttr.ADDRESS], attributes[OtelAttr.PORT] = endpoint
     return attributes
-
-
-def _strip_url_path(url: str) -> str:
-    """Return ``scheme://host[:port]`` for an already sanitized http(s) URL."""
-    parts = urlparse(url)
-    return f"{parts.scheme}://{parts.netloc}"
 
 
 def get_function_span(
