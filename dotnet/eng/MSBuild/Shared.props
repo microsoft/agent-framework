@@ -59,4 +59,7 @@
   <ItemGroup Condition="'$(InjectSharedSkills)' == 'true'">
     <Compile Include="$(MSBuildThisFileDirectory)\..\..\src\Shared\Skills\*.cs" LinkBase="Shared\Skills" />
   </ItemGroup>
+  <ItemGroup Condition="'$(InjectSharedPromptCache)' == 'true'">
+    <Compile Include="$(MSBuildThisFileDirectory)\..\..\src\Shared\PromptCache\*.cs" LinkBase="Shared\PromptCache" />
+  </ItemGroup>
 </Project>
