@@ -99,12 +99,19 @@ class _FakeAsyncCredential:
 class _ToolboxLoopbackServer:
     """Minimal MCP server that records platform identity on every request."""
 
-    def __init__(self, *, skills_extension: bool = False, dynamic_skills: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        skills_extension: bool = False,
+        dynamic_skills: bool = False,
+        directory_read: bool = False,
+    ) -> None:
         self.requests: list[httpx.Request] = []
         self._session_count = 0
         self.before_request: Callable[[httpx.Request], Awaitable[None]] | None = None
         self.skills_extension = skills_extension
         self.dynamic_skills = dynamic_skills
+        self.directory_read = directory_read
         self.fail_skills_list = False
         self.bad_skill_reads = 0
         self.skills_ifc_meta = False
@@ -129,7 +136,9 @@ class _ToolboxLoopbackServer:
             headers["mcp-session-id"] = f"session-{self._session_count}-{call_id or 'none'}"
             capabilities: dict[str, Any] = {"tools": {}, "prompts": {}, "resources": {}}
             if self.skills_extension:
-                capabilities["extensions"] = {"io.modelcontextprotocol/skills": {}}
+                capabilities["extensions"] = {
+                    "io.modelcontextprotocol/skills": {"directoryRead": True} if self.directory_read else {}
+                }
             result = {
                 "protocolVersion": payload["params"]["protocolVersion"],
                 "capabilities": capabilities,
@@ -184,6 +193,36 @@ class _ToolboxLoopbackServer:
                 "resources": resources,
             }
             result = {"skills": [skill]} if method == "skills/list" else {"skill": skill}
+        elif method == "resources/directory/read":
+            uri = payload["params"]["uri"]
+            if not self.directory_read:
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": payload["id"], "error": {"code": -32601, "message": "missing"}},
+                )
+            if uri == "skill://loopback-skill":
+                result = {
+                    "resources": [
+                        {
+                            "uri": "skill://loopback-skill/templates",
+                            "name": "templates",
+                            "mimeType": "inode/directory",
+                        }
+                    ]
+                }
+            elif uri == "skill://loopback-skill/templates":
+                result = {
+                    "resources": [
+                        {
+                            "uri": "skill://loopback-skill/templates/basic.md",
+                            "name": "basic.md",
+                            "mimeType": "text/markdown",
+                            "size": 6,
+                        }
+                    ]
+                }
+            else:
+                result = {"resources": []}
         elif method == "resources/read":
             uri = payload["params"]["uri"]
             if uri == "skill://index.json":
@@ -986,6 +1025,53 @@ async def test_extension_skills_are_bound_to_listing_identity(dynamic: bool, pro
             "CALL-B",
         ]
         assert not server.requests_for("resources/directory/read")
+    finally:
+        await toolbox.close()
+
+
+async def test_extension_directory_reads_stay_with_the_listing_identity() -> None:
+    server = _ToolboxLoopbackServer(
+        skills_extension=True,
+        dynamic_skills=True,
+        directory_read=True,
+    )
+    toolbox = FoundryToolbox(
+        _FakeCredential(),  # type: ignore
+        url="https://h/toolboxes/tb/mcp",
+        load_tools=False,
+        extensions=[MCPSkillsExtension()],
+    )
+    await _attach_loopback_transport(toolbox, server)
+    try:
+        await _run_with_request_context("CALL-A", toolbox.connect)
+        provider = toolbox.as_skills_provider(disable_caching=True)
+        _, _, tools = await _run_with_request_context("CALL-B", lambda: provider._create_context(_source_context()))
+        list_tool = next(tool for tool in tools if tool.name == SkillsProvider.LIST_SKILL_DIRECTORY_TOOL_NAME)
+        context = FunctionInvocationContext(function=list_tool, arguments={})
+        result = await _run_with_request_context(
+            "CALL-B",
+            lambda: list_tool.invoke(
+                arguments={"skill_name": "loopback-skill", "directory_path": "templates"},
+                context=context,
+            ),
+        )
+
+        assert result[0].text
+        assert json.loads(result[0].text)["entries"] == [{"path": "templates/basic.md", "type": "file", "size": 6}]
+        directory_reads = server.requests_for("resources/directory/read")
+        assert len(directory_reads) == 1
+        assert directory_reads[0].headers["x-agent-foundry-call-id"] == "CALL-B"
+
+        other_context = FunctionInvocationContext(function=list_tool, arguments={})
+        with pytest.raises(RuntimeError):
+            await _run_with_request_context(
+                "CALL-C",
+                lambda: list_tool.invoke(
+                    arguments={"skill_name": "loopback-skill"},
+                    context=other_context,
+                ),
+            )
+        assert len(server.requests_for("resources/directory/read")) == 1
     finally:
         await toolbox.close()
 
