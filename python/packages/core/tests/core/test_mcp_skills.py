@@ -777,7 +777,13 @@ class TestListedMCPSkill:
         self, descriptor: MCPListedSkill, client: AsyncMock, name: str, listed_uri: str
     ) -> None:
         assert isinstance(descriptor.resources, list)
-        descriptor.resources.append(MCPListedSkillResource(uri=listed_uri, digest="sha256:" + "0" * 64, size=1))
+        descriptor.resources.append(
+            MCPListedSkillResource(
+                uri=listed_uri,
+                digest="sha256:" + hashlib.sha256(LISTED_SKILL_MD.encode()).hexdigest(),
+                size=len(LISTED_SKILL_MD.encode()),
+            )
+        )
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
 
         assert await skill.get_resource(name) is not None
