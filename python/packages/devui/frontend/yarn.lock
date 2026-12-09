@@ -1736,10 +1736,10 @@ lru-cache@^5.1.1:
   dependencies:
     yallist "^3.0.2"
 
-lucide-react@^1.81.0:
-  version "1.81.0"
-  resolved "https://registry.yarnpkg.com/lucide-react/-/lucide-react-1.81.0.tgz#504867d796e134e0554dd340dff5805a4c16b628"
-  integrity sha512-U+CisvFQ84m+xUJAKKA4q+mykGB1LAmu196hOblQbuNYJgD43iHwpmfYuqcFYHXJu2oqRih5JoH3f5LxwsUegg==
+lucide-react@^1.86.0:
+  version "1.86.0"
+  resolved "https://registry.yarnpkg.com/lucide-react/-/lucide-react-1.86.0.tgz#6b0b023764bd4205778f690ec74f289fe97def1c"
+  integrity sha512-sz3CEWXJFforErVZRHQ6mRG0v7DNHt/mW9eFwb+aURJQN963zxloYr+Qeqr2yQJeKopxVPZHQmAb2esyXG05Fw==
 
 magic-string@^1.1.0:
   version "1.4.5"
