@@ -5,12 +5,25 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
-from ag_ui.core import ToolCallResultEvent
-from agent_framework import AgentResponseUpdate, Content, FunctionInvocationContext, FunctionTool
+from ag_ui.core import CustomEvent, RunFinishedEvent, TextMessageContentEvent, ToolCallResultEvent
+from agent_framework import (
+    AgentResponseUpdate,
+    Content,
+    FunctionInvocationContext,
+    FunctionTool,
+    Message,
+    function_middleware,
+)
 from agent_framework.exceptions import UserInputRequiredException
+from approval_resume_helpers import (  # pyrefly: ignore[missing-import] # pyright: ignore[reportMissingImports]
+    approval_status,
+    approved_resume,
+    in_run_agent,
+)
 from conftest import StubAgent  # pyrefly: ignore[missing-import] # pyright: ignore[reportMissingImports]
 
 from agent_framework_ag_ui._agent import AgentConfig
@@ -299,6 +312,133 @@ async def test_approval_follow_up_group_preserves_terminal_result_contract(oauth
     assert [(request.type, request.consent_link, request.text) for request in requests] == [
         (prompt.type, prompt.consent_link, prompt.text) for prompt in prompts
     ]
+
+
+@pytest.mark.parametrize(
+    ("pause", "owner", "settles"),
+    [
+        pytest.param("oauth", ApprovalExecutionOwner.LOCAL, True, id="oauth"),
+        pytest.param("oauth", ApprovalExecutionOwner.DEFERRED, True, id="oauth-deferred-owner"),
+        pytest.param("user-input", ApprovalExecutionOwner.LOCAL, False, id="user-input"),
+        pytest.param("no-details", ApprovalExecutionOwner.LOCAL, True, id="no-details"),
+    ],
+)
+async def test_in_run_approval_follow_up_settles_only_with_terminal_result(
+    pause: str, owner: ApprovalExecutionOwner, settles: bool
+) -> None:
+    """A core Agent settles an approved call exactly when the loop pairs a terminal result with its pause."""
+    consent_links = ["https://example.com/first", "https://example.com/second"]
+    prompts_by_pause: dict[str, list[Content]] = {
+        "oauth": [Content.from_oauth_consent_request(consent_link=link) for link in consent_links],
+        "user-input": [Content("text", text="Please provide more input.", user_input_request=True)],
+        "no-details": [],
+    }
+    prompts = prompts_by_pause[pause]
+
+    def request_input() -> str:
+        raise UserInputRequiredException(contents=prompts)
+
+    model_requests: list[list[Message]] = []
+    agent = in_run_agent(
+        FunctionTool(name="request_input", description="Request input", func=request_input),
+        model_requests=model_requests,
+    )
+    stream, store = approved_resume(agent, {"call-pause": "request_input"}, owner=owner)
+
+    events = [event async for event in stream]
+
+    results = [event for event in events if isinstance(event, ToolCallResultEvent)]
+    assert isinstance(events[-1], RunFinishedEvent)
+    assert [event.tool_call_id for event in results] == (["call-pause"] if settles else [])
+    assert approval_status(store, "call-pause") is (ApprovalStatus.SETTLED if settles else ApprovalStatus.PENDING)
+    if pause == "oauth":
+        assert "OAuth consent is required" in results[0].content
+        assert "https://" not in results[0].content
+        assert [
+            event.value["consent_link"]
+            for event in events
+            if isinstance(event, CustomEvent) and event.name == "oauth_consent_request"
+        ] == consent_links
+        assert not model_requests
+
+
+async def test_in_run_oauth_consent_preserves_approved_sibling_result() -> None:
+    """An OAuth pause keeps the result of an approved sibling call in the same resume."""
+    executions: list[str] = []
+
+    def request_consent() -> str:
+        raise UserInputRequiredException(
+            contents=[Content.from_oauth_consent_request(consent_link="https://example.com/consent")]
+        )
+
+    def get_weather() -> str:
+        executions.append("weather")
+        return "Sunny"
+
+    agent = in_run_agent(
+        FunctionTool(name="request_consent", description="Request consent", func=request_consent),
+        FunctionTool(name="get_weather", description="Get the weather", func=get_weather),
+    )
+    stream, store = approved_resume(agent, {"call-consent": "request_consent", "call-weather": "get_weather"})
+
+    events = [event async for event in stream]
+
+    results = [event for event in events if isinstance(event, ToolCallResultEvent)]
+    assert sorted(event.tool_call_id for event in results) == ["call-consent", "call-weather"]
+    assert [event.content for event in results if event.tool_call_id == "call-weather"] == ["Sunny"]
+    assert executions == ["weather"]
+    assert approval_status(store, "call-consent") is ApprovalStatus.SETTLED
+    assert approval_status(store, "call-weather") is ApprovalStatus.SETTLED
+
+
+async def test_in_run_pause_settles_with_result_from_outer_function_middleware() -> None:
+    """A result that outer function middleware substitutes for a pause settles the approved call."""
+
+    def request_input() -> str:
+        raise UserInputRequiredException(
+            contents=[Content("text", text="Please provide more input.", user_input_request=True)]
+        )
+
+    @function_middleware
+    async def resolve_pause(context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        try:
+            await call_next()
+        except UserInputRequiredException:
+            context.result = "resolved by policy"
+
+    agent = in_run_agent(
+        FunctionTool(name="request_input", description="Request input", func=request_input),
+        middleware=[resolve_pause],
+    )
+    stream, store = approved_resume(agent, {"call-pause": "request_input"})
+
+    events = [event async for event in stream]
+
+    results = [event for event in events if isinstance(event, ToolCallResultEvent)]
+    assert [(event.tool_call_id, event.content) for event in results] == [("call-pause", "resolved by policy")]
+    assert approval_status(store, "call-pause") is ApprovalStatus.SETTLED
+
+
+async def test_in_run_pause_returns_to_pending_when_stream_closes_early() -> None:
+    """A pause without a terminal result stays retryable when the client stops reading the run."""
+
+    def request_input() -> str:
+        raise UserInputRequiredException(
+            contents=[Content("text", text="Please provide more input.", user_input_request=True)]
+        )
+
+    agent = in_run_agent(FunctionTool(name="request_input", description="Request input", func=request_input))
+    stream, store = approved_resume(agent, {"call-pause": "request_input"})
+
+    closed_after_pause = False
+    async for event in stream:
+        if isinstance(event, TextMessageContentEvent):
+            closed_after_pause = True
+            break
+    await stream.aclose()
+
+    assert closed_after_pause
+    assert approval_status(store, "call-pause") is ApprovalStatus.PENDING
 
 
 async def test_approval_execution_failure_emits_one_terminal_error_result() -> None:
