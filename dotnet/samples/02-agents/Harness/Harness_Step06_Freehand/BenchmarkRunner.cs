@@ -198,6 +198,7 @@ internal static class BenchmarkRunner
         BuiltHarnessRun? built = null;
         string? errorMessage = null;
 
+        bool containerShutdownVerified = true;
         try
         {
             built = await FreehandAgentFactory.CreateAsync(
@@ -238,14 +239,24 @@ internal static class BenchmarkRunner
             built?.Meter.StopTimer();
             if (built is not null)
             {
-                await built.DisposeAsync().ConfigureAwait(false);
+                try
+                {
+                    await built.DisposeAndVerifyShutdownAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    containerShutdownVerified = false;
+                    errorMessage ??= $"{ex.GetType().Name}: {ex.Message}";
+                }
             }
         }
 
         VerificationResult verification;
         try
         {
-            verification = await scenario.VerifyAsync(workspace, cancellationToken).ConfigureAwait(false);
+            verification = containerShutdownVerified
+                ? await scenario.VerifyAsync(workspace, cancellationToken).ConfigureAwait(false)
+                : new VerificationResult(false, "FAIL (sandbox container shutdown not confirmed)", errorMessage ?? string.Empty);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

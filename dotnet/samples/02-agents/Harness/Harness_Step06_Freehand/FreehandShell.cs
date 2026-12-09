@@ -198,6 +198,71 @@ internal static class FreehandShell
     }
 
     /// <summary>
+    /// Verifies that the container owned by <paramref name="executor"/> has stopped and been removed,
+    /// attempting a forced removal if still present and throwing if shutdown cannot be confirmed.
+    /// </summary>
+    public static async Task EnsureContainerStoppedAsync(DockerShellExecutor executor, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(executor);
+        string dockerBinary = executor.DockerBinaryPath;
+        string containerName = executor.ContainerName;
+
+        // First check if the container is already gone (expected after DockerShellExecutor.DisposeAsync).
+        if (!await ContainerExistsAsync(dockerBinary, containerName, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        // Best-effort forced removal if best-effort teardown in DockerShellExecutor did not complete.
+        _ = await RunDockerHelperAsync(dockerBinary, ["rm", "-f", containerName], cancellationToken).ConfigureAwait(false);
+
+        if (await ContainerExistsAsync(dockerBinary, containerName, cancellationToken).ConfigureAwait(false))
+        {
+            throw new InvalidOperationException(
+                $"Sandbox container '{containerName}' is still present after teardown; refusing to run host-side verification.");
+        }
+    }
+
+    private static async Task<bool> ContainerExistsAsync(string dockerBinary, string containerName, CancellationToken cancellationToken)
+    {
+        var (exitCode, stdout) = await RunDockerHelperAsync(
+            dockerBinary,
+            ["inspect", "-f", "{{.State.Running}}", containerName],
+            cancellationToken).ConfigureAwait(false);
+        return exitCode == 0 && !string.IsNullOrWhiteSpace(stdout);
+    }
+
+    private static async Task<(int ExitCode, string Stdout)> RunDockerHelperAsync(
+        string dockerBinary,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        ProcessStartInfo psi = new()
+        {
+            FileName = dockerBinary,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        foreach (string arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        using Process proc = Process.Start(psi)
+            ?? throw new IOException($"Failed to start '{dockerBinary}'.");
+        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+        Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+        Task<string> stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+        await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+        string stdout = await stdoutTask.ConfigureAwait(false);
+        _ = await stderrTask.ConfigureAwait(false);
+        return (proc.ExitCode, stdout);
+    }
+
+    /// <summary>
     /// Selects a non-root container user that can write to the bind-mounted workspace on both Windows and POSIX hosts.
     /// </summary>
     public static ContainerUser ResolveContainerUser()

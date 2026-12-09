@@ -35,6 +35,7 @@ internal sealed class BuiltHarnessRun : IAsyncDisposable
     private readonly List<IAsyncDisposable> _asyncDisposables = [];
     private readonly List<IDisposable> _disposables = [];
     private readonly List<string> _tempDirsToDelete = [];
+    private readonly List<DockerShellExecutor> _containersToConfirmStopped = [];
 
     public required AIAgent Agent { get; init; }
 
@@ -44,11 +45,31 @@ internal sealed class BuiltHarnessRun : IAsyncDisposable
 
     public CountingCompactionStrategy? CompactionCounter { get; init; }
 
-    public void Track(IAsyncDisposable disposable) => this._asyncDisposables.Add(disposable);
+    public void Track(IAsyncDisposable disposable)
+    {
+        this._asyncDisposables.Add(disposable);
+        if (disposable is DockerShellExecutor dockerExecutor)
+        {
+            this._containersToConfirmStopped.Add(dockerExecutor);
+        }
+    }
 
     public void Track(IDisposable disposable) => this._disposables.Add(disposable);
 
     public void TrackTempDir(string dir) => this._tempDirsToDelete.Add(dir);
+
+    /// <summary>
+    /// Disposes tracked resources and verifies that all tracked Docker containers have stopped before returning,
+    /// failing closed so host-side verification never runs while a container could still mutate the workspace.
+    /// </summary>
+    public async Task DisposeAndVerifyShutdownAsync(CancellationToken cancellationToken = default)
+    {
+        await this.DisposeAsync().ConfigureAwait(false);
+        foreach (DockerShellExecutor container in this._containersToConfirmStopped)
+        {
+            await FreehandShell.EnsureContainerStoppedAsync(container, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     public async ValueTask DisposeAsync()
     {
