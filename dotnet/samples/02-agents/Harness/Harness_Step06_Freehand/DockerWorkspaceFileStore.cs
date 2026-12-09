@@ -61,10 +61,11 @@ internal sealed class DockerWorkspaceFileStore : AgentFileStore
               *) echo "__AF_ESCAPE__"; exit 2 ;;
             esac
             if [ -L "$target" ]; then rm -f "$target"; fi
+            if [ -d "$target" ]; then echo "__AF_ISDIR__"; exit 5; fi
             tmp="$(mktemp "$parent/.af-write.XXXXXX")"
             trap 'rm -f "$tmp"' EXIT
             cat > "$tmp"
-            mv -f "$tmp" "$target"
+            mv -fT "$tmp" "$target"
             trap - EXIT
             """;
 
@@ -217,15 +218,11 @@ internal sealed class DockerWorkspaceFileStore : AgentFileStore
 
         List<FileStoreEntry> dirs = [];
         List<FileStoreEntry> files = [];
-        foreach (string line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        foreach (string trimmed in stdout
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(static line => line.TrimEnd('\r'))
+            .Where(static line => line.IndexOf('\t') == 1))
         {
-            string trimmed = line.TrimEnd('\r');
-            int tab = trimmed.IndexOf('\t');
-            if (tab != 1)
-            {
-                continue;
-            }
-
             string name = trimmed[2..];
             if (trimmed[0] == 'D')
             {

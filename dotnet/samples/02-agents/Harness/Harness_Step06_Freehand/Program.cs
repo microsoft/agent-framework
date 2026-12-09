@@ -84,7 +84,9 @@ static async Task<int> RunSingleFreehandDemoAsync(AIProjectClient projectClient,
     Console.WriteLine($"Workspace: {workspace}");
     Console.WriteLine($"Task:      {scenario.Title}");
 
-    await using BuiltHarnessRun built = await FreehandAgentFactory.CreateAsync(
+    // Dispose the writable agent container before host-side verification reads the workspace,
+    // preventing any background process inside the container from mutating files during verification.
+    await using (BuiltHarnessRun built = await FreehandAgentFactory.CreateAsync(
         HarnessArm.Freehand,
         projectClient,
         modelDeployment,
@@ -92,16 +94,18 @@ static async Task<int> RunSingleFreehandDemoAsync(AIProjectClient projectClient,
         scenario.BudgetUsd,
         scenario.ContextLimitTokens,
         reasoningEffort: null,
-        verboseConsole: true);
+        verboseConsole: true))
+    {
+        AgentSession session = await built.Agent.CreateSessionAsync();
+        AgentResponse response = await built.Agent.RunAsync(taskPrompt, session);
+        built.Meter.StopTimer();
 
-    AgentSession session = await built.Agent.CreateSessionAsync();
-    AgentResponse response = await built.Agent.RunAsync(taskPrompt, session);
-
-    Console.WriteLine($"\nFreehand:\n{response.Text}");
-    Console.WriteLine(built.Meter.FormatStatusLine());
-    Console.WriteLine(
-        $"Transcript edits: {built.FileHistory?.ModelEditCount ?? 0} " +
-        $"(reverted: {built.FileHistory?.RevertedEditCount ?? 0})");
+        Console.WriteLine($"\nFreehand:\n{response.Text}");
+        Console.WriteLine(built.Meter.FormatStatusLine());
+        Console.WriteLine(
+            $"Transcript edits: {built.FileHistory?.ModelEditCount ?? 0} " +
+            $"(reverted: {built.FileHistory?.RevertedEditCount ?? 0})");
+    }
 
     // Verify with an independent read-only copy of tests and data so we never rely on model self-reporting.
     VerificationResult verification = await scenario.VerifyAsync(workspace);
