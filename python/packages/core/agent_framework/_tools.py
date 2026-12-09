@@ -2791,9 +2791,15 @@ async def _execute_single_function_call(
         if any(item.type == "oauth_consent_request" for item in propagated_contents):
             terminal_results = [item for item in propagated_contents if item.type == "function_result"]
             if len(terminal_results) > 1:
-                raise ValueError(
-                    "An OAuth consent interruption must contain at most one terminal function result."
-                ) from exc
+                # A malformed interruption is a tool failure: it must not abort the batch or pause the run.
+                return [
+                    _function_execution_error_result(
+                        source_function_call,
+                        source_function_call.name or "",
+                        ValueError("An OAuth consent interruption must contain at most one terminal function result."),
+                        config,
+                    )
+                ], False
             if not terminal_results:
                 propagated_contents.insert(
                     0,
@@ -3191,6 +3197,18 @@ def _response_has_visible_content(response: ChatResponse[Any]) -> bool:
 def _response_has_hosted_tool_approval(response: ChatResponse[Any]) -> bool:
     return any(
         content.type == "function_approval_request" and _is_hosted_tool_approval(content)
+        for message in response.messages
+        for content in message.contents
+    )
+
+
+def _response_has_pending_host_call(response: ChatResponse[Any]) -> bool:
+    """Return whether a Host-owned or computer call in the response still waits for its result.
+
+    These pauses stay in the model's own output and never become execution results.
+    """
+    return any(
+        content.type in ("function_call", "computer_tool_call") and content.user_input_request
         for message in response.messages
         for content in message.contents
     )
@@ -6094,7 +6112,17 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         invocation_session: AgentSession | None,
         input_messages: Sequence[Message] | None = None,
     ) -> ChatResponse[Any] | None:
-        """Reconcile terminal OAuth batches and retain mixed pauses until their remaining calls resolve."""
+        """Reconcile terminal OAuth batches and retain mixed pauses until their remaining calls resolve.
+
+        A reconciliation request replaces the model request that follows an ordinary batch, so it is
+        sent only where an ordinary batch also continues to the model. A tool-raised input or approval
+        request keeps the batch in the native pending batch. A Host-owned or computer call returned by
+        the same model turn keeps it in the returned response, as it does without OAuth consent. A
+        service-issued approval request keeps its provider protocol and does not hold the request back.
+
+        Returns:
+            The accepted reconciliation response, or ``None`` when no request was sent.
+        """
         from ._sessions import is_local_history_conversation_id
         from ._types import ChatResponse, Message
 
@@ -6132,6 +6160,8 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             _store_pending_mixed_pause_batch(
                 invocation_session, [pause_contents], deferred_messages=input_messages or ()
             )
+            return None
+        if _response_has_pending_host_call(response):
             return None
         settlement_options = {**options, "conversation_id": continuation_id, "tool_choice": "none"}
         if "background" in settlement_options:

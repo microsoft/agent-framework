@@ -196,7 +196,9 @@ class UserInputRequiredException(ToolException):
     separately and fails the delegated invocation.
     An OAuth consent request also produces one terminal result for the interrupted
     function call. The loop lets the authorized batch finish and preserves all
-    results before returning the consent requests.
+    results before returning the consent requests. Supply at most one
+    ``function_result`` with an OAuth consent request; an interruption with more
+    is handled as a tool failure and its consent request is not returned.
 
     Args:
         contents: The user-input-request Content items from the sub-agent response.
