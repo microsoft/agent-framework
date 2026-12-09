@@ -51,8 +51,8 @@ already are. That requires the item's encrypted reasoning content (`Content.prot
 the client requests it on every request that does not use service-side continuation. If the history no longer holds
 it, for example because it was saved by a store that drops the field, the client raises
 `ChatClientInvalidRequestException` before sending anything. Earlier versions sent that request without the search
-call. To continue such a conversation, use service-side continuation, or remove the reasoning item together with its
-search call and result from the history.
+call. To continue such a conversation, use service-side continuation or exclude the complete reasoning/tool-call
+group from replay, including the reasoning item and all associated calls and results.
 
 ## Hosted function results
 
