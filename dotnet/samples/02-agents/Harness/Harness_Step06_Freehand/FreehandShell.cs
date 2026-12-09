@@ -28,8 +28,8 @@ internal static class FreehandShell
     /// <summary>Per-stream (stdout and stderr) output truncation cap in bytes.</summary>
     public const int OutputLimitBytes = 16_000;
 
-    /// <summary>Container-side hard stream capture cap in bytes before data crosses the pipe to the host.</summary>
-    public const int ContainerStreamCapBytes = 64 * 1024;
+    /// <summary>Container-side hard stream capture cap in bytes, kept safely below ShellSession's 64,000-byte overflow threshold.</summary>
+    public const int ContainerStreamCapBytes = 48 * 1024;
 
     /// <summary>
     /// Creates a hardened <see cref="DockerShellExecutor"/> configured for offline .NET 11 SDK builds and tests.
@@ -210,7 +210,10 @@ internal static class FreehandShell
         // Base64-encode the command so arbitrary quotes, newlines, heredocs, and C# code pass verbatim.
         string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(command));
 
-        string innerBash = persistState
+        // Build the inner runner script that runs the command inside a bounded stdout/stderr pipeline,
+        // then run THAT entire capture script under GNU `timeout` so lingering background children holding
+        // stdout/stderr pipes open are killed along with the capture pipeline when the deadline expires.
+        string innerExec = persistState
             ? "bash --noprofile --norc -c '" +
               "[ -f /tmp/.fh_env ] && source /tmp/.fh_env 2>/dev/null || true; " +
               "[ -f /tmp/.fh_pwd ] && cd \"$(cat /tmp/.fh_pwd)\" 2>/dev/null || true; " +
@@ -218,18 +221,21 @@ internal static class FreehandShell
               "source /tmp/.fh_cmd.sh'"
             : "bash --noprofile --norc /tmp/.fh_cmd.sh";
 
-        // Synchronously cap both stdout and stderr inside the container (draining excess bytes to /dev/null)
-        // before bytes cross the docker exec pipe to the host, while preserving exact exit code via /tmp/.fh_rc.
+        string runnerScript = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{{ {{ {{ {innerExec}; echo $? > /tmp/.fh_rc; }} 2>&1 1>&3 | {{ head -c {maxStderrBytes} >&2; cat >/dev/null; }}; }} 3>&1 | {{ head -c {maxStdoutBytes}; cat >/dev/null; }}; }}\n");
+        string runnerEncoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(runnerScript));
+
+        // Base64-encode both user command and runner script to eliminate nested quoting bugs.
+        // GNU timeout returns 124 on initial signal and 137 if --kill-after had to send SIGKILL.
         string wrapped =
-            $"printf '%s' '{encoded}' | base64 -d > /tmp/.fh_cmd.sh && rm -f /tmp/.fh_rc && " +
-            "{ { { " +
-            string.Create(CultureInfo.InvariantCulture, $"timeout --signal=INT --kill-after=5 {effectiveSeconds} ") +
-            innerBash +
-            "; echo $? > /tmp/.fh_rc; } 2>&1 1>&3 | { " +
-            string.Create(CultureInfo.InvariantCulture, $"head -c {maxStderrBytes} >&2; cat >/dev/null; ") +
-            "}; } 3>&1 | { " +
-            string.Create(CultureInfo.InvariantCulture, $"head -c {maxStdoutBytes}; cat >/dev/null; ") +
-            "}; }; return \"$(cat /tmp/.fh_rc 2>/dev/null || echo 1)\" 2>/dev/null || (exit \"$(cat /tmp/.fh_rc 2>/dev/null || echo 1)\")";
+            $"printf '%s' '{encoded}' | base64 -d > /tmp/.fh_cmd.sh && " +
+            $"printf '%s' '{runnerEncoded}' | base64 -d > /tmp/.fh_run.sh && " +
+            "rm -f /tmp/.fh_rc && " +
+            string.Create(CultureInfo.InvariantCulture, $"timeout --signal=INT --kill-after=5 {effectiveSeconds} bash --noprofile --norc /tmp/.fh_run.sh; ") +
+            "__fh_to=$?; " +
+            "if [ \"$__fh_to\" -eq 124 ] || [ \"$__fh_to\" -eq 137 ]; then (exit 124); " +
+            "else (exit \"$(cat /tmp/.fh_rc 2>/dev/null || echo \"$__fh_to\")\"); fi";
 
         ShellResult result = await executor.RunAsync(wrapped, cancellationToken).ConfigureAwait(false);
         return result.ExitCode == 124 ? result with { TimedOut = true } : result;
