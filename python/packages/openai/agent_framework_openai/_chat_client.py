@@ -1900,9 +1900,18 @@ class RawOpenAIChatClient(
         reasoning_items: dict[str, dict[str, Any]] = {}
         if not request_uses_service_side_storage:
             reasoning_items = self._prepare_reasoning_items_for_openai(chat_messages)
+            replayable_search_calls = {
+                (content.tool_name, content.call_id)
+                for message in chat_messages
+                for content in message.contents
+                if content.type in {"search_tool_call", "search_tool_result"}
+                and content.call_id
+                and (content.tool_name != "web_search" or self._has_replayable_web_search_action(content))
+            }
             self._validate_reasoning_groups_for_stateless_replay(
                 chat_messages,
                 replayable_reasoning_ids=set(reasoning_items),
+                replayable_search_calls=replayable_search_calls,
             )
         serialized_reasoning_ids: set[str] = set()
 
@@ -1926,6 +1935,7 @@ class RawOpenAIChatClient(
         output: list[dict[str, Any]] = []
         pending: dict[tuple[str, str], int] = {}
         seen: set[tuple[str, str]] = set()
+        dropped: set[int] = set()
         for item in items:
             content = item.get(_AF_SEARCH_CONTENT_KEY)
             if not isinstance(content, Content):
@@ -1950,29 +1960,80 @@ class RawOpenAIChatClient(
                             f"Native search replay has a duplicate {content.tool_name} result ID {content.call_id!r}."
                         )
                     seen.add(key)
-                    output.append(self._prepare_search_item_for_openai(None, content))
+                    prepared = self._prepare_search_item_for_openai(None, content)
+                    if prepared is not None:
+                        output.append(prepared)
                 else:
                     call = cast(Content, output[call_index][_AF_SEARCH_CONTENT_KEY])
-                    output[call_index] = self._prepare_search_item_for_openai(call, content)
+                    prepared = self._prepare_search_item_for_openai(call, content)
+                    if prepared is None:
+                        dropped.add(call_index)
+                    else:
+                        output[call_index] = prepared
         for call_index in pending.values():
             call = cast(Content, output[call_index][_AF_SEARCH_CONTENT_KEY])
-            output[call_index] = self._prepare_search_item_for_openai(call, None)
-        return output
+            prepared = self._prepare_search_item_for_openai(call, None)
+            if prepared is None:
+                dropped.add(call_index)
+            else:
+                output[call_index] = prepared
+        return [item for index, item in enumerate(output) if index not in dropped]
 
-    def _prepare_search_item_for_openai(self, call: Content | None, result: Content | None) -> dict[str, Any]:
+    def _has_replayable_web_search_action(self, content: Content) -> bool:
+        """Check whether one web-search content item carries a valid action."""
+        if content.type == "search_tool_call":
+            action = self._search_call_arguments(content, allow_malformed=True)
+        else:
+            result = self._serialize_provider_payload(content.result)
+            result_payload: Mapping[str, Any] = cast(Mapping[str, Any], result) if isinstance(result, Mapping) else {}
+            action = result_payload.get("action")
+        return self._is_valid_web_search_action(action) or self._is_valid_web_search_action(
+            self._raw_web_search_action(content)
+        )
+
+    def _search_call_arguments(self, call: Content | None, *, allow_malformed: bool) -> Mapping[str, Any]:
+        arguments = self._serialize_provider_payload(call.arguments) if call is not None else None
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError as exc:
+                if not allow_malformed:
+                    raise ChatClientInvalidRequestException(
+                        "Native search call arguments must be a JSON object."
+                    ) from exc
+                return {}
+        return cast(Mapping[str, Any], arguments) if isinstance(arguments, Mapping) else {}
+
+    def _raw_web_search_action(self, content: Content) -> Any:
+        raw = content.raw_representation
+        action = (
+            cast(Mapping[str, Any], raw).get("action") if isinstance(raw, Mapping) else getattr(raw, "action", None)
+        )
+        return self._serialize_provider_payload(action)
+
+    @staticmethod
+    def _is_valid_web_search_action(action: Any) -> bool:
+        if not isinstance(action, Mapping):
+            return False
+        action_fields = cast(Mapping[str, Any], action)
+        action_type: Any = action_fields.get("type")
+        return (
+            isinstance(action_type, str)
+            and action_type in {"search", "open_page", "find_in_page"}
+            and (
+                action_type != "find_in_page"
+                or (isinstance(action_fields.get("pattern"), str) and isinstance(action_fields.get("url"), str))
+            )
+        )
+
+    def _prepare_search_item_for_openai(self, call: Content | None, result: Content | None) -> dict[str, Any] | None:
         """Reconstruct search history without requiring a stored provider item."""
         source = result or call
         if source is None or not source.call_id or source.tool_name not in _SEARCH_ITEM_TYPES:
             raise ChatClientInvalidRequestException("Native search replay requires a tool name and call ID.")
         raw = self._serialize_provider_payload(source.raw_representation)
         raw_item: Mapping[str, Any] = cast(Mapping[str, Any], raw) if isinstance(raw, Mapping) else {}
-        arguments: Any = self._serialize_provider_payload(call.arguments) if call is not None else {}
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments)
-            except json.JSONDecodeError as exc:
-                raise ChatClientInvalidRequestException("Native search call arguments must be a JSON object.") from exc
-        call_payload: Mapping[str, Any] = cast(Mapping[str, Any], arguments) if isinstance(arguments, Mapping) else {}
+        call_payload = self._search_call_arguments(call, allow_malformed=source.tool_name == "web_search")
         result_value: Any = self._serialize_provider_payload(result.result) if result is not None else {}
         result_payload: Mapping[str, Any] = (
             cast(Mapping[str, Any], result_value) if isinstance(result_value, Mapping) else {}
@@ -2029,22 +2090,20 @@ class RawOpenAIChatClient(
                     "content": json.dumps(item),
                 }
         else:
-            action: Any = result_payload.get("action") or raw_item.get("action") or call_payload
-            if not isinstance(action, Mapping):
-                raise ChatClientInvalidRequestException(
-                    "Stateless web search replay requires the original action. "
-                    "Use service-side continuation or preserve the search call."
-                )
-            action_fields = cast(Mapping[str, Any], action)
-            if action_fields.get("type") not in {"search", "open_page", "find_in_page"} or (
-                action_fields.get("type") == "find_in_page"
-                and (not isinstance(action_fields.get("pattern"), str) or not isinstance(action_fields.get("url"), str))
-            ):
-                raise ChatClientInvalidRequestException(
-                    "Stateless web search replay requires the original action. "
-                    "Use service-side continuation or preserve the search call."
-                )
-            item["action"] = dict(action_fields)
+            candidates = (
+                result_payload.get("action"),
+                raw_item.get("action") if result is not None else None,
+                call_payload,
+            )
+            action = next((candidate for candidate in candidates if self._is_valid_web_search_action(candidate)), None)
+            if action is None and call is not None:
+                if result is None:
+                    action = raw_item.get("action")
+                elif call.raw_representation is not source.raw_representation:
+                    action = self._raw_web_search_action(call)
+            if not self._is_valid_web_search_action(action):
+                return None
+            item["action"] = dict(cast(Mapping[str, Any], action))
         return item
 
     def _validate_reasoning_groups_for_stateless_replay(
@@ -2052,6 +2111,7 @@ class RawOpenAIChatClient(
         chat_messages: Sequence[Message],
         *,
         replayable_reasoning_ids: set[str],
+        replayable_search_calls: set[tuple[str | None, str]],
     ) -> None:
         """Reject reasoning-bound tool groups that cannot be reconstructed."""
         group_reasoning_contents: dict[str, list[Content]] = {}
@@ -2081,6 +2141,10 @@ class RawOpenAIChatClient(
                     "search_tool_result",
                 }
                 and content.call_id
+                and (
+                    content.type not in {"search_tool_call", "search_tool_result"}
+                    or (content.tool_name, content.call_id) in replayable_search_calls
+                )
             ]
 
             if isinstance(annotated_group_id, str):
@@ -2141,8 +2205,9 @@ class RawOpenAIChatClient(
         if invalid_groups:
             raise ChatClientInvalidRequestException(
                 f"Stateless replay cannot reconstruct {'; '.join(invalid_groups)} because required reasoning replay "
-                "data is missing or invalid. Use service-side continuation or explicitly configured atomic "
-                "compaction to exclude each complete reasoning/tool-call group."
+                "data is missing or invalid. Keep the encrypted reasoning content of each reasoning item in the "
+                "saved history, use service-side continuation, or use explicitly configured atomic compaction to "
+                "exclude each complete reasoning/tool-call group."
             )
 
     def _prepare_message_for_openai(

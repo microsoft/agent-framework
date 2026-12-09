@@ -1473,16 +1473,27 @@ class _OutputItemTracker:  # pyright: ignore[reportUnusedClass]
 
         action: Mapping[str, Any] = {}
         if item_type == "web_search_call":
-            raw_action = result_payload.get("action")
-            action = (
-                cast(Mapping[str, Any], raw_action) if isinstance(raw_action, Mapping) and raw_action else call_payload
-            )
-            action_type = action.get("type")
-            if action_type not in {"search", "open_page", "find_in_page"} or (
-                action_type == "find_in_page"
-                and (not isinstance(action.get("pattern"), str) or not isinstance(action.get("url"), str))
-            ):
-                raise ValueError("Native web search output requires a valid provider action.")
+            for candidate in (result_payload.get("action"), call_payload):
+                if not isinstance(candidate, Mapping):
+                    continue
+                candidate_action = cast(Mapping[str, Any], candidate)
+                action_type: Any = candidate_action.get("type")
+                if (
+                    isinstance(action_type, str)
+                    and action_type in {"search", "open_page", "find_in_page"}
+                    and (
+                        action_type != "find_in_page"
+                        or (
+                            isinstance(candidate_action.get("pattern"), str)
+                            and isinstance(candidate_action.get("url"), str)
+                        )
+                    )
+                ):
+                    action = candidate_action
+                    break
+            else:
+                logger.warning("Omitting native web search output without a valid provider action.")
+                return
 
         item_id = source.call_id
         existing_output_ids: set[str] = set()
