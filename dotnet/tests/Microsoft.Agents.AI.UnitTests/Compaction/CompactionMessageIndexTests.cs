@@ -1816,4 +1816,97 @@ public class CompactionMessageIndexTests
         Assert.Equal(2, index.Groups.Count);
         Assert.True(index.IncludedByteCount > 0);
     }
+
+    [Fact]
+    public void UpdateMergesDeltaStartingWithReasoningFollowedByToolResultIntoTrailingToolCallGroup()
+    {
+        // Arrange — invocation ended on assistant tool call; delta starts with reasoning followed by tool result
+        ChatMessage user = new(ChatRole.User, "Run search");
+        ChatMessage call1 = new(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]);
+        CompactionMessageIndex index = CompactionMessageIndex.Create([user, call1]);
+
+        ChatMessage reasoningBeforeResult = new(ChatRole.Assistant, [new TextReasoningContent("Waiting for tool")]);
+        ChatMessage result1 = new(ChatRole.Tool, [new FunctionResultContent("c1", "RESULT-1")]);
+        ChatMessage reasoningBeforeCall2 = new(ChatRole.Assistant, [new TextReasoningContent("Next step")]);
+        ChatMessage call2 = new(ChatRole.Assistant, [new FunctionCallContent("c2", "search")]);
+        ChatMessage result2 = new(ChatRole.Tool, [new FunctionResultContent("c2", "RESULT-2")]);
+
+        // Act
+        index.Update([user, call1, reasoningBeforeResult, result1, reasoningBeforeCall2, call2, result2]);
+
+        // Assert — first reasoning + result1 merged into first ToolCall group; second reasoning + call2 + result2 formed second ToolCall group
+        Assert.Equal(3, index.Groups.Count);
+        Assert.Equal(CompactionGroupKind.ToolCall, index.Groups[1].Kind);
+        Assert.Equal(3, index.Groups[1].MessageCount);
+        Assert.Same(reasoningBeforeResult, index.Groups[1].Messages[1]);
+        Assert.Same(result1, index.Groups[1].Messages[2]);
+        Assert.Equal(CompactionGroupKind.ToolCall, index.Groups[2].Kind);
+        Assert.Equal(3, index.Groups[2].MessageCount);
+        Assert.Same(reasoningBeforeCall2, index.Groups[2].Messages[0]);
+    }
+
+    [Fact]
+    public void ValuesEqualHandlesLosslessLargeJsonNumbersFormattingAndClrPrimitives()
+    {
+        // Arrange — numbers exceeding Decimal.MaxValue that round to the same IEEE-754 double
+        using JsonDocument bigA = JsonDocument.Parse("79228162514264337593543950336");
+        using JsonDocument bigB = JsonDocument.Parse("79228162514264337593543950337");
+        using JsonDocument sciA = JsonDocument.Parse("1e30");
+        using JsonDocument sciB = JsonDocument.Parse("1000000000000000000000000000000");
+        using JsonDocument negZero = JsonDocument.Parse("-0.00e30");
+        using JsonDocument posZero = JsonDocument.Parse("0e40");
+        using JsonDocument fracBigA = JsonDocument.Parse("-1.25e35");
+        using JsonDocument fracBigB = JsonDocument.Parse("-125e33");
+        using JsonDocument boolTrue = JsonDocument.Parse("true");
+        using JsonDocument boolFalse = JsonDocument.Parse("false");
+        using JsonDocument jsonNull = JsonDocument.Parse("null");
+        using JsonDocument num42 = JsonDocument.Parse("42");
+        using JsonDocument strHello = JsonDocument.Parse("\"hello\"");
+        using JsonDocument arr1 = JsonDocument.Parse("[1, 2]");
+        using JsonDocument arr2 = JsonDocument.Parse("[1, 3]");
+        using JsonDocument arrShort = JsonDocument.Parse("[1]");
+        using JsonDocument obj1 = JsonDocument.Parse("{\"a\":1,\"b\":2}");
+        using JsonDocument objExtra = JsonDocument.Parse("{\"a\":1,\"b\":2,\"c\":3}");
+        using JsonDocument objDiffVal = JsonDocument.Parse("{\"a\":1,\"b\":9}");
+
+        // Act & Assert — lossless numeric equality beyond decimal range
+        Assert.False(ChatMessageContentEquality.ValuesEqual(bigA.RootElement, bigB.RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(bigA.RootElement, JsonDocument.Parse("79228162514264337593543950336").RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(sciA.RootElement, sciB.RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(negZero.RootElement, posZero.RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(fracBigA.RootElement, fracBigB.RootElement));
+
+        // Structural object, array, boolean, and null comparisons
+        Assert.False(ChatMessageContentEquality.ValuesEqual(arr1.RootElement, arr2.RootElement));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(arr1.RootElement, arrShort.RootElement));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(obj1.RootElement, objExtra.RootElement));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(obj1.RootElement, objDiffVal.RootElement));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(boolTrue.RootElement, boolFalse.RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(boolTrue.RootElement, JsonDocument.Parse("true").RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(jsonNull.RootElement, JsonDocument.Parse("null").RootElement));
+
+        // JsonElement to CLR primitive equality (and overflow/type mismatch safety)
+        Assert.True(ChatMessageContentEquality.ValuesEqual(strHello.RootElement, "hello"));
+        Assert.True(ChatMessageContentEquality.ValuesEqual("hello", strHello.RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(boolTrue.RootElement, true));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(boolFalse.RootElement, false));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(num42.RootElement, 42));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(num42.RootElement, double.NaN));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(obj1.RootElement, "not-an-object"));
+    }
+
+    [Fact]
+    public void CreateComputesByteArrayFunctionResultByteCount()
+    {
+        // Arrange
+        CompactionMessageIndex index = CompactionMessageIndex.Create(
+        [
+            new ChatMessage(ChatRole.User, "Binary"),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "fetch")]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", new byte[1024])]),
+        ]);
+
+        // Assert
+        Assert.True(index.IncludedByteCount >= 1024);
+    }
 }

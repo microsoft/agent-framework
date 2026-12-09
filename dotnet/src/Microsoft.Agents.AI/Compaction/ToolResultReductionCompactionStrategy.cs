@@ -176,7 +176,7 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
         string? stageId = null)
         : base(trigger, target)
     {
-        this.ToolResultReducers = CopyReducers(Throw.IfNull(toolResultReducers));
+        this.ToolResultReducers = ValidateAndSnapshotReducers(Throw.IfNull(toolResultReducers));
         this.DefaultReducer = defaultReducer;
         this.MinimumPreservedGroups = EnsureNonNegative(minimumPreservedGroups);
         (this.StageId, this._stageMarker) = this.ResolveStageIdentity(stageId);
@@ -203,6 +203,9 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
     /// reduced by this strategy stage.
     /// </summary>
     public string StageId { get; }
+
+    /// <inheritdoc/>
+    internal override bool SupportsSingleGroupCompaction => true;
 
     /// <inheritdoc/>
     protected override async ValueTask<bool> CompactCoreAsync(CompactionMessageIndex index, ILogger logger, CancellationToken cancellationToken)
@@ -299,6 +302,7 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
 
                 if (reduced is null || ReferenceEquals(reduced, frc))
                 {
+                    index.RecordEvaluatedReductionStage(frc, this._stageMarker);
                     continue;
                 }
 
@@ -311,10 +315,11 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
 
                 if (FunctionResultValuesEqual(frc, reduced))
                 {
+                    index.RecordEvaluatedReductionStage(frc, this._stageMarker);
                     continue;
                 }
 
-                FunctionResultContent normalized = this.NormalizeReplacement(frc, reduced);
+                FunctionResultContent normalized = this.NormalizeReplacement(index, frc, reduced);
 
                 // Lazily clone every message in the derived replacement group (including AdditionalProperties)
                 // so CompactionProvider attribution never mutates caller-owned ChatMessage instances.
@@ -374,7 +379,7 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
         return clones;
     }
 
-    private FunctionResultContent NormalizeReplacement(FunctionResultContent original, FunctionResultContent candidate)
+    private FunctionResultContent NormalizeReplacement(CompactionMessageIndex index, FunctionResultContent original, FunctionResultContent candidate)
     {
         // Always produce a strategy-owned FunctionResultContent with RawRepresentation cleared
         // so provider adapters (such as OpenAI Responses) cannot bypass Result by serializing
@@ -391,15 +396,48 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
 
         AdditionalPropertiesDictionary properties = candidate.AdditionalProperties?.Clone() ?? [];
 
-        // Carry forward any prior stage markers from candidate or original so downstream stages
-        // preserve earlier stages' completion state across turns and session round-trips.
-        string? existingStages = GetReducedStages(candidate) ?? GetReducedStages(original);
-        properties[ReducedStagesPropertyKey] = string.IsNullOrEmpty(existingStages)
-            ? this._stageMarker
-            : $"{existingStages}\n{this._stageMarker}";
+        // Carry forward persisted markers from candidate/original AND any transient no-op stages
+        // recorded on the index during this pipeline pass so earlier stages do not re-run on
+        // downstream replacements (for example when a JSON stage returned null and a later stage
+        // converted the payload to plain text).
+        List<string> mergedStages = [];
+        AddUniqueStages(mergedStages, GetReducedStages(candidate) ?? GetReducedStages(original));
+        if (index.GetEvaluatedReductionStages(original) is { Count: > 0 } transientStages)
+        {
+            for (int i = 0; i < transientStages.Count; i++)
+            {
+                if (!mergedStages.Contains(transientStages[i]))
+                {
+                    mergedStages.Add(transientStages[i]);
+                }
+            }
+        }
+
+        if (!mergedStages.Contains(this._stageMarker))
+        {
+            mergedStages.Add(this._stageMarker);
+        }
+
+        properties[ReducedStagesPropertyKey] = string.Join("\n", mergedStages);
 
         normalized.AdditionalProperties = properties;
         return normalized;
+    }
+
+    private static void AddUniqueStages(List<string> target, string? serializedStages)
+    {
+        if (string.IsNullOrEmpty(serializedStages))
+        {
+            return;
+        }
+
+        foreach (string stage in serializedStages!.Split('\n'))
+        {
+            if (stage.Length > 0 && !target.Contains(stage))
+            {
+                target.Add(stage);
+            }
+        }
     }
 
     private bool HasStageMarker(FunctionResultContent content)
@@ -512,24 +550,38 @@ public sealed class ToolResultReductionCompactionStrategy : CompactionStrategy
         return false;
     }
 
-    private static Dictionary<string, ToolResultReducer> CopyReducers(IReadOnlyDictionary<string, ToolResultReducer> toolResultReducers)
+    private static IReadOnlyDictionary<string, ToolResultReducer> ValidateAndSnapshotReducers(
+        IReadOnlyDictionary<string, ToolResultReducer> toolResultReducers)
     {
-        IEqualityComparer<string> comparer = toolResultReducers is Dictionary<string, ToolResultReducer> dictionary
-            ? dictionary.Comparer
-            : StringComparer.Ordinal;
+        // Snapshot mutable standard dictionaries while preserving their exact comparer; for other
+        // IReadOnlyDictionary implementations (such as ReadOnlyDictionary, FrozenDictionary, or
+        // custom comparer-backed implementations), validate entries and retain the supplied instance
+        // so its lookup semantics are never silently replaced with ordinal comparison.
+        if (toolResultReducers is Dictionary<string, ToolResultReducer> dictionary)
+        {
+            Dictionary<string, ToolResultReducer> copy = new(dictionary.Count, dictionary.Comparer);
+            foreach (KeyValuePair<string, ToolResultReducer> entry in dictionary)
+            {
+                if (entry.Value is null)
+                {
+                    throw new ArgumentException($"Reducer for tool '{entry.Key}' cannot be null.", nameof(toolResultReducers));
+                }
 
-        Dictionary<string, ToolResultReducer> copy = new(toolResultReducers.Count, comparer);
+                copy[entry.Key] = entry.Value;
+            }
+
+            return copy;
+        }
+
         foreach (KeyValuePair<string, ToolResultReducer> entry in toolResultReducers)
         {
             if (entry.Value is null)
             {
                 throw new ArgumentException($"Reducer for tool '{entry.Key}' cannot be null.", nameof(toolResultReducers));
             }
-
-            copy[entry.Key] = entry.Value;
         }
 
-        return copy;
+        return toolResultReducers;
     }
 
     private static bool FunctionResultValuesEqual(FunctionResultContent original, FunctionResultContent candidate) =>

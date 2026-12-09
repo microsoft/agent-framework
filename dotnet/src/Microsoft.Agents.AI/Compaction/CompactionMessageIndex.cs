@@ -28,6 +28,7 @@ public sealed class CompactionMessageIndex
 {
     private int _currentTurn;
     private ChatMessage? _lastProcessedMessage;
+    private Dictionary<FunctionResultContent, List<string>>? _evaluatedReductionStages;
 
     /// <summary>
     /// Gets the list of message groups in this collection.
@@ -183,17 +184,18 @@ public sealed class CompactionMessageIndex
         int index = startIndex;
 
         // If a previous invocation ended on an assistant tool-call message (or a reduced partial
-        // parallel tool-call exchange) and the appended delta starts with tool result(s), merge them
-        // into the trailing raw ToolCall group and, when that raw group has an active derived ToolCall
-        // replacement, into the active replacement as well so late parallel results are not orphaned.
+        // parallel tool-call exchange) and the appended delta starts with tool result(s) or
+        // continuation reasoning (not preceding a new tool call), merge them into the trailing raw
+        // ToolCall group and, when present, its active derived ToolCall replacement so late results
+        // are not orphaned.
         if (index < messages.Count &&
-            messages[index].Role == ChatRole.Tool &&
+            IsToolCallContinuationStart(messages, index) &&
             this.TryFindTrailingOpenToolCallGroups(out int rawToolGroupIndex, out int activeDerivedToolGroupIndex))
         {
             List<ChatMessage> deltaMessages = [];
             while (index < messages.Count &&
                    (messages[index].Role == ChatRole.Tool ||
-                    (messages[index].Role == ChatRole.Assistant && HasOnlyReasoning(messages[index]))))
+                    (messages[index].Role == ChatRole.Assistant && HasOnlyReasoning(messages[index]) && !PrecedesToolCall(messages, index))))
             {
                 deltaMessages.Add(messages[index]);
                 index++;
@@ -380,6 +382,33 @@ public sealed class CompactionMessageIndex
         this.Groups[index] = updated;
         return updated;
     }
+
+    /// <summary>
+    /// Records that a reduction stage evaluated <paramref name="content"/> as a no-op during this compaction
+    /// pass without mutating raw history, so a downstream replacement can carry the stage marker forward.
+    /// </summary>
+    internal void RecordEvaluatedReductionStage(FunctionResultContent content, string stageMarker)
+    {
+        this._evaluatedReductionStages ??= [];
+        if (!this._evaluatedReductionStages.TryGetValue(content, out List<string>? stages))
+        {
+            stages = [];
+            this._evaluatedReductionStages[content] = stages;
+        }
+
+        if (!stages.Contains(stageMarker))
+        {
+            stages.Add(stageMarker);
+        }
+    }
+
+    /// <summary>
+    /// Returns any transient no-op reduction stage markers recorded for <paramref name="content"/> during this pass.
+    /// </summary>
+    internal IReadOnlyList<string>? GetEvaluatedReductionStages(FunctionResultContent content) =>
+        this._evaluatedReductionStages is not null && this._evaluatedReductionStages.TryGetValue(content, out List<string>? stages)
+            ? stages
+            : null;
 
     /// <summary>
     /// Creates a new <see cref="CompactionMessageGroup"/> with byte and token counts computed using this collection's
@@ -736,8 +765,27 @@ public sealed class CompactionMessageIndex
         return false;
     }
 
+    private static bool IsToolCallContinuationStart(IList<ChatMessage> messages, int index) =>
+        messages[index].Role == ChatRole.Tool ||
+        (messages[index].Role == ChatRole.Assistant && HasOnlyReasoning(messages[index]) && !PrecedesToolCall(messages, index));
+
+    private static bool PrecedesToolCall(IList<ChatMessage> messages, int index)
+    {
+        int lookahead = index + 1;
+        while (lookahead < messages.Count &&
+               messages[lookahead].Role == ChatRole.Assistant &&
+               HasOnlyReasoning(messages[lookahead]))
+        {
+            lookahead++;
+        }
+
+        return lookahead < messages.Count &&
+               messages[lookahead].Role == ChatRole.Assistant &&
+               HasToolCalls(messages[lookahead]);
+    }
+
     private static bool HasOnlyReasoning(ChatMessage message) =>
-        message.Contents.All(content => content is TextReasoningContent);
+        message.Contents.Count > 0 && message.Contents.All(content => content is TextReasoningContent);
 
     private static bool IsSummaryMessage(ChatMessage message) =>
         message.AdditionalProperties?.TryGetValue(CompactionMessageGroup.SummaryPropertyKey, out object? value) is true

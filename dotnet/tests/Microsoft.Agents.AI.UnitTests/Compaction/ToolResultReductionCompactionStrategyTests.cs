@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
@@ -934,6 +935,171 @@ public sealed class ToolResultReductionCompactionStrategyTests
         // Assert — cursor matched structurally despite formatting rewrite; reducer did not re-run
         Assert.Equal(1, reducerCalls);
         Assert.Equal("reduced-1", ((FunctionResultContent)turn2Result.Messages!.ElementAt(2).Contents[0]).Result?.ToString());
+    }
+
+    [Fact]
+    public async Task CompactAsyncSingleToolCallGroupWorksDirectlyAndInsidePipelineAsync()
+    {
+        // Arrange — standalone single non-system ToolCall group (no preceding User group)
+        ToolResultReductionCompactionStrategy reductionStrategy = new(
+            (context, _) => new ValueTask<FunctionResultContent?>(context.CreateReducedResult("trimmed")),
+            CompactionTriggers.Always);
+
+        CompactionMessageIndex directIndex = CompactionMessageIndex.Create(
+        [
+            new ChatMessage(ChatRole.System, "System"),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", new string('X', 300))]),
+        ]);
+
+        // Act — direct invocation reduces the single ToolCall group
+        bool directCompacted = await reductionStrategy.CompactAsync(directIndex);
+
+        // Assert
+        Assert.True(directCompacted);
+        List<ChatMessage> directIncluded = [.. directIndex.GetIncludedMessages()];
+        Assert.Equal(3, directIncluded.Count);
+        Assert.Equal("trimmed", ((FunctionResultContent)directIncluded[2].Contents[0]).Result);
+
+        // Arrange — inside PipelineCompactionStrategy alongside ToolResultCompactionStrategy (which keeps its >=2 safeguard)
+        PipelineCompactionStrategy pipeline = new(
+            new ToolResultReductionCompactionStrategy(
+                (context, _) => new ValueTask<FunctionResultContent?>(context.CreateReducedResult("pipeline-trimmed")),
+                CompactionTriggers.Always),
+            new ToolResultCompactionStrategy(CompactionTriggers.Always, minimumPreservedGroups: 0));
+
+        CompactionMessageIndex pipelineIndex = CompactionMessageIndex.Create(
+        [
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", new string('Y', 300))]),
+        ]);
+
+        // Act
+        bool pipelineCompacted = await pipeline.CompactAsync(pipelineIndex);
+
+        // Assert — reduction ran, summary collapse stayed safeguarded on the single group
+        Assert.True(pipelineCompacted);
+        Assert.True(CompactionTriggers.HasToolCalls()(pipelineIndex));
+        List<ChatMessage> pipelineIncluded = [.. pipelineIndex.GetIncludedMessages()];
+        Assert.Equal(2, pipelineIncluded.Count);
+        Assert.Equal("pipeline-trimmed", ((FunctionResultContent)pipelineIncluded[1].Contents[0]).Result);
+    }
+
+    [Fact]
+    public async Task PipelineFirstStageNoOpMarkerCarriedForwardWhenDownstreamStageReplacesAsync()
+    {
+        // Arrange — Stage 1 parses JSON and returns null (no-op) for already-small JSON; Stage 2 converts to plain text
+        int stage1Calls = 0;
+        int stage2Calls = 0;
+
+        ToolResultReductionCompactionStrategy jsonStage = new(
+            (context, _) =>
+            {
+                stage1Calls++;
+                using JsonDocument doc = JsonDocument.Parse(context.GetResultAsString()!);
+                if (doc.RootElement.GetArrayLength() <= 2)
+                {
+                    return new ValueTask<FunctionResultContent?>((FunctionResultContent?)null);
+                }
+
+                return new ValueTask<FunctionResultContent?>(context.CreateReducedResult("[]"));
+            },
+            CompactionTriggers.Always);
+
+        ToolResultReductionCompactionStrategy plainTextStage = new(
+            (context, _) =>
+            {
+                stage2Calls++;
+                return new ValueTask<FunctionResultContent?>(context.CreateReducedResult("plain summary text"));
+            },
+            CompactionTriggers.Always);
+
+        PipelineCompactionStrategy pipeline = new(jsonStage, plainTextStage);
+
+        FunctionResultContent originalResult = new("c1", "[{\"id\":1}]");
+        CompactionMessageIndex index = CompactionMessageIndex.Create(
+        [
+            new ChatMessage(ChatRole.User, "Search"),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]),
+            new ChatMessage(ChatRole.Tool, [originalResult]),
+        ]);
+
+        // Act — Pass 1: Stage 1 returns null, Stage 2 replaces; Pass 2: Stage 1 must NOT run on plain text
+        bool pass1 = await pipeline.CompactAsync(index);
+        bool pass2 = await pipeline.CompactAsync(index);
+
+        // Assert
+        Assert.True(pass1);
+        Assert.False(pass2);
+        Assert.Equal(1, stage1Calls);
+        Assert.Equal(1, stage2Calls);
+        Assert.Null(originalResult.AdditionalProperties); // Raw history was never mutated
+        Assert.Equal("plain summary text", ((FunctionResultContent)index.GetIncludedMessages().ElementAt(2).Contents[0]).Result);
+    }
+
+    [Fact]
+    public async Task CompactAsyncReadOnlyDictionaryPreservesCaseInsensitiveComparerAndValidatesNullEntriesAsync()
+    {
+        // Arrange — case-insensitive Dictionary wrapped in ReadOnlyDictionary
+        ReadOnlyDictionary<string, ToolResultReducer> wrappedReducers = new(
+            new Dictionary<string, ToolResultReducer>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["search_docs"] = (context, _) => new ValueTask<FunctionResultContent?>(context.CreateReducedResult("matched-readonly")),
+            });
+
+        ToolResultReductionCompactionStrategy strategy = new(wrappedReducers, CompactionTriggers.Always);
+
+        CompactionMessageIndex index = CompactionMessageIndex.Create(
+        [
+            new ChatMessage(ChatRole.User, "Query"),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "SEARCH_DOCS")]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", "large")]),
+        ]);
+
+        // Act
+        bool compacted = await strategy.CompactAsync(index);
+
+        // Assert — case-insensitive lookup survived ReadOnlyDictionary wrapper
+        Assert.True(compacted);
+        Assert.Equal("matched-readonly", ((FunctionResultContent)index.GetIncludedMessages().ElementAt(2).Contents[0]).Result);
+
+        // Null entry inside ReadOnlyDictionary still throws ArgumentException
+        ReadOnlyDictionary<string, ToolResultReducer> invalidWrapped = new(
+            new Dictionary<string, ToolResultReducer> { ["bad"] = null! });
+        Assert.Throws<ArgumentException>(() => new ToolResultReductionCompactionStrategy(invalidWrapped, CompactionTriggers.Always));
+    }
+
+    [Fact]
+    public async Task CompactAsyncGetResultAsStringHandlesClrNullAndNonStringObjectAsync()
+    {
+        // Arrange
+        List<string?> observed = [];
+        ToolResultReductionCompactionStrategy strategy = new(
+            (context, _) =>
+            {
+                observed.Add(context.GetResultAsString());
+                return new ValueTask<FunctionResultContent?>(context.CreateReducedResult("done"));
+            },
+            CompactionTriggers.Always);
+
+        CompactionMessageIndex index = CompactionMessageIndex.Create(
+        [
+            new ChatMessage(ChatRole.User, "Query"),
+            new ChatMessage(ChatRole.Assistant,
+            [
+                new FunctionCallContent("c1", "null_tool"),
+                new FunctionCallContent("c2", "int_tool"),
+            ]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", null)]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c2", 12345)]),
+        ]);
+
+        // Act
+        bool compacted = await strategy.CompactAsync(index);
+
+        // Assert
+        Assert.True(compacted);
+        Assert.Equal([null, "12345"], observed);
     }
 
     private sealed class ScriptedChatClient(Func<IEnumerable<ChatMessage>, ChatResponse> handler) : IChatClient

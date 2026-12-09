@@ -2,6 +2,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 
@@ -190,26 +192,26 @@ internal static class ChatMessageContentEquality
             JsonValueKind.String => value is string text && string.Equals(element.GetString(), text, StringComparison.Ordinal),
             JsonValueKind.True => value is true,
             JsonValueKind.False => value is false,
-            JsonValueKind.Number => JsonNumberEqualsObject(element, value),
+            JsonValueKind.Number => value is IConvertible and not string and not bool and not char and not DateTime
+                && element.TryGetDecimal(out decimal jsonNumber)
+                && TryConvertToDecimal(value, out decimal objectNumber)
+                && jsonNumber == objectNumber,
             _ => false,
         };
 
-    private static bool JsonNumberEqualsObject(JsonElement element, object value) =>
-        value switch
+    private static bool TryConvertToDecimal(object value, out decimal result)
+    {
+        try
         {
-            byte b => element.TryGetDecimal(out decimal d) && d == b,
-            sbyte sb => element.TryGetDecimal(out decimal d) && d == sb,
-            short s => element.TryGetDecimal(out decimal d) && d == s,
-            ushort us => element.TryGetDecimal(out decimal d) && d == us,
-            int i => element.TryGetDecimal(out decimal d) && d == i,
-            uint ui => element.TryGetDecimal(out decimal d) && d == ui,
-            long l => element.TryGetDecimal(out decimal d) && d == l,
-            ulong ul => element.TryGetDecimal(out decimal d) && d == ul,
-            decimal dec => element.TryGetDecimal(out decimal d) && d == dec,
-            float f => element.TryGetDouble(out double dbl) && dbl.Equals(f),
-            double dblVal => element.TryGetDouble(out double dbl) && dbl.Equals(dblVal),
-            _ => false,
-        };
+            result = Convert.ToDecimal(value, CultureInfo.InvariantCulture);
+            return true;
+        }
+        catch (Exception ex) when (ex is OverflowException or FormatException or InvalidCastException)
+        {
+            result = 0;
+            return false;
+        }
+    }
 
     private static bool JsonElementsEqual(JsonElement left, JsonElement right, int depth = 0)
     {
@@ -267,27 +269,77 @@ internal static class ChatMessageContentEquality
                 return string.Equals(left.GetString(), right.GetString(), StringComparison.Ordinal);
 
             case JsonValueKind.Number:
-                if (left.TryGetDecimal(out decimal leftDecimal) && right.TryGetDecimal(out decimal rightDecimal))
-                {
-                    return leftDecimal == rightDecimal;
-                }
-
-                if (left.TryGetDouble(out double leftDouble) && right.TryGetDouble(out double rightDouble))
-                {
-                    return leftDouble == rightDouble;
-                }
-
-                return string.Equals(left.GetRawText(), right.GetRawText(), StringComparison.Ordinal);
-
-            case JsonValueKind.True:
-            case JsonValueKind.False:
-            case JsonValueKind.Null:
-            case JsonValueKind.Undefined:
-                return true;
+                return JsonNumbersEqual(left, right);
 
             default:
-                return string.Equals(left.GetRawText(), right.GetRawText(), StringComparison.Ordinal);
+                return true;
         }
+    }
+
+    private static bool JsonNumbersEqual(JsonElement left, JsonElement right)
+    {
+        if (left.TryGetDecimal(out decimal leftDecimal) && right.TryGetDecimal(out decimal rightDecimal))
+        {
+            return leftDecimal == rightDecimal;
+        }
+
+        // Compare arbitrary-precision JSON numbers losslessly beyond decimal range without
+        // falling back to lossy IEEE-754 double conversion.
+        return NormalizeJsonNumber(left.GetRawText()) == NormalizeJsonNumber(right.GetRawText());
+    }
+
+    private static (bool IsNegative, string Digits, long Exponent) NormalizeJsonNumber(string raw)
+    {
+        int pos = 0;
+        bool isNegative = pos < raw.Length && raw[pos] == '-';
+        if (isNegative)
+        {
+            pos++;
+        }
+
+        int expIndex = raw.IndexOfAny(['e', 'E'], pos);
+        int mantissaEnd = expIndex >= 0 ? expIndex : raw.Length;
+        long exponent = 0;
+        if (expIndex >= 0 && long.TryParse(raw.Substring(expIndex + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long parsedExp))
+        {
+            exponent = parsedExp;
+        }
+
+        int dotIndex = raw.IndexOf('.', pos);
+        string mantissa;
+        if (dotIndex >= 0 && dotIndex < mantissaEnd)
+        {
+            int fractionalDigits = mantissaEnd - dotIndex - 1;
+            exponent -= fractionalDigits;
+            StringBuilder mantissaBuilder = new(mantissaEnd - pos - 1);
+            mantissaBuilder.Append(raw, pos, dotIndex - pos);
+            mantissaBuilder.Append(raw, dotIndex + 1, fractionalDigits);
+            mantissa = mantissaBuilder.ToString();
+        }
+        else
+        {
+            mantissa = raw.Substring(pos, mantissaEnd - pos);
+        }
+
+        int firstNonZero = 0;
+        while (firstNonZero < mantissa.Length && mantissa[firstNonZero] == '0')
+        {
+            firstNonZero++;
+        }
+
+        if (firstNonZero == mantissa.Length)
+        {
+            return (false, "0", 0);
+        }
+
+        int lastNonZero = mantissa.Length - 1;
+        while (lastNonZero > firstNonZero && mantissa[lastNonZero] == '0')
+        {
+            lastNonZero--;
+            exponent++;
+        }
+
+        return (isNegative, mantissa.Substring(firstNonZero, lastNonZero - firstNonZero + 1), exponent);
     }
 
     private static bool HostedFileContentEquals(HostedFileContent a, HostedFileContent b) =>
