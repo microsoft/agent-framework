@@ -773,12 +773,14 @@ class _ClientMCPConnection:
             # Supported MCP SDK releases without the Skills extension can only use the legacy index.
             return None
 
-        if not any(isinstance(extension, Skills) for extension in self._client.extensions or ()):
-            return None
         server_extensions = self._client.server_capabilities.extensions
         if not isinstance(server_extensions, Mapping) or server_extensions.get(EXTENSION_ID) is None:
             return None
-        return self._client.extension(Skills)
+        try:
+            # The SDK binds extensions from its construction-time registration, not the mutable field.
+            return self._client.extension(Skills)
+        except ValueError:
+            return None
 
 
 class _SessionMCPConnection:

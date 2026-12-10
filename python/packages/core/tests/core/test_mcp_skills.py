@@ -8,6 +8,7 @@ import asyncio
 import base64
 import hashlib
 import io
+import itertools
 import json
 import warnings
 import zipfile
@@ -1283,6 +1284,18 @@ class TestMCPSkillsSourceExtensionDiscovery:
         assert [type(skill) for skill in skills] == [MCPSkill]
         assert reads == ["skill://index.json"]
 
+    @pytest.mark.parametrize("registered", [True, False], ids=["registered-then-cleared", "added-after-construction"])
+    async def test_extension_selection_uses_construction_time_registration(self, registered: bool) -> None:
+        from mcp.client.extensions.skills import Skills
+
+        server, reads = make_skills_server(self._RESOURCES)
+        async with Client(server, extensions=[Skills()] if registered else []) as client:
+            client.extensions = [] if registered else [Skills()]
+            skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
+
+        assert [type(skill) for skill in skills] == ([_ListedMCPSkill] if registered else [MCPSkill])
+        assert reads == ([] if registered else ["skill://index.json"])
+
     async def test_caller_owned_session_stays_legacy_only(self) -> None:
         from mcp.client.extensions.skills import Skills
 
@@ -1492,6 +1505,21 @@ class TestMCPSkillsSourceErrorCodeBranching:
         skill = MCPSkill(frontmatter=fm, skill_md_uri="skill://test/SKILL.md", client=client)
         result = await skill.get_resource("references/file.md")
         assert result is None
+
+    @pytest.mark.parametrize("enable_sensitive_data", [True, False], indirect=True)
+    async def test_get_resource_not_found_log_redacts_uri(
+        self, span_exporter: Any, enable_sensitive_data: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from agent_framework import SkillFrontmatter
+
+        client = _make_client()
+        fm = SkillFrontmatter(name="test-skill", description="Test.")
+        skill = MCPSkill(frontmatter=fm, skill_md_uri="skill://test/SKILL.md", client=client)
+        with caplog.at_level("DEBUG", logger="agent_framework"):
+            assert await skill.get_resource("references/private-customer.md") is None
+
+        assert "not available" in caplog.text
+        assert ("private-customer" in caplog.text) is enable_sensitive_data
 
     async def test_get_resource_connection_error_propagates(self) -> None:
         """A plain ConnectionError on get_resource must propagate, not return None."""
@@ -1970,6 +1998,23 @@ class TestMCPSkillsIFC:
 
 class TestMCPSkillsSourceArchive:
     """Tests for archive-type skill discovery via MCPSkillsSource (in-memory)."""
+
+    async def test_discovery_reads_index_and_archive_from_selected_connection(self) -> None:
+        url = "skill://archives/packaged-skill.zip"
+        selected = _archive_client(
+            _make_archive_index("packaged-skill", url),
+            url,
+            _make_zip({"SKILL.md": ARCHIVE_SKILL_MD.encode()}),
+            "application/zip",
+        )
+        other = _make_client()
+        connections = itertools.cycle([selected, other])
+
+        skills = await MCPSkillsSource(session_provider=lambda: next(connections)).get_skills(_SOURCE_CTX)
+
+        assert [skill.frontmatter.name for skill in skills] == ["packaged-skill"]
+        assert [call.args[0] for call in selected.read_resource.await_args_list] == ["skill://index.json", url]
+        other.read_resource.assert_not_awaited()
 
     @pytest.mark.parametrize("newline", ("\n", "\r\n"))
     @pytest.mark.parametrize(
