@@ -413,7 +413,10 @@ it inside the factory because they also own request-scoped clients, credentials
 and providers.
 
 Factory agents are entered/exited for each request, including failed entry and
-cancellation. `Agent` manages context-managed clients and MCP tools, but it does
+cancellation. The host enters them after it has validated the turn and directly
+before it claims the workflow. A turn that the host rejects therefore opens no
+connection, and an agent that fails to open changes no workflow state: the caller
+can send the turn again. `Agent` manages context-managed clients and MCP tools, but it does
 not automatically manage every context provider or external credential. The
 [integration samples](../../samples/04-hosting/foundry-hosted-agents/) explicitly
 own their model-client HTTP transports, credentials and providers: Search is request-owned;
@@ -1102,7 +1105,9 @@ with stable name, executor IDs and graph identity. Build fresh executors, agents
 clients, providers and tools for each request; allocation must not execute tools or
 workflow side effects. Both hosted and local workflows require a factory; built instances
 are rejected at construction. Factory-owned agents are entered and
-closed per turn; applications must explicitly own external credentials/providers
+closed per turn. The host enters them after it has validated the turn and directly
+before it claims the workflow, so an agent that fails to open returns HTTP 500 for
+that request only and does not block the sandbox. Applications must explicitly own external credentials/providers
 through their resource-managing agent subclasses. Do not configure another
 checkpoint store on `WorkflowBuilder` or share mutable graphs between requests.
 

@@ -293,13 +293,14 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             committed = False
             resources = AsyncExitStack()
             try:
-                await run.claim()
                 try:
+                    # A failed open must leave the lineage unclaimed, so agents are entered before the claim.
                     entered: set[int] = set()
                     for agent in workflow_agents(workflow):
                         if id(agent) not in entered and isinstance(agent, AbstractAsyncContextManager):
                             entered.add(id(agent))
                             await resources.enter_async_context(agent)
+                    await run.claim()
                     events = run.events(turn)
                     resources.push_async_callback(events.aclose)
                     async for event in events:

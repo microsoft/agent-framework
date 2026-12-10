@@ -68,8 +68,17 @@ from agent_framework_foundry_hosting._invocations_shared import (
     _workflow_output,
     _WorkflowOutputError,
 )
-from agent_framework_foundry_hosting._shared import FoundryCheckpointStore, FoundryWorkflowBindingStore, WorkflowHead
+from agent_framework_foundry_hosting._shared import (
+    FoundryCheckpointStore,
+    FoundryWorkflowBindingStore,
+    HostedWorkflowRun,
+    WorkflowConflictError,
+    WorkflowHead,
+)
 
+from .host_consistency_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    build_agent_workflow,
+)
 from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     continuation_workflow,
 )
@@ -1061,6 +1070,39 @@ class TestNativeWorkflowConcurrency:
                 if task is not None and not task.done():
                     task.cancel()
             await asyncio.gather(*(task for task in (first, second) if task is not None), return_exceptions=True)
+
+
+async def _parse_text_turn(request: Request) -> WorkflowTurn[str]:
+    payload = await request.json()
+    return WorkflowTurn(input=payload["text"], stream=payload.get("stream", False))
+
+
+class TestNativeWorkflowAgentEntry:
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_failed_agent_entry_leaves_the_lineage_unclaimed(self, stream: bool) -> None:
+        events: list[str] = []
+        failures = [True, False]
+        server = _host(
+            lambda request: build_agent_workflow(events, fail_enter=failures.pop(0)), parser=_parse_text_turn
+        )
+
+        _, failed = await _invoke(server, {"text": "one", "stream": stream}, call_id="one")
+        assert failed[-1]["event"] == "error" and failed[-1]["status"] == 500, failed
+        assert events == ["enter"]
+
+        _, completed = await _invoke(server, {"text": "two", "stream": stream}, call_id="two")
+        assert completed[-1]["event"] != "error", completed
+        assert events == ["enter", "enter", "run", "exit"]
+
+    async def test_failed_claim_closes_the_entered_agent(self) -> None:
+        events: list[str] = []
+        server = _host(lambda request: build_agent_workflow(events), parser=_parse_text_turn)
+
+        with patch.object(HostedWorkflowRun, "claim", side_effect=WorkflowConflictError("claim lost")):
+            _, failed = await _invoke(server, {"text": "one"}, call_id="one")
+
+        assert failed[-1]["status"] == 409, failed
+        assert events == ["enter", "exit"]
 
 
 class TestNativeWorkflowAgentExecutors:

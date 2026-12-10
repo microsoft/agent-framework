@@ -68,6 +68,9 @@ from agent_framework_foundry_hosting._shared import (
     WorkflowConflictError,
 )
 
+from .host_consistency_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    build_agent_workflow,
+)
 from .usage_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     UsageOutputExecutor,
     UsageSequenceExecutor,
@@ -818,6 +821,34 @@ async def test_workflow_usage_keeps_each_agent_run_within_one_executor_invocatio
 
     assert response["status"] == "completed", response
     assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (10 + 20, 1 + 2)
+
+
+async def test_factory_agents_are_entered_only_for_a_validated_turn() -> None:
+    events: list[str] = []
+
+    async def reject(request: ResponsesRequest) -> WorkflowTurn[Any]:
+        raise InvalidHostedRequest("This input is not accepted.")
+
+    rejecting = _server(lambda request: build_agent_workflow(events), parser=reject)
+    rejected = await _post(rejecting, "hello")
+    assert rejected["status"] == "failed", rejected
+    assert events == []
+
+    accepting = _server(lambda request: build_agent_workflow(events), parser=_parse_text)
+    completed = await _post(accepting, "hello")
+    assert completed["status"] == "completed", completed
+    assert events == ["enter", "run", "exit"]
+
+
+async def test_failed_agent_entry_does_not_claim_the_conversation() -> None:
+    events: list[str] = []
+    failures = [True, False]
+    server = _server(lambda request: build_agent_workflow(events, fail_enter=failures.pop(0)), parser=_parse_text)
+
+    failed = await _post(server, "one", conversation="conv_entry")
+    assert failed["status"] == "failed", failed
+    retried = await _post(server, "two", conversation="conv_entry")
+    assert retried["status"] == "completed", retried
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -2329,7 +2360,7 @@ async def test_registry_backed_executor_gets_native_options_and_resource_lifecyc
 
 
 @pytest.mark.parametrize("failure", ["parser", "continuation"])
-async def test_request_owned_resources_close_when_pre_execution_preparation_fails(failure: str) -> None:
+async def test_request_owned_resources_stay_closed_when_pre_execution_preparation_fails(failure: str) -> None:
     calls: list[dict[str, Any]] = []
     lifecycle: list[str] = []
 
@@ -2345,7 +2376,8 @@ async def test_request_owned_resources_close_when_pre_execution_preparation_fail
 
     assert response["status"] == "failed"
     assert calls == []
-    assert lifecycle == ["open", "close"]
+    # The host enters factory agents only after validation, so a rejected turn opens nothing.
+    assert lifecycle == []
 
 
 async def test_native_provider_that_ignores_store_false_cannot_commit_or_leak_token() -> None:
@@ -2458,7 +2490,7 @@ async def test_raw_agent_unverified_storage_defaults_fail_before_claim(default_s
 
     response = await _post(_server(create, parser=parse), "hello")
     assert response["status"] == "failed"
-    assert calls == [] and lifecycle == ["open", "close"]
+    assert calls == [] and lifecycle == []
 
 
 @pytest.mark.parametrize("stored", [False, True])

@@ -698,9 +698,6 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             workflow = await self._workflow_resolver.resolve(hosted_request)
             resources = AsyncExitStack()
             await resources.__aenter__()
-            for agent in workflow_agents(workflow):
-                if isinstance(agent, AbstractAsyncContextManager):
-                    await resources.enter_async_context(agent)
             resilient = (
                 self._background_recovery and request.get("background") is True and request.get("store") is not False
             )
@@ -762,6 +759,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             )
             if cancellation_signal.is_set():
                 return
+            # A rejected turn opens no connection, and a failed open leaves the lineage unclaimed.
+            for agent in workflow_agents(workflow):
+                if isinstance(agent, AbstractAsyncContextManager):
+                    await resources.enter_async_context(agent)
             await run.claim()
             if not context.is_recovery and turn.responses is not None and run.previous_snapshot is not None:
                 previous_metadata = run.previous_snapshot.get("internal_metadata", {})

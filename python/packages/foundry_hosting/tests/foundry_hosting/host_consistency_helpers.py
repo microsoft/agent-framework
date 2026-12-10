@@ -4,16 +4,25 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, TypeVar
 
 from agent_framework import (
+    Agent,
+    AgentExecutor,
     AgentResponse,
     AgentResponseUpdate,
     AgentSession,
+    BaseChatClient,
+    ChatMiddlewareLayer,
+    ChatOptions,
+    ChatResponse,
+    ChatResponseUpdate,
     Content,
     Executor,
+    FunctionInvocationLayer,
     Message,
+    ResponseStream,
     ServiceSessionId,
     Workflow,
     WorkflowBuilder,
@@ -130,3 +139,51 @@ class _EchoExecutor(Executor):
 def build_minimal_workflow() -> Workflow:
     """Build a fresh one-executor workflow with a stable name and executor ID."""
     return WorkflowBuilder(name="minimal", start_executor=_EchoExecutor()).build()
+
+
+class ContextChatClient(
+    FunctionInvocationLayer[ChatOptions], ChatMiddlewareLayer[ChatOptions], BaseChatClient[ChatOptions]
+):
+    """Chat client that records its entry and exit, can fail its entry, and answers with fixed text."""
+
+    STORES_BY_DEFAULT = False
+
+    def __init__(self, events: list[str], *, fail_enter: bool = False, text: str = "done") -> None:
+        super().__init__(middleware=[])
+        self.events = events
+        self.fail_enter = fail_enter
+        self.text = text
+
+    async def __aenter__(self) -> ContextChatClient:
+        self.events.append("enter")
+        if self.fail_enter:
+            raise RuntimeError("client open failed")
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.events.append("exit")
+
+    def _inner_get_response(
+        self,
+        *,
+        messages: Sequence[Message],
+        stream: bool,
+        options: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+        self.events.append("run")
+        contents = [Content.from_text(self.text)]
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            yield ChatResponseUpdate(role="assistant", contents=contents)
+
+        async def complete() -> ChatResponse:
+            return ChatResponse(messages=[Message("assistant", contents=contents)])
+
+        return ResponseStream(updates(), finalizer=ChatResponse.from_updates) if stream else complete()
+
+
+def build_agent_workflow(events: list[str], *, fail_enter: bool = False, name: str = "agent-entry") -> Workflow:
+    """Build a fresh workflow whose only executor runs an agent with a context-managed client."""
+    agent = Agent(client=ContextChatClient(events, fail_enter=fail_enter), name="agent")
+    return WorkflowBuilder(name=name, start_executor=AgentExecutor(agent, id="agent")).build()
