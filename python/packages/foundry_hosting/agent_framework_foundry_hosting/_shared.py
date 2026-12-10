@@ -27,7 +27,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from types import MappingProxyType
 from typing import Any, Generic, Literal, Protocol, TypeAlias, TypeGuard, cast
 
@@ -146,6 +146,11 @@ class FoundryRequestScope:
         """Hash the framed platform identity so store names reveal neither ID."""
         identity = json.dumps([self.user_id, self.session_id], ensure_ascii=False, separators=(",", ":"))
         return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def encode_wire_date(value: date | datetime) -> str:
+    """Encode a date or datetime in workflow output as ISO 8601 text, the same on every protocol."""
+    return value.isoformat()
 
 
 def validate_sse_keep_alive_interval(value: int | None) -> None:

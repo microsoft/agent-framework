@@ -74,6 +74,7 @@ from ._shared import (
     WorkflowTurn,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
+    encode_wire_date,
     prepare_workflow_kwargs,
     validate_turn_checkpoint_types,
     validate_workflow_source,
@@ -161,7 +162,7 @@ def _wire_value(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_wire_value(item) for item in cast(list[Any] | tuple[Any, ...], value)]
     if isinstance(value, (date, datetime)):
-        return value.isoformat()
+        return encode_wire_date(value)
     raise TypeError("The workflow output is not a supported JSON or framework data type.")
 
 

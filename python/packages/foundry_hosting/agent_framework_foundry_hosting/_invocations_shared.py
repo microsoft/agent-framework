@@ -10,6 +10,7 @@ import math
 import sys
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import asdict, is_dataclass
+from datetime import date, datetime
 from typing import Any, cast
 
 from agent_framework import AgentResponse, AgentResponseUpdate, ChatResponse, ChatResponseUpdate, WorkflowEvent
@@ -22,7 +23,7 @@ from starlette.requests import Request
 from starlette.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from ._shared import FoundryRequestScope, WorkflowBlockedError, WorkflowConflictError
+from ._shared import FoundryRequestScope, WorkflowBlockedError, WorkflowConflictError, encode_wire_date
 from ._toolbox import _is_allowed_oauth_consent_link  # pyright: ignore[reportPrivateUsage]
 
 
@@ -124,7 +125,7 @@ def _validate_workflow_mapping_keys(value: Any, path: str, active: set[int]) -> 
 
 
 def _serialize_workflow_object(value: Any, path: str) -> Any:
-    """Convert one supported non-JSON object (framework response, model, dataclass) to plain data."""
+    """Convert one supported non-JSON object (framework response, model, dataclass, date) to plain data."""
     if isinstance(value, (AgentResponse, AgentResponseUpdate, ChatResponse, ChatResponseUpdate)):
         return value.to_dict(exclude={"continuation_token"})
     if isinstance(value, BaseModel):
@@ -132,6 +133,8 @@ def _serialize_workflow_object(value: Any, path: str) -> Any:
         return value.model_dump(mode="json")
     if is_dataclass(value) and not isinstance(value, type):
         return asdict(value)
+    if isinstance(value, (date, datetime)):
+        return encode_wire_date(value)
     to_dict = getattr(value, "to_dict", None)
     if callable(to_dict):
         return to_dict()

@@ -1145,6 +1145,8 @@ declares. Tools read the trusted user and call IDs from
 Non-streaming responses are JSON `{"output": [...]}` containing typed `output` and
 `request_info` event objects. JSON primitives, dataclasses, Pydantic models and
 framework `Message`, `Content` and response values retain their supported encoding.
+`date` and `datetime` values are written as ISO 8601 text, the same text that
+`ResponsesWorkflowHostServer` writes.
 All nested mappings, including mappings returned by model/dataclass/framework
 serializers, require string keys before JSON conversion so key coercion cannot
 silently collide. Private provider continuation tokens are omitted;

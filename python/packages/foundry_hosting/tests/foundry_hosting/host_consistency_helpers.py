@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from typing import Any, TypeVar
 
 from agent_framework import (
@@ -214,3 +215,25 @@ class AnyReplyExecutor(Executor):
     async def decide(self, request: str, response: object, ctx: WorkflowContext[None, str]) -> None:
         self.replies.append(response)
         await ctx.yield_output(f"{request}:answered")
+
+
+STAMP = datetime(2026, 12, 10, 9, 30, tzinfo=timezone.utc)
+
+
+@dataclass(frozen=True)
+class StampedOutput:
+    """Workflow output that carries a date and a datetime."""
+
+    at: datetime
+    day: date
+
+
+class StampedExecutor(Executor):
+    """Yield one output with date values for each message."""
+
+    def __init__(self) -> None:
+        super().__init__("stamped")
+
+    @handler
+    async def run(self, message: str, ctx: WorkflowContext[None, StampedOutput]) -> None:
+        await ctx.yield_output(StampedOutput(at=STAMP, day=STAMP.date()))

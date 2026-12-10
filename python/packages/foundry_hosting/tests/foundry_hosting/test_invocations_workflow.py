@@ -68,6 +68,7 @@ from agent_framework_foundry_hosting._invocations_shared import (
     _workflow_output,
     _WorkflowOutputError,
 )
+from agent_framework_foundry_hosting._responses_workflow import _wire_value
 from agent_framework_foundry_hosting._shared import (
     FoundryCheckpointStore,
     FoundryWorkflowBindingStore,
@@ -77,6 +78,9 @@ from agent_framework_foundry_hosting._shared import (
 )
 
 from .host_consistency_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    STAMP,
+    StampedExecutor,
+    StampedOutput,
     build_agent_workflow,
 )
 from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
@@ -316,6 +320,11 @@ async def _parse_ticket(request: Request) -> WorkflowTurn[Ticket]:
     )
 
 
+async def _parse_text_turn(request: Request) -> WorkflowTurn[str]:
+    payload = await request.json()
+    return WorkflowTurn(input=payload["text"], stream=payload.get("stream", False))
+
+
 def _host(
     factory: WorkflowSource[Request],
     *,
@@ -462,6 +471,33 @@ class TestWorkflowOutput:
         response = response_type(continuation_token={"private": "provider-token"})
         assert "continuation_token" not in _workflow_output(response)
         assert response.continuation_token == {"private": "provider-token"}
+
+
+class TestWorkflowDateOutput:
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(STAMP, id="datetime"),
+            pytest.param(STAMP.date(), id="date"),
+            pytest.param(StampedOutput(at=STAMP, day=STAMP.date()), id="dataclass"),
+            pytest.param({"events": [{"at": STAMP}]}, id="nested"),
+        ],
+    )
+    def test_dates_encode_as_the_same_iso_text_on_both_workflow_hosts(self, value: Any) -> None:
+        encoded = _workflow_output(value)
+        assert encoded == _wire_value(value)
+        assert "2026-12-10" in json.dumps(encoded)
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_date_output_completes_the_turn_and_keeps_the_sandbox_usable(self, stream: bool) -> None:
+        def factory(request: Request) -> Workflow:
+            return WorkflowBuilder(name="stamped", start_executor=StampedExecutor()).build()
+
+        server = _host(factory, parser=_parse_text_turn)
+        for call_id in ("one", "two"):
+            _, events = await _invoke(server, {"text": "now", "stream": stream}, call_id=call_id)
+            outputs = [event["data"] for event in events if event["event"] == "output"]
+            assert outputs == [{"at": "2026-12-10T09:30:00+00:00", "day": "2026-12-10"}], events
 
 
 class TestNativeWorkflowConfiguration:
@@ -1070,11 +1106,6 @@ class TestNativeWorkflowConcurrency:
                 if task is not None and not task.done():
                     task.cancel()
             await asyncio.gather(*(task for task in (first, second) if task is not None), return_exceptions=True)
-
-
-async def _parse_text_turn(request: Request) -> WorkflowTurn[str]:
-    payload = await request.json()
-    return WorkflowTurn(input=payload["text"], stream=payload.get("stream", False))
 
 
 class TestNativeWorkflowAgentEntry:
