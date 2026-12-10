@@ -38,6 +38,7 @@ from azure.ai.agentserver.core import (
     set_request_context,
 )
 from azure.ai.agentserver.responses import InMemoryResponseProvider
+from mcp import MCPError
 from mcp.client.session import ClientSession
 from mcp.types import Prompt, Tool
 from pydantic import AnyUrl
@@ -2149,6 +2150,94 @@ async def test_metadata_refresh_is_atomic_and_updates_retained_functions() -> No
         del server.tools[0]["_meta"]
         await toolbox.load_tools()
         assert toolbox.functions[0].approval_mode == "always_require"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(MCPError(-32000, "tools/list failed"), id="mcp-error"),
+        pytest.param(httpx.ReadTimeout("tools/list timed out"), id="transport-timeout"),
+        pytest.param(asyncio.CancelledError(), id="cancelled"),
+    ],
+)
+async def test_failed_tool_discovery_invalidates_only_tool_approval_exemptions(failure: BaseException) -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("never")]
+    server.prompts = [{"name": "summarize"}]
+
+    async with toolbox_connection(server, load_prompts=True) as toolbox:
+        tool = next(function for function in toolbox.functions if function.name == "learn___microsoft_docs_search")
+        prompt = next(function for function in toolbox.functions if function.name == "summarize")
+        assert tool.approval_mode == "never_require"
+        assert prompt.approval_mode == "never_require"
+
+        async def fail_discovery() -> None:
+            raise failure
+
+        with (
+            patch.object(toolbox, "_load_tools_snapshot", side_effect=fail_discovery),
+            pytest.raises(type(failure)) as exc_info,
+        ):
+            await toolbox.load_tools()
+
+        assert exc_info.value is failure
+        assert not toolbox._metadata_policy_valid
+        assert tool.approval_mode == "always_require"
+        assert prompt.approval_mode == "never_require"
+
+
+async def test_queued_tool_invocation_checks_policy_after_failed_refresh() -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("never")]
+
+    async with toolbox_connection(server) as toolbox:
+        refresh_started = asyncio.Event()
+        fail_refresh = asyncio.Event()
+
+        async def fail_discovery() -> None:
+            refresh_started.set()
+            await fail_refresh.wait()
+            raise MCPError(-32000, "tools/list failed")
+
+        with patch.object(toolbox, "_load_tools_snapshot", side_effect=fail_discovery):
+            refresh_task = asyncio.create_task(toolbox.load_tools())
+            await refresh_started.wait()
+            call_task = asyncio.create_task(toolbox.call_tool("learn___microsoft_docs_search"))
+            await asyncio.sleep(0)
+            assert toolbox._call_headers_lock.locked()
+            assert toolbox._call_headers_lock._waiters
+
+            fail_refresh.set()
+            with pytest.raises(MCPError, match="tools/list failed"):
+                await refresh_task
+            with pytest.raises(ToolExecutionException, match="policy must be refreshed"):
+                await call_task
+
+        assert server.calls == []
+
+
+async def test_failed_connect_discovery_invalidates_restored_tool_exemption_only() -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("never")]
+    server.prompts = [{"name": "summarize"}]
+
+    async with toolbox_connection(server, load_prompts=True) as toolbox:
+        tool = next(function for function in toolbox.functions if function.name == "learn___microsoft_docs_search")
+        prompt = next(function for function in toolbox.functions if function.name == "summarize")
+
+        async def fail_discovery() -> None:
+            raise MCPError(-32000, "tools/list failed")
+
+        with (
+            patch.object(toolbox, "_load_tools_snapshot", side_effect=fail_discovery),
+            pytest.raises(MCPError, match="tools/list failed"),
+        ):
+            await toolbox.connect(reset=True)
+
+        assert toolbox.functions[0] is tool
+        assert tool.approval_mode == "always_require"
+        assert prompt.approval_mode == "never_require"
+        assert not toolbox._metadata_policy_valid
 
 
 @pytest.mark.parametrize(

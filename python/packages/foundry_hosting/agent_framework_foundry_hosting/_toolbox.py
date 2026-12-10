@@ -30,6 +30,7 @@ from agent_framework import (
     SkillsSource,
     SkillsSourceContext,
 )
+from agent_framework._mcp import _MCP_IS_TOOL_KEY  # pyright: ignore[reportPrivateUsage]
 from agent_framework._telemetry import mark_feature_used
 from agent_framework.exceptions import ToolExecutionException, UserInputRequiredException
 from azure.ai.agentserver.core import (
@@ -86,6 +87,7 @@ _strict_toolbox_header_provider: ContextVar[bool] = ContextVar(
     "strict_toolbox_header_provider",
     default=False,
 )
+_toolbox_tool_invocation: ContextVar[bool] = ContextVar("toolbox_tool_invocation", default=False)
 CONSENT_ERROR_CODE = -32006
 _OAUTH_HOST_PATTERN = re.compile(r"^[A-Za-z0-9._~-]+$")
 
@@ -703,13 +705,20 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         if self._active_http_invocation() is not None and get_request_context().user_id != self._toolbox_principal:
             raise ToolExecutionException("Cannot change Toolbox principal from an active HTTP operation.")
         async with super()._http_operation():
+            if _toolbox_tool_invocation.get():
+                self._ensure_tool_approval_policy_valid()
             yield
 
     def _invalidate_metadata_approvals(self) -> None:
         if self.approval_mode is _toolbox_approval_mode:
             self._metadata_policy_valid = False
             for function in self.functions:
-                function.approval_mode = "always_require"
+                if (function.additional_properties or {}).get(_MCP_IS_TOOL_KEY) is True:
+                    function.approval_mode = "always_require"
+
+    def _ensure_tool_approval_policy_valid(self) -> None:
+        if self.approval_mode is _toolbox_approval_mode and not self._metadata_policy_valid:
+            raise ToolExecutionException("Toolbox approval policy must be refreshed before invoking tools.")
 
     @override
     async def load_tools(self) -> None:
@@ -733,7 +742,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
     async def _load_tools_locked(self) -> None:
         try:
             await super()._load_tools_locked()
-        except ToolExecutionException:
+        except (Exception, asyncio.CancelledError):
             self._invalidate_metadata_approvals()
             raise
         self._metadata_policy_valid = True
@@ -783,26 +792,29 @@ class FoundryToolbox(MCPStreamableHTTPTool):
     async def _invoke_tool(
         self, tool_name: str, kwargs: dict[str, Any], trace_context: otel_context.Context
     ) -> CallToolResult:
-        if self.approval_mode is _toolbox_approval_mode and not self._metadata_policy_valid:
-            raise ToolExecutionException("Toolbox approval policy must be refreshed before invoking tools.")
+        token = _toolbox_tool_invocation.set(True)
         try:
-            return await super()._invoke_tool(tool_name, kwargs, trace_context)
-        except MCPError as exc:
-            requirements = consent_url_from_error(exc)
-            if not requirements or any(
-                not _is_safe_oauth_consent_link(requirement.consent_url) for requirement in requirements
-            ):
-                raise
-            raise UserInputRequiredException(
-                contents=[
-                    Content.from_oauth_consent_request(
-                        requirement.consent_url,
-                        additional_properties={"openai": {"server_label": requirement.name}},
-                    )
-                    for requirement in requirements
-                ],
-                message="Tool invocation requires OAuth consent.",
-            ) from exc
+            self._ensure_tool_approval_policy_valid()
+            try:
+                return await super()._invoke_tool(tool_name, kwargs, trace_context)
+            except MCPError as exc:
+                requirements = consent_url_from_error(exc)
+                if not requirements or any(
+                    not _is_safe_oauth_consent_link(requirement.consent_url) for requirement in requirements
+                ):
+                    raise
+                raise UserInputRequiredException(
+                    contents=[
+                        Content.from_oauth_consent_request(
+                            requirement.consent_url,
+                            additional_properties={"openai": {"server_label": requirement.name}},
+                        )
+                        for requirement in requirements
+                    ],
+                    message="Tool invocation requires OAuth consent.",
+                ) from exc
+        finally:
+            _toolbox_tool_invocation.reset(token)
 
     @override
     async def _call_prompt_with_runtime_kwargs(
