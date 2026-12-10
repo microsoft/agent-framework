@@ -385,9 +385,10 @@ class _WorkflowFrameBuffer:  # pyright: ignore[reportUnusedClass]
             return False
         text = _appended_text(frame)
         if text is not None and self._text_parts is not None and _continues_text(self._frames[-1], frame):
-            self._text_parts.append(text)
-            # JSON escapes each character on its own, so the merged frame grows by the escaped text.
-            self._size += len(json.dumps(text, ensure_ascii=False).encode("utf-8")) - 2
+            if text:
+                self._text_parts.append(text)
+                # JSON escapes each character on its own, so the merged frame grows by the escaped text.
+                self._size += len(json.dumps(text, ensure_ascii=False).encode("utf-8")) - 2
         else:
             self._seal()
             # The caller also sends this frame, so a frame that later grows is a copy.

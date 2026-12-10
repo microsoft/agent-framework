@@ -1940,6 +1940,16 @@ def test_workflow_frames_relay_only_allowed_oauth_consent_links(event_type: str)
 
 
 class TestWorkflowFrameBuffer:
+    def test_repeated_empty_text_updates_do_not_accumulate(self) -> None:
+        buffer = _WorkflowFrameBuffer(4096)
+        assert buffer.add(output_frame(text_update("start")))
+
+        for _ in range(10_000):
+            assert buffer.add(output_frame(text_update("")))
+
+        assert buffer._text_parts == ["start"]  # pyright: ignore[reportPrivateUsage]
+        assert buffer.frames()[0]["data"]["contents"][0]["text"] == "start"
+
     def test_adjacent_text_updates_of_one_message_become_one_frame_of_the_same_size(self) -> None:
         frames = [output_frame(text_update(text)) for text in ("Hel", "lo", " wörld", ' "quoted"\n', "")]
         sent = copy.deepcopy(frames)
