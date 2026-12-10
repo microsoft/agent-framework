@@ -459,14 +459,13 @@ async def _exclude_uncommitted_history(
     return [item for item in visible_items if item is not None], rejected_ids, next_boundary
 
 
-def _history_items_to_messages(
+def _parsed_history_groups(
     history: Sequence[OutputItem],
     parsed_input_history: Mapping[str, Any],
     *,
     custom_parser_enabled: bool,
-    mcp_approval_ids: Mapping[str, str] | None = None,
-) -> list[Message]:
-    """Restore parsed inputs while keeping unparsed historical inputs from leaking into model history."""
+) -> dict[str, list[tuple[str, int, int, Mapping[str, Any]]]]:
+    """Validate parsed-input markers and require complete groups before policy filtering or replay."""
     grouped_markers: dict[str, list[tuple[str, int, int, Mapping[str, Any]]]] = {}
     for item in history:
         item_id = item.get("id")
@@ -502,8 +501,7 @@ def _history_items_to_messages(
             raise _PublicResponseFailure(ValueError("Stored parsed Responses history is invalid."))
         grouped_markers.setdefault(group_id, []).append((cast(str, item_id), index, count, marker))
 
-    parsed_groups: dict[str, list[Message]] = {}
-    for group_id, entries in grouped_markers.items():
+    for entries in grouped_markers.values():
         count = entries[0][2]
         indices = [index for _, index, entry_count, _ in entries if entry_count == count]
         if len(indices) != count or sorted(indices) != list(range(count)) or len(indices) != len(entries):
@@ -513,6 +511,20 @@ def _history_items_to_messages(
                     "Increase max_history_items or start a new conversation."
                 )
             )
+    return grouped_markers
+
+
+def _history_items_to_messages(
+    history: Sequence[OutputItem],
+    parsed_input_history: Mapping[str, Any],
+    *,
+    custom_parser_enabled: bool,
+    mcp_approval_ids: Mapping[str, str] | None = None,
+) -> list[Message]:
+    """Restore parsed inputs while keeping unparsed historical inputs from leaking into model history."""
+    grouped_markers = _parsed_history_groups(history, parsed_input_history, custom_parser_enabled=custom_parser_enabled)
+    parsed_groups: dict[str, list[Message]] = {}
+    for group_id, entries in grouped_markers.items():
         first_marker = next(marker for _, index, _, marker in entries if index == 0)
         raw_messages = cast(list[Message | Mapping[str, Any]], first_marker.get("messages"))
         if not isinstance(raw_messages, list) or any(
@@ -898,6 +910,12 @@ def _accepted_history_items(
     parsed-input marker with a custom parser, the default input policy otherwise.
     """
     accepted: list[OutputItem] = []
+    rejected_groups: set[str] = set()
+    parsed_groups = (
+        _parsed_history_groups(history, parsed_input_history, custom_parser_enabled=False)
+        if not custom_parser_enabled
+        else {}
+    )
     for item in history:
         item_data = cast(Mapping[str, Any], item)
         if item_data.get("response_id"):
@@ -910,6 +928,8 @@ def _accepted_history_items(
                 try:
                     _validate_default_input_items((item,))
                 except ValueError:
+                    marker = cast(Mapping[str, Any], parsed_input_history[item_id])
+                    rejected_groups.add(cast(str, marker["group_id"]))
                     logger.warning("Skipped a stored Responses input item that the default input policy rejects.")
                     continue
             accepted.append(item)
@@ -926,6 +946,9 @@ def _accepted_history_items(
                 logger.warning("Skipped a stored Responses input item that the default input policy rejects.")
                 continue
             accepted.append(item)
+    if rejected_groups:
+        rejected_ids = {item_id for group_id in rejected_groups for item_id, _, _, _ in parsed_groups[group_id]}
+        accepted = [item for item in accepted if item.get("response_id") or item.get("id") not in rejected_ids]
     return accepted
 
 

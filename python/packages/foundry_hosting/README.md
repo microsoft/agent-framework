@@ -587,7 +587,8 @@ To accept more, or less, convert the input in `parse_input`. `request.get_input_
 turn without applying the host's default role or item policy. It applies the default attachment URI policy
 (`https`, `data` and `file`). Pass `allowed_uri_schemes` to change that policy, or pass `None` to disable URI
 filtering for trusted callers. Pass `allowed_roles` and/or `allowed_content_types` to filter messages and content.
-With URI filtering enabled, `file_data` must use a `data:` URI. Disallowed input raises `InvalidHostedRequest` by
+With URI filtering enabled, `file_data` must use a `data:` URI and `allowed_uri_schemes` must include `data`.
+Disallowed input raises `InvalidHostedRequest` by
 default; `on_disallowed="warn"` logs only counts and removes it. This includes attachment references that do not
 match `allowed_uri_schemes`. A parser that reads
 `raw_request` or otherwise converts input itself owns its URI policy. Do that only when all callers are trusted to
@@ -596,7 +597,9 @@ write the transcript. The
 pass-through parser, one that accepts `assistant` but not `system` messages, and one that rejects file IDs and
 URLs. The Invocations default parser accepts user-role text only. Workflow hosts always require a parser, so the
 application owns its input policy. `get_workflow_responses()` applies the default URI scheme policy to typed
-attachments in workflow replies; pass `allowed_uri_schemes` to change it.
+attachments in workflow replies after decoding and type conversion, before claiming the checkpoint or running
+response handlers. Ordinary application dictionaries are not treated as attachments. Pass `allowed_uri_schemes`
+to change the policy.
 
 User messages are converted as sent, including `input_image` and `input_file` content. The host never fetches a
 `file_id`, `image_url` or `file_url`: it passes the reference to the model provider, which reads it with the

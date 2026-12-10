@@ -3417,7 +3417,11 @@ class TestAgentSessionPersistence:
             ("user", "do it"),
         ]
 
-    async def test_default_parser_skips_legacy_custom_uri_input_from_host_managed_history(self) -> None:
+    @pytest.mark.parametrize("input_order", ["combined", "text-first", "image-first"])
+    @pytest.mark.parametrize("max_history_items", [100, 2])
+    async def test_default_parser_skips_legacy_custom_uri_input_from_host_managed_history(
+        self, input_order: str, max_history_items: int
+    ) -> None:
         agent = _make_multi_response_agent([
             AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("first answer")])]),
             AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("second answer")])]),
@@ -3432,6 +3436,11 @@ class TestAgentSessionPersistence:
             session_store=session_store,
             response_store=response_store,
         )
+        text = {"type": "input_text", "text": "old question"}
+        image = {"type": "input_image", "image_url": "gs://bucket/image.png"}
+        contents = [[text, image]] if input_order == "combined" else [[text], [image]]
+        if input_order == "image-first":
+            contents.reverse()
         first = await _post_json(
             custom_server,
             {
@@ -3439,23 +3448,29 @@ class TestAgentSessionPersistence:
                     {
                         "type": "message",
                         "role": "user",
-                        "content": [
-                            {"type": "input_text", "text": "old question"},
-                            {"type": "input_image", "image_url": "gs://bucket/image.png"},
-                        ],
+                        "content": content,
                     }
+                    for content in contents
                 ],
                 "conversation": conversation,
             },
         )
-        default_server = _make_server(agent, session_store=session_store, response_store=response_store)
+        default_server = _make_server(
+            agent, session_store=session_store, response_store=response_store, max_history_items=max_history_items
+        )
         second = await _post_json(default_server, {"input": "new question", "conversation": conversation})
 
         assert first.json()["status"] == "completed"
+        if max_history_items == 2 and input_order != "combined":
+            assert second.json()["status"] == "failed"
+            assert "only partially present" in second.json()["error"]["message"]
+            return
         assert second.json()["status"] == "completed"
         replayed = agent.run.call_args_list[1].kwargs["messages"]
-        assert all(message.text != "old question" for message in replayed)
-        assert all(content.uri != "gs://bucket/image.png" for message in replayed for content in message.contents)
+        assert [(message.role, message.text) for message in replayed] == [
+            ("assistant", "first answer"),
+            ("user", "new question"),
+        ]
 
     @staticmethod
     def _scripted_agent(replies: list[str | Exception]) -> tuple[Any, list[list[tuple[str, str]]]]:

@@ -4,8 +4,7 @@
 
 from __future__ import annotations
 
-from functools import partial
-from typing import Any, assert_type, cast
+from typing import Any, Literal, assert_type, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -27,8 +26,6 @@ from agent_framework_foundry_hosting._shared import (
     response_extra_fields,
     validate_extra_fields_policy,
 )
-
-from .foundry_hosting.uri_policy_test_helpers import validate_workflow_reply_items
 
 
 def test_response_extra_fields_names_unconsumed_settings_without_inspecting_extra_body() -> None:
@@ -315,31 +312,29 @@ def test_input_messages_warn_and_remove_disallowed_uri_parts(caplog: pytest.LogC
     assert request.get_input_messages(on_disallowed="warn") == []
 
 
-def test_workflow_reply_helper_can_override_allowed_uri_schemes() -> None:
-    context = MagicMock(spec=ResponseContext)
-    context.response_id = "outer-id"
-    context.conversation_id = None
-    context.client_headers = {}
-    context.is_recovery = False
+@pytest.mark.parametrize("allowed_uri_schemes", [set(), {"https"}])
+@pytest.mark.parametrize("on_disallowed", ["raise", "warn"])
+def test_file_data_requires_data_in_the_allowed_uri_schemes(
+    response_request_context: MagicMock, allowed_uri_schemes: set[str], on_disallowed: Literal["raise", "warn"]
+) -> None:
     request = ResponsesRequest(
         cast(CreateResponse, {"input": "current"}),
-        context,
+        response_request_context,
         FoundryRequestScope("sandbox", "user", "call", True),
         input_items=[
             {
-                "type": "function_call_output",
-                "call_id": "call_1",
-                "output": [{"type": "input_file", "file_url": "gs://bucket/file.pdf"}],
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg=="}],
             }
         ],
     )
-    request._set_workflow_responses(partial(validate_workflow_reply_items, request.get_input_items()))
-
-    with pytest.raises(InvalidHostedRequest, match="file_url"):
-        request.get_workflow_responses()
-
-    assert request.get_workflow_responses(allowed_uri_schemes={"gs"}) == {}
-    assert request.get_workflow_responses(allowed_uri_schemes=None) == {}
+    if on_disallowed == "raise":
+        with pytest.raises(InvalidHostedRequest, match="file_data"):
+            request.get_input_messages(allowed_uri_schemes=allowed_uri_schemes)
+    else:
+        assert request.get_input_messages(allowed_uri_schemes=allowed_uri_schemes, on_disallowed="warn") == []
+    assert request.get_input_messages(allowed_uri_schemes={"data"})[0].contents[0].uri.startswith("data:")
 
 
 def test_response_options_normalize_names_and_keep_unconsumed_settings(response_request_context: MagicMock) -> None:

@@ -74,7 +74,9 @@ from ._shared import (
     WorkflowSource,
     WorkflowTurn,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
+    _input_uri_error,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
+    _validate_uri_scheme_filter,  # pyright: ignore[reportPrivateUsage]
     _validate_workflow_reply_uri_schemes,  # pyright: ignore[reportPrivateUsage]
     prepare_workflow_kwargs,
     validate_workflow_source,
@@ -246,7 +248,7 @@ def _load_replies(
     allowed_uri_schemes: Collection[str] | None,
 ) -> dict[str, Any]:
     items = request.get_input_items()
-    _validate_workflow_reply_uri_schemes(items, allowed_uri_schemes)
+    allowed = _validate_uri_scheme_filter(allowed_uri_schemes) if allowed_uri_schemes is not None else None
     if not run.pending_requests or not items:
         raise _WorkflowRequestError("Workflow replies require an exact pending stored checkpoint.")
     replies: dict[str, Any] = {}
@@ -300,8 +302,17 @@ def _load_replies(
                 ) == (Content,)
                 if isinstance(response, list) and (pending.response_type is Content or content_list_response):
                     try:
-                        parts = cast(list[object], response)
-                        contents = [_convert_message_content(_validate_reply_part(part)) for part in parts]
+                        parts = [_validate_reply_part(part) for part in cast(list[object], response)]
+                    except (ContentError, KeyError, TypeError, ValueError) as exc:
+                        raise _WorkflowRequestError(
+                            "A typed content workflow reply must contain supported Responses content parts."
+                        ) from exc
+                    if allowed is not None and any(_input_uri_error(part, allowed) is not None for part in parts):
+                        raise InvalidHostedRequest(
+                            "A typed content workflow reply contains an invalid or disallowed attachment URI."
+                        )
+                    try:
+                        contents = [_convert_message_content(part) for part in parts]
                     except (ContentError, KeyError, TypeError, ValueError) as exc:
                         raise _WorkflowRequestError(
                             "A typed content workflow reply must contain supported Responses content parts."
@@ -325,6 +336,7 @@ def _load_replies(
     if set(replies) != set(run.pending_requests):
         raise _WorkflowRequestError("Answer exactly the complete pending workflow request batch.")
     validated = run.validate_turn(WorkflowTurn(responses=replies))
+    _validate_workflow_reply_uri_schemes(list((validated.responses or {}).values()), allowed)
     return dict(validated.responses or {})
 
 

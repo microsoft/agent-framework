@@ -130,7 +130,6 @@ def _input_uri_error(part: object, allowed_uri_schemes: Collection[str]) -> str 
         if field not in fields:
             continue
         uri = fields.get(field)
-        allowed = {"data"} if field == "file_data" else allowed_uri_schemes
         if (
             not isinstance(uri, str)
             or not uri
@@ -145,7 +144,8 @@ def _input_uri_error(part: object, allowed_uri_schemes: Collection[str]) -> str 
         except ValueError:
             return field
         if (
-            scheme not in allowed
+            scheme not in allowed_uri_schemes
+            or (field == "file_data" and scheme != "data")
             or (scheme == "https" and not hostname)
             or (scheme == "https" and port is not None and not 0 <= port <= 65535)
             or (scheme == "data" and not uri.startswith("data:"))
@@ -216,32 +216,34 @@ def _filter_input_uri_schemes(
 
 
 def _validate_workflow_reply_uri_schemes(  # pyright: ignore[reportUnusedFunction]
-    items: Sequence[Any], allowed_uri_schemes: Collection[str] | None
+    replies: Sequence[Any], allowed_uri_schemes: Collection[str] | None
 ) -> None:
-    """Reject disallowed attachment references anywhere in typed workflow replies."""
+    """Validate coerced Content attachments, not application mappings or tool-result data."""
     if allowed_uri_schemes is None:
         return
     allowed = _validate_uri_scheme_filter(allowed_uri_schemes)
-    for item in items:
-        if not isinstance(item, Mapping):
+    remaining = list(replies)
+    while remaining:
+        reply = remaining.pop()
+        if isinstance(reply, (list, tuple)):
+            remaining.extend(cast(Sequence[Any], reply))
             continue
-        item_mapping = cast(Mapping[str, Any], item)
-        content = item_mapping.get("content")
-        output = item_mapping.get("output")
-        parts: list[Any] = []
-        if isinstance(content, list):
-            parts.extend(cast(list[Any], content))
-        if isinstance(output, list):
-            parts.extend(cast(list[Any], output))
-        elif isinstance(output, Mapping):
-            parts.append(output)
-        for part in parts:
-            invalid_field = _input_uri_error(part, allowed)
+        if not isinstance(reply, Content):
+            continue
+        if reply.type in ("uri", "data"):
+            invalid_field = _input_uri_error({"type": "input_image", "image_url": reply.uri}, allowed)
             if invalid_field is not None:
                 raise InvalidHostedRequest(
-                    f"A typed content workflow reply contains an invalid or disallowed attachment URI in "
-                    f"`{invalid_field}`."
+                    "A typed content workflow reply contains an invalid or disallowed attachment URI."
                 )
+        remaining.extend([
+            reply.screenshot,
+            reply.function_call,
+            reply.items,
+            reply.inputs,
+            reply.outputs,
+            reply.output,
+        ])
 
 
 @dataclass(frozen=True)

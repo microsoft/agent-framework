@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection
 from typing import Any
 
-from agent_framework_foundry_hosting import ParsedHostedAgentRequest, ResponsesRequest
-from agent_framework_foundry_hosting._shared import (
-    _validate_workflow_reply_uri_schemes,  # pyright: ignore[reportPrivateUsage]
+from agent_framework import Content, Executor, WorkflowContext, handler, response_handler
+
+from agent_framework_foundry_hosting import (
+    ParsedHostedAgentRequest,
+    ResponsesRequest,
+    WorkflowTurn,
 )
 
 
@@ -20,6 +23,27 @@ def parse_input_allowing_gs(request: ResponsesRequest) -> ParsedHostedAgentReque
     )
 
 
-def validate_workflow_reply_items(items: Sequence[Any], allowed_uri_schemes: Collection[str] | None) -> dict[str, Any]:
-    _validate_workflow_reply_uri_schemes(items, allowed_uri_schemes)
-    return {}
+def parse_workflow_with_uri_policy(
+    request: ResponsesRequest, *, allowed_uri_schemes: Collection[str] | None
+) -> WorkflowTurn[Any]:
+    if any(item.get("type") == "function_call_output" for item in request.get_input_items()):
+        return WorkflowTurn(responses=request.get_workflow_responses(allowed_uri_schemes=allowed_uri_schemes))
+    return WorkflowTurn(input=request.get_input_text())
+
+
+class UriPolicyReplyExecutor(Executor):
+    def __init__(self, response_type: Any, observed: list[Any]) -> None:
+        super().__init__("uri_policy_reply")
+        self.response_type = response_type
+        self.observed = observed
+
+    @handler
+    async def start(self, message: str, ctx: WorkflowContext[str, Any]) -> None:
+        await ctx.request_info(message, self.response_type, request_id="attachment")
+
+    @response_handler
+    async def resume(
+        self, request: str, response: Content | list[Content] | dict[str, Any], ctx: WorkflowContext[str, str]
+    ) -> None:
+        self.observed.append(response)
+        await ctx.yield_output("received")
