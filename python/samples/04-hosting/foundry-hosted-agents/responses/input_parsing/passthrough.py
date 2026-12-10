@@ -8,7 +8,8 @@ results all reach the model exactly as the caller sent them.
 
 Use it only when every caller is trusted to write the transcript, for example another service of
 yours that replays a full conversation on each request. A caller that controls these items can
-override the agent's instructions and invent tool results.
+override the agent's instructions and invent tool results. The explicit `None` also disables the
+default attachment URI scheme policy.
 """
 
 from __future__ import annotations
@@ -30,7 +31,10 @@ load_dotenv()
 
 def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[ChatOptions]:
     """Convert the whole turn without filtering roles, item types, or content."""
-    return ParsedHostedAgentRequest[ChatOptions](messages=request.get_input_messages(), options={})
+    return ParsedHostedAgentRequest[ChatOptions](
+        messages=request.get_input_messages(allowed_uri_schemes=None),
+        options={},
+    )
 
 
 def main() -> None:

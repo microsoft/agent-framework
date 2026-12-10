@@ -9,7 +9,7 @@ import inspect
 import json
 import logging
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, is_dataclass
@@ -75,6 +75,7 @@ from ._shared import (
     WorkflowTurn,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
+    _validate_workflow_reply_uri_schemes,  # pyright: ignore[reportPrivateUsage]
     prepare_workflow_kwargs,
     validate_workflow_source,
     workflow_agents,
@@ -239,8 +240,13 @@ def _stored_approval_wire_ids(stream: ResponseEventStream) -> dict[str, str]:
     return dict(cast(Mapping[str, str], raw))
 
 
-def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str, Any]:
+def _load_replies(
+    request: ResponsesRequest,
+    run: HostedWorkflowRun,
+    allowed_uri_schemes: Collection[str] | None,
+) -> dict[str, Any]:
     items = request.get_input_items()
+    _validate_workflow_reply_uri_schemes(items, allowed_uri_schemes)
     if not run.pending_requests or not items:
         raise _WorkflowRequestError("Workflow replies require an exact pending stored checkpoint.")
     replies: dict[str, Any] = {}
@@ -728,7 +734,9 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 )
             yield wire(stream.emit_created())
             yield wire(stream.emit_in_progress())
-            hosted_request._set_workflow_responses(lambda: _load_replies(hosted_request, run))  # pyright: ignore[reportPrivateUsage]
+            hosted_request._set_workflow_responses(  # pyright: ignore[reportPrivateUsage]
+                lambda allowed_uri_schemes: _load_replies(hosted_request, run, allowed_uri_schemes)
+            )
             phase = "input parsing"
             turn = run.recovery_turn() if context.is_recovery else self._parse_input(hosted_request)
             if inspect.isawaitable(turn):

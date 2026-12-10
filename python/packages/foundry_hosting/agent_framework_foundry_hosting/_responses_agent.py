@@ -109,6 +109,7 @@ from ._responses_shared import (
     _SignalledIterator,  # pyright: ignore[reportPrivateUsage]
 )
 from ._shared import (
+    DEFAULT_ALLOWED_URI_SCHEMES,
     AgentSessionStoreProvider,
     AgentSource,
     ExtraFieldsPolicy,
@@ -118,6 +119,7 @@ from ._shared import (
     ResponsesRequest,
     StoreProvider,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
+    _filter_input_uri_schemes,  # pyright: ignore[reportPrivateUsage]
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     apply_extra_fields_policy,
@@ -865,6 +867,7 @@ def _validate_default_input_items(items: Sequence[Any]) -> None:
                     "The default Responses input accepts only user-role messages. "
                     "Supply parse_input to accept other roles."
                 )
+            _filter_input_uri_schemes((item_data,), DEFAULT_ALLOWED_URI_SCHEMES)
         elif not isinstance(item_type, str) or item_type not in _DEFAULT_INPUT_ITEM_TYPES:
             raise ValueError(
                 "The default Responses input accepts only user messages and approval replies. Supply parse_input "
@@ -903,6 +906,12 @@ def _accepted_history_items(
 
         item_id = item_data.get("id")
         if isinstance(item_id, str) and item_id in parsed_input_history:
+            if not custom_parser_enabled:
+                try:
+                    _validate_default_input_items((item,))
+                except ValueError:
+                    logger.warning("Skipped a stored Responses input item that the default input policy rejects.")
+                    continue
             accepted.append(item)
         elif custom_parser_enabled:
             if item_data.get("type") == "message" and item_data.get("role") == "user":
@@ -1229,9 +1238,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 code = "invalid_value"
             if isinstance(input_items, list):
                 items = cast(list[Any], input_items)
+                _validate_input_file_sizes(items)
                 if self._parse_input is None:
                     _validate_default_input_items(items)
-                _validate_input_file_sizes(items)
         except _PublicResponseFailure as exc:
             message = exc.public_message
         except ValueError as exc:

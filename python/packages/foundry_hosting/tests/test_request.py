@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, assert_type, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,6 +15,7 @@ from azure.ai.agentserver.responses import ResponseContext
 from azure.ai.agentserver.responses.models import CreateResponse
 
 from agent_framework_foundry_hosting import (
+    DEFAULT_ALLOWED_URI_SCHEMES,
     FoundryRequestScope,
     InvalidHostedRequest,
     ParsedHostedAgentRequest,
@@ -25,6 +27,8 @@ from agent_framework_foundry_hosting._shared import (
     response_extra_fields,
     validate_extra_fields_policy,
 )
+
+from .foundry_hosting.uri_policy_test_helpers import validate_workflow_reply_items
 
 
 def test_response_extra_fields_names_unconsumed_settings_without_inspecting_extra_body() -> None:
@@ -181,6 +185,161 @@ def test_input_message_filters_validate_policy_without_input() -> None:
     )
     with pytest.raises(ValueError, match="on_disallowed"):
         request.get_input_messages(on_disallowed=cast(Any, "ignore"))
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://example.com/image.png",
+        "HtTpS://example.com/image.png",
+        "file:///invocator/files/image.png",
+        "data:image/png;base64,cG5n",
+    ],
+)
+def test_input_messages_allow_default_uri_schemes(uri: str) -> None:
+    context = MagicMock(spec=ResponseContext)
+    context.response_id = "outer-id"
+    context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": uri}],
+            }
+        ],
+    )
+
+    messages = request.get_input_messages()
+
+    assert frozenset({"https", "data", "file"}) == DEFAULT_ALLOWED_URI_SCHEMES
+    assert messages[0].contents[0].uri == uri
+
+
+def test_input_messages_can_override_allowed_uri_schemes() -> None:
+    context = MagicMock(spec=ResponseContext)
+    context.response_id = "outer-id"
+    context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": "gs://bucket/image.png"}],
+            }
+        ],
+    )
+
+    with pytest.raises(InvalidHostedRequest, match="image_url"):
+        request.get_input_messages()
+
+    messages = request.get_input_messages(allowed_uri_schemes={"gs"})
+    assert messages[0].contents[0].uri == "gs://bucket/image.png"
+    assert request.get_input_messages(allowed_uri_schemes=None)[0].contents[0].uri == "gs://bucket/image.png"
+
+
+def test_input_messages_validate_computer_screenshot_uris() -> None:
+    context = MagicMock(spec=ResponseContext)
+    context.response_id = "outer-id"
+    context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "computer_call_output",
+                "call_id": "call_1",
+                "output": {"type": "computer_screenshot", "image_url": "gs://bucket/screenshot.png"},
+            }
+        ],
+    )
+
+    with pytest.raises(InvalidHostedRequest, match="image_url"):
+        request.get_input_messages()
+
+
+def test_input_messages_warn_and_remove_disallowed_uri_parts(caplog: pytest.LogCaptureFixture) -> None:
+    context = MagicMock(spec=ResponseContext)
+    context.response_id = "outer-id"
+    context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "keep"},
+                    {"type": "input_image", "image_url": "gs://bucket/image.png"},
+                ],
+            }
+        ],
+    )
+
+    with caplog.at_level("WARNING"):
+        messages = request.get_input_messages(allowed_content_types={"text"}, on_disallowed="warn")
+
+    assert [content.text for content in messages[0].contents] == ["keep"]
+    assert "content_items=1" in caplog.text
+    assert "gs://" not in caplog.text
+
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": "gs://bucket/image.png"}],
+            }
+        ],
+    )
+    assert request.get_input_messages(on_disallowed="warn") == []
+
+
+def test_workflow_reply_helper_can_override_allowed_uri_schemes() -> None:
+    context = MagicMock(spec=ResponseContext)
+    context.response_id = "outer-id"
+    context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": [{"type": "input_file", "file_url": "gs://bucket/file.pdf"}],
+            }
+        ],
+    )
+    request._set_workflow_responses(partial(validate_workflow_reply_items, request.get_input_items()))
+
+    with pytest.raises(InvalidHostedRequest, match="file_url"):
+        request.get_workflow_responses()
+
+    assert request.get_workflow_responses(allowed_uri_schemes={"gs"}) == {}
+    assert request.get_workflow_responses(allowed_uri_schemes=None) == {}
 
 
 def test_response_options_normalize_names_and_keep_unconsumed_settings(response_request_context: MagicMock) -> None:

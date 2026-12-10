@@ -2,10 +2,10 @@
 
 """Accept user messages, but remove references to stored files and remote URLs.
 
-The default parser passes `file_id`, `image_url` and `file_url` content through to the model
-provider, which reads them with the agent's identity. A caller who knows a file ID in the agent's
-project can therefore ask the model to read that file. This parser keeps user text and inline
-(`data:`) images and files, and rejects anything the provider would have to fetch.
+The host passes `file_id`, `image_url` and `file_url` content through to the model provider, which
+reads them with the agent's identity. A caller who knows a file ID in the agent's project can
+therefore ask the model to read that file. This parser keeps user text and inline (`data:`) images
+and files, and removes anything the provider would have to fetch.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest[ChatOptio
     messages = request.get_input_messages(
         allowed_roles={"user"},
         allowed_content_types={"text", "data"},
+        on_disallowed="warn",
     )
     return ParsedHostedAgentRequest[ChatOptions](messages=messages, options={})
 
