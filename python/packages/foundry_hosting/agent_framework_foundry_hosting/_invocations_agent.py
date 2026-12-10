@@ -48,6 +48,7 @@ from ._shared import (
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     apply_extra_fields_policy,
+    invocations_shutdown_kwargs,
     is_agent,
     parse_agent_turn,
     resolve_agent,
@@ -176,6 +177,8 @@ class InvocationsHostServer(InvocationAgentServerHost):
         | None = None,
         extra_fields: ExtraFieldsPolicy = "warn",
         sse_keep_alive_interval_seconds: int | None = None,
+        shutdown_grace_period_seconds: int | None = None,
+        on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
         agent_server_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
@@ -211,13 +214,23 @@ class InvocationsHostServer(InvocationAgentServerHost):
                 `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
                 Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
                 Zero and negative explicit values are invalid. This is not a request or inference timeout.
+            shutdown_grace_period_seconds: Positive shutdown wait in seconds, passed to the AgentServer SDK
+                as `graceful_shutdown_timeout`. It limits the shutdown handlers and the server's drain of
+                open connections. `None` keeps the SDK default or
+                `AGENTSERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS`. Not a request timeout.
+            on_shutdown: Optional sync or async callable run during graceful shutdown, before hosting
+                closes its default session store provider. Handlers registered later with
+                `shutdown_handler` run after it. A failing handler is logged and does not prevent later
+                handlers or host cleanup.
             log_level: Logging level forwarded unchanged to AgentServer. `None` preserves the SDK default.
             agent_server_kwargs: Caller-owned settings expanded into the AgentServer SDK constructor.
                 Hosting does not validate their contents or mutate the mapping. SDK errors propagate.
 
         Raises:
-            TypeError: If the agent source, parser, or heartbeat type is invalid.
-            ValueError: If the heartbeat interval is nonpositive or the extra-fields policy is invalid.
+            TypeError: If the agent source, parser, shutdown hook, heartbeat type, or shutdown wait type
+                is invalid.
+            ValueError: If the heartbeat interval or shutdown wait is nonpositive, or the extra-fields
+                policy is invalid.
         """
         validate_agent_source(agent)
         if is_agent(agent):
@@ -225,10 +238,12 @@ class InvocationsHostServer(InvocationAgentServerHost):
         if parse_input is not None and not callable(parse_input):
             raise TypeError("parse_input must be a callable.")
         validate_sse_keep_alive_interval(sse_keep_alive_interval_seconds)
+        shutdown_kwargs = invocations_shutdown_kwargs(shutdown_grace_period_seconds, on_shutdown)
         extra_fields = validate_extra_fields_policy(extra_fields)
         super().__init__(
             openapi_spec=openapi_spec,
             log_level=log_level,
+            **shutdown_kwargs,
             **({} if agent_server_kwargs is None else agent_server_kwargs),
         )
         if sse_keep_alive_interval_seconds is not None:
@@ -249,7 +264,9 @@ class InvocationsHostServer(InvocationAgentServerHost):
             weakref.WeakValueDictionary()
         )
         self._shutdown_chain = _ShutdownChain(
-            sdk_handler=self._sdk_shutdown_handler, on_shutdown=None, cleanup=self._close_session_store_provider
+            sdk_handler=self._sdk_shutdown_handler,
+            on_shutdown=on_shutdown,
+            cleanup=self._close_session_store_provider,
         )
         super().shutdown_handler(self._shutdown_chain.run)
         self.invoke_handler(self._handle_invoke)

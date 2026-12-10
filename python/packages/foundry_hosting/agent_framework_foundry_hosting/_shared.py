@@ -157,6 +157,29 @@ def validate_sse_keep_alive_interval(value: int | None) -> None:
             raise ValueError("sse_keep_alive_interval_seconds must be positive when supplied.")
 
 
+def invocations_shutdown_kwargs(
+    shutdown_grace_period_seconds: int | None,
+    on_shutdown: Callable[[], Awaitable[None] | None] | None,
+) -> dict[str, Any]:
+    """Validate the Invocations shutdown settings and map the wait to its AgentServer SDK keyword.
+
+    ``None`` supplies no keyword, so the SDK keeps its own default or environment value.
+
+    Raises:
+        TypeError: If the wait is not an integer or the hook is not callable.
+        ValueError: If the wait is not positive.
+    """
+    if on_shutdown is not None and not callable(on_shutdown):
+        raise TypeError("on_shutdown must be a callable.")
+    if shutdown_grace_period_seconds is None:
+        return {}
+    if isinstance(shutdown_grace_period_seconds, bool) or not isinstance(shutdown_grace_period_seconds, int):
+        raise TypeError("shutdown_grace_period_seconds must be an integer or None.")
+    if shutdown_grace_period_seconds <= 0:
+        raise ValueError("shutdown_grace_period_seconds must be positive when supplied.")
+    return {"graceful_shutdown_timeout": shutdown_grace_period_seconds}
+
+
 def _build_response_server_options(  # pyright: ignore[reportUnusedFunction]
     *,
     max_history_items: int | None = None,

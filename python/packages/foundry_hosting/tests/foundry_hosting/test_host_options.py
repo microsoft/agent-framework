@@ -238,3 +238,69 @@ def test_agent_setting_applicability_fails_before_sdk_construction(
     ):
         host_constructor(**settings)
     initialize.assert_not_called()
+
+
+async def test_shutdown_handlers_chain_after_on_shutdown_on_every_host(
+    host_type: type[Any], host_constructor: partial[Any]
+) -> None:
+    calls: list[str] = []
+    host = host_constructor(on_shutdown=lambda: calls.append("on_shutdown"))
+
+    async def first() -> None:
+        calls.append("first")
+
+    async def second() -> None:
+        calls.append("second")
+
+    host.shutdown_handler(first)
+    host.shutdown_handler(second)
+    await host._dispatch_shutdown()  # pyright: ignore[reportPrivateUsage]
+
+    assert calls == ["on_shutdown", "first", "second"]
+
+
+@pytest.mark.parametrize("host_type", ["InvocationsHostServer", "InvocationsWorkflowHostServer"], indirect=True)
+@pytest.mark.parametrize("wait", [None, 7])
+def test_invocations_shutdown_wait_reaches_the_sdk_only_when_supplied(
+    host_type: type[Any], host_constructor: partial[Any], wait: int | None
+) -> None:
+    with (
+        patch.object(host_type.__bases__[0], "__init__", side_effect=RuntimeError("SDK boundary")) as initialize,
+        pytest.raises(RuntimeError, match="SDK boundary"),
+    ):
+        host_constructor(shutdown_grace_period_seconds=wait)
+    forwarded = initialize.call_args.kwargs
+    if wait is None:
+        assert "graceful_shutdown_timeout" not in forwarded
+    else:
+        assert forwarded["graceful_shutdown_timeout"] == wait
+        # The installed SDK accepts the keyword.
+        host_constructor(shutdown_grace_period_seconds=wait)
+
+
+@pytest.mark.parametrize("host_type", ["InvocationsHostServer", "InvocationsWorkflowHostServer"], indirect=True)
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"shutdown_grace_period_seconds": True},
+        {"shutdown_grace_period_seconds": 1.5},
+        {"shutdown_grace_period_seconds": 0},
+        {"shutdown_grace_period_seconds": -1},
+        {"on_shutdown": "not callable"},
+    ],
+)
+def test_invalid_invocations_shutdown_settings_fail_before_sdk_construction(
+    host_type: type[Any], host_constructor: partial[Any], settings: dict[str, Any]
+) -> None:
+    with (
+        patch.object(host_type.__bases__[0], "__init__") as initialize,
+        pytest.raises((TypeError, ValueError), match=next(iter(settings))),
+    ):
+        host_constructor(**settings)
+    initialize.assert_not_called()
+
+
+@pytest.mark.parametrize("host_type", ["InvocationsHostServer", "InvocationsWorkflowHostServer"], indirect=True)
+def test_invocations_shutdown_wait_collides_with_the_same_sdk_keyword(host_constructor: partial[Any]) -> None:
+    with pytest.raises(TypeError, match="graceful_shutdown_timeout"):
+        host_constructor(shutdown_grace_period_seconds=5, agent_server_kwargs={"graceful_shutdown_timeout": 9})

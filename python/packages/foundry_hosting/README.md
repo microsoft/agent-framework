@@ -67,7 +67,14 @@ Use first-class host parameters rather than importing an AgentServer SDK options
 | `max_history_items: int \| None = None` | Responses agent host, with `history_source="host_managed"` | A positive cap on prior outer history items, passed to the AgentServer SDK history loader as `default_fetch_history_count`. `None` supplies no override and inherits the installed supported AgentServer SDK's default. |
 | `sse_keep_alive_interval_seconds: int \| None = None` | All four hosts with framed SSE | A positive streaming heartbeat interval in seconds. Responses forwards it to AgentServer SDK streaming routes; Invocations sets the host's AgentServer SDK heartbeat configuration. `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default. |
 | `shutdown_grace_period_seconds: int = 10` | Both Responses hosts | A positive shutdown wait in seconds. The AgentServer SDK also uses it when DELETE waits for response persistence. It is not a request or inference timeout. |
+| `shutdown_grace_period_seconds: int \| None = None` | Both Invocations hosts | A positive shutdown wait in seconds, passed to the AgentServer SDK constructor as `graceful_shutdown_timeout`. It limits the shutdown handlers and the server's drain of open connections. `None` supplies no override and keeps `AGENTSERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS` or the installed AgentServer SDK default (30 seconds with `azure-ai-agentserver-core` 2.3.0). It is not a request or inference timeout. |
+| `on_shutdown=None` | All four hosts | A sync or async callable run during graceful shutdown. See [Request context and shutdown hooks](#request-context-and-shutdown-hooks). |
 | `background_recovery: bool = False` | Both Responses hosts; regular-agent host requires inference-service history and background | Permits the AgentServer SDK to recover eligible stored background responses after a host restart. When false, the host does not resume them after a restart. This is a reliability option, not an access-control or security feature; recovery can replay work and does not guarantee exactly-once side effects. |
+
+`prefix`, `response_store`, and `background_recovery` exist only on the Responses hosts. The AgentServer
+Invocations SDK serves fixed routes (`/invocations` and its documentation routes). The Invocations protocol
+defines no response object, and the Invocations hosts register no route that reads a stored result. The
+Invocations hosts have no background mode. `openapi_spec` exists only on the Invocations hosts.
 
 Enable `background_recovery` only when restart continuity is needed and the required durable state is available. Recovery resumes from the latest saved checkpoint or provider continuation token, so work after that point can run again. Make tools and other external side effects idempotent. Keep the option disabled if the application must not resume background work after a host restart; use separate authorization controls to govern who can submit requests and access responses.
 
@@ -126,10 +133,16 @@ Use the first-class parameters above for framework-supported configuration. Runt
 forwarded `x-client-*` headers in `client_headers`, and `is_recovery`. Use them for per-request setup before the
 agent runs.
 
-Both Responses hosts accept `on_shutdown`, a sync or async callable run during graceful shutdown. Handlers
-registered later with `server.shutdown_handler(...)` are added after it instead of replacing host behavior. The
-The AgentServer SDK first drains in-flight responses, then the handlers run in order, then the agent host closes its agent. A
+All four hosts accept `on_shutdown`, a sync or async callable run during graceful shutdown. Handlers
+registered later with `server.shutdown_handler(...)` are added after it instead of replacing host behavior or
+an earlier handler. On the Responses hosts the AgentServer SDK first drains in-flight responses. Then the
+handlers run in order. Then the agent hosts run their cleanup: the Responses agent host closes its agent, and both
+agent hosts close the default session store provider that they created. A
 failing handler is logged and does not prevent later handlers or host cleanup.
+
+The Invocations hosts take the wait for these handlers from `shutdown_grace_period_seconds`. The AgentServer SDK
+does not call shutdown handlers at all when that wait is zero, which only
+`AGENTSERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS=0` can select; an explicit host value must be positive.
 
 The hosts do not expose a separate hook to wrap the response event stream. To observe or change a run, build the
 agent in a request-aware factory and add agent middleware. Normal runs use streaming regardless of the outer

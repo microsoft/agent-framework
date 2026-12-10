@@ -211,8 +211,15 @@ of framework parameters, caller model options, hooks, or execution policies.
 | `log_level=None` | Available on all four hosts as `Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] \| None`, forwarded unchanged to the AgentServer SDK constructor. `None` preserves the AgentServer SDK default. |
 | `max_history_items: int \| None = None` | `None` supplies no framework override and inherits the installed supported AgentServer SDK's default. Positive caps count prior history items and apply only to regular host-managed agent history. |
 | `sse_keep_alive_interval_seconds: int \| None = None` | Available on all four framed-SSE hosts. Explicit values must be positive; zero and negative values are invalid. `None` inherits a positive `SSE_KEEPALIVE_INTERVAL`, otherwise disables heartbeats. No separate force-disable switch. |
-| `shutdown_grace_period_seconds: int = 10` | Shutdown waiting, not a per-request timeout. Also document the upstream reuse for DELETE waiting on response persistence. |
+| `shutdown_grace_period_seconds: int = 10` | Responses hosts. Shutdown waiting, not a per-request timeout. Also document the upstream reuse for DELETE waiting on response persistence. |
+| `shutdown_grace_period_seconds: int \| None = None` | Invocations hosts. Forwarded to the AgentServer SDK constructor as `graceful_shutdown_timeout`. `None` supplies no override, so that adding the setting changes no deployed host's timeout. |
+| `on_shutdown=None` | Available on all four hosts. Handlers registered with `shutdown_handler` are chained after it; none replaces host cleanup or an earlier handler. |
 | `resilient_background: bool = False` | Permit recovery of eligible background work without selecting background execution. |
+
+Protocol-specific settings stay on the hosts whose protocol defines them. `prefix`, `response_store`, and
+`background_recovery` exist only on the Responses hosts: the AgentServer Invocations SDK serves fixed routes, the
+Invocations protocol defines no response object and the hosts register no route that reads a stored result, and
+the Invocations hosts have no background mode. `openapi_spec` exists only on the Invocations hosts.
 
 Do not interpret a history limit of `None` as unlimited, map it to `-1`, or raise the dependency floor
 to obtain a particular AgentServer SDK default. History caps do not limit tokens, turns, retention, or checkpoints.

@@ -50,6 +50,8 @@ from ._shared import (
     WorkflowResolver,
     WorkflowSource,
     WorkflowTurn,
+    _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
+    invocations_shutdown_kwargs,
     validate_sse_keep_alive_interval,
     workflow_agents,
 )
@@ -64,6 +66,9 @@ _MAX_WORKFLOW_SNAPSHOT_BYTES = 4 * 1024 * 1024
 class InvocationsWorkflowHostServer(InvocationAgentServerHost):
     """Host a native, checkpoint-owned workflow with application-defined Invocations turns."""
 
+    _shutdown_chain: _ShutdownChain | None = None
+    _sdk_shutdown_handler: Callable[[], Awaitable[None]] | None = None
+
     def __init__(
         self,
         workflow: WorkflowSource[Request],
@@ -73,6 +78,8 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         checkpoint_store_provider: ContextScopedStoreProvider[CheckpointStorage] | None = None,
         allowed_oauth_consent_origins: Sequence[str] | None = None,
         sse_keep_alive_interval_seconds: int | None = None,
+        shutdown_grace_period_seconds: int | None = None,
+        on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
         log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None,
         agent_server_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
@@ -103,23 +110,33 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                 `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default.
                 Set `SSE_KEEPALIVE_INTERVAL=0` to disable heartbeats.
                 Zero and negative explicit values are invalid. This is not a request or inference timeout.
+            shutdown_grace_period_seconds: Positive shutdown wait in seconds, passed to the AgentServer SDK
+                as `graceful_shutdown_timeout`. It limits the shutdown handlers and the server's drain of
+                open connections. `None` keeps the SDK default or
+                `AGENTSERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS`. Not a request timeout.
+            on_shutdown: Optional sync or async callable run during graceful shutdown. Handlers registered
+                later with `shutdown_handler` run after it. A failing handler is logged and does not
+                prevent later handlers.
             log_level: Logging level forwarded unchanged to AgentServer. `None` preserves the SDK default.
             agent_server_kwargs: Caller-owned settings expanded into the AgentServer SDK constructor.
                 Hosting does not validate their contents or mutate the mapping. SDK errors propagate.
 
         Raises:
-            TypeError: If the workflow is not a request-aware factory, the parser is invalid,
-                or the heartbeat type is invalid.
-            ValueError: If the heartbeat interval is nonpositive or a consent origin is invalid.
+            TypeError: If the workflow is not a request-aware factory, the parser or shutdown hook is
+                invalid, or the heartbeat or shutdown wait type is invalid.
+            ValueError: If the heartbeat interval or shutdown wait is nonpositive, or a consent origin
+                is invalid.
         """
         self._workflow_resolver = WorkflowResolver(workflow)
         if not callable(parse_input):
             raise TypeError("parse_input must be a callable.")
         validate_sse_keep_alive_interval(sse_keep_alive_interval_seconds)
+        shutdown_kwargs = invocations_shutdown_kwargs(shutdown_grace_period_seconds, on_shutdown)
         allowed_origins = _normalize_allowed_oauth_consent_origins(allowed_oauth_consent_origins)
         super().__init__(
             openapi_spec=openapi_spec,
             log_level=log_level,
+            **shutdown_kwargs,
             **({} if agent_server_kwargs is None else agent_server_kwargs),
         )
         if sse_keep_alive_interval_seconds is not None:
@@ -132,8 +149,18 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         self._session_locks: weakref.WeakValueDictionary[str | tuple[str, str], asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
+        self._shutdown_chain = _ShutdownChain(sdk_handler=self._sdk_shutdown_handler, on_shutdown=on_shutdown)
+        super().shutdown_handler(self._shutdown_chain.run)
         self.invoke_handler(self._handle_invoke)
         mark_feature_used(FeatureIndex.FOUNDRY_HOSTING)
+
+    def shutdown_handler(self, fn: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
+        """Add a graceful shutdown handler without replacing earlier handlers."""
+        if self._shutdown_chain is None:
+            self._sdk_shutdown_handler = fn
+            return super().shutdown_handler(fn)
+        self._shutdown_chain.add(fn)
+        return fn
 
     async def _parse_turn(self, request: Request) -> WorkflowTurn[Any]:
         result = self._parse_input(request)
