@@ -960,8 +960,10 @@ def test_validate_reply_part_rejects_malformed_fields(part: object) -> None:
             Content,
             {"type": "computer_tool_result", "screenshot": {"type": "uri", "uri": "gs://bucket/screenshot.png"}},
         ),
+        (dict[str, Content], {"attachment": {"type": "uri", "uri": "gs://bucket/file.pdf"}}),
+        (dict[str, Content], '{"attachment":{"type":"uri","uri":"gs://bucket/file.pdf"}}'),
     ],
-    ids=["content", "json-list", "message", "message-nested-items", "nested-items", "screenshot"],
+    ids=["content", "json-list", "message", "message-nested-items", "nested-items", "screenshot", "dict", "json-dict"],
 )
 async def test_workflow_reply_uri_policy_rejects_coerced_attachments_before_claim(
     stream: bool, response_type: Any, output: Any
@@ -1019,6 +1021,8 @@ async def test_workflow_reply_uri_policy_rejects_coerced_attachments_before_clai
             "role": "user",
             "contents": [{"type": "uri", "uri": "https://example.com/file.pdf"}],
         })
+    elif response_type == dict[str, Content]:
+        safe_reply = json.dumps({"attachment": {"type": "uri", "uri": "https://example.com/file.pdf"}})
     completed = await _post(
         server,
         [{"type": "function_call_output", "call_id": call_id, "output": safe_reply}],

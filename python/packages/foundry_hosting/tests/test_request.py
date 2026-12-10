@@ -244,6 +244,33 @@ def test_input_messages_reject_whitespace_and_control_characters(
         request.get_input_messages()
 
 
+@pytest.mark.parametrize("field", ["image_url", "file_data"])
+def test_inline_data_uris_are_not_passed_to_cached_url_parser(response_request_context: MagicMock, field: str) -> None:
+    from agent_framework_foundry_hosting import _shared
+
+    part_type = "input_image" if field == "image_url" else "input_file"
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        response_request_context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": part_type, field: "data:application/pdf;base64,JVBERg=="},
+                    {"type": "input_image", "image_url": "https://example.com/image.png"},
+                ],
+            }
+        ],
+    )
+
+    with patch.object(_shared, "urlsplit", wraps=_shared.urlsplit) as urlsplit:
+        request.get_input_messages()
+
+    assert [call.args[0] for call in urlsplit.call_args_list] == ["https://example.com/image.png"]
+
+
 def test_input_messages_can_override_allowed_uri_schemes() -> None:
     context = MagicMock(spec=ResponseContext)
     context.response_id = "outer-id"

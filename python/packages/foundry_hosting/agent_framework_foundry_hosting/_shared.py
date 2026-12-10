@@ -134,6 +134,13 @@ def _input_uri_error(part: object, allowed_uri_schemes: Collection[str]) -> str 
         uri = fields.get(field)
         if not isinstance(uri, str) or not uri or _INVALID_URI_CHARACTERS.search(uri) is not None:
             return field
+        # Inline data payloads must not reach urlsplit, whose process-wide cache retains the whole string.
+        if uri[:5].lower() == "data:":
+            if "data" not in allowed_uri_schemes or not uri.startswith("data:"):
+                return field
+            continue
+        if field == "file_data":
+            return field
         try:
             parsed_uri = urlsplit(uri)
             scheme = parsed_uri.scheme.lower()
@@ -143,10 +150,9 @@ def _input_uri_error(part: object, allowed_uri_schemes: Collection[str]) -> str 
             return field
         if (
             scheme not in allowed_uri_schemes
-            or (field == "file_data" and scheme != "data")
+            or scheme == "data"
             or (scheme == "https" and not hostname)
             or (scheme == "https" and port is not None and not 0 <= port <= 65535)
-            or (scheme == "data" and not uri.startswith("data:"))
         ):
             return field
     return None
@@ -223,8 +229,12 @@ def _validate_workflow_reply_uri_schemes(  # pyright: ignore[reportUnusedFunctio
     remaining = list(replies)
     while remaining:
         reply = remaining.pop()
-        if isinstance(reply, (list, tuple)):
-            remaining.extend(cast(Sequence[Any], reply))
+        if isinstance(reply, (list, tuple, set, frozenset)):
+            remaining.extend(cast(Collection[Any], reply))
+            continue
+        if isinstance(reply, Mapping):
+            # Only typed values are validated; plain application fields stay untouched.
+            remaining.extend(cast(Mapping[Any, Any], reply).values())
             continue
         if isinstance(reply, Message):
             remaining.extend(reply.contents)

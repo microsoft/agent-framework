@@ -1959,6 +1959,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         if not isinstance(raw_parsed_history, Mapping) or any(not isinstance(key, str) for key in raw_parsed_history):
             raise _PublicResponseFailure(ValueError("Stored parsed Responses history state is invalid."))
         parsed_history = dict(raw_parsed_history)
+        # Keep markers for rejected groups too, so their members stay rejected on later continuations.
+        history_item_ids = {item_id for item in history_items if isinstance(item_id := item.get("id"), str)}
         history_items = _accepted_history_items(
             history_items, parsed_history, custom_parser_enabled=self._parse_input is not None
         )
@@ -1972,7 +1974,6 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             state[_HOSTED_REJECTED_HISTORY_IDS_KEY] = sorted(rejected_ids)
         if history_boundary is not None and stored:
             state[_HOSTED_HISTORY_BOUNDARY_KEY] = history_boundary
-        history_item_ids = {item_id for item in history_items if isinstance(item_id := item.get("id"), str)}
         parsed_history = {item_id: marker for item_id, marker in parsed_history.items() if item_id in history_item_ids}
         if parsed_history or _HOSTED_PARSED_INPUTS_KEY in state:
             state[_HOSTED_PARSED_INPUTS_KEY] = parsed_history

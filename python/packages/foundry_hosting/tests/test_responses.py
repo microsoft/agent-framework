@@ -3425,6 +3425,7 @@ class TestAgentSessionPersistence:
         agent = _make_multi_response_agent([
             AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("first answer")])]),
             AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("second answer")])]),
+            AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("third answer")])]),
         ])
         session_store = SessionStore()
         response_store = InMemoryResponseProvider()
@@ -3471,6 +3472,14 @@ class TestAgentSessionPersistence:
             ("assistant", "first answer"),
             ("user", "new question"),
         ]
+
+        # A later continuation must keep the whole rejected group out of history.
+        third = await _post_json(default_server, {"input": "third question", "conversation": conversation})
+
+        assert third.json()["status"] == "completed", third.json()
+        replayed = agent.run.call_args_list[2].kwargs["messages"]
+        assert "old question" not in [message.text for message in replayed]
+        assert replayed[-1].text == "third question"
 
     @staticmethod
     def _scripted_agent(replies: list[str | Exception]) -> tuple[Any, list[list[tuple[str, str]]]]:
