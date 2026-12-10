@@ -1,0 +1,95 @@
+{
+  "tag": "python-1.27.0",
+  "packages": {
+    "agent-framework": "1.27.0",
+    "agent-framework-ag-ui": "1.8.2",
+    "agent-framework-azure-ai-search": "1.0.0b261208",
+    "agent-framework-azure-contentunderstanding": "1.0.0b261208",
+    "agent-framework-azure-cosmos-memory": "1.0.0a261208",
+    "agent-framework-azure-documentdb": "1.0.0a261208",
+    "agent-framework-cohere": "1.0.0a261208",
+    "agent-framework-core": "1.27.0",
+    "agent-framework-declarative": "2.0.0",
+    "agent-framework-devui": "1.0.0b261208",
+    "agent-framework-foundry": "2.0.0",
+    "agent-framework-foundry-hosting": "1.0.0b261208",
+    "agent-framework-github-copilot": "2.2.1",
+    "agent-framework-hosting": "1.0.0a261208",
+    "agent-framework-hosting-a2a": "1.0.0a261208",
+    "agent-framework-hosting-mcp": "1.0.0a261208",
+    "agent-framework-hosting-responses": "1.0.0a261208",
+    "agent-framework-hosting-telegram": "1.0.0a261208",
+    "agent-framework-hyperlight": "1.0.0b261208",
+    "agent-framework-monty": "1.0.0b261208",
+    "agent-framework-redis": "1.0.0b261208",
+    "agent-framework-tools": "1.0.0b261208"
+  },
+  "smoke_imports": {
+    "agent-framework": [
+      "agent_framework:Agent"
+    ],
+    "agent-framework-ag-ui": [
+      "agent_framework.ag_ui:AgentFrameworkAgent"
+    ],
+    "agent-framework-azure-ai-search": [
+      "agent_framework.azure:AzureAISearchStore"
+    ],
+    "agent-framework-azure-contentunderstanding": [
+      "agent_framework.foundry:ContentUnderstandingContextProvider"
+    ],
+    "agent-framework-azure-cosmos-memory": [
+      "agent_framework_azure_cosmos_memory:CosmosMemoryContextProvider"
+    ],
+    "agent-framework-azure-documentdb": [
+      "agent_framework_azure_documentdb:AzureDocumentDBStore"
+    ],
+    "agent-framework-cohere": [
+      "agent_framework_cohere:CohereEmbeddingClient"
+    ],
+    "agent-framework-core": [
+      "agent_framework:Message"
+    ],
+    "agent-framework-declarative": [
+      "agent_framework.declarative:AgentFactory"
+    ],
+    "agent-framework-devui": [
+      "agent_framework.devui:serve"
+    ],
+    "agent-framework-foundry": [
+      "agent_framework.foundry:FoundryAgent"
+    ],
+    "agent-framework-foundry-hosting": [
+      "agent_framework.foundry:FoundryAgentSessionStore"
+    ],
+    "agent-framework-github-copilot": [
+      "agent_framework.github:GitHubCopilotAgent"
+    ],
+    "agent-framework-hosting": [
+      "agent_framework_hosting:AgentState"
+    ],
+    "agent-framework-hosting-a2a": [
+      "agent_framework_hosting_a2a:AgentA2AAdapter"
+    ],
+    "agent-framework-hosting-mcp": [
+      "agent_framework_hosting_mcp:AgentMCPTool"
+    ],
+    "agent-framework-hosting-responses": [
+      "agent_framework_hosting_responses:responses_from_run"
+    ],
+    "agent-framework-hosting-telegram": [
+      "agent_framework_hosting_telegram:telegram_to_run"
+    ],
+    "agent-framework-hyperlight": [
+      "agent_framework.hyperlight:HyperlightCodeActProvider"
+    ],
+    "agent-framework-monty": [
+      "agent_framework.monty:MontyCodeActProvider"
+    ],
+    "agent-framework-redis": [
+      "agent_framework.redis:RedisStore"
+    ],
+    "agent-framework-tools": [
+      "agent_framework.tools:LocalShellTool"
+    ]
+  }
+}

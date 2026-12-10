@@ -331,6 +331,22 @@ public sealed class OpenAIHttpApiIntegrationTests : IAsyncDisposable
         Assert.True(foundAssistantMessage, "Conversation should contain the assistant's response message");
     }
 
+    [Fact]
+    public async Task CreateResponse_MarksHostedAgentFeatureUsedAsync()
+    {
+        // Arrange
+        const string AgentName = "feature-agent";
+        HttpClient client = await this.CreateTestServerWithInMemoryStorageAsync(AgentName, "You are a helpful assistant.", "Hello");
+        string requestJson = JsonSerializer.Serialize(new { input = "Hi", stream = false });
+
+        // Act
+        using HttpResponseMessage response = await this.SendPostRequestAsync(client, $"/{AgentName}/v1/responses", requestJson);
+
+        // Assert
+        response.EnsureSuccessStatusCode();
+        EndpointRouteBuilderExtensionsTests.AssertFeatureUsed(71);
+    }
+
     /// <summary>
     /// Creates a test server with in-memory conversation, response, and agent index storage.
     /// </summary>
@@ -344,7 +360,7 @@ public sealed class OpenAIHttpApiIntegrationTests : IAsyncDisposable
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
 
         // Add agent
-        builder.AddAIAgent(agentName, instructions, chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent(agentName, instructions, chatClientServiceKey: "chat-client");
 
         // Add in-memory storage for conversations, responses, and agent index
         builder.AddOpenAIConversations();

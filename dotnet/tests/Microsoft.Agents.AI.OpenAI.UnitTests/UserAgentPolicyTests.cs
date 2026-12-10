@@ -114,6 +114,105 @@ public sealed class UserAgentPolicyTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Synchronous requests preserve caller metadata when adding the framework and feature identifiers.
+    /// </summary>
+    [Fact]
+    public void AzureOpenAIPipeline_SynchronousRequestPreservesCallerUserAgentAndAddsFeatureToken()
+    {
+        // Arrange
+        FeatureUsageAssert.Reset();
+        FeatureUsageMarker.MarkUsed();
+        using var handler = new RecordingHandler();
+#pragma warning disable CA5399
+        using var httpClient = new HttpClient(handler, disposeHandler: false);
+#pragma warning restore CA5399
+        var registration = OpenAIUserAgentPolicies.Registration;
+        var pipeline = ClientPipeline.Create(
+            new ClientPipelineOptions { Transport = new HttpClientPipelineTransport(httpClient) },
+            perCallPolicies: [registration.BaseUserAgentPolicy],
+            perTryPolicies: default,
+            beforeTransportPolicies: [registration.FeatureUsagePolicy]);
+        using PipelineMessage message = pipeline.CreateMessage();
+        message.Request.Method = "GET";
+        message.Request.Uri = new Uri("https://resource.openai.azure.com/openai/v1/");
+        message.Request.Headers.Set("User-Agent", "sample-app/1.0");
+
+        // Act
+        pipeline.Send(message);
+
+        // Assert
+        string userAgent = Assert.IsType<string>(Assert.Single(handler.UserAgents));
+        Assert.Contains("sample-app/1.0", userAgent, StringComparison.Ordinal);
+        FeatureUsageAssert.Marked(54);
+        AssertEligibleUserAgent(userAgent);
+    }
+
+    /// <summary>
+    /// Reprocessing a header that already contains the framework identifier does not append another copy.
+    /// </summary>
+    [Fact]
+    public async Task AzureOpenAIBasePolicy_PreservesExistingFrameworkIdentifierAsync()
+    {
+        // Arrange
+        using var handler = new RecordingHandler();
+#pragma warning disable CA5399
+        using var httpClient = new HttpClient(handler, disposeHandler: false);
+#pragma warning restore CA5399
+        var pipeline = ClientPipeline.Create(
+            new ClientPipelineOptions { Transport = new HttpClientPipelineTransport(httpClient) },
+            perCallPolicies: [OpenAIUserAgentPolicies.Registration.BaseUserAgentPolicy],
+            perTryPolicies: default,
+            beforeTransportPolicies: default);
+        var endpoint = new Uri("https://resource.openai.azure.com/openai/v1/");
+        using PipelineMessage first = pipeline.CreateMessage();
+        first.Request.Method = "GET";
+        first.Request.Uri = endpoint;
+        await pipeline.SendAsync(first);
+        string generated = Assert.IsType<string>(Assert.Single(handler.UserAgents));
+        Assert.StartsWith("agent-framework-dotnet/", generated);
+        string original = $"sample-app/1.0 {generated}";
+        using PipelineMessage second = pipeline.CreateMessage();
+        second.Request.Method = "GET";
+        second.Request.Uri = endpoint;
+        second.Request.Headers.Set("User-Agent", original);
+
+        // Act
+        await pipeline.SendAsync(second);
+
+        // Assert
+        Assert.Equal(new[] { generated, original }, handler.UserAgents);
+    }
+
+    /// <summary>
+    /// A stale feature-only header is removed when no current feature token exists.
+    /// </summary>
+    [Fact]
+    public async Task AzureOpenAIFeaturePolicy_RequestWithoutRecordedUsageDropsStaleFeatureOnlyUserAgentAsync()
+    {
+        // Arrange
+        FeatureUsageAssert.Reset();
+        using var handler = new RecordingHandler();
+#pragma warning disable CA5399
+        using var httpClient = new HttpClient(handler, disposeHandler: false);
+#pragma warning restore CA5399
+        var pipeline = ClientPipeline.Create(
+            new ClientPipelineOptions { Transport = new HttpClientPipelineTransport(httpClient) },
+            perCallPolicies: default,
+            perTryPolicies: default,
+            beforeTransportPolicies: [OpenAIUserAgentPolicies.Registration.FeatureUsagePolicy]);
+        using PipelineMessage message = pipeline.CreateMessage();
+        message.Request.Method = "GET";
+        message.Request.Uri = new Uri("https://resource.openai.azure.com/openai/v1/");
+        message.Request.Headers.Set("User-Agent", "(feat=v1.1)");
+
+        // Act
+        await pipeline.SendAsync(message);
+
+        // Assert
+        Assert.Null(Assert.Single(handler.UserAgents));
+    }
+
     [Theory]
     [InlineData("https://api.openai.com/v1")]
     [InlineData("https://gateway.example.com/v1")]
@@ -176,18 +275,26 @@ public sealed class UserAgentPolicyTests : IDisposable
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken) => Task.FromResult(this.RecordRequest(request));
+
+#if NET
+        protected override HttpResponseMessage Send(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) => this.RecordRequest(request);
+#endif
+
+        private HttpResponseMessage RecordRequest(HttpRequestMessage request)
         {
             this.UserAgents.Add(
                 request.Headers.TryGetValues("User-Agent", out IEnumerable<string>? values)
                     ? string.Join(" ", values)
                     : null);
 
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent("{}", Encoding.UTF8, "application/json"),
                 RequestMessage = request,
-            });
+            };
         }
     }
 }

@@ -23,7 +23,12 @@ def requirement_file(bundle: str) -> Path:
 
 def load_requirements(bundle: str) -> tuple[str, ...]:
     """Return flattened requirements from a named bundle."""
-    return _load_requirement_file(requirement_file(bundle), seen=set())
+    return load_requirement_file(requirement_file(bundle))
+
+
+def load_requirement_file(path: Path) -> tuple[str, ...]:
+    """Return flattened requirements from a requirements file."""
+    return _load_requirement_file(path, seen=set())
 
 
 def _load_requirement_file(path: Path, *, seen: set[Path]) -> tuple[str, ...]:

@@ -521,7 +521,8 @@ def create_harness_agent(
             that would otherwise require approval. Each callback receives the ``function_call``
             content and returns ``True`` to approve it. Rules are evaluated after standing rules
             (derived from prior user approvals) but before prompting the user. Only used when
-            ``disable_tool_auto_approval`` is False.
+            ``disable_tool_auto_approval`` is False. Rules may match by tool name; see the
+            name-collision warning on :class:`~agent_framework.ToolApprovalMiddleware`.
         loop_should_continue: Optional predicate that enables the looping middleware. When provided, the
             agent is re-run in a loop (via :class:`~agent_framework.AgentLoopMiddleware`, wired as
             the outermost middleware so each iteration is a full agent run including tool approval)

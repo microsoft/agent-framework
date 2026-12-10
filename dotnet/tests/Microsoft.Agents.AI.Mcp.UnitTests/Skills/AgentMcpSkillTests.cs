@@ -155,6 +155,25 @@ public sealed partial class AgentMcpSkillTests
         Assert.Same(frontmatter, skill.Frontmatter);
     }
 
+    [Fact]
+    public async Task Constructor_RelativeInstructionUri_ThrowsWithoutReadingAsync()
+    {
+        // Arrange
+        int reads = 0;
+        await using var server = CreateServer((uri, _) =>
+        {
+            reads++;
+            return ValueTask.FromResult(Text(uri, SkillContent));
+        });
+        await using var client = await server.CreateClientAsync();
+        var relativeUri = new Uri("unit-converter/SKILL.md", UriKind.Relative);
+
+        // Act & Assert
+        Assert.Throws<ArgumentException>("uri", () => new AgentMcpSkill(
+            CreateFrontmatter(), CreateAdvertisedFrontmatter(), relativeUri, new McpSkillDynamicResources(), client));
+        Assert.Equal(0, reads);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -1,1 +1,20 @@
-#nullable enable
+﻿#nullable enable
+Microsoft.Agents.AI.Workflows.IExternalRequestEnvelopeWithContext
+Microsoft.Agents.AI.Workflows.IExternalRequestEnvelopeWithContext.GetRequestContext() -> System.Collections.Generic.IReadOnlyList<Microsoft.Extensions.AI.TextContent!>!
+const Microsoft.Agents.AI.Workflows.WorkflowAgentAdditionalProperties.ExecutorId = "executorId" -> string!
+Microsoft.Agents.AI.Workflows.WorkflowAgentAdditionalProperties
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions.Description.get -> string?
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions.Description.set -> void
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions.ExecutionEnvironment.get -> Microsoft.Agents.AI.Workflows.IWorkflowExecutionEnvironment?
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions.ExecutionEnvironment.set -> void
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions.Id.get -> string?
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions.Id.set -> void
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions.IncludeExceptionDetails.get -> bool
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions.IncludeExceptionDetails.set -> void
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions.IncludeWorkflowOutputsInResponse.get -> bool
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions.IncludeWorkflowOutputsInResponse.set -> void
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions.Name.get -> string?
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions.Name.set -> void
+[MAAI001]Microsoft.Agents.AI.Workflows.WorkflowAgentOptions.WorkflowAgentOptions() -> void
+[MAAI001]static Microsoft.Agents.AI.Workflows.WorkflowHostingExtensions.AsAIAgent(this Microsoft.Agents.AI.Workflows.Workflow! workflow, Microsoft.Agents.AI.Workflows.WorkflowAgentOptions! options) -> Microsoft.Agents.AI.AIAgent!

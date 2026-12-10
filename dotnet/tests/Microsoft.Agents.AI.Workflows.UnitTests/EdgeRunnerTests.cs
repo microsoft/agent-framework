@@ -2,15 +2,101 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Workflows.Execution;
+using Microsoft.Agents.AI.Workflows.Observability;
 
 namespace Microsoft.Agents.AI.Workflows.UnitTests;
 
 public class EdgeRunnerTests
 {
+    /// <summary>Edge telemetry distinguishes successful delivery from target, condition, and type mismatches.</summary>
+    [Theory]
+    [InlineData("test", "sink", true, "delivered", true)]
+    [InlineData("test", "other", true, "dropped target mismatch", false)]
+    [InlineData("test", "sink", false, "dropped condition false", false)]
+    [InlineData(42, "sink", true, "dropped type mismatch", false)]
+    public async Task DirectEdge_RecordsDeliveryOutcomeAsync(object message, string target, bool condition, string status, bool delivered)
+    {
+        // Arrange
+        using ActivitySource source = new(nameof(DirectEdge_RecordsDeliveryOutcomeAsync));
+        List<Activity> activities = [];
+        using ActivityListener listener = ListenTo(source, activities);
+        TestRunContext context = new() { TelemetryContext = new(new(), source) };
+        context.ConfigureExecutor(new ForwardMessageExecutor<string>("sink"));
+        DirectEdgeRunner runner = new(context, new("sender", "sink", new EdgeId(0), _ => condition));
+
+        // Act
+        DeliveryMapping? mapping = await runner.ChaseEdgeAsync(new(message, "sender", targetId: target), stepTracer: null, CancellationToken.None);
+
+        // Assert
+        Assert.Equal(delivered, mapping is not null);
+        Activity activity = Assert.Single(activities);
+        Assert.Equal(status, activity.GetTagItem(Tags.EdgeGroupDeliveryStatus));
+        Assert.Equal(delivered, activity.GetTagItem(Tags.EdgeGroupDelivered));
+        Assert.Equal("sender", activity.GetTagItem(Tags.MessageSourceId));
+        Assert.Equal("sink", activity.GetTagItem(Tags.MessageTargetId));
+    }
+
+    /// <summary>A throwing edge condition preserves the exception and records it as a failed delivery.</summary>
+    [Fact]
+    public async Task DirectEdge_RecordsConditionExceptionAsync()
+    {
+        // Arrange
+        using ActivitySource source = new(nameof(DirectEdge_RecordsConditionExceptionAsync));
+        List<Activity> activities = [];
+        using ActivityListener listener = ListenTo(source, activities);
+        TestRunContext context = new() { TelemetryContext = new(new(), source) };
+        var exception = new InvalidOperationException("The edge condition failed.");
+        DirectEdgeRunner runner = new(context, new("sender", "sink", new EdgeId(0), _ => throw exception));
+
+        // Act
+        var observed = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await runner.ChaseEdgeAsync(new("test", "sender"), stepTracer: null, CancellationToken.None));
+
+        // Assert
+        Assert.Same(exception, observed);
+        Activity activity = Assert.Single(activities);
+        Assert.Equal("exception", activity.GetTagItem(Tags.EdgeGroupDeliveryStatus));
+        Assert.Equal(false, activity.GetTagItem(Tags.EdgeGroupDelivered));
+    }
+
+    /// <summary>A join waiting for another source reports buffered rather than dropped or delivered.</summary>
+    [Fact]
+    public async Task FanInEdge_RecordsBufferedDeliveryAsync()
+    {
+        // Arrange
+        using ActivitySource source = new(nameof(FanInEdge_RecordsBufferedDeliveryAsync));
+        List<Activity> activities = [];
+        using ActivityListener listener = ListenTo(source, activities);
+        TestRunContext context = new() { TelemetryContext = new(new(), source) };
+        FanInEdgeRunner runner = new(context, new(["first", "second"], "sink", new EdgeId(0), null));
+
+        // Act
+        DeliveryMapping? mapping = await runner.ChaseEdgeAsync(new("first value", "first"), stepTracer: null, CancellationToken.None);
+
+        // Assert
+        Assert.Null(mapping);
+        Activity activity = Assert.Single(activities);
+        Assert.Equal("buffered", activity.GetTagItem(Tags.EdgeGroupDeliveryStatus));
+        Assert.Equal(false, activity.GetTagItem(Tags.EdgeGroupDelivered));
+    }
+
+    private static ActivityListener ListenTo(ActivitySource source, List<Activity> activities)
+    {
+        ActivityListener listener = new()
+        {
+            ShouldListenTo = candidate => ReferenceEquals(source, candidate),
+            Sample = (ref options) => ActivitySamplingResult.AllData,
+            ActivityStopped = activities.Add,
+        };
+        ActivitySource.AddActivityListener(listener);
+        return listener;
+    }
+
     private static async Task CreateAndRunDirectedEdgeTestAsync(bool? conditionMatch = null, bool? targetMatch = null)
     {
         const string MessageVariant1 = "test";

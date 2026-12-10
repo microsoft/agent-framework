@@ -72,25 +72,28 @@ internal static class Program
             => DateTime.Now.ToString("HH:mm:ss");
 
         // Register sample agents with tools
-        builder.AddAIAgent("assistant", "You are a helpful assistant. Answer questions concisely and accurately.")
-            .WithAITools(
+        builder.AddChatClientAgent("assistant",
+            instructions: "You are a helpful assistant. Answer questions concisely and accurately.",
+            tools:
+            [
                 AIFunctionFactory.Create(GetWeather, name: "get_weather"),
-                AIFunctionFactory.Create(GetCurrentTime, name: "get_current_time")
-            );
+                AIFunctionFactory.Create(GetCurrentTime, name: "get_current_time"),
+            ]);
 
-        builder.AddAIAgent("poet", "You are a creative poet. Respond to all requests with beautiful poetry.");
+        builder.AddChatClientAgent("poet", "You are a creative poet. Respond to all requests with beautiful poetry.");
 
-        builder.AddAIAgent("coder", "You are an expert programmer. Help users with coding questions and provide code examples.")
-            .WithAITool(AIFunctionFactory.Create(Add, name: "add"));
+        builder.AddChatClientAgent("coder",
+            instructions: "You are an expert programmer. Help users with coding questions and provide code examples.",
+            tools: [AIFunctionFactory.Create(Add, name: "add")]);
 
         // Register sample workflows
-        var assistantBuilder = builder.AddAIAgent("workflow-assistant", "You are a helpful assistant in a workflow.");
-        var reviewerBuilder = builder.AddAIAgent("workflow-reviewer", "You are a reviewer. Review and critique the previous response.");
+        var assistantBuilder = builder.AddChatClientAgent("workflow-assistant", "You are a helpful assistant in a workflow.");
+        var reviewerBuilder = builder.AddChatClientAgent("workflow-reviewer", "You are a reviewer. Review and critique the previous response.");
         builder.AddWorkflow("review-workflow", (sp, key) =>
         {
-            var agents = new List<IHostedAgentBuilder>() { assistantBuilder, reviewerBuilder }.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
+            var agents = new List<IAgentHostBuilder>() { assistantBuilder, reviewerBuilder }.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
             return AgentWorkflowBuilder.BuildSequential(workflowName: key, agents: agents);
-        }).AddAsAIAgent(includeWorkflowOutputsInResponse: true);
+        }).AddAsAIAgent(new WorkflowAgentOptions { IncludeWorkflowOutputsInResponse = true });
 
         builder.Services.AddOpenAIResponses();
         builder.Services.AddOpenAIConversations();

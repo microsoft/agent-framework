@@ -464,6 +464,194 @@ public partial class ChatClientAgentTests
     }
 
     /// <summary>
+    /// Verify that the assistant tool-call message carries the agent's author name both when the function invocation loop
+    /// re-sends it within the run and when chat history replays it on the next run, keeping the prompt-cache prefix stable.
+    /// </summary>
+    [Theory]
+    [InlineData("TestAgent", false, false)]
+    [InlineData("TestAgent", false, true)]
+    [InlineData("TestAgent", true, false)]
+    [InlineData("TestAgent", true, true)]
+    [InlineData(null, false, false)]
+    public async Task RunSetsAuthorNameBeforeToolCallMessageIsResentAsync(string? authorName, bool streaming, bool perServiceCallPersistence)
+    {
+        // Arrange
+        ChatResponse[] responses =
+        [
+            new(new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("call1", "GetWeather")])),
+            new(new ChatMessage(ChatRole.Assistant, "It is sunny.")),
+            new(new ChatMessage(ChatRole.Assistant, "You are welcome.")),
+        ];
+        int callCount = 0;
+        List<string?> sentToolCallAuthorNames = [];
+
+        ChatResponse Respond(IEnumerable<ChatMessage> messages)
+        {
+            // Snapshot AuthorName at send time because the message instance may be mutated after the call returns.
+            sentToolCallAuthorNames.Add(messages.SingleOrDefault(m => m.Contents.OfType<FunctionCallContent>().Any())?.AuthorName);
+            return responses[callCount++];
+        }
+
+        Mock<IChatClient> mockService = new();
+        mockService.Setup(
+            s => s.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>())).ReturnsAsync((IEnumerable<ChatMessage> messages, ChatOptions? _, CancellationToken _) => Respond(messages));
+        mockService.Setup(
+            s => s.GetStreamingResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>())).Returns((IEnumerable<ChatMessage> messages, ChatOptions? _, CancellationToken _) => ToAsyncEnumerableAsync(Respond(messages).ToChatResponseUpdates()));
+
+        ChatClientAgent agent = new(mockService.Object, options: new()
+        {
+            Name = authorName,
+            ChatOptions = new() { Tools = [AIFunctionFactory.Create(() => "Sunny", "GetWeather")] },
+            RequirePerServiceCallChatHistoryPersistence = perServiceCallPersistence,
+        });
+        var session = await agent.CreateSessionAsync();
+
+        // Act
+        foreach (string input in new[] { "What is the weather?", "Thanks!" })
+        {
+            if (streaming)
+            {
+                await foreach (var update in agent.RunStreamingAsync([new(ChatRole.User, input)], session))
+                {
+                    Assert.NotNull(update);
+                }
+            }
+            else
+            {
+                await agent.RunAsync([new(ChatRole.User, input)], session);
+            }
+        }
+
+        // Assert - call 1 has no tool call yet, call 2 re-sends it in-loop, and call 3 replays it from chat history.
+        Assert.Equal(new string?[] { null, authorName, authorName }, sentToolCallAuthorNames);
+    }
+
+    /// <summary>
+    /// Verify that per-service-call persistence observes the agent's author name on response messages at store time
+    /// for both non-streaming and streaming runs.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunWithPerServiceCallPersistence_PersistsAuthorNameAtStoreTimeAsync(bool streaming)
+    {
+        // Arrange
+        ChatResponse[] responses =
+        [
+            new(new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("call1", "GetWeather")])),
+            new(new ChatMessage(ChatRole.Assistant, "It is sunny.")),
+        ];
+        int callCount = 0;
+
+        Mock<IChatClient> mockService = new();
+        mockService.Setup(
+            s => s.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>())).ReturnsAsync(() => responses[callCount++]);
+        mockService.Setup(
+            s => s.GetStreamingResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>())).Returns(() => ToAsyncEnumerableAsync(responses[callCount++].ToChatResponseUpdates()));
+
+        var historyProvider = new AuthorNameRecordingChatHistoryProvider();
+        ChatClientAgent agent = new(mockService.Object, options: new()
+        {
+            Name = "TestAgent",
+            ChatOptions = new() { Tools = [AIFunctionFactory.Create(() => "Sunny", "GetWeather")] },
+            ChatHistoryProvider = historyProvider,
+            RequirePerServiceCallChatHistoryPersistence = true,
+        });
+        var session = await agent.CreateSessionAsync();
+
+        // Act
+        if (streaming)
+        {
+            await foreach (var update in agent.RunStreamingAsync([new(ChatRole.User, "What is the weather?")], session))
+            {
+                Assert.NotNull(update);
+            }
+        }
+        else
+        {
+            await agent.RunAsync([new(ChatRole.User, "What is the weather?")], session);
+        }
+
+        // Assert - both the tool-call response (call 1) and final assistant response (call 2) carry the agent name when persisted.
+        Assert.Equal(["TestAgent", "TestAgent"], historyProvider.RecordedResponseAuthorNames);
+    }
+
+    /// <summary>
+    /// Verify that an AuthorName already provided by the inner chat client is preserved rather than overwritten.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunWithExistingResponseAuthorName_PreservesInnerAuthorNameAsync(bool streaming)
+    {
+        // Arrange
+        ChatResponse[] responses =
+        [
+            new(new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("call1", "GetWeather")]) { AuthorName = "InnerAuthor" }),
+            new(new ChatMessage(ChatRole.Assistant, "It is sunny.") { AuthorName = "InnerAuthor" }),
+            new(new ChatMessage(ChatRole.Assistant, "You are welcome.") { AuthorName = "InnerAuthor" }),
+        ];
+        int callCount = 0;
+        List<string?> sentToolCallAuthorNames = [];
+
+        ChatResponse Respond(IEnumerable<ChatMessage> messages)
+        {
+            sentToolCallAuthorNames.Add(messages.SingleOrDefault(m => m.Contents.OfType<FunctionCallContent>().Any())?.AuthorName);
+            return responses[callCount++];
+        }
+
+        Mock<IChatClient> mockService = new();
+        mockService.Setup(
+            s => s.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>())).ReturnsAsync((IEnumerable<ChatMessage> messages, ChatOptions? _, CancellationToken _) => Respond(messages));
+        mockService.Setup(
+            s => s.GetStreamingResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>())).Returns((IEnumerable<ChatMessage> messages, ChatOptions? _, CancellationToken _) => ToAsyncEnumerableAsync(Respond(messages).ToChatResponseUpdates()));
+
+        ChatClientAgent agent = new(mockService.Object, options: new()
+        {
+            Name = "TestAgent",
+            ChatOptions = new() { Tools = [AIFunctionFactory.Create(() => "Sunny", "GetWeather")] },
+        });
+        var session = await agent.CreateSessionAsync();
+
+        // Act
+        foreach (string input in new[] { "What is the weather?", "Thanks!" })
+        {
+            if (streaming)
+            {
+                await foreach (var update in agent.RunStreamingAsync([new(ChatRole.User, input)], session))
+                {
+                    Assert.NotNull(update);
+                }
+            }
+            else
+            {
+                await agent.RunAsync([new(ChatRole.User, input)], session);
+            }
+        }
+
+        // Assert
+        Assert.Equal([null, "InnerAuthor", "InnerAuthor"], sentToolCallAuthorNames);
+    }
+
+    /// <summary>
     /// Verify that RunAsync works with existing session and can retrieve messages if the session has a ChatHistoryProvider.
     /// </summary>
     [Fact]
@@ -1449,6 +1637,46 @@ public partial class ChatClientAgentTests
     }
 
     /// <summary>
+    /// Verifies that keyed services resolve from context providers before history or the underlying client.
+    /// </summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void GetService_UsesFirstProviderThatCanResolveKey(bool hasContextService, bool hasHistoryService)
+    {
+        // Arrange
+        const string Key = "provider-version";
+        Version contextService = new(1, 0);
+        Version historyService = new(2, 0);
+        Version clientService = new(3, 0);
+        var firstContext = new Mock<AIContextProvider>(null, null, null);
+        var secondContext = new Mock<AIContextProvider>(null, null, null);
+        var history = new Mock<ChatHistoryProvider>(null, null, null);
+        var chatClient = new Mock<IChatClient>();
+        firstContext.SetupGet(provider => provider.StateKeys).Returns(["first-context"]);
+        secondContext.SetupGet(provider => provider.StateKeys).Returns(["second-context"]);
+        history.SetupGet(provider => provider.StateKeys).Returns(["history"]);
+        secondContext.Setup(provider => provider.GetService(typeof(Version), Key)).Returns(hasContextService ? contextService : null);
+        history.Setup(provider => provider.GetService(typeof(Version), Key)).Returns(hasHistoryService ? historyService : null);
+        chatClient.Setup(client => client.GetService(typeof(Version), Key)).Returns(clientService);
+        var agent = new ChatClientAgent(chatClient.Object, new ChatClientAgentOptions
+        {
+            AIContextProviders = [firstContext.Object, secondContext.Object],
+            ChatHistoryProvider = history.Object,
+        });
+
+        // Act
+        var service = agent.GetService(typeof(Version), Key);
+
+        // Assert
+        Assert.Same(hasContextService ? contextService : hasHistoryService ? historyService : clientService, service);
+        firstContext.Verify(provider => provider.GetService(typeof(Version), Key), Times.Once);
+        history.Verify(provider => provider.GetService(typeof(Version), Key), hasContextService ? Times.Never() : Times.Once());
+        chatClient.Verify(client => client.GetService(typeof(Version), Key), hasContextService || hasHistoryService ? Times.Never() : Times.Once());
+    }
+
+    /// <summary>
     /// Verify that GetService returns null for unknown service types when ChatClient returns null.
     /// </summary>
     [Fact]
@@ -2172,5 +2400,32 @@ public partial class ChatClientAgentTests
 
         protected override ValueTask InvokedCoreAsync(InvokedContext context, CancellationToken cancellationToken = default)
             => default;
+    }
+
+    private sealed class AuthorNameRecordingChatHistoryProvider : ChatHistoryProvider
+    {
+        private readonly List<ChatMessage> _stored = [];
+
+        public List<string?> RecordedResponseAuthorNames { get; } = [];
+
+        protected override ValueTask<IEnumerable<ChatMessage>> ProvideChatHistoryAsync(InvokingContext context, CancellationToken cancellationToken = default)
+            => new(this._stored.ToList());
+
+        protected override ValueTask StoreChatHistoryAsync(InvokedContext context, CancellationToken cancellationToken = default)
+        {
+            foreach (ChatMessage message in context.RequestMessages)
+            {
+                this._stored.Add(message);
+            }
+
+            foreach (ChatMessage message in context.ResponseMessages ?? [])
+            {
+                // Capture AuthorName at the moment persistence runs, before any post-run mutation could occur.
+                this.RecordedResponseAuthorNames.Add(message.AuthorName);
+                this._stored.Add(message);
+            }
+
+            return default;
+        }
     }
 }

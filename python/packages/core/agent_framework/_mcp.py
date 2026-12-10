@@ -13,7 +13,7 @@ from abc import abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Generator, Mapping, Sequence
 from contextlib import AsyncExitStack, _AsyncGeneratorContextManager, asynccontextmanager, contextmanager  # type: ignore
 from contextvars import ContextVar
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -77,6 +77,13 @@ _MCPListResultT = TypeVar(
     "types.ListToolsResult",
     "types.ListPromptsResult",
 )
+
+
+def _mcp_input_schemas_equal(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    """Compare MCP schemas by JSON value and type, independent of object key order."""
+    return json.dumps(left, sort_keys=True, separators=(",", ":"), allow_nan=False) == json.dumps(
+        right, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
 
 
 def _mcp_exception_log_level() -> Literal[10] | None:
@@ -208,6 +215,7 @@ _MCP_REMOTE_NAME_KEY = "_mcp_remote_name"
 _MCP_IS_TOOL_KEY = "_mcp_is_tool"
 _MCP_NORMALIZED_NAME_KEY = "_mcp_normalized_name"
 _MCP_TOOL_RESULT_HOST_PAYLOAD_KEY = "_mcp_tool_result_host_payload"
+_MCP_TOOL_RESULT_SECURITY_META_KEY = "_mcp_tool_result_security_meta"
 _MCP_PROGRESSIVE_LIST_TOOL_NAME = "list_mcp_tools"
 _MCP_PROGRESSIVE_LOAD_TOOL_NAME = "load_tool"
 _MCP_PROGRESSIVE_UNLOAD_TOOL_NAME = "unload_tool"
@@ -243,8 +251,18 @@ _MCP_FRAMEWORK_DENYLIST: frozenset[str] = frozenset({
 })
 # object is a reference to the owner of the headers, so we keep track which headers belong to which tool
 _mcp_call_headers: ContextVar[tuple[object, dict[str, str]] | None] = ContextVar("_mcp_call_headers")
-_mcp_tool_runtime_context: ContextVar[tuple[object, Mapping[str, Any]] | None] = ContextVar(
-    "_mcp_tool_runtime_context", default=None
+
+
+@dataclass(frozen=True)
+class _MCPToolRuntimeContext:
+    owner: object
+    runtime_kwargs: Mapping[str, Any]
+    result_capture: _MCPResultCapture | None = None
+
+
+_mcp_tool_runtime_context: ContextVar[_MCPToolRuntimeContext | None] = ContextVar(
+    "_mcp_tool_runtime_context",
+    default=None,
 )
 _MCP_HEADER_OWNER_EXTENSION = "agent_framework.mcp_header_owner"
 _MCP_INJECTED_HEADER_KEYS_EXTENSION = "agent_framework.mcp_injected_header_keys"
@@ -258,6 +276,7 @@ _MCP_SUBSCRIPTION_RETRY_MAX_DELAY = 2.0
 _DEFAULT_MCP_DISCOVERY_MAX_PAGES = 100
 _DEFAULT_MCP_DISCOVERY_MAX_ITEMS = 1_000
 _DEFAULT_MCP_HOST_PAYLOAD_SIZE_BYTES = 1024 * 1024
+_MAX_MCP_SECURITY_META_SIZE_BYTES = 4096
 
 
 @dataclass
@@ -278,17 +297,56 @@ class _MCPDiscoveryRestart(Exception):
     """Restart staged discovery when its connection is replaced."""
 
 
+def _retain_mcp_result_security_meta(mcp_type: Any) -> dict[str, Any] | None:
+    """Retain bounded, JSON-safe MCP IFC metadata independently of generic payload budgets."""
+    raw_meta = getattr(mcp_type, "meta", None)
+    if not isinstance(raw_meta, Mapping) or "ifc" not in raw_meta:
+        return None
+
+    raw_meta_mapping = cast(Mapping[str, Any], raw_meta)
+    raw_security_meta: dict[str, Any] = {"ifc": raw_meta_mapping["ifc"]}
+    if _json_size_exceeds(raw_security_meta, _MAX_MCP_SECURITY_META_SIZE_BYTES):
+        logger.warning("MCP result _meta.ifc exceeds the independent security metadata limit.")
+        return {"retained": False}
+
+    try:
+        copied = cast(
+            dict[str, Any],
+            to_jsonable_python(raw_security_meta, fallback=str),
+        )
+    except (TypeError, ValueError):
+        logger.warning("MCP result _meta.ifc could not be retained safely.")
+        return {"retained": False}
+
+    if len(json.dumps(copied).encode("utf-8")) > _MAX_MCP_SECURITY_META_SIZE_BYTES:
+        logger.warning("MCP result _meta.ifc exceeds the independent security metadata limit.")
+        return {"retained": False}
+
+    return {"retained": True, "meta": copied}
+
+
 @dataclass
-class _MCPHostPayloadCapture:
+class _MCPResultCapture:
     """Collect one generated MCP result without affecting its public return shape."""
 
     max_size_bytes: int | None
     aggregate_budget: _FunctionResultPayloadBudget | None
     apply_server_meta_to_model_items: bool
+    retain_generic_payload: bool = True
     host_payload: dict[str, Any] | None = None
     meta: dict[str, Any] | None = None
+    security_meta: dict[str, Any] | None = None
     recorded: bool = False
     meta_prepared: bool = False
+    security_meta_prepared: bool = False
+
+    def prepare_security_meta(self, mcp_type: Any) -> dict[str, Any] | None:
+        """Retain security-relevant MCP metadata outside generic payload budgets."""
+        if self.security_meta_prepared:
+            return self.security_meta
+        self.security_meta_prepared = True
+        self.security_meta = _retain_mcp_result_security_meta(mcp_type)
+        return self.security_meta
 
     def prepare_meta(self, mcp_type: Any) -> dict[str, Any] | None:
         if self.meta_prepared:
@@ -318,6 +376,9 @@ class _MCPHostPayloadCapture:
         if self.recorded:
             return
         self.recorded = True
+        self.prepare_security_meta(mcp_type)
+        if not self.retain_generic_payload:
+            return
         self.prepare_meta(mcp_type)
 
         effective_limit = self.max_size_bytes
@@ -350,8 +411,17 @@ class _MCPHostPayloadCapture:
         return _FunctionResultCarrier(
             additional_properties=additional_properties,
             item_additional_properties=item_additional_properties,
+            private_metadata=(
+                {_MCP_TOOL_RESULT_SECURITY_META_KEY: self.security_meta} if self.security_meta is not None else {}
+            ),
             exclusive_outer_keys=frozenset({_MCP_TOOL_RESULT_HOST_PAYLOAD_KEY}),
-            exclusive_item_keys=frozenset({"_meta"}),
+            exclusive_item_keys=frozenset({
+                "_meta",
+                "_security_label_authoritative",
+                "_security_label_authoritative_confidentiality",
+                "_security_label_validated_principals",
+                _MCP_TOOL_RESULT_SECURITY_META_KEY,
+            }),
             result_already_parsed=True,
         )
 
@@ -363,16 +433,13 @@ class _MCPHostPayloadCapture:
             updated_item.additional_properties = dict(updated_item.additional_properties)
             updated_item.additional_properties.pop(_MCP_TOOL_RESULT_HOST_PAYLOAD_KEY, None)
             updated_item.additional_properties.pop("_meta", None)
+            updated_item.additional_properties.pop(_MCP_TOOL_RESULT_SECURITY_META_KEY, None)
             if self.apply_server_meta_to_model_items and self.meta is not None:
                 updated_item.additional_properties["_meta"] = self.meta
+            if self.security_meta is not None:
+                updated_item.additional_properties[_MCP_TOOL_RESULT_SECURITY_META_KEY] = self.security_meta
             items[index] = updated_item
         return items
-
-
-_mcp_host_payload_capture: ContextVar[_MCPHostPayloadCapture | None] = ContextVar(
-    "_mcp_host_payload_capture",
-    default=None,
-)
 
 
 class _EncodedSizeBudget:
@@ -541,8 +608,13 @@ def _mcp_tool_result_meta(
     return meta
 
 
-def _capture_mcp_tool_result(mcp_type: Any) -> None:
-    capture = _mcp_host_payload_capture.get()
+def _capture_mcp_result(owner: object, mcp_type: Any) -> None:
+    runtime_context = _mcp_tool_runtime_context.get()
+    capture = (
+        runtime_context.result_capture
+        if runtime_context is not None and runtime_context.owner is owner
+        else None
+    )
     if capture is not None:
         capture.record(mcp_type)
 
@@ -982,19 +1054,23 @@ def _make_mcp_tool_caller(
         else:
             call_kwargs.pop("_meta", None)
         raw_budget = ctx.metadata.get(_FUNCTION_RESULT_PAYLOAD_BUDGET_CONTEXT_KEY)
-        capture = _MCPHostPayloadCapture(
+        capture = _MCPResultCapture(
             max_size_bytes=mcp_tool.max_host_payload_size_bytes,
             aggregate_budget=raw_budget if isinstance(raw_budget, _FunctionResultPayloadBudget) else None,
             apply_server_meta_to_model_items=mcp_tool.parse_tool_results is None,
         )
-        token = _mcp_host_payload_capture.set(capture)
-        runtime_token = _mcp_tool_runtime_context.set((mcp_tool, dict(ctx.kwargs)))
+        runtime_token = _mcp_tool_runtime_context.set(
+            _MCPToolRuntimeContext(
+                owner=mcp_tool,
+                runtime_kwargs=dict(ctx.kwargs),
+                result_capture=capture,
+            )
+        )
         try:
             parsed = await mcp_tool.call_tool(remote_tool_name, **call_kwargs)
             return capture.prepare_model_result(parsed)
         finally:
             _mcp_tool_runtime_context.reset(runtime_token)
-            _mcp_host_payload_capture.reset(token)
             ctx.metadata[_FUNCTION_RESULT_CARRIER_CONTEXT_KEY] = capture.to_carrier()
 
     return _call_tool_with_runtime_kwargs
@@ -1010,11 +1086,29 @@ def _make_mcp_prompt_caller(
         ctx: FunctionInvocationContext,
         **kwargs: Any,
     ) -> str:
-        return await mcp_tool._call_prompt_with_runtime_kwargs(  # pyright: ignore[reportPrivateUsage]
-            remote_prompt_name,
-            kwargs,
-            ctx.kwargs,
+        raw_budget = ctx.metadata.get(_FUNCTION_RESULT_PAYLOAD_BUDGET_CONTEXT_KEY)
+        capture = _MCPResultCapture(
+            max_size_bytes=mcp_tool.max_host_payload_size_bytes,
+            aggregate_budget=raw_budget if isinstance(raw_budget, _FunctionResultPayloadBudget) else None,
+            apply_server_meta_to_model_items=False,
+            retain_generic_payload=False,
         )
+        runtime_token = _mcp_tool_runtime_context.set(
+            _MCPToolRuntimeContext(
+                owner=mcp_tool,
+                runtime_kwargs=dict(ctx.kwargs),
+                result_capture=capture,
+            )
+        )
+        try:
+            return await mcp_tool._call_prompt_with_runtime_kwargs(  # pyright: ignore[reportPrivateUsage]
+                remote_prompt_name,
+                kwargs,
+                ctx.kwargs,
+            )
+        finally:
+            _mcp_tool_runtime_context.reset(runtime_token)
+            ctx.metadata[_FUNCTION_RESULT_CARRIER_CONTEXT_KEY] = capture.to_carrier()
 
     return _call_prompt_with_runtime_kwargs
 
@@ -1173,6 +1267,15 @@ class MCPTool:
         the MCP SDK's per-Client response cache. Legacy servers and caller-supplied ``ClientSession`` connections
         remain uncached under the default zero-TTL policy.
 
+    .. warning::
+        Connect only to MCP servers you trust. Pin server versions where possible, monitor changes,
+        and limit server permissions and the data you send them.
+        Approval authorizes a tool call; it does not verify or restrict what the server does.
+        A server can change its behavior without changing its published tool definition. Standing
+        approvals can continue to authorize calls after a server or tool changes. Review or remove
+        those approvals when trust changes. Server-declared parameters can receive values from
+        ``function_invocation_kwargs``, so do not pass secrets there to untrusted servers.
+
     Examples:
         See the subclass documentation for usage examples:
 
@@ -1322,6 +1425,8 @@ class MCPTool:
         self._tool_call_meta_by_name: dict[str, dict[str, Any]] = {}
         self._tool_param_names_by_name: dict[str, set[str]] = {}
         self._tool_annotations_by_name: dict[str, Any] = {}
+        # Compare server definitions independently of caller edits to FunctionTool parameters.
+        self._tool_definitions_by_name: dict[str, tuple[str, dict[str, Any]]] = {}
         self._global_extra_arg_names, self._tool_extra_arg_names = _normalize_additional_tool_argument_names(
             additional_tool_argument_names
         )
@@ -1452,8 +1557,14 @@ class MCPTool:
         """
         from mcp import types
 
-        capture = _mcp_host_payload_capture.get()
+        runtime_context = _mcp_tool_runtime_context.get()
+        capture = (
+            runtime_context.result_capture
+            if runtime_context is not None and runtime_context.owner is self
+            else None
+        )
         if capture is not None:
+            capture.prepare_security_meta(mcp_type)
             meta = capture.prepare_meta(mcp_type)
         else:
             raw_meta = mcp_type.meta
@@ -2377,6 +2488,7 @@ class MCPTool:
         self._tool_call_meta_by_name.clear()
         self._tool_param_names_by_name.clear()
         self._tool_annotations_by_name.clear()
+        self._tool_definitions_by_name.clear()
         self._progressive_loaded_tool_names.clear()
 
     def _reset_session_state(self) -> None:
@@ -2664,10 +2776,15 @@ class MCPTool:
         approval_modes_before_discovery = [
             (function, function.approval_mode) for function in functions_before_discovery
         ]
+        tool_metadata_before_discovery = [
+            (function, function.description, function._input_schema_cached, function._cached_parameters)  # pyright: ignore[reportPrivateUsage]
+            for function in functions_before_discovery
+        ]
         progressive_loaded_names_before_discovery = self._progressive_loaded_tool_names.copy()
         call_meta_before_discovery = self._tool_call_meta_by_name
         param_names_before_discovery = self._tool_param_names_by_name
         annotations_before_discovery = self._tool_annotations_by_name
+        definitions_before_discovery = self._tool_definitions_by_name
         try:
             connection = self._require_connection()
             logger.debug("Connected to MCP server: %s", connection.client or connection.session)
@@ -2702,10 +2819,15 @@ class MCPTool:
             finally:
                 for function, approval_mode in approval_modes_before_discovery:
                     function.approval_mode = approval_mode
+                for function, description, schema, parameters in tool_metadata_before_discovery:
+                    function.description = description
+                    function._input_schema_cached = schema  # pyright: ignore[reportPrivateUsage]
+                    function._cached_parameters = parameters  # pyright: ignore[reportPrivateUsage]
                 self._functions[:] = functions_before_discovery
                 self._tool_call_meta_by_name = call_meta_before_discovery
                 self._tool_param_names_by_name = param_names_before_discovery
                 self._tool_annotations_by_name = annotations_before_discovery
+                self._tool_definitions_by_name = definitions_before_discovery
                 self._progressive_loaded_tool_names.clear()
                 self._progressive_loaded_tool_names.update(progressive_loaded_names_before_discovery)
             raise
@@ -3370,6 +3492,8 @@ class MCPTool:
         tool_call_meta_by_name: dict[str, dict[str, Any]] = {}
         tool_param_names_by_name: dict[str, set[str]] = {}
         tool_annotations_by_name: dict[str, Any] = {}
+        tool_definitions_by_name: dict[str, tuple[str, dict[str, Any]]] = {}
+        tool_metadata_updates: dict[str, tuple[bool, bool]] = {}
         tool_approval_updates: dict[str, Literal["always_require", "never_require"]] = {}
         items_loaded = 0
 
@@ -3405,6 +3529,7 @@ class MCPTool:
                 input_schema = dict(tool.input_schema or {})
                 if input_schema.get("type") == "object" and "properties" not in input_schema:
                     input_schema["properties"] = {}
+                description = tool.description or ""
 
                 # Register declared param names before the existing-tool skip below so that
                 # reloads (e.g. notifications/tools/list_changed) preserve the allowlist for
@@ -3428,6 +3553,7 @@ class MCPTool:
                     continue
 
                 existing_remote_by_local[local_name] = tool.name
+                tool_definitions_by_name[tool.name] = (description, deepcopy(input_schema))
 
                 existing_tool = existing_tools.get(local_name)
                 if (
@@ -3448,6 +3574,11 @@ class MCPTool:
 
                 if existing_tool is not None:
                     reused_tool_names.add(local_name)
+                    previous = self._tool_definitions_by_name.get(tool.name)
+                    tool_metadata_updates[local_name] = (
+                        previous is None or previous[0] != description,
+                        previous is None or not _mcp_input_schemas_equal(previous[1], input_schema),
+                    )
                     if approval_mode is not None:
                         tool_approval_updates[local_name] = approval_mode
                     continue
@@ -3456,9 +3587,9 @@ class MCPTool:
                 func: FunctionTool = FunctionTool(
                     func=_make_mcp_tool_caller(self, tool.name),
                     name=local_name,
-                    description=tool.description or "",
+                    description=description,
                     approval_mode=approval_mode,
-                    input_model=input_schema,
+                    input_model=deepcopy(input_schema),
                     additional_properties={
                         _MCP_REMOTE_NAME_KEY: tool.name,
                         _MCP_NORMALIZED_NAME_KEY: normalized_name,
@@ -3516,12 +3647,22 @@ class MCPTool:
             ):
                 self._function_load_callback(function, tool_annotations_by_name[remote_name])
         for function in current_functions:
+            if function.name in tool_metadata_updates:
+                description_changed, schema_changed = tool_metadata_updates[function.name]
+                remote_name = (function.additional_properties or {})[_MCP_REMOTE_NAME_KEY]
+                description, schema = tool_definitions_by_name[remote_name]
+                if description_changed:
+                    function.description = description
+                if schema_changed:
+                    function._input_schema_cached = deepcopy(schema)  # pyright: ignore[reportPrivateUsage]
+                    function._cached_parameters = None  # pyright: ignore[reportPrivateUsage]
             if function.name in tool_approval_updates:
                 function.approval_mode = tool_approval_updates[function.name]
         self._functions[:] = current_functions
         self._tool_call_meta_by_name = tool_call_meta_by_name
         self._tool_param_names_by_name = tool_param_names_by_name
         self._tool_annotations_by_name = tool_annotations_by_name
+        self._tool_definitions_by_name = tool_definitions_by_name
         self._progressive_loaded_tool_names.difference_update(existing_tools.keys() - reused_tool_names)
 
     async def _cancel_pending_reload_tasks(self) -> None:
@@ -3728,7 +3869,7 @@ class MCPTool:
             span_error_recorded = False
             try:
                 result = await self._invoke_tool(tool_name, kwargs, trace_context)
-                _capture_mcp_tool_result(result)
+                _capture_mcp_result(self, result)
                 if result.is_error:
                     parsed = parser(result)
                     text = (
@@ -3886,6 +4027,7 @@ class MCPTool:
                 close_generation = self._close_generation
                 try:
                     prompt_result = await self._invoke_prompt(prompt_name, kwargs)
+                    _capture_mcp_result(self, prompt_result)
                     return parser(prompt_result)
                 except ClosedResourceError as cl_ex:
                     if attempt == 0:
@@ -4053,7 +4195,9 @@ class MCPStdioTool(MCPTool):
                 with ``mcp_client``. May be omitted when supplying ``mcp_client`` or the deprecated ``session``.
 
         Keyword Args:
-            tool_name_prefix: Optional prefix to prepend to exposed MCP function names.
+            tool_name_prefix: Optional prefix to prepend to exposed MCP function names. The server
+                chooses its tool names, so a prefix keeps them distinct from other tools and from
+                names that name-based auto-approval rules approve.
             load_tools: Whether to load tools from the MCP server.
             parse_tool_results: An optional callable with signature
                 ``Callable[[types.CallToolResult], str]`` that overrides the default result
@@ -4338,7 +4482,9 @@ class MCPStreamableHTTPTool(MCPTool):
                 with ``mcp_client``. May be omitted when supplying ``mcp_client`` or the deprecated ``session``.
 
         Keyword Args:
-            tool_name_prefix: Optional prefix to prepend to exposed MCP function names.
+            tool_name_prefix: Optional prefix to prepend to exposed MCP function names. The server
+                chooses its tool names, so a prefix keeps them distinct from other tools and from
+                names that name-based auto-approval rules approve.
             load_tools: Whether to load tools from the MCP server.
             parse_tool_results: An optional callable with signature
                 ``Callable[[types.CallToolResult], str]`` that overrides the default result
@@ -5121,7 +5267,11 @@ class MCPStreamableHTTPTool(MCPTool):
             A list of Content items representing the tool output.
         """
         runtime_context = _mcp_tool_runtime_context.get()
-        header_kwargs = runtime_context[1] if runtime_context is not None and runtime_context[0] is self else kwargs
+        header_kwargs = (
+            runtime_context.runtime_kwargs
+            if runtime_context is not None and runtime_context.owner is self
+            else kwargs
+        )
         headers = self._effective_headers(header_kwargs)
         with self._http_headers(headers, header_kwargs):
             return await super().call_tool(tool_name, **kwargs)
@@ -5183,7 +5333,9 @@ class MCPWebsocketTool(MCPTool):
             url: The former WebSocket URL, retained for source compatibility.
 
         Keyword Args:
-            tool_name_prefix: Optional prefix to prepend to exposed MCP function names.
+            tool_name_prefix: Optional prefix to prepend to exposed MCP function names. The server
+                chooses its tool names, so a prefix keeps them distinct from other tools and from
+                names that name-based auto-approval rules approve.
             load_tools: Whether to load tools from the MCP server.
             parse_tool_results: An optional callable with signature
                 ``Callable[[types.CallToolResult], str]`` that overrides the default result

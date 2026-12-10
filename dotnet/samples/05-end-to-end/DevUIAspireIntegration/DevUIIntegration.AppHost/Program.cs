@@ -2,7 +2,7 @@
 
 var builder = DistributedApplication.CreateBuilder(args);
 
-var foundry = builder.AddAzureAIFoundry("foundry");
+var foundry = builder.AddFoundry("foundry");
 
 // Comment the following lines to create a new Foundry instance instead of connecting to an existing one. If creating a new instance, the DevUI resource will wait for the Foundry to be ready before starting, ensuring the DevUI frontend is available as soon as the app starts.
 var existingFoundryName = builder.AddParameter("existingFoundryName")
@@ -12,12 +12,12 @@ var existingFoundryResourceGroup = builder.AddParameter("existingFoundryResource
 foundry.AsExisting(existingFoundryName, existingFoundryResourceGroup);
 
 // Add the writer agent service
-var writerAgent = builder.AddProject<Projects.WriterAgent>("writer-agent", launchProfileName: "https")
+var writerAgent = builder.AddDotnetProject("writer-agent", "../WriterAgent/WriterAgent.csproj", options => options.LaunchProfileName = "https")
     .WithHttpHealthCheck("/health", endpointName: "https")
     .WithReference(foundry).WaitFor(foundry);
 
 // Add the editor agent service
-var editorAgent = builder.AddProject<Projects.EditorAgent>("editor-agent")
+var editorAgent = builder.AddDotnetProject("editor-agent", "../EditorAgent/EditorAgent.csproj")
     .WithHttpHealthCheck("/health")
     .WithReference(foundry).WaitFor(foundry);
 
