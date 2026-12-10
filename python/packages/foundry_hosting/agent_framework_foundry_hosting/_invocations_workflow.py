@@ -4,11 +4,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import sys
 import uuid
-import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from contextvars import Token
@@ -45,6 +43,7 @@ from ._invocations_shared import (
     log_invocation_failure,
     log_preparation_failure,
     preparation_failure,
+    session_locked_response,
 )
 from ._shared import (
     DEFAULT_MAX_STORED_OUTPUT_BYTES,
@@ -59,7 +58,9 @@ from ._shared import (
     WorkflowSource,
     WorkflowTurn,
     _FactoryFailure,  # pyright: ignore[reportPrivateUsage]
+    _RunningTurns,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
+    _TurnSlot,  # pyright: ignore[reportPrivateUsage]
     invocations_shutdown_kwargs,
     parse_workflow_turn,
     validate_max_stored_output_bytes,
@@ -172,9 +173,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         self._checkpoint_store_provider = (
             CheckpointStoreProvider() if checkpoint_store_provider is None else checkpoint_store_provider
         )
-        self._session_locks: weakref.WeakValueDictionary[str | tuple[str, str], asyncio.Lock] = (
-            weakref.WeakValueDictionary()
-        )
+        self._running_turns = _RunningTurns()
         self._shutdown_chain = _ShutdownChain(sdk_handler=self._sdk_shutdown_handler, on_shutdown=on_shutdown)
         super().shutdown_handler(self._shutdown_chain.run)
         self.invoke_handler(self._handle_invoke)
@@ -212,12 +211,16 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             log_preparation_failure(logger, exc, status)
             return invocation_error_response(message, status, code)
 
+        slot = self._running_turns.start(partition_key)
+        if slot is None:
+            return session_locked_response()
+
         scope = hosted_scope or FoundryRequestScope.from_context(self.config, context)
         if turn.stream:
 
             async def stream_response() -> AsyncGenerator[str]:
                 token: Token[FoundryAgentRequestContext] | None = set_request_context(context)
-                events = self._run_workflow(request, turn, scope, context, partition_key)
+                events = self._run_workflow(request, turn, scope, context, slot)
                 try:
                     async for frame in events:
                         wire_frame = _sse(frame["type"], frame)
@@ -242,17 +245,22 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                         with CancelScope(shield=True):
                             await events.aclose()
                     finally:
+                        slot.release()
                         reset_request_context(token)
 
-            return _WorkflowStreamingResponse(stream_response(), keep_alive=self.config.sse_keepalive_interval > 0)
+            return _WorkflowStreamingResponse(
+                stream_response(), keep_alive=self.config.sse_keepalive_interval > 0, on_close=slot.release
+            )
 
         try:
-            frames = [frame async for frame in self._run_workflow(request, turn, scope, context, partition_key)]
+            frames = [frame async for frame in self._run_workflow(request, turn, scope, context, slot)]
             return JSONResponse({"output": frames})
         except Exception as exc:
             log_invocation_failure(logger, "Invocations workflow request failed")
             message, status, code = _workflow_failure(exc)
             return invocation_error_response(message, status, code)
+        finally:
+            slot.release()
 
     async def _run_workflow(
         self,
@@ -260,7 +268,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         turn: WorkflowTurn[Any],
         scope: FoundryRequestScope,
         context: FoundryAgentRequestContext,
-        partition_key: str | tuple[str, str],
+        slot: _TurnSlot,
     ) -> AsyncGenerator[dict[str, Any]]:
         # ``stored`` is the replay copy of the turn. ``held`` are the frames from the first pending request
         # on, which wait for the commit. Past the limit, ``stored`` is dropped; ``held`` cannot be.
@@ -268,8 +276,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         held = _WorkflowFrameBuffer(self._max_stored_output_bytes)
         held_frames: list[dict[str, Any]] = []
         defer = False
-        lock = self._session_locks.setdefault(partition_key, asyncio.Lock())
-        async with lock:
+        async with slot:
             try:
                 workflow = await self._workflow_resolver.resolve(request)
             except InvalidHostedRequest:
@@ -352,6 +359,6 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                             raise RuntimeError(
                                 "Workflow invocation failed and its interrupted state could not be persisted."
                             ) from exc
-        # Pending reply authority is durable, and a reply need not wait on this stream's lock.
+        # Pending reply authority is durable, and the session is free: a reply can arrive at once.
         for frame in held_frames:
             yield frame

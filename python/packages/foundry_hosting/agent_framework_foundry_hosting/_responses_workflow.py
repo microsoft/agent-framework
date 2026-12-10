@@ -52,6 +52,9 @@ from ._responses_shared import (
     _PENDING_CONTAINER_FILE_CITATIONS_KEY,  # pyright: ignore[reportPrivateUsage]
     _PENDING_URL_CITATIONS_KEY,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
+    _busy_conversation_rejection,  # pyright: ignore[reportPrivateUsage]
+    _conversation_locked_events,  # pyright: ignore[reportPrivateUsage]
+    _conversation_turn_key,  # pyright: ignore[reportPrivateUsage]
     _convert_message_content,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
     _is_refusal_text_content,  # pyright: ignore[reportPrivateUsage]
@@ -84,6 +87,7 @@ from ._shared import (
     _InvalidContinuationError,  # pyright: ignore[reportPrivateUsage]
     _InvalidTurnError,  # pyright: ignore[reportPrivateUsage]
     _ParserContractError,  # pyright: ignore[reportPrivateUsage]
+    _RunningTurns,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     _WorkflowContinuationError,  # pyright: ignore[reportPrivateUsage]
     _WorkflowScopeError,  # pyright: ignore[reportPrivateUsage]
@@ -663,6 +667,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         self._reclaim_superseded_state = reclaim_superseded_state
         self._max_stored_output_bytes = max_stored_output_bytes
         self._allowed_oauth_consent_origins = allowed_origins
+        self._running_turns = _RunningTurns()
         self._bind_streaming_route(
             prefix=prefix,
             keep_alive=(sse_keep_alive_interval_seconds or self.config.sse_keepalive_interval) > 0,
@@ -682,7 +687,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         return fn
 
     def _bind_streaming_route(self, *, prefix: str, keep_alive: bool) -> None:
-        """Adapt only the native POST route's public StreamingResponse cleanup lifetime."""
+        """Adapt the native POST route: reject a busy named conversation, and own the stream's cleanup lifetime."""
         path = f"/{prefix.strip('/')}/responses" if prefix.strip("/") else "/responses"
         for index, route in enumerate(self.router.routes):
             if not isinstance(route, Route) or route.path != path or "POST" not in (route.methods or ()):
@@ -692,6 +697,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             async def native_endpoint(
                 request: Request, handler: Callable[[Request], Awaitable[Response]] = endpoint
             ) -> Response:
+                # A response that the host fails later is still created and stored by the SDK.
+                rejection = await _busy_conversation_rejection(request, self._running_turns)
+                if rejection is not None:
+                    return rejection
                 response = await handler(request)
                 if isinstance(response, StreamingResponse):
                     return _NativeWorkflowStreamingResponse(response, keep_alive=keep_alive)
@@ -713,19 +722,37 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         context: ResponseContext,
         cancellation_signal: asyncio.Event,
     ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
-        """Keep factory, resources, and native generator cleanup in one persistent task."""
-        lifetime = _NATIVE_STREAM_LIFETIME.get()
-        inner = self._run_workflow(request, context, cancellation_signal)
-        if lifetime is None or request.get("background") is True:
-            async with aclosing(inner):
-                async for event in inner:
-                    yield event
-            return
-        events = _SignalledIterator(inner)
-        lifetime.events = events
-        async with aclosing(events):
-            async for event in events:
+        """Keep factory, resources, and native generator cleanup in one persistent task.
+
+        A named conversation runs one turn at a time in this process.
+        """
+        key = _conversation_turn_key(get_request_context().user_id, context.conversation_id)
+        slot = self._running_turns.start(key) if key is not None else None
+        # A recovered response is the turn that was running, so it is never rejected here.
+        if key is not None and slot is None and not context.is_recovery:
+            # Two requests passed the route check at the same instant, and this one lost.
+            stream = ResponseEventStream(
+                response_id=context.response_id, request=_request_without_reserved_metadata(request)
+            )
+            for event in _conversation_locked_events(stream):
                 yield event
+            return
+        try:
+            lifetime = _NATIVE_STREAM_LIFETIME.get()
+            inner = self._run_workflow(request, context, cancellation_signal)
+            if lifetime is None or request.get("background") is True:
+                async with aclosing(inner):
+                    async for event in inner:
+                        yield event
+                return
+            events = _SignalledIterator(inner)
+            lifetime.events = events
+            async with aclosing(events):
+                async for event in events:
+                    yield event
+        finally:
+            if slot is not None:
+                slot.release()
 
     async def _run_workflow(
         self,

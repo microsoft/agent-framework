@@ -12,6 +12,7 @@ patching, matching the style used in ``test_toolbox.py``.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import threading
 import uuid
@@ -1181,9 +1182,21 @@ class TestParsedRequests:
         assert len(provider.contexts) == 1
 
 
-class TestSerializedSessions:
+_SESSION_LOCKED = {
+    "error": {
+        "message": "Another request is currently operating on this session. Please retry in a few seconds.",
+        "code": "conversation_locked",
+        "status": 400,
+    }
+}
+
+
+class TestBusySessions:
+    @pytest.mark.parametrize("second_stream", [False, True])
     @pytest.mark.parametrize("stream", [False, True])
-    async def test_same_host_serializes_overlapping_turns(self, stream: bool) -> None:
+    async def test_second_request_for_a_busy_session_is_rejected_at_once(
+        self, stream: bool, second_stream: bool
+    ) -> None:
         first_started = asyncio.Event()
         release_first = asyncio.Event()
         started: list[int] = []
@@ -1222,33 +1235,74 @@ class TestSerializedSessions:
 
         server = InvocationsHostServer(CountingAgent(), agent_session_store_provider=_SessionStoreProvider(store))
 
-        async def invoke() -> str:
-            with _request_context(session_id="serialized"):
-                response = await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
+        async def invoke(*, session_id: str = "busy", stream: bool = stream) -> Response:
+            with _request_context(session_id=session_id):
+                return await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
                     _make_request({"messages": "next", "stream": stream})
                 )
-                return await _success_text(response)
 
-        tasks = [asyncio.create_task(invoke())]
+        async def run_first() -> str:
+            return await _success_text(await invoke())
+
+        first = asyncio.create_task(run_first())
         try:
             await asyncio.wait_for(first_started.wait(), timeout=5)
-            tasks.append(asyncio.create_task(invoke()))
-            await asyncio.sleep(0)
+
+            # The second request does not wait and does not run the agent. It is JSON, also for a stream request.
+            rejected = await asyncio.wait_for(invoke(stream=second_stream), timeout=5)
+            assert rejected.status_code == 400
+            assert not isinstance(rejected, StreamingResponse)
+            assert json.loads(bytes(rejected.body)) == _SESSION_LOCKED
             assert started == [1]
+
             release_first.set()
-            assert await asyncio.wait_for(asyncio.gather(*tasks), timeout=5) == ["1", "2"]
+            assert await asyncio.wait_for(first, timeout=5) == "1"
+            # The session is free again: the rejected request can be sent again and sees the first turn's state.
+            assert await _success_text(await invoke()) == "2"
             assert started == [1, 2]
-            saved = await store.get("serialized")
+            saved = await store.get("busy")
             assert saved is not None
             assert saved.state == {"turn": 2}
         finally:
             release_first.set()
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            if not first.done():
+                first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
 
-    async def test_disconnect_holds_session_lock_until_partial_save_finishes(self) -> None:
+    async def test_sessions_do_not_block_each_other(self) -> None:
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        class WaitingAgent(_FakeAgent):
+            def run(self, messages: Any = None, *, session: AgentSession | None = None, **kwargs: Any) -> Any:
+                async def run_once() -> AgentResponse:
+                    if messages == "wait":
+                        started.set()
+                        await release.wait()
+                    return AgentResponse(messages=[Message("assistant", "ok")])
+
+                return run_once()
+
+        server = InvocationsHostServer(
+            WaitingAgent(), agent_session_store_provider=_SessionStoreProvider(SessionStore())
+        )
+
+        async def invoke(session_id: str, message: str) -> Response:
+            with _request_context(session_id=session_id):
+                return await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
+                    _make_request({"messages": message})
+                )
+
+        waiting = asyncio.create_task(invoke("session-a", "wait"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            other = await asyncio.wait_for(invoke("session-b", "go"), timeout=5)
+            assert await _success_text(other) == "ok"
+        finally:
+            release.set()
+            await asyncio.wait_for(waiting, timeout=5)
+
+    async def test_session_stays_busy_until_a_disconnected_stream_saved_its_partial_state(self) -> None:
         save_started = asyncio.Event()
         release_save = asyncio.Event()
 
@@ -1271,14 +1325,13 @@ class TestSerializedSessions:
         agent = _make_agent(response_text="ok", stream_texts=["partial"], update_session=increment)
         server = InvocationsHostServer(agent, agent_session_store_provider=_SessionStoreProvider(store))
 
-        async def invoke_next() -> str:
-            with _request_context(session_id="disconnect-serialized"):
-                response = await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
+        async def invoke_next() -> Response:
+            with _request_context(session_id="disconnected"):
+                return await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
                     _make_request({"messages": "next"})
                 )
-                return await _success_text(response)
 
-        with _request_context(session_id="disconnect-serialized"):
+        with _request_context(session_id="disconnected"):
             response = await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
                 _make_request({"messages": "first", "stream": True})
             )
@@ -1286,23 +1339,42 @@ class TestSerializedSessions:
         iterator = cast(Any, response.body_iterator)
         assert _parse_sse_events(await anext(iterator)) == [("delta", {"text": "partial"})]
         closing = asyncio.create_task(iterator.aclose())
-        next_turn: asyncio.Task[str] | None = None
         try:
             await asyncio.wait_for(save_started.wait(), timeout=5)
-            next_turn = asyncio.create_task(invoke_next())
-            await asyncio.sleep(0)
+            # The interrupted turn still writes its state, so a new turn would read the state before it.
+            rejected = await asyncio.wait_for(invoke_next(), timeout=5)
+            assert rejected.status_code == 400
+            assert json.loads(bytes(rejected.body)) == _SESSION_LOCKED
             assert len(agent.calls) == 1
             release_save.set()
             await asyncio.wait_for(closing, timeout=5)
-            assert await asyncio.wait_for(next_turn, timeout=5) == "ok"
+            assert await _success_text(await invoke_next()) == "ok"
             assert agent.calls[-1]["session"].state == {"turn": 2}
         finally:
             release_save.set()
             if not closing.done():
                 closing.cancel()
-            if next_turn is not None and not next_turn.done():
-                next_turn.cancel()
-            await asyncio.gather(closing, *(task for task in (next_turn,) if task is not None), return_exceptions=True)
+            await asyncio.gather(closing, return_exceptions=True)
+
+    async def test_stream_that_is_never_sent_frees_its_session(self) -> None:
+        agent = _make_agent(response_text="ok", stream_texts=["ok"])
+        server = InvocationsHostServer(agent, agent_session_store_provider=_SessionStoreProvider(SessionStore()))
+
+        async def invoke(*, stream: bool) -> Response:
+            with _request_context(session_id="abandoned"):
+                return await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
+                    _make_request({"messages": "hello", "stream": stream})
+                )
+
+        abandoned = await invoke(stream=True)
+        assert isinstance(abandoned, StreamingResponse)
+        assert (await invoke(stream=False)).status_code == 400
+        # The server dropped the response before it sent a byte, so no generator code ever runs for it.
+        del abandoned
+        gc.collect()
+
+        assert await _success_text(await invoke(stream=False)) == "ok"
+        assert agent.calls and len(agent.calls) == 1
 
     async def test_http_route_restores_session_across_hosts_and_factory_agents(self) -> None:
         store = SessionStore()

@@ -9,7 +9,8 @@ import json
 import logging
 import math
 import sys
-from collections.abc import AsyncGenerator, Mapping, Sequence
+import weakref
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime
 from typing import Any, cast
@@ -120,6 +121,7 @@ class _PreparationError(RuntimeError):
 
 
 INVALID_JSON_MESSAGE = "The request body is not valid JSON."
+SESSION_LOCKED_MESSAGE = "Another request is currently operating on this session. Please retry in a few seconds."
 PREPARATION_FAILED_MESSAGE = "Failed to prepare invocation request."
 
 
@@ -441,6 +443,15 @@ def invocation_error_response(message: str, status: int, code: str) -> JSONRespo
     return JSONResponse({"error": invocation_error(message, status, code)}, status_code=status)
 
 
+def session_locked_response() -> JSONResponse:
+    """Reject a request for a session that has a turn running in this process.
+
+    The status and the code are the ones of the OpenAI service for a busy conversation, which the Responses
+    hosts also return. The request did not run, so the caller can send it again.
+    """
+    return invocation_error_response(SESSION_LOCKED_MESSAGE, 400, "conversation_locked")
+
+
 def invocation_error_event(message: str, status: int, code: str) -> str:
     """Build the SSE ``error`` event for a failure after the stream started."""
     return _sse("error", invocation_error(message, status, code))
@@ -537,13 +548,18 @@ def _workflow_failure(  # pyright: ignore[reportUnusedFunction]
 
 
 class _InvocationStreamingResponse(StreamingResponse):
-    def __init__(self, content: AsyncGenerator[str]) -> None:
+    def __init__(self, content: AsyncGenerator[str], *, on_close: Callable[[], None] | None = None) -> None:
         super().__init__(
             content,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
         )
         self._content = content
+        self._on_close = on_close
+        if on_close is not None:
+            # A generator that never starts runs no ``finally``, and a response that is never sent runs no
+            # ``__call__``. The session must not stay busy in either case.
+            weakref.finalize(self, on_close)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
@@ -555,13 +571,19 @@ class _InvocationStreamingResponse(StreamingResponse):
                 if close is not None:
                     await close()
             finally:
-                if self.body_iterator is not self._content:
-                    await self._content.aclose()
+                try:
+                    if self.body_iterator is not self._content:
+                        await self._content.aclose()
+                finally:
+                    if self._on_close is not None:
+                        self._on_close()
 
 
 class _WorkflowStreamingResponse(_InvocationStreamingResponse):  # pyright: ignore[reportUnusedClass]
-    def __init__(self, content: AsyncGenerator[str], *, keep_alive: bool) -> None:
-        super().__init__(content)
+    def __init__(
+        self, content: AsyncGenerator[str], *, keep_alive: bool, on_close: Callable[[], None] | None = None
+    ) -> None:
+        super().__init__(content, on_close=on_close)
         self._keep_alive = keep_alive
 
     async def stream_response(self, send: Send) -> None:

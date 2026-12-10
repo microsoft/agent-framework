@@ -12,7 +12,6 @@ import logging
 import secrets
 from collections.abc import (
     AsyncGenerator,
-    AsyncIterable,
     Awaitable,
     Callable,
     Generator,
@@ -92,7 +91,10 @@ from ._responses_shared import (
     _PUBLIC_STREAM_FAILURE_MESSAGE,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _await_before_signal,  # pyright: ignore[reportPrivateUsage]
+    _busy_conversation_rejection,  # pyright: ignore[reportPrivateUsage]
     _check_input_file_size,  # pyright: ignore[reportPrivateUsage]
+    _conversation_locked_events,  # pyright: ignore[reportPrivateUsage]
+    _conversation_turn_key,  # pyright: ignore[reportPrivateUsage]
     _ConversationLockedFailure,  # pyright: ignore[reportPrivateUsage]
     _create_response_event_stream,  # pyright: ignore[reportPrivateUsage]
     _encode_native_approval_id,  # pyright: ignore[reportPrivateUsage]
@@ -122,6 +124,7 @@ from ._shared import (
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
     _ParserContractError,  # pyright: ignore[reportPrivateUsage]
+    _RunningTurns,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     apply_extra_fields_policy,
     is_agent,
@@ -1151,6 +1154,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         self._background_source: Literal["host_managed", "inference_service"] = background_source
         self._parse_input = parse_input
         self._extra_fields: ExtraFieldsPolicy = extra_fields
+        self._running_turns = _RunningTurns()
         self._bind_request_preflight(prefix=prefix)
         self._host_options = options
         self._uses_agent_server_history = (
@@ -1187,7 +1191,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         """Validate the create request on its own route, before the SDK creates, stores, or streams a response.
 
         A turn the host fails later is still stored by the SDK and returned as history, so input the
-        host does not accept must be an HTTP 400 here.
+        host does not accept must be an HTTP 400 here. The same holds for a request on a named
+        conversation that has a turn running in this process.
         """
         path = f"/{prefix.strip('/')}/responses" if prefix.strip("/") else "/responses"
         for index, route in enumerate(self.router.routes):
@@ -1198,7 +1203,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             async def checked_endpoint(
                 request: Request, handler: Callable[[Request], Awaitable[Response]] = endpoint
             ) -> Response:
-                rejection = await self._preflight_request(request)
+                rejection = await self._preflight_request(request) or await _busy_conversation_rejection(
+                    request, self._running_turns
+                )
                 return rejection if rejection is not None else await handler(request)
 
             self.router.routes[index] = Route(
@@ -1367,7 +1374,35 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         request: CreateResponse,
         context: ResponseContext,
         cancellation_signal: asyncio.Event,
-    ) -> AsyncIterable[ResponseStreamEvent | ResponseCheckpointEvent]:
+    ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
+        """Handle the creation of a response; a named conversation runs one turn at a time in this process."""
+        # With steering, the SDK starts a newer turn on a conversation on purpose while it cancels the older one.
+        steering = self._host_options.steerable_conversations
+        key = None if steering else _conversation_turn_key(get_request_context().user_id, context.conversation_id)
+        slot = self._running_turns.start(key) if key is not None else None
+        # A recovered response is the turn that was running, so it is never rejected here.
+        if key is not None and slot is None and not context.is_recovery:
+            # Two requests passed the route check at the same instant, and this one lost.
+            for event in _conversation_locked_events(_create_response_event_stream(context, request)):
+                yield event
+            return
+        turn = self._handle_turn(request, context, cancellation_signal)
+        try:
+            async for event in turn:
+                yield event
+        finally:
+            try:
+                await turn.aclose()
+            finally:
+                if slot is not None:
+                    slot.release()
+
+    async def _handle_turn(
+        self,
+        request: CreateResponse,
+        context: ResponseContext,
+        cancellation_signal: asyncio.Event,
+    ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
         """Handle the creation of a response."""
         response_event_stream = _create_response_event_stream(context, request)
         if context.is_steered_turn:

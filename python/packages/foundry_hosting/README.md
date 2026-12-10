@@ -785,8 +785,9 @@ An Invocations host reports an HTTP status and one error object.
 | `parse_input` or a factory raises another exception or returns the wrong type, or the host's setup does not permit the turn. | `server_error` | 500 `request_preparation_failed` |
 | The turn has a type or an option that the host cannot run: a type mismatch, a type that is not checkpoint-allowlisted, an option that overrides a host control, `store=false` where the turn needs storage. | `invalid_prompt` with the reason | 400 `invalid_workflow_turn` with the reason |
 | The turn does not fit the stored state: new input while replies are pending, an incomplete, duplicate or unknown reply batch, a continuation from another user or sandbox, a fork that the history source does not allow. | `invalid_prompt` with the reason | 409 `invalid_workflow_turn` with the reason |
+| A turn already runs in this process for the session or the named conversation. | HTTP 400 `conversation_locked` before a response exists | 400 `conversation_locked` |
 | Another request advanced the session, the conversation or the workflow first. | `conversation_locked` | 409 `session_conflict` (agent) or `workflow_conflict` (workflow) |
-| The workflow lineage is blocked after a failed or interrupted turn. | `invalid_prompt` | 409 `workflow_blocked` |
+| The workflow lineage is blocked after a failed or interrupted turn, or a service-backed conversation still carries the claim of an earlier turn. | `invalid_prompt` | 409 `workflow_blocked` |
 | The workflow output cannot be sent, for example because it is not JSON-serializable. | `server_error` | 500 `invalid_workflow_output` |
 | The agent, the workflow or storage fails. | `server_error` | 500 `invocation_failed` (agent) or `workflow_invocation_failed` (workflow) |
 
@@ -813,6 +814,30 @@ the host reports 400 `invalid_request` with fixed text, because the caller sent 
 On the Responses workflow host, `invalid_prompt` and `conversation_locked` tell the caller that the stored state
 is unchanged. The host reports them only after it has released the turn's claim. If that write fails, the code is
 `server_error`.
+
+### One turn at a time
+
+Each host runs one turn at a time for a session or a named conversation in one process. A second request does
+not wait: the host rejects it at once with HTTP 400 `conversation_locked`, and the request can be sent again.
+This is what the OpenAI service does for a busy conversation. A request that waited would run on state that it
+read before the first turn ended.
+
+| Host | What is busy | Result for the second request |
+| --- | --- | --- |
+| Both Invocations hosts | The session (the trusted user and the sandbox session). | HTTP 400 `{"error": {"message": ..., "code": "conversation_locked", "status": 400}}`, for a JSON and for a streaming request. |
+| Both Responses hosts | The named `conversation` of the trusted user. A request with only `previous_response_id`, or without a continuation, is not checked: on the agent host two requests from one response are a legal fork, and the workflow host checks them when it claims the workflow. | HTTP 400 with the body of the OpenAI service, before a response is created or stored: `{"error": {"message": "Another process is currently operating on this conversation. Please retry in a few seconds.", "type": "invalid_request_error", "param": "conversation", "code": "conversation_locked"}}`. |
+
+The session or conversation is busy from the start of the turn until its state is saved, also when the caller
+disconnects. A background response keeps its conversation busy until it ends, and a background turn that hangs
+keeps it busy until it is cancelled. An Invocations stream frees its session before it sends `done`, `error`
+or held `request_info` frames, so a caller can answer at once. On the Responses hosts two requests that arrive
+at the same instant can both pass the check; the second then fails with `conversation_locked` in
+`response.failed`, before its agent or workflow runs. A recovered background response is never rejected.
+
+The check covers one process. Requests that reach different processes are decided by the stores' conditional
+writes, as before: the loser gets `conversation_locked` (Responses) or HTTP 409 (Invocations). With
+`history_source="host_managed"` that check is at commit, so across processes the losing turn has already run
+its agent and tools. Neither check gives exactly-once execution of tools.
 
 ## Security model
 
@@ -948,11 +973,13 @@ those sessions, pass `AgentSessionStoreProvider(store_name="invocation_sessions"
 Each stored agent turn saves a snapshot under its **own** outer `response.id`. For a named `conversation`, a
 separate mutable conversation-head key is also updated. Loaded MAF sessions use PR1's ETag condition for that key:
 a competing turn that advanced the head causes a visible conflict rather than a stale overwrite. In
-`"host_managed"` mode this check happens at commit, so the losing concurrent turn has already run its agent and
-tools; the host does not serialize same-conversation requests. A superseded
+`"host_managed"` mode this check happens at commit, so a losing turn in another process has already run its agent
+and tools. In one process the host rejects a second request on a busy named conversation before it runs; see
+[One turn at a time](#one-turn-at-a-time). A superseded
 steered turn saves its response snapshot but skips the head update. In `"inference_service"` or `"agent_managed"` history mode, a
 stored named-conversation turn first claims that head with a conditional write *before* calling the inner agent.
-Another request that read the old head loses the CAS; one that reads the claim fails before touching the provider.
+Another request that read the old head loses the CAS; one that reads the claim fails with `invalid_prompt` before
+touching the provider.
 The claim is cleared when the winning turn successfully commits the new head. If a dispatched turn fails or is
 cancelled, the claim remains: the provider may already have changed its thread, so start a new conversation
 instead of retrying this one blindly. A recovered provider-background turn must still own the same claim.
@@ -1184,9 +1211,10 @@ Every failure carries one error object, `{"message", "code", "status"}`: in a JS
 as the data of an SSE `error` event once the stream started. Client validation errors are HTTP 400
 `invalid_request`. Provider errors are logged and replaced by fixed text with HTTP 500 `invocation_failed`; a
 cross-process ETag conflict is HTTP 409 `session_conflict`. [Request failures](#request-failures) lists every
-class. A stream may emit deltas before an error. The host serializes
-same-session requests in one process, but a CAS conflict can still follow external tool effects in separate
-processes; it does not guarantee exactly-once execution. See the
+class. A stream may emit deltas before an error. The host runs one turn at a time for a session in one
+process and rejects a second request with HTTP 400 `conversation_locked`; see
+[One turn at a time](#one-turn-at-a-time). A CAS conflict can still follow external tool effects in separate
+processes; the host does not guarantee exactly-once execution. See the
 [Invocations agent/parser example](../../samples/04-hosting/foundry-hosted-agents/invocations/basic/).
 
 ## Native Invocations workflows

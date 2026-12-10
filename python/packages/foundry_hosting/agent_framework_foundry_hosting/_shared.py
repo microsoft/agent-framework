@@ -19,6 +19,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Collection,
+    Hashable,
     Iterable,
     Iterator,
     Mapping,
@@ -380,6 +381,54 @@ class InvalidHostedRequest(ValueError):
 
     The message is returned to the caller. Do not include secrets or internal details.
     """
+
+
+class _TurnSlot:
+    """One running turn in ``_RunningTurns``. Leaving the context, or ``release``, frees its key.
+
+    ``release`` is safe to call more than once, and from a finalizer.
+    """
+
+    def __init__(self, keys: set[Hashable], key: Hashable) -> None:
+        self._keys = keys
+        self._key = key
+        self._released = False
+
+    def release(self) -> None:
+        if not self._released:
+            self._released = True
+            self._keys.discard(self._key)
+
+    async def __aenter__(self) -> _TurnSlot:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        self.release()
+
+
+class _RunningTurns:  # pyright: ignore[reportUnusedClass]
+    """The sessions or conversations that have a turn running in this process.
+
+    A host rejects a second request for a busy key at once, as the OpenAI service does for a busy
+    conversation. It does not make the request wait: a waiting turn would run on state that it read before
+    the first turn ended. The registry covers one process. The stores' conditional writes cover the others.
+    """
+
+    def __init__(self) -> None:
+        self._keys: set[Hashable] = set()
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+    def is_busy(self, key: Hashable) -> bool:
+        return key in self._keys
+
+    def start(self, key: Hashable) -> _TurnSlot | None:
+        """Mark ``key`` busy and return its slot, or ``None`` when a turn already runs for it."""
+        if key in self._keys:
+            return None
+        self._keys.add(key)
+        return _TurnSlot(self._keys, key)
 
 
 class _InvalidTurnError(InvalidHostedRequest):

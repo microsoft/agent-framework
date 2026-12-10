@@ -4,11 +4,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import sys
-import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from contextvars import Token
@@ -42,6 +40,7 @@ from ._invocations_shared import (
     log_invocation_failure,
     log_preparation_failure,
     preparation_failure,
+    session_locked_response,
 )
 from ._request_fields import INVOCATIONS_ALLOWED_REQUEST_FIELDS
 from ._shared import (
@@ -54,6 +53,7 @@ from ._shared import (
     StoreProvider,
     _FactoryFailure,  # pyright: ignore[reportPrivateUsage]
     _ParserContractError,  # pyright: ignore[reportPrivateUsage]
+    _RunningTurns,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     apply_extra_fields_policy,
     invocations_shutdown_kwargs,
@@ -283,9 +283,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
         self._owned_agent_session_store_provider = (
             self._agent_session_store_provider if agent_session_store_provider is None else None
         )
-        self._session_locks: weakref.WeakValueDictionary[str | tuple[str, str], asyncio.Lock] = (
-            weakref.WeakValueDictionary()
-        )
+        self._running_turns = _RunningTurns()
         self._shutdown_chain = _ShutdownChain(
             sdk_handler=self._sdk_shutdown_handler,
             on_shutdown=on_shutdown,
@@ -457,13 +455,17 @@ class InvocationsHostServer(InvocationAgentServerHost):
             log_preparation_failure(logger, exc, status)
             return invocation_error_response(message, status, code)
 
+        slot = self._running_turns.start(partition_key)
+        if slot is None:
+            return session_locked_response()
+
         if turn.stream:
 
             async def stream_response() -> AsyncGenerator[str]:
                 token: Token[FoundryAgentRequestContext] | None = set_request_context(context)
                 try:
-                    lock = self._session_locks.setdefault(partition_key, asyncio.Lock())
-                    async with lock, self._request_agent(request) as agent:
+                    # The session is free again before ``done`` or ``error`` reaches the caller.
+                    async with slot, self._request_agent(request) as agent:
                         run_kwargs = self._agent_kwargs(options)
                         async with self._request_session(partition_key, context, hosted_scope=hosted_scope) as session:
                             stream = agent.run(turn.messages, session=session, stream=True, **run_kwargs)
@@ -581,14 +583,14 @@ class InvocationsHostServer(InvocationAgentServerHost):
                         token = None
                     yield invocation_error_event(message, status, code)
                 finally:
+                    slot.release()
                     if token is not None:
                         reset_request_context(token)
 
-            return _InvocationStreamingResponse(stream_response())
+            return _InvocationStreamingResponse(stream_response(), on_close=slot.release)
 
         try:
-            lock = self._session_locks.setdefault(partition_key, asyncio.Lock())
-            async with lock, self._request_agent(request) as agent:
+            async with slot, self._request_agent(request) as agent:
                 run_kwargs = self._agent_kwargs(options)
                 async with self._request_session(partition_key, context, hosted_scope=hosted_scope) as session:
                     response = await agent.run(turn.messages, session=session, **run_kwargs)

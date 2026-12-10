@@ -426,6 +426,17 @@ service-managed response, a consent or approval continuation with `store=false`)
 request is now `conversation_locked` instead of `server_error` or `invalid_prompt`. The package README has the
 [complete table](README.md#request-failures).
 
+### A busy session or conversation rejects the second request
+
+Earlier versions of the new API made a second Invocations request for one session wait, without a time limit,
+until the first turn ended. The Responses agent host ran both turns of a named conversation and failed the loser
+when it saved. All four hosts now reject the second request at once with HTTP 400 `conversation_locked`, the
+result of the OpenAI service for a busy conversation. The request did not run, so send it again after a short
+wait. Client libraries do not usually retry an HTTP 400 on their own, so add that retry to clients that send
+requests for one session or conversation in parallel. Requests for different sessions or conversations are not
+affected.
+The package README describes [the check](README.md#one-turn-at-a-time).
+
 The pre-RC **default** already used JSON/framed SSE; only opted-in legacy clients need that output-format
 migration. Native workflow clients keep their separate JSON `{"output": [...]}` and `output`/`request_info` SSE
 contract, followed by `done` with the sandbox ID. Do not parse workflow output as agent `delta` events.

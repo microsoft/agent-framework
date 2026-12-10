@@ -4873,9 +4873,11 @@ class TestAgentSessionPersistence:
                 conversation_id=conversation_id,
                 mode_flags=MagicMock(),
             )
+            # Each request arrives at another replica: one process rejects the overlap before it reads the store.
+            replica = _make_server(agent, history_source="inference_service")
             return [
                 event
-                async for event in server._handle_response(
+                async for event in replica._handle_response(
                     CreateResponse(input="hello", store=True), context, asyncio.Event()
                 )
             ]
@@ -4896,6 +4898,8 @@ class TestAgentSessionPersistence:
 
                 blocked = await collect("blocked-while-provider-running")
                 assert "in-flight turn" in _failure_message(blocked)
+                # The stored claim cannot tell a running turn from a failed one, so the caller must decide.
+                assert blocked[-1]["response"]["error"]["code"] == "invalid_prompt"
                 assert calls == [1]
 
                 release_provider.set()
@@ -4979,7 +4983,9 @@ class TestAgentSessionPersistence:
             request = CreateResponse(
                 input="hello", store=True, previous_response_id=None if conversation else parent_id
             )
-            return [event async for event in server._handle_response(request, context, asyncio.Event())]
+            # Each request arrives at another replica: one process rejects an overlap on a named conversation.
+            replica = _make_server(agent, history_source=history_source)
+            return [event async for event in replica._handle_response(request, context, asyncio.Event())]
 
         with (
             patch.object(FoundryAgentSessionStore, "get", new=concurrent_get),
@@ -5028,6 +5034,7 @@ class TestAgentSessionPersistence:
 
         assert _failure_message(failed) == "An internal server error occurred."
         assert "in-flight turn" in _failure_message(blocked)
+        assert blocked[-1]["response"]["error"]["code"] == "invalid_prompt"
         agent.run.assert_called_once()
         head = await store.get(conversation_id)
         assert head is not None and head.state["_foundry_conversation_claim"] == "failed-dispatch"
@@ -5082,6 +5089,7 @@ class TestAgentSessionPersistence:
                 )
                 retry = await collect(retry_context, asyncio.Event())
                 assert "in-flight turn" in _failure_message(retry)
+                assert retry[-1]["response"]["error"]["code"] == "invalid_prompt"
                 agent.run.assert_called_once()
             finally:
                 pending.cancel()

@@ -158,8 +158,9 @@ AgentServer SDK uses for its own errors, and as the data of an SSE `error` event
 | `parse_input` or factory raises another exception or returns the wrong type; setup does not permit the turn | `server_error` | 500 `request_preparation_failed` |
 | Turn has a wrong type or option | `invalid_prompt`, reason | 400 `invalid_workflow_turn`, reason |
 | Turn does not fit the stored state | `invalid_prompt`, reason | 409 `invalid_workflow_turn`, reason |
+| A turn already runs in this process for the session or named conversation | HTTP 400 `conversation_locked` | 400 `conversation_locked` |
 | Another request advanced the state first | `conversation_locked` | 409 `session_conflict` or `workflow_conflict` |
-| Workflow lineage is blocked | `invalid_prompt` | 409 `workflow_blocked` |
+| Workflow lineage is blocked; a service-backed conversation carries an earlier turn's claim | `invalid_prompt` | 409 `workflow_blocked` |
 | Output cannot be sent | `server_error` | 500 `invalid_workflow_output` |
 | Agent, workflow or storage fails | `server_error` | 500 `invocation_failed` or `workflow_invocation_failed` |
 
@@ -173,6 +174,19 @@ so the host reports the caller's malformed body as 400 `invalid_request` with fi
 
 On the Responses workflow host, `invalid_prompt` and `conversation_locked` state that the stored workflow is
 unchanged. Report them only after the turn's claim is released; when that write fails, report `server_error`.
+
+Run one turn at a time for a session or a named conversation in one process, and reject a second request at
+once with HTTP 400 `conversation_locked`. Do not make it wait. The AgentServer Responses SDK reads the
+conversation history before it calls the host, so a turn that waited would run on history from before the
+first turn ended. A wait also needs a limit, and a background turn can hold a conversation for a long time.
+Rejecting is what the OpenAI service does, so its clients see a result that they know, and it needs no
+setting. The key on
+the Invocations hosts is the session. The key on the Responses hosts is the trusted user and the named
+conversation: two requests from one `previous_response_id` are a legal fork on the agent host, and the workflow
+host decides them at its claim. The Responses hosts check on the create route, before the SDK creates a
+response; a request that passes the check at the same instant as another fails in the handler, before its agent
+or workflow runs. A recovered response is never rejected, because it is the turn that was running. The check
+covers one process only. The stores' conditional writes stay the authority across processes.
 
 ### Trust boundaries
 

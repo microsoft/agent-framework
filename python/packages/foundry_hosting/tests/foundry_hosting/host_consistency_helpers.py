@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, TypeVar
@@ -36,7 +38,7 @@ from agent_framework import (
     response_handler,
 )
 from azure.ai.agentserver.responses import InMemoryResponseProvider
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 
 from agent_framework_foundry_hosting import (
     AgentSessionStoreProvider,
@@ -197,6 +199,93 @@ class ContextChatClient(
             return ChatResponse(messages=[Message("assistant", contents=contents)])
 
         return ResponseStream(updates(), finalizer=ChatResponse.from_updates) if stream else complete()
+
+
+FAILING_TEXT = "fail"
+
+
+class GatedChatClient(ContextChatClient):
+    """Chat client that records the last user text of each call and holds the call for ``held_text`` at a gate.
+
+    A call for ``FAILING_TEXT`` raises.
+    """
+
+    def __init__(self, runs: list[str], started: asyncio.Event, gate: asyncio.Event, *, held_text: str) -> None:
+        super().__init__([])
+        self.runs = runs
+        self.started = started
+        self.gate = gate
+        self.held_text = held_text
+
+    def _inner_get_response(
+        self,
+        *,
+        messages: Sequence[Message],
+        stream: bool,
+        options: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+        text = messages[-1].text
+        contents = [Content.from_text(f"answer to {text}")]
+
+        async def hold() -> None:
+            self.runs.append(text)
+            if text == FAILING_TEXT:
+                raise RuntimeError("turn failed")
+            if text == self.held_text:
+                self.started.set()
+                await self.gate.wait()
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            await hold()
+            yield ChatResponseUpdate(role="assistant", contents=contents)
+
+        async def complete() -> ChatResponse:
+            await hold()
+            return ChatResponse(messages=[Message("assistant", contents=contents)])
+
+        return ResponseStream(updates(), finalizer=ChatResponse.from_updates) if stream else complete()
+
+
+class GatedExecutor(Executor):
+    """Record each message and hold the turn for ``held_text`` at a gate. A turn for ``FAILING_TEXT`` raises."""
+
+    def __init__(self, runs: list[str], started: asyncio.Event, gate: asyncio.Event, *, held_text: str) -> None:
+        super().__init__("gated")
+        self.runs = runs
+        self.started = started
+        self.gate = gate
+        self.held_text = held_text
+
+    @handler
+    async def run(self, message: str, ctx: WorkflowContext[None, str]) -> None:
+        self.runs.append(message)
+        if message == FAILING_TEXT:
+            raise RuntimeError("turn failed")
+        if message == self.held_text:
+            self.started.set()
+            await self.gate.wait()
+        await ctx.yield_output(f"answer to {message}")
+
+
+def gated_host(
+    host_type: type[Any], gate: asyncio.Event, *, held_text: str = "first", **settings: Any
+) -> tuple[Any, asyncio.Event, list[str]]:
+    """Build a host whose turn for ``held_text`` waits at ``gate``.
+
+    Returns the host, an event that is set when the held turn runs, and the texts of the turns that ran.
+    """
+    runs: list[str] = []
+    started = asyncio.Event()
+    if is_workflow_host(host_type):
+
+        def create(request: Any) -> Workflow:
+            executor = GatedExecutor(runs, started, gate, held_text=held_text)
+            return WorkflowBuilder(name="gated", start_executor=executor).build()
+
+        return build_host(host_type, source=create, **settings), started, runs
+    agent = Agent(client=GatedChatClient(runs, started, gate, held_text=held_text), name="agent")
+    return build_host(host_type, source=agent, **settings), started, runs
 
 
 def build_agent_workflow(events: list[str], *, fail_enter: bool = False, name: str = "agent-entry") -> Workflow:
@@ -430,6 +519,52 @@ async def post_turn(
                 content=content,
             )
         return await client.post(path, params={"agent_session_id": session}, headers=headers, json=body)
+
+
+async def post_and_disconnect(
+    host: Any, text: str, started: asyncio.Event, *, session: str = "session", user: str = "user", **fields: Any
+) -> None:
+    """Send one streaming turn through the host's ASGI application, and disconnect once ``started`` is set."""
+    responses = is_responses_host(type(host))
+    if responses:
+        payload: dict[str, Any] = {"input": text, "stream": True, "agent_session_id": session, **fields}
+    elif is_workflow_host(type(host)):
+        payload = {"text": text, "stream": True, **fields}
+    else:
+        payload = {"messages": text, "stream": True, **fields}
+    body = json.dumps(payload).encode()
+    received = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal received
+        if not received:
+            received = True
+            return {"type": "http.request", "body": body}
+        await started.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        return None
+
+    scope = {
+        "type": "http",
+        # Before ASGI 2.4 the server reports a disconnect through ``receive``.
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "method": "POST",
+        "scheme": "http",
+        "path": "/responses" if responses else "/invocations",
+        "root_path": "",
+        "query_string": f"agent_session_id={session}".encode(),
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"x-agent-user-id", user.encode()),
+            (b"x-agent-foundry-call-id", b"call-disconnect"),
+        ],
+        "server": ("test", 80),
+        "client": ("test", 1234),
+    }
+    with suppress(ClientDisconnect):
+        await host(scope, receive, send)
 
 
 async def failed_turn(host: Any, text: str = "hello", **kwargs: Any) -> HostFailure:

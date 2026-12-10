@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import gc
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Generator, Mapping, Sequence
@@ -647,7 +646,7 @@ class TestNativeWorkflowTurns:
             if stream:
                 assert response.media_type == "text/event-stream"
                 assert events[-1] == {"event": "done", "session_id": "session"}
-            assert len(server._session_locks) == 0
+            assert len(server._running_turns) == 0
 
         assert [call_id for _, call_id in calls] == ["call-1", "call-2", "call-3"]
         assert [call_id for _, _, call_id in created] == ["call-1", "call-2", "call-3"]
@@ -1100,8 +1099,11 @@ class TestNativeWorkflowConcurrency:
         assert record is not None and record.status == "blocked" and record.owner == owner
         assert head is not None and head.blocked
 
+    @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("same_host", [False, True])
-    async def test_same_session_serializes_locally_or_fails_claim_cas_before_dispatch(self, same_host: bool) -> None:
+    async def test_second_request_for_a_busy_session_is_rejected_before_dispatch(
+        self, same_host: bool, stream: bool
+    ) -> None:
         entered = asyncio.Event()
         release = asyncio.Event()
         runs: list[str] = []
@@ -1124,23 +1126,26 @@ class TestNativeWorkflowConcurrency:
         try:
             await asyncio.wait_for(entered.wait(), timeout=5)
             second = asyncio.create_task(
-                _invoke(server if same_host else _host(factory), {"ticket_id": "second"}, call_id="call-second")
+                _invoke(
+                    server if same_host else _host(factory),
+                    {"ticket_id": "second", "stream": stream},
+                    call_id="call-second",
+                )
             )
-            if same_host:
-                await asyncio.sleep(0.05)
-                assert runs == ["first"]
-                assert not second.done()
-            else:
-                second_response, events = await asyncio.wait_for(second, timeout=5)
-                assert second_response.status_code == 409
-                assert [item["event"] for item in events] == ["error"]
-                assert runs == ["first"]
+            second_response, events = await asyncio.wait_for(second, timeout=5)
+            # The host that runs the first turn rejects the second request at once, before a stream starts.
+            # Another host finds the first turn's claim in the store.
+            expected = ("conversation_locked", 400) if same_host else ("workflow_conflict", 409)
+            assert [(item["event"], item["code"], item["status"]) for item in events] == [("error", *expected)]
+            assert second_response.status_code == (200 if stream and not same_host else expected[1])
+            assert runs == ["first"]
             release.set()
             assert (await asyncio.wait_for(first, timeout=5))[0].status_code == 200
-            if same_host:
-                assert (await asyncio.wait_for(second, timeout=5))[0].status_code == 200
-                assert runs == ["first", "second"]
-            assert len(server._session_locks) == 0
+            assert len(server._running_turns) == 0
+            # The session is free again: the request that was rejected can be sent again.
+            retry_response, _ = await _invoke(server, {"ticket_id": "second", "stream": stream}, call_id="call-retry")
+            assert retry_response.status_code == 200
+            assert runs == ["first", "second"]
         finally:
             release.set()
             for task in (first, second):
@@ -1861,10 +1866,8 @@ class TestNativeWorkflowStreamingLifecycle:
         if executor_kind != "typed":
             assert client_resources == [("enter", "trusted-call"), ("exit", "trusted-call")]
         assert not any(b"event: done" in message.get("body", b"") for message in messages)
-        assert all(not lock.locked() for lock in server._session_locks.values())
-        # Cancelled-task tracebacks can retain released locks until their reference cycles are collected.
-        gc.collect()
-        assert len(server._session_locks) == 0
+        # The disconnected stream freed its session.
+        assert len(server._running_turns) == 0
         assert "different Context" not in caplog.text
 
     async def test_json_and_sse_use_the_real_invocations_asgi_route(self) -> None:

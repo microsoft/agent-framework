@@ -103,10 +103,13 @@ from azure.ai.agentserver.responses.streaming._builders import (
     RefusalContentBuilder,
     TextContentBuilder,
 )
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
 from ._shared import (
     _SESSION_CONFLICT_MESSAGE,  # pyright: ignore[reportPrivateUsage]
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
+    _RunningTurns,  # pyright: ignore[reportPrivateUsage]
     is_agent_session_conflict,
 )
 from ._toolbox import _is_allowed_oauth_consent_link  # pyright: ignore[reportPrivateUsage]
@@ -163,6 +166,69 @@ _CONVERSATION_LOCKED_CODE = "conversation_locked"
 
 class _ConversationLockedFailure(_PublicResponseFailure):
     """Mark a turn that lost to another request on the same conversation or session."""
+
+
+# The text of the OpenAI service for a second request on a busy conversation.
+_CONVERSATION_LOCKED_MESSAGE = (
+    "Another process is currently operating on this conversation. Please retry in a few seconds."
+)
+_USER_ID_HEADER = "x-agent-user-id"
+
+
+def _conversation_turn_key(user_id: str | None, conversation_id: str | None) -> tuple[str, str] | None:
+    """Key of the named conversation that a request continues, for the registry of running turns.
+
+    A request that names no conversation has no key and is never rejected as busy: two requests with one
+    ``previous_response_id`` are a legal fork on the agent host, and the workflow host checks them at its claim.
+    """
+    return (user_id or "", conversation_id) if conversation_id else None
+
+
+async def _busy_conversation_rejection(  # pyright: ignore[reportUnusedFunction]
+    request: Request, running_turns: _RunningTurns
+) -> Response | None:
+    """Return the HTTP 400 of the OpenAI service when the request's named conversation has a turn running here.
+
+    The check runs on the create route, before the AgentServer SDK creates, stores or streams a response.
+    A request that cannot be read is left to the SDK's own validation.
+    """
+    try:
+        # Starlette caches the body on the request, so the SDK parses the same bytes afterwards.
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    # Same rule as the SDK: a plain ID, or an object with an ``id``.
+    conversation = cast(dict[str, Any], payload).get("conversation")
+    if isinstance(conversation, dict):
+        conversation = cast(dict[str, Any], conversation).get("id")
+    key = _conversation_turn_key(request.headers.get(_USER_ID_HEADER), str(conversation) if conversation else None)
+    if key is None or not running_turns.is_busy(key):
+        return None
+    return JSONResponse(
+        {
+            "error": {
+                "message": _CONVERSATION_LOCKED_MESSAGE,
+                "type": "invalid_request_error",
+                "param": "conversation",
+                "code": _CONVERSATION_LOCKED_CODE,
+            }
+        },
+        status_code=400,
+        headers={"x-platform-error-source": "user"},
+    )
+
+
+def _conversation_locked_events(  # pyright: ignore[reportUnusedFunction]
+    stream: ResponseEventStream,
+) -> list[ResponseStreamEvent]:
+    """The events of a response that lost the race for a named conversation after the route check passed."""
+    return [
+        stream.emit_created(),
+        stream.emit_in_progress(),
+        stream.emit_failed(code=_CONVERSATION_LOCKED_CODE, message=_CONVERSATION_LOCKED_MESSAGE),
+    ]
 
 
 async def _set_agent_session(  # pyright: ignore[reportUnusedFunction]
@@ -450,7 +516,9 @@ def _openai_value(content: Content, key: str, *legacy_keys: str, default: Any = 
 
 def _reject_busy_conversation(session: AgentSession) -> None:  # pyright: ignore[reportUnusedFunction]
     if session.state.get(_HOSTED_CONVERSATION_CLAIM_KEY) is not None:
-        raise _PublicResponseFailure(
+        # The stored claim cannot tell a running turn from one that failed after dispatch, so a retry
+        # may never succeed. The caller must decide, as for a blocked workflow lineage.
+        raise _InvalidPromptFailure(
             RuntimeError(
                 "A service-backed conversation already has an in-flight turn. Wait for it to finish; "
                 "if it failed or was cancelled after dispatch, start a new conversation rather than "
@@ -659,6 +727,7 @@ class _SignalledIterator(Generic[_T]):
         self._queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
         # The background task that drives the wrapped iterator.
         self._driver: asyncio.Task[None] | None = None
+        self._closed = False
 
     @property
     def signalled(self) -> bool:
@@ -701,6 +770,9 @@ class _SignalledIterator(Generic[_T]):
                     await close()
 
     async def __anext__(self) -> _T:
+        if self._closed and self._queue.empty():
+            # ``aclose`` stopped the driver, so no further item can arrive.
+            raise StopAsyncIteration
         if self._driver is None:
             self._driver = asyncio.ensure_future(self._drive())
 
@@ -739,12 +811,19 @@ class _SignalledIterator(Generic[_T]):
 
         Safe to call unconditionally: a no-op if the driver was never started, and cancelling an
         already-finished task (normal exhaustion or a prior signalled stop) is also a no-op.
+
+        Another task can close the iterator while a consumer waits for the next item, for example when a
+        streaming caller disconnects. A cancelled driver produces nothing more, so iteration ends: the waiting
+        consumer is woken, and a later ``__anext__`` stops at once instead of waiting forever.
         """
+        self._closed = True
         if self._driver is None:
             return
         self._driver.cancel()
         with suppress(BaseException):
             await self._driver
+        if self._queue.empty():
+            self._queue.put_nowait(_STOP_SENTINEL)
 
 
 # ``internal_metadata`` key carrying a truncating finish reason across resilient checkpoints, so a
