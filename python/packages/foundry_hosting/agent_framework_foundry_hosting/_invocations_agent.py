@@ -35,13 +35,6 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from typing_extensions import Sentinel
 
-from ._approvals import (
-    _ApprovalOutputError,  # pyright: ignore[reportPrivateUsage]
-    bind_approval_replies,
-    issue_approval_requests,
-    prune_approval_aliases,
-    unanswered_approval_requests,
-)
 from ._feature_usage import FeatureIndex
 from ._invocations_shared import (
     INVALID_JSON_MESSAGE,
@@ -71,6 +64,7 @@ from ._shared import (
     InvalidHostedRequest,
     ParsedHostedAgentRequest,
     StoreProvider,
+    _ApprovalOutputError,  # pyright: ignore[reportPrivateUsage]
     _FactoryFailure,  # pyright: ignore[reportPrivateUsage]
     _InvalidContinuationError,  # pyright: ignore[reportPrivateUsage]
     _InvalidTurnError,  # pyright: ignore[reportPrivateUsage]
@@ -78,10 +72,14 @@ from ._shared import (
     _RunningTurns,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     apply_extra_fields_policy,
+    bind_approval_replies,
     invocations_shutdown_kwargs,
     is_agent,
+    issue_approval_requests,
     parse_agent_turn,
+    prune_approval_aliases,
     resolve_agent,
+    unanswered_approval_requests,
     validate_agent_source,
     validate_extra_fields_policy,
     validate_sse_keep_alive_interval,
