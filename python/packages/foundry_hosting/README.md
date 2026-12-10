@@ -97,6 +97,25 @@ of the regular-agent adapter, which currently resumes only saved provider contin
 Follow the AgentServer SDK's task-subsystem and persistent-store requirements. Neither outer workflow background execution nor
 recovery permission enables provider background on constituent agents.
 
+### What runs again on recovery
+
+With `background_recovery=True` the AgentServer SDK calls the host again for a stored background response that
+was running when the process stopped. The two Responses hosts keep different state, so they repeat different
+steps. The Invocations hosts have no background mode and no recovery.
+
+| On recovery | `ResponsesHostServer` | `ResponsesWorkflowHostServer` |
+| --- | --- | --- |
+| What can recover | A provider-background turn with a saved continuation token (`history_source` and `background_source` both `"inference_service"`). | A turn with a saved checkpoint and its paired output. |
+| Factory | Called again. `request.is_recovery` is `True`. | Called again. `request.is_recovery` is `True`. |
+| `parse_input` | Called again, with `request.is_recovery` set to `True`. The host stores no copy of the parsed turn. | Not called. The checkpoint holds the turn. |
+| Input | The parser's `messages` are not sent again; the provider job already holds the input. | Not read. The workflow continues from the checkpoint, and the replies of the turn are already consumed. |
+| Options | The parser's `options` are applied again to each poll. | `client_kwargs` and `function_invocation_kwargs` are restored from the checkpoint. |
+| Work that can repeat | A tool call, when the host stopped before the next token was saved. | The executors after the last saved checkpoint. |
+
+Write an agent parser so that a second call is safe: return the same options for the same request, and use
+`request.is_recovery` to skip work that must happen once, such as counting a request. Do not put such work in
+a workflow parser and expect it for a recovered run; put it in the factory, which runs both times.
+
 Host `default_model`, `create_span_hook`, `additional_server_version`, and `steerable_conversations`
 are not first-class parameters. Framework-generated AgentServer SDK options leave model defaults, span callbacks, and
 custom version stamping unset, and keep steering disabled. Framework observability is unchanged.
@@ -691,7 +710,7 @@ rules; [Request failures](#request-failures) has the complete table. Native work
 model options or client kwargs that override hosting, agent, or
 transport controls, and skip `parse_input` when recovering a background response, because the checkpoint already
 holds that turn's input; the workflow factory still runs and receives `is_recovery=True`. The agent host calls
-`parse_input` on recovery too. See the
+`parse_input` on recovery too; [What runs again on recovery](#what-runs-again-on-recovery) compares the two. See the
 [agent history and options samples](../../samples/04-hosting/foundry-hosted-agents/responses/basic/) and
 [input parsing samples](../../samples/04-hosting/foundry-hosted-agents/responses/input_parsing/).
 
@@ -1343,6 +1362,16 @@ in that fresh agent's defaults. Unsafe/custom agents, mismatched overrides and
 unexpected downstream continuation are rejected before successful output or
 commit. The host never forwards duplicate `options=` through client kwargs, and
 caller JSON cannot assert factory ownership.
+
+The Responses protocol defines continuation: a request names a `previous_response_id`
+or a `conversation`, and `store=false` asks for a turn without stored state.
+`ResponsesWorkflowHostServer` therefore keeps one workflow lineage for each response
+chain or conversation, and honors `store=false`. The Invocations protocol defines no
+continuation: the host receives a sandbox session ID and nothing else. This host
+therefore keeps exactly one lineage for each trusted user and sandbox session, and it
+stores every turn. An application that needs several independent workflow instances
+for one user uses one sandbox session for each, or keeps them apart in its own
+workflow state. A turn without stored state is not available on this host.
 
 The workflow uses one fixed Invocations lineage inside the trusted user and
 platform sandbox scope. Later turns restore the **exact** committed checkpoint,

@@ -258,6 +258,11 @@ Invocations host stores adjacent text-only updates of one message as one frame. 
 continue. Fail the turn only when the frames that must wait for the commit pass the limit, because the host
 cannot hold an unbounded amount in memory.
 
+The Invocations protocol defines no continuation and no `store` flag, so the Invocations workflow host keeps
+one lineage for each trusted user and sandbox session and stores every turn. The Responses workflow host
+follows its protocol: one lineage for each response chain or conversation, and no stored state for
+`store=false`. This difference follows from the protocols and is documented, not removed.
+
 ### Background execution and recovery
 
 Treat outer background execution, inner inference-service background execution, and recovery permission
@@ -268,6 +273,15 @@ Reject hidden provider background under an outer foreground request.
 Outer workflow background must not enable background on constituent agents. Native inner provider
 background is unsupported. Do not introduce a per-agent workflow-host background switch.
 Recovery permission neither selects an execution mode nor guarantees exactly-once external side effects.
+
+Recovery repeats different steps on the two Responses hosts, and that difference stays. The workflow host
+restores the turn and its kwargs from the checkpoint and does not call `parse_input`: the replies of the turn
+are no longer pending in that checkpoint, so a second parse could not decode them. The agent host stores no
+parsed turn. It calls `parse_input` again, ignores the messages because the provider job holds the input, and
+applies the options to each poll. Storing the parsed turn on the agent host would make the two hosts equal,
+but it adds a stored copy of caller input and options to every background turn for a path that only
+provider-background turns can take. Document the difference instead, and tell the parser through
+`request.is_recovery`. Both factories run again on recovery.
 
 ### Supported host settings
 

@@ -3917,6 +3917,71 @@ class TestAgentSessionPersistence:
         assert saved.state["_foundry_provider_background"]["completed"] is True
         assert "private-provider-token" not in str(events)
 
+    async def test_provider_recovery_calls_the_parser_again_and_uses_only_its_options(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = SessionStore()
+        parsed: list[bool] = []
+        calls: list[tuple[Any, dict[str, Any]]] = []
+
+        def parse(request: ResponsesRequest) -> ParsedHostedAgentRequest[Any]:
+            parsed.append(request.is_recovery)
+            return ParsedHostedAgentRequest(
+                messages=[Message("user", ["long job"])], options={"temperature": 0.3, "background": True}
+            )
+
+        async def run(
+            messages: Any = None, *, session: AgentSession, options: Mapping[str, Any], **kwargs: Any
+        ) -> AgentResponse:
+            del session, kwargs
+            calls.append((messages, dict(options)))
+            if "continuation_token" not in options:
+                return AgentResponse(messages=[], continuation_token=OpenAIContinuationToken(response_id="token"))
+            return AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("resumed")])])
+
+        def server() -> ResponsesHostServer:
+            agent = Agent(client=_ServiceStorageRecordingClient())
+            monkeypatch.setattr(agent, "run", MagicMock(side_effect=run))
+            return _make_server(
+                agent,
+                session_store=store,
+                history_source="inference_service",
+                background_source="inference_service",
+                background_recovery=True,
+                parse_input=parse,
+                response_store=FileResponseStore(storage_dir=tmp_path),
+            )
+
+        request = CreateResponse(input="long job", store=True, background=True)
+        with (
+            patch.object(ResponseContext, "get_input_items", new=AsyncMock(return_value=[])),
+            patch(
+                "agent_framework_foundry_hosting._responses_agent.asyncio.sleep",
+                new=AsyncMock(side_effect=ResponseExitForRecovery()),
+            ),
+            pytest.raises(ResponseExitForRecovery),
+        ):
+            context = ResponseContext(response_id="outer-recover", mode_flags=MagicMock())
+            _ = [event async for event in server()._handle_response(request, context, asyncio.Event())]
+
+        recovered = ResponseContext(response_id="outer-recover", mode_flags=MagicMock())
+        recovered.is_recovery = True
+        with (
+            patch.object(ResponseContext, "get_input_items", new=AsyncMock(return_value=[])),
+            patch("agent_framework_foundry_hosting._responses_agent.asyncio.sleep", new=AsyncMock()),
+        ):
+            events = [event async for event in server()._handle_response(request, recovered, asyncio.Event())]
+
+        assert [event.get("type") for event in events if isinstance(event, Mapping)][-1] == "response.completed"
+        # The agent host has no stored turn, so it calls the parser again and tells it that this is a recovery.
+        assert parsed == [False, True]
+        first, resumed = calls
+        assert [message.text for message in first[0]] == ["long job"]
+        # The provider job already holds the input. Recovery sends the options again, and no message.
+        assert not resumed[0]
+        assert resumed[1]["temperature"] == 0.3
+        assert resumed[1]["continuation_token"] == {"response_id": "token"}
+
     async def test_provider_recovery_republishes_approval_without_losing_conversation_claim(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

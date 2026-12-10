@@ -2416,6 +2416,61 @@ async def test_native_workflow_rejects_agent_default_provider_background(
     assert calls == []
 
 
+async def test_workflow_recovery_calls_the_factory_again_and_not_the_parser(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    effects: list[int] = []
+    final_gate = asyncio.Event()
+    built: list[bool] = []
+    parsed: list[bool] = []
+
+    def create(request: ResponsesRequest) -> Workflow:
+        built.append(request.is_recovery)
+        return _recoverable_citation_workflow(effects, final_gate)
+
+    def parse(request: ResponsesRequest) -> WorkflowTurn[int]:
+        parsed.append(request.is_recovery)
+        return WorkflowTurn(input=1)
+
+    server = _server(
+        create,
+        parser=parse,
+        response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
+        background_recovery=True,
+    )
+    request = CreateResponse(input="ignored", store=True, background=True)
+    context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+    token = set_request_context(FoundryAgentRequestContext(session_id="sandbox", user_id="user", call_id="call"))
+    try:
+        with (
+            patch.object(_SignalledIterator, "__anext__", new=_interrupt_after_workflow_event(signal=context.shutdown)),
+            patch.object(ResponseContext, "exit_for_recovery", new=AsyncMock(side_effect=ResponseExitForRecovery())),
+            pytest.raises(ResponseExitForRecovery),
+        ):
+            await _collect_workflow_events(server, request, context, asyncio.Event())
+
+        final_gate.set()
+        recovered = ResponseContext(response_id=context.response_id, mode_flags=MagicMock())
+        recovered.is_recovery = True
+        events = await _collect_workflow_events(server, request, recovered, asyncio.Event())
+
+        completed = next(
+            event["response"]
+            for event in events
+            if isinstance(event, Mapping) and event.get("type") == "response.completed"
+        )
+        assert _texts(completed) == ["Step 1", "Step 0"]
+        assert effects == [1, 0]
+        # The factory builds a fresh workflow for the recovery and is told so.
+        assert built == [False, True]
+        # The checkpoint holds the turn and its options, so the parser does not run again.
+        assert parsed == [False]
+    finally:
+        final_gate.set()
+        reset_request_context(token)
+
+
 @pytest.mark.parametrize("limit", [None, 64])
 async def test_response_over_the_stored_output_limit_completes_and_the_workflow_continues(limit: int | None) -> None:
     server = _server(**({} if limit is None else {"max_stored_output_bytes": limit}))
