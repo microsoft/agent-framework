@@ -1408,6 +1408,8 @@ class MCPTool:
             raise ValueError("`extensions` cannot be combined with `mcp_client` or `session`.")
         if any(type(extension) is not MCPSkillsExtension for extension in extensions):
             raise TypeError("Only `MCPSkillsExtension` is currently supported in `extensions`.")
+        if len({type(extension) for extension in extensions}) != len(extensions):
+            raise ValueError("Each MCP extension type can only be configured once.")
         self._extensions = tuple(extensions)
         if mcp_client is not None:
             self._connection = _ClientMCPConnection(mcp_client, is_framework_owned=False)

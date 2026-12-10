@@ -7531,6 +7531,15 @@ def test_extensions_reject_assigned_caller_session() -> None:
     assert tool.session is None
 
 
+def test_extensions_reject_duplicate_extension_types() -> None:
+    with pytest.raises(ValueError, match="only be configured once"):
+        MCPStreamableHTTPTool(
+            name="test",
+            url="https://example.com/mcp",
+            extensions=[MCPSkillsExtension(), MCPSkillsExtension()],
+        )
+
+
 def test_extensions_reject_unsupported_extension() -> None:
     with pytest.raises(TypeError, match="Only `MCPSkillsExtension`"):
         MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", extensions=[MCPExtension()])
