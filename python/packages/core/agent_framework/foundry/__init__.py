@@ -37,6 +37,7 @@ _IMPORTS: dict[str, tuple[str, str]] = {
     "FoundryMemoryProvider": ("agent_framework_foundry", "agent-framework-foundry"),
     "FoundryAgentSessionStore": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "StoreProvider": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
+    "AgentSessionConflictError": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "AgentSessionStoreProvider": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "ParsedHostedAgentRequest": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "CheckpointStoreProvider": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),

@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, MutableMapping, Sequence
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -62,10 +62,11 @@ from agent_framework_foundry_hosting import (
 )
 from agent_framework_foundry_hosting._responses_shared import _OutputItemTracker, _SignalledIterator
 from agent_framework_foundry_hosting._responses_workflow import _record_buffered_usage, _validate_reply_part
-from agent_framework_foundry_hosting._shared import (
+from agent_framework_foundry_hosting._workflows_shared import (
     FoundryWorkflowBindingStore,
     HostedWorkflowRun,
     WorkflowConflictError,
+    WorkflowHead,
 )
 
 from .usage_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
@@ -90,7 +91,10 @@ from .web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pyte
     _recoverable_citation_workflow,
     _TextThenStructuredExecutor,
 )
-from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    AnyReplyExecutor,
+    UnlistedReply,
+    build_agent_workflow,
     continuation_workflow,
 )
 
@@ -501,6 +505,37 @@ async def test_native_continuation_rejects_cross_scope(different: dict[str, str]
     assert not second["output"]
 
 
+@pytest.mark.parametrize("reclaim", [False, True])
+async def test_reclaim_setting_selects_which_earlier_turns_keep_their_workflow_state(reclaim: bool) -> None:
+    server = _server(reclaim_superseded_state=reclaim)
+    response_ids: list[str] = []
+    for number in range(1, 5):
+        continuation = {"previous_response_id": response_ids[-1]} if response_ids else {}
+        response = await _post(server, json.dumps({"text": f"turn {number}"}), **continuation)
+        assert response["status"] == "completed", response
+        assert response["output"][0]["output"]["count"] == number
+        response_ids.append(response["id"])
+
+    store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", "user", "call", False))
+    kept = [(await store.get_response(response_id))[0] is not None for response_id in response_ids]
+    # Reclaim lags one turn: it keeps the current turn and the turn that it continued from.
+    assert kept == ([False, False, True, True] if reclaim else [True, True, True, True])
+
+    # A continuation from an earlier response is the caller's mistake with either setting.
+    stale = await _post_raw(server, '{"text":"fork"}', previous_response_id=response_ids[0])
+    _assert_failed_in_stream(stale, "no completed workflow checkpoint" if reclaim else "stale or forked")
+    # The response store is separate, so the earlier response itself stays readable.
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+        stored = await client.get(
+            f"/responses/{response_ids[0]}",
+            params={"agent_session_id": "sandbox"},
+            headers={"x-agent-user-id": "user", "x-agent-foundry-call-id": "call"},
+        )
+    assert stored.status_code == 200 and stored.json()["status"] == "completed"
+    latest = await _post(server, '{"text":"next"}', previous_response_id=response_ids[-1])
+    assert latest["status"] == "completed" and latest["output"][0]["output"]["count"] == 5
+
+
 async def test_graph_change_cannot_choose_a_new_unrelated_checkpoint() -> None:
     provider = InMemoryResponseProvider()
     first = await _post(_server(response_store=provider), '{"text":"one"}')
@@ -754,19 +789,28 @@ def test_workflow_failure_does_not_count_executor_input_usage() -> None:
 
 @pytest.mark.parametrize("abort_fails", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("error_type", [InvalidHostedRequest, WorkflowConflictError])
-async def test_invalid_workflow_request_code_requires_persisted_abort(
-    abort_fails: bool, stream: bool, error_type: type[Exception]
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [("rejected-input", "invalid_prompt"), ("lost-claim", "conversation_locked")],
+)
+async def test_caller_visible_failure_code_requires_persisted_abort(
+    abort_fails: bool, stream: bool, failure: str, code: str
 ) -> None:
-    def parse_invalid(_request: ResponsesRequest) -> WorkflowTurn[str]:
-        raise error_type("prompt must be a string")
+    async def parse(request: ResponsesRequest) -> WorkflowTurn[Any]:
+        if failure == "rejected-input":
+            raise InvalidHostedRequest("prompt must be a string")
+        return await _parse(request)
 
-    server = _server(lambda request: _build(), parser=parse_invalid)
-    if abort_fails:
-        with patch.object(HostedWorkflowRun, "abort", new=AsyncMock(side_effect=RuntimeError("storage unavailable"))):
-            response = await _post_raw(server, "bad", stream=stream)
-    else:
-        response = await _post_raw(server, "bad", stream=stream)
+    server = _server(parser=parse)
+    with ExitStack() as patches:
+        if failure == "lost-claim":
+            lost = WorkflowConflictError("Another request advanced this workflow; reload before retrying.")
+            patches.enter_context(patch.object(HostedWorkflowRun, "claim", new=AsyncMock(side_effect=lost)))
+        if abort_fails:
+            patches.enter_context(
+                patch.object(HostedWorkflowRun, "abort", new=AsyncMock(side_effect=RuntimeError("storage unavailable")))
+            )
+        response = await _post_raw(server, '{"text":"one"}', stream=stream)
 
     assert response.status_code == 200
     body = (
@@ -775,8 +819,37 @@ async def test_invalid_workflow_request_code_requires_persisted_abort(
         else response.json()
     )
     assert body["status"] == "failed", body
-    expected_code = "server_error" if abort_fails else "invalid_prompt"
-    assert body["error"]["code"] == expected_code, body
+    # A specific code tells the caller that a retry or a corrected request is safe; an unknown stored state is not.
+    assert body["error"]["code"] == ("server_error" if abort_fails else code), body
+    assert "storage unavailable" not in response.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("continuation", "message"),
+    [
+        ({}, "This workflow is awaiting replies; do not replace them with new input."),
+        ({"store": False}, "store=false workflow requests cannot continue stored state; start a one-shot turn."),
+        ({"sandbox": "other"}, "The previous response has no completed workflow checkpoint in this trusted scope."),
+        ({"user": "other"}, "The previous response has no completed workflow checkpoint in this trusted scope."),
+    ],
+    ids=["new-input-while-replies-are-pending", "store-false", "other-sandbox", "other-user"],
+)
+async def test_caller_mistake_in_a_continuation_is_invalid_prompt_with_its_reason(
+    continuation: dict[str, Any], message: str, stream: bool
+) -> None:
+    server = _server(lambda request: _build(_Approvals()), parser=_parse_text)
+    first = await _post(server, "/safe")
+    assert first["status"] == "completed", first
+
+    rejected = await _post_raw(server, "new input", previous_response_id=first["id"], stream=stream, **continuation)
+
+    _assert_failed_in_stream(rejected, message)
+    # State of another user or sandbox reads exactly like state that does not exist.
+    unknown = await _post_raw(server, "new input", previous_response_id="caresp_" + "0" * 50, stream=stream)
+    _assert_failed_in_stream(
+        unknown, "The previous response has no completed workflow checkpoint in this trusted scope."
+    )
 
 
 class _ReplaceUsageClient(BaseChatClient):
@@ -818,6 +891,73 @@ async def test_workflow_usage_keeps_each_agent_run_within_one_executor_invocatio
 
     assert response["status"] == "completed", response
     assert (response["usage"]["input_tokens"], response["usage"]["output_tokens"]) == (10 + 20, 1 + 2)
+
+
+async def test_factory_agents_are_entered_only_for_a_validated_turn() -> None:
+    events: list[str] = []
+
+    async def reject(request: ResponsesRequest) -> WorkflowTurn[Any]:
+        raise InvalidHostedRequest("This input is not accepted.")
+
+    rejecting = _server(lambda request: build_agent_workflow(events), parser=reject)
+    rejected = await _post(rejecting, "hello")
+    assert rejected["status"] == "failed", rejected
+    assert events == []
+
+    accepting = _server(lambda request: build_agent_workflow(events), parser=_parse_text)
+    completed = await _post(accepting, "hello")
+    assert completed["status"] == "completed", completed
+    assert events == ["enter", "run", "exit"]
+
+
+async def test_failed_agent_entry_does_not_claim_the_conversation() -> None:
+    events: list[str] = []
+    failures = [True, False]
+    server = _server(lambda request: build_agent_workflow(events, fail_enter=failures.pop(0)), parser=_parse_text)
+
+    failed = await _post(server, "one", conversation="conv_entry")
+    assert failed["status"] == "failed", failed
+    retried = await _post(server, "two", conversation="conv_entry")
+    assert retried["status"] == "completed", retried
+
+
+async def test_unallowlisted_reply_is_rejected_before_claim_and_valid_retry_succeeds() -> None:
+    replies: list[object] = []
+
+    async def parse(request: ResponsesRequest) -> WorkflowTurn[Any]:
+        if not any(item.get("type") == "function_call_output" for item in request.get_input_items()):
+            return WorkflowTurn(input=request.get_input_text())
+        return WorkflowTurn(
+            responses={
+                request_id: UnlistedReply(value["value"]) if value.get("kind") == "custom" else value
+                for request_id, value in request.get_workflow_responses().items()
+            }
+        )
+
+    server = _server(lambda request: _build(AnyReplyExecutor(replies), name="any-reply"), parser=parse)
+    first = await _post(server, "review")
+    assert first["status"] == "completed", first
+    call_ids = [item["call_id"] for item in first["output"]]
+    assert len(call_ids) == 2
+
+    def reply(second: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            {"type": "function_call_output", "call_id": call_ids[0], "output": json.dumps({"accepted": True})},
+            {"type": "function_call_output", "call_id": call_ids[1], "output": json.dumps(second)},
+        ]
+
+    rejected = await _post(
+        server, reply({"kind": "custom", "value": "private-token"}), previous_response_id=first["id"]
+    )
+    assert rejected["status"] == "failed", rejected
+    assert rejected["error"]["code"] == "invalid_prompt", rejected
+    assert "reply uses an application type that is not checkpoint-allowlisted" in rejected["error"]["message"]
+    assert "private-token" not in json.dumps(rejected)
+    assert replies == []
+
+    completed = await _post(server, reply({"accepted": False}), previous_response_id=first["id"])
+    assert completed["status"] == "completed", completed
+    assert replies == [{"accepted": True}, {"accepted": False}]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -1241,8 +1381,8 @@ async def test_partial_conversation_approval_batch_is_rejected_before_claiming_t
 
 async def test_store_false_has_no_durable_native_state_and_cannot_pause() -> None:
     with (
-        patch("agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create") as bindings,
-        patch("agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create") as checkpoints,
+        patch("azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create") as bindings,
+        patch("azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create") as checkpoints,
     ):
         response = await _post(_server(), '{"text":"one"}', store=False)
         assert response["status"] == "completed", response
@@ -2274,6 +2414,164 @@ async def test_native_workflow_rejects_agent_default_provider_background(
     assert calls == []
 
 
+async def test_workflow_recovery_calls_the_factory_again_and_not_the_parser(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    effects: list[int] = []
+    final_gate = asyncio.Event()
+    built: list[bool] = []
+    parsed: list[bool] = []
+
+    def create(request: ResponsesRequest) -> Workflow:
+        built.append(request.is_recovery)
+        return _recoverable_citation_workflow(effects, final_gate)
+
+    def parse(request: ResponsesRequest) -> WorkflowTurn[int]:
+        parsed.append(request.is_recovery)
+        return WorkflowTurn(input=1)
+
+    server = _server(
+        create,
+        parser=parse,
+        response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
+        background_recovery=True,
+    )
+    request = CreateResponse(input="ignored", store=True, background=True)
+    context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+    token = set_request_context(FoundryAgentRequestContext(session_id="sandbox", user_id="user", call_id="call"))
+    try:
+        with (
+            patch.object(_SignalledIterator, "__anext__", new=_interrupt_after_workflow_event(signal=context.shutdown)),
+            patch.object(ResponseContext, "exit_for_recovery", new=AsyncMock(side_effect=ResponseExitForRecovery())),
+            pytest.raises(ResponseExitForRecovery),
+        ):
+            await _collect_workflow_events(server, request, context, asyncio.Event())
+
+        final_gate.set()
+        recovered = ResponseContext(response_id=context.response_id, mode_flags=MagicMock())
+        recovered.is_recovery = True
+        events = await _collect_workflow_events(server, request, recovered, asyncio.Event())
+
+        completed = next(
+            event["response"]
+            for event in events
+            if isinstance(event, Mapping) and event.get("type") == "response.completed"
+        )
+        assert _texts(completed) == ["Step 1", "Step 0"]
+        assert effects == [1, 0]
+        # The factory builds a fresh workflow for the recovery and is told so.
+        assert built == [False, True]
+        # The checkpoint holds the turn and its options, so the parser does not run again.
+        assert parsed == [False]
+    finally:
+        final_gate.set()
+        reset_request_context(token)
+
+
+@pytest.mark.parametrize("limit", [None, 64])
+async def test_response_over_the_stored_output_limit_completes_and_the_workflow_continues(limit: int | None) -> None:
+    server = _server(**({} if limit is None else {"max_stored_output_bytes": limit}))
+
+    first = await _post(server, '{"text":"one"}')
+
+    # The caller gets the full output with either limit.
+    assert first["status"] == "completed", first
+    assert first["output"][0]["output"] == {"text": "one", "count": 1}
+    store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", "user", "call", False))
+    record, _ = await store.get_response(first["id"])
+    assert record is not None and record.status == "completed" and record.snapshot is not None
+    assert record.snapshot["id"] == first["id"]
+    if limit is None:
+        assert record.snapshot["output"]
+    else:
+        # Past the limit the record keeps the identity and the internal metadata, not the output.
+        assert set(record.snapshot) <= {"id", "internal_metadata", "output_omitted"}
+        assert record.snapshot["output_omitted"] is True
+
+    second = await _post(server, '{"text":"two"}', previous_response_id=first["id"])
+    assert second["status"] == "completed", second
+    assert second["output"][0]["output"] == {"text": "two", "count": 2}
+
+
+@pytest.mark.parametrize("state", ["interrupted", "completed"])
+async def test_recovery_without_stored_output_fails_the_response_and_keeps_a_completed_turn(
+    state: str, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    server = _server(
+        # The direct handler calls below carry no input items, so the parser supplies the input.
+        parser=lambda request: WorkflowTurn(input=_Ticket(text="turn")),
+        response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
+        background_recovery=True,
+        max_stored_output_bytes=64,
+    )
+    request = CreateResponse(input="ignored", store=True, background=True)
+    context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+    store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", "user", "call", False))
+    token = set_request_context(FoundryAgentRequestContext(session_id="sandbox", user_id="user", call_id="call"))
+    try:
+        if state == "interrupted":
+            with (
+                patch.object(
+                    _SignalledIterator, "__anext__", new=_interrupt_after_workflow_event(signal=context.shutdown)
+                ),
+                patch.object(
+                    ResponseContext, "exit_for_recovery", new=AsyncMock(side_effect=ResponseExitForRecovery())
+                ),
+                pytest.raises(ResponseExitForRecovery),
+            ):
+                await _collect_workflow_events(server, request, context, asyncio.Event())
+            record, _ = await store.get_response(context.response_id)
+            assert record is not None and record.status == "active"
+        else:
+            events = await _collect_workflow_events(server, request, context, asyncio.Event())
+            assert events[-1]["type"] == "response.completed"
+            record, _ = await store.get_response(context.response_id)
+            assert record is not None and record.status == "completed"
+            # Restore the stored state of a process that stopped between the record write and the head write.
+            head, etag = await store.get_head(context.response_id, None)
+            assert head is not None
+            await store.save_head(
+                WorkflowHead(head.lineage_id, None, None, context.response_id, record.owner), expected_etag=etag
+            )
+        assert record.snapshot is not None and record.snapshot["output_omitted"] is True
+
+        recovered = ResponseContext(response_id=context.response_id, mode_flags=MagicMock())
+        recovered.is_recovery = True
+        events = await _collect_workflow_events(server, request, recovered, asyncio.Event())
+
+        failed = next(event for event in events if isinstance(event, Mapping) and event["type"] == "response.failed")
+        assert failed["response"]["error"]["code"] == "server_error"
+        assert "max_stored_output_bytes" in failed["response"]["error"]["message"]
+        head, _ = await store.get_head(context.response_id, None)
+        assert head is not None
+        if state == "interrupted":
+            # The output so far is gone, so the turn cannot continue: the lineage is blocked as for any failed turn.
+            assert "Start a fresh workflow lineage" in failed["response"]["error"]["message"]
+            assert head.blocked
+            return
+        # The completed turn is committed, so the next turn continues from it.
+        assert "continue from this response" in failed["response"]["error"]["message"]
+        assert not head.blocked and head.owner is None
+        assert head.binding is not None and head.binding.response_id == context.response_id
+        following = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+        events = await _collect_workflow_events(
+            server,
+            CreateResponse(input="ignored", store=True, previous_response_id=context.response_id),
+            following,
+            asyncio.Event(),
+        )
+        completed = next(
+            event["response"]
+            for event in events
+            if isinstance(event, Mapping) and event.get("type") == "response.completed"
+        )
+        assert completed["output"][0]["output"] == {"text": "turn", "count": 2}
+    finally:
+        reset_request_context(token)
+
+
 async def test_native_workflow_rejects_unstored_background_recovery(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2329,7 +2627,7 @@ async def test_registry_backed_executor_gets_native_options_and_resource_lifecyc
 
 
 @pytest.mark.parametrize("failure", ["parser", "continuation"])
-async def test_request_owned_resources_close_when_pre_execution_preparation_fails(failure: str) -> None:
+async def test_request_owned_resources_stay_closed_when_pre_execution_preparation_fails(failure: str) -> None:
     calls: list[dict[str, Any]] = []
     lifecycle: list[str] = []
 
@@ -2345,7 +2643,8 @@ async def test_request_owned_resources_close_when_pre_execution_preparation_fail
 
     assert response["status"] == "failed"
     assert calls == []
-    assert lifecycle == ["open", "close"]
+    # The host enters factory agents only after validation, so a rejected turn opens nothing.
+    assert lifecycle == []
 
 
 async def test_native_provider_that_ignores_store_false_cannot_commit_or_leak_token() -> None:
@@ -2458,7 +2757,7 @@ async def test_raw_agent_unverified_storage_defaults_fail_before_claim(default_s
 
     response = await _post(_server(create, parser=parse), "hello")
     assert response["status"] == "failed"
-    assert calls == [] and lifecycle == ["open", "close"]
+    assert calls == [] and lifecycle == []
 
 
 @pytest.mark.parametrize("stored", [False, True])

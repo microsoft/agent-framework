@@ -87,6 +87,7 @@ def test_native_workflow_and_storage_exports_match_runtime_and_typing_namespace(
     import agent_framework_foundry_hosting as hosting
 
     for name in (
+        "AgentSessionConflictError",
         "AgentSessionStoreProvider",
         "CheckpointStoreProvider",
         "ContextScopedStoreProvider",
@@ -152,10 +153,6 @@ def test_host_signatures_expose_only_the_selected_execution_model(protocol: str)
     [
         pytest.param(lambda: None, id="zero-argument"),
         pytest.param(lambda model="gpt-4": None, id="optional-configuration"),
-        pytest.param(lambda request=None: None, id="optional-request"),
-        pytest.param(lambda _request: None, id="different-parameter-name"),
-        pytest.param(lambda request, /: None, id="positional-only-request"),
-        pytest.param(lambda *request: None, id="variadic-positional-request"),
         pytest.param(lambda **request: None, id="variadic-keyword-request"),
         pytest.param(lambda request, dependency: None, id="required-positional-dependency"),
         pytest.param(lambda request, *, dependency: None, id="required-keyword-dependency"),
@@ -170,7 +167,7 @@ def test_agent_hosts_reject_ambiguous_factories_before_sdk_construction(protocol
         else "azure.ai.agentserver.invocations.InvocationAgentServerHost"
     )
     with patch(f"{base}.__init__", return_value=None) as initialize:
-        with pytest.raises(TypeError, match="required named 'request' parameter"):
+        with pytest.raises(TypeError, match="agent factory must accept the request"):
             host(agent=factory)
         initialize.assert_not_called()
 
@@ -213,7 +210,7 @@ def test_workflow_hosts_validate_factories_and_parsers_at_construction(protocol:
     parser = "parse_input"
     with pytest.raises(TypeError, match=parser):
         workflow_host(workflow=lambda _: None, **{parser: None})
-    with pytest.raises(TypeError, match="one request"):
+    with pytest.raises(TypeError, match="workflow factory must accept the request"):
         workflow_host(workflow=lambda: None, **{parser: lambda _: None})
 
 

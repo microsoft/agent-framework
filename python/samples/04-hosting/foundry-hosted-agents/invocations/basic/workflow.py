@@ -14,7 +14,12 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from agent_framework import Executor, Workflow, WorkflowBuilder, WorkflowContext, handler, response_handler
-from agent_framework.foundry import CheckpointStoreProvider, InvocationsWorkflowHostServer, WorkflowTurn
+from agent_framework.foundry import (
+    CheckpointStoreProvider,
+    InvalidHostedRequest,
+    InvocationsWorkflowHostServer,
+    WorkflowTurn,
+)
 from starlette.requests import Request
 
 """Host typed tickets and durable review replies as a native Invocations workflow.
@@ -94,11 +99,13 @@ def build_workflow(_request: Request) -> Workflow:
 
 
 # 3. The application owns JSON validation and typed input/reply conversion.
+#    InvalidHostedRequest is the caller's mistake: the host returns HTTP 400 with this text.
+#    Any other exception from the parser is a host error: HTTP 500 with fixed text.
 def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     values: dict[str, Any] = {}
     for key, value in pairs:
         if key in values:
-            raise ValueError("Duplicate JSON fields are not allowed.")
+            raise InvalidHostedRequest("Duplicate JSON fields are not allowed.")
         values[key] = value
     return values
 
@@ -106,39 +113,39 @@ def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 async def parse_input(request: Request) -> WorkflowTurn[Ticket]:
     payload: Any = json.loads(await request.body(), object_pairs_hook=unique_json_object)
     if not isinstance(payload, dict):
-        raise ValueError("The request must be a JSON object.")
+        raise InvalidHostedRequest("The request must be a JSON object.")
     stream = payload.get("stream", False)
     if not isinstance(stream, bool):
-        raise ValueError("stream must be a boolean.")
+        raise InvalidHostedRequest("stream must be a boolean.")
 
     if "responses" in payload:
         if set(payload) - {"responses", "stream"}:
-            raise ValueError("A review reply accepts only responses and stream.")
+            raise InvalidHostedRequest("A review reply accepts only responses and stream.")
         responses = payload["responses"]
         if not isinstance(responses, dict) or not responses:
-            raise ValueError("responses must be a nonempty object keyed by pending request IDs.")
+            raise InvalidHostedRequest("responses must be a nonempty object keyed by pending request IDs.")
         decisions: dict[str, TicketDecision] = {}
         for request_id, response in responses.items():
             if not isinstance(request_id, str) or not request_id:
-                raise ValueError("Each response needs a nonempty request ID.")
+                raise InvalidHostedRequest("Each response needs a nonempty request ID.")
             if (
                 not isinstance(response, dict)
                 or set(response) != {"approved"}
                 or not isinstance(response["approved"], bool)
             ):
-                raise ValueError("Each response must contain exactly one boolean approved field.")
+                raise InvalidHostedRequest("Each response must contain exactly one boolean approved field.")
             decisions[request_id] = TicketDecision(approved=response["approved"])
         return WorkflowTurn(responses=decisions, stream=stream)
 
     if set(payload) - {"ticket_id", "question", "require_review", "stream"}:
-        raise ValueError("A ticket accepts only ticket_id, question, require_review and stream.")
+        raise InvalidHostedRequest("A ticket accepts only ticket_id, question, require_review and stream.")
     ticket_id = payload.get("ticket_id")
     question = payload.get("question")
     require_review = payload.get("require_review", True)
     if not isinstance(ticket_id, str) or not ticket_id.strip() or not isinstance(question, str) or not question.strip():
-        raise ValueError("ticket_id and question must be nonempty strings.")
+        raise InvalidHostedRequest("ticket_id and question must be nonempty strings.")
     if not isinstance(require_review, bool):
-        raise ValueError("require_review must be a boolean.")
+        raise InvalidHostedRequest("require_review must be a boolean.")
     return WorkflowTurn(input=Ticket(ticket_id, question, require_review), stream=stream)
 
 

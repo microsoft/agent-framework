@@ -26,7 +26,6 @@ from agent_framework import (
     FinishReason,
     Message,
     WorkflowCheckpoint,
-    WorkflowCheckpointException,
     WorkflowEvent,
 )
 from agent_framework._telemetry import mark_feature_used
@@ -48,38 +47,62 @@ from starlette.types import Send
 
 from ._feature_usage import FeatureIndex
 from ._responses_shared import (
+    _CONVERSATION_LOCKED_CODE,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_PROVIDER_USAGE_KEY,  # pyright: ignore[reportPrivateUsage]
     _PENDING_CONTAINER_FILE_CITATIONS_KEY,  # pyright: ignore[reportPrivateUsage]
     _PENDING_URL_CITATIONS_KEY,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
+    _busy_conversation_rejection,  # pyright: ignore[reportPrivateUsage]
+    _conversation_locked_events,  # pyright: ignore[reportPrivateUsage]
+    _conversation_turn_key,  # pyright: ignore[reportPrivateUsage]
     _convert_message_content,  # pyright: ignore[reportPrivateUsage]
     _hosted_internal_metadata,  # pyright: ignore[reportPrivateUsage]
     _is_refusal_text_content,  # pyright: ignore[reportPrivateUsage]
     _item_to_message,  # pyright: ignore[reportPrivateUsage]
     _native_approval_id,  # pyright: ignore[reportPrivateUsage]
     _OutputItemTracker,  # pyright: ignore[reportPrivateUsage]
+    _PublicResponseFailure,  # pyright: ignore[reportPrivateUsage]
     _request_without_reserved_metadata,  # pyright: ignore[reportPrivateUsage]
     _response_total_usage,  # pyright: ignore[reportPrivateUsage]
     _SignalledIterator,  # pyright: ignore[reportPrivateUsage]
 )
 from ._shared import (
-    CheckpointStoreProvider,
     ContextScopedStoreProvider,
     FoundryRequestScope,
-    HostedWorkflowRun,
     InvalidHostedRequest,
     ResponsesRequest,
+    _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
+    _FactoryFailure,  # pyright: ignore[reportPrivateUsage]
+    _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
+    _InvalidContinuationError,  # pyright: ignore[reportPrivateUsage]
+    _InvalidTurnError,  # pyright: ignore[reportPrivateUsage]
+    _ParserContractError,  # pyright: ignore[reportPrivateUsage]
+    _RunningTurns,  # pyright: ignore[reportPrivateUsage]
+    _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
+)
+from ._toolbox import _normalize_allowed_oauth_consent_origins  # pyright: ignore[reportPrivateUsage]
+from ._workflows_shared import (
+    _NO_PREVIOUS_CHECKPOINT,  # pyright: ignore[reportPrivateUsage]
+    DEFAULT_MAX_STORED_OUTPUT_BYTES,
+    OUTPUT_OMITTED_KEY,
+    CheckpointStoreProvider,
+    HostedWorkflowRun,
+    WorkflowBlockedError,
     WorkflowConflictError,
     WorkflowResolver,
     WorkflowSource,
     WorkflowTurn,
-    _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
-    _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
+    _WorkflowContinuationError,  # pyright: ignore[reportPrivateUsage]
+    _WorkflowScopeError,  # pyright: ignore[reportPrivateUsage]
+    encode_wire_date,
+    parse_workflow_turn,
     prepare_workflow_kwargs,
+    validate_max_stored_output_bytes,
+    validate_reclaim_superseded_state,
+    validate_turn_checkpoint_types,
     validate_workflow_source,
     workflow_agents,
 )
-from ._toolbox import _normalize_allowed_oauth_consent_origins  # pyright: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)
 # Private response state: native approval request ID -> approval ID issued to the caller.
@@ -131,10 +154,6 @@ class _NativeWorkflowStreamingResponse(StreamingResponse):
             _NATIVE_STREAM_LIFETIME.reset(token)
 
 
-class _WorkflowRequestError(ValueError):
-    """A neutral, actionable native protocol validation error."""
-
-
 def _wire_value(value: Any) -> Any:
     """Encode explicit data types without arbitrary to_dict, repr, or private provider tokens."""
     if value is None or isinstance(value, (str, bool, int, float)):
@@ -161,12 +180,32 @@ def _wire_value(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_wire_value(item) for item in cast(list[Any] | tuple[Any, ...], value)]
     if isinstance(value, (date, datetime)):
-        return value.isoformat()
+        return encode_wire_date(value)
     raise TypeError("The workflow output is not a supported JSON or framework data type.")
 
 
 def _snapshot(stream: ResponseEventStream) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(json.dumps(_wire_value(stream.response), allow_nan=False)))
+
+
+_OUTPUT_NOT_STORED = (
+    "The output of this response was larger than max_stored_output_bytes and was not stored, so the response "
+    "cannot be recovered."
+)
+
+
+def _stored_snapshot(snapshot: dict[str, Any], max_bytes: int) -> dict[str, Any]:
+    """Return the copy of a response snapshot that the workflow record keeps for recovery.
+
+    A snapshot within the limit is kept whole. A larger one keeps its identity and the host's internal
+    metadata, which the next turn reads, and leaves out the output.
+    """
+    size = len(json.dumps(snapshot, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+    if size <= max_bytes:
+        return snapshot
+    kept = {key: snapshot[key] for key in ("id", "internal_metadata") if key in snapshot}
+    kept[OUTPUT_OMITTED_KEY] = True
+    return kept
 
 
 _TEXT_REPLY_FIELDS: dict[str, str] = {
@@ -242,14 +281,14 @@ def _stored_approval_wire_ids(stream: ResponseEventStream) -> dict[str, str]:
 def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str, Any]:
     items = request.get_input_items()
     if not run.pending_requests or not items:
-        raise _WorkflowRequestError("Workflow replies require an exact pending stored checkpoint.")
+        raise _InvalidContinuationError("Workflow replies require an exact pending stored checkpoint.")
     replies: dict[str, Any] = {}
     for input_item in items:
         item = cast(Mapping[str, Any], input_item)
         if item.get("type") == "mcp_approval_response":
             wire_id, decision = item.get("approval_request_id"), item.get("approve")
             if not isinstance(wire_id, str) or type(decision) is not bool:
-                raise _WorkflowRequestError("An approval reply requires its exact ID and a boolean decision.")
+                raise _InvalidTurnError("An approval reply requires its exact ID and a boolean decision.")
             request_id = run.approvals.get(wire_id)
             pending = run.pending_requests.get(request_id) if request_id is not None else None
             if (
@@ -257,27 +296,27 @@ def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str
                 or not isinstance(pending.data, Content)
                 or pending.data.type != "function_approval_request"
             ):
-                raise _WorkflowRequestError("The approval is unavailable in this exact pending checkpoint.")
+                raise _InvalidContinuationError("The approval is unavailable in this exact pending checkpoint.")
             response = pending.data.to_function_approval_response(decision)
         elif item.get("type") in ("function_call_output", "computer_call_output"):
             call_id = item.get("call_id")
             if not isinstance(call_id, str) or not call_id:
-                raise _WorkflowRequestError("A workflow reply requires its pending call ID.")
+                raise _InvalidTurnError("A workflow reply requires its pending call ID.")
             request_id = run.approvals.get(call_id)
             if request_id is None or request_id not in run.pending_requests:
-                raise _WorkflowRequestError("A reply must match its wire ID in the exact pending workflow checkpoint.")
+                raise _InvalidContinuationError(
+                    "A reply must match its wire ID in the exact pending workflow checkpoint."
+                )
             pending = run.pending_requests[request_id]
             if isinstance(pending.data, Content) and pending.data.type == "function_approval_request":
-                raise _WorkflowRequestError("An approval cannot be replaced by a function result.")
+                raise _InvalidContinuationError("An approval cannot be replaced by a function result.")
             if item.get("type") == "computer_call_output":
                 message = _item_to_message(input_item)
                 if len(message.contents) != 1:
-                    raise _WorkflowRequestError(
-                        "A computer reply requires a typed screenshot and safety acknowledgement."
-                    )
+                    raise _InvalidTurnError("A computer reply requires a typed screenshot and safety acknowledgement.")
                 response = message.contents[0]
                 if not isinstance(pending.data, Content) or pending.data.type != "computer_tool_call":
-                    raise _WorkflowRequestError("The computer reply has no matching pending computer request.")
+                    raise _InvalidContinuationError("The computer reply has no matching pending computer request.")
                 response.call_id = pending.data.call_id
             elif (
                 pending.response_type is Content
@@ -285,7 +324,7 @@ def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str
                 and pending.data.type == "function_call"
             ):
                 if not pending.data.call_id:
-                    raise _WorkflowRequestError("The pending function call has no valid correlation ID.")
+                    raise _InvalidContinuationError("The pending function call has no valid correlation ID.")
                 response = Content.from_function_result(pending.data.call_id, result=item.get("output"))
             else:
                 response = item.get("output")
@@ -297,12 +336,12 @@ def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str
                         parts = cast(list[object], response)
                         contents = [_convert_message_content(_validate_reply_part(part)) for part in parts]
                     except (ContentError, KeyError, TypeError, ValueError) as exc:
-                        raise _WorkflowRequestError(
+                        raise _InvalidTurnError(
                             "A typed content workflow reply must contain supported Responses content parts."
                         ) from exc
                     if pending.response_type is Content:
                         if len(contents) != 1:
-                            raise _WorkflowRequestError("A Content workflow reply requires exactly one content part.")
+                            raise _InvalidTurnError("A Content workflow reply requires exactly one content part.")
                         response = contents[0]
                     else:
                         response = contents
@@ -310,16 +349,40 @@ def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str
                     try:
                         response = json.loads(response)
                     except json.JSONDecodeError as exc:
-                        raise _WorkflowRequestError("A typed workflow reply must contain valid JSON.") from exc
+                        raise _InvalidTurnError("A typed workflow reply must contain valid JSON.") from exc
         else:
-            raise _WorkflowRequestError("Pending workflow replies cannot be mixed with new input.")
+            raise _InvalidContinuationError("Pending workflow replies cannot be mixed with new input.")
         if request_id is None or request_id in replies:
-            raise _WorkflowRequestError("Duplicate workflow replies are not allowed.")
+            raise _InvalidContinuationError("Duplicate workflow replies are not allowed.")
         replies[request_id] = response
     if set(replies) != set(run.pending_requests):
-        raise _WorkflowRequestError("Answer exactly the complete pending workflow request batch.")
+        raise _InvalidContinuationError("Answer exactly the complete pending workflow request batch.")
     validated = run.validate_turn(WorkflowTurn(responses=replies))
     return dict(validated.responses or {})
+
+
+def _workflow_response_failure(exc: Exception, phase: str) -> tuple[str, str]:
+    """Map a failed native turn to the Responses error code and the text that the caller receives.
+
+    A caller mistake is ``invalid_prompt`` with its reason. A turn that lost to another request is
+    ``conversation_locked``. Everything else is ``server_error``; only host-authored text is returned.
+    """
+    if isinstance(exc, (InvalidHostedRequest, _WorkflowContinuationError, WorkflowBlockedError)):
+        return "invalid_prompt", str(exc)
+    if isinstance(exc, _WorkflowScopeError):
+        # State of another user or sandbox is reported exactly as state that does not exist.
+        return "invalid_prompt", _NO_PREVIOUS_CHECKPOINT
+    if isinstance(exc, WorkflowConflictError):
+        return _CONVERSATION_LOCKED_CODE, str(exc)
+    if isinstance(exc, _PublicResponseFailure):
+        return "server_error", exc.public_message
+    if isinstance(exc, _ParserContractError):
+        return "server_error", str(exc)
+    message = (
+        f"Native workflow {phase} failed. Validate the typed input and current scoped continuation, "
+        "or start a fresh workflow lineage."
+    )
+    return "server_error", message
 
 
 async def _project(
@@ -442,8 +505,8 @@ async def _project(
             ]
             wire_id = item.get("id")
             if not isinstance(wire_id, str) or len(matches) != 1 or matches[0] in aliases.values():
-                raise _WorkflowRequestError(
-                    "Approval output must match one unique request in the exact pause checkpoint."
+                raise _PublicResponseFailure(
+                    RuntimeError("Approval output must match one unique request in the exact pause checkpoint.")
                 )
             aliases[wire_id] = matches[0]
         events.extend(projected)
@@ -508,6 +571,8 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         prefix: str = "",
         response_store: ResponseProviderProtocol | None = None,
         checkpoint_store_provider: ContextScopedStoreProvider[CheckpointStorage] | None = None,
+        reclaim_superseded_state: bool = False,
+        max_stored_output_bytes: int = DEFAULT_MAX_STORED_OUTPUT_BYTES,
         allowed_oauth_consent_origins: Sequence[str] | None = None,
         sse_keep_alive_interval_seconds: int | None = None,
         shutdown_grace_period_seconds: int = 10,
@@ -520,6 +585,8 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
 
         Args:
             workflow: Sync or async request-aware factory, called once per request (including recovery).
+                It receives a `ResponsesRequest`: by keyword when it has a parameter named `request`,
+                otherwise as its first positional parameter.
                 Build fresh workflows, executors, agents, clients, providers, and mutable tools inside the
                 factory. Keep workflow and executor IDs stable for checkpoint restoration. The host closes
                 context-managed agents returned by the factory; applications own other resource cleanup.
@@ -534,6 +601,17 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             response_store: Backend for caller-facing Responses persistence, not the wire-level `store` flag.
             checkpoint_store_provider: Scoped checkpoint storage. Defaults to `CheckpointStoreProvider`.
                 Native workflow history and pending replies are checkpoint-owned, not agent-session-owned.
+            reclaim_superseded_state: Delete the workflow records and checkpoints of earlier turns, defaulting
+                to `False`. With `False` every turn's state stays until the store's expiry, so the state of
+                one conversation or response chain grows with each turn. With `True` each turn deletes the
+                state of turns older than the one it continues from; background recovery of an older
+                response then fails. Each claim then lists the stored checkpoints. `GET /responses/{id}`
+                is not affected: the response store is separate.
+            max_stored_output_bytes: Positive limit, in UTF-8 bytes, on the response snapshot that the
+                workflow record keeps beside each checkpoint for recovery, defaulting to 4 MiB. The snapshot
+                holds output items, not stream deltas. A turn that passes the limit still completes and
+                the caller receives its full output; the record then keeps no output, so background
+                recovery of that response fails. The response store is not limited by this setting.
             allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission allows
                 only the known Foundry consent origins in `DEFAULT_OAUTH_CONSENT_ORIGINS`; a provided
                 sequence replaces them, and an empty sequence rejects all origins. Entries are origins
@@ -557,8 +635,9 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 Hosting does not validate their contents or mutate the mapping. SDK errors propagate.
 
         Raises:
-            TypeError: If the workflow is not a request-aware factory, the parser is not callable, or an
-                agent-only setting is supplied.
+            TypeError: If the workflow is not a request-aware factory, the parser is not callable, an
+                agent-only setting is supplied, the reclaim setting is not a boolean, or the output limit
+                is not an integer.
             ValueError: If a supported host setting has an invalid value.
         """
         validate_workflow_source(workflow)
@@ -566,6 +645,8 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             raise TypeError("parse_input must be a callable.")
         if on_shutdown is not None and not callable(on_shutdown):
             raise TypeError("on_shutdown must be a callable.")
+        validate_reclaim_superseded_state(reclaim_superseded_state)
+        validate_max_stored_output_bytes(max_stored_output_bytes)
         allowed_origins = _normalize_allowed_oauth_consent_origins(allowed_oauth_consent_origins)
         options = _build_response_server_options(
             sse_keep_alive_interval_seconds=sse_keep_alive_interval_seconds,
@@ -585,7 +666,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             CheckpointStoreProvider() if checkpoint_store_provider is None else checkpoint_store_provider
         )
         self._background_recovery = background_recovery
+        self._reclaim_superseded_state = reclaim_superseded_state
+        self._max_stored_output_bytes = max_stored_output_bytes
         self._allowed_oauth_consent_origins = allowed_origins
+        self._running_turns = _RunningTurns()
         self._bind_streaming_route(
             prefix=prefix,
             keep_alive=(sse_keep_alive_interval_seconds or self.config.sse_keepalive_interval) > 0,
@@ -605,7 +689,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         return fn
 
     def _bind_streaming_route(self, *, prefix: str, keep_alive: bool) -> None:
-        """Adapt only the native POST route's public StreamingResponse cleanup lifetime."""
+        """Adapt the native POST route: reject a busy named conversation, and own the stream's cleanup lifetime."""
         path = f"/{prefix.strip('/')}/responses" if prefix.strip("/") else "/responses"
         for index, route in enumerate(self.router.routes):
             if not isinstance(route, Route) or route.path != path or "POST" not in (route.methods or ()):
@@ -615,6 +699,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             async def native_endpoint(
                 request: Request, handler: Callable[[Request], Awaitable[Response]] = endpoint
             ) -> Response:
+                # A response that the host fails later is still created and stored by the SDK.
+                rejection = await _busy_conversation_rejection(request, self._running_turns)
+                if rejection is not None:
+                    return rejection
                 response = await handler(request)
                 if isinstance(response, StreamingResponse):
                     return _NativeWorkflowStreamingResponse(response, keep_alive=keep_alive)
@@ -636,19 +724,37 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         context: ResponseContext,
         cancellation_signal: asyncio.Event,
     ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
-        """Keep factory, resources, and native generator cleanup in one persistent task."""
-        lifetime = _NATIVE_STREAM_LIFETIME.get()
-        inner = self._run_workflow(request, context, cancellation_signal)
-        if lifetime is None or request.get("background") is True:
-            async with aclosing(inner):
-                async for event in inner:
-                    yield event
-            return
-        events = _SignalledIterator(inner)
-        lifetime.events = events
-        async with aclosing(events):
-            async for event in events:
+        """Keep factory, resources, and native generator cleanup in one persistent task.
+
+        A named conversation runs one turn at a time in this process.
+        """
+        key = _conversation_turn_key(get_request_context().user_id, context.conversation_id)
+        slot = self._running_turns.start(key) if key is not None else None
+        # A recovered response is the turn that was running, so it is never rejected here.
+        if key is not None and slot is None and not context.is_recovery:
+            # Two requests passed the route check at the same instant, and this one lost.
+            stream = ResponseEventStream(
+                response_id=context.response_id, request=_request_without_reserved_metadata(request)
+            )
+            for event in _conversation_locked_events(stream):
                 yield event
+            return
+        try:
+            lifetime = _NATIVE_STREAM_LIFETIME.get()
+            inner = self._run_workflow(request, context, cancellation_signal)
+            if lifetime is None or request.get("background") is True:
+                async with aclosing(inner):
+                    async for event in inner:
+                        yield event
+                return
+            events = _SignalledIterator(inner)
+            lifetime.events = events
+            async with aclosing(events):
+                async for event in events:
+                    yield event
+        finally:
+            if slot is not None:
+                slot.release()
 
     async def _run_workflow(
         self,
@@ -693,18 +799,22 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 self.config, platform_context, local_session_id=context.response_id
             )
             hosted_request = await ResponsesRequest.from_context(request, context, scope)
-            workflow = await self._workflow_resolver.resolve(hosted_request)
+            try:
+                workflow = await self._workflow_resolver.resolve(hosted_request)
+            except InvalidHostedRequest:
+                raise
+            except Exception as exc:
+                raise _FactoryFailure("The workflow factory failed.") from exc
             resources = AsyncExitStack()
             await resources.__aenter__()
-            for agent in workflow_agents(workflow):
-                if isinstance(agent, AbstractAsyncContextManager):
-                    await resources.enter_async_context(agent)
             resilient = (
                 self._background_recovery and request.get("background") is True and request.get("store") is not False
             )
             if context.is_recovery and not resilient:
-                raise _WorkflowRequestError(
-                    "Native workflow recovery requires a stored background response and background_recovery=True."
+                raise _PublicResponseFailure(
+                    RuntimeError(
+                        "Native workflow recovery requires a stored background response and background_recovery=True."
+                    )
                 )
             phase = "scoped continuation"
             run = await HostedWorkflowRun.prepare(
@@ -719,38 +829,35 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 stored=request.get("store") is not False,
                 recovery=context.is_recovery,
                 fresh_factory=True,
+                reclaim_superseded=self._reclaim_superseded_state,
             )
+            output_omitted = False
             if context.is_recovery and run.snapshot is not None:
                 if run.snapshot.get("id") != context.response_id:
-                    raise _WorkflowRequestError("The recovered output does not match this exact outer response.")
-                stream = ResponseEventStream(
-                    response_id=context.response_id, response=cast(ResponseObject, run.snapshot)
-                )
+                    raise _PublicResponseFailure(
+                        RuntimeError("The recovered output does not match this exact outer response.")
+                    )
+                output_omitted = run.snapshot.get(OUTPUT_OMITTED_KEY) is True
+                if not output_omitted:
+                    stream = ResponseEventStream(
+                        response_id=context.response_id, response=cast(ResponseObject, run.snapshot)
+                    )
             yield wire(stream.emit_created())
             yield wire(stream.emit_in_progress())
             hosted_request._set_workflow_responses(lambda: _load_replies(hosted_request, run))  # pyright: ignore[reportPrivateUsage]
             phase = "input parsing"
-            turn = run.recovery_turn() if context.is_recovery else self._parse_input(hosted_request)
-            if inspect.isawaitable(turn):
-                turn = await turn
+            turn = (
+                run.recovery_turn()
+                if context.is_recovery
+                else await parse_workflow_turn(self._parse_input, hosted_request)
+            )
             phase = "input validation"
             turn = run.validate_turn(turn)
             if not context.is_recovery and turn.responses is not None:
                 approval_wire_ids = _reply_approval_wire_ids(run)
                 if approval_wire_ids:
                     _hosted_internal_metadata(stream)[_MCP_APPROVAL_WIRE_IDS_KEY] = approval_wire_ids
-            if (
-                run.stored
-                and turn.input is not None
-                and isinstance(self._checkpoint_store_provider, CheckpointStoreProvider)
-            ):
-                try:
-                    self._checkpoint_store_provider.validate_checkpoint_value(turn.input)
-                except WorkflowCheckpointException as exc:
-                    raise _WorkflowRequestError(
-                        "Stored native workflow input uses an application type that is not checkpoint-allowlisted. "
-                        'Configure CheckpointStoreProvider(allowed_checkpoint_types=["module:qualname"]).'
-                    ) from exc
+            validate_turn_checkpoint_types(self._checkpoint_store_provider, turn, stored=run.stored)
             client_kwargs, function_kwargs = prepare_workflow_kwargs(
                 workflow,
                 turn,
@@ -760,7 +867,27 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             )
             if cancellation_signal.is_set():
                 return
+            # A rejected turn opens no connection, and a failed open leaves the lineage unclaimed.
+            for agent in workflow_agents(workflow):
+                if isinstance(agent, AbstractAsyncContextManager):
+                    await resources.enter_async_context(agent)
             await run.claim()
+            if output_omitted:
+                if not run.has_completed_output or run.snapshot is None:
+                    # The output so far is gone, so the response cannot continue. As any failed turn,
+                    # the claimed lineage is then blocked.
+                    raise _PublicResponseFailure(RuntimeError(f"{_OUTPUT_NOT_STORED} Start a fresh workflow lineage."))
+                # The turn itself completed. Finish its commit so that later turns continue from it,
+                # and fail only this response.
+                await run.commit(run.snapshot)
+                completed = True
+                yield wire(
+                    stream.emit_failed(
+                        code="server_error",
+                        message=f"{_OUTPUT_NOT_STORED} The workflow turn completed; continue from this response.",
+                    )
+                )
+                return
             if not context.is_recovery and turn.responses is not None and run.previous_snapshot is not None:
                 previous_metadata = run.previous_snapshot.get("internal_metadata", {})
                 if not isinstance(previous_metadata, Mapping):
@@ -830,7 +957,11 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 if final_answer:
                     next_tracker.discard_pending_citations()
                 _hosted_internal_metadata(draft)[_HOSTED_PROVIDER_USAGE_KEY] = next_tracker.usage_details
-                await run.stage(_snapshot(draft), approvals=next_aliases, checkpoint_id=checkpoint_id)
+                await run.stage(
+                    _stored_snapshot(_snapshot(draft), self._max_stored_output_bytes),
+                    approvals=next_aliases,
+                    checkpoint_id=checkpoint_id,
+                )
                 stream, tracker, aliases = draft, next_tracker, next_aliases
                 buffered.clear()
                 return events
@@ -904,7 +1035,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                             ):
                                 buffered.append(event)
                             elif event.type == "superstep_started" and run.stored and run.snapshot is None:
-                                await run.stage(_snapshot(stream), checkpoint_id=iterator.stamp)
+                                await run.stage(
+                                    _stored_snapshot(_snapshot(stream), self._max_stored_output_bytes),
+                                    checkpoint_id=iterator.stamp,
+                                )
                                 if resilient:
                                     yield stream.checkpoint()
                             elif event.type == "superstep_completed":
@@ -936,7 +1070,9 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                     if cancellation_signal.is_set():
                         await abort()
                         return
-                    raise _WorkflowRequestError("The workflow stopped without a recoverable background pair.")
+                    raise _PublicResponseFailure(
+                        RuntimeError("The workflow stopped without a recoverable background pair.")
+                    )
             if cancellation_signal.is_set():
                 await abort()
                 return
@@ -951,7 +1087,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 if tracker.oauth_consent_requested or tracker.incomplete_reason is not None
                 else stream.emit_completed(usage=tracker.usage)
             )
-            await run.commit(_snapshot(stream))
+            await run.commit(_stored_snapshot(_snapshot(stream), self._max_stored_output_bytes))
             completed = True
             yield wire(terminal)
         except (asyncio.CancelledError, GeneratorExit):
@@ -960,22 +1096,14 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             raise
         except Exception as exc:
             preserve_for_recovery = False
-            logger.error("Native Responses workflow failed during %s (%s).", phase, type(exc).__name__)
+            wrapped = isinstance(exc, (_InputParserFailure, _FactoryFailure)) and exc.__cause__ is not None
+            cause = exc.__cause__ if wrapped else exc
+            logger.error("Native Responses workflow failed during %s (%s).", phase, type(cause).__name__)
             persisted_abort = await abort()
-            message = (
-                str(exc)
-                if isinstance(exc, (_WorkflowRequestError, WorkflowConflictError, InvalidHostedRequest))
-                else f"Native workflow {phase} failed. Validate the typed input and current scoped continuation, "
-                "or start a fresh workflow lineage."
-            )
+            code, message = _workflow_response_failure(exc, phase)
             if not persisted_abort:
+                code = "server_error"
                 message = "Workflow persistence failed; start a fresh workflow lineage and inspect the host logs."
-            code = (
-                "invalid_prompt"
-                if persisted_abort
-                and isinstance(exc, (_WorkflowRequestError, WorkflowConflictError, InvalidHostedRequest))
-                else "server_error"
-            )
             if sequence == 0:
                 yield wire(stream.emit_created())
                 yield wire(stream.emit_in_progress())

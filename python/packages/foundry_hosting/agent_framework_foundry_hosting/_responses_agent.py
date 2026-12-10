@@ -12,7 +12,6 @@ import logging
 import secrets
 from collections.abc import (
     AsyncGenerator,
-    AsyncIterable,
     Awaitable,
     Callable,
     Generator,
@@ -45,11 +44,7 @@ from agent_framework import (
 )
 from agent_framework._telemetry import mark_feature_used
 from agent_framework._tools import (
-    _load_collected_approval_response_ids,  # pyright: ignore[reportPrivateUsage]
-    _load_pending_approval_ids,  # pyright: ignore[reportPrivateUsage]
     _load_pending_approval_requests,  # pyright: ignore[reportPrivateUsage]
-    _load_queued_approval_ids,  # pyright: ignore[reportPrivateUsage]
-    _store_pending_approval_requests,  # pyright: ignore[reportPrivateUsage]
 )
 from agent_framework.exceptions import AgentFrameworkException
 from agent_framework.observability import OBSERVABILITY_SETTINGS
@@ -74,10 +69,30 @@ from azure.ai.agentserver.responses.streaming._checkpoint import ResponseCheckpo
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 
+from ._agents_shared import (
+    AgentSessionStoreProvider,
+    AgentSource,
+    ExtraFieldsPolicy,
+    ParsedHostedAgentRequest,
+    _approval_aliases,  # pyright: ignore[reportPrivateUsage]
+    _ApprovalOutputError,  # pyright: ignore[reportPrivateUsage]
+    _issued_approval_occurrences,  # pyright: ignore[reportPrivateUsage]
+    _record_emitted_approvals,  # pyright: ignore[reportPrivateUsage]
+    _store_approval_aliases,  # pyright: ignore[reportPrivateUsage]
+    apply_extra_fields_policy,
+    is_agent,
+    parse_agent_turn,
+    resolve_agent,
+    response_extra_fields,
+    validate_agent_source,
+    validate_extra_fields_policy,
+)
 from ._feature_usage import FeatureIndex
 from ._responses_shared import (
     _APPROVAL_DECISIONS_KEY,  # pyright: ignore[reportPrivateUsage]
+    _CONVERSATION_LOCKED_CODE,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_CONVERSATION_CLAIM_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_CONVERSATION_COMMITTED_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_PROVIDER_OUTPUT_COUNT_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -86,12 +101,16 @@ from ._responses_shared import (
     _HOSTED_SERVICE_CHILD_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_SOURCE_CONVERSATION_KEY,  # pyright: ignore[reportPrivateUsage]
     _MAX_APPROVAL_DECISIONS,  # pyright: ignore[reportPrivateUsage]
-    _NATIVE_APPROVAL_ALIASES_KEY,  # pyright: ignore[reportPrivateUsage]
-    _NATIVE_APPROVAL_OCCURRENCE_KEY,  # pyright: ignore[reportPrivateUsage]
     _PUBLIC_STREAM_FAILURE_MESSAGE,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _await_before_signal,  # pyright: ignore[reportPrivateUsage]
+    _busy_conversation_rejection,  # pyright: ignore[reportPrivateUsage]
     _check_input_file_size,  # pyright: ignore[reportPrivateUsage]
+    _conversation_key_from_request,  # pyright: ignore[reportPrivateUsage]
+    _conversation_locked_events,  # pyright: ignore[reportPrivateUsage]
+    _conversation_locked_response,  # pyright: ignore[reportPrivateUsage]
+    _conversation_turn_key,  # pyright: ignore[reportPrivateUsage]
+    _ConversationLockedFailure,  # pyright: ignore[reportPrivateUsage]
     _create_response_event_stream,  # pyright: ignore[reportPrivateUsage]
     _encode_native_approval_id,  # pyright: ignore[reportPrivateUsage]
     _has_token_usage,  # pyright: ignore[reportPrivateUsage]
@@ -109,24 +128,15 @@ from ._responses_shared import (
     _SignalledIterator,  # pyright: ignore[reportPrivateUsage]
 )
 from ._shared import (
-    AgentSessionStoreProvider,
-    AgentSource,
-    ExtraFieldsPolicy,
     FoundryRequestScope,
     InvalidHostedRequest,
-    ParsedHostedAgentRequest,
     ResponsesRequest,
     StoreProvider,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
+    _ParserContractError,  # pyright: ignore[reportPrivateUsage]
+    _RunningTurns,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
-    apply_extra_fields_policy,
-    is_agent,
-    parse_agent_turn,
-    resolve_agent,
-    response_extra_fields,
-    validate_agent_source,
-    validate_extra_fields_policy,
 )
 from ._toolbox import (
     _is_allowed_oauth_consent_link,  # pyright: ignore[reportPrivateUsage]
@@ -136,6 +146,48 @@ from ._toolbox import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _ConversationTurnReservation:
+    def __init__(self, release: Callable[[], None]) -> None:
+        self._release = release
+        self._handler_claimed = False
+        self._handler_finished = False
+        self._response_finished = False
+        self._released = False
+
+    def claim(self) -> None:
+        self._handler_claimed = True
+
+    def handler_finished(self) -> None:
+        self._handler_finished = True
+        self._release_if_finished()
+
+    def response_finished(self) -> None:
+        self._response_finished = True
+        self._release_if_finished()
+
+    def _release_if_finished(self) -> None:
+        if self._released:
+            return
+        if self._response_finished and (not self._handler_claimed or self._handler_finished):
+            self._released = True
+            self._release()
+
+
+class _ResponseWithFinalizer(Response):
+    def __init__(self, response: Response, finalize: Callable[[], None]) -> None:
+        super().__init__(content=b"", status_code=response.status_code)
+        self.raw_headers = response.raw_headers
+        self.background = response.background
+        self._response = response
+        self._finalize = finalize
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await self._response(scope, receive, send)
+        finally:
+            self._finalize()
 
 
 _HOSTED_RESPONSES_HISTORY_SOURCE_ID = "_foundry_responses_history"
@@ -587,50 +639,6 @@ def _native_approval_controls(messages: Sequence[Message]) -> list[Message]:
     return controls
 
 
-def _issued_approval_occurrences(session: AgentSession) -> dict[str, str]:
-    """Return the issued, still-unanswered native approvals keyed by request ID with their occurrence IDs."""
-    pending_requests = _load_pending_approval_requests(session)
-    collected = _load_collected_approval_response_ids(session)
-    issued: dict[str, str] = {}
-    for request_id in _load_pending_approval_ids(session):
-        pending_request = pending_requests.get(request_id)
-        occurrence_id = (
-            None
-            if pending_request is None
-            else pending_request.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
-        )
-        if request_id not in collected and isinstance(occurrence_id, str) and occurrence_id:
-            issued[request_id] = occurrence_id
-    return issued
-
-
-def _approval_aliases(session: AgentSession) -> dict[str, dict[str, str]] | None:
-    """Return the issued caller-facing approval IDs whose native approval request is still pending.
-
-    Aliases for an earlier occurrence of a still-pending request are kept so a stale reply is reported as
-    stale; aliases are dropped once their request is no longer pending. ``None`` means the session predates
-    alias recording, so only the in-handler check can validate replies.
-    """
-    raw_aliases = session.state.get(_NATIVE_APPROVAL_ALIASES_KEY)
-    if not isinstance(raw_aliases, Mapping):
-        return None
-    pending_ids = _load_pending_approval_ids(session)
-    aliases: dict[str, dict[str, str]] = {}
-    for wire_id, raw_alias in cast(Mapping[object, object], raw_aliases).items():
-        if not isinstance(wire_id, str) or not isinstance(raw_alias, Mapping):
-            continue
-        alias = cast(Mapping[object, object], raw_alias)
-        request_id = alias.get("request_id")
-        occurrence_id = alias.get("occurrence_id")
-        if isinstance(request_id, str) and isinstance(occurrence_id, str) and request_id in pending_ids:
-            aliases[wire_id] = {"request_id": request_id, "occurrence_id": occurrence_id}
-    return aliases
-
-
-def _store_approval_aliases(session: AgentSession, aliases: Mapping[str, Mapping[str, str]]) -> None:
-    session.state[_NATIVE_APPROVAL_ALIASES_KEY] = {wire_id: dict(alias) for wire_id, alias in aliases.items()}
-
-
 def _approval_decision_candidates(
     session: AgentSession,
     decisions: Sequence[Item],
@@ -965,8 +973,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
 
         Args:
             agent: The agent to handle responses for, or a sync/async callable that creates one for each request.
-                Factories must declare a required parameter named `request`, accepting a `ResponsesRequest`
-                passed by keyword. Extra parameters must have defaults. The factory may ignore the request.
+                A factory receives a `ResponsesRequest`: by keyword when it has a parameter named `request`,
+                otherwise as its first positional parameter. Other parameters must have defaults. The factory
+                may ignore the request.
                 Factories run after request parsing; the request exposes trusted scope and this turn's input.
                 Use a callable for agents that keep mutable state outside `AgentSession`.
                 `WorkflowAgent` instances and factory results are rejected. Use `ResponsesWorkflowHostServer`
@@ -1147,6 +1156,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         self._background_source: Literal["host_managed", "inference_service"] = background_source
         self._parse_input = parse_input
         self._extra_fields: ExtraFieldsPolicy = extra_fields
+        self._running_turns = _RunningTurns()
+        self._pending_conversation_reservations: dict[tuple[str, str], _ConversationTurnReservation] = {}
         self._bind_request_preflight(prefix=prefix)
         self._host_options = options
         self._uses_agent_server_history = (
@@ -1183,7 +1194,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         """Validate the create request on its own route, before the SDK creates, stores, or streams a response.
 
         A turn the host fails later is still stored by the SDK and returned as history, so input the
-        host does not accept must be an HTTP 400 here.
+        host does not accept must be an HTTP 400 here. The same holds for a request on a named
+        conversation that has a turn running in this process.
         """
         path = f"/{prefix.strip('/')}/responses" if prefix.strip("/") else "/responses"
         for index, route in enumerate(self.router.routes):
@@ -1194,8 +1206,34 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             async def checked_endpoint(
                 request: Request, handler: Callable[[Request], Awaitable[Response]] = endpoint
             ) -> Response:
-                rejection = await self._preflight_request(request)
-                return rejection if rejection is not None else await handler(request)
+                rejection = await self._preflight_request(request) or await _busy_conversation_rejection(
+                    request, self._running_turns
+                )
+                if rejection is not None:
+                    return rejection
+
+                if self._host_options.steerable_conversations:
+                    key = None
+                else:
+                    key = await _conversation_key_from_request(request)
+                reservation: _ConversationTurnReservation | None = None
+                if key is not None:
+                    slot = self._running_turns.start(key)
+                    if slot is None:
+                        return _conversation_locked_response()
+                    reservation = _ConversationTurnReservation(slot.release)
+                    self._pending_conversation_reservations[key] = reservation
+
+                try:
+                    response = await handler(request)
+                except BaseException:
+                    if key is not None and reservation is not None:
+                        self._finish_conversation_reservation(key, reservation)
+                    raise
+
+                if key is None or reservation is None:
+                    return response
+                return _ResponseWithFinalizer(response, lambda: self._finish_conversation_reservation(key, reservation))
 
             self.router.routes[index] = Route(
                 route.path,
@@ -1206,6 +1244,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             )
             return
         raise RuntimeError("The Responses create route is unavailable.")
+
+    def _finish_conversation_reservation(self, key: tuple[str, str], reservation: _ConversationTurnReservation) -> None:
+        if self._pending_conversation_reservations.get(key) is reservation:
+            del self._pending_conversation_reservations[key]
+        reservation.response_finished()
 
     async def _preflight_request(self, request: Request) -> Response | None:
         """Return an HTTP 400 for a request the selected parser cannot accept, or ``None`` to continue."""
@@ -1311,8 +1354,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             raise _InvalidPromptFailure(exc) from None
         except _InputParserFailure:
             raise
-        except (TypeError, ValueError) as exc:
-            raise _InvalidPromptFailure(exc) from None
+        except _ParserContractError as exc:
+            raise _PublicResponseFailure(exc) from None
         try:
             for name in ("stream", "background"):
                 requested = request.get(name) is True
@@ -1363,7 +1406,42 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         request: CreateResponse,
         context: ResponseContext,
         cancellation_signal: asyncio.Event,
-    ) -> AsyncIterable[ResponseStreamEvent | ResponseCheckpointEvent]:
+    ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
+        """Handle the creation of a response; a named conversation runs one turn at a time in this process."""
+        # With steering, the SDK starts a newer turn on a conversation on purpose while it cancels the older one.
+        steering = self._host_options.steerable_conversations
+        key = None if steering else _conversation_turn_key(get_request_context().user_id, context.conversation_id)
+        reservation = self._pending_conversation_reservations.pop(key, None) if key is not None else None
+        slot = None
+        if reservation is not None:
+            reservation.claim()
+        elif key is not None:
+            slot = self._running_turns.start(key)
+        # A recovered response is the turn that was running, so it is never rejected here.
+        if key is not None and slot is None and reservation is None and not context.is_recovery:
+            # Two requests passed the route check at the same instant, and this one lost.
+            for event in _conversation_locked_events(_create_response_event_stream(context, request)):
+                yield event
+            return
+        turn = self._handle_turn(request, context, cancellation_signal)
+        try:
+            async for event in turn:
+                yield event
+        finally:
+            try:
+                await turn.aclose()
+            finally:
+                if reservation is not None:
+                    reservation.handler_finished()
+                elif slot is not None:
+                    slot.release()
+
+    async def _handle_turn(
+        self,
+        request: CreateResponse,
+        context: ResponseContext,
+        cancellation_signal: asyncio.Event,
+    ) -> AsyncGenerator[ResponseStreamEvent | ResponseCheckpointEvent]:
         """Handle the creation of a response."""
         response_event_stream = _create_response_event_stream(context, request)
         if context.is_steered_turn:
@@ -1510,7 +1588,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     "OAuth consent validation",
                     response_event_stream,
                     None,
-                    _PublicResponseFailure(validation_error),
+                    _InvalidPromptFailure(validation_error),
                 ):
                     yield event
                 return
@@ -1536,7 +1614,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     _reject_busy_conversation(session)
                 if previous_response_id is not None and context.conversation_id is None:
                     if session.service_session_id is not None and session.state.get(_HOSTED_SOURCE_CONVERSATION_KEY):
-                        raise _PublicResponseFailure(
+                        raise _InvalidPromptFailure(
                             ValueError("A service-managed downstream conversation cannot be forked.")
                         )
                     session.state.pop(_HOSTED_SOURCE_CONVERSATION_KEY, None)
@@ -2038,9 +2116,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 else context.conversation_id or previous_response_id
             )
             if not stored and session_load_id is not None and self._history_source == "inference_service":
-                raise ValueError(
-                    "store=false cannot resume service-managed history; start a new one-shot request "
-                    "or use history_source='host_managed' or 'agent_managed'."
+                raise _InvalidPromptFailure(
+                    ValueError(
+                        "store=false cannot resume service-managed history; start a new one-shot request "
+                        "or use history_source='host_managed' or 'agent_managed'."
+                    )
                 )
             session_store = (
                 approval_turn.session_store
@@ -2094,7 +2174,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 # The SDK reserves a response ID only while its execution or replay is retained. A later
                 # request reusing a caller-supplied ID must fail here, before the agent and its tools run,
                 # rather than at the create-if-absent snapshot write after them.
-                raise _PublicResponseFailure(
+                raise _InvalidPromptFailure(
                     ValueError("A stored response with this response ID already exists; use a new response ID.")
                 )
             session_ready.set_result(session)
@@ -2142,12 +2222,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     or cast(Mapping[str, Any], provider_state).get("completed") is not True
                 )
             ):
-                raise _PublicResponseFailure(
+                raise _ConversationLockedFailure(
                     ValueError("A provider background response must complete before the next turn.")
                 )
             if previous_response_id is not None and context.conversation_id is None and not context.is_recovery:
                 if session.service_session_id is not None and session.state.get(_HOSTED_SOURCE_CONVERSATION_KEY):
-                    raise _PublicResponseFailure(
+                    raise _InvalidPromptFailure(
                         ValueError("A service-managed downstream conversation cannot be forked.")
                     )
                 if (
@@ -2156,7 +2236,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     and session.service_session_id is not None
                     and session.state.get(_HOSTED_SERVICE_CHILD_KEY)
                 ):
-                    raise _PublicResponseFailure(ValueError("A service-managed downstream response cannot be forked."))
+                    raise _InvalidPromptFailure(ValueError("A service-managed downstream response cannot be forked."))
         except BaseException as ex:
             # Session preparation failed (or the request was cancelled / the stream closed —
             # neither of which is an Exception). Cancel and drain the in-flight message-loading
@@ -2274,62 +2354,28 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 ]
                 if approval_locations:
                     if not stored or session_store is None:
-                        raise ValueError("Approval and user-input continuation requires store=true.")
-                    pending = _load_pending_approval_requests(session)
-                    pending_ids = _load_pending_approval_ids(session)
-                    eligible_ids = pending_ids - _load_queued_approval_ids(session)
-                    emitted_ids = [request.id for _, _, request in approval_locations]
-                    if len(set(emitted_ids)) != len(emitted_ids):
-                        raise _PublicResponseFailure(ValueError("The agent emitted duplicate approval requests."))
+                        raise _InvalidPromptFailure(
+                            ValueError("Approval and user-input continuation requires store=true.")
+                        )
+                    try:
+                        recorded_requests = _record_emitted_approvals(
+                            session, [request for _, _, request in approval_locations]
+                        )
+                    except _ApprovalOutputError as exc:
+                        raise _PublicResponseFailure(ValueError(str(exc))) from None
                     projected_requests: dict[tuple[int, int], Content] = {}
                     approval_aliases = _approval_aliases(session) or {}
-                    assigned_occurrence = False
-                    for update_index, content_index, request in approval_locations:
-                        if request.id in pending_ids and request.id not in eligible_ids:
-                            raise _PublicResponseFailure(
-                                ValueError("The agent emitted an approval request that is not currently pending.")
-                            )
-                        recorded = pending.get(request.id) if request.id in pending_ids else None
-                        comparable = Content.from_dict(recorded.to_dict()) if recorded is not None else None
-                        emitted = Content.from_dict(request.to_dict())
-                        if comparable is not None:
-                            comparable.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY, None)
-                        emitted.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY, None)
-                        if (
-                            request.id is None
-                            or recorded is None
-                            or recorded.function_call is None
-                            or comparable is None
-                            or comparable.to_dict() != emitted.to_dict()
-                        ):
-                            raise _PublicResponseFailure(
-                                ValueError(
-                                    "The agent emitted an approval request without matching native pending state. "
-                                    "Use native agent/session approval handling before the run completes."
-                                )
-                            )
-                        occurrence_id = recorded.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
-                        if not isinstance(occurrence_id, str) or not occurrence_id:
-                            occurrence_id = secrets.token_hex(16)
-                            recorded.additional_properties[_NATIVE_APPROVAL_OCCURRENCE_KEY] = occurrence_id
-                            assigned_occurrence = True
+                    for (update_index, content_index, request), (recorded, occurrence_id) in zip(
+                        approval_locations, recorded_requests, strict=True
+                    ):
+                        native_id = cast(str, recorded.id)
                         projection = copy(request)
-                        projection.id = _encode_native_approval_id(request.id, occurrence_id)
+                        projection.id = _encode_native_approval_id(native_id, occurrence_id)
                         projected_requests[update_index, content_index] = projection
                         # Record the caller-facing ID so the create route can validate replies before streaming.
                         wire_id = IdGenerator.new_mcp_approval_request_item_id(context.response_id)
                         approval_wire_ids[projection.id] = wire_id
-                        approval_aliases[wire_id] = {"request_id": request.id, "occurrence_id": occurrence_id}
-
-                    if any(
-                        (recorded := pending.get(request_id)) is None
-                        or not isinstance(recorded.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY), str)
-                        or not recorded.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
-                        for request_id in eligible_ids
-                    ):
-                        raise _PublicResponseFailure(
-                            ValueError("The agent must emit every unqueued pending approval request in the batch.")
-                        )
+                        approval_aliases[wire_id] = {"request_id": native_id, "occurrence_id": occurrence_id}
 
                     for update_index in {location[0] for location in approval_locations}:
                         projected_update = copy(update_batch[update_index])
@@ -2338,8 +2384,6 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                             for content_index, content in enumerate(update_batch[update_index].contents)
                         ]
                         projected_updates[update_index] = projected_update
-                    if assigned_occurrence:
-                        _store_pending_approval_requests(session, list(pending.values()))
                     _store_approval_aliases(session, approval_aliases)
                     await _set_agent_session(session_store, context.response_id, session)
                     if context.conversation_id is not None and not conversation_already_committed:
@@ -2418,10 +2462,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                             for content in update.contents
                         ):
                             if any(content.type == "oauth_consent_request" for content in update.contents):
-                                raise _PublicResponseFailure(
+                                raise _InvalidPromptFailure(
                                     ValueError("OAuth consent continuation requires store=true.")
                                 )
-                            raise ValueError("Approval and user-input continuation requires store=true.")
+                            raise _InvalidPromptFailure(
+                                ValueError("Approval and user-input continuation requires store=true.")
+                            )
                         if deferred_updates or any(
                             content.type == "function_approval_request" for content in update.contents
                         ):
@@ -2834,7 +2880,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             except Exception as close_error:
                 _log_response_failure("failed tracker cleanup", response_id, close_error)
             tracker.discard_pending_citations()
-        code = "invalid_prompt" if isinstance(ex, _InvalidPromptFailure) else "server_error"
+        if isinstance(ex, _InvalidPromptFailure):
+            code = "invalid_prompt"
+        elif isinstance(ex, _ConversationLockedFailure):
+            code = _CONVERSATION_LOCKED_CODE
+        else:
+            code = "server_error"
         if public_message is not None:
             message = public_message
         elif isinstance(ex, _PublicResponseFailure):

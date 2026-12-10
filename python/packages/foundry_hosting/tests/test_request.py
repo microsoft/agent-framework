@@ -19,7 +19,7 @@ from agent_framework_foundry_hosting import (
     ParsedHostedAgentRequest,
     ResponsesRequest,
 )
-from agent_framework_foundry_hosting._shared import (
+from agent_framework_foundry_hosting._agents_shared import (
     apply_extra_fields_policy,
     parse_agent_turn,
     response_extra_fields,
