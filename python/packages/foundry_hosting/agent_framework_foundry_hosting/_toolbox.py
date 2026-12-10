@@ -701,9 +701,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
             classified_name = _CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT.get()
             if _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.get() is True and classified_name == function.name:
                 expected_mode = "never_require"
-            approval_token = _toolbox_invoked_approval_mode.set(
-                expected_mode
-            )
+            approval_token = _toolbox_invoked_approval_mode.set(expected_mode)
             remote_name = (properties or {}).get(_MCP_REMOTE_NAME_KEY)
             remote_token = _toolbox_invoked_tool_remote_name.set(
                 remote_name if isinstance(remote_name, str) else function.name
@@ -740,27 +738,41 @@ class FoundryToolbox(MCPStreamableHTTPTool):
 
     @override
     async def _ensure_session_identity(self, headers: Mapping[str, str], kwargs: Mapping[str, Any]) -> None:
-        self._snapshot_request_context()
         principal = get_request_context().user_id
         if not self.is_connected:
             if principal != self._toolbox_principal:
                 self._reset_session_discovery_state()
             self._toolbox_principal = principal
-        elif principal != self._toolbox_principal:
+            self._snapshot_request_context()
+            await super()._ensure_session_identity(headers, kwargs)
+            return
+
+        principal_changed = principal != self._toolbox_principal
+        if principal_changed:
             if self._connection is not None and not self._connection.is_framework_owned:
                 raise ToolExecutionException("A caller-supplied Toolbox session cannot change principal.")
             await self._header_operations_idle.wait()
-            self._stage_session_headers(headers, kwargs)
-            try:
-                await self._reconnect_for_identity_change()
-            except (Exception, asyncio.CancelledError):
-                if self.is_connected:
-                    self._discard_pending_session_headers()
-                else:
-                    self._release_connection_kwargs()
-                raise
-            self._toolbox_principal = principal
-        await super()._ensure_session_identity(headers, kwargs)
+
+        previous_context = self._toolbox_request_context
+        previous_connection = self._connection
+        self._snapshot_request_context()
+        try:
+            if principal_changed:
+                self._stage_session_headers(headers, kwargs)
+                try:
+                    await self._reconnect_for_identity_change()
+                except (Exception, asyncio.CancelledError):
+                    if self.is_connected:
+                        self._discard_pending_session_headers()
+                    else:
+                        self._release_connection_kwargs()
+                    raise
+                self._toolbox_principal = principal
+            await super()._ensure_session_identity(headers, kwargs)
+        except (Exception, asyncio.CancelledError):
+            if self.is_connected and self._connection is previous_connection:
+                self._toolbox_request_context = previous_context
+            raise
 
     def _snapshot_request_context(self) -> None:
         context = get_request_context()

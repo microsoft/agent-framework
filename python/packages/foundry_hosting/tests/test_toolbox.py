@@ -38,6 +38,7 @@ from agent_framework.openai import OpenAIChatClient
 from agent_framework.security import SecureMCPToolProxy
 from azure.ai.agentserver.core import (
     FoundryAgentRequestContext,
+    get_request_context,
     reset_request_context,
     set_request_context,
 )
@@ -427,6 +428,98 @@ async def test_cancelled_principal_replacement_retires_unaccepted_client_and_rec
         release.set()
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
+        await toolbox.close()
+
+
+async def test_cancelled_principal_drain_keeps_owner_context_for_recovery() -> None:
+    from anyio import ClosedResourceError
+
+    server = _ToolboxLoopbackServer()
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/mcp")  # type: ignore
+    await _attach_loopback_transport(toolbox, server)
+    entered = asyncio.Event()
+    draining = asyncio.Event()
+    release = asyncio.Event()
+    background_reloads: list[asyncio.Task[None]] = []
+    owner_principals: list[str | None] = []
+    tasks: list[asyncio.Task[Any]] = []
+    listen = toolbox._listen_capability_list_changes
+
+    async def lost_call(*args: Any, **kwargs: Any) -> None:
+        entered.set()
+        await release.wait()
+        raise ClosedResourceError
+
+    async def schedule_catalog_refresh(client: Any) -> None:
+        await listen(client)
+        if len(server.requests_for("initialize")) == 2:
+            owner_principals.append(get_request_context().user_id)
+            background_reloads.append(asyncio.create_task(toolbox.load_tools()))
+
+    try:
+        async with asyncio.timeout(10):
+            with patch.object(toolbox, "_listen_capability_list_changes", side_effect=schedule_catalog_refresh):
+                await _run_with_request_context("shared", toolbox.connect, user_id="principal-a")
+                connection = toolbox._require_connection()
+                assert connection.client is not None
+                wait_idle = toolbox._header_operations_idle.wait
+
+                async def observe_drain() -> bool:
+                    draining.set()
+                    return await wait_idle()
+
+                with patch.object(connection.client, "call_tool", side_effect=lost_call):
+                    first = asyncio.create_task(
+                        _run_with_request_context(
+                            "shared", lambda: toolbox.call_tool("record", marker="a"), user_id="principal-a"
+                        )
+                    )
+                    tasks.append(first)
+                    await entered.wait()
+                    with patch.object(toolbox._header_operations_idle, "wait", side_effect=observe_drain):
+                        second = asyncio.create_task(
+                            _run_with_request_context(
+                                "shared", lambda: toolbox.call_tool("record", marker="b"), user_id="principal-b"
+                            )
+                        )
+                        tasks.append(second)
+                        await draining.wait()
+                        second.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await second
+                    release.set()
+                    await first
+                await asyncio.gather(*background_reloads)
+            assert owner_principals == ["principal-a"]
+            assert toolbox._toolbox_principal == "principal-a"
+            assert len(server.requests_for("initialize")) == 2
+    finally:
+        release.set()
+        for task in tasks + background_reloads:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, *background_reloads, return_exceptions=True)
+        await toolbox.close()
+
+
+@pytest.mark.parametrize(("call_id", "user_id"), [("shared", "principal-b"), ("other", "principal-a")])
+async def test_cancelled_reconnect_before_owner_acceptance_restores_context(call_id: str, user_id: str) -> None:
+    server = _ToolboxLoopbackServer()
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/mcp")  # type: ignore
+    await _attach_loopback_transport(toolbox, server)
+    try:
+        await _run_with_request_context("shared", toolbox.connect, user_id="principal-a")
+        connection = toolbox._connection
+        with (
+            patch.object(toolbox, "_run_on_lifecycle_owner", side_effect=asyncio.CancelledError),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await _run_with_request_context(call_id, toolbox.load_tools, user_id=user_id)
+        assert toolbox.is_connected
+        assert toolbox._connection is connection
+        assert toolbox._toolbox_request_context.user_id == "principal-a"
+        assert toolbox._toolbox_request_context.call_id == "shared"
+    finally:
         await toolbox.close()
 
 
