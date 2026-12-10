@@ -5009,8 +5009,8 @@ class _ListedMCPSkill(MCPSkill):
     manifest belong only to this descriptor on this connection.
 
     A static manifest restricts supporting reads to its exact URIs. A ``dynamic``
-    manifest has no list, so any safe relative path within the skill directory
-    is read on demand.
+    manifest has no list, so supporting files within the skill directory are read
+    on demand. The root ``SKILL.md`` is only available through ``get_content``.
 
     Advertised fields other than name and description remain opaque, including
     allowed-tools: server metadata never grants tool permissions.
@@ -5071,8 +5071,9 @@ class _ListedMCPSkill(MCPSkill):
     async def get_resource(self, name: str) -> SkillResource | None:
         """Fetch a safe relative resource, requiring exact manifest membership for static descriptors.
 
-        Dynamic descriptors have no manifest, so any safe relative path within the
-        skill directory is read on demand, with each path segment percent-encoded.
+        Dynamic descriptors have no manifest, so supporting files are read on demand,
+        with each path segment percent-encoded. The root SKILL.md and its aliases are
+        not supporting resources.
         """
         if not name or not name.strip():
             return None
@@ -5080,6 +5081,14 @@ class _ListedMCPSkill(MCPSkill):
         normalized = self._validate_resource_name(name)
         if normalized is None:
             return None
+
+        # Classify the decoded path without changing the URI sent to the server.
+        path = _fully_unquote(re.split(r"[?#]", normalized, maxsplit=1)[0])
+        if path is not None:
+            segments = [segment for segment in path.split("/") if segment not in ("", ".")]
+            if segments == [self._SKILL_MD_SUFFIX]:
+                logger.debug("Rejecting a supporting read of MCP skill instructions; use load_skill instead.")
+                return None
 
         escaped = self._skill_root_uri + "/".join(quote(segment, safe="") for segment in normalized.split("/"))
         if self._resource_uris is None:

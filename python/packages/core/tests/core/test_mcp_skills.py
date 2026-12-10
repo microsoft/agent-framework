@@ -911,6 +911,34 @@ class TestListedMCPSkill:
             "skill://unit-converter/references/my%20notes%20%231.md", cache_mode="use"
         )
 
+    @pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+    async def test_supporting_resource_tool_leaves_instructions_to_load_skill(
+        self, descriptor: MCPListedSkill, client: AsyncMock, dynamic: bool
+    ) -> None:
+        supporting_uri = "skill://unit-converter/references/SKILL.md"
+        if dynamic:
+            descriptor.resources = "dynamic"
+        else:
+            assert isinstance(descriptor.resources, list)
+            descriptor.resources.append(MCPListedSkillResource(uri=supporting_uri, digest="sha256:" + "0" * 64, size=1))
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        provider = SkillsProvider([skill], disable_read_skill_resource_approval=True)
+        _, _, tools = await provider._create_context(_SOURCE_CTX)  # pyright: ignore[reportPrivateUsage]
+        tools_by_name = {tool.name: tool for tool in tools}
+        read_tool = tools_by_name["read_skill_resource"]
+
+        assert read_tool.approval_mode == "never_require"
+        assert tools_by_name["load_skill"].approval_mode == "always_require"
+        for name in ("SKILL.md", "./SKILL.md", "%53KILL.md", "SKILL.md?version=1", "SKILL.md#instructions"):
+            result = await _invoke_skill_tool(read_tool, skill_name="unit-converter", resource_name=name)
+            assert result[0].text == f"Error: Resource '{name}' not found in skill 'unit-converter'."
+        client.read_resource.assert_not_awaited()
+
+        client.read_resource.return_value = _make_text_result("Supporting content.", uri=supporting_uri)
+        result = await _invoke_skill_tool(read_tool, skill_name="unit-converter", resource_name="references/SKILL.md")
+        assert result[0].text == "Supporting content."
+        client.read_resource.assert_awaited_once_with(supporting_uri, cache_mode="use")
+
 
 class TestMCPSkillsSource:
     """Tests for MCPSkillsSource."""
