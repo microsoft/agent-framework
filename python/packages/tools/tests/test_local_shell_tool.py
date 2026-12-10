@@ -1229,6 +1229,28 @@ async def test_posix_unterminated_heredoc_stays_within_command(shell: str) -> No
         assert session._proc is original_process
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_xtrace_does_not_trace_command_text(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        await session.run("set -x", timeout=5)
+        traced = await session.run(": TRACED_MARKER", timeout=5)
+        assert "TRACED_MARKER" in traced.stderr
+        malformed = await session.run("}", timeout=5)
+        assert malformed.exit_code != 0
+        still_traced = await session.run(": STILL_TRACED_MARKER", timeout=5)
+        assert "STILL_TRACED_MARKER" in still_traced.stderr
+        hidden = await session.run("set +x; : HIDDEN_MARKER", timeout=5)
+        assert "HIDDEN_MARKER" not in hidden.stderr
+        after = await session.run(": UNTRACED_MARKER", timeout=5)
+        assert "UNTRACED_MARKER" not in after.stderr
+
+
 @pytest.mark.parametrize("queue_during_close", [False, True])
 async def test_persistent_close_rejects_queued_commands(queue_during_close: bool) -> None:
     if sys.platform == "win32":
