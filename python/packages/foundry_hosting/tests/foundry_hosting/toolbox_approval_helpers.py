@@ -11,6 +11,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from contextlib import asynccontextmanager
 from importlib import import_module
 from typing import Any, Literal
+from unittest.mock import patch
 
 import httpx as host_httpx
 import httpx2 as httpx
@@ -106,13 +107,18 @@ async def toolbox_connection(
     original = toolbox._httpx_client
     assert original is not None
     await original.aclose()
-    toolbox._httpx_client = httpx.AsyncClient(transport=httpx.MockTransport(server.handle))
-    try:
-        if connect:
-            await toolbox.connect()
-        yield toolbox
-    finally:
-        await toolbox.close()
+    with patch.object(
+        toolbox,
+        "_create_http_client",
+        side_effect=lambda: httpx.AsyncClient(transport=httpx.MockTransport(server.handle)),
+    ):
+        toolbox._httpx_client = toolbox._create_http_client()
+        try:
+            if connect:
+                await toolbox.connect()
+            yield toolbox
+        finally:
+            await toolbox.close()
 
 
 def toolbox_tool(

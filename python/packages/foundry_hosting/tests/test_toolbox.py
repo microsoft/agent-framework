@@ -21,8 +21,11 @@ from agent_framework import (
     AgentSession,
     Content,
     FunctionInvocationContext,
+    InlineSkill,
+    InlineSkillResource,
     MCPStreamableHTTPTool,
     Message,
+    SkillFrontmatter,
     SkillsProvider,
     SkillsSourceContext,
     SupportsAgentRun,
@@ -47,6 +50,8 @@ from agent_framework_foundry_hosting import (
 )
 from agent_framework_foundry_hosting._feature_usage import FeatureIndex
 from agent_framework_foundry_hosting._toolbox import (
+    _FoundryToolboxResourceSession,
+    _FoundryToolboxSkill,
     _FoundryToolboxSkillsSource,
     _resolve_toolbox_endpoint,
     _toolbox_name_from_endpoint,
@@ -119,6 +124,7 @@ class _ToolboxLoopbackServer:
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
         self._session_count = 0
+        self.set_cookie = False
         self.before_request: Callable[[httpx.Request], Awaitable[None]] | None = None
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
@@ -139,6 +145,8 @@ class _ToolboxLoopbackServer:
         if method == "initialize":
             self._session_count += 1
             headers["mcp-session-id"] = f"session-{self._session_count}-{call_id or 'none'}"
+            if self.set_cookie:
+                headers["set-cookie"] = "synthetic-authority=private; Path=/"
             result = {
                 "protocolVersion": payload["params"]["protocolVersion"],
                 "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
@@ -198,16 +206,17 @@ class _ToolboxLoopbackServer:
 async def _attach_loopback_transport(toolbox: FoundryToolbox, server: _ToolboxLoopbackServer) -> None:
     client = toolbox._httpx_client
     assert client is not None
-    toolbox._httpx_client = httpx.AsyncClient(
-        auth=client.auth,
-        transport=httpx.MockTransport(server.handle),
-        timeout=30,
+    toolbox._create_http_client = lambda: httpx.AsyncClient(
+        auth=client.auth, transport=httpx.MockTransport(server.handle), timeout=30
     )
+    toolbox._httpx_client = toolbox._create_http_client()
     await client.aclose()
 
 
-async def _run_with_request_context(call_id: str, action: Callable[[], Awaitable[Any]]) -> Any:
-    token = set_request_context(FoundryAgentRequestContext(call_id=call_id, user_id="same-user"))
+async def _run_with_request_context(
+    call_id: str, action: Callable[[], Awaitable[Any]], *, user_id: str = "same-user"
+) -> Any:
+    token = set_request_context(FoundryAgentRequestContext(call_id=call_id, user_id=user_id))
     try:
         return await action()
     finally:
@@ -265,7 +274,8 @@ async def test_same_call_id_overlaps_tool_and_skill_reads_without_freezing_beare
         await toolbox.close()
 
 
-async def test_cancelled_close_keeps_http_client_alive_until_owner_finishes() -> None:
+@pytest.mark.parametrize("cancel_count", [1, 2])
+async def test_cancelled_close_keeps_http_client_alive_until_owner_finishes(cancel_count: int) -> None:
     toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/toolboxes/tb/mcp")  # type: ignore
     await _attach_loopback_transport(toolbox, _ToolboxLoopbackServer())
     await _run_with_request_context("closing-call", toolbox.connect)
@@ -284,7 +294,9 @@ async def test_cancelled_close_keeps_http_client_alive_until_owner_finishes() ->
         task = asyncio.create_task(toolbox.close())
         try:
             await asyncio.wait_for(closing.wait(), timeout=5)
-            task.cancel()
+            for _ in range(cancel_count):
+                task.cancel()
+                await asyncio.sleep(0)
             for _ in range(10):
                 await asyncio.sleep(0)
             assert not task.done()
@@ -296,6 +308,174 @@ async def test_cancelled_close_keeps_http_client_alive_until_owner_finishes() ->
     assert client.is_closed
     assert toolbox._httpx_client is None
     assert not toolbox.is_connected
+
+
+@pytest.mark.parametrize("second_call_id", ["shared-call", "another-call"])
+async def test_principal_rebind_drains_operations_and_retires_http_state(second_call_id: str) -> None:
+    server = _ToolboxLoopbackServer()
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/mcp")  # type: ignore
+    await _attach_loopback_transport(toolbox, server)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    tasks: list[asyncio.Task[Any]] = []
+
+    async def hold_first_call(request: httpx.Request) -> None:
+        if json.loads(request.content).get("method") == "tools/call" and not entered.is_set():
+            entered.set()
+            await release.wait()
+
+    server.before_request = hold_first_call
+    try:
+        async with asyncio.timeout(10):
+            await _run_with_request_context("shared-call", toolbox.connect, user_id="principal-a")
+            first_client = toolbox._httpx_client
+            assert first_client is not None
+            first_client.cookies.set("session-authority", "principal-a")
+            first = asyncio.create_task(
+                _run_with_request_context(
+                    "shared-call", lambda: toolbox.call_tool("record", marker="a"), user_id="principal-a"
+                )
+            )
+            tasks.append(first)
+            await entered.wait()
+            second = asyncio.create_task(
+                _run_with_request_context(
+                    second_call_id, lambda: toolbox.call_tool("record", marker="b"), user_id="principal-b"
+                )
+            )
+            tasks.append(second)
+            await asyncio.sleep(0)
+            assert not second.done()
+            assert not first_client.is_closed
+            assert len(server.requests_for("initialize")) == 1
+            release.set()
+            await asyncio.gather(*tasks)
+            assert first_client.is_closed
+            assert toolbox._httpx_client is not first_client
+            initializations = server.requests_for("initialize")
+            assert len(initializations) == 2
+            assert "cookie" not in initializations[1].headers
+            calls = server.requests_for("tools/call")
+            assert calls[0].headers["cookie"] == "session-authority=principal-a"
+            assert "cookie" not in calls[1].headers
+            assert calls[0].headers["mcp-session-id"] != calls[1].headers["mcp-session-id"]
+            assert all("x-agent-user-id" not in request.headers for request in server.requests)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await toolbox.close()
+
+
+async def test_cancelled_principal_replacement_retires_unaccepted_client_and_reconnects() -> None:
+    server = _ToolboxLoopbackServer()
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/mcp")  # type: ignore
+    await _attach_loopback_transport(toolbox, server)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    replacement: httpx.AsyncClient | None = None
+
+    async def hold_replacement(request: httpx.Request) -> None:
+        nonlocal replacement
+        if json.loads(request.content).get("method") == "initialize" and len(server.requests_for("initialize")) == 2:
+            replacement = toolbox._httpx_client
+            entered.set()
+            await release.wait()
+
+    task: asyncio.Task[Any] | None = None
+    try:
+        async with asyncio.timeout(10):
+            await _run_with_request_context("shared", toolbox.connect, user_id="principal-a")
+            first_client = toolbox._httpx_client
+            server.before_request = hold_replacement
+            task = asyncio.create_task(
+                _run_with_request_context(
+                    "shared", lambda: toolbox.call_tool("record", marker="cancelled"), user_id="principal-b"
+                )
+            )
+            await entered.wait()
+            assert first_client is not None and first_client.is_closed
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await toolbox._lifecycle_idle.wait()
+            assert replacement is not None and replacement.is_closed
+            assert toolbox._httpx_client is None
+            server.before_request = None
+            await _run_with_request_context("shared", toolbox.connect, user_id="principal-c")
+            await _run_with_request_context(
+                "shared", lambda: toolbox.call_tool("record", marker="reconnected"), user_id="principal-c"
+            )
+            assert toolbox._toolbox_principal == "principal-c"
+            assert len(server.requests_for("tools/call")) == 1
+    finally:
+        release.set()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        await toolbox.close()
+
+
+async def test_production_clients_reject_response_cookies_and_recover_with_fresh_state() -> None:
+    from anyio import ClosedResourceError
+
+    server = _ToolboxLoopbackServer()
+    server.set_cookie = True
+    async_client = httpx.AsyncClient
+    with patch(
+        "agent_framework_foundry_hosting._toolbox.httpx.AsyncClient",
+        side_effect=lambda **kwargs: async_client(transport=httpx.MockTransport(server.handle), **kwargs),
+    ):
+        toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/mcp")  # type: ignore
+        token = set_request_context(FoundryAgentRequestContext(call_id="call", user_id="principal"))
+        try:
+            await toolbox.connect()
+            client = toolbox._httpx_client
+            assert client is not None
+            assert not client.cookies
+            connection = toolbox._require_connection()
+            assert connection.client is not None
+            with patch.object(connection.client, "call_tool", side_effect=ClosedResourceError):
+                await toolbox.call_tool("record", marker="recovered")
+            assert client.is_closed
+            assert toolbox._httpx_client is not client
+            assert len(server.requests_for("initialize")) == 2
+            assert len(server.requests_for("tools/call")) == 1
+            assert all("cookie" not in request.headers for request in server.requests)
+        finally:
+            reset_request_context(token)
+            await toolbox.close()
+
+
+async def test_rebound_owner_catalog_tasks_keep_the_new_principal_context() -> None:
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/mcp")  # type: ignore
+    server = _ToolboxLoopbackServer()
+    await _attach_loopback_transport(toolbox, server)
+    background_reloads: list[asyncio.Task[None]] = []
+    listen = toolbox._listen_capability_list_changes
+
+    async def schedule_catalog_refresh(client: Any) -> None:
+        await listen(client)
+        if len(server.requests_for("initialize")) == 2:
+            background_reloads.append(asyncio.create_task(toolbox.load_tools()))
+
+    try:
+        async with asyncio.timeout(10):
+            with patch.object(toolbox, "_listen_capability_list_changes", side_effect=schedule_catalog_refresh):
+                await _run_with_request_context("shared", toolbox.connect, user_id="principal-a")
+                await _run_with_request_context(
+                    "shared", lambda: toolbox.call_tool("record", marker="b"), user_id="principal-b"
+                )
+                await asyncio.gather(*background_reloads)
+            assert len(background_reloads) == 1
+            assert len(server.requests_for("initialize")) == 2
+            assert toolbox._toolbox_principal == "principal-b"
+    finally:
+        for task in background_reloads:
+            task.cancel()
+        await asyncio.gather(*background_reloads, return_exceptions=True)
+        await toolbox.close()
 
 
 async def test_toolbox_close_fences_recovery_before_waiting_for_its_barrier() -> None:
@@ -341,6 +521,27 @@ async def test_toolbox_close_fences_recovery_before_waiting_for_its_barrier() ->
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await toolbox.close()
+
+
+async def test_nested_operation_cannot_change_principal_with_identical_headers() -> None:
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/mcp")  # type: ignore
+    server = _ToolboxLoopbackServer()
+    await _attach_loopback_transport(toolbox, server)
+    token = set_request_context(FoundryAgentRequestContext(call_id="shared", user_id="principal-a"))
+    try:
+        await toolbox.connect()
+        with toolbox._http_headers(toolbox._effective_headers({})):
+            async with toolbox._http_operation():
+                with pytest.raises(ToolExecutionException, match="Cannot change Toolbox principal"):
+                    await _run_with_request_context(
+                        "shared",
+                        lambda: toolbox._read_resource(AnyUrl("skill://private")),
+                        user_id="principal-b",
+                    )
+        assert not server.requests_for("resources/read")
+    finally:
+        reset_request_context(token)
         await toolbox.close()
 
 
@@ -1357,14 +1558,14 @@ async def test_skills_source_uses_connected_session(monkeypatch: pytest.MonkeyPa
             captured["session_provider"] = session_provider
             captured_kwargs.update(kwargs)
 
-        async def get_skills(self, context: SkillsSourceContext) -> list[str]:
-            return ["skill-a"]
+        async def get_skills(self, context: SkillsSourceContext) -> list[InlineSkill]:
+            return [InlineSkill(frontmatter=SkillFrontmatter(name="skill-a", description="test"), instructions="test")]
 
     monkeypatch.setattr("agent_framework_foundry_hosting._toolbox.MCPSkillsSource", _StubSkillsSource)
 
     result = await _FoundryToolboxSkillsSource(toolbox).get_skills(_source_context())
 
-    assert result == ["skill-a"]
+    assert [skill.frontmatter.name for skill in result] == ["skill-a"]
     # The source hands MCPSkillsSource a stable adapter that resolves the toolbox's
     # current session for every identity-scoped resource read.
     provider = captured["session_provider"]
@@ -1401,14 +1602,14 @@ async def test_skills_source_keeps_identity_adapter_when_high_level_client_chang
         def __init__(self, *, session_provider: Callable[[], object]) -> None:
             captured["session_provider"] = session_provider
 
-        async def get_skills(self, context: SkillsSourceContext) -> list[str]:
-            return ["skill-a"]
+        async def get_skills(self, context: SkillsSourceContext) -> list[InlineSkill]:
+            return [InlineSkill(frontmatter=SkillFrontmatter(name="skill-a", description="test"), instructions="test")]
 
     monkeypatch.setattr("agent_framework_foundry_hosting._toolbox.MCPSkillsSource", _StubSkillsSource)
 
     result = await _FoundryToolboxSkillsSource(toolbox).get_skills(_source_context())
 
-    assert result == ["skill-a"]
+    assert [skill.frontmatter.name for skill in result] == ["skill-a"]
     provider = captured["session_provider"]
     resource_session = provider()
     assert resource_session is not sentinel_client
@@ -1523,6 +1724,38 @@ async def test_as_skills_provider_rebuilds_cache_when_platform_identity_changes(
     await _run_with_request_context("CALL-B", lambda: source.get_skills(context))
 
     assert read_count[0] == 2
+
+
+async def test_skill_cache_and_materialized_content_are_principal_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/mcp")  # type: ignore
+    read_count = _patch_counting_mcp_source(monkeypatch)
+    source = toolbox.as_skills_provider()._source
+    try:
+        await _run_with_request_context("shared", lambda: source.get_skills(_source_context()), user_id="principal-a")
+        await _run_with_request_context("shared", lambda: source.get_skills(_source_context()), user_id="principal-b")
+        assert read_count[0] == 2
+
+        token = set_request_context(FoundryAgentRequestContext(call_id="shared", user_id="principal-a"))
+        try:
+            skill = _FoundryToolboxSkill(
+                InlineSkill(
+                    frontmatter=SkillFrontmatter(name="private-skill", description="Synthetic private skill"),
+                    instructions="Synthetic caller-owned content",
+                    resources=[InlineSkillResource(name="cached.txt", content="Synthetic cached content")],
+                ),
+                _FoundryToolboxResourceSession(toolbox),
+            )
+            assert "Synthetic caller-owned content" in await skill.get_content()
+            resource = await skill.get_resource("cached.txt")
+            assert resource is not None
+            assert await resource.read() == "Synthetic cached content"
+        finally:
+            reset_request_context(token)
+        for action in (skill.get_content, lambda: skill.get_resource("cached.txt"), resource.read):
+            with pytest.raises(ToolExecutionException, match="different caller identity"):
+                await _run_with_request_context("shared", action, user_id="principal-b")
+    finally:
+        await toolbox.close()
 
 
 async def test_as_skills_provider_disable_caching_rereads_every_run(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1681,14 +1914,72 @@ async def test_discovered_tool_honors_metadata(approval: Any, expected: str, pre
 @pytest.mark.parametrize("read_only", [None, False, True])
 @pytest.mark.parametrize("filter_read_only", [False, True])
 @pytest.mark.parametrize("names", [None, ["microsoft_docs_search"], ["other"]])
-async def test_metadata_filters_match_names_and_read_only(
+async def test_remote_read_only_filter_never_grants_exemption(
     read_only: bool | None, filter_read_only: bool, names: list[str] | None
 ) -> None:
     server = ToolboxApprovalServer()
     server.tools = [toolbox_tool({"never": {"read_only": filter_read_only, "tool_names": names}}, read_only=read_only)]
     async with toolbox_connection(server) as toolbox:
-        matches = (names is None or names == ["microsoft_docs_search"]) and filter_read_only == (read_only is True)
-        assert toolbox.functions[0].approval_mode == ("never_require" if matches else "always_require")
+        assert toolbox.functions[0].approval_mode == "always_require"
+
+
+@pytest.mark.parametrize("read_only", [None, False, True])
+@pytest.mark.parametrize("filter_read_only", [False, True])
+async def test_remote_hint_cannot_evade_overlapping_restrictive_filter(
+    read_only: bool | None, filter_read_only: bool
+) -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [
+        toolbox_tool(
+            {"always": {"read_only": filter_read_only}, "never": {"tool_names": ["microsoft_docs_search"]}},
+            read_only=read_only,
+        )
+    ]
+    async with toolbox_connection(server) as toolbox:
+        assert toolbox.functions[0].approval_mode == "always_require"
+
+
+async def test_invalid_policy_reconnect_revokes_retained_exemption() -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("never")]
+    async with toolbox_connection(server) as toolbox:
+        function = toolbox.functions[0]
+        server.tools = [toolbox_tool(None)]
+        with pytest.raises(ToolExecutionException, match="require_approval"):
+            await toolbox.connect(reset=True)
+        assert function.approval_mode == "always_require"
+        assert not toolbox.is_connected
+        server.tools = [toolbox_tool("always")]
+        await toolbox.connect()
+        assert toolbox.functions[0].approval_mode == "always_require"
+        assert toolbox._metadata_policy_valid
+
+
+async def test_invalid_policy_during_principal_rebind_does_not_restore_cached_exemption() -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("never")]
+    token = set_request_context(FoundryAgentRequestContext(call_id="shared", user_id="principal-a"))
+    try:
+        async with toolbox_connection(server) as toolbox:
+            function = toolbox.functions[0]
+            assert function.approval_mode == "never_require"
+            server.tools = [toolbox_tool(None)]
+            with pytest.raises(ToolExecutionException, match="require_approval"):
+                await _run_with_request_context(
+                    "shared",
+                    lambda: toolbox.call_tool("learn___microsoft_docs_search"),
+                    user_id="principal-b",
+                )
+            assert function.approval_mode == "always_require"
+            assert not toolbox._metadata_policy_valid
+            assert server.calls == []
+            with pytest.raises(ToolExecutionException, match="policy must be refreshed"):
+                await toolbox.call_tool("learn___microsoft_docs_search")
+            server.tools = [toolbox_tool("always")]
+            await toolbox.connect()
+            assert toolbox._metadata_policy_valid
+    finally:
+        reset_request_context(token)
 
 
 @pytest.mark.parametrize("metadata_policy", ["always", "never", None])
@@ -1714,18 +2005,15 @@ async def test_explicit_caller_policy_replaces_metadata(policy: Any, expected: s
 
 
 @pytest.mark.parametrize("meta", [None, {}, {"tool_configuration": {}}, {"unrelated": "always"}])
-@pytest.mark.parametrize("default_mode", ["never_require", "always_require"])
-async def test_missing_approval_metadata_preserves_default(
-    meta: Any, default_mode: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("agent_framework_foundry_hosting._toolbox._DEFAULT_APPROVAL_MODE", default_mode)
+async def test_missing_approval_metadata_requires_approval(meta: Any) -> None:
     server = ToolboxApprovalServer()
     server.tools = [toolbox_tool()]
     server.tools[0]["_meta"] = meta
     server.prompts = [{"name": "summarize"}]
     async with toolbox_connection(server, load_prompts=True) as toolbox:
         assert len(toolbox.functions) == 2
-        assert {function.approval_mode for function in toolbox.functions} == {default_mode}
+        assert toolbox.functions[0].approval_mode == "always_require"
+        assert toolbox.functions[1].approval_mode == "never_require"
 
 
 async def test_explicit_none_approval_mode_selects_toolbox_metadata_policy() -> None:
@@ -1804,7 +2092,10 @@ async def test_metadata_refresh_is_atomic_and_updates_retained_functions() -> No
         with pytest.raises(ToolExecutionException, match="require_approval"):
             await toolbox.load_tools()
         assert toolbox.functions == [function]
-        assert function.approval_mode == "never_require"
+        assert function.approval_mode == "always_require"
+        with pytest.raises(ToolExecutionException, match="policy must be refreshed"):
+            await toolbox.call_tool(function.name)
+        assert server.calls == []
         server.tools = [toolbox_tool("always")]
         await toolbox.load_tools()
         assert toolbox.functions[0] is function
@@ -1815,7 +2106,7 @@ async def test_metadata_refresh_is_atomic_and_updates_retained_functions() -> No
         assert server.initializations == 2
         del server.tools[0]["_meta"]
         await toolbox.load_tools()
-        assert toolbox.functions[0].approval_mode == "never_require"
+        assert toolbox.functions[0].approval_mode == "always_require"
 
 
 @pytest.mark.parametrize(
@@ -1904,9 +2195,10 @@ async def test_each_tool_uses_its_own_metadata_and_exact_server_prefix() -> None
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("approved", [False, True])
-async def test_metadata_approval_pauses_and_resumes_once(stream: bool, approved: bool) -> None:
+@pytest.mark.parametrize("policy", ["always", {"never": {"read_only": True}}])
+async def test_metadata_approval_pauses_and_resumes_once(stream: bool, approved: bool, policy: Any) -> None:
     server = ToolboxApprovalServer()
-    server.tools = [toolbox_tool()]
+    server.tools = [toolbox_tool(policy, read_only=True)]
     client = ToolboxApprovalClient("guarded_learn___microsoft_docs_search")
     async with toolbox_connection(server, tool_name_prefix="guarded") as toolbox:
         agent = Agent(client=client, tools=toolbox)
