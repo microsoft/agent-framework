@@ -175,6 +175,38 @@ class ToolboxApprovalClient(FunctionInvocationLayer[Any], BaseChatClient[Any]):
         return ResponseStream(updates(), finalizer=ChatResponse.from_updates) if stream else complete()
 
 
+class MixedApprovalClient(FunctionInvocationLayer[Any], BaseChatClient[Any]):
+    def __init__(self, tool_names: tuple[str, str]) -> None:
+        super().__init__()
+        self.tool_names = tool_names
+        self.calls: list[list[Message]] = []
+
+    def _inner_get_response(
+        self,
+        *,
+        messages: Sequence[Message],
+        stream: bool,
+        options: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+        self.calls.append(list(messages))
+        if len(self.calls) == 1:
+            contents = [
+                Content.from_function_call(call_id="call-mixed-1", name=self.tool_names[0], arguments="{}"),
+                Content.from_function_call(call_id="call-mixed-2", name=self.tool_names[1], arguments="{}"),
+            ]
+        else:
+            contents = [Content.from_text("done")]
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            yield ChatResponseUpdate(role="assistant", contents=contents)
+
+        async def complete() -> ChatResponse:
+            return ChatResponse(messages=[Message("assistant", contents=contents)])
+
+        return ResponseStream(updates(), finalizer=ChatResponse.from_updates) if stream else complete()
+
+
 class ToolboxConsentServer(ToolboxApprovalServer):
     def __init__(self) -> None:
         super().__init__()

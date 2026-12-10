@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -19,19 +19,14 @@ import pytest
 from agent_framework import (
     Agent,
     AgentSession,
-    BaseChatClient,
-    ChatResponse,
-    ChatResponseUpdate,
     Content,
     FunctionInvocationContext,
-    FunctionInvocationLayer,
     FunctionMiddleware,
     FunctionTool,
     InlineSkill,
     InlineSkillResource,
     MCPStreamableHTTPTool,
     Message,
-    ResponseStream,
     SkillFrontmatter,
     SkillsProvider,
     SkillsSourceContext,
@@ -74,6 +69,7 @@ from .foundry_hosting.toolbox_approval_helpers import (  # pyrefly: ignore[missi
     ConsentModelServer,
     ConsentPendingInput,
     ConsentSessionStoreProvider,
+    MixedApprovalClient,
     ToolboxApprovalClient,
     ToolboxApprovalServer,
     ToolboxConsentServer,
@@ -126,38 +122,6 @@ class _FakeAsyncCredential:
     async def get_token(self, *scopes: str, **kwargs: object) -> _FakeAccessToken:
         self.scopes.extend(scopes)
         return _FakeAccessToken(self._token)
-
-
-class _MixedApprovalClient(FunctionInvocationLayer[Any], BaseChatClient[Any]):
-    def __init__(self, tool_names: tuple[str, str]) -> None:
-        super().__init__()
-        self.tool_names = tool_names
-        self.calls: list[list[Message]] = []
-
-    def _inner_get_response(
-        self,
-        *,
-        messages: Sequence[Message],
-        stream: bool,
-        options: Mapping[str, Any],
-        **kwargs: Any,
-    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
-        self.calls.append(list(messages))
-        if len(self.calls) == 1:
-            contents = [
-                Content.from_function_call(call_id="call-mixed-1", name=self.tool_names[0], arguments="{}"),
-                Content.from_function_call(call_id="call-mixed-2", name=self.tool_names[1], arguments="{}"),
-            ]
-        else:
-            contents = [Content.from_text("done")]
-
-        async def updates() -> AsyncIterator[ChatResponseUpdate]:
-            yield ChatResponseUpdate(role="assistant", contents=contents)
-
-        async def complete() -> ChatResponse:
-            return ChatResponse(messages=[Message("assistant", contents=contents)])
-
-        return ResponseStream(updates(), finalizer=ChatResponse.from_updates) if stream else complete()
 
 
 class _ToolboxLoopbackServer:
@@ -2525,7 +2489,7 @@ async def test_mixed_approval_resume_rechecks_hidden_exemption_after_policy_refr
     token = set_request_context(FoundryAgentRequestContext(call_id="call-a", user_id="same-user"))
     try:
         async with toolbox_connection(server) as toolbox:
-            chat_client = _MixedApprovalClient(("learn___always", "learn___exempt"))
+            chat_client = MixedApprovalClient(("learn___always", "learn___exempt"))
             agent = Agent(client=chat_client, tools=toolbox)
             session = agent.create_session()
             if stream:
