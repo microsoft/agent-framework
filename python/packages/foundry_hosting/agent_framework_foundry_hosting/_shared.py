@@ -543,11 +543,12 @@ def _request_call_style(  # pyright: ignore[reportUnusedFunction]
     ):
         try:
             signature.bind(request=object())
-        except TypeError:
-            pass
-        else:
-            return "keyword"
+        except TypeError as exc:
+            raise TypeError(message) from exc
+        return "keyword"
     first = next(iter(signature.parameters.values()), None)
+    if named is not None and named.kind is inspect.Parameter.POSITIONAL_ONLY and first is not named:
+        raise TypeError(message)
     if first is not None and (
         first.kind is inspect.Parameter.VAR_POSITIONAL
         or (

@@ -162,6 +162,7 @@ REJECTED_FACTORIES: dict[str, Callable[..., Any]] = {
     "variadic_keyword": lambda **request: None,
     "second_required_positional": lambda request, dependency: None,
     "second_required_keyword": lambda request, *, dependency: None,
+    "required_dependency_before_optional_request": lambda dependency, request=None: None,
 }
 
 
