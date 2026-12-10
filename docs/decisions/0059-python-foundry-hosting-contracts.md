@@ -137,6 +137,43 @@ Close factory-owned context-managed agents for the request, including failure an
 Applications own cleanup of other resources they create; caller-owned shared resources must not be closed.
 State needed across requests belongs in supported stores, not request-owned instance fields.
 
+### Failure reporting
+
+Sort every failed request into one class on all four hosts, and report each class in one way for each protocol.
+The class answers who must act. The caller corrects the request, or reloads the state and sends a fitting turn.
+The developer or the operator handles everything else.
+
+The Responses protocol has no handler-raised HTTP 400: the AgentServer Responses SDK creates the response
+before the host runs. A Responses host therefore reports a failure as `response.failed` with a code, and uses
+the codes of the OpenAI service: `invalid_prompt` for a caller mistake, `conversation_locked` for a turn that
+lost to another request, `server_error` for the rest. The Invocations protocol defines no error body. An
+Invocations host uses the HTTP status that RFC 9110 gives each class and one error object,
+`{"message", "code", "status"}`: inside `{"error": {...}}` for a JSON body, which is the envelope that the
+AgentServer SDK uses for its own errors, and as the data of an SSE `error` event after the stream started.
+
+| Failure | Responses | Invocations |
+| --- | --- | --- |
+| Body is not JSON or not an object | HTTP 400 (SDK) | 400 `invalid_request` |
+| Request rejected with `InvalidHostedRequest` (default policy, `parse_input`, factory) | `invalid_prompt`, message | 400 `invalid_request`, message |
+| `parse_input` or factory raises another exception or returns the wrong type; setup does not permit the turn | `server_error` | 500 `request_preparation_failed` |
+| Turn has a wrong type or option | `invalid_prompt`, reason | 400 `invalid_workflow_turn`, reason |
+| Turn does not fit the stored state | `invalid_prompt`, reason | 409 `invalid_workflow_turn`, reason |
+| Another request advanced the state first | `conversation_locked` | 409 `session_conflict` or `workflow_conflict` |
+| Workflow lineage is blocked | `invalid_prompt` | 409 `workflow_blocked` |
+| Output cannot be sent | `server_error` | 500 `invalid_workflow_output` |
+| Agent, workflow or storage fails | `server_error` | 500 `invocation_failed` or `workflow_invocation_failed` |
+
+Return only the message of an `InvalidHostedRequest` and host-authored text. Log every other exception and
+replace its text, so that library exception text never reaches the caller. Classify by the place of the failure,
+not by the type of a developer's exception: an exception from `parse_input` or a factory is wrapped before the
+host maps it, so its type cannot select a caller-visible code. A `TypeError` or `ValueError` from a parser is
+therefore an internal failure on every host; `InvalidHostedRequest` is the one way to reject input. The single
+exception is an Invocations parser that lets a JSON decoding error escape: the parser reads the raw body itself,
+so the host reports the caller's malformed body as 400 `invalid_request` with fixed text.
+
+On the Responses workflow host, `invalid_prompt` and `conversation_locked` state that the stored workflow is
+unchanged. Report them only after the turn's claim is released; when that write fails, report `server_error`.
+
 ### Trust boundaries
 
 Trusted request context exists only behind the Foundry platform, which authenticates callers, supplies the user,

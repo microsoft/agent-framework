@@ -2293,6 +2293,7 @@ async def test_toolbox_oauth_consent_rejects_unstored_requests(
         )
         response, _ = await post_consent_response(host, {"input": "Run the tools", "stream": stream, "store": False})
         assert response["status"] == "failed", response
+        assert response["error"]["code"] == "invalid_prompt", response
         assert "requires store=true" in response["error"]["message"]
         assert not any(item["type"] == "oauth_consent_request" for item in response["output"])
         assert await sessions.store.get(response["id"]) is None

@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, TypeVar
 
+import httpx
 from agent_framework import (
     Agent,
     AgentExecutor,
@@ -32,8 +34,10 @@ from agent_framework import (
     handler,
     response_handler,
 )
+from azure.ai.agentserver.responses import InMemoryResponseProvider
+from starlette.requests import Request
 
-from agent_framework_foundry_hosting import AgentSessionStoreProvider
+from agent_framework_foundry_hosting import AgentSessionStoreProvider, ResponsesRequest, WorkflowTurn
 
 BuiltT = TypeVar("BuiltT")
 
@@ -243,3 +247,133 @@ class StampedExecutor(Executor):
 
 class SubclassedSessionStoreProvider(AgentSessionStoreProvider):
     """Subclass of the default session store provider that changes no behavior."""
+
+
+def is_responses_host(host_type: type[Any]) -> bool:
+    return host_type.__name__.startswith("Responses")
+
+
+def is_workflow_host(host_type: type[Any]) -> bool:
+    return "Workflow" in host_type.__name__
+
+
+async def parse_invocations_text_turn(request: Request) -> WorkflowTurn[str]:
+    """Read ``{"text": ..., "stream": ...}`` as one workflow turn."""
+    payload = await request.json()
+    return WorkflowTurn(input=payload["text"], stream=payload.get("stream", False))
+
+
+def parse_responses_text_turn(request: ResponsesRequest) -> WorkflowTurn[str]:
+    """Read the request's input text as one workflow turn."""
+    return WorkflowTurn(input=request.get_input_text())
+
+
+def build_host(host_type: type[Any], *, parse_input: Any = None, source: Any = None, **settings: Any) -> Any:
+    """Construct one of the four hosts on local in-memory state.
+
+    ``source`` is the agent, the workflow, or a factory; the default is a minimal agent or workflow factory.
+    A workflow host needs a parser; the default reads text for its protocol.
+    """
+    settings.setdefault("agent_server_kwargs", {"configure_observability": None})
+    if is_responses_host(host_type):
+        settings.setdefault("response_store", InMemoryResponseProvider())
+    if is_workflow_host(host_type):
+        default_parser = parse_responses_text_turn if is_responses_host(host_type) else parse_invocations_text_turn
+        return host_type(
+            source or (lambda request: build_minimal_workflow()),
+            parse_input=parse_input or default_parser,
+            **settings,
+        )
+    if parse_input is not None:
+        settings["parse_input"] = parse_input
+    if source is None:
+        # The Responses agent host manages history for the agent, which requires a framework agent.
+        source = (
+            Agent(client=ContextChatClient([], text="ok"), name="agent")
+            if is_responses_host(host_type)
+            else MinimalAgent()
+        )
+    return host_type(source, **settings)
+
+
+@dataclass(frozen=True)
+class HostFailure:
+    """A failure as the caller sees it, in one shape for both protocols.
+
+    ``status`` is the ``status`` member of an Invocations error object; a Responses error has none.
+    ``text`` is the complete response text, for checks that no private text reached the caller.
+    """
+
+    http_status: int
+    code: str
+    message: str
+    status: int | None
+    text: str
+
+
+def invocation_failure(response: httpx.Response) -> HostFailure:
+    """Read the error object of a failed Invocations call from the JSON body or the last SSE event."""
+    if response.headers["content-type"].startswith("text/event-stream"):
+        frames = [frame for frame in response.text.split("\n\n") if frame.startswith("event: ")]
+        assert frames, response.text
+        event, data = frames[-1].split("\n", 1)
+        assert event == "event: error", response.text
+        error = json.loads(data.removeprefix("data: "))
+    else:
+        body = response.json()
+        assert set(body) == {"error"}, body
+        error = body["error"]
+        assert error["status"] == response.status_code, body
+    assert set(error) == {"message", "code", "status"}, error
+    return HostFailure(response.status_code, error["code"], error["message"], error["status"], response.text)
+
+
+def response_failure(response: httpx.Response) -> HostFailure:
+    """Read the error of a response that a Responses host failed after it created the response."""
+    if response.headers["content-type"].startswith("text/event-stream"):
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        body = events[-1]["response"]
+    else:
+        body = response.json()
+    assert body.get("status") == "failed", response.text
+    return HostFailure(response.status_code, body["error"]["code"], body["error"]["message"], None, response.text)
+
+
+async def post_turn(
+    host: Any,
+    text: str = "hello",
+    *,
+    stream: bool = False,
+    session: str = "session",
+    user: str = "user",
+    content: bytes | None = None,
+    **fields: Any,
+) -> httpx.Response:
+    """Send one text turn to a host built by ``build_host`` through its ASGI application.
+
+    ``content`` replaces the JSON body with raw bytes. ``fields`` are added to the JSON body.
+    """
+    responses = is_responses_host(type(host))
+    headers = {"x-agent-user-id": user, "x-agent-foundry-call-id": f"call-{text}"}
+    if responses:
+        body: dict[str, Any] = {"input": text, "stream": stream, "agent_session_id": session, **fields}
+    elif is_workflow_host(type(host)):
+        body = {"text": text, "stream": stream, **fields}
+    else:
+        body = {"messages": text, "stream": stream, **fields}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=host), base_url="http://test") as client:
+        path = "/responses" if responses else "/invocations"
+        if content is not None:
+            return await client.post(
+                path,
+                params={"agent_session_id": session},
+                headers={**headers, "content-type": "application/json"},
+                content=content,
+            )
+        return await client.post(path, params={"agent_session_id": session}, headers=headers, json=body)
+
+
+async def failed_turn(host: Any, text: str = "hello", **kwargs: Any) -> HostFailure:
+    """Send one turn that must fail and return the failure that the caller sees."""
+    response = await post_turn(host, text, **kwargs)
+    return response_failure(response) if is_responses_host(type(host)) else invocation_failure(response)

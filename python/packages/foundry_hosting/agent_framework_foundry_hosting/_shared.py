@@ -361,8 +361,31 @@ class InvalidHostedRequest(ValueError):
     """
 
 
+class _InvalidTurnError(InvalidHostedRequest):
+    """The turn has a type or an option that this host cannot run. The caller must change the request."""
+
+
+class _InvalidContinuationError(InvalidHostedRequest):
+    """The turn does not fit the stored state. The caller can reload that state and send a fitting turn."""
+
+
 class _InputParserFailure(Exception):
     """A developer parser failed before returning a hosted request."""
+
+
+class _ParserContractError(TypeError):
+    """A developer parser broke the host contract. The message is host-authored and safe to return."""
+
+
+class _FactoryFailure(Exception):  # pyright: ignore[reportUnusedClass]
+    """A developer factory raised an exception other than InvalidHostedRequest.
+
+    The wrapper keeps the exception's type from selecting a caller-visible code; the host logs the cause.
+    """
+
+
+class _WorkflowScopeError(PermissionError):
+    """Stored workflow state belongs to another trusted scope. An operating-system error is never this type."""
 
 
 async def parse_agent_turn(
@@ -372,8 +395,9 @@ async def parse_agent_turn(
     """Run a sync or async developer parser and validate its result type.
 
     Raises:
-        TypeError: If the parser returns a value other than ParsedHostedAgentRequest.
-        _InputParserFailure: If the developer parser raises an exception.
+        InvalidHostedRequest: If the parser rejects the caller's input.
+        _InputParserFailure: If the developer parser raises another exception.
+        _ParserContractError: If the parser returns a value other than ParsedHostedAgentRequest.
     """
     try:
         result = parser(request)
@@ -383,8 +407,31 @@ async def parse_agent_turn(
     except Exception as exc:
         raise _InputParserFailure("parse_input raised an exception.") from exc
     if not isinstance(parsed, ParsedHostedAgentRequest):
-        raise TypeError("parse_input must return ParsedHostedAgentRequest.")
+        raise _ParserContractError("parse_input must return ParsedHostedAgentRequest.")
     return parsed
+
+
+async def parse_workflow_turn(
+    parser: Callable[[RequestT], WorkflowTurn[Any] | Awaitable[WorkflowTurn[Any]]],
+    request: RequestT,
+) -> WorkflowTurn[Any]:
+    """Run a sync or async developer workflow parser and validate its result type.
+
+    Raises:
+        InvalidHostedRequest: If the parser rejects the caller's input.
+        _InputParserFailure: If the developer parser raises another exception.
+        _ParserContractError: If the parser returns a value other than WorkflowTurn.
+    """
+    try:
+        result = parser(request)
+        turn = await result if inspect.isawaitable(result) else result
+    except InvalidHostedRequest:
+        raise
+    except Exception as exc:
+        raise _InputParserFailure("parse_input raised an exception.") from exc
+    if not isinstance(turn, WorkflowTurn):
+        raise _ParserContractError("parse_input must return WorkflowTurn.")
+    return turn
 
 
 def apply_extra_fields_policy(policy: ExtraFieldsPolicy, fields: Iterable[str], *, protocol: str) -> None:
@@ -859,11 +906,11 @@ def prepare_workflow_kwargs(
     }
     for values in (global_client, *specific_client.values()):
         if _CLIENT_CONTROLS.intersection(values):
-            raise ValueError("Workflow client kwargs cannot override hosting, agent, or transport controls.")
+            raise _InvalidTurnError("Workflow client kwargs cannot override hosting, agent, or transport controls.")
         if "options" in values:
             values["options"] = validate_values(values["options"])
             if _CLIENT_CONTROLS.intersection(values["options"]):
-                raise ValueError("Workflow model options cannot override hosting, agent, or transport controls.")
+                raise _InvalidTurnError("Workflow model options cannot override hosting, agent, or transport controls.")
 
     # Platform identity is never passed as tool runtime kwargs: MCP tools forward any runtime kwarg whose
     # name their server declares. Tools read it from the AgentServer request context instead.
@@ -892,7 +939,7 @@ def prepare_workflow_kwargs(
             and (provider.store_inputs or provider.store_outputs or provider.store_context_messages)
             for provider in agent.context_providers
         ):
-            raise ValueError("store=false cannot disable an external workflow HistoryProvider.")
+            raise _InvalidTurnError("store=false cannot disable an external workflow HistoryProvider.")
         values = specific_client.setdefault(executor_id, {})
         effective = {**global_model_options, **values.get("options", {})}
         if isinstance(agent_value, Agent):
@@ -1413,7 +1460,7 @@ def validate_turn_checkpoint_types(
     consumes a reply batch or runs an executor. A custom provider owns its own type policy.
 
     Raises:
-        InvalidHostedRequest: If the input or a reply uses a type that is not checkpoint-allowlisted.
+        _InvalidTurnError: If the input or a reply uses a type that is not checkpoint-allowlisted.
     """
     if not stored or not isinstance(provider, CheckpointStoreProvider):
         return
@@ -1426,7 +1473,7 @@ def validate_turn_checkpoint_types(
         try:
             provider.validate_checkpoint_value(value)
         except WorkflowCheckpointException as exc:
-            raise InvalidHostedRequest(
+            raise _InvalidTurnError(
                 f"Stored native workflow {kind} uses an application type that is not checkpoint-allowlisted. "
                 'Configure CheckpointStoreProvider(allowed_checkpoint_types=["module:qualname"]).'
             ) from exc
@@ -1724,6 +1771,7 @@ class AgentSessionStoreProvider(StoreProvider[SessionStore]):
 # region Native workflow state
 
 _CONFLICT = "Another request advanced this workflow. Reload its current response or start a fresh lineage."
+_NO_PREVIOUS_CHECKPOINT = "The previous response has no completed workflow checkpoint in this trusted scope."
 _BLOCKED = "This workflow turn was interrupted or failed; start a fresh workflow lineage to avoid replaying effects."
 
 
@@ -1733,6 +1781,10 @@ class WorkflowConflictError(RuntimeError):
 
 class WorkflowBlockedError(WorkflowConflictError):
     """A failed or cancelled turn blocks its lineage to prevent uncertain effect replay."""
+
+
+class _WorkflowContinuationError(WorkflowConflictError):
+    """This continuation cannot proceed from its response or graph. The caller must change the request."""
 
 
 def _key(kind: str, identifier: str) -> str:
@@ -1784,7 +1836,7 @@ class WorkflowBinding:
             raise ValueError("Invalid persisted workflow checkpoint identity.")
         binding = cls(**value)
         if binding.scope_key != scope.storage_key:
-            raise PermissionError("The workflow state is not available in this trusted scope.")
+            raise _WorkflowScopeError("The workflow state is not available in this trusted scope.")
         return binding
 
 
@@ -1915,12 +1967,12 @@ class FoundryWorkflowBindingStore:
 
     async def save_response(self, record: WorkflowRecord, *, expected_etag: str | None) -> str:
         if record.binding.scope_key != self.scope.storage_key:
-            raise PermissionError("Cannot write workflow state outside its trusted scope.")
+            raise _WorkflowScopeError("Cannot write workflow state outside its trusted scope.")
         return await self._write(_key("response", record.binding.response_id), asdict(record), expected_etag)
 
     async def save_head(self, head: WorkflowHead, *, expected_etag: str | None) -> str:
         if head.binding is not None and head.binding.scope_key != self.scope.storage_key:
-            raise PermissionError("Cannot write workflow state outside its trusted scope.")
+            raise _WorkflowScopeError("Cannot write workflow state outside its trusted scope.")
         key = (
             _key("conversation", head.conversation_id)
             if head.conversation_id is not None
@@ -2078,9 +2130,11 @@ class HostedWorkflowRun:
         if not workflow.name or not workflow.graph_signature_hash:
             raise ValueError("Native workflows require a stable, non-empty workflow name and graph identity.")
         if previous_response_id is not None and conversation_id is not None:
-            raise ValueError("A workflow turn cannot combine previous_response_id and conversation.")
+            raise _InvalidContinuationError("A workflow turn cannot combine previous_response_id and conversation.")
         if not stored and (recovery or previous_response_id is not None or conversation_id is not None):
-            raise ValueError("store=false workflow requests cannot continue stored state; start a one-shot turn.")
+            raise _InvalidContinuationError(
+                "store=false workflow requests cannot continue stored state; start a one-shot turn."
+            )
         run = cls(
             workflow,
             scope,
@@ -2111,7 +2165,7 @@ class HostedWorkflowRun:
             run.binding = own.binding
             run._reply_approvals = own.approvals or {}
         elif own is not None:
-            raise WorkflowConflictError(
+            raise _WorkflowContinuationError(
                 "This workflow response already exists; retrieve it instead of executing it again."
             )
 
@@ -2119,12 +2173,14 @@ class HostedWorkflowRun:
         if previous_response_id is not None and (not recovery or own is None):
             record, _ = await run.store.get_response(previous_response_id)
             if record is None or record.status != "completed":
-                raise ValueError("The previous response has no completed workflow checkpoint in this trusted scope.")
+                raise _InvalidContinuationError(_NO_PREVIOUS_CHECKPOINT)
             previous = record.binding
             if not recovery:
                 run._reply_approvals = record.approvals or {}
             if previous.conversation_id is not None:
-                raise ValueError("A named workflow conversation cannot be forked through previous_response_id.")
+                raise _InvalidContinuationError(
+                    "A named workflow conversation cannot be forked through previous_response_id."
+                )
             run.binding = replace(run.binding, lineage_id=previous.lineage_id)
 
         head, etag = await run.store.get_head(run.binding.lineage_id, run.binding.conversation_id)
@@ -2196,7 +2252,9 @@ class HostedWorkflowRun:
                     "This workflow has an in-flight turn. Wait for it or start a fresh lineage."
                 )
             if previous is not None and head.binding != previous:
-                raise WorkflowConflictError("This workflow continuation is stale or forked; use its current response.")
+                raise _WorkflowContinuationError(
+                    "This workflow continuation is stale or forked; use its current response."
+                )
             previous = head.binding
             if previous is not None:
                 record, _ = await run.store.get_response(previous.response_id)
@@ -2210,7 +2268,7 @@ class HostedWorkflowRun:
                 previous_response_id=previous.response_id if previous is not None else None,
             )
         elif previous is not None:
-            raise ValueError("The workflow lineage authority is unavailable in this trusted scope.")
+            raise _InvalidContinuationError("The workflow lineage authority is unavailable in this trusted scope.")
 
         context_id = _key("native", f"{scope.storage_key}:{run.binding.lineage_id}")
         storage = (
@@ -2225,7 +2283,7 @@ class HostedWorkflowRun:
         run._storage = _CheckpointWrites(storage, run)
         if previous is not None:
             if previous.workflow_name != workflow.name or previous.graph_hash != workflow.graph_signature_hash:
-                raise WorkflowConflictError(
+                raise _WorkflowContinuationError(
                     "The stored workflow graph is incompatible. Rebuild its original graph or start a fresh lineage."
                 )
             if previous.checkpoint_id is None:
@@ -2333,9 +2391,11 @@ class HostedWorkflowRun:
         pending = self.pending_requests
         if turn.responses is not None:
             if not self.stored or self._checkpoint is None:
-                raise ValueError("Workflow replies require a pending stored checkpoint.")
+                raise _InvalidContinuationError("Workflow replies require a pending stored checkpoint.")
             if set(turn.responses) != set(pending) or not pending:
-                raise ValueError("Workflow replies must answer exactly the complete pending request batch.")
+                raise _InvalidContinuationError(
+                    "Workflow replies must answer exactly the complete pending request batch."
+                )
             replies: dict[str, Any] = {}
             reply_ids: set[tuple[str, str]] = set()
             for request_id, reply in turn.responses.items():
@@ -2343,7 +2403,7 @@ class HostedWorkflowRun:
                 try:
                     reply = _coerce_request_info_response(reply, event.response_type, request_id)
                 except (TypeError, ValueError) as exc:
-                    raise ValueError("A workflow reply does not match its pending request type.") from exc
+                    raise _InvalidTurnError("A workflow reply does not match its pending request type.") from exc
                 if isinstance(event.data, Content):
                     request = event.data
                     if isinstance(reply, Content):
@@ -2351,7 +2411,7 @@ class HostedWorkflowRun:
                         if identifier is not None:
                             key = (reply.type, identifier)
                             if key in reply_ids:
-                                raise ValueError("Duplicate workflow reply authority is not allowed.")
+                                raise _InvalidContinuationError("Duplicate workflow reply authority is not allowed.")
                             reply_ids.add(key)
                     if request.type == "function_approval_request" and (
                         not isinstance(reply, Content)
@@ -2362,26 +2422,38 @@ class HostedWorkflowRun:
                         or request.function_call is None
                         or reply.function_call.to_dict() != request.function_call.to_dict()
                     ):
-                        raise ValueError("The approval decision does not match its exact pending function call.")
+                        raise _InvalidContinuationError(
+                            "The approval decision does not match its exact pending function call."
+                        )
                     if request.type == "function_call" and (
                         not isinstance(reply, Content)
                         or reply.type != "function_result"
                         or reply.call_id != request.call_id
                     ):
-                        raise ValueError("The function result does not match its pending call.")
+                        raise _InvalidContinuationError("The function result does not match its pending call.")
                     if request.type == "computer_tool_call":
                         if not isinstance(reply, Content):
-                            raise ValueError("A computer reply must be typed Content.")
-                        _validate_computer_tool_result(request, reply)
+                            raise _InvalidTurnError("A computer reply must be typed Content.")
+                        try:
+                            _validate_computer_tool_result(request, reply)
+                        except (TypeError, ValueError) as exc:
+                            # Core's text describes its own checks; the caller gets the host's text.
+                            raise _InvalidTurnError(
+                                "The computer reply does not match its pending computer call."
+                            ) from exc
                 replies[request_id] = reply
             turn = replace(turn, responses=replies)
         else:
             if pending:
-                raise ValueError("This workflow is awaiting replies; do not replace them with new input.")
+                raise _InvalidContinuationError(
+                    "This workflow is awaiting replies; do not replace them with new input."
+                )
             if self._checkpoint is not None and any(self._checkpoint.messages.values()):
-                raise ValueError("The workflow is still in flight; new input cannot replace its checkpoint.")
+                raise _InvalidContinuationError(
+                    "The workflow is still in flight; new input cannot replace its checkpoint."
+                )
             if not any(is_instance_of(turn.input, input_type) for input_type in self.workflow.input_types):
-                raise ValueError("The workflow parser's input does not match the start executor's type.")
+                raise _InvalidTurnError("The workflow parser's input does not match the start executor's type.")
         self._turn = turn
         return turn
 
@@ -2511,7 +2583,7 @@ class HostedWorkflowRun:
                 if event.type == "superstep_completed":
                     validate_workflow_provider_state(self.workflow)
                 if event.type == "request_info" and not self.stored:
-                    raise ValueError("Approval and user-input continuation requires store=true.")
+                    raise _InvalidTurnError("Approval and user-input continuation requires store=true.")
                 if (
                     event.type == "intermediate"
                     and isinstance(data, (AgentResponseUpdate, ChatResponseUpdate))

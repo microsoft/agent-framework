@@ -2633,8 +2633,22 @@ class TestAgentSessionPersistence:
 
         assert second.json()["status"] == "completed"
         assert branch.json()["status"] == "failed"
+        assert branch.json()["error"]["code"] == "invalid_prompt"
         assert "cannot be forked" in branch.json()["error"]["message"]
         assert len(client.calls) == 2
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_service_history_rejects_store_false_continuation_as_a_caller_mistake(self, stream: bool) -> None:
+        client = _ServiceStorageRecordingClient()
+        server = _make_server(Agent(client=client), session_store=SessionStore(), history_source="inference_service")
+        first = await _post(server, input_text="first")
+
+        rejected = await _post(
+            server, input_text="second", previous_response_id=first.json()["id"], store=False, stream=stream
+        )
+
+        _assert_failed_in_stream(rejected, "store=false cannot resume service-managed history")
+        assert len(client.calls) == 1
 
     async def test_invalid_approval_does_not_consume_service_parent(self) -> None:
         client = _ServiceStorageRecordingClient()
@@ -2666,6 +2680,7 @@ class TestAgentSessionPersistence:
         assert [[message.text for message in call] for call in client.calls] == [["first"], ["corrected"]]
         fork = await _post(server, input_text="another child", previous_response_id=parent_id)
         assert fork.json()["status"] == "failed"
+        assert fork.json()["error"]["code"] == "invalid_prompt"
         assert "cannot be forked" in fork.json()["error"]["message"]
         assert len(client.calls) == 2
 
@@ -4874,7 +4889,9 @@ class TestAgentSessionPersistence:
                 await asyncio.wait_for(provider_started.wait(), timeout=10)
                 done, pending = await asyncio.wait(pending, timeout=10, return_when=asyncio.FIRST_COMPLETED)
                 assert len(done) == len(pending) == 1
-                assert "Another request advanced this agent session" in _failure_message(next(iter(done)).result())
+                lost = next(iter(done)).result()
+                assert "Another request advanced this agent session" in _failure_message(lost)
+                assert lost[-1]["response"]["error"]["code"] == "conversation_locked"
                 assert calls == [1]
 
                 blocked = await collect("blocked-while-provider-running")
@@ -4981,6 +4998,7 @@ class TestAgentSessionPersistence:
         assert statuses == ["response.completed", "response.failed"]
         loser = next(events for events in results if events[-1]["type"] == "response.failed")
         assert "Another request advanced this agent session" in _failure_message(loser)
+        assert loser[-1]["response"]["error"]["code"] == "conversation_locked"
         assert calls == (["run", "run"] if history_source == "host_managed" else ["run"])
 
     async def test_failed_service_conversation_dispatch_keeps_claim(self) -> None:
@@ -5096,6 +5114,7 @@ class TestAgentSessionPersistence:
             ]
 
         assert _failure_message(events) == "An internal server error occurred."
+        assert events[-1]["response"]["error"]["code"] == "server_error"
 
     async def test_conversation_write_conflict_keeps_response_snapshot(self) -> None:
         store = _ConflictingConversationStore()
@@ -5122,6 +5141,8 @@ class TestAgentSessionPersistence:
 
         # The caller gets the host's text, not the custom store's message.
         assert _failure_message(events) == "Another request advanced this agent session; reload before writing."
+        # The turn lost to another request; the caller can retry on the current state.
+        assert events[-1]["response"]["error"]["code"] == "conversation_locked"
         snapshot = await store.get("conflicting-response")
         conversation_head = await store.get("conversation-head")
         assert snapshot is not None and snapshot.state["turn"] == 1

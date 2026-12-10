@@ -68,9 +68,11 @@ requests retain the AgentServer SDK's single-user generated-ID fallback. See the
 [state-store guide](../../../../../packages/foundry_hosting/README.md#state-store)
 for scope and retention details.
 
-Malformed requests return JSON client errors. Streaming failures produce
-`event: error` instead of `done`; a competing host's session write is reported
-as a conflict, not silently overwritten. Do not blindly retry calls with
+Every failure carries one error object with `message`, `code` and `status`.
+A JSON failure returns it as `{"error": {...}}`; a streaming failure sends it
+as `event: error` instead of `done`. Malformed requests are HTTP 400
+`invalid_request`; a competing host's session write is reported as HTTP 409
+`session_conflict`, not silently overwritten. Do not blindly retry calls with
 non-idempotent tools. Clients must use JSON responses and framed SSE.
 
 Follow the [parent deployment guide](../../README.md#deploying-the-agent-to-foundry)
@@ -144,8 +146,10 @@ so emitted request IDs refer to durable pending state.
 If the connection drops after commit, retry the request with the same trusted
 user, sandbox and platform call ID to replay the complete stored response
 without executing the ticket workflow again.
-Failures produce `error`, not `done`. Non-streaming pauses expose the same
-`request_info` data in the JSON event list.
+Failures produce `error`, not `done`. The parser raises `InvalidHostedRequest`
+for input that the caller must correct (HTTP 400 `invalid_request`); a turn
+that does not fit the pending reviews is HTTP 409 `invalid_workflow_turn`.
+Non-streaming pauses expose the same `request_info` data in the JSON event list.
 
 ### Checkpoints, fresh factories and pending replies
 

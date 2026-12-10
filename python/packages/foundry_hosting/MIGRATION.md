@@ -298,10 +298,18 @@ Invocations, extra body keys are likewise not run options. Do not replace `unsup
 
 Raise `InvalidHostedRequest` with a safe message for intentional client-visible parser errors.
 Other exceptions raised inside a parser, including `TypeError` and `ValueError`, are treated as internal failures
-and sanitized. Responses parser errors generally appear as `response.failed` after creation, not HTTP 400;
-Invocations uses HTTP 400 for `InvalidHostedRequest` and HTTP 500 for internal parser failures. Exception: the
-Invocations **workflow** host returns the message of any `TypeError` or `ValueError` from `parse_input` as HTTP 400,
-so keep those messages free of sensitive details.
+and sanitized. Responses parser errors generally appear as `response.failed` after creation, not HTTP 400:
+`invalid_prompt` for `InvalidHostedRequest`, `server_error` for internal parser failures. Invocations uses
+HTTP 400 `invalid_request` for `InvalidHostedRequest` and HTTP 500 `request_preparation_failed` for internal
+parser failures. All four hosts apply these rules. Three cases changed during the new API's preview:
+
+- The Invocations **workflow** host returned the message of any `TypeError` or `ValueError` from `parse_input`
+  as HTTP 400. It now returns HTTP 500 with fixed text. Raise `InvalidHostedRequest` for input that the caller
+  must correct.
+- A parser that returns the wrong type was reported as the caller's mistake (`invalid_prompt`, HTTP 400). It is
+  now `server_error` or HTTP 500 `request_preparation_failed`, with a message that names the expected type.
+- An Invocations parser that lets `json.JSONDecodeError` or `UnicodeDecodeError` escape gets HTTP 400
+  `invalid_request` with the fixed text `The request body is not valid JSON.`
 
 ## 4. Migrate Invocations requests and clients
 
@@ -386,9 +394,37 @@ data: {"session_id": "platform-sandbox-id"}
 Parse complete SSE frames across network chunks; tolerate heartbeat comments, concatenate `delta.text`, and
 treat only `done` as successful completion. An `error` frame or disconnect without `done` is not success,
 even after visible deltas. `done` follows stream finalization and session persistence. HTTP errors before
-streaming remain JSON; persistence conflicts can be HTTP 409 or an SSE `error` carrying
+streaming remain JSON; persistence conflicts can be HTTP 409 or an SSE `error`, both carrying
 `code="session_conflict", status=409`. Replacement text snapshots emit only new suffixes; a rewrite of text
 already streamed fails rather than emitting duplicate or retracting text.
+
+### Invocations errors are one object
+
+Every Invocations failure now carries the same object. Before, a non-streaming failure was `{"error": "text"}`
+and only a streaming `error` event had `code` and `status`:
+
+```json
+{"error": {"message": "messages is required.", "code": "invalid_request", "status": 400}}
+```
+
+Clients that read `body["error"]` as text must read `body["error"]["message"]`. The SSE `error` event keeps its
+shape. Use `code` to decide what to do, not the message text. Status codes that changed:
+
+| Failure | Before | Now |
+| --- | --- | --- |
+| A workflow turn that does not fit the stored state (new input while replies are pending; an incomplete, duplicate or unknown reply batch) | 400 | 409 `invalid_workflow_turn` |
+| A workflow turn with a wrong type or option | 400 | 400 `invalid_workflow_turn` |
+| `parse_input` returns the wrong type | 400 | 500 `request_preparation_failed` |
+| A workflow factory returns agents with defaults that the host cannot run | 400 | 500 `request_preparation_failed` |
+| An agent or workflow factory raises | 500 `invocation_failed` or `workflow_invocation_failed` | 500 `request_preparation_failed` |
+
+Responses clients see two code changes in `response.failed`. A caller mistake in a continuation is now
+`invalid_prompt` with its reason on both Responses hosts; the workflow host reported `server_error` with fixed
+text for some of them (new input while replies are pending, `store=false` with `previous_response_id`, state of
+another user or sandbox), and the agent host for others (`store=false` on service-managed history, a fork of a
+service-managed response, a consent or approval continuation with `store=false`). A turn that lost to another
+request is now `conversation_locked` instead of `server_error` or `invalid_prompt`. The package README has the
+[complete table](README.md#request-failures).
 
 The pre-RC **default** already used JSON/framed SSE; only opted-in legacy clients need that output-format
 migration. Native workflow clients keep their separate JSON `{"output": [...]}` and `output`/`request_info` SSE

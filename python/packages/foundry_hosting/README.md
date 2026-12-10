@@ -669,13 +669,11 @@ def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
 ```
 
 Raise `InvalidHostedRequest` for a client-visible parser error; its message is returned to the caller as a failed
-response (Responses) or HTTP 400 (Invocations). Any other exception raised by the parser, including `TypeError`
-and `ValueError`, is an internal failure with a generic message (HTTP 500 for Invocations). A parser that returns
-something other than `ParsedHostedAgentRequest` also fails the request with a public error. The Responses workflow
-host likewise returns an `InvalidHostedRequest` message and replaces other parser errors with a generic message. The
-Invocations workflow host returns the message of any `TypeError` or `ValueError` (including `InvalidHostedRequest`)
-as HTTP 400, and replaces other parser errors with a generic HTTP 500, so do not put sensitive details in those
-exception messages. Native workflow hosts also reject
+response with `invalid_prompt` (Responses) or as HTTP 400 `invalid_request` (Invocations). Any other exception
+raised by the parser, including `TypeError` and `ValueError`, is an internal failure: the host logs it and returns
+fixed text, as `server_error` (Responses) or HTTP 500 `request_preparation_failed` (Invocations). A parser that
+returns the wrong type fails the same way, with a message that names the expected type. All four hosts apply these
+rules; [Request failures](#request-failures) has the complete table. Native workflow hosts also reject
 model options or client kwargs that override hosting, agent, or
 transport controls, and skip `parse_input` when recovering a background response, because the checkpoint already
 holds that turn's input; the workflow factory still runs and receives `is_recovery=True`. The agent host calls
@@ -767,6 +765,51 @@ additional or oversized sources are skipped with a warning. Plain `agent.run()` 
 For native workflows, a pause for user input or approval is not a final answer. Stored continuations retain pending
 sources in the exact scoped checkpoint/output pair until the workflow produces its final answer text, even when
 non-text output follows that text.
+
+## Request failures
+
+All four hosts sort a failed request into the same classes. Only the message of an `InvalidHostedRequest` and the
+host's own texts reach the caller. The host logs every other exception and returns fixed text in its place, so
+exception text from a library never reaches the caller.
+
+A Responses host reports a failure in the response itself: `status: "failed"` with `error.code` and
+`error.message`, or a `response.failed` event when streaming. The HTTP status is 200 once the response exists.
+An Invocations host reports an HTTP status and one error object.
+
+| Failure | Responses hosts | Invocations hosts |
+| --- | --- | --- |
+| The body is not JSON, or not a JSON object. | HTTP 400 from the AgentServer SDK | 400 `invalid_request` |
+| The default input policy, `parse_input` or a factory rejects the request with `InvalidHostedRequest`. | `invalid_prompt` with the message. The agent host's default input policy answers HTTP 400 before a response exists. | 400 `invalid_request` with the message |
+| `parse_input` or a factory raises another exception or returns the wrong type, or the host's setup does not permit the turn. | `server_error` | 500 `request_preparation_failed` |
+| The turn has a type or an option that the host cannot run: a type mismatch, a type that is not checkpoint-allowlisted, an option that overrides a host control, `store=false` where the turn needs storage. | `invalid_prompt` with the reason | 400 `invalid_workflow_turn` with the reason |
+| The turn does not fit the stored state: new input while replies are pending, an incomplete, duplicate or unknown reply batch, a continuation from another user or sandbox, a fork that the history source does not allow. | `invalid_prompt` with the reason | 409 `invalid_workflow_turn` with the reason |
+| Another request advanced the session, the conversation or the workflow first. | `conversation_locked` | 409 `session_conflict` (agent) or `workflow_conflict` (workflow) |
+| The workflow lineage is blocked after a failed or interrupted turn. | `invalid_prompt` | 409 `workflow_blocked` |
+| The workflow output cannot be sent, for example because it is not JSON-serializable. | `server_error` | 500 `invalid_workflow_output` |
+| The agent, the workflow or storage fails. | `server_error` | 500 `invocation_failed` (agent) or `workflow_invocation_failed` (workflow) |
+
+A `server_error` or a 500 means that the developer or the operator must act; the host log has the reason. The
+other rows are for the caller: change the request (400, `invalid_prompt`), or reload the state and send a turn
+that fits it (409, `conversation_locked`). The Invocations workflow host also answers 403 `workflow_scope` when
+stored state belongs to another trusted scope.
+
+The Invocations error object has three members:
+
+```json
+{"message": "This workflow is awaiting replies; do not replace them with new input.", "code": "invalid_workflow_turn", "status": 409}
+```
+
+A non-streaming failure returns it as `{"error": {...}}`, with `status` as the HTTP status. A failure after the
+stream started sends the same object as the data of an SSE `error` event. The HTTP status is then 200, so read
+`status` from the event. `parse_input` selects the transport, so a parser failure is always a JSON error. The
+factory runs after the stream started, so a factory failure on a streaming request is an `error` event.
+
+An Invocations parser reads the raw body itself. When it raises `json.JSONDecodeError` or `UnicodeDecodeError`,
+the host reports 400 `invalid_request` with fixed text, because the caller sent the malformed body.
+
+On the Responses workflow host, `invalid_prompt` and `conversation_locked` tell the caller that the stored state
+is unchanged. The host reports them only after it has released the turn's claim. If that write fails, the code is
+`server_error`.
 
 ## Security model
 
@@ -1088,8 +1131,9 @@ Applications can supply a sync or async `parse_input(request)` that returns
 JSON shape and explicit run options. A **copy** of the options is used for this turn without changing the agent's
 `default_options`. The parser owns the options it returns: the host checks that they are a string-keyed
 mapping and rejects `background=True`, as `ResponsesHostServer` does for a request that is not a background
-request. The host cannot poll a provider-background job, so such a request fails with a server error before the
-agent runs. The host forwards every other option without inspecting keys or `extra_body` contents. Agents that cannot accept runtime
+request. The host cannot poll a provider-background job, so such a request fails with HTTP 500
+`request_preparation_failed` before the agent runs. The host forwards every other option without inspecting keys
+or `extra_body` contents. Agents that cannot accept runtime
 options fail when run; streaming failures are reported in an SSE `error` event. Raise `InvalidHostedRequest` to
 report a client input error; other parser exceptions are internal failures.
 
@@ -1098,9 +1142,11 @@ Non-streaming success is JSON `{"response": "..."}`. Streaming success is real S
 Text replacement snapshots emit only the suffix not already streamed; identical snapshots emit no extra delta.
 A snapshot that rewrites or removes already-streamed text fails with an SSE `error`, since deltas cannot retract text.
 The `done` event is sent only after the final MAF `ResponseStream` is finalized and the session is persisted.
-Client validation errors return JSON HTTP 400 before streaming where possible. Provider errors are logged and
-sanitized as JSON HTTP 500 or an SSE `error`; a cross-process ETag conflict is JSON HTTP 409 or an SSE `error`
-with `code: "session_conflict"` and `status: 409`. A stream may emit deltas before an error. The host serializes
+Every failure carries one error object, `{"message", "code", "status"}`: in a JSON body as `{"error": {...}}`, or
+as the data of an SSE `error` event once the stream started. Client validation errors are HTTP 400
+`invalid_request`. Provider errors are logged and replaced by fixed text with HTTP 500 `invocation_failed`; a
+cross-process ETag conflict is HTTP 409 `session_conflict`. [Request failures](#request-failures) lists every
+class. A stream may emit deltas before an error. The host serializes
 same-session requests in one process, but a CAS conflict can still follow external tool effects in separate
 processes; it does not guarantee exactly-once execution. See the
 [Invocations agent/parser example](../../samples/04-hosting/foundry-hosted-agents/invocations/basic/).
@@ -1182,7 +1228,8 @@ then `done` with the **sandbox** `session_id`. Live output is provisional until
 is conditionally committed. Snapshot retention is bounded by both event count and
 encoded bytes; exceeding either limit fails the turn without `done`. A conflict,
 encoding failure, execution failure or
-interruption cannot emit successful completion. Failed claimed turns are blocked
+interruption cannot emit successful completion; [Request failures](#request-failures)
+lists the status and code of each. Failed claimed turns are blocked
 to avoid replaying uncertain effects; start a new sandbox instead of blindly
 retrying non-idempotent work. Checkpoints do not provide exactly-once tool effects.
 If a connection drops after commit, retrying the same trusted user/sandbox/call ID

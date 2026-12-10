@@ -157,6 +157,14 @@ class _InvalidPromptFailure(_PublicResponseFailure):
     """Mark a caller-validation failure for the Responses invalid_prompt error code."""
 
 
+# OpenAI and the AgentServer SDK use this code when another request holds or advanced a conversation.
+_CONVERSATION_LOCKED_CODE = "conversation_locked"
+
+
+class _ConversationLockedFailure(_PublicResponseFailure):
+    """Mark a turn that lost to another request on the same conversation or session."""
+
+
 async def _set_agent_session(  # pyright: ignore[reportUnusedFunction]
     session_store: SessionStore, session_id: str, session: AgentSession
 ) -> None:
@@ -166,7 +174,7 @@ async def _set_agent_session(  # pyright: ignore[reportUnusedFunction]
     except Exception as exc:
         if is_agent_session_conflict(exc):
             # The public text is the host's own, also when a custom store supplies another message.
-            raise _PublicResponseFailure(exc, _SESSION_CONFLICT_MESSAGE) from None
+            raise _ConversationLockedFailure(exc, _SESSION_CONFLICT_MESSAGE) from None
         raise
 
 

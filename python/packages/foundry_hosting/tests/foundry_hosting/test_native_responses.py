@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, MutableMapping, Sequence
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -759,19 +759,28 @@ def test_workflow_failure_does_not_count_executor_input_usage() -> None:
 
 @pytest.mark.parametrize("abort_fails", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("error_type", [InvalidHostedRequest, WorkflowConflictError])
-async def test_invalid_workflow_request_code_requires_persisted_abort(
-    abort_fails: bool, stream: bool, error_type: type[Exception]
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [("rejected-input", "invalid_prompt"), ("lost-claim", "conversation_locked")],
+)
+async def test_caller_visible_failure_code_requires_persisted_abort(
+    abort_fails: bool, stream: bool, failure: str, code: str
 ) -> None:
-    def parse_invalid(_request: ResponsesRequest) -> WorkflowTurn[str]:
-        raise error_type("prompt must be a string")
+    async def parse(request: ResponsesRequest) -> WorkflowTurn[Any]:
+        if failure == "rejected-input":
+            raise InvalidHostedRequest("prompt must be a string")
+        return await _parse(request)
 
-    server = _server(lambda request: _build(), parser=parse_invalid)
-    if abort_fails:
-        with patch.object(HostedWorkflowRun, "abort", new=AsyncMock(side_effect=RuntimeError("storage unavailable"))):
-            response = await _post_raw(server, "bad", stream=stream)
-    else:
-        response = await _post_raw(server, "bad", stream=stream)
+    server = _server(parser=parse)
+    with ExitStack() as patches:
+        if failure == "lost-claim":
+            lost = WorkflowConflictError("Another request advanced this workflow; reload before retrying.")
+            patches.enter_context(patch.object(HostedWorkflowRun, "claim", new=AsyncMock(side_effect=lost)))
+        if abort_fails:
+            patches.enter_context(
+                patch.object(HostedWorkflowRun, "abort", new=AsyncMock(side_effect=RuntimeError("storage unavailable")))
+            )
+        response = await _post_raw(server, '{"text":"one"}', stream=stream)
 
     assert response.status_code == 200
     body = (
@@ -780,8 +789,37 @@ async def test_invalid_workflow_request_code_requires_persisted_abort(
         else response.json()
     )
     assert body["status"] == "failed", body
-    expected_code = "server_error" if abort_fails else "invalid_prompt"
-    assert body["error"]["code"] == expected_code, body
+    # A specific code tells the caller that a retry or a corrected request is safe; an unknown stored state is not.
+    assert body["error"]["code"] == ("server_error" if abort_fails else code), body
+    assert "storage unavailable" not in response.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("continuation", "message"),
+    [
+        ({}, "This workflow is awaiting replies; do not replace them with new input."),
+        ({"store": False}, "store=false workflow requests cannot continue stored state; start a one-shot turn."),
+        ({"sandbox": "other"}, "The previous response has no completed workflow checkpoint in this trusted scope."),
+        ({"user": "other"}, "The previous response has no completed workflow checkpoint in this trusted scope."),
+    ],
+    ids=["new-input-while-replies-are-pending", "store-false", "other-sandbox", "other-user"],
+)
+async def test_caller_mistake_in_a_continuation_is_invalid_prompt_with_its_reason(
+    continuation: dict[str, Any], message: str, stream: bool
+) -> None:
+    server = _server(lambda request: _build(_Approvals()), parser=_parse_text)
+    first = await _post(server, "/safe")
+    assert first["status"] == "completed", first
+
+    rejected = await _post_raw(server, "new input", previous_response_id=first["id"], stream=stream, **continuation)
+
+    _assert_failed_in_stream(rejected, message)
+    # State of another user or sandbox reads exactly like state that does not exist.
+    unknown = await _post_raw(server, "new input", previous_response_id="caresp_" + "0" * 50, stream=stream)
+    _assert_failed_in_stream(
+        unknown, "The previous response has no completed workflow checkpoint in this trusted scope."
+    )
 
 
 class _ReplaceUsageClient(BaseChatClient):

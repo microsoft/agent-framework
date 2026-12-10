@@ -29,12 +29,19 @@ from typing_extensions import Sentinel
 
 from ._feature_usage import FeatureIndex
 from ._invocations_shared import (
+    INVALID_JSON_MESSAGE,
+    PREPARATION_FAILED_MESSAGE,
     _invocation_failure,  # pyright: ignore[reportPrivateUsage]
     _InvocationStreamingResponse,  # pyright: ignore[reportPrivateUsage]
+    _PreparationError,  # pyright: ignore[reportPrivateUsage]
     _sse,  # pyright: ignore[reportPrivateUsage]
+    invocation_error_event,
+    invocation_error_response,
     invocation_partition_key,
     invocation_request_scope,
     log_invocation_failure,
+    log_preparation_failure,
+    preparation_failure,
 )
 from ._request_fields import INVOCATIONS_ALLOWED_REQUEST_FIELDS
 from ._shared import (
@@ -45,7 +52,8 @@ from ._shared import (
     InvalidHostedRequest,
     ParsedHostedAgentRequest,
     StoreProvider,
-    _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
+    _FactoryFailure,  # pyright: ignore[reportPrivateUsage]
+    _ParserContractError,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     apply_extra_fields_policy,
     invocations_shutdown_kwargs,
@@ -119,10 +127,6 @@ def _normalize_text_snapshot(contents: Sequence[Content]) -> tuple[str, str | No
     return "".join(snapshot_parts), active_run, active_kind
 
 
-class _UnsupportedParsedOptions(Exception):
-    """A developer parser returned run options that this host cannot execute; the message is public."""
-
-
 def _validate_invocations_agent_defaults(agent: SupportsAgentRun) -> None:
     if not isinstance(agent, RawAgent):
         return
@@ -134,27 +138,37 @@ def _validate_invocations_agent_defaults(agent: SupportsAgentRun) -> None:
 
 
 def _default_message(value: object) -> str | Message | Content:
+    """Convert one default-parser message; every rejection is the caller's and carries the host's text."""
     if isinstance(value, str):
         return value
     if isinstance(value, Mapping):
         item = cast(Mapping[str, Any], value)
         if "role" in item:
             if item.get("role") != "user":
-                raise ValueError("Default messages must have the user role; use parse_input for other roles.")
+                raise InvalidHostedRequest("Default messages must have the user role; use parse_input for other roles.")
             if "content" in item:
-                raise ValueError("Use 'contents' for serialized messages, or supply parse_input for other shapes.")
-            message = Message.from_dict(dict(item))
+                raise InvalidHostedRequest(
+                    "Use 'contents' for serialized messages, or supply parse_input for other shapes."
+                )
+            try:
+                message = Message.from_dict(dict(item))
+            except Exception as exc:
+                # The deserializer's text describes framework internals, not the caller's mistake.
+                raise InvalidHostedRequest("messages contains an invalid serialized message.") from exc
             if any(content.type != "text" or not isinstance(content.text, str) for content in message.contents):
-                raise ValueError("Default messages support text only; use parse_input for other content.")
+                raise InvalidHostedRequest("Default messages support text only; use parse_input for other content.")
             return Message("user", [cast(str, content.text) for content in message.contents])
         if "type" in item:
             if item.get("type") != "text":
-                raise ValueError("Default messages support text only; use parse_input for other content.")
-            content = Content.from_dict(dict(item))
+                raise InvalidHostedRequest("Default messages support text only; use parse_input for other content.")
+            try:
+                content = Content.from_dict(dict(item))
+            except Exception as exc:
+                raise InvalidHostedRequest("messages contains an invalid serialized content object.") from exc
             if not isinstance(content.text, str):
-                raise ValueError("Default text content must contain a string.")
+                raise InvalidHostedRequest("Default text content must contain a string.")
             return Content.from_text(content.text)
-    raise ValueError("messages must be a string, a message or content object, or a list of them.")
+    raise InvalidHostedRequest("messages must be a string, a message or content object, or a list of them.")
 
 
 def _default_messages(value: object) -> str | list[str | Message | Content]:
@@ -163,7 +177,7 @@ def _default_messages(value: object) -> str | list[str | Message | Content]:
     if isinstance(value, list):
         items = cast(list[object], value)
         if not items:
-            raise ValueError("messages must not be empty.")
+            raise InvalidHostedRequest("messages must not be empty.")
         return [_default_message(item) for item in items]
     return [_default_message(value)]
 
@@ -296,11 +310,20 @@ class InvocationsHostServer(InvocationAgentServerHost):
 
     @asynccontextmanager
     async def _request_agent(self, request: Request) -> AsyncGenerator[SupportsAgentRun]:
-        agent = await resolve_agent(self._agent_source, request)
+        try:
+            agent = await resolve_agent(self._agent_source, request)
+        except InvalidHostedRequest:
+            raise
+        except Exception as exc:
+            raise _FactoryFailure("The agent factory failed.") from exc
+        try:
+            _validate_invocations_agent_defaults(agent)
+        except ValueError as exc:
+            # The host's own text names the setting to change; the Responses agent host reports it too.
+            raise _PreparationError(str(exc), public=True) from None
         async with AsyncExitStack() as resources:
             if self._owns_request_agent and isinstance(agent, AbstractAsyncContextManager):
                 await resources.enter_async_context(agent)
-            _validate_invocations_agent_defaults(agent)
             yield agent
 
     @asynccontextmanager
@@ -358,31 +381,37 @@ class InvocationsHostServer(InvocationAgentServerHost):
         if self._parse_input is not None:
             turn = await parse_agent_turn(self._parse_input, request)
         else:
-            payload = await request.json()
+            try:
+                payload = await request.json()
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise InvalidHostedRequest(INVALID_JSON_MESSAGE) from exc
             if not isinstance(payload, dict):
-                raise ValueError("The invocation must be a JSON object.")
+                raise InvalidHostedRequest("The invocation must be a JSON object.")
             body = cast(Mapping[str, Any], payload)
             if "messages" not in body:
-                raise ValueError("messages is required.")
+                raise InvalidHostedRequest("messages is required.")
             stream = body.get("stream", False)
             background = body.get("background", False)
             if not isinstance(stream, bool):
-                raise ValueError("stream must be a boolean.")
+                raise InvalidHostedRequest("stream must be a boolean.")
             if not isinstance(background, bool):
-                raise ValueError("background must be a boolean.")
-            apply_extra_fields_policy(
-                self._extra_fields,
-                (key for key in body if key not in INVOCATIONS_ALLOWED_REQUEST_FIELDS),
-                protocol="Invocations",
-            )
+                raise InvalidHostedRequest("background must be a boolean.")
+            try:
+                apply_extra_fields_policy(
+                    self._extra_fields,
+                    (key for key in body if key not in INVOCATIONS_ALLOWED_REQUEST_FIELDS),
+                    protocol="Invocations",
+                )
+            except ValueError as exc:
+                raise InvalidHostedRequest(str(exc)) from None
             turn = ParsedHostedAgentRequest(
                 messages=_default_messages(body["messages"]), options={}, stream=stream, background=background
             )
         if turn.background:
-            raise ValueError("Invocations agent hosting does not support background execution.")
+            raise InvalidHostedRequest("Invocations agent hosting does not support background execution.")
         if turn.options.get("background"):
             # A forwarded provider-background option starts a job that this host never polls.
-            raise _UnsupportedParsedOptions(
+            raise _ParserContractError(
                 "Provider background cannot be enabled: Invocations agent hosting does not support background "
                 "execution; remove `background=True` from the parse_input options."
             )
@@ -414,27 +443,19 @@ class InvocationsHostServer(InvocationAgentServerHost):
             partition_key = invocation_partition_key(self.config, context=context, scope=hosted_scope)
         except RuntimeError as exc:
             logger.error("Failed to resolve Invocations session: %s", exc)
-            return JSONResponse({"error": str(exc)}, status_code=500)
+            return invocation_error_response(str(exc), 500, "request_preparation_failed")
 
         try:
             turn = await self._parse_turn(request)
             options = dict(turn.options)
-        except _InputParserFailure as exc:
-            logger.error(
-                "Invocations input parser failed (error_type=%s).",
-                type(exc.__cause__).__name__ if exc.__cause__ is not None else "unknown",
+        except Exception as exc:
+            message, status, code = preparation_failure(exc, turn_code="invalid_agent_turn") or (
+                PREPARATION_FAILED_MESSAGE,
+                500,
+                "request_preparation_failed",
             )
-            return JSONResponse({"error": "Failed to prepare invocation request."}, status_code=500)
-        except _UnsupportedParsedOptions as exc:
-            logger.error("Invocations input parser returned unsupported run options: %s", exc)
-            return JSONResponse({"error": str(exc)}, status_code=500)
-        except InvalidHostedRequest as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        except (TypeError, ValueError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        except Exception:
-            log_invocation_failure(logger, "Failed to prepare Invocations request")
-            return JSONResponse({"error": "Failed to prepare invocation request."}, status_code=500)
+            log_preparation_failure(logger, exc, status)
+            return invocation_error_response(message, status, code)
 
         if turn.stream:
 
@@ -558,7 +579,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
                     if token is not None:
                         reset_request_context(token)
                         token = None
-                    yield _sse("error", {"message": message, "code": code, "status": status})
+                    yield invocation_error_event(message, status, code)
                 finally:
                     if token is not None:
                         reset_request_context(token)
@@ -574,5 +595,5 @@ class InvocationsHostServer(InvocationAgentServerHost):
             return JSONResponse({"response": response.text})
         except Exception as exc:
             log_invocation_failure(logger, "Invocations agent request failed")
-            message, status, _ = _invocation_failure(exc)
-            return JSONResponse({"error": message}, status_code=status)
+            message, status, code = _invocation_failure(exc)
+            return invocation_error_response(message, status, code)

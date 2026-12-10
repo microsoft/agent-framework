@@ -667,7 +667,9 @@ class TestSessionLifecycle:
                 assert [event for event, _ in events[:-1]] == (["delta"] if failure == "save" else [])
             else:
                 assert result.status_code == 500
-                assert json.loads(bytes(result.body)) == {"error": "Agent invocation failed."}
+                assert json.loads(bytes(result.body)) == {
+                    "error": {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500}
+                }
 
         if failure == "load":
             assert agent.calls == []
@@ -856,21 +858,19 @@ class TestBackgroundDefaults:
             response = await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
                 _make_request({"messages": "hello", "stream": stream})
             )
+            # The agent cannot run on this host: a setup error that names the setting to change.
+            error = {
+                "message": "Invocations agent hosting does not support background execution; "
+                "remove `background=True` from the agent's default_options.",
+                "code": "request_preparation_failed",
+                "status": 500,
+            }
             if stream:
                 assert isinstance(response, StreamingResponse)
-                assert _parse_sse_events(await _collect_stream(response)) == [
-                    (
-                        "error",
-                        {
-                            "message": "Agent invocation failed.",
-                            "code": "invocation_failed",
-                            "status": 500,
-                        },
-                    )
-                ]
+                assert _parse_sse_events(await _collect_stream(response)) == [("error", error)]
             else:
                 assert response.status_code == 500
-                assert json.loads(bytes(response.body)) == {"error": "Agent invocation failed."}
+                assert json.loads(bytes(response.body)) == {"error": error}
             run.assert_not_called()
 
         assert factory_calls == ["created"]
@@ -886,7 +886,9 @@ class TestParsedRequests:
         with _request_context(session_id="invalid"):
             response = await server._handle_invoke(_make_request({}))  # pyright: ignore[reportPrivateUsage]
         assert response.status_code == 400
-        assert json.loads(bytes(response.body))["error"] == "prompt must be a string"
+        assert json.loads(bytes(response.body)) == {
+            "error": {"message": "prompt must be a string", "code": "invalid_request", "status": 400}
+        }
 
     async def test_parser_option_objects_keep_their_identity(self) -> None:
         lock = threading.Lock()
@@ -1000,7 +1002,9 @@ class TestParsedRequests:
         with _request_context(session_id="invalid"):
             response = await server._handle_invoke(request)  # pyright: ignore[reportPrivateUsage]
         assert response.status_code == 400
-        assert error in json.loads(bytes(response.body))["error"]
+        body = json.loads(bytes(response.body))["error"]
+        assert error in body["message"]
+        assert (body["code"], body["status"]) == ("invalid_request", 400)
         assert agent.calls == []
         assert provider.contexts == []
 
@@ -1016,7 +1020,11 @@ class TestParsedRequests:
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
         assert response.status_code == 400
         assert json.loads(bytes(response.body)) == {
-            "error": "Invocations agent hosting does not support background execution."
+            "error": {
+                "message": "Invocations agent hosting does not support background execution.",
+                "code": "invalid_request",
+                "status": 400,
+            }
         }
         assert agent.calls == []
 
@@ -1032,9 +1040,10 @@ class TestParsedRequests:
         with _request_context(session_id="background-option"):
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
         assert response.status_code == 500
-        message = json.dumps(json.loads(bytes(response.body)))
-        assert "Provider background cannot be enabled" in message
-        assert "remove `background=True` from the parse_input options" in message
+        error = json.loads(bytes(response.body))["error"]
+        assert "Provider background cannot be enabled" in error["message"]
+        assert "remove `background=True` from the parse_input options" in error["message"]
+        assert (error["code"], error["status"]) == ("request_preparation_failed", 500)
         assert agent.calls == []
 
     @pytest.mark.parametrize("result", [None, "hello", {"messages": "hello"}])
@@ -1043,8 +1052,15 @@ class TestParsedRequests:
         server = InvocationsHostServer(agent, parse_input=lambda _request: result)
         with _request_context(session_id="invalid"):
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
-        assert response.status_code == 400
-        assert json.loads(bytes(response.body)) == {"error": "parse_input must return ParsedHostedAgentRequest."}
+        # A wrong return type is the developer's mistake, not the caller's.
+        assert response.status_code == 500
+        assert json.loads(bytes(response.body)) == {
+            "error": {
+                "message": "parse_input must return ParsedHostedAgentRequest.",
+                "code": "request_preparation_failed",
+                "status": 500,
+            }
+        }
         assert agent.calls == []
 
     async def test_parser_failure_is_logged_but_not_exposed(self, caplog: pytest.LogCaptureFixture) -> None:
@@ -1055,7 +1071,13 @@ class TestParsedRequests:
         with _request_context(session_id="invalid"):
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
         assert response.status_code == 500
-        assert json.loads(bytes(response.body)) == {"error": "Failed to prepare invocation request."}
+        assert json.loads(bytes(response.body)) == {
+            "error": {
+                "message": "Failed to prepare invocation request.",
+                "code": "request_preparation_failed",
+                "status": 500,
+            }
+        }
         assert "internal parser secret" not in caplog.text
         assert "error_type=RuntimeError" in caplog.text
 
@@ -1079,8 +1101,12 @@ class TestParsedRequests:
                 assert response.status_code == 400
                 assert not isinstance(response, StreamingResponse)
                 assert json.loads(bytes(response.body)) == {
-                    "error": "These Invocations request fields are not allowed by the default input parser: "
-                    "options, temperature. Supply parse_input to consume them."
+                    "error": {
+                        "message": "These Invocations request fields are not allowed by the default input parser: "
+                        "options, temperature. Supply parse_input to consume them.",
+                        "code": "invalid_request",
+                        "status": 400,
+                    }
                 }
                 assert agent.calls == []
                 assert provider.contexts == []
@@ -1125,7 +1151,9 @@ class TestParsedRequests:
                 ]
             else:
                 assert response.status_code == 500
-                assert json.loads(bytes(response.body)) == {"error": "Agent invocation failed."}
+                assert json.loads(bytes(response.body)) == {
+                    "error": {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500}
+                }
         assert agent.calls == []
 
     async def test_factory_options_failure_is_framed_before_first_delta(self) -> None:
@@ -1416,7 +1444,14 @@ class TestStreamingFailuresAndCompatibility:
             )
             assert isinstance(response, StreamingResponse)
             assert _parse_sse_events(await _collect_stream(response)) == [
-                ("error", {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500})
+                (
+                    "error",
+                    {
+                        "message": "Failed to prepare invocation request.",
+                        "code": "request_preparation_failed",
+                        "status": 500,
+                    },
+                )
             ]
         assert "Invocations agent stream failed (error_type=RuntimeError)." in caplog.text
         # Exception text and tracebacks can echo request detail, so they follow the sensitive-data setting.
@@ -1437,7 +1472,14 @@ class TestStreamingFailuresAndCompatibility:
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/event-stream")
         assert _parse_sse_events(response.text) == [
-            ("error", {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500})
+            (
+                "error",
+                {
+                    "message": "Failed to prepare invocation request.",
+                    "code": "request_preparation_failed",
+                    "status": 500,
+                },
+            )
         ]
         assert "private factory details" not in response.text
 
@@ -1880,7 +1922,11 @@ class TestHandleInvoke:
             else:
                 assert second_status == 409
                 assert json.loads(second_body) == {
-                    "error": "Another request advanced this agent session; reload before retrying."
+                    "error": {
+                        "message": "Another request advanced this agent session; reload before retrying.",
+                        "code": "session_conflict",
+                        "status": 409,
+                    }
                 }
         finally:
             for event in released:

@@ -19,13 +19,20 @@ from anyio import CancelScope
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext, get_request_context
 from pydantic import BaseModel
 from starlette.requests import Request
-from starlette.responses import StreamingResponse
+from starlette.responses import JSONResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from ._shared import (
     FoundryRequestScope,
+    InvalidHostedRequest,
     WorkflowBlockedError,
     WorkflowConflictError,
+    _FactoryFailure,  # pyright: ignore[reportPrivateUsage]
+    _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
+    _InvalidContinuationError,  # pyright: ignore[reportPrivateUsage]
+    _InvalidTurnError,  # pyright: ignore[reportPrivateUsage]
+    _ParserContractError,  # pyright: ignore[reportPrivateUsage]
+    _WorkflowScopeError,  # pyright: ignore[reportPrivateUsage]
     encode_wire_date,
     is_agent_session_conflict,
 )
@@ -95,8 +102,19 @@ class _WorkflowOutputError(TypeError):
     """Workflow application data cannot be represented as JSON."""
 
 
-class _WorkflowRequestError(ValueError):
-    """A validated application request cannot be dispatched to the workflow."""
+class _PreparationError(RuntimeError):
+    """The host's setup does not permit this turn.
+
+    The caller gets fixed text, unless ``public`` marks the message as host-authored text for the developer.
+    """
+
+    def __init__(self, message: str, *, public: bool = False) -> None:
+        super().__init__(message)
+        self.public = public
+
+
+INVALID_JSON_MESSAGE = "The request body is not valid JSON."
+PREPARATION_FAILED_MESSAGE = "Failed to prepare invocation request."
 
 
 def _validate_workflow_mapping_keys(value: Any, path: str, active: set[int]) -> None:
@@ -266,25 +284,101 @@ def _workflow_frame_size(  # pyright: ignore[reportUnusedFunction]
     return len(json.dumps(frame, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
 
 
-def _sse(  # pyright: ignore[reportUnusedFunction]
-    event: str, data: Mapping[str, Any]
-) -> str:
+def _sse(event: str, data: Mapping[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
+def _developer_cause(exc: BaseException) -> BaseException:
+    """Return the developer's exception behind a host wrapper, so that a log names the real failure."""
+    if isinstance(exc, (_PreparationError, _FactoryFailure)) and exc.__cause__ is not None:
+        return exc.__cause__
+    return exc
+
+
 def log_invocation_failure(logger: logging.Logger, message: str) -> None:
-    """Log the exception being handled; include its text and traceback only with sensitive data enabled."""
+    """Log the exception being handled; include its text and traceback only with sensitive data enabled.
+
+    A host wrapper around a developer's exception is logged as that exception, so the log names the real failure.
+    """
     exc = sys.exc_info()[1]
+    if exc is not None:
+        exc = _developer_cause(exc)
     logger.error(
         "%s (error_type=%s).",
         message,
         type(exc).__name__,
-        exc_info=OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED,
+        exc_info=exc if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED else None,
         stacklevel=2,
     )
 
 
-def _invocation_failure(exc: Exception) -> tuple[str, int, str]:
+def invocation_error(message: str, status: int, code: str) -> dict[str, Any]:
+    """Build the error object that every Invocations failure carries, in a JSON body or an SSE event."""
+    return {"message": message, "code": code, "status": status}
+
+
+def invocation_error_response(message: str, status: int, code: str) -> JSONResponse:
+    """Build a non-streaming error in the AgentServer SDK's own ``{"error": {...}}`` envelope."""
+    return JSONResponse({"error": invocation_error(message, status, code)}, status_code=status)
+
+
+def invocation_error_event(message: str, status: int, code: str) -> str:
+    """Build the SSE ``error`` event for a failure after the stream started."""
+    return _sse("error", invocation_error(message, status, code))
+
+
+def preparation_failure(exc: BaseException, *, turn_code: str) -> tuple[str, int, str] | None:
+    """Classify a failure from parsing, a factory, or turn validation; ``None`` means another failure.
+
+    Only ``InvalidHostedRequest`` and host-authored texts reach the caller. A JSON decoding error from a
+    parser is the caller's malformed body, because an Invocations parser reads the raw body itself.
+    """
+    if isinstance(exc, _InputParserFailure):
+        if isinstance(exc.__cause__, (json.JSONDecodeError, UnicodeDecodeError)):
+            return INVALID_JSON_MESSAGE, 400, "invalid_request"
+        return PREPARATION_FAILED_MESSAGE, 500, "request_preparation_failed"
+    if isinstance(exc, _FactoryFailure):
+        return PREPARATION_FAILED_MESSAGE, 500, "request_preparation_failed"
+    if isinstance(exc, _PreparationError):
+        return str(exc) if exc.public else PREPARATION_FAILED_MESSAGE, 500, "request_preparation_failed"
+    if isinstance(exc, _ParserContractError):
+        return str(exc), 500, "request_preparation_failed"
+    if isinstance(exc, _InvalidContinuationError):
+        return str(exc), 409, turn_code
+    if isinstance(exc, _InvalidTurnError):
+        return str(exc), 400, turn_code
+    if isinstance(exc, InvalidHostedRequest):
+        return str(exc), 400, "invalid_request"
+    return None
+
+
+def log_preparation_failure(logger: logging.Logger, exc: BaseException, status: int) -> None:
+    """Log a failed preparation; a caller error is expected traffic and is not logged as an error."""
+    if status < 500:
+        return
+    if isinstance(exc, _InputParserFailure):
+        logger.error(
+            "Invocations input parser failed (error_type=%s).",
+            type(exc.__cause__).__name__ if exc.__cause__ is not None else "unknown",
+            stacklevel=2,
+        )
+        return
+    cause = _developer_cause(exc)
+    logger.error(
+        "Failed to prepare Invocations request (error_type=%s).",
+        type(cause).__name__,
+        exc_info=cause if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED else None,
+        stacklevel=2,
+    )
+
+
+def _invocation_failure(  # pyright: ignore[reportUnusedFunction]
+    exc: Exception,
+) -> tuple[str, int, str]:
+    # Classify a wrapped developer exception first, so that its cause chain cannot select a caller-visible code.
+    known = preparation_failure(exc, turn_code="invalid_agent_turn")
+    if known is not None:
+        return known
     if is_agent_session_conflict(exc):
         return "Another request advanced this agent session; reload before retrying.", 409, "session_conflict"
     return "Agent invocation failed.", 500, "invocation_failed"
@@ -295,6 +389,10 @@ def _workflow_failure(  # pyright: ignore[reportUnusedFunction]
 ) -> tuple[str, int, str]:
     if isinstance(exc, _WorkflowOutputError):
         return str(exc), 500, "invalid_workflow_output"
+    # Classify a wrapped developer exception first, so that its cause chain cannot select a caller-visible code.
+    known = preparation_failure(exc, turn_code="invalid_workflow_turn")
+    if known is not None:
+        return known
     cause: BaseException | None = exc
     while cause is not None:
         if isinstance(cause, WorkflowBlockedError):
@@ -306,11 +404,9 @@ def _workflow_failure(  # pyright: ignore[reportUnusedFunction]
         if isinstance(cause, WorkflowConflictError):
             return str(cause), 409, "workflow_conflict"
         cause = cause.__cause__
-    if _invocation_failure(exc)[1] == 409:
+    if is_agent_session_conflict(exc):
         return "Another request advanced this workflow; reload before retrying.", 409, "workflow_conflict"
-    if isinstance(exc, _WorkflowRequestError):
-        return str(exc), 400, "invalid_workflow_turn"
-    if isinstance(exc, PermissionError):
+    if isinstance(exc, _WorkflowScopeError):
         return "Workflow state is not available in this trusted scope.", 403, "workflow_scope"
     return "Workflow invocation failed.", 500, "workflow_invocation_failed"
 

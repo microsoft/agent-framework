@@ -78,6 +78,7 @@ from starlette.routing import Route
 from ._feature_usage import FeatureIndex
 from ._responses_shared import (
     _APPROVAL_DECISIONS_KEY,  # pyright: ignore[reportPrivateUsage]
+    _CONVERSATION_LOCKED_CODE,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_CONVERSATION_CLAIM_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_CONVERSATION_COMMITTED_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_PROVIDER_OUTPUT_COUNT_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -92,6 +93,7 @@ from ._responses_shared import (
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _await_before_signal,  # pyright: ignore[reportPrivateUsage]
     _check_input_file_size,  # pyright: ignore[reportPrivateUsage]
+    _ConversationLockedFailure,  # pyright: ignore[reportPrivateUsage]
     _create_response_event_stream,  # pyright: ignore[reportPrivateUsage]
     _encode_native_approval_id,  # pyright: ignore[reportPrivateUsage]
     _has_token_usage,  # pyright: ignore[reportPrivateUsage]
@@ -119,6 +121,7 @@ from ._shared import (
     StoreProvider,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
+    _ParserContractError,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     apply_extra_fields_policy,
     is_agent,
@@ -1312,8 +1315,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             raise _InvalidPromptFailure(exc) from None
         except _InputParserFailure:
             raise
-        except (TypeError, ValueError) as exc:
-            raise _InvalidPromptFailure(exc) from None
+        except _ParserContractError as exc:
+            raise _PublicResponseFailure(exc) from None
         try:
             for name in ("stream", "background"):
                 requested = request.get(name) is True
@@ -1511,7 +1514,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     "OAuth consent validation",
                     response_event_stream,
                     None,
-                    _PublicResponseFailure(validation_error),
+                    _InvalidPromptFailure(validation_error),
                 ):
                     yield event
                 return
@@ -1537,7 +1540,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     _reject_busy_conversation(session)
                 if previous_response_id is not None and context.conversation_id is None:
                     if session.service_session_id is not None and session.state.get(_HOSTED_SOURCE_CONVERSATION_KEY):
-                        raise _PublicResponseFailure(
+                        raise _InvalidPromptFailure(
                             ValueError("A service-managed downstream conversation cannot be forked.")
                         )
                     session.state.pop(_HOSTED_SOURCE_CONVERSATION_KEY, None)
@@ -2039,9 +2042,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 else context.conversation_id or previous_response_id
             )
             if not stored and session_load_id is not None and self._history_source == "inference_service":
-                raise ValueError(
-                    "store=false cannot resume service-managed history; start a new one-shot request "
-                    "or use history_source='host_managed' or 'agent_managed'."
+                raise _InvalidPromptFailure(
+                    ValueError(
+                        "store=false cannot resume service-managed history; start a new one-shot request "
+                        "or use history_source='host_managed' or 'agent_managed'."
+                    )
                 )
             session_store = (
                 approval_turn.session_store
@@ -2095,7 +2100,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 # The SDK reserves a response ID only while its execution or replay is retained. A later
                 # request reusing a caller-supplied ID must fail here, before the agent and its tools run,
                 # rather than at the create-if-absent snapshot write after them.
-                raise _PublicResponseFailure(
+                raise _InvalidPromptFailure(
                     ValueError("A stored response with this response ID already exists; use a new response ID.")
                 )
             session_ready.set_result(session)
@@ -2143,12 +2148,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     or cast(Mapping[str, Any], provider_state).get("completed") is not True
                 )
             ):
-                raise _PublicResponseFailure(
+                raise _ConversationLockedFailure(
                     ValueError("A provider background response must complete before the next turn.")
                 )
             if previous_response_id is not None and context.conversation_id is None and not context.is_recovery:
                 if session.service_session_id is not None and session.state.get(_HOSTED_SOURCE_CONVERSATION_KEY):
-                    raise _PublicResponseFailure(
+                    raise _InvalidPromptFailure(
                         ValueError("A service-managed downstream conversation cannot be forked.")
                     )
                 if (
@@ -2157,7 +2162,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     and session.service_session_id is not None
                     and session.state.get(_HOSTED_SERVICE_CHILD_KEY)
                 ):
-                    raise _PublicResponseFailure(ValueError("A service-managed downstream response cannot be forked."))
+                    raise _InvalidPromptFailure(ValueError("A service-managed downstream response cannot be forked."))
         except BaseException as ex:
             # Session preparation failed (or the request was cancelled / the stream closed —
             # neither of which is an Exception). Cancel and drain the in-flight message-loading
@@ -2275,7 +2280,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 ]
                 if approval_locations:
                     if not stored or session_store is None:
-                        raise ValueError("Approval and user-input continuation requires store=true.")
+                        raise _InvalidPromptFailure(
+                            ValueError("Approval and user-input continuation requires store=true.")
+                        )
                     pending = _load_pending_approval_requests(session)
                     pending_ids = _load_pending_approval_ids(session)
                     eligible_ids = pending_ids - _load_queued_approval_ids(session)
@@ -2419,10 +2426,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                             for content in update.contents
                         ):
                             if any(content.type == "oauth_consent_request" for content in update.contents):
-                                raise _PublicResponseFailure(
+                                raise _InvalidPromptFailure(
                                     ValueError("OAuth consent continuation requires store=true.")
                                 )
-                            raise ValueError("Approval and user-input continuation requires store=true.")
+                            raise _InvalidPromptFailure(
+                                ValueError("Approval and user-input continuation requires store=true.")
+                            )
                         if deferred_updates or any(
                             content.type == "function_approval_request" for content in update.contents
                         ):
@@ -2835,7 +2844,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             except Exception as close_error:
                 _log_response_failure("failed tracker cleanup", response_id, close_error)
             tracker.discard_pending_citations()
-        code = "invalid_prompt" if isinstance(ex, _InvalidPromptFailure) else "server_error"
+        if isinstance(ex, _InvalidPromptFailure):
+            code = "invalid_prompt"
+        elif isinstance(ex, _ConversationLockedFailure):
+            code = _CONVERSATION_LOCKED_CODE
+        else:
+            code = "server_error"
         if public_message is not None:
             message = public_message
         elif isinstance(ex, _PublicResponseFailure):

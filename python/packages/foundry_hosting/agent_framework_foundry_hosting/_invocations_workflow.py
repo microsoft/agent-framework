@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import sys
 import uuid
@@ -30,17 +29,22 @@ from starlette.responses import JSONResponse, Response
 
 from ._feature_usage import FeatureIndex
 from ._invocations_shared import (
+    PREPARATION_FAILED_MESSAGE,
+    _PreparationError,  # pyright: ignore[reportPrivateUsage]
     _sse,  # pyright: ignore[reportPrivateUsage]
     _workflow_failure,  # pyright: ignore[reportPrivateUsage]
     _workflow_frame,  # pyright: ignore[reportPrivateUsage]
     _workflow_frame_size,  # pyright: ignore[reportPrivateUsage]
     _workflow_snapshot_frames,  # pyright: ignore[reportPrivateUsage]
     _WorkflowOutputError,  # pyright: ignore[reportPrivateUsage]
-    _WorkflowRequestError,  # pyright: ignore[reportPrivateUsage]
     _WorkflowStreamingResponse,  # pyright: ignore[reportPrivateUsage]
+    invocation_error_event,
+    invocation_error_response,
     invocation_partition_key,
     invocation_request_scope,
     log_invocation_failure,
+    log_preparation_failure,
+    preparation_failure,
 )
 from ._shared import (
     CheckpointStoreProvider,
@@ -48,11 +52,14 @@ from ._shared import (
     FoundryRequestScope,
     HostedWorkflowRun,
     InvalidHostedRequest,
+    WorkflowConflictError,
     WorkflowResolver,
     WorkflowSource,
     WorkflowTurn,
+    _FactoryFailure,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     invocations_shutdown_kwargs,
+    parse_workflow_turn,
     validate_sse_keep_alive_interval,
     validate_turn_checkpoint_types,
     workflow_agents,
@@ -165,11 +172,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         return fn
 
     async def _parse_turn(self, request: Request) -> WorkflowTurn[Any]:
-        result = self._parse_input(request)
-        parsed = await result if inspect.isawaitable(result) else result
-        if not isinstance(parsed, WorkflowTurn):
-            raise TypeError("parse_input must return WorkflowTurn.")
-        return parsed
+        return await parse_workflow_turn(self._parse_input, request)
 
     async def _handle_invoke(self, request: Request) -> Response:
         """Invoke the native workflow with a trusted request."""
@@ -179,15 +182,18 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             partition_key = invocation_partition_key(self.config, context=context, scope=hosted_scope)
         except RuntimeError as exc:
             logger.error("Failed to resolve Invocations session: %s", exc)
-            return JSONResponse({"error": str(exc)}, status_code=500)
+            return invocation_error_response(str(exc), 500, "request_preparation_failed")
 
         try:
             turn = await self._parse_turn(request)
-        except (TypeError, ValueError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        except Exception:
-            log_invocation_failure(logger, "Failed to prepare Invocations request")
-            return JSONResponse({"error": "Failed to prepare invocation request."}, status_code=500)
+        except Exception as exc:
+            message, status, code = preparation_failure(exc, turn_code="invalid_workflow_turn") or (
+                PREPARATION_FAILED_MESSAGE,
+                500,
+                "request_preparation_failed",
+            )
+            log_preparation_failure(logger, exc, status)
+            return invocation_error_response(message, status, code)
 
         scope = hosted_scope or FoundryRequestScope.from_context(self.config, context)
         if turn.stream:
@@ -211,7 +217,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                     if token is not None:
                         reset_request_context(token)
                         token = None
-                    yield _sse("error", {"message": message, "code": code, "status": status})
+                    yield invocation_error_event(message, status, code)
                 finally:
                     if token is None:
                         token = set_request_context(context)
@@ -228,8 +234,8 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             return JSONResponse({"output": frames})
         except Exception as exc:
             log_invocation_failure(logger, "Invocations workflow request failed")
-            message, status, _ = _workflow_failure(exc)
-            return JSONResponse({"error": message}, status_code=status)
+            message, status, code = _workflow_failure(exc)
+            return invocation_error_response(message, status, code)
 
     async def _run_workflow(
         self,
@@ -245,7 +251,12 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         defer = False
         lock = self._session_locks.setdefault(partition_key, asyncio.Lock())
         async with lock:
-            workflow = await self._workflow_resolver.resolve(request)
+            try:
+                workflow = await self._workflow_resolver.resolve(request)
+            except InvalidHostedRequest:
+                raise
+            except Exception as exc:
+                raise _FactoryFailure("The workflow factory failed.") from exc
             run = await HostedWorkflowRun.prepare(
                 workflow,
                 scope=scope,
@@ -265,12 +276,12 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                 return
             try:
                 turn = run.validate_turn(turn)
-            except (TypeError, ValueError) as exc:
-                raise _WorkflowRequestError(str(exc)) from exc
-            try:
                 validate_turn_checkpoint_types(self._checkpoint_store_provider, turn, stored=run.stored)
-            except InvalidHostedRequest as exc:
-                raise _WorkflowRequestError(str(exc)) from exc
+            except (InvalidHostedRequest, WorkflowConflictError):
+                raise
+            except (TypeError, ValueError, RuntimeError) as exc:
+                # The parser's kwargs or the factory's agents do not fit this host: a setup error.
+                raise _PreparationError("The workflow turn could not be prepared.") from exc
             committed = False
             resources = AsyncExitStack()
             try:

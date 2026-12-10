@@ -362,7 +362,9 @@ async def _events(response: Response) -> list[dict[str, Any]]:
         return _sse_events(body)
     payload = json.loads(bytes(response.body))
     if response.status_code != 200:
-        return [{"event": "error", **payload, "status": response.status_code}]
+        # A JSON failure carries the same error object as the SSE ``error`` event, nested under ``error``.
+        assert payload["error"]["status"] == response.status_code
+        return [{"event": "error", **payload["error"]}]
     assert response.media_type == "application/json"
     return [{"event": item["type"], **item} for item in payload["output"]]
 
@@ -521,8 +523,16 @@ class TestNativeWorkflowConfiguration:
 
         server = _host(create, parser=lambda _: {"input": "untyped", "stream": stream})
         response, events = await _invoke(server, {})
-        assert response.status_code == 400
-        assert "WorkflowTurn" in events[0]["error"]
+        # A wrong return type is the developer's mistake, not the caller's.
+        assert response.status_code == 500
+        assert events == [
+            {
+                "event": "error",
+                "message": "parse_input must return WorkflowTurn.",
+                "code": "request_preparation_failed",
+                "status": 500,
+            }
+        ]
         assert created == []
 
     @pytest.mark.parametrize("field", ["additional_function_arguments", "session"])
@@ -584,7 +594,8 @@ class TestNativeWorkflowTurns:
 
         response, events = await _invoke(_host(factory, checkpoints=CheckpointStoreProvider()), {"ticket_id": "T-1"})
         assert response.status_code == 400
-        assert "checkpoint-allowlisted" in events[0]["error"]
+        assert "checkpoint-allowlisted" in events[0]["message"]
+        assert events[0]["code"] == "invalid_workflow_turn"
         assert calls == []
         allowed = CheckpointStoreProvider(
             allowed_checkpoint_types=[f"{__name__}:{value.__qualname__}" for value in (Ticket, TicketState)]
@@ -830,9 +841,8 @@ class TestNativeWorkflowTurns:
         response, events = await _invoke(server, {"ticket_id": "T-1", "stream": stream})
         assert response.status_code == (200 if stream else 500)
         assert [item["event"] for item in events] == ["error"]
-        message = events[0].get("message") or events[0].get("error")
-        assert isinstance(message, str)
-        assert "JSON-serializable" in message
+        assert "JSON-serializable" in events[0]["message"]
+        assert (events[0]["code"], events[0]["status"]) == ("invalid_workflow_output", 500)
 
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize("error_type", [RuntimeError, ValueError])
@@ -878,21 +888,28 @@ class TestNativeWorkflowPendingReplies:
         request_ids = list(valid)
         duplicated = {request_ids[0]: valid[request_ids[0]], request_ids[1]: valid[request_ids[0]]}
         response, rejected = await _invoke(_host(factory, parser=parser), {"responses": duplicated, "stream": stream})
-        assert response.status_code == (200 if stream else 400)
-        assert [event["event"] for event in rejected] == ["error"]
+        # A reply that does not fit the stored pending requests conflicts with the stored state.
+        assert response.status_code == (200 if stream else 409)
+        assert [(event["event"], event["code"], event["status"]) for event in rejected] == [
+            ("error", "invalid_workflow_turn", 409)
+        ]
         assert decisions == []
         forged = json.loads(json.dumps(valid))
         forged[request_ids[0]]["function_call"]["arguments"] = {"ticket_id": "forged"}
         response, rejected = await _invoke(_host(factory, parser=parser), {"responses": forged, "stream": stream})
-        assert response.status_code == (200 if stream else 400)
-        assert [event["event"] for event in rejected] == ["error"]
+        assert response.status_code == (200 if stream else 409)
+        assert [(event["event"], event["code"], event["status"]) for event in rejected] == [
+            ("error", "invalid_workflow_turn", 409)
+        ]
         assert decisions == []
         response, _ = await _invoke(_host(factory, parser=parser), {"responses": valid, "stream": stream})
         assert response.status_code == 200
         assert decisions == [True, True]
         response, replayed = await _invoke(_host(factory, parser=parser), {"responses": valid, "stream": stream})
-        assert response.status_code == (200 if stream else 400)
-        assert [event["event"] for event in replayed] == ["error"]
+        assert response.status_code == (200 if stream else 409)
+        assert [(event["event"], event["code"], event["status"]) for event in replayed] == [
+            ("error", "invalid_workflow_turn", 409)
+        ]
         assert decisions == [True, True]
 
     async def test_unallowlisted_reply_batch_is_rejected_before_claim_and_valid_retry_succeeds(self) -> None:
@@ -932,8 +949,9 @@ class TestNativeWorkflowPendingReplies:
         response, rejected = await _invoke(_host(factory, parser=parser, checkpoints=provider), invalid)
         assert response.status_code == 400
         assert [event["event"] for event in rejected] == ["error"]
-        assert "checkpoint-allowlisted" in rejected[0]["error"]
-        assert "private-token" not in rejected[0]["error"]
+        assert "checkpoint-allowlisted" in rejected[0]["message"]
+        assert "private-token" not in rejected[0]["message"]
+        assert rejected[0]["code"] == "invalid_workflow_turn"
         after, after_etag = await store.get_head("invocations", None)
         assert (after, after_etag) == (before, before_etag)
         assert replies == []
@@ -959,8 +977,10 @@ class TestNativeWorkflowPendingReplies:
         ids = {item["data"]["reviewer"]: item["request_id"] for item in pending}
         first_reply = {"responses": {ids["support"]: {"approved": True}}, "stream": stream}
         response, events = await _invoke(_host(factory), first_reply)
-        assert response.status_code == (200 if stream else 400)
-        assert [item["event"] for item in events] == ["error"]
+        assert response.status_code == (200 if stream else 409)
+        assert [(item["event"], item["code"], item["status"]) for item in events] == [
+            ("error", "invalid_workflow_turn", 409)
+        ]
         assert replies == []
 
         complete = {
@@ -973,8 +993,10 @@ class TestNativeWorkflowPendingReplies:
         assert not [item for item in events if item["event"] == "request_info"]
 
         response, events = await _invoke(_host(factory), complete)
-        assert response.status_code == (200 if stream else 400)
-        assert [item["event"] for item in events] == ["error"]
+        assert response.status_code == (200 if stream else 409)
+        assert [(item["event"], item["code"], item["status"]) for item in events] == [
+            ("error", "invalid_workflow_turn", 409)
+        ]
         assert len(replies) == 2
 
     @pytest.mark.parametrize("identity", ["other-sandbox", "other-user", "forged-request"])
@@ -1002,7 +1024,7 @@ class TestNativeWorkflowPendingReplies:
             user_id="user-b" if identity == "other-user" else "user-a",
             call_id="second",
         )
-        assert response.status_code == 400
+        assert response.status_code == 409
         assert replies == []
 
     async def test_new_input_does_not_discard_pending_replies(self) -> None:
@@ -1014,8 +1036,9 @@ class TestNativeWorkflowPendingReplies:
         first, events = await _invoke(_host(factory), {"ticket_id": "T-1"})
         assert first.status_code == 200
         request_ids = [item["request_id"] for item in events if item["event"] == "request_info"]
-        response, _ = await _invoke(_host(factory), {"ticket_id": "T-2"})
-        assert response.status_code == 400
+        response, rejected = await _invoke(_host(factory), {"ticket_id": "T-2"})
+        assert response.status_code == 409
+        assert (rejected[0]["code"], rejected[0]["status"]) == ("invalid_workflow_turn", 409)
         response, _ = await _invoke(
             _host(factory), {"responses": {request_id: {"approved": True} for request_id in request_ids}}
         )
@@ -1033,7 +1056,7 @@ class TestNativeWorkflowPendingReplies:
         response, _ = await _invoke(
             _host(factory), {"responses": {ids[0]: {"approved": True}, "forged": {"approved": True}}}
         )
-        assert response.status_code == 400
+        assert response.status_code == 409
         assert replies == []
         response, _ = await _invoke(_host(factory), {"responses": {key: {"approved": True} for key in ids}})
         assert response.status_code == 200
@@ -1413,8 +1436,17 @@ class TestNativeWorkflowAgentExecutors:
             factory,
             parser=lambda _: WorkflowTurn(input="hello", client_kwargs={"options": {"temperature": 0.7}}),
         )
-        response, _ = await _invoke(server, {})
-        assert response.status_code == 400
+        response, events = await _invoke(server, {})
+        # Factory defaults that this host cannot run are a setup error; the caller gets fixed text only.
+        assert response.status_code == 500
+        assert events == [
+            {
+                "event": "error",
+                "message": "Failed to prepare invocation request.",
+                "code": "request_preparation_failed",
+                "status": 500,
+            }
+        ]
         assert calls == resources == []
 
     def test_borrowed_raw_workflow_is_rejected_at_construction(self) -> None:
@@ -1609,9 +1641,7 @@ class TestNativeWorkflowStreamingLifecycle:
             response, events = await _invoke(server, {"ticket_id": "T-1", "stream": stream}, session_id="limited")
         assert response.status_code == (200 if stream else 500)
         assert events[-1]["event"] == "error"
-        message = events[-1].get("message") or events[-1].get("error")
-        assert isinstance(message, str)
-        assert "bounded Invocations snapshot limit" in message
+        assert "bounded Invocations snapshot limit" in events[-1]["message"]
         assert not any(event["event"] == "done" for event in events)
         store = FoundryWorkflowBindingStore(FoundryRequestScope("limited", None, None, False))
         head, _ = await store.get_head("invocations", None)
@@ -1721,7 +1751,8 @@ class TestNativeWorkflowStreamingLifecycle:
                 headers=different_headers,
                 json={"ticket_id": "T-1"},
             )
-        assert different.status_code == 400
+        assert different.status_code == 409
+        assert different.json()["error"]["code"] == "invalid_workflow_turn"
         assert starts == ["T-1"]
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=hosted()), base_url="http://test") as client:
