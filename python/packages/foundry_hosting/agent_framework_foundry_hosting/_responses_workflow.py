@@ -579,13 +579,13 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             log_level=log_level,
             **({} if agent_server_kwargs is None else agent_server_kwargs),
         )
-        self._resolver = WorkflowResolver(workflow)
+        self._workflow_resolver = WorkflowResolver(workflow)
         self._parse_input = parse_input
         self._checkpoint_store_provider = (
             CheckpointStoreProvider() if checkpoint_store_provider is None else checkpoint_store_provider
         )
         self._background_recovery = background_recovery
-        self._allowed_origins = allowed_origins
+        self._allowed_oauth_consent_origins = allowed_origins
         self._bind_streaming_route(
             prefix=prefix,
             keep_alive=(sse_keep_alive_interval_seconds or self.config.sse_keepalive_interval) > 0,
@@ -692,8 +692,8 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             scope = FoundryRequestScope.from_context(
                 self.config, platform_context, local_session_id=context.response_id
             )
-            hosted = await ResponsesRequest.from_context(request, context, scope)
-            workflow = await self._resolver.resolve(hosted)
+            hosted_request = await ResponsesRequest.from_context(request, context, scope)
+            workflow = await self._workflow_resolver.resolve(hosted_request)
             resources = AsyncExitStack()
             await resources.__aenter__()
             for agent in workflow_agents(workflow):
@@ -728,9 +728,9 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 )
             yield wire(stream.emit_created())
             yield wire(stream.emit_in_progress())
-            hosted._set_workflow_responses(lambda: _load_replies(hosted, run))  # pyright: ignore[reportPrivateUsage]
+            hosted_request._set_workflow_responses(lambda: _load_replies(hosted_request, run))  # pyright: ignore[reportPrivateUsage]
             phase = "input parsing"
-            turn = run.recovery_turn() if context.is_recovery else self._parse_input(hosted)
+            turn = run.recovery_turn() if context.is_recovery else self._parse_input(hosted_request)
             if inspect.isawaitable(turn):
                 turn = await turn
             phase = "input validation"
@@ -771,7 +771,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                         _hosted_internal_metadata(stream)[key] = previous_metadata[key]
             aliases = dict(run.approvals) if context.is_recovery else {}
             represented_pending: set[str] = set(run.pending_requests) if context.is_recovery else set()
-            tracker = _OutputItemTracker(stream, self._allowed_origins)
+            tracker = _OutputItemTracker(stream, self._allowed_oauth_consent_origins)
             tracker.set_approval_wire_ids(_stored_approval_wire_ids(stream))
 
             async def flush(
@@ -793,7 +793,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 )
                 draft.emit_created()
                 draft.emit_in_progress()
-                next_tracker = _OutputItemTracker(draft, self._allowed_origins)
+                next_tracker = _OutputItemTracker(draft, self._allowed_oauth_consent_origins)
                 next_tracker.set_approval_wire_ids(_stored_approval_wire_ids(draft))
                 events: list[ResponseStreamEvent] = []
                 final_index = next(

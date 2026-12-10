@@ -123,8 +123,8 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         if sse_keep_alive_interval_seconds is not None:
             self.config.sse_keepalive_interval = sse_keep_alive_interval_seconds
         self._parse_input = parse_input
-        self._allowed_origins = allowed_origins
-        self._checkpoint_storage_provider = (
+        self._allowed_oauth_consent_origins = allowed_origins
+        self._checkpoint_store_provider = (
             CheckpointStoreProvider() if checkpoint_store_provider is None else checkpoint_store_provider
         )
         self._session_locks: weakref.WeakValueDictionary[str | tuple[str, str], asyncio.Lock] = (
@@ -133,7 +133,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         self.invoke_handler(self._handle_invoke)
         mark_feature_used(FeatureIndex.FOUNDRY_HOSTING)
 
-    async def _parse(self, request: Request) -> WorkflowTurn[Any]:
+    async def _parse_turn(self, request: Request) -> WorkflowTurn[Any]:
         result = self._parse_input(request)
         parsed = await result if inspect.isawaitable(result) else result
         if not isinstance(parsed, WorkflowTurn):
@@ -151,7 +151,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             return JSONResponse({"error": str(exc)}, status_code=500)
 
         try:
-            turn = await self._parse(request)
+            turn = await self._parse_turn(request)
         except (TypeError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except Exception:
@@ -163,7 +163,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
 
             async def stream_response() -> AsyncGenerator[str]:
                 token: Token[FoundryAgentRequestContext] | None = set_request_context(context)
-                events = self._workflow_events(request, turn, scope, context, partition_key)
+                events = self._run_workflow(request, turn, scope, context, partition_key)
                 try:
                     async for frame in events:
                         wire_frame = _sse(frame["type"], frame)
@@ -193,14 +193,14 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             return _WorkflowStreamingResponse(stream_response(), keep_alive=self.config.sse_keepalive_interval > 0)
 
         try:
-            frames = [frame async for frame in self._workflow_events(request, turn, scope, context, partition_key)]
+            frames = [frame async for frame in self._run_workflow(request, turn, scope, context, partition_key)]
             return JSONResponse({"output": frames})
         except Exception as exc:
             log_invocation_failure(logger, "Invocations workflow request failed")
             message, status, _ = _workflow_failure(exc)
             return JSONResponse({"error": message}, status_code=status)
 
-    async def _workflow_events(
+    async def _run_workflow(
         self,
         request: Request,
         turn: WorkflowTurn[Any],
@@ -221,7 +221,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                 response_id=context.call_id or uuid.uuid4().hex,
                 config=self.config,
                 platform_context=context,
-                checkpoint_store_provider=self._checkpoint_storage_provider,
+                checkpoint_store_provider=self._checkpoint_store_provider,
                 lineage_id="invocations",
                 stored=True,
                 replay_completed=True,
@@ -239,10 +239,10 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             if (
                 run.stored
                 and turn.input is not None
-                and isinstance(self._checkpoint_storage_provider, CheckpointStoreProvider)
+                and isinstance(self._checkpoint_store_provider, CheckpointStoreProvider)
             ):
                 try:
-                    self._checkpoint_storage_provider.validate_checkpoint_value(turn.input)
+                    self._checkpoint_store_provider.validate_checkpoint_value(turn.input)
                 except WorkflowCheckpointException as exc:
                     raise _WorkflowRequestError(
                         "Stored native workflow input uses an application type that is not checkpoint-allowlisted. "
@@ -251,11 +251,11 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             if (
                 run.stored
                 and turn.responses is not None
-                and isinstance(self._checkpoint_storage_provider, CheckpointStoreProvider)
+                and isinstance(self._checkpoint_store_provider, CheckpointStoreProvider)
             ):
                 try:
                     for reply in turn.responses.values():
-                        self._checkpoint_storage_provider.validate_checkpoint_value(reply)
+                        self._checkpoint_store_provider.validate_checkpoint_value(reply)
                 except WorkflowCheckpointException as exc:
                     raise _WorkflowRequestError(
                         "Stored native workflow reply uses an application type that is not checkpoint-allowlisted. "
@@ -274,7 +274,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                     events = run.events(turn)
                     resources.push_async_callback(events.aclose)
                     async for event in events:
-                        frame = _workflow_frame(event, self._allowed_origins)
+                        frame = _workflow_frame(event, self._allowed_oauth_consent_origins)
                         if frame is None:
                             continue
                         frame_size = _workflow_frame_size(frame)

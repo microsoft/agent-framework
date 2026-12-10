@@ -233,17 +233,17 @@ class InvocationsHostServer(InvocationAgentServerHost):
         )
         if sse_keep_alive_interval_seconds is not None:
             self.config.sse_keepalive_interval = sse_keep_alive_interval_seconds
-        self._agent = agent
+        self._agent_source = agent
         self._owns_request_agent = not is_agent(agent)
         self._parse_input = parse_input
         self._extra_fields: ExtraFieldsPolicy = extra_fields
-        self._session_store_provider = (
+        self._agent_session_store_provider = (
             AgentSessionStoreProvider(store_name="invocation_sessions")
             if agent_session_store_provider is None
             else agent_session_store_provider
         )
-        self._owned_session_store_provider = (
-            self._session_store_provider if agent_session_store_provider is None else None
+        self._owned_agent_session_store_provider = (
+            self._agent_session_store_provider if agent_session_store_provider is None else None
         )
         self._session_locks: weakref.WeakValueDictionary[str | tuple[str, str], asyncio.Lock] = (
             weakref.WeakValueDictionary()
@@ -264,13 +264,13 @@ class InvocationsHostServer(InvocationAgentServerHost):
         return fn
 
     async def _close_session_store_provider(self) -> None:
-        provider = self._owned_session_store_provider
+        provider = self._owned_agent_session_store_provider
         if isinstance(provider, AgentSessionStoreProvider):
             await provider.aclose()
 
     @asynccontextmanager
     async def _request_agent(self, request: Request) -> AsyncGenerator[SupportsAgentRun]:
-        agent = await resolve_agent(self._agent, request)
+        agent = await resolve_agent(self._agent_source, request)
         async with AsyncExitStack() as resources:
             if self._owns_request_agent and isinstance(agent, AbstractAsyncContextManager):
                 await resources.enter_async_context(agent)
@@ -289,12 +289,12 @@ class InvocationsHostServer(InvocationAgentServerHost):
             json.dumps(partition_key, separators=(",", ":")) if isinstance(partition_key, tuple) else partition_key
         )
         try:
-            provider = self._session_store_provider
+            provider = self._agent_session_store_provider
             if hosted_scope is not None and not self.config.session_id and type(provider) is AgentSessionStoreProvider:
-                store = provider._get_scoped_store(context, hosted_scope)  # pyright: ignore[reportPrivateUsage]
+                session_store = provider._get_scoped_store(context, hosted_scope)  # pyright: ignore[reportPrivateUsage]
             else:
-                store = provider.get_store(config=self.config, platform_context=context)
-            session = await store.get(session_id)
+                session_store = provider.get_store(config=self.config, platform_context=context)
+            session = await session_store.get(session_id)
             if session is None:
                 session = AgentSession(session_id=session_id)
         except Exception:
@@ -305,7 +305,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
         finally:
             failure = sys.exc_info()[1]
             try:
-                await store.set(session_id, session)
+                await session_store.set(session_id, session)
             except Exception as exc:
                 log_invocation_failure(logger, "Failed to persist invocation session")
                 if failure is None:
@@ -316,9 +316,9 @@ class InvocationsHostServer(InvocationAgentServerHost):
                         f"session persistence also failed: {str(exc) or type(exc).__name__}"
                     ) from exc
 
-    async def _parse(self, request: Request) -> ParsedHostedAgentRequest[Any]:
+    async def _parse_turn(self, request: Request) -> ParsedHostedAgentRequest[Any]:
         if self._parse_input is not None:
-            parsed = await parse_agent_turn(self._parse_input, request)
+            turn = await parse_agent_turn(self._parse_input, request)
         else:
             payload = await request.json()
             if not isinstance(payload, dict):
@@ -337,12 +337,12 @@ class InvocationsHostServer(InvocationAgentServerHost):
                 (key for key in body if key not in INVOCATIONS_ALLOWED_REQUEST_FIELDS),
                 protocol="Invocations",
             )
-            parsed = ParsedHostedAgentRequest(
+            turn = ParsedHostedAgentRequest(
                 messages=_default_messages(body["messages"]), options={}, stream=stream, background=background
             )
-        if parsed.background:
+        if turn.background:
             raise ValueError("Invocations agent hosting does not support background execution.")
-        return parsed
+        return turn
 
     @staticmethod
     def _agent_kwargs(options: dict[str, Any]) -> dict[str, Any]:
@@ -373,8 +373,8 @@ class InvocationsHostServer(InvocationAgentServerHost):
             return JSONResponse({"error": str(exc)}, status_code=500)
 
         try:
-            parsed = await self._parse(request)
-            options = dict(parsed.options)
+            turn = await self._parse_turn(request)
+            options = dict(turn.options)
         except _InputParserFailure as exc:
             logger.error(
                 "Invocations input parser failed (error_type=%s).",
@@ -389,7 +389,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
             log_invocation_failure(logger, "Failed to prepare Invocations request")
             return JSONResponse({"error": "Failed to prepare invocation request."}, status_code=500)
 
-        if parsed.stream:
+        if turn.stream:
 
             async def stream_response() -> AsyncGenerator[str]:
                 token: Token[FoundryAgentRequestContext] | None = set_request_context(context)
@@ -398,7 +398,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
                     async with lock, self._request_agent(request) as agent:
                         run_kwargs = self._agent_kwargs(options)
                         async with self._request_session(partition_key, context, hosted_scope=hosted_scope) as session:
-                            stream = agent.run(parsed.messages, session=session, stream=True, **run_kwargs)
+                            stream = agent.run(turn.messages, session=session, stream=True, **run_kwargs)
                             completed = False
                             message_text: list[str] = []
                             text_run: list[str] = []
@@ -523,7 +523,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
             async with lock, self._request_agent(request) as agent:
                 run_kwargs = self._agent_kwargs(options)
                 async with self._request_session(partition_key, context, hosted_scope=hosted_scope) as session:
-                    response = await agent.run(parsed.messages, session=session, **run_kwargs)
+                    response = await agent.run(turn.messages, session=session, **run_kwargs)
             return JSONResponse({"response": response.text})
         except Exception as exc:
             log_invocation_failure(logger, "Invocations agent request failed")

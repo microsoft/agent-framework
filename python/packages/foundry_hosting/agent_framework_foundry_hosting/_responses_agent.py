@@ -186,7 +186,7 @@ class _AgentConfiguration:
 @dataclass(frozen=True)
 class _PreparedApprovalTurn:
     session: AgentSession
-    session_storage: SessionStore
+    session_store: SessionStore
     input: tuple[list[Message], Sequence[Item], list[Message] | None]
     # Candidate decision records for the replies in this turn.
     decisions: tuple[dict[str, Any], ...] = ()
@@ -1157,11 +1157,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             _initialize_agent_history(resolved_agent, configuration)
 
         # Storage providers
-        self._session_storage_provider = (
+        self._agent_session_store_provider = (
             AgentSessionStoreProvider() if agent_session_store_provider is None else agent_session_store_provider
         )
-        self._owned_session_storage_provider = (
-            self._session_storage_provider if agent_session_store_provider is None else None
+        self._owned_agent_session_store_provider = (
+            self._agent_session_store_provider if agent_session_store_provider is None else None
         )
 
         # Lazy agent lifecycle: the agent (and any MCP tools it owns) is entered on
@@ -1288,7 +1288,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 self._agent_stack = None
                 await stack.aclose()
         finally:
-            provider = self._owned_session_storage_provider
+            provider = self._owned_agent_session_store_provider
             if isinstance(provider, AgentSessionStoreProvider):
                 await provider.aclose()
 
@@ -1516,13 +1516,13 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 return
 
             try:
-                request_context = get_request_context()
-                session_storage = self._session_storage_provider.get_store(
-                    config=self.config, platform_context=request_context
+                platform_context = get_request_context()
+                session_store = self._agent_session_store_provider.get_store(
+                    config=self.config, platform_context=platform_context
                 )
                 previous_response_id = request.get("previous_response_id")
                 session_load_id = context.conversation_id or previous_response_id
-                session = await session_storage.get(session_load_id) if session_load_id is not None else None
+                session = await session_store.get(session_load_id) if session_load_id is not None else None
                 if session is None:
                     if previous_response_id is not None and context.conversation_id is None:
                         raise _InvalidPromptFailure(
@@ -1542,9 +1542,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     session.state.pop(_HOSTED_SOURCE_CONVERSATION_KEY, None)
                 if context.conversation_id is not None:
                     session.state[_HOSTED_SOURCE_CONVERSATION_KEY] = context.conversation_id
-                await _set_agent_session(session_storage, context.response_id, session)
+                await _set_agent_session(session_store, context.response_id, session)
                 if context.conversation_id is not None:
-                    await _set_agent_session(session_storage, context.conversation_id, session)
+                    await _set_agent_session(session_store, context.conversation_id, session)
             except Exception as save_error:
                 for event in self._emit_failure(
                     context.response_id,
@@ -1690,11 +1690,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         if request.get("store") is False:
             raise _InvalidPromptFailure(ValueError("Approval continuation requires store=true."))
 
-        session_storage = self._session_storage_provider.get_store(
+        session_store = self._agent_session_store_provider.get_store(
             config=self.config, platform_context=get_request_context()
         )
         session_id = context.conversation_id or request.get("previous_response_id")
-        session = await session_storage.get(session_id) if session_id is not None else None
+        session = await session_store.get(session_id) if session_id is not None else None
         if session is None:
             raise _InvalidPromptFailure(ValueError(f"No native pending approval matches {wire_ids[0]!r}."))
         if context.conversation_id is not None:
@@ -1723,7 +1723,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             )
         return _PreparedApprovalTurn(
             session=session,
-            session_storage=session_storage,
+            session_store=session_store,
             input=loaded_input,
             decisions=_approval_decision_candidates(
                 session,
@@ -1764,10 +1764,10 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             session_id = context.conversation_id or request.get("previous_response_id")
             if session_id is None:
                 return
-            session_storage = self._session_storage_provider.get_store(
+            session_store = self._agent_session_store_provider.get_store(
                 config=self.config, platform_context=get_request_context()
             )
-            session = await session_storage.get(session_id)
+            session = await session_store.get(session_id)
         if any(
             pending.function_call is not None and pending.function_call.call_id in result_call_ids
             for pending in _load_pending_approval_requests(session).values()
@@ -1905,7 +1905,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 previous_id = context.request.get("previous_response_id") if context.request else None
                 history_session_id = context.conversation_id or previous_id
                 if isinstance(history_session_id, str):
-                    session_store = self._session_storage_provider.get_store(
+                    session_store = self._agent_session_store_provider.get_store(
                         config=self.config, platform_context=get_request_context()
                     )
                     history_session = await session_store.get(history_session_id)
@@ -2030,7 +2030,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                             "default on a client that does not declare storage support."
                         )
 
-            request_context = get_request_context()
+            platform_context = get_request_context()
             previous_response_id = request.get("previous_response_id")
             session_load_id = (
                 context.response_id
@@ -2042,11 +2042,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     "store=false cannot resume service-managed history; start a new one-shot request "
                     "or use history_source='host_managed' or 'agent_managed'."
                 )
-            session_storage = (
-                approval_turn.session_storage
+            session_store = (
+                approval_turn.session_store
                 if approval_turn is not None
                 else (
-                    self._session_storage_provider.get_store(config=self.config, platform_context=request_context)
+                    self._agent_session_store_provider.get_store(config=self.config, platform_context=platform_context)
                     if stored or (session_load_id is not None and self._history_source == "agent_managed")
                     else None
                 )
@@ -2068,8 +2068,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 approval_turn.session
                 if approval_turn is not None
                 else (
-                    await session_storage.get(session_load_id)
-                    if session_storage is not None and session_load_id is not None
+                    await session_store.get(session_load_id)
+                    if session_store is not None and session_load_id is not None
                     else None
                 )
             )
@@ -2087,9 +2087,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 session = agent.create_session()
             if (
                 stored
-                and session_storage is not None
+                and session_store is not None
                 and not context.is_recovery
-                and await session_storage.get(context.response_id) is not None
+                and await session_store.get(context.response_id) is not None
             ):
                 # The SDK reserves a response ID only while its execution or replay is retained. A later
                 # request reusing a caller-supplied ID must fail here, before the agent and its tools run,
@@ -2106,9 +2106,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             provider_state = session.state.get(_HOSTED_PROVIDER_STATE_KEY)
             if context.conversation_id is not None:
                 if context.is_recovery and provider_background:
-                    if session_storage is None:
+                    if session_store is None:
                         raise RuntimeError("Provider background recovery requires agent session storage.")
-                    head = await session_storage.get(context.conversation_id)
+                    head = await session_store.get(context.conversation_id)
                     conversation_already_committed = (
                         head is not None
                         and head.state.get(_HOSTED_CONVERSATION_CLAIM_KEY) is None
@@ -2219,11 +2219,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     and self._history_source in ("inference_service", "agent_managed")
                     and session.service_session_id is not None
                 ):
-                    if session_storage is None:
+                    if session_store is None:
                         raise RuntimeError("Service history requires agent session storage.")
                     session.state[_HOSTED_SERVICE_CHILD_KEY] = context.response_id
                     try:
-                        await _set_agent_session(session_storage, previous_response_id, session)
+                        await _set_agent_session(session_store, previous_response_id, session)
                     finally:
                         session.state.pop(_HOSTED_SERVICE_CHILD_KEY, None)
                 session.state.pop(_HOSTED_SOURCE_CONVERSATION_KEY, None)
@@ -2238,13 +2238,13 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 and not configuration.agent_server_history
                 and not conversation_already_committed
             ):
-                if session_storage is None:
+                if session_store is None:
                     raise RuntimeError("Service history requires agent session storage.")
                 # The scoped store's conditional write must succeed before the provider can
                 # mutate its linear thread; a losing turn never reaches agent.run().
                 session.state[_HOSTED_CONVERSATION_CLAIM_KEY] = context.response_id
                 try:
-                    await _set_agent_session(session_storage, context.conversation_id, session)
+                    await _set_agent_session(session_store, context.conversation_id, session)
                 finally:
                     session.state.pop(_HOSTED_CONVERSATION_CLAIM_KEY, None)
 
@@ -2273,7 +2273,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     if content.type == "function_approval_request"
                 ]
                 if approval_locations:
-                    if not stored or session_storage is None:
+                    if not stored or session_store is None:
                         raise ValueError("Approval and user-input continuation requires store=true.")
                     pending = _load_pending_approval_requests(session)
                     pending_ids = _load_pending_approval_ids(session)
@@ -2341,12 +2341,12 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     if assigned_occurrence:
                         _store_pending_approval_requests(session, list(pending.values()))
                     _store_approval_aliases(session, approval_aliases)
-                    await _set_agent_session(session_storage, context.response_id, session)
+                    await _set_agent_session(session_store, context.response_id, session)
                     if context.conversation_id is not None and not conversation_already_committed:
                         if not configuration.agent_server_history:
                             session.state[_HOSTED_CONVERSATION_CLAIM_KEY] = context.response_id
                         try:
-                            await _set_agent_session(session_storage, context.conversation_id, session)
+                            await _set_agent_session(session_store, context.conversation_id, session)
                         finally:
                             session.state.pop(_HOSTED_CONVERSATION_CLAIM_KEY, None)
                 for projected_update in projected_updates:
@@ -2368,7 +2368,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     yield event
 
             if provider_background:
-                if session_storage is None or not isinstance(agent, RawAgent):
+                if session_store is None or not isinstance(agent, RawAgent):
                     raise RuntimeError("Provider background requires a stored Microsoft Agent Framework agent session.")
                 output_count = _hosted_internal_metadata(response_event_stream).get(
                     _HOSTED_PROVIDER_OUTPUT_COUNT_KEY, 0
@@ -2379,7 +2379,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     agent=cast(RawAgent[ChatOptions[Any]], agent),
                     messages=messages,
                     session=session,
-                    session_storage=session_storage,
+                    session_store=session_store,
                     options=chat_options,
                     context=context,
                     cancellation_signal=cancellation_signal,
@@ -2515,7 +2515,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 superseded_by_steering = bool(self._host_options and self._host_options.steerable_conversations) and (
                     cancellation_signal.is_set() and not context.client_cancelled and not context.shutdown.is_set()
                 )
-                if stored and session_storage is not None and not stored_output_violation and final_provider_state:
+                if stored and session_store is not None and not stored_output_violation and final_provider_state:
                     if context.conversation_id is not None:
                         session.state[_HOSTED_SOURCE_CONVERSATION_KEY] = context.conversation_id
                     _record_approval_decisions(
@@ -2527,7 +2527,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                     aliases = _approval_aliases(session)
                     if aliases is not None:
                         _store_approval_aliases(session, aliases)
-                    await _set_agent_session(session_storage, context.response_id, session)
+                    await _set_agent_session(session_store, context.response_id, session)
                     if (
                         context.conversation_id is not None
                         and not conversation_already_committed
@@ -2542,7 +2542,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                         if provider_background:
                             session.state.pop(_HOSTED_PROVIDER_STATE_KEY, None)
                         session.state[_HOSTED_CONVERSATION_COMMITTED_KEY] = context.response_id
-                        await _set_agent_session(session_storage, context.conversation_id, session)
+                        await _set_agent_session(session_store, context.conversation_id, session)
             except Exception as save_error:
                 save_failure = save_error
                 if request_interrupted:
@@ -2569,7 +2569,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         agent: RawAgent[ChatOptions[Any]],
         messages: list[Message],
         session: AgentSession,
-        session_storage: SessionStore,
+        session_store: SessionStore,
         options: ChatOptions[Any],
         context: ResponseContext,
         cancellation_signal: asyncio.Event,
@@ -2613,7 +2613,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
 
         async def save_private_state() -> None:
             try:
-                await session_storage.set(context.response_id, session)
+                await session_store.set(context.response_id, session)
             except Exception as exc:
                 logger.warning("Private provider background state save failed (%s).", type(exc).__name__)
             else:

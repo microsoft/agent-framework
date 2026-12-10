@@ -663,7 +663,7 @@ class TestSessionLifecycle:
 class TestInit:
     def test_accepts_supports_agent_run(self) -> None:
         server = InvocationsHostServer(_make_agent(response_text="hi"))
-        assert server._agent is not None  # pyright: ignore[reportPrivateUsage]
+        assert server._agent_source is not None  # pyright: ignore[reportPrivateUsage]
 
     async def test_shutdown_closes_only_the_default_session_store_provider(self) -> None:
         calls: list[str] = []
@@ -696,7 +696,7 @@ class TestInit:
             client=_UnusedChatClient(), default_options={"background": False, "store": False}
         )
         server = InvocationsHostServer(agent)
-        assert server._agent is agent  # pyright: ignore[reportPrivateUsage]
+        assert server._agent_source is agent  # pyright: ignore[reportPrivateUsage]
 
     @pytest.mark.parametrize("agent", [None, 42])
     def test_rejects_invalid_agent_source(self, agent: Any) -> None:

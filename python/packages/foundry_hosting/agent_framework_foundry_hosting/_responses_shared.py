@@ -154,11 +154,11 @@ class _InvalidPromptFailure(_PublicResponseFailure):
 
 
 async def _set_agent_session(  # pyright: ignore[reportUnusedFunction]
-    store: SessionStore, session_id: str, session: AgentSession
+    session_store: SessionStore, session_id: str, session: AgentSession
 ) -> None:
     """Persist a session while preserving the established public conflict contract."""
     try:
-        await store.set(session_id, session)
+        await session_store.set(session_id, session)
     except RuntimeError as exc:
         if str(exc) == "Another request advanced this agent session; reload before writing.":
             raise _PublicResponseFailure(exc) from None

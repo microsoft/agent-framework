@@ -833,7 +833,7 @@ def _make_server(agent: Any, **kwargs: Any) -> ResponsesHostServer:
     if session_store is not _SESSION_STORE_UNSET:
         provider = MagicMock(spec=AgentSessionStoreProvider)
         provider.get_store.return_value = cast(SessionStore | None, session_store)
-        server._session_storage_provider = provider  # pyright: ignore[reportPrivateUsage]
+        server._agent_session_store_provider = provider  # pyright: ignore[reportPrivateUsage]
     return server
 
 
@@ -2038,7 +2038,7 @@ class TestResponsesHostServerInit:
         server = ResponsesHostServer(agent, response_store=InMemoryResponseProvider())
 
         assert isinstance(
-            server._session_storage_provider,  # pyright: ignore[reportPrivateUsage]
+            server._agent_session_store_provider,  # pyright: ignore[reportPrivateUsage]
             AgentSessionStoreProvider,
         )
 
@@ -2427,7 +2427,7 @@ class TestAgentSessionPersistence:
         assert seen_counts == [1, 2, 2]
         assert seen_session_ids[0] == seen_session_ids[1] == seen_session_ids[2]
 
-        provider = server._session_storage_provider  # pyright: ignore[reportPrivateUsage]
+        provider = server._agent_session_store_provider  # pyright: ignore[reportPrivateUsage]
         assert provider is not None
 
         session_store = provider.get_store(config=server.config, platform_context=get_request_context())
@@ -2702,7 +2702,7 @@ class TestAgentSessionPersistence:
         assert client.store_options == [False]
         assert client.conversation_ids == [None]
         assert agent.default_options["store"] is True
-        provider = cast(MagicMock, server._session_storage_provider)  # pyright: ignore[reportPrivateUsage]
+        provider = cast(MagicMock, server._agent_session_store_provider)  # pyright: ignore[reportPrivateUsage]
         provider.get_store.assert_not_called()
 
     async def test_store_false_rejects_external_history_and_custom_agent(self) -> None:
@@ -4845,7 +4845,7 @@ class TestAgentSessionPersistence:
         agent.run = MagicMock(side_effect=run)
         server = _make_server(agent, history_source="inference_service")
         if existing_head:
-            seed_store = server._session_storage_provider.get_store(  # pyright: ignore[reportPrivateUsage]
+            seed_store = server._agent_session_store_provider.get_store(  # pyright: ignore[reportPrivateUsage]
                 config=server.config, platform_context=get_request_context()
             )
             await seed_store.set(conversation_id, AgentSession(service_session_id="private-service-thread"))
@@ -4882,7 +4882,7 @@ class TestAgentSessionPersistence:
                 release_provider.set()
                 winner = await asyncio.wait_for(next(iter(pending)), timeout=10)
                 assert winner[-1]["type"] == "response.completed"
-                head_store = server._session_storage_provider.get_store(  # pyright: ignore[reportPrivateUsage]
+                head_store = server._agent_session_store_provider.get_store(  # pyright: ignore[reportPrivateUsage]
                     config=server.config, platform_context=get_request_context()
                 )
                 head = await head_store.get(conversation_id)
@@ -4944,7 +4944,7 @@ class TestAgentSessionPersistence:
 
         agent.run = MagicMock(side_effect=run)
         server = _make_server(agent, history_source=history_source)
-        seed_store = server._session_storage_provider.get_store(  # pyright: ignore[reportPrivateUsage]
+        seed_store = server._agent_session_store_provider.get_store(  # pyright: ignore[reportPrivateUsage]
             config=server.config, platform_context=get_request_context()
         )
         await seed_store.set(
@@ -12806,7 +12806,7 @@ class TestFunctionApprovalRoundTrip:
         approval_response = Content.from_function_approval_response(True, native_id, request_content.function_call)
         prepared_turn = _PreparedApprovalTurn(
             session=session,
-            session_storage=store,
+            session_store=store,
             input=([Message(role="user", contents=[approval_response])], [decision], None),
             decisions=candidates,
         )
