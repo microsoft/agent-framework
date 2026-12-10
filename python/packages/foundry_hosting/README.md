@@ -52,6 +52,19 @@ the split does not promote them.
 - Workflow hosts require a request-aware factory and explicit parser. They do not accept `WorkflowAgent` or convert
   agent state. See [Native Responses workflows](#native-responses-workflows) and
   [Native Invocations workflows](#native-invocations-workflows).
+- Every Invocations failure carries one error object, `{"error": {"message", "code", "status"}}`; a non-streaming
+  failure was `{"error": "text"}`. Several status codes and Responses error codes changed with it. Only
+  `InvalidHostedRequest` from a parser reaches the caller as its mistake. See [Request failures](#request-failures).
+- A second request for a busy Invocations session or a busy named Responses conversation is rejected with
+  HTTP 400 `conversation_locked`; an Invocations request waited before. See [One turn at a time](#one-turn-at-a-time).
+- `InvocationsHostServer` keeps its sessions in the `agent_sessions` store with an `invocations/` key prefix; the
+  default store was `invocation_sessions`. It reports an agent's pause as `request_info` frames. See
+  [Agent Sessions](#agent-sessions) and
+  [Pauses](#pauses-approvals-oauth-consent-and-tools-that-the-caller-runs).
+- Workflow hosts keep the workflow state of earlier turns unless `reclaim_superseded_state=True`; the Invocations
+  host deleted it before. A turn whose output passes `max_stored_output_bytes` no longer fails. See
+  [Workflow checkpoints](#workflow-checkpoints).
+- A custom `SessionStore` reports a lost conditional write with `AgentSessionConflictError`.
 
 The protocol sections below document request fields, parser behavior, storage, and migration details.
 
@@ -999,7 +1012,7 @@ session with the same ID are different items. `AgentSession.session_id` does not
 The prefix applies only to the default provider that `InvocationsHostServer` creates. With a provider that
 you pass in `agent_session_store_provider`, the host writes unprefixed keys, so sessions that an application
 already stored stay readable. If you give one provider, or two providers with one store name, to a Responses
-host and an Invocations host, their keys share one namespace: use different store names. Earlier versions of
+host and an Invocations host, their keys share one namespace: use different store names. The pre-RC
 `InvocationsHostServer` used the default store `invocation_sessions` with unprefixed keys. To keep reading
 those sessions, pass `AgentSessionStoreProvider(store_name="invocation_sessions")`.
 

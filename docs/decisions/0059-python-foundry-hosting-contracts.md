@@ -304,6 +304,9 @@ of framework parameters, caller model options, hooks, or execution policies.
 | `shutdown_grace_period_seconds: int = 10` | Responses hosts. Shutdown waiting, not a per-request timeout. Also document the upstream reuse for DELETE waiting on response persistence. |
 | `shutdown_grace_period_seconds: int \| None = None` | Invocations hosts. Forwarded to the AgentServer SDK constructor as `graceful_shutdown_timeout`. `None` supplies no override, so that adding the setting changes no deployed host's timeout. |
 | `on_shutdown=None` | Available on all four hosts. Handlers registered with `shutdown_handler` are chained after it; none replaces host cleanup or an earlier handler. |
+| `allowed_oauth_consent_origins=None` | Available on all four hosts. `None` allows the known Foundry consent origins; a sequence replaces them. |
+| `reclaim_superseded_state: bool = False` | Both workflow hosts. `False` keeps the workflow state of earlier turns until the store's expiry; `True` deletes it, one turn late. |
+| `max_stored_output_bytes: int = 4194304` | Both workflow hosts. Limits the copy of a turn's output in the workflow record. Passing it leaves out the copy and does not fail the turn. |
 | `resilient_background: bool = False` | Permit recovery of eligible background work without selecting background execution. |
 
 Protocol-specific settings stay on the hosts whose protocol defines them. `prefix`, `response_store`, and

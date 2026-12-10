@@ -129,10 +129,9 @@ request in its first parameter and is now rejected.
 Invocations agent factories instead receive a Starlette `Request`. On both agent hosts, `parse_input` runs
 before the factory, so do not depend on factory side effects during parsing. On both workflow hosts the factory
 runs before `parse_input`, because the parser decodes replies against the stored checkpoint, which the host
-loads with the workflow. Earlier versions of the new API called the parser first on
-`InvocationsWorkflowHostServer`. A request that its parser rejects now also builds a workflow and reads the
-workflow state; it still opens no connection. A failure of the workflow factory on a streaming request is now a
-JSON error and no longer an SSE `error` event.
+loads with the workflow. The pre-RC Invocations host called the parser first for a workflow. A request that the
+parser rejects now also builds a workflow and reads the workflow state; it still opens no connection. A failure
+of the workflow factory on a streaming request is now a JSON error and no longer an SSE `error` event.
 
 Passing an agent instance still reuses it across requests. A factory does not persist arbitrary fields between
 turns: put durable state in `AgentSession` or the supported stores. Factory-created context-managed agents are
@@ -306,11 +305,11 @@ Other exceptions raised inside a parser, including `TypeError` and `ValueError`,
 and sanitized. Responses parser errors generally appear as `response.failed` after creation, not HTTP 400:
 `invalid_prompt` for `InvalidHostedRequest`, `server_error` for internal parser failures. Invocations uses
 HTTP 400 `invalid_request` for `InvalidHostedRequest` and HTTP 500 `request_preparation_failed` for internal
-parser failures. All four hosts apply these rules. Three cases changed during the new API's preview:
+parser failures. All four hosts apply these rules. Three cases differ from the pre-RC hosts:
 
-- The Invocations **workflow** host returned the message of any `TypeError` or `ValueError` from `parse_input`
-  as HTTP 400. It now returns HTTP 500 with fixed text. Raise `InvalidHostedRequest` for input that the caller
-  must correct.
+- The pre-RC Invocations host returned the message of any `TypeError` or `ValueError` from the parser as
+  HTTP 400. Both Invocations hosts now return HTTP 500 with fixed text. Raise `InvalidHostedRequest` for input
+  that the caller must correct.
 - A parser that returns the wrong type was reported as the caller's mistake (`invalid_prompt`, HTTP 400). It is
   now `server_error` or HTTP 500 `request_preparation_failed`, with a message that names the expected type.
 - An Invocations parser that lets `json.JSONDecodeError` or `UnicodeDecodeError` escape gets HTTP 400
@@ -433,9 +432,8 @@ request is now `conversation_locked` instead of `server_error` or `invalid_promp
 
 ### A busy session or conversation rejects the second request
 
-Earlier versions of the new API made a second Invocations request for one session wait, without a time limit,
-until the first turn ended. The Responses agent host ran both turns of a named conversation and failed the loser
-when it saved. All four hosts now reject the second request at once with HTTP 400 `conversation_locked`, the
+The pre-RC Invocations host made a second request for one session wait, without a time limit, until the first
+turn ended. The Responses agent host ran both turns of a named conversation and failed the loser when it saved. All four hosts now reject the second request at once with HTTP 400 `conversation_locked`, the
 result of the OpenAI service for a busy conversation. The request did not run, so send it again after a short
 wait. Client libraries do not usually retry an HTTP 400 on their own, so add that retry to clients that send
 requests for one session or conversation in parallel. Requests for different sessions or conversations are not
@@ -540,16 +538,15 @@ On background recovery, a Responses workflow skips `parse_input` because the sto
 but still calls the fresh workflow factory with `is_recovery=True`. A Responses agent calls its parser again.
 
 **Workflow state of earlier turns is kept by default.** Both workflow hosts have `reclaim_superseded_state`,
-with the default `False`: every turn's workflow record and checkpoints stay until the store's expiry. Earlier
-versions of the new API always deleted superseded state on `InvocationsWorkflowHostServer` and never on
-`ResponsesWorkflowHostServer`. An Invocations workflow host that depends on that deletion to bound its storage
-must now pass `reclaim_superseded_state=True`. With `True`, a turn keeps the turn that it continued from and
+with the default `False`: every turn's workflow record and checkpoints stay until the store's expiry. The pre-RC
+Invocations host always deleted superseded workflow state, and the Responses host never did. An Invocations
+workflow host that depends on that deletion to bound its storage must now pass `reclaim_superseded_state=True`. With `True`, a turn keeps the turn that it continued from and
 deletes older ones, so one more turn stays stored than before. The package README lists the
 [consequences of each value](README.md#workflow-checkpoints).
 
-**The stored copy of a turn's output has one limit, and passing it no longer fails the turn.** Earlier versions
-of the new API failed an Invocations workflow turn, and blocked its sandbox, when the turn produced more than
-4096 frames or 4 MiB of frames; every streamed model update counted as one frame. Both workflow hosts now have
+**The stored copy of a turn's output has one limit, and passing it no longer fails the turn.** The pre-RC
+Invocations host failed a workflow turn, and blocked its sandbox, when the turn produced more than 4096 frames
+or 4 MiB of frames; every streamed model update counted as one frame. Both workflow hosts now have
 `max_stored_output_bytes` (4 MiB by default). The count of frames is gone, and adjacent text updates of one
 message are stored as one frame. A turn that passes the limit completes; only the stored copy is left out, so
 a retry of that call ID gets HTTP 409 `replay_unavailable` (Invocations) and background recovery of that
@@ -707,8 +704,8 @@ or approval identity; do not treat a named conversation alone as a complete fix.
 
 ### The Invocations agent host reports pauses
 
-Earlier versions of the new API returned HTTP 200 with `{"response": ""}`, or a stream with only `done`, when the
-agent paused for an approval, for OAuth consent, or for a tool that the caller runs. The caller could not see
+Before, the Invocations agent host returned HTTP 200 with `{"response": ""}`, or a stream with only `done`, when
+the agent paused for an approval, for OAuth consent, or for a tool that the caller runs. The caller could not see
 the request and could not answer it. `InvocationsHostServer` now sends each request as a `request_info` frame:
 in `requests` beside `response` for a JSON request, and as `event: request_info` before `done` for a stream.
 The default body accepts approval decisions as `{"responses": {"<request_id>": {"approved": true}}}`, and the host
@@ -787,8 +784,8 @@ be round-tripped through the pre-RC adapter.
 
 **Invocations agent sessions move to the `agent_sessions` store.** Without `agent_session_store_provider`,
 `InvocationsHostServer` now uses the default `agent_sessions` store, as `ResponsesHostServer` does, and
-prefixes its keys with `invocations/`. Earlier versions of the new API used the store `invocation_sessions`
-with unprefixed keys. A deployed host that relies on the default therefore starts every session empty after
+prefixes its keys with `invocations/`. The pre-RC host used the store `invocation_sessions` with unprefixed
+keys. A deployed host that relies on the default therefore starts every session empty after
 the upgrade: history, provider state, and pending approvals in the old store are not read. To keep them, pass
 `agent_session_store_provider=AgentSessionStoreProvider(store_name="invocation_sessions")`; a supplied provider
 keeps unprefixed keys. Do not give one store name to a Responses host and an Invocations host through your own
@@ -863,6 +860,9 @@ Run these checks against the migrated application's actual host/client combinati
   results, and confirm that a tool result for a call that waits for approval is rejected.
 - For Invocations, test the migrated `messages` body or deliberate compatibility parser, JSON success/errors,
   fragmented SSE, heartbeat comments, finalization/persistence failures, and absence of `done` on failure.
+  Read errors as the object `{"message", "code", "status"}` and decide by `code`. Send two requests for one
+  session at the same time and confirm that the client sends the rejected one again after
+  `conversation_locked`. If the agent can pause, test the `request_info` frames and the reply.
 - For every selected history mode, run a stored two-turn conversation and a `store=false` request. Verify the
   selected history owner, no duplicate replay, correct outer-ID polling/continuation, and no unintended inner
   storage. Exercise custom-provider serialization, conflicting writes, and cleanup.
@@ -870,7 +870,9 @@ Run these checks against the migrated application's actual host/client combinati
   for subsequent queued approvals. Verify allowed/disallowed consent origins and trusted Toolbox endpoints.
   Exercise application side-effect deduplication rather than assuming host-level exactly-once dispatch.
 - For native workflows, test start, complete pending replies, exact checkpoint restoration, `store=false`
-  restrictions, output encoding, and identity access from tools without injected runtime kwargs.
+  restrictions, output encoding, and identity access from tools without injected runtime kwargs. Decide
+  `reclaim_superseded_state` from the storage that the application can use, and test a retry of a call ID
+  whose output passes `max_stored_output_bytes`.
 - For Responses clients, test incomplete/failed terminal status, native search items, citation rendering,
   failed-turn history, and consent continuation rather than treating an ended stream as success.
 - If background recovery is enabled, verify saved-token/checkpoint restart behavior with durable storage and the
