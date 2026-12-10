@@ -408,8 +408,13 @@ class ShellSession:
         # parsed as a unit: a malformed command (unbalanced braces or quotes)
         # fails with a syntax error and a non-zero exit status, and the
         # session stays ready for the next command. ``command`` keeps that
-        # error from exiting a POSIX ``sh`` (dash, ash); native zsh resolves
-        # ``command eval`` to an external program, so it uses plain ``eval``.
+        # error from exiting a POSIX ``sh`` (dash, ash), but native zsh
+        # resolves ``command eval`` through ``PATH``. A throwaway subshell
+        # therefore checks whether a syntax error in plain ``eval`` (a special
+        # builtin, unaffected by ``PATH``) is fatal in the running shell: if
+        # not (bash, zsh), plain ``eval`` is used; otherwise ``command eval``.
+        # The choice depends only on the running shell's behavior, not on
+        # inherited variables or executables on ``PATH``.
         # ``eval`` runs in the current shell, so cd, variables and functions
         # persist across commands.
         # — we save and restore the prior errexit state around the trailer
@@ -418,10 +423,10 @@ class ShellSession:
         quoted = shlex.quote(command)
         return (
             "__af_e=$-; set +e;"
-            ' case "${ZSH_VERSION-}" in'
-            f" '') command eval {quoted};;"
-            f" *) eval {quoted};;"
-            " esac; __af_rc=$?;"
+            " if (eval '}'; exit 0) >/dev/null 2>&1;"
+            f" then eval {quoted};"
+            f" else command eval {quoted};"
+            " fi; __af_rc=$?;"
             f' case "$__af_e" in *e*) set -e;; esac;'
             f" printf '\\n{sentinel}_%s\\n' \"$__af_rc\"\n"
         )

@@ -1185,7 +1185,32 @@ async def test_posix_graceful_timeout_preserves_shell_state() -> None:
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
 @pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
 @pytest.mark.parametrize("command", ["printf one; }; printf two", "printf one; echo 'unclosed"])
-async def test_posix_malformed_command_reports_syntax_error(shell: str, command: str) -> None:
+async def test_posix_malformed_command_reports_syntax_error(shell: str, command: str, tmp_path: Path) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    # The evaluator will be chosen from the running shell
+    fake_eval = tmp_path / "eval"
+    fake_eval.write_text("#!/bin/sh\nexit 0\n")
+    fake_eval.chmod(0o755)
+    env = {**os.environ, "ZSH_VERSION": "5.9", "PATH": f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+    async with ShellSession([shell], env=env) as session:
+        original_process = session._proc
+        result = await session.run(command, timeout=5)
+        assert result.stdout == ""
+        assert result.exit_code != 0
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+        assert session._proc is original_process
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_unterminated_heredoc_stays_within_command(shell: str) -> None:
     from agent_framework_tools.shell._session import ShellSession
 
     if not os.path.exists(shell):
@@ -1193,11 +1218,13 @@ async def test_posix_malformed_command_reports_syntax_error(shell: str, command:
 
     async with ShellSession([shell]) as session:
         original_process = session._proc
-        result = await session.run(command, timeout=5)
-        assert result.stdout == ""
-        assert result.exit_code != 0
-        followup = await session.run("printf alive", timeout=5)
-        assert followup.stdout == "alive"
+        # Shells end an unterminated here-document at end of input, matching
+        # ``sh -c``; the here-document must end with the command's own text.
+        result = await session.run("cat <<EOF\nhello", timeout=5)
+        assert result.stdout.strip() == "hello"
+        assert result.exit_code == 0
+        followup = await session.run("printf ready", timeout=5)
+        assert followup.stdout == "ready"
         assert followup.exit_code == 0
         assert session._proc is original_process
 
