@@ -883,7 +883,8 @@ at the same instant can both pass the check; the second then fails with `convers
 The check covers one process. Requests that reach different processes are decided by the stores' conditional
 writes, as before: the loser gets `conversation_locked` (Responses) or HTTP 409 (Invocations). With
 `history_source="host_managed"` that check is at commit, so across processes the losing turn has already run
-its agent and tools. Neither check gives exactly-once execution of tools.
+its agent and tools. Neither check gives exactly-once execution of tools. See
+[Forks, the conversation lock and repeated side effects](#forks-the-conversation-lock-and-repeated-side-effects).
 
 ## Security model
 
@@ -1170,15 +1171,8 @@ native pending request snapshot. Hosting resolves the wire metadata through the
 scoped response provider, independently of model-history limits, then delegates
 binding and consumption to Core. Native workflow authority remains in its exact checkpoint.
 
-**Known limitation: an approved call can run more than once.** The hosts do not guarantee
-that an approved function runs exactly once. The host saves session snapshots under both the
-response ID and the conversation ID, and each snapshot can still show the same approval as pending.
-A client that switches between a `previous_response_id` chain and a named conversation, or that
-continues from an older response, can approve and run the same function again. Separate workers
-that load different snapshots can do the same. A function also stays pending until the run completes
-and the session is saved, so if the host stops while the approved function runs, a retry can run it
-again (#10650). Make functions with side effects idempotent, or deduplicate them in the application,
-for example with the approval or call ID.
+**An approved call can run more than once.** The hosts do not guarantee that an approved function runs
+exactly once. See [Forks, the conversation lock and repeated side effects](#forks-the-conversation-lock-and-repeated-side-effects).
 
 **Continuation batches (#9530):** `ResponsesHostServer` requires one decision for
 every unanswered MCP approval already issued to the client. A complete batch may
@@ -1220,16 +1214,48 @@ Remove `function_approval_store_provider` and imports of `FunctionApprovalStore`
 Old approval-store records and wire approvals emitted before occurrence correlation
 are not migrated. Start a fresh conversation rather than resuming those approvals.
 
-Each response keeps its own immutable session snapshot. With host-managed history, a caller can continue twice
-from the same `previous_response_id`; if both requests carry the same approval, the approved call can run twice,
-because the pending request is still present in that snapshot. Only the same user in the same sandbox can do this.
-Make side-effecting tools idempotent, or use a named `conversation`, whose head advances with a conditional write.
-
 Approval output waits for native finalization, and the session is saved before
 an approval request is published. This preserves Core's existing session-level
 guarantees, not durable single-consumption across
 concurrent workers or independently restored old snapshots. Stronger session-store
 coordination is separate work.
+
+#### Forks, the conversation lock and repeated side effects
+
+Response chaining with `previous_response_id` can continue from any valid earlier response. This is intended. The
+Responses protocol gives no reason to forbid a fork, also not at an approval boundary. A continuation never changes
+the earlier response or its stored state: the host does not mark a response as used, because other branches can
+depend on it. Two continuations from the same response can therefore carry the same approval, and the approved
+function can run in both. Only the same user in the same sandbox can do this.
+
+When a developer enables response chaining, the developer accepts this risk. These mechanisms limit it; none of them
+makes a function run exactly once:
+
+- **The conversation lock.** The lock in [One turn at a time](#one-turn-at-a-time) serializes overlapping turns of
+  one named `conversation` or one Invocations session in one process. It does not reject a later turn that sends
+  the same decision again, it does not check `previous_response_id` chains, and it covers one process only.
+- **The conditional write of a conversation head.** A named `conversation` advances its head with a conditional
+  write, so only one of two competing turns is committed. With `history_source="host_managed"` that check is at
+  commit, so the losing turn has already run its agent and tools.
+- **The workflow host's continuation checks.** `ResponsesWorkflowHostServer` keeps one workflow head for each
+  response chain or conversation. It rejects a stale or forked continuation with `invalid_prompt` before the
+  workflow runs. `InvocationsWorkflowHostServer` keeps one lineage for each session and accepts replies only for
+  the requests that are pending in its current checkpoint.
+
+An agent that requires approval inside a workflow has more limits:
+
+- The pending approval is part of the workflow checkpoint, not of an `AgentSession`. The agent-host rules in this
+  section (session snapshots, decision records, forks from `previous_response_id`) do not apply to it.
+- A recovered background response continues from the last saved checkpoint. An approved function that ran after
+  that checkpoint runs again. See [What runs again on recovery](#what-runs-again-on-recovery).
+- The workflow host cannot tell whether an approved function finished when the process stopped during the turn.
+
+On the agent hosts, a function stays pending until its turn completes and the host saves the session. If the host
+stops while the approved function runs, a retry can run it again.
+
+Make functions with side effects idempotent, or deduplicate them in the application, for example with the approval
+ID or the function call ID. To prevent forks in the agent host, continue with a named `conversation` instead of
+`previous_response_id`.
 
 ## Invocations agent requests and wire compatibility
 
