@@ -1163,6 +1163,30 @@ class TestListedMCPSkill:
         ]
         client.extension.assert_not_called()
 
+    async def test_oversized_stale_sdk_response_is_replaced_by_one_refresh_read(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        client.read_resource.side_effect = [
+            _make_text_result("x" * 201),
+            _make_text_result(LISTED_SKILL_MD),
+        ]
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client, max_skill_size_bytes=200)
+        assert await skill.get_content() == LISTED_SKILL_MD
+        uri = descriptor.uri
+        assert client.read_resource.await_args_list == [
+            call(uri, cache_mode="use"),
+            call(uri, cache_mode="refresh"),
+        ]
+
+    async def test_persistent_oversized_response_fails_after_one_refresh_read(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        client.read_resource.return_value = _make_text_result("x" * 201)
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client, max_skill_size_bytes=200)
+        with pytest.raises(ValueError, match="maximum resource size"):
+            await skill.get_content()
+        assert client.read_resource.await_count == 2
+
     async def test_stale_sdk_response_is_replaced_by_one_refresh_read(
         self, descriptor: MCPListedSkill, client: AsyncMock
     ) -> None:
