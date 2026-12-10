@@ -119,8 +119,16 @@ Validate the signature before invocation and choose the call form from the signa
 factory-body exception with a different call shape: that could duplicate side effects.
 
 Responses agent factories receive trusted scope and current-turn input; Invocations agent factories
-receive the Starlette `Request`. On both protocols `parse_input` runs before the factory. Keep the
-protocol-specific request types rather than forcing identical factory signatures.
+receive the Starlette `Request`. Keep the protocol-specific request types rather than forcing identical
+factory signatures.
+
+Use one order of parser and factory for each kind of host, on both protocols. Agent hosts call `parse_input`
+and then the factory, so input that the parser rejects builds no agent. Workflow hosts call the factory, load
+the stored workflow state, and then call `parse_input`. A workflow parser decodes replies against the pending
+requests of the stored checkpoint, and the host needs the built workflow to load and check that checkpoint.
+Loading the checkpoint without the workflow would split the state checks in two, so the workflow hosts accept
+the cost instead: a request that the parser rejects has built a workflow and read the state. Nothing is
+entered, claimed or run for it.
 
 Native workflow factories are request-aware and must allocate fresh workflows, executors, agents,
 clients, providers, and mutable tools. A new graph wrapper around shared executors is not isolation.

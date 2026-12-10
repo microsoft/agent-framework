@@ -12,7 +12,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from contextvars import Token
 from typing import Any, Literal
 
-from agent_framework import CheckpointStorage
+from agent_framework import CheckpointStorage, Workflow
 from agent_framework._telemetry import mark_feature_used
 from anyio import CancelScope
 from azure.ai.agentserver.core import (
@@ -27,7 +27,6 @@ from starlette.responses import JSONResponse, Response
 
 from ._feature_usage import FeatureIndex
 from ._invocations_shared import (
-    PREPARATION_FAILED_MESSAGE,
     _PreparationError,  # pyright: ignore[reportPrivateUsage]
     _sse,  # pyright: ignore[reportPrivateUsage]
     _workflow_failure,  # pyright: ignore[reportPrivateUsage]
@@ -42,7 +41,6 @@ from ._invocations_shared import (
     invocation_request_scope,
     log_invocation_failure,
     log_preparation_failure,
-    preparation_failure,
     session_locked_response,
 )
 from ._shared import (
@@ -200,27 +198,30 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             logger.error("Failed to resolve Invocations session: %s", exc)
             return invocation_error_response(str(exc), 500, "request_preparation_failed")
 
-        try:
-            turn = await self._parse_turn(request)
-        except Exception as exc:
-            message, status, code = preparation_failure(exc, turn_code="invalid_workflow_turn") or (
-                PREPARATION_FAILED_MESSAGE,
-                500,
-                "request_preparation_failed",
-            )
-            log_preparation_failure(logger, exc, status)
-            return invocation_error_response(message, status, code)
-
         slot = self._running_turns.start(partition_key)
         if slot is None:
             return session_locked_response()
 
         scope = hosted_scope or FoundryRequestScope.from_context(self.config, context)
+        # The same order as the Responses workflow host: the factory, the stored state, then the parser.
+        # The parser selects JSON or SSE, so a failure up to here is always a JSON error.
+        try:
+            workflow, run = await self._prepare_run(request, scope, context)
+            turn = await self._parse_turn(request)
+        except Exception as exc:
+            slot.release()
+            message, status, code = _workflow_failure(exc)
+            log_preparation_failure(logger, exc, status)
+            return invocation_error_response(message, status, code)
+        except BaseException:
+            slot.release()
+            raise
+
         if turn.stream:
 
             async def stream_response() -> AsyncGenerator[str]:
                 token: Token[FoundryAgentRequestContext] | None = set_request_context(context)
-                events = self._run_workflow(request, turn, scope, context, slot)
+                events = self._run_workflow(turn, workflow, run, slot)
                 try:
                     async for frame in events:
                         wire_frame = _sse(frame["type"], frame)
@@ -253,7 +254,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             )
 
         try:
-            frames = [frame async for frame in self._run_workflow(request, turn, scope, context, slot)]
+            frames = [frame async for frame in self._run_workflow(turn, workflow, run, slot)]
             return JSONResponse({"output": frames})
         except Exception as exc:
             log_invocation_failure(logger, "Invocations workflow request failed")
@@ -262,12 +263,36 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         finally:
             slot.release()
 
+    async def _prepare_run(
+        self, request: Request, scope: FoundryRequestScope, context: FoundryAgentRequestContext
+    ) -> tuple[Workflow, HostedWorkflowRun]:
+        """Build this request's workflow and read its stored state. Nothing is claimed, entered or run."""
+        try:
+            workflow = await self._workflow_resolver.resolve(request)
+        except InvalidHostedRequest:
+            raise
+        except Exception as exc:
+            raise _FactoryFailure("The workflow factory failed.") from exc
+        run = await HostedWorkflowRun.prepare(
+            workflow,
+            scope=scope,
+            response_id=context.call_id or uuid.uuid4().hex,
+            config=self.config,
+            platform_context=context,
+            checkpoint_store_provider=self._checkpoint_store_provider,
+            lineage_id="invocations",
+            stored=True,
+            replay_completed=True,
+            fresh_factory=True,
+            reclaim_superseded=self._reclaim_superseded_state,
+        )
+        return workflow, run
+
     async def _run_workflow(
         self,
-        request: Request,
         turn: WorkflowTurn[Any],
-        scope: FoundryRequestScope,
-        context: FoundryAgentRequestContext,
+        workflow: Workflow,
+        run: HostedWorkflowRun,
         slot: _TurnSlot,
     ) -> AsyncGenerator[dict[str, Any]]:
         # ``stored`` is the replay copy of the turn. ``held`` are the frames from the first pending request
@@ -277,25 +302,6 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         held_frames: list[dict[str, Any]] = []
         defer = False
         async with slot:
-            try:
-                workflow = await self._workflow_resolver.resolve(request)
-            except InvalidHostedRequest:
-                raise
-            except Exception as exc:
-                raise _FactoryFailure("The workflow factory failed.") from exc
-            run = await HostedWorkflowRun.prepare(
-                workflow,
-                scope=scope,
-                response_id=context.call_id or uuid.uuid4().hex,
-                config=self.config,
-                platform_context=context,
-                checkpoint_store_provider=self._checkpoint_store_provider,
-                lineage_id="invocations",
-                stored=True,
-                replay_completed=True,
-                fresh_factory=True,
-                reclaim_superseded=self._reclaim_superseded_state,
-            )
             if run.has_completed_output:
                 for frame in _workflow_snapshot_frames(run.snapshot):
                     yield frame

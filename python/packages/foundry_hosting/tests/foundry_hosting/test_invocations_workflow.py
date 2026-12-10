@@ -520,12 +520,13 @@ class TestNativeWorkflowConfiguration:
             cast(Any, InvocationsWorkflowHostServer)(workflow=create)
 
     @pytest.mark.parametrize("stream", [False, True])
-    async def test_parser_must_return_workflow_turn_before_building_or_loading_state(self, stream: bool) -> None:
+    async def test_parser_must_return_workflow_turn_before_the_turn_is_claimed_or_run(self, stream: bool) -> None:
         created: list[Request] = []
+        calls: list[tuple[Ticket, str | None]] = []
 
         def create(request: Request) -> Workflow:
             created.append(request)
-            return WorkflowBuilder(name="tickets", start_executor=_TicketExecutor([])).build()
+            return WorkflowBuilder(name="tickets", start_executor=_TicketExecutor(calls)).build()
 
         server = _host(create, parser=lambda _: {"input": "untyped", "stream": stream})
         response, events = await _invoke(server, {})
@@ -539,7 +540,36 @@ class TestNativeWorkflowConfiguration:
                 "status": 500,
             }
         ]
-        assert created == []
+        # The factory runs before the parser, as on the Responses workflow host. Nothing is claimed or run.
+        assert len(created) == 1
+        assert calls == []
+        assert await FoundryWorkflowBindingStore(FoundryRequestScope("session", None, None, False)).get_head(
+            "invocations", None
+        ) == (None, None)
+        assert len(server._running_turns) == 0
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_factory_and_stored_state_are_read_before_the_parser_runs(self, stream: bool) -> None:
+        order: list[str] = []
+        read_head = FoundryWorkflowBindingStore.get_head
+
+        async def recording_get_head(store: FoundryWorkflowBindingStore, lineage_id: str, conversation: Any) -> Any:
+            order.append("state")
+            return await read_head(store, lineage_id, conversation)
+
+        def create(request: Request) -> Workflow:
+            order.append("factory")
+            return WorkflowBuilder(name="tickets", start_executor=_TicketExecutor([])).build()
+
+        async def parse(request: Request) -> WorkflowTurn[Ticket]:
+            order.append("parser")
+            return await _parse_ticket(request)
+
+        with patch.object(FoundryWorkflowBindingStore, "get_head", new=recording_get_head):
+            response, _ = await _invoke(_host(create, parser=parse), {"ticket_id": "T-1", "stream": stream})
+
+        assert response.status_code == 200
+        assert order[:3] == ["factory", "state", "parser"]
 
     @pytest.mark.parametrize("field", ["additional_function_arguments", "session"])
     @pytest.mark.parametrize("shape", ["flat", "options", "executor-options"])
@@ -586,8 +616,9 @@ class TestNativeWorkflowTurns:
         first, _ = await _invoke(server, {"ticket_id": "T-1", "stream": stream})
         second, events = await _invoke(server, {"ticket_id": "T-2", "stream": stream})
         assert first.status_code == 200
-        assert second.status_code == (200 if stream else 500)
-        assert [event["event"] for event in events] == ["error"]
+        # The factory runs before the parser selects a stream, so its failure is a JSON error.
+        assert second.status_code == 500
+        assert [(event["event"], event["code"]) for event in events] == [("error", "request_preparation_failed")]
         assert len(calls) == 1
         assert graphs[0] is not graphs[1]
         assert graphs[0].get_start_executor() is graphs[1].get_start_executor()
@@ -1133,11 +1164,11 @@ class TestNativeWorkflowConcurrency:
                 )
             )
             second_response, events = await asyncio.wait_for(second, timeout=5)
-            # The host that runs the first turn rejects the second request at once, before a stream starts.
-            # Another host finds the first turn's claim in the store.
+            # The host that runs the first turn rejects the second request at once. Another host finds the
+            # first turn's claim in the store. Both answer before a stream starts.
             expected = ("conversation_locked", 400) if same_host else ("workflow_conflict", 409)
             assert [(item["event"], item["code"], item["status"]) for item in events] == [("error", *expected)]
-            assert second_response.status_code == (200 if stream and not same_host else expected[1])
+            assert second_response.status_code == expected[1]
             assert runs == ["first"]
             release.set()
             assert (await asyncio.wait_for(first, timeout=5))[0].status_code == 200

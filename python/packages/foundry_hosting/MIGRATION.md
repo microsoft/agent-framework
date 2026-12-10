@@ -127,7 +127,12 @@ Workflow factories follow the same rule, so a keyword-only `request` also works 
 workflow factories: a factory whose only parameters are optional and not named `request` used to receive the
 request in its first parameter and is now rejected.
 Invocations agent factories instead receive a Starlette `Request`. On both agent hosts, `parse_input` runs
-before the factory, so do not depend on factory side effects during parsing.
+before the factory, so do not depend on factory side effects during parsing. On both workflow hosts the factory
+runs before `parse_input`, because the parser decodes replies against the stored checkpoint, which the host
+loads with the workflow. Earlier versions of the new API called the parser first on
+`InvocationsWorkflowHostServer`. A request that its parser rejects now also builds a workflow and reads the
+workflow state; it still opens no connection. A failure of the workflow factory on a streaming request is now a
+JSON error and no longer an SSE `error` event.
 
 Passing an agent instance still reuses it across requests. A factory does not persist arbitrary fields between
 turns: put durable state in `AgentSession` or the supported stores. Factory-created context-managed agents are

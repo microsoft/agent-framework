@@ -32,6 +32,15 @@ from .host_consistency_helpers import (  # pyrefly: ignore[missing-import] - pyt
 SECRET = "library detail that the caller must not see"
 
 
+def _factory_runs_in_the_stream(host_type: type[Any], stream: bool) -> bool:
+    """Whether a factory failure of this Invocations host is an SSE ``error`` event and not a JSON error.
+
+    The agent host calls the parser, which selects the transport, before the factory. The workflow host
+    calls the factory first, so its factory failure is always a JSON error.
+    """
+    return stream and not is_workflow_host(host_type)
+
+
 @pytest.mark.parametrize("stream", [False, True])
 async def test_every_host_reports_input_that_the_parser_rejects_with_its_reason(
     host_type: type[Any], stream: bool
@@ -94,8 +103,8 @@ async def test_every_host_reports_a_request_that_the_factory_rejects_with_its_re
     if is_responses_host(host_type):
         assert (failure.http_status, failure.code) == (200, "invalid_prompt")
     else:
-        # An Invocations stream has started when the factory runs, so the error is an SSE event there.
-        assert (failure.http_status, failure.code, failure.status) == (200 if stream else 400, "invalid_request", 400)
+        assert (failure.code, failure.status) == ("invalid_request", 400)
+        assert failure.http_status == (200 if _factory_runs_in_the_stream(host_type, stream) else 400)
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -114,7 +123,7 @@ async def test_every_host_hides_an_exception_that_the_factory_raises(
         assert (failure.http_status, failure.code) == (200, "server_error")
     else:
         assert (failure.code, failure.status) == ("request_preparation_failed", 500)
-        assert failure.http_status == (200 if stream else 500)
+        assert failure.http_status == (200 if _factory_runs_in_the_stream(host_type, stream) else 500)
         assert failure.message == "Failed to prepare invocation request."
 
 

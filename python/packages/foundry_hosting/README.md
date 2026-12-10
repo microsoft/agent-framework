@@ -243,8 +243,20 @@ Add a `request` parameter when migrating them. Responses factories receive a
 `ResponsesRequest`, with trusted scope, synchronous current-turn input helpers, normalized `ChatOptions` in
 `options`, and the copied raw payload in `raw_request`. Item references are resolved asynchronously before
 the factory or parser runs; the helpers themselves perform no I/O.
-Invocations factories receive the Starlette `Request`. On both hosts, `parse_input` runs before the factory.
+Invocations factories receive the Starlette `Request`.
 Factory exceptions are not retried with another call shape.
+
+The order of the parser and the factory is the same for one kind of host on both protocols:
+
+| Hosts | Order for each request |
+| --- | --- |
+| Both agent hosts | `parse_input`, then the factory. Input that the parser rejects builds no agent. |
+| Both workflow hosts | The factory, the stored workflow state, `parse_input`, validation of the turn, entry of the factory's agents, the claim of the workflow, the run. |
+
+A workflow parser decodes replies against the pending requests of the stored checkpoint, and the host needs the
+workflow to load that checkpoint. So a workflow factory also runs for a request that the parser then rejects:
+it builds a workflow and the host reads the workflow state, but nothing is entered, claimed or run. Do not
+depend on parser side effects in a workflow factory, or on factory side effects in an agent parser.
 
 ```python
 server = ResponsesHostServer(agent=create_agent)
@@ -806,7 +818,9 @@ The Invocations error object has three members:
 A non-streaming failure returns it as `{"error": {...}}`, with `status` as the HTTP status. A failure after the
 stream started sends the same object as the data of an SSE `error` event. The HTTP status is then 200, so read
 `status` from the event. `parse_input` selects the transport, so a parser failure is always a JSON error. The
-factory runs after the stream started, so a factory failure on a streaming request is an `error` event.
+workflow host calls its factory and reads the stored state before the parser, so those failures are JSON errors
+too. The agent host calls its factory after the stream started, so a factory failure on a streaming request is
+an `error` event there.
 
 An Invocations parser reads the raw body itself. When it raises `json.JSONDecodeError` or `UnicodeDecodeError`,
 the host reports 400 `invalid_request` with fixed text, because the caller sent the malformed body.
