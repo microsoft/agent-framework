@@ -44,11 +44,7 @@ from agent_framework import (
 )
 from agent_framework._telemetry import mark_feature_used
 from agent_framework._tools import (
-    _load_collected_approval_response_ids,  # pyright: ignore[reportPrivateUsage]
-    _load_pending_approval_ids,  # pyright: ignore[reportPrivateUsage]
     _load_pending_approval_requests,  # pyright: ignore[reportPrivateUsage]
-    _load_queued_approval_ids,  # pyright: ignore[reportPrivateUsage]
-    _store_pending_approval_requests,  # pyright: ignore[reportPrivateUsage]
 )
 from agent_framework.exceptions import AgentFrameworkException
 from agent_framework.observability import OBSERVABILITY_SETTINGS
@@ -74,6 +70,13 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
+from ._approvals import (
+    _approval_aliases,  # pyright: ignore[reportPrivateUsage]
+    _ApprovalOutputError,  # pyright: ignore[reportPrivateUsage]
+    _issued_approval_occurrences,  # pyright: ignore[reportPrivateUsage]
+    _record_emitted_approvals,  # pyright: ignore[reportPrivateUsage]
+    _store_approval_aliases,  # pyright: ignore[reportPrivateUsage]
+)
 from ._feature_usage import FeatureIndex
 from ._responses_shared import (
     _APPROVAL_DECISIONS_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -86,8 +89,6 @@ from ._responses_shared import (
     _HOSTED_SERVICE_CHILD_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_SOURCE_CONVERSATION_KEY,  # pyright: ignore[reportPrivateUsage]
     _MAX_APPROVAL_DECISIONS,  # pyright: ignore[reportPrivateUsage]
-    _NATIVE_APPROVAL_ALIASES_KEY,  # pyright: ignore[reportPrivateUsage]
-    _NATIVE_APPROVAL_OCCURRENCE_KEY,  # pyright: ignore[reportPrivateUsage]
     _PUBLIC_STREAM_FAILURE_MESSAGE,  # pyright: ignore[reportPrivateUsage]
     _agent_response_updates,  # pyright: ignore[reportPrivateUsage]
     _await_before_signal,  # pyright: ignore[reportPrivateUsage]
@@ -591,50 +592,6 @@ def _native_approval_controls(messages: Sequence[Message]) -> list[Message]:
         if contents:
             controls.append(Message(role=message.role, contents=contents))
     return controls
-
-
-def _issued_approval_occurrences(session: AgentSession) -> dict[str, str]:
-    """Return the issued, still-unanswered native approvals keyed by request ID with their occurrence IDs."""
-    pending_requests = _load_pending_approval_requests(session)
-    collected = _load_collected_approval_response_ids(session)
-    issued: dict[str, str] = {}
-    for request_id in _load_pending_approval_ids(session):
-        pending_request = pending_requests.get(request_id)
-        occurrence_id = (
-            None
-            if pending_request is None
-            else pending_request.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
-        )
-        if request_id not in collected and isinstance(occurrence_id, str) and occurrence_id:
-            issued[request_id] = occurrence_id
-    return issued
-
-
-def _approval_aliases(session: AgentSession) -> dict[str, dict[str, str]] | None:
-    """Return the issued caller-facing approval IDs whose native approval request is still pending.
-
-    Aliases for an earlier occurrence of a still-pending request are kept so a stale reply is reported as
-    stale; aliases are dropped once their request is no longer pending. ``None`` means the session predates
-    alias recording, so only the in-handler check can validate replies.
-    """
-    raw_aliases = session.state.get(_NATIVE_APPROVAL_ALIASES_KEY)
-    if not isinstance(raw_aliases, Mapping):
-        return None
-    pending_ids = _load_pending_approval_ids(session)
-    aliases: dict[str, dict[str, str]] = {}
-    for wire_id, raw_alias in cast(Mapping[object, object], raw_aliases).items():
-        if not isinstance(wire_id, str) or not isinstance(raw_alias, Mapping):
-            continue
-        alias = cast(Mapping[object, object], raw_alias)
-        request_id = alias.get("request_id")
-        occurrence_id = alias.get("occurrence_id")
-        if isinstance(request_id, str) and isinstance(occurrence_id, str) and request_id in pending_ids:
-            aliases[wire_id] = {"request_id": request_id, "occurrence_id": occurrence_id}
-    return aliases
-
-
-def _store_approval_aliases(session: AgentSession, aliases: Mapping[str, Mapping[str, str]]) -> None:
-    session.state[_NATIVE_APPROVAL_ALIASES_KEY] = {wire_id: dict(alias) for wire_id, alias in aliases.items()}
 
 
 def _approval_decision_candidates(
@@ -2318,61 +2275,25 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                         raise _InvalidPromptFailure(
                             ValueError("Approval and user-input continuation requires store=true.")
                         )
-                    pending = _load_pending_approval_requests(session)
-                    pending_ids = _load_pending_approval_ids(session)
-                    eligible_ids = pending_ids - _load_queued_approval_ids(session)
-                    emitted_ids = [request.id for _, _, request in approval_locations]
-                    if len(set(emitted_ids)) != len(emitted_ids):
-                        raise _PublicResponseFailure(ValueError("The agent emitted duplicate approval requests."))
+                    try:
+                        recorded_requests = _record_emitted_approvals(
+                            session, [request for _, _, request in approval_locations]
+                        )
+                    except _ApprovalOutputError as exc:
+                        raise _PublicResponseFailure(ValueError(str(exc))) from None
                     projected_requests: dict[tuple[int, int], Content] = {}
                     approval_aliases = _approval_aliases(session) or {}
-                    assigned_occurrence = False
-                    for update_index, content_index, request in approval_locations:
-                        if request.id in pending_ids and request.id not in eligible_ids:
-                            raise _PublicResponseFailure(
-                                ValueError("The agent emitted an approval request that is not currently pending.")
-                            )
-                        recorded = pending.get(request.id) if request.id in pending_ids else None
-                        comparable = Content.from_dict(recorded.to_dict()) if recorded is not None else None
-                        emitted = Content.from_dict(request.to_dict())
-                        if comparable is not None:
-                            comparable.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY, None)
-                        emitted.additional_properties.pop(_NATIVE_APPROVAL_OCCURRENCE_KEY, None)
-                        if (
-                            request.id is None
-                            or recorded is None
-                            or recorded.function_call is None
-                            or comparable is None
-                            or comparable.to_dict() != emitted.to_dict()
-                        ):
-                            raise _PublicResponseFailure(
-                                ValueError(
-                                    "The agent emitted an approval request without matching native pending state. "
-                                    "Use native agent/session approval handling before the run completes."
-                                )
-                            )
-                        occurrence_id = recorded.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
-                        if not isinstance(occurrence_id, str) or not occurrence_id:
-                            occurrence_id = secrets.token_hex(16)
-                            recorded.additional_properties[_NATIVE_APPROVAL_OCCURRENCE_KEY] = occurrence_id
-                            assigned_occurrence = True
+                    for (update_index, content_index, request), (recorded, occurrence_id) in zip(
+                        approval_locations, recorded_requests, strict=True
+                    ):
+                        native_id = cast(str, recorded.id)
                         projection = copy(request)
-                        projection.id = _encode_native_approval_id(request.id, occurrence_id)
+                        projection.id = _encode_native_approval_id(native_id, occurrence_id)
                         projected_requests[update_index, content_index] = projection
                         # Record the caller-facing ID so the create route can validate replies before streaming.
                         wire_id = IdGenerator.new_mcp_approval_request_item_id(context.response_id)
                         approval_wire_ids[projection.id] = wire_id
-                        approval_aliases[wire_id] = {"request_id": request.id, "occurrence_id": occurrence_id}
-
-                    if any(
-                        (recorded := pending.get(request_id)) is None
-                        or not isinstance(recorded.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY), str)
-                        or not recorded.additional_properties.get(_NATIVE_APPROVAL_OCCURRENCE_KEY)
-                        for request_id in eligible_ids
-                    ):
-                        raise _PublicResponseFailure(
-                            ValueError("The agent must emit every unqueued pending approval request in the batch.")
-                        )
+                        approval_aliases[wire_id] = {"request_id": native_id, "occurrence_id": occurrence_id}
 
                     for update_index in {location[0] for location in approval_locations}:
                         projected_update = copy(update_batch[update_index])
@@ -2381,8 +2302,6 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                             for content_index, content in enumerate(update_batch[update_index].contents)
                         ]
                         projected_updates[update_index] = projected_update
-                    if assigned_occurrence:
-                        _store_pending_approval_requests(session, list(pending.values()))
                     _store_approval_aliases(session, approval_aliases)
                     await _set_agent_session(session_store, context.response_id, session)
                     if context.conversation_id is not None and not conversation_already_committed:

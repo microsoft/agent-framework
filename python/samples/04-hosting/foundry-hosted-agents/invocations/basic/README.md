@@ -68,6 +68,14 @@ requests retain the AgentServer SDK's single-user generated-ID fallback. See the
 [state-store guide](../../../../../packages/foundry_hosting/README.md#state-store)
 for scope and retention details.
 
+This agent has no tools. When you add a tool that needs approval, a Foundry
+toolbox tool that needs OAuth consent, or a tool that the caller runs, the
+host reports the agent's pause as `request_info` frames: in `requests` beside
+`response`, or as `event: request_info` before `done`. Extend `parse_input`
+to accept the caller's reply; the
+[package guide](../../../../../packages/foundry_hosting/README.md#pauses-approvals-oauth-consent-and-tools-that-the-caller-runs)
+shows the frames and the reply content.
+
 Every failure carries one error object with `message`, `code` and `status`.
 A JSON failure returns it as `{"error": {...}}`; a streaming failure sends it
 as `event: error` instead of `done`. Malformed requests are HTTP 400

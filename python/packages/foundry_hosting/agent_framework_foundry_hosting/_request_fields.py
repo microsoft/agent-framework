@@ -25,10 +25,16 @@ Fields with a ``None`` value are not reported. The Responses SDK still validates
 This set does not apply when ``parse_input`` is supplied or to workflow hosts.
 """
 
-INVOCATIONS_ALLOWED_REQUEST_FIELDS: Final[frozenset[str]] = frozenset({"background", "messages", "stream"})
+INVOCATIONS_ALLOWED_REQUEST_FIELDS: Final[frozenset[str]] = frozenset({
+    "background",
+    "messages",
+    "responses",
+    "stream",
+})
 """JSON body fields that the default ``InvocationsHostServer`` parser accepts without applying ``extra_fields``.
 
 Other top-level fields are reported by the ``extra_fields`` policy. The default parser still validates values:
-``messages`` is required, ``stream`` and ``background`` must be booleans, and ``background=true`` is rejected.
+exactly one of ``messages`` and ``responses`` is required, ``responses`` maps pending request IDs to approval
+decisions, ``stream`` and ``background`` must be booleans, and ``background=true`` is rejected.
 This set does not apply when ``parse_input`` is supplied or to workflow hosts.
 """

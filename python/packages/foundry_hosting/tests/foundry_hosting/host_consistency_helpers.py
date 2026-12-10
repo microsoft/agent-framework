@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import httpx
 from agent_framework import (
@@ -27,6 +27,7 @@ from agent_framework import (
     Content,
     Executor,
     FunctionInvocationLayer,
+    FunctionTool,
     Message,
     ResponseStream,
     ServiceSessionId,
@@ -36,8 +37,11 @@ from agent_framework import (
     WorkflowEvent,
     handler,
     response_handler,
+    tool,
 )
+from agent_framework.exceptions import ToolExecutionException, UserInputRequiredException
 from azure.ai.agentserver.responses import InMemoryResponseProvider
+from mcp import MCPError
 from starlette.requests import ClientDisconnect, Request
 
 from agent_framework_foundry_hosting import (
@@ -47,6 +51,7 @@ from agent_framework_foundry_hosting import (
     WorkflowTurn,
 )
 from agent_framework_foundry_hosting._invocations_shared import _workflow_frame
+from agent_framework_foundry_hosting._toolbox import CONSENT_ERROR_CODE
 
 BuiltT = TypeVar("BuiltT")
 
@@ -199,6 +204,120 @@ class ContextChatClient(
             return ChatResponse(messages=[Message("assistant", contents=contents)])
 
         return ResponseStream(updates(), finalizer=ChatResponse.from_updates) if stream else complete()
+
+
+class ScriptedToolClient(
+    FunctionInvocationLayer[ChatOptions], ChatMiddlewareLayer[ChatOptions], BaseChatClient[ChatOptions]
+):
+    """Chat client that answers each model call with the next scripted contents; the last entry repeats."""
+
+    STORES_BY_DEFAULT = False
+
+    def __init__(self, script: Sequence[Sequence[Content]]) -> None:
+        super().__init__(middleware=[])
+        self.script = [list(contents) for contents in script]
+        self.calls: list[list[Message]] = []
+
+    def _inner_get_response(
+        self,
+        *,
+        messages: Sequence[Message],
+        stream: bool,
+        options: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+        self.calls.append(list(messages))
+        scripted = self.script[min(len(self.calls), len(self.script)) - 1]
+        # A model issues new content objects for each call.
+        contents = [Content.from_dict(content.to_dict()) for content in scripted]
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            for content in contents:
+                yield ChatResponseUpdate(role="assistant", contents=[content], message_id=f"message-{len(self.calls)}")
+
+        async def complete() -> ChatResponse:
+            return ChatResponse(messages=[Message("assistant", contents=contents)])
+
+        return ResponseStream(updates(), finalizer=ChatResponse.from_updates) if stream else complete()
+
+
+def tool_call(name: str, call_id: str, **arguments: Any) -> Content:
+    """Build one scripted model call of a tool."""
+    return Content.from_function_call(call_id=call_id, name=name, arguments=json.dumps(arguments))
+
+
+def approval_agent(
+    script: Sequence[Sequence[Content]], executed: list[str], *, tool_names: Sequence[str] = ("delete_file",)
+) -> Agent:
+    """Build an agent whose tools need approval and record each execution as ``name:path``."""
+
+    def build(name: str) -> FunctionTool:
+        def run(path: str) -> str:
+            executed.append(f"{name}:{path}")
+            return f"{name} finished"
+
+        return cast(FunctionTool, tool(run, name=name, description=name, approval_mode="always_require"))
+
+    return Agent(client=ScriptedToolClient(script), name="agent", tools=[build(name) for name in tool_names])
+
+
+CONSENT_LINK = "https://test.consent.azure-apihub.net/authorize"
+
+
+def consent_error(link: str = CONSENT_LINK, *, name: str = "learn") -> Exception:
+    """Build the error with which the Foundry MCP gateway reports that a tool source needs OAuth consent."""
+    error = {"name": name, "type": "mcp", "error": {"code": "CONSENT_REQUIRED", "message": link}}
+    payload = json.dumps({"errors": [error]})
+    inner = MCPError(CONSENT_ERROR_CODE, f"tools/list failed for 1 tool source(s) {payload}")
+    return ToolExecutionException("MCP consent required", inner_exception=inner)
+
+
+def consent_tool(link: str = CONSENT_LINK) -> FunctionTool:
+    """Build a tool that asks for OAuth consent when it runs, as a Foundry toolbox tool does."""
+
+    def connect() -> str:
+        request = Content.from_oauth_consent_request(link, additional_properties={"openai": {"server_label": "learn"}})
+        raise UserInputRequiredException(contents=[request])
+
+    return cast(FunctionTool, tool(connect, name="connect", description="connect"))
+
+
+class InvocationReply:
+    """One Invocations agent answer in one shape for JSON and SSE: the text, the request frames, the error."""
+
+    def __init__(self, response: httpx.Response) -> None:
+        self.status_code = response.status_code
+        self.raw = response.text
+        self.events: list[tuple[str, dict[str, Any]]] = []
+        if response.headers["content-type"].startswith("text/event-stream"):
+            for frame in response.text.split("\n\n"):
+                if frame.startswith("event: "):
+                    event, data = frame.split("\n", 1)
+                    self.events.append((event.removeprefix("event: "), json.loads(data.removeprefix("data: "))))
+            self.text = "".join(data["text"] for event, data in self.events if event == "delta")
+            self.requests = [data for event, data in self.events if event == "request_info"]
+            self.error = next((data for event, data in self.events if event == "error"), None)
+            self.done = any(event == "done" for event, _ in self.events)
+        else:
+            body = response.json()
+            self.text = body.get("response", "")
+            self.requests = body.get("requests", [])
+            self.error = body.get("error")
+            self.done = response.status_code == 200
+            self.body = body
+
+
+async def invoke_agent(host: Any, text: str = "go", *, stream: bool = False, **kwargs: Any) -> InvocationReply:
+    """Send one turn to an Invocations agent host and read its answer."""
+    return InvocationReply(await post_turn(host, text, stream=stream, **kwargs))
+
+
+async def reply_to_requests(
+    host: Any, decisions: Mapping[str, bool], *, stream: bool = False, **kwargs: Any
+) -> InvocationReply:
+    """Answer pending approval requests with the default body."""
+    body = {"responses": {request_id: {"approved": approved} for request_id, approved in decisions.items()}}
+    return InvocationReply(await post_turn(host, body={**body, "stream": stream}, **kwargs))
 
 
 FAILING_TEXT = "fail"
@@ -495,20 +614,24 @@ async def post_turn(
     session: str = "session",
     user: str = "user",
     content: bytes | None = None,
+    body: Mapping[str, Any] | None = None,
     **fields: Any,
 ) -> httpx.Response:
     """Send one text turn to a host built by ``build_host`` through its ASGI application.
 
-    ``content`` replaces the JSON body with raw bytes. ``fields`` are added to the JSON body.
+    ``content`` replaces the JSON body with raw bytes, and ``body`` replaces it with another JSON object.
+    ``fields`` are added to the default JSON body.
     """
     responses = is_responses_host(type(host))
     headers = {"x-agent-user-id": user, "x-agent-foundry-call-id": f"call-{text}"}
-    if responses:
-        body: dict[str, Any] = {"input": text, "stream": stream, "agent_session_id": session, **fields}
+    if body is not None:
+        payload: dict[str, Any] = dict(body)
+    elif responses:
+        payload = {"input": text, "stream": stream, "agent_session_id": session, **fields}
     elif is_workflow_host(type(host)):
-        body = {"text": text, "stream": stream, **fields}
+        payload = {"text": text, "stream": stream, **fields}
     else:
-        body = {"messages": text, "stream": stream, **fields}
+        payload = {"messages": text, "stream": stream, **fields}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=host), base_url="http://test") as client:
         path = "/responses" if responses else "/invocations"
         if content is not None:
@@ -518,7 +641,7 @@ async def post_turn(
                 headers={**headers, "content-type": "application/json"},
                 content=content,
             )
-        return await client.post(path, params={"agent_session_id": session}, headers=headers, json=body)
+        return await client.post(path, params={"agent_session_id": session}, headers=headers, json=payload)
 
 
 async def post_and_disconnect(

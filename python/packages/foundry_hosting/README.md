@@ -715,8 +715,8 @@ Do not repack the whole request: `extra_body` can override ordinary fields, incl
 
 ### OAuth consent origin allowlist
 
-OAuth consent links must be absolute HTTPS URLs, and their origin must be on the host's allowlist. When
-`allowed_oauth_consent_origins` is omitted, both Responses hosts and `InvocationsWorkflowHostServer` allow only the
+OAuth consent links must be absolute HTTPS URLs, and their origin must be on the host's allowlist. All four hosts
+relay consent and have the `allowed_oauth_consent_origins` parameter. When it is omitted, a host allows only the
 Foundry connector consent origins in `DEFAULT_OAUTH_CONSENT_ORIGINS`:
 
 - `https://*.consent.azure-apihub.net`
@@ -736,8 +736,8 @@ server = ResponsesHostServer(
 
 Entries are origins, so paths and query strings belong on the emitted consent link, not in the configuration.
 An entry such as `https://*.partner.example` matches every subdomain of `partner.example` on the default port,
-but not `partner.example` itself. A consent link outside the allowlist fails the response instead of being
-relayed to the client. If your Foundry connections issue consent links from another origin, for example in a
+but not `partner.example` itself. A consent link outside the allowlist fails the response or the invocation
+instead of being relayed to the client. If your Foundry connections issue consent links from another origin, for example in a
 sovereign cloud, add that origin.
 
 Consent links can carry per-user state. The host logs only their origin unless Agent Framework sensitive-data
@@ -795,12 +795,12 @@ An Invocations host reports an HTTP status and one error object.
 | The body is not JSON, or not a JSON object. | HTTP 400 from the AgentServer SDK | 400 `invalid_request` |
 | The default input policy, `parse_input` or a factory rejects the request with `InvalidHostedRequest`. | `invalid_prompt` with the message. The agent host's default input policy answers HTTP 400 before a response exists. | 400 `invalid_request` with the message |
 | `parse_input` or a factory raises another exception or returns the wrong type, or the host's setup does not permit the turn. | `server_error` | 500 `request_preparation_failed` |
-| The turn has a type or an option that the host cannot run: a type mismatch, a type that is not checkpoint-allowlisted, an option that overrides a host control, `store=false` where the turn needs storage. | `invalid_prompt` with the reason | 400 `invalid_workflow_turn` with the reason |
-| The turn does not fit the stored state: new input while replies are pending, an incomplete, duplicate or unknown reply batch, a continuation from another user or sandbox, a fork that the history source does not allow. | `invalid_prompt` with the reason | 409 `invalid_workflow_turn` with the reason |
+| The turn has a type or an option that the host cannot run: a type mismatch, a type that is not checkpoint-allowlisted, an option that overrides a host control, `store=false` where the turn needs storage. | `invalid_prompt` with the reason | 400 `invalid_workflow_turn` (workflow) or `invalid_agent_turn` (agent) with the reason |
+| The turn does not fit the stored state: new input while replies are pending, an incomplete, duplicate or unknown reply batch, a tool result for a call that waits for approval, a continuation from another user or sandbox, a fork that the history source does not allow. | `invalid_prompt` with the reason | 409 `invalid_workflow_turn` (workflow) or `invalid_agent_turn` (agent) with the reason |
 | A turn already runs in this process for the session or the named conversation. | HTTP 400 `conversation_locked` before a response exists | 400 `conversation_locked` |
 | Another request advanced the session, the conversation or the workflow first. | `conversation_locked` | 409 `session_conflict` (agent) or `workflow_conflict` (workflow) |
 | The workflow lineage is blocked after a failed or interrupted turn, or a service-backed conversation still carries the claim of an earlier turn. | `invalid_prompt` | 409 `workflow_blocked` |
-| The workflow output cannot be sent, for example because it is not JSON-serializable. | `server_error` | 500 `invalid_workflow_output` |
+| The output cannot be sent: it is not JSON-serializable, a consent link is not on the allowlist, or the agent asks the caller to run a tool and the host has no `parse_input`. | `server_error` | 500 `invalid_workflow_output` (workflow) or `invalid_agent_output` (agent) |
 | The agent, the workflow or storage fails. | `server_error` | 500 `invocation_failed` (agent) or `workflow_invocation_failed` (workflow) |
 
 A `server_error` or a 500 means that the developer or the operator must act; the host log has the reason. The
@@ -1120,6 +1120,8 @@ in its `AgentSession`. Hosting persists and restores the complete native session
 through `agent_session_store_provider`; it does not maintain a second approval store.
 An approval reply must continue the issuing session through `previous_response_id`
 or a named conversation. The wire approval ID alone does not establish authority.
+`InvocationsHostServer` applies the same rules to the session of its sandbox; its wire shape is described in
+[Pauses](#pauses-approvals-oauth-consent-and-tools-that-the-caller-runs).
 
 Custom agents must establish matching native pending state by the end of a run
 that emits an approval request and emit every newly pending, unqueued approval in
@@ -1175,7 +1177,7 @@ record to private session state, saved with the same guarded session write. Each
 the approver's platform user ID (from the request identity headers, never from run state), the
 caller-facing and native approval IDs, the function call ID and name, a SHA-256 of the canonical
 arguments, the decision, any reason, and a UTC timestamp. Only the last 100 records are kept.
-Native workflows do not write decision records.
+Native workflows and `InvocationsHostServer` do not write decision records.
 
 **MCP call identity (#8418):** when a hosted `mcp_call` answers an approval this host issued,
 its `approval_request_id` is the caller-facing approval ID, including in stored history. The
@@ -1200,7 +1202,9 @@ coordination is separate work.
 ## Invocations agent requests and wire compatibility
 
 By default, `POST /invocations` accepts `{"messages": "Hi", "stream": false}`. `messages` is a string, a serialized
-MAF `Message` or `Content` object, or a non-empty list of them. Other keys are not used as run options; the
+MAF `Message` or `Content` object, or a non-empty list of them. To answer approval requests, send `responses`
+instead of `messages`; see [Pauses](#pauses-approvals-oauth-consent-and-tools-that-the-caller-runs). Other keys are
+not used as run options; the
 `extra_fields` policy reports them (`"warn"` default, `"ignore"` or `"error"`). Invocations does not support
 background execution, so `background: true` is rejected. A `RawAgent` must not set `background=True` in
 `default_options`; `background=False` remains valid.
@@ -1215,6 +1219,68 @@ request. The host cannot poll a provider-background job, so such a request fails
 or `extra_body` contents. Agents that cannot accept runtime
 options fail when run; streaming failures are reported in an SSE `error` event. Raise `InvalidHostedRequest` to
 report a client input error; other parser exceptions are internal failures.
+
+### Pauses: approvals, OAuth consent and tools that the caller runs
+
+The agent can pause a turn to ask the caller for something. A pause is HTTP 200 and carries `request_info`
+frames, the frame that `InvocationsWorkflowHostServer` uses, without `source_executor_id`:
+
+- Non-streaming: `{"response": "<text so far>", "requests": [<frame>, ...]}`. `requests` is present only
+  when the agent paused, so a turn without a pause keeps the body `{"response": "..."}`.
+- Streaming: text deltas stay live. One `event: request_info` for each frame follows after the session is saved,
+  directly before `done`. If the session cannot be saved, the host sends an `error` event and no frame.
+
+| The agent asks for | Frame | What the caller does |
+| --- | --- | --- |
+| Approval of a tool call | `{"type": "request_info", "request_id": "apr_...", "data": {"type": "function_approval_request", "id": "apr_...", "function_call": {...}}}` | Shows `data.function_call` to the user and replies with the decision. |
+| OAuth consent | `{"type": "request_info", "data": {"type": "oauth_consent_request", "consent_link": "https://..."}}`. There is no `request_id`, because consent takes no reply. | Sends the user to `consent_link`. After consent, sends the next turn as a new message. |
+| A tool that the caller runs | `{"type": "request_info", "request_id": "<call ID>", "data": {"type": "function_call", "call_id": "<call ID>", "name": "...", "arguments": "..."}}` | Runs the tool and returns the result through `parse_input`. |
+
+The default body for approval decisions is `responses`, keyed by `request_id`. It cannot be combined with
+`messages`:
+
+```json
+{"responses": {"apr_59e4b16ef564fee4f18cf128af0e2860": {"approved": true}}, "stream": false}
+```
+
+A custom `parse_input` returns each decision as `function_approval_response` content in `messages`, with `id`
+set to the `request_id`. When the caller sends the frame's `data` back, this is
+`Content.from_dict(data).to_function_approval_response(approved)`. The host reads only the `id` and the
+decision from that content. It takes the function call from the session, so a caller cannot change the call
+that it approves.
+
+The host checks a reply before the agent runs, and a reply that it rejects changes nothing (HTTP 409
+`invalid_agent_turn`, see [Request failures](#request-failures)):
+
+- A `request_id` is opaque and names one issued request. The ID of an earlier request cannot approve a later
+  one, also when the model reuses its call ID.
+- Answer the complete batch that was issued: one decision for each pending approval, without duplicates or
+  unknown IDs. A batch may mix approvals and rejections.
+- Do not combine decisions with new input. The result of a tool that the caller runs is not new input: when
+  one batch asks for an approval and for such a tool, send the decision and the result together.
+- A tool result cannot answer a call that waits for approval: the caller sends the decision, and the host runs
+  the tool.
+
+A turn that leaves issued approvals pending, for example a reply to only a part of a batch, sends their frames
+again with the same request IDs.
+
+A tool that the caller runs needs `parse_input`, as on `ResponsesHostServer`: the default body cannot carry a
+tool result. Without a parser, a turn in which the agent asks the caller to run a tool fails with HTTP 500
+`invalid_agent_output` and a message that names `parse_input`. A consent link must be on the host's
+[allowlist](#oauth-consent-origin-allowlist); another link fails the turn with the same code. A consent error
+that the Foundry gateway reports when the host opens a factory's agent, or when the agent runs, becomes consent
+frames too.
+
+Known limits. The Invocations protocol has no route that returns a stored result, so a caller that loses a
+pause response sees the pending approval requests again only with its next turn, and the request of a tool that
+the caller runs is not sent again. The session is saved also when a run fails, so "changes nothing" holds for a
+turn that the host rejects before the run. A turn whose requests the host cannot send (HTTP 500
+`invalid_agent_output`) is not recorded in the session either, so the session does not wait for an answer that
+no caller can give; tools that already ran in that turn are not undone. The host writes no
+[decision records](#function-approvals), and an approved call can run more than once under the conditions
+described there.
+
+### Output and errors
 
 Non-streaming success is JSON `{"response": "..."}`. Streaming success is real SSE
 `event: delta` with `{"text": "..."}`, followed by `event: done` with the platform sandbox `session_id`.

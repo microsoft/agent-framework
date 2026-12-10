@@ -106,6 +106,10 @@ from azure.ai.agentserver.responses.streaming._builders import (
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from ._approvals import (
+    _NATIVE_APPROVAL_ALIASES_KEY,  # pyright: ignore[reportPrivateUsage, reportUnusedImport]  # ruff: ignore[unused-import]
+    _NATIVE_APPROVAL_OCCURRENCE_KEY,  # pyright: ignore[reportPrivateUsage]
+)
 from ._shared import (
     _SESSION_CONFLICT_MESSAGE,  # pyright: ignore[reportPrivateUsage]
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
@@ -123,9 +127,6 @@ _NATIVE_APPROVAL_SESSION_KEY = "agent_framework_approval_session_id"
 # Server-only mcp_call item metadata: native approval ID behind the issued ``approval_request_id``.
 _NATIVE_MCP_APPROVAL_ID_KEY = "agent_framework_mcp_approval_id"
 _NATIVE_APPROVAL_CORRELATION_PREFIX = "agent-framework-approval-v1:"
-_NATIVE_APPROVAL_OCCURRENCE_KEY = "_foundry_approval_occurrence"
-# Private session state: caller-facing approval wire ID -> issued native request and occurrence.
-_NATIVE_APPROVAL_ALIASES_KEY = "_foundry_approval_aliases"
 # Private session state: bounded record of consumed approval decisions.
 _APPROVAL_DECISIONS_KEY = "_foundry_approval_decisions"
 _MAX_APPROVAL_DECISIONS = 100

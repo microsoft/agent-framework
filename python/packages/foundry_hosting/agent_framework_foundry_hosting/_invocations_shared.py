@@ -105,6 +105,10 @@ class _WorkflowOutputError(TypeError):
     """Workflow application data cannot be represented as JSON."""
 
 
+class _AgentOutputError(RuntimeError):
+    """The agent asked the caller for something that this host cannot send. The message is host-authored."""
+
+
 class _ReplayUnavailableError(RuntimeError):
     """A completed call cannot be replayed, because its output passed the stored output limit."""
 
@@ -509,6 +513,8 @@ def _invocation_failure(  # pyright: ignore[reportUnusedFunction]
     known = preparation_failure(exc, turn_code="invalid_agent_turn")
     if known is not None:
         return known
+    if isinstance(exc, _AgentOutputError):
+        return str(exc), 500, "invalid_agent_output"
     if is_agent_session_conflict(exc):
         return "Another request advanced this agent session; reload before retrying.", 409, "session_conflict"
     return "Agent invocation failed.", 500, "invocation_failed"

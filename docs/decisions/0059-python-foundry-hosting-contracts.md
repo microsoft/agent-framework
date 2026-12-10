@@ -211,10 +211,10 @@ Platform identity is not passed to tools as runtime kwargs. Core MCP tools forwa
 the server declares, so tools read identity from the AgentServer request context instead.
 
 `FoundryToolbox` sends the agent's Entra token and platform headers to its endpoint, so it requires an HTTPS
-Foundry host unless the developer passes `allow_non_foundry_endpoint=True`. OAuth consent links are relayed only
-by the Responses hosts and the Invocations workflow host
-for origins on an allowlist that defaults to the known Foundry consent origins; a supplied list replaces the
-default, and the default is exported so that it can be extended.
+Foundry host unless the developer passes `allow_non_foundry_endpoint=True`. All four hosts relay OAuth consent
+links, and only for origins on an allowlist that defaults to the known Foundry consent origins; a supplied list
+replaces the default, and the default is exported so that it can be extended. A link outside the allowlist fails
+the turn instead of reaching the caller.
 
 A caller-supplied response ID is reserved by the AgentServer Responses SDK only while its execution or replay is retained. The agent
 host therefore checks its session store for an existing snapshot before running the agent, so a reused ID fails
@@ -344,6 +344,25 @@ a terminal `response.failed` event using `invalid_prompt`. The AgentServer Respo
 preflight hook or request context before response creation, so the hosts cannot safely return HTTP 400
 before streaming without relying on private AgentServer SDK APIs. Treat HTTP 400 preflight as blocked on an upstream
 public AgentServer SDK API; do not call private AgentServer SDK methods or move `response.created` to simulate pre-header behavior.
+
+Report a pause of an Invocations agent turn in the same frame as the Invocations workflow host,
+`{"type": "request_info", "request_id", "data"}`, with HTTP 200: in `requests` beside `response` for a JSON
+request, and as `request_info` events before `done` for a stream. Send the frames after the session is saved, so
+that every request ID refers to durable state. An earlier design returned empty text for a pause, which left
+the caller without the request and without a way to answer it.
+
+Bind an Invocations approval reply through the session only, because the protocol has no response store. Issue
+an opaque request ID for each pending approval, and keep its native request ID and occurrence token in private
+session state, as the Responses agent host does. Accept a reply as `function_approval_response` content from
+either parser, and read only its ID and decision: the executable call comes from the session. Check the batch
+before the agent runs, with the rules of the Responses agent host: exactly the issued batch, no duplicate, no
+mix with new input, no tool result for a call that waits for approval. A rejected reply changes no state.
+Decision records (#10019) stay on the Responses agent host for now.
+
+OAuth consent takes no reply on Invocations: the user completes it in the browser and the caller sends a new
+message, so a consent frame has no request ID. A tool that the caller runs needs `parse_input`, as on the
+Responses agent host, because only a parser can accept a tool result. Without one the turn fails instead of
+asking for a result that the host could never accept.
 
 Represent invocation-time OAuth consent as structured consent with incomplete response status.
 Pair each OAuth-interrupted invocation with one terminal result and preserve every authorized batch result.

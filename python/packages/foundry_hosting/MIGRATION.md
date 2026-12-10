@@ -705,6 +705,25 @@ or a crash during an approved tool can repeat execution. Native-session validati
 eliminate these windows. Make side-effecting tools idempotent or deduplicate in the application using stable call
 or approval identity; do not treat a named conversation alone as a complete fix.
 
+### The Invocations agent host reports pauses
+
+Earlier versions of the new API returned HTTP 200 with `{"response": ""}`, or a stream with only `done`, when the
+agent paused for an approval, for OAuth consent, or for a tool that the caller runs. The caller could not see
+the request and could not answer it. `InvocationsHostServer` now sends each request as a `request_info` frame:
+in `requests` beside `response` for a JSON request, and as `event: request_info` before `done` for a stream.
+The default body accepts approval decisions as `{"responses": {"<request_id>": {"approved": true}}}`, and the host
+has the `allowed_oauth_consent_origins` parameter of the other three hosts. The package README describes
+[the frames and the rules](README.md#pauses-approvals-oauth-consent-and-tools-that-the-caller-runs).
+
+The change is additive for a turn without a pause. Three cases change for existing clients:
+
+- A client that treats `{"response": ""}` as a finished turn must read `requests`, and a streaming client must
+  handle the `request_info` event.
+- A turn in which the agent asks the caller to run a tool now fails with HTTP 500 `invalid_agent_output` when the
+  host has no `parse_input`, instead of returning empty text. Supply `parse_input` to accept the tool result.
+- A consent link whose origin is not on the allowlist fails the turn. Add the origin to
+  `allowed_oauth_consent_origins` if your connections issue links from another origin.
+
 ### Consent links and Toolbox endpoints are separate trust decisions
 
 In the old API, omitted/`None` consent allowlists permitted any otherwise safe absolute HTTPS origin. In the new API, omitted/`None`
