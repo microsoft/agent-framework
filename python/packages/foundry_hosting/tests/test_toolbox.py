@@ -2400,6 +2400,45 @@ async def test_agent_rejects_retained_tool_from_another_principal(stream: bool) 
         reset_request_context(token)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+async def test_agent_rejects_retained_never_require_tool_after_same_user_identity_change(stream: bool) -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("never")]
+    token = set_request_context(FoundryAgentRequestContext(call_id="call-a", user_id="same-user"))
+    try:
+        async with toolbox_connection(server) as toolbox:
+            retained = list(toolbox.functions)
+            assert retained[0].approval_mode == "never_require"
+            server.tools = [toolbox_tool("always")]
+            client = ToolboxApprovalClient(retained[0].name)
+
+            async def run_with_new_call_id() -> None:
+                agent = Agent(client=client, tools=retained)
+                if stream:
+                    response_stream = agent.run("Search the docs", stream=True)
+                    async for _ in response_stream:
+                        pass
+                else:
+                    await agent.run("Search the docs")
+
+            await _run_with_request_context("call-b", run_with_new_call_id, user_id="same-user")
+            results = [
+                content
+                for message in client.calls[-1]
+                for content in message.contents
+                if content.type == "function_result"
+            ]
+            assert len(results) == 1
+            assert str(results[0].result).startswith("Error:")
+            assert server.calls == []
+            await _run_with_request_context("call-b", toolbox.connect, user_id="same-user")
+            assert toolbox.functions[0].approval_mode == "always_require"
+            assert retained[0].approval_mode == "always_require"
+            assert server.calls == []
+    finally:
+        reset_request_context(token)
+
+
 async def test_closed_toolbox_discovers_fresh_functions_for_new_principal() -> None:
     server = ToolboxApprovalServer()
     server.tools = [toolbox_tool("never")]
