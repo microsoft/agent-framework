@@ -72,6 +72,10 @@ from agent_framework_foundry_hosting import (
 from agent_framework_foundry_hosting._invocations_shared import invocation_partition_key
 from agent_framework_foundry_hosting._shared import AgentSessionStoreProvider, FoundryAgentSessionStore
 
+from .foundry_hosting.host_consistency_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    SubclassedSessionStoreProvider,
+)
+
 pytestmark = pytest.mark.filterwarnings("ignore:.*SessionStore is experimental.*")
 
 # region Helpers
@@ -373,8 +377,11 @@ class TestSessionLifecycle:
         assert restored is not None
         assert restored.state == {"protocol": "responses"}
 
+    @pytest.mark.parametrize("provider_type", [AgentSessionStoreProvider, SubclassedSessionStoreProvider])
     @pytest.mark.parametrize("stream", [False, True])
-    async def test_default_hosted_invocations_isolate_sandboxes_and_users(self, stream: bool) -> None:
+    async def test_default_hosted_invocations_isolate_sandboxes_and_users(
+        self, stream: bool, provider_type: type[AgentSessionStoreProvider]
+    ) -> None:
         store_names: list[str] = []
         real_get_or_create = FoundryStateStore.get_or_create
 
@@ -395,7 +402,10 @@ class TestSessionLifecycle:
         ):
             for round_number in (1, 2):
                 for sandbox_id, user_id in identities:
-                    server = InvocationsHostServer(agent)
+                    # A subclass of the default provider takes the same verified scope as the default itself.
+                    server = InvocationsHostServer(
+                        agent, agent_session_store_provider=provider_type(store_name="invocation_sessions")
+                    )
                     server.config.is_hosted = True
                     server.config.session_id = ""
                     with _request_context(call_id=f"call-{round_number}", user_id=user_id, session_id=sandbox_id):

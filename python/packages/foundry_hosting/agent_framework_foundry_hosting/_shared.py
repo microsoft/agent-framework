@@ -1684,9 +1684,19 @@ class AgentSessionStoreProvider(StoreProvider[SessionStore]):
         self._store_name = store_name
         self._store_cache = _FoundryStateStoreCache()
 
-    def _get_scoped_store(
-        self, platform_context: FoundryAgentRequestContext, scope: FoundryRequestScope | None
+    def get_store_for_scope(
+        self, *, scope: FoundryRequestScope | None, platform_context: FoundryAgentRequestContext
     ) -> SessionStore:
+        """Create a session store using a host's already validated scope.
+
+        Hosts use this after protocol-specific identity resolution, when the configuration alone cannot
+        identify the sandbox. ``get_store`` retains its strict configuration-based scope validation.
+
+        Args:
+            scope: Trusted user and sandbox scope resolved by the protocol host, or ``None`` for the
+                unscoped local store.
+            platform_context: The current request's storage authorization context.
+        """
         store = FoundryAgentSessionStore(
             platform_context,
             store_name=self._store_name,
@@ -1705,7 +1715,7 @@ class AgentSessionStoreProvider(StoreProvider[SessionStore]):
 
     def get_store(self, *, config: AgentConfig, platform_context: FoundryAgentRequestContext) -> SessionStore:
         """Get agent session store for the requested hosting environment."""
-        return self._get_scoped_store(platform_context, _store_scope(config, platform_context))
+        return self.get_store_for_scope(scope=_store_scope(config, platform_context), platform_context=platform_context)
 
 
 # endregion Agent session persistence

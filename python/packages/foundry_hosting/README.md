@@ -847,6 +847,14 @@ the Invocations host accepts the verified routed-query alternative. Its
 `storage_key` is a bounded hash of the framed user and sandbox IDs, not a caller
 conversation or response ID.
 
+Both agent hosts get their session store from `get_store(config=..., platform_context=...)`.
+In the routed-query mode `get_store` cannot derive the sandbox, so `InvocationsHostServer`
+calls `AgentSessionStoreProvider.get_store_for_scope(scope=..., platform_context=...)` with the
+scope that it verified. It does this for the default provider and for every subclass of it; a
+subclass that needs another store in that mode overrides `get_store_for_scope`. Any other
+custom provider receives `get_store` and must resolve the sandbox itself.
+`CheckpointStoreProvider.get_store_for_scope` is the same pattern for workflow checkpoints.
+
 | Identifier | Purpose |
 | --- | --- |
 | Foundry session ID | Platform sandbox for the hosted request and its MAF state. |

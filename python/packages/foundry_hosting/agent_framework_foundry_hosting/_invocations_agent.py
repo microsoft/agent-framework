@@ -307,8 +307,14 @@ class InvocationsHostServer(InvocationAgentServerHost):
         )
         try:
             provider = self._agent_session_store_provider
-            if hosted_scope is not None and not self.config.session_id and type(provider) is AgentSessionStoreProvider:
-                session_store = provider._get_scoped_store(context, hosted_scope)  # pyright: ignore[reportPrivateUsage]
+            if (
+                hosted_scope is not None
+                and not self.config.session_id
+                and isinstance(provider, AgentSessionStoreProvider)
+            ):
+                # Without a configured platform session ID, `get_store` cannot derive the sandbox. Only
+                # this host holds the scope that it verified against the routed query.
+                session_store = provider.get_store_for_scope(scope=hosted_scope, platform_context=context)
             else:
                 session_store = provider.get_store(config=self.config, platform_context=context)
             session = await session_store.get(session_id)

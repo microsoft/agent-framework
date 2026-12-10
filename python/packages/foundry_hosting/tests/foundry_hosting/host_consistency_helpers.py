@@ -33,6 +33,8 @@ from agent_framework import (
     response_handler,
 )
 
+from agent_framework_foundry_hosting import AgentSessionStoreProvider
+
 BuiltT = TypeVar("BuiltT")
 
 ACCEPTED_FACTORY_FORMS = (
@@ -237,3 +239,7 @@ class StampedExecutor(Executor):
     @handler
     async def run(self, message: str, ctx: WorkflowContext[None, StampedOutput]) -> None:
         await ctx.yield_output(StampedOutput(at=STAMP, day=STAMP.date()))
+
+
+class SubclassedSessionStoreProvider(AgentSessionStoreProvider):
+    """Subclass of the default session store provider that changes no behavior."""
