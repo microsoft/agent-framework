@@ -103,7 +103,8 @@ def create_agent():
 server = ResponsesHostServer(agent=create_agent)
 ```
 
-The new API calls a sync or async agent factory as `factory(request=request)`:
+The new API passes the request to a sync or async agent factory, by keyword when the factory has a parameter
+named `request`:
 
 ```python
 from agent_framework.foundry import ResponsesHostServer, ResponsesRequest
@@ -116,11 +117,21 @@ def create_agent(*, request: ResponsesRequest):
 server = ResponsesHostServer(agent=create_agent)
 ```
 
-Declare a **required parameter named `request`**, keyword-only or positional-or-keyword, even when unused.
-`request=None`, `_request`, positional-only parameters, and a catch-all `**kwargs` are not substitutes.
+Declare a **parameter that receives the request**, even when unused. A parameter named `request` receives it
+by keyword (`def create_agent(*, request)`, `def create_agent(request)`, `def create_agent(request=None)`).
+Without that name, the first positional parameter receives it (`def create_agent(context)`,
+`def create_agent(request, /)`, `def create_agent(*args)`); it must have no default. A zero-argument factory,
+a factory with only optional configuration parameters, and a catch-all `**kwargs` are rejected at construction.
 Other factory parameters must have defaults. Factory exceptions do not trigger a retry with a different signature.
+Workflow factories follow the same rule, so a keyword-only `request` also works there. One edge changes for
+workflow factories: a factory whose only parameters are optional and not named `request` used to receive the
+request in its first parameter and is now rejected.
 Invocations agent factories instead receive a Starlette `Request`. On both agent hosts, `parse_input` runs
-before the factory, so do not depend on factory side effects during parsing.
+before the factory, so do not depend on factory side effects during parsing. On both workflow hosts the factory
+runs before `parse_input`, because the parser decodes replies against the stored checkpoint, which the host
+loads with the workflow. The pre-RC Invocations host called the parser first for a workflow. A request that the
+parser rejects now also builds a workflow and reads the workflow state; it still opens no connection. A failure
+of the workflow factory on a streaming request is now a JSON error and no longer an SSE `error` event.
 
 Passing an agent instance still reuses it across requests. A factory does not persist arbitrary fields between
 turns: put durable state in `AgentSession` or the supported stores. Factory-created context-managed agents are
@@ -291,10 +302,18 @@ Invocations, extra body keys are likewise not run options. Do not replace `unsup
 
 Raise `InvalidHostedRequest` with a safe message for intentional client-visible parser errors.
 Other exceptions raised inside a parser, including `TypeError` and `ValueError`, are treated as internal failures
-and sanitized. Responses parser errors generally appear as `response.failed` after creation, not HTTP 400;
-Invocations uses HTTP 400 for `InvalidHostedRequest` and HTTP 500 for internal parser failures. Exception: the
-Invocations **workflow** host returns the message of any `TypeError` or `ValueError` from `parse_input` as HTTP 400,
-so keep those messages free of sensitive details.
+and sanitized. Responses parser errors generally appear as `response.failed` after creation, not HTTP 400:
+`invalid_prompt` for `InvalidHostedRequest`, `server_error` for internal parser failures. Invocations uses
+HTTP 400 `invalid_request` for `InvalidHostedRequest` and HTTP 500 `request_preparation_failed` for internal
+parser failures. All four hosts apply these rules. Three cases differ from the pre-RC hosts:
+
+- The pre-RC Invocations host returned the message of any `TypeError` or `ValueError` from the parser as
+  HTTP 400. Both Invocations hosts now return HTTP 500 with fixed text. Raise `InvalidHostedRequest` for input
+  that the caller must correct.
+- A parser that returns the wrong type was reported as the caller's mistake (`invalid_prompt`, HTTP 400). It is
+  now `server_error` or HTTP 500 `request_preparation_failed`, with a message that names the expected type.
+- An Invocations parser that lets `json.JSONDecodeError` or `UnicodeDecodeError` escape gets HTTP 400
+  `invalid_request` with the fixed text `The request body is not valid JSON.`
 
 ## 4. Migrate Invocations requests and clients
 
@@ -379,9 +398,47 @@ data: {"session_id": "platform-sandbox-id"}
 Parse complete SSE frames across network chunks; tolerate heartbeat comments, concatenate `delta.text`, and
 treat only `done` as successful completion. An `error` frame or disconnect without `done` is not success,
 even after visible deltas. `done` follows stream finalization and session persistence. HTTP errors before
-streaming remain JSON; persistence conflicts can be HTTP 409 or an SSE `error` carrying
+streaming remain JSON; persistence conflicts can be HTTP 409 or an SSE `error`, both carrying
 `code="session_conflict", status=409`. Replacement text snapshots emit only new suffixes; a rewrite of text
 already streamed fails rather than emitting duplicate or retracting text.
+
+### Invocations errors are one object
+
+Every Invocations failure now carries the same object. Before, a non-streaming failure was `{"error": "text"}`
+and only a streaming `error` event had `code` and `status`:
+
+```json
+{"error": {"message": "messages is required.", "code": "invalid_request", "status": 400}}
+```
+
+Clients that read `body["error"]` as text must read `body["error"]["message"]`. The SSE `error` event keeps its
+shape. Use `code` to decide what to do, not the message text. Status codes that changed:
+
+| Failure | Before | Now |
+| --- | --- | --- |
+| A workflow turn that does not fit the stored state (new input while replies are pending; an incomplete, duplicate or unknown reply batch) | 400 | 409 `invalid_workflow_turn` |
+| A workflow turn with a wrong type or option | 400 | 400 `invalid_workflow_turn` |
+| `parse_input` returns the wrong type | 400 | 500 `request_preparation_failed` |
+| A workflow factory returns agents with defaults that the host cannot run | 400 | 500 `request_preparation_failed` |
+| An agent or workflow factory raises | 500 `invocation_failed` or `workflow_invocation_failed` | 500 `request_preparation_failed` |
+
+Responses clients see two code changes in `response.failed`. A caller mistake in a continuation is now
+`invalid_prompt` with its reason on both Responses hosts; the workflow host reported `server_error` with fixed
+text for some of them (new input while replies are pending, `store=false` with `previous_response_id`, state of
+another user or sandbox), and the agent host for others (`store=false` on service-managed history, a fork of a
+service-managed response, a consent or approval continuation with `store=false`). A turn that lost to another
+request is now `conversation_locked` instead of `server_error` or `invalid_prompt`. The package README has the
+[complete table](README.md#request-failures).
+
+### A busy session or conversation rejects the second request
+
+The pre-RC Invocations host made a second request for one session wait, without a time limit, until the first
+turn ended. The Responses agent host ran both turns of a named conversation and failed the loser when it saved. All four hosts now reject the second request at once with HTTP 400 `conversation_locked`, the
+result of the OpenAI service for a busy conversation. The request did not run, so send it again after a short
+wait. Client libraries do not usually retry an HTTP 400 on their own, so add that retry to clients that send
+requests for one session or conversation in parallel. Requests for different sessions or conversations are not
+affected.
+The package README describes [the check](README.md#one-turn-at-a-time).
 
 The pre-RC **default** already used JSON/framed SSE; only opted-in legacy clients need that output-format
 migration. Native workflow clients keep their separate JSON `{"output": [...]}` and `output`/`request_info` SSE
@@ -479,6 +536,23 @@ Native workflows disable inner service storage and reject private provider conti
 
 On background recovery, a Responses workflow skips `parse_input` because the stored checkpoint owns the input,
 but still calls the fresh workflow factory with `is_recovery=True`. A Responses agent calls its parser again.
+
+**Workflow state of earlier turns is kept by default.** Both workflow hosts have `reclaim_superseded_state`,
+with the default `False`: every turn's workflow record and checkpoints stay until the store's expiry. The pre-RC
+Invocations host always deleted superseded workflow state, and the Responses host never did. An Invocations
+workflow host that depends on that deletion to bound its storage must now pass `reclaim_superseded_state=True`. With `True`, a turn keeps the turn that it continued from and
+deletes older ones, so one more turn stays stored than before. The package README lists the
+[consequences of each value](README.md#workflow-checkpoints).
+
+**The stored copy of a turn's output has one limit, and passing it no longer fails the turn.** The pre-RC
+Invocations host failed a workflow turn, and blocked its sandbox, when the turn produced more than 4096 frames
+or 4 MiB of frames; every streamed model update counted as one frame. Both workflow hosts now have
+`max_stored_output_bytes` (4 MiB by default). The count of frames is gone, and adjacent text updates of one
+message are stored as one frame. A turn that passes the limit completes; only the stored copy is left out, so
+a retry of that call ID gets HTTP 409 `replay_unavailable` (Invocations) and background recovery of that
+response fails (Responses). Clients that retry a call ID after a lost connection must handle
+`replay_unavailable` as "the call completed". A replay returns the merged frames, so do not depend on the
+number of `output` frames of a replay.
 
 ## 6. Replace AgentServer SDK options bags and loose constructor kwargs
 
@@ -628,6 +702,25 @@ or a crash during an approved tool can repeat execution. Native-session validati
 eliminate these windows. Make side-effecting tools idempotent or deduplicate in the application using stable call
 or approval identity; do not treat a named conversation alone as a complete fix.
 
+### The Invocations agent host reports pauses
+
+Before, the Invocations agent host returned HTTP 200 with `{"response": ""}`, or a stream with only `done`, when
+the agent paused for an approval, for OAuth consent, or for a tool that the caller runs. The caller could not see
+the request and could not answer it. `InvocationsHostServer` now sends each request as a `request_info` frame:
+in `requests` beside `response` for a JSON request, and as `event: request_info` before `done` for a stream.
+The default body accepts approval decisions as `{"responses": {"<request_id>": {"approved": true}}}`, and the host
+has the `allowed_oauth_consent_origins` parameter of the other three hosts. The package README describes
+[the frames and the rules](README.md#pauses-approvals-oauth-consent-and-tools-that-the-caller-runs).
+
+The change is additive for a turn without a pause. Three cases change for existing clients:
+
+- A client that treats `{"response": ""}` as a finished turn must read `requests`, and a streaming client must
+  handle the `request_info` event.
+- A turn in which the agent asks the caller to run a tool now fails with HTTP 500 `invalid_agent_output` when the
+  host has no `parse_input`, instead of returning empty text. Supply `parse_input` to accept the tool result.
+- A consent link whose origin is not on the allowlist fails the turn. Add the origin to
+  `allowed_oauth_consent_origins` if your connections issue links from another origin.
+
 ### Consent links and Toolbox endpoints are separate trust decisions
 
 In the old API, omitted/`None` consent allowlists permitted any otherwise safe absolute HTTPS origin. In the new API, omitted/`None`
@@ -689,9 +782,21 @@ sandbox ownership. The independent AgentServer response store is not automatical
 Back up state and define cutover/rollback behavior; do not assume new-version pending approval snapshots can
 be round-tripped through the pre-RC adapter.
 
+**Invocations agent sessions move to the `agent_sessions` store.** Without `agent_session_store_provider`,
+`InvocationsHostServer` now uses the default `agent_sessions` store, as `ResponsesHostServer` does, and
+prefixes its keys with `invocations/`. The pre-RC host used the store `invocation_sessions` with unprefixed
+keys. A deployed host that relies on the default therefore starts every session empty after
+the upgrade: history, provider state, and pending approvals in the old store are not read. To keep them, pass
+`agent_session_store_provider=AgentSessionStoreProvider(store_name="invocation_sessions")`; a supplied provider
+keeps unprefixed keys. Do not give one store name to a Responses host and an Invocations host through your own
+providers: only the Invocations host's default provider adds the prefix.
+
 Also verify that retained native workflow checkpoints use the same graph identity and checkpoint codecs, and
 that application custom providers preserve scoped isolation, session serialization, existing-snapshot reads,
 create-only writes, and ETag conditions. Unconditional upserts are not equivalent.
+A custom `SessionStore` must raise `AgentSessionConflictError` from `set` when a conditional write loses. The
+agent hosts recognize the conflict by this type. A store that raised `RuntimeError` with the default store's
+message text was recognized by the Responses host before; it now gets a server error until it raises the new class.
 The new `AgentSessionStoreProvider` described here caches hosted storage clients; hosts close their own
 default provider. If the new package exposes this behavior and the application supplies its own provider,
 call `await provider.aclose()` on its owning event loop when finished. Do not close it per request or expect
@@ -755,6 +860,9 @@ Run these checks against the migrated application's actual host/client combinati
   results, and confirm that a tool result for a call that waits for approval is rejected.
 - For Invocations, test the migrated `messages` body or deliberate compatibility parser, JSON success/errors,
   fragmented SSE, heartbeat comments, finalization/persistence failures, and absence of `done` on failure.
+  Read errors as the object `{"message", "code", "status"}` and decide by `code`. Send two requests for one
+  session at the same time and confirm that the client sends the rejected one again after
+  `conversation_locked`. If the agent can pause, test the `request_info` frames and the reply.
 - For every selected history mode, run a stored two-turn conversation and a `store=false` request. Verify the
   selected history owner, no duplicate replay, correct outer-ID polling/continuation, and no unintended inner
   storage. Exercise custom-provider serialization, conflicting writes, and cleanup.
@@ -762,7 +870,9 @@ Run these checks against the migrated application's actual host/client combinati
   for subsequent queued approvals. Verify allowed/disallowed consent origins and trusted Toolbox endpoints.
   Exercise application side-effect deduplication rather than assuming host-level exactly-once dispatch.
 - For native workflows, test start, complete pending replies, exact checkpoint restoration, `store=false`
-  restrictions, output encoding, and identity access from tools without injected runtime kwargs.
+  restrictions, output encoding, and identity access from tools without injected runtime kwargs. Decide
+  `reclaim_superseded_state` from the storage that the application can use, and test a retry of a call ID
+  whose output passes `max_stored_output_bytes`.
 - For Responses clients, test incomplete/failed terminal status, native search items, citation rendering,
   failed-turn history, and consent continuation rather than treating an ended stream as success.
 - If background recovery is enabled, verify saved-token/checkpoint restart behavior with durable storage and the

@@ -11,6 +11,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from contextlib import asynccontextmanager
 from importlib import import_module
 from typing import Any, Literal
+from unittest.mock import patch
 
 import httpx as host_httpx
 import httpx2 as httpx
@@ -106,13 +107,18 @@ async def toolbox_connection(
     original = toolbox._httpx_client
     assert original is not None
     await original.aclose()
-    toolbox._httpx_client = httpx.AsyncClient(transport=httpx.MockTransport(server.handle))
-    try:
-        if connect:
-            await toolbox.connect()
-        yield toolbox
-    finally:
-        await toolbox.close()
+    with patch.object(
+        toolbox,
+        "_create_http_client",
+        side_effect=lambda: httpx.AsyncClient(transport=httpx.MockTransport(server.handle)),
+    ):
+        toolbox._httpx_client = toolbox._create_http_client()
+        try:
+            if connect:
+                await toolbox.connect()
+            yield toolbox
+        finally:
+            await toolbox.close()
 
 
 def toolbox_tool(
@@ -159,6 +165,38 @@ class ToolboxApprovalClient(FunctionInvocationLayer[Any], BaseChatClient[Any]):
             if len(self.calls) == 1
             else [Content.from_text("done")]
         )
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            yield ChatResponseUpdate(role="assistant", contents=contents)
+
+        async def complete() -> ChatResponse:
+            return ChatResponse(messages=[Message("assistant", contents=contents)])
+
+        return ResponseStream(updates(), finalizer=ChatResponse.from_updates) if stream else complete()
+
+
+class MixedApprovalClient(FunctionInvocationLayer[Any], BaseChatClient[Any]):
+    def __init__(self, tool_names: tuple[str, str]) -> None:
+        super().__init__()
+        self.tool_names = tool_names
+        self.calls: list[list[Message]] = []
+
+    def _inner_get_response(
+        self,
+        *,
+        messages: Sequence[Message],
+        stream: bool,
+        options: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+        self.calls.append(list(messages))
+        if len(self.calls) == 1:
+            contents = [
+                Content.from_function_call(call_id="call-mixed-1", name=self.tool_names[0], arguments="{}"),
+                Content.from_function_call(call_id="call-mixed-2", name=self.tool_names[1], arguments="{}"),
+            ]
+        else:
+            contents = [Content.from_text("done")]
 
         async def updates() -> AsyncIterator[ChatResponseUpdate]:
             yield ChatResponseUpdate(role="assistant", contents=contents)

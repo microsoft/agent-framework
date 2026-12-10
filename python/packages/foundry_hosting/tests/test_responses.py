@@ -96,10 +96,15 @@ from pydantic import TypeAdapter
 
 from agent_framework_foundry_hosting import (
     DEFAULT_OAUTH_CONSENT_ORIGINS,
+    AgentSessionConflictError,
     InvalidHostedRequest,
     ParsedHostedAgentRequest,
     ResponsesHostServer,
     ResponsesRequest,
+)
+from agent_framework_foundry_hosting._agents_shared import (
+    AgentSessionStoreProvider,
+    FoundryAgentSessionStore,
 )
 from agent_framework_foundry_hosting._responses_shared import (
     _APPROVAL_DECISIONS_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -125,8 +130,6 @@ from agent_framework_foundry_hosting._responses_shared import (
 )
 from agent_framework_foundry_hosting._responses_workflow import _snapshot  # pyright: ignore[reportPrivateUsage]
 from agent_framework_foundry_hosting._shared import (
-    AgentSessionStoreProvider,
-    FoundryAgentSessionStore,
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
 )
 from agent_framework_foundry_hosting._toolbox import (
@@ -806,13 +809,14 @@ class _FailingSessionStore(SessionStore):
 
 
 class _ConflictingConversationStore(SessionStore):
-    def __init__(self) -> None:
+    def __init__(self, error: Exception | None = None) -> None:
         super().__init__()
         self.fail_conversation = False
+        self.error = error or AgentSessionConflictError("a custom store's private conflict detail")
 
     async def set(self, session_id: str, session: AgentSession) -> None:
         if self.fail_conversation and session_id == "conversation-head":
-            raise RuntimeError("Another request advanced this agent session; reload before writing.")
+            raise self.error
         await super().set(session_id, session)
 
 
@@ -2016,7 +2020,7 @@ class TestResponsesHostServerInit:
             ResponsesHostServer(agent)
 
     def test_zero_argument_agent_class_is_rejected_as_factory(self) -> None:
-        with pytest.raises(TypeError, match="required named 'request' parameter"):
+        with pytest.raises(TypeError, match="agent factory must accept the request"):
             _make_server(cast(Any, _StrictCustomAgent), history_source="agent_managed")
 
     def test_init_basic(self) -> None:
@@ -2632,8 +2636,22 @@ class TestAgentSessionPersistence:
 
         assert second.json()["status"] == "completed"
         assert branch.json()["status"] == "failed"
+        assert branch.json()["error"]["code"] == "invalid_prompt"
         assert "cannot be forked" in branch.json()["error"]["message"]
         assert len(client.calls) == 2
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_service_history_rejects_store_false_continuation_as_a_caller_mistake(self, stream: bool) -> None:
+        client = _ServiceStorageRecordingClient()
+        server = _make_server(Agent(client=client), session_store=SessionStore(), history_source="inference_service")
+        first = await _post(server, input_text="first")
+
+        rejected = await _post(
+            server, input_text="second", previous_response_id=first.json()["id"], store=False, stream=stream
+        )
+
+        _assert_failed_in_stream(rejected, "store=false cannot resume service-managed history")
+        assert len(client.calls) == 1
 
     async def test_invalid_approval_does_not_consume_service_parent(self) -> None:
         client = _ServiceStorageRecordingClient()
@@ -2665,6 +2683,7 @@ class TestAgentSessionPersistence:
         assert [[message.text for message in call] for call in client.calls] == [["first"], ["corrected"]]
         fork = await _post(server, input_text="another child", previous_response_id=parent_id)
         assert fork.json()["status"] == "failed"
+        assert fork.json()["error"]["code"] == "invalid_prompt"
         assert "cannot be forked" in fork.json()["error"]["message"]
         assert len(client.calls) == 2
 
@@ -4063,6 +4082,71 @@ class TestAgentSessionPersistence:
         assert saved.state["_foundry_provider_background"]["completed"] is True
         assert "private-provider-token" not in str(events)
 
+    async def test_provider_recovery_calls_the_parser_again_and_uses_only_its_options(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = SessionStore()
+        parsed: list[bool] = []
+        calls: list[tuple[Any, dict[str, Any]]] = []
+
+        def parse(request: ResponsesRequest) -> ParsedHostedAgentRequest[Any]:
+            parsed.append(request.is_recovery)
+            return ParsedHostedAgentRequest(
+                messages=[Message("user", ["long job"])], options={"temperature": 0.3, "background": True}
+            )
+
+        async def run(
+            messages: Any = None, *, session: AgentSession, options: Mapping[str, Any], **kwargs: Any
+        ) -> AgentResponse:
+            del session, kwargs
+            calls.append((messages, dict(options)))
+            if "continuation_token" not in options:
+                return AgentResponse(messages=[], continuation_token=OpenAIContinuationToken(response_id="token"))
+            return AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("resumed")])])
+
+        def server() -> ResponsesHostServer:
+            agent = Agent(client=_ServiceStorageRecordingClient())
+            monkeypatch.setattr(agent, "run", MagicMock(side_effect=run))
+            return _make_server(
+                agent,
+                session_store=store,
+                history_source="inference_service",
+                background_source="inference_service",
+                background_recovery=True,
+                parse_input=parse,
+                response_store=FileResponseStore(storage_dir=tmp_path),
+            )
+
+        request = CreateResponse(input="long job", store=True, background=True)
+        with (
+            patch.object(ResponseContext, "get_input_items", new=AsyncMock(return_value=[])),
+            patch(
+                "agent_framework_foundry_hosting._responses_agent.asyncio.sleep",
+                new=AsyncMock(side_effect=ResponseExitForRecovery()),
+            ),
+            pytest.raises(ResponseExitForRecovery),
+        ):
+            context = ResponseContext(response_id="outer-recover", mode_flags=MagicMock())
+            _ = [event async for event in server()._handle_response(request, context, asyncio.Event())]
+
+        recovered = ResponseContext(response_id="outer-recover", mode_flags=MagicMock())
+        recovered.is_recovery = True
+        with (
+            patch.object(ResponseContext, "get_input_items", new=AsyncMock(return_value=[])),
+            patch("agent_framework_foundry_hosting._responses_agent.asyncio.sleep", new=AsyncMock()),
+        ):
+            events = [event async for event in server()._handle_response(request, recovered, asyncio.Event())]
+
+        assert [event.get("type") for event in events if isinstance(event, Mapping)][-1] == "response.completed"
+        # The agent host has no stored turn, so it calls the parser again and tells it that this is a recovery.
+        assert parsed == [False, True]
+        first, resumed = calls
+        assert [message.text for message in first[0]] == ["long job"]
+        # The provider job already holds the input. Recovery sends the options again, and no message.
+        assert not resumed[0]
+        assert resumed[1]["temperature"] == 0.3
+        assert resumed[1]["continuation_token"] == {"response_id": "token"}
+
     async def test_provider_recovery_republishes_approval_without_losing_conversation_claim(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -5019,9 +5103,11 @@ class TestAgentSessionPersistence:
                 conversation_id=conversation_id,
                 mode_flags=MagicMock(),
             )
+            # Each request arrives at another replica: one process rejects the overlap before it reads the store.
+            replica = _make_server(agent, history_source="inference_service")
             return [
                 event
-                async for event in server._handle_response(
+                async for event in replica._handle_response(
                     CreateResponse(input="hello", store=True), context, asyncio.Event()
                 )
             ]
@@ -5035,11 +5121,15 @@ class TestAgentSessionPersistence:
                 await asyncio.wait_for(provider_started.wait(), timeout=10)
                 done, pending = await asyncio.wait(pending, timeout=10, return_when=asyncio.FIRST_COMPLETED)
                 assert len(done) == len(pending) == 1
-                assert "Another request advanced this agent session" in _failure_message(next(iter(done)).result())
+                lost = next(iter(done)).result()
+                assert "Another request advanced this agent session" in _failure_message(lost)
+                assert lost[-1]["response"]["error"]["code"] == "conversation_locked"
                 assert calls == [1]
 
                 blocked = await collect("blocked-while-provider-running")
                 assert "in-flight turn" in _failure_message(blocked)
+                # The stored claim cannot tell a running turn from a failed one, so the caller must decide.
+                assert blocked[-1]["response"]["error"]["code"] == "invalid_prompt"
                 assert calls == [1]
 
                 release_provider.set()
@@ -5123,7 +5213,9 @@ class TestAgentSessionPersistence:
             request = CreateResponse(
                 input="hello", store=True, previous_response_id=None if conversation else parent_id
             )
-            return [event async for event in server._handle_response(request, context, asyncio.Event())]
+            # Each request arrives at another replica: one process rejects an overlap on a named conversation.
+            replica = _make_server(agent, history_source=history_source)
+            return [event async for event in replica._handle_response(request, context, asyncio.Event())]
 
         with (
             patch.object(FoundryAgentSessionStore, "get", new=concurrent_get),
@@ -5142,6 +5234,7 @@ class TestAgentSessionPersistence:
         assert statuses == ["response.completed", "response.failed"]
         loser = next(events for events in results if events[-1]["type"] == "response.failed")
         assert "Another request advanced this agent session" in _failure_message(loser)
+        assert loser[-1]["response"]["error"]["code"] == "conversation_locked"
         assert calls == (["run", "run"] if history_source == "host_managed" else ["run"])
 
     async def test_failed_service_conversation_dispatch_keeps_claim(self) -> None:
@@ -5171,6 +5264,7 @@ class TestAgentSessionPersistence:
 
         assert _failure_message(failed) == "An internal server error occurred."
         assert "in-flight turn" in _failure_message(blocked)
+        assert blocked[-1]["response"]["error"]["code"] == "invalid_prompt"
         agent.run.assert_called_once()
         head = await store.get(conversation_id)
         assert head is not None and head.state["_foundry_conversation_claim"] == "failed-dispatch"
@@ -5225,11 +5319,40 @@ class TestAgentSessionPersistence:
                 )
                 retry = await collect(retry_context, asyncio.Event())
                 assert "in-flight turn" in _failure_message(retry)
+                assert retry[-1]["response"]["error"]["code"] == "invalid_prompt"
                 agent.run.assert_called_once()
             finally:
                 pending.cancel()
                 with suppress(asyncio.CancelledError):
                     await pending
+
+    async def test_conflict_is_recognized_by_type_not_by_message_text(self) -> None:
+        # A custom store signals a lost conditional write with AgentSessionConflictError. A RuntimeError
+        # that only carries the default store's text is an ordinary failure.
+        store = _ConflictingConversationStore(
+            RuntimeError("Another request advanced this agent session; reload before writing.")
+        )
+        await store.set("conversation-head", AgentSession())
+        store.fail_conversation = True
+        agent = _make_agent()
+        agent.run = MagicMock(
+            side_effect=lambda **kwargs: ResponseStream(
+                _single_state_update(kwargs["session"]), finalizer=AgentResponse.from_updates
+            )
+        )
+        server = _make_server(agent, session_store=store)
+        context = ResponseContext(response_id="text-only", conversation_id="conversation-head", mode_flags=MagicMock())
+        with (
+            patch.object(ResponseContext, "get_input_items", new=AsyncMock(return_value=[])),
+            patch.object(ResponseContext, "get_history", new=AsyncMock(return_value=[])),
+        ):
+            events = [
+                event
+                async for event in server._handle_response(CreateResponse(input="hello"), context, asyncio.Event())
+            ]
+
+        assert _failure_message(events) == "An internal server error occurred."
+        assert events[-1]["response"]["error"]["code"] == "server_error"
 
     async def test_conversation_write_conflict_keeps_response_snapshot(self) -> None:
         store = _ConflictingConversationStore()
@@ -5254,7 +5377,10 @@ class TestAgentSessionPersistence:
                 async for event in server._handle_response(CreateResponse(input="hello"), context, asyncio.Event())
             ]
 
-        assert "Another request advanced" in _failure_message(events)
+        # The caller gets the host's text, not the custom store's message.
+        assert _failure_message(events) == "Another request advanced this agent session; reload before writing."
+        # The turn lost to another request; the caller can retry on the current state.
+        assert events[-1]["response"]["error"]["code"] == "conversation_locked"
         snapshot = await store.get("conflicting-response")
         conversation_head = await store.get("conversation-head")
         assert snapshot is not None and snapshot.state["turn"] == 1

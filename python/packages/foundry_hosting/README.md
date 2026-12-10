@@ -53,6 +53,19 @@ the split does not promote them.
 - Workflow hosts require a request-aware factory and explicit parser. They do not accept `WorkflowAgent` or convert
   agent state. See [Native Responses workflows](#native-responses-workflows) and
   [Native Invocations workflows](#native-invocations-workflows).
+- Every Invocations failure carries one error object, `{"error": {"message", "code", "status"}}`; a non-streaming
+  failure was `{"error": "text"}`. Several status codes and Responses error codes changed with it. Only
+  `InvalidHostedRequest` from a parser reaches the caller as its mistake. See [Request failures](#request-failures).
+- A second request for a busy Invocations session or a busy named Responses conversation is rejected with
+  HTTP 400 `conversation_locked`; an Invocations request waited before. See [One turn at a time](#one-turn-at-a-time).
+- `InvocationsHostServer` keeps its sessions in the `agent_sessions` store with an `invocations/` key prefix; the
+  default store was `invocation_sessions`. It reports an agent's pause as `request_info` frames. See
+  [Agent Sessions](#agent-sessions) and
+  [Pauses](#pauses-approvals-oauth-consent-and-tools-that-the-caller-runs).
+- Workflow hosts keep the workflow state of earlier turns unless `reclaim_superseded_state=True`; the Invocations
+  host deleted it before. A turn whose output passes `max_stored_output_bytes` no longer fails. See
+  [Workflow checkpoints](#workflow-checkpoints).
+- A custom `SessionStore` reports a lost conditional write with `AgentSessionConflictError`.
 
 The protocol sections below document request fields, parser behavior, storage, and migration details.
 
@@ -68,7 +81,16 @@ Use first-class host parameters rather than importing an AgentServer SDK options
 | `max_history_items: int \| None = None` | Responses agent host, with `history_source="host_managed"` | A positive cap on prior outer history items, passed to the AgentServer SDK history loader as `default_fetch_history_count`. `None` supplies no override and inherits the installed supported AgentServer SDK's default. |
 | `sse_keep_alive_interval_seconds: int \| None = None` | All four hosts with framed SSE | A positive streaming heartbeat interval in seconds. Responses forwards it to AgentServer SDK streaming routes; Invocations sets the host's AgentServer SDK heartbeat configuration. `None` inherits `SSE_KEEPALIVE_INTERVAL` or the installed AgentServer SDK default. |
 | `shutdown_grace_period_seconds: int = 10` | Both Responses hosts | A positive shutdown wait in seconds. The AgentServer SDK also uses it when DELETE waits for response persistence. It is not a request or inference timeout. |
+| `shutdown_grace_period_seconds: int \| None = None` | Both Invocations hosts | A positive shutdown wait in seconds, passed to the AgentServer SDK constructor as `graceful_shutdown_timeout`. It limits the shutdown handlers and the server's drain of open connections. `None` supplies no override and keeps `AGENTSERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS` or the installed AgentServer SDK default (30 seconds with `azure-ai-agentserver-core` 2.3.0). It is not a request or inference timeout. |
+| `on_shutdown=None` | All four hosts | A sync or async callable run during graceful shutdown. See [Request context and shutdown hooks](#request-context-and-shutdown-hooks). |
+| `reclaim_superseded_state: bool = False` | Both workflow hosts | Whether a turn deletes the workflow records and checkpoints of earlier turns. See [Workflow checkpoints](#workflow-checkpoints) for the consequences of each value. |
+| `max_stored_output_bytes: int = 4194304` | Both workflow hosts | A positive limit, in UTF-8 bytes, on the output that one turn stores for replay (Invocations) or recovery (Responses). A turn that passes it still completes. See [Workflow checkpoints](#workflow-checkpoints). |
 | `background_recovery: bool = False` | Both Responses hosts; regular-agent host requires inference-service history and background | Permits the AgentServer SDK to recover eligible stored background responses after a host restart. When false, the host does not resume them after a restart. This is a reliability option, not an access-control or security feature; recovery can replay work and does not guarantee exactly-once side effects. |
+
+`prefix`, `response_store`, and `background_recovery` exist only on the Responses hosts. The AgentServer
+Invocations SDK serves fixed routes (`/invocations` and its documentation routes). The Invocations protocol
+defines no response object, and the Invocations hosts register no route that reads a stored result. The
+Invocations hosts have no background mode. `openapi_spec` exists only on the Invocations hosts.
 
 Enable `background_recovery` only when restart continuity is needed and the required durable state is available. Recovery resumes from the latest saved checkpoint or provider continuation token, so work after that point can run again. Make tools and other external side effects idempotent. Keep the option disabled if the application must not resume background work after a host restart; use separate authorization controls to govern who can submit requests and access responses.
 
@@ -88,6 +110,25 @@ The AgentServer SDK recovery setting itself is provider-independent; the inferen
 of the regular-agent adapter, which currently resumes only saved provider continuations.
 Follow the AgentServer SDK's task-subsystem and persistent-store requirements. Neither outer workflow background execution nor
 recovery permission enables provider background on constituent agents.
+
+### What runs again on recovery
+
+With `background_recovery=True` the AgentServer SDK calls the host again for a stored background response that
+was running when the process stopped. The two Responses hosts keep different state, so they repeat different
+steps. The Invocations hosts have no background mode and no recovery.
+
+| On recovery | `ResponsesHostServer` | `ResponsesWorkflowHostServer` |
+| --- | --- | --- |
+| What can recover | A provider-background turn with a saved continuation token (`history_source` and `background_source` both `"inference_service"`). | A turn with a saved checkpoint and its paired output. |
+| Factory | Called again. `request.is_recovery` is `True`. | Called again. `request.is_recovery` is `True`. |
+| `parse_input` | Called again, with `request.is_recovery` set to `True`. The host stores no copy of the parsed turn. | Not called. The checkpoint holds the turn. |
+| Input | The parser's `messages` are not sent again; the provider job already holds the input. | Not read. The workflow continues from the checkpoint, and the replies of the turn are already consumed. |
+| Options | The parser's `options` are applied again to each poll. | `client_kwargs` and `function_invocation_kwargs` are restored from the checkpoint. |
+| Work that can repeat | A tool call, when the host stopped before the next token was saved. | The executors after the last saved checkpoint. |
+
+Write an agent parser so that a second call is safe: return the same options for the same request, and use
+`request.is_recovery` to skip work that must happen once, such as counting a request. Do not put such work in
+a workflow parser and expect it for a recovered run; put it in the factory, which runs both times.
 
 Host `default_model`, `create_span_hook`, `additional_server_version`, and `steerable_conversations`
 are not first-class parameters. Framework-generated AgentServer SDK options leave model defaults, span callbacks, and
@@ -127,10 +168,16 @@ Use the first-class parameters above for framework-supported configuration. Runt
 forwarded `x-client-*` headers in `client_headers`, and `is_recovery`. Use them for per-request setup before the
 agent runs.
 
-Both Responses hosts accept `on_shutdown`, a sync or async callable run during graceful shutdown. Handlers
-registered later with `server.shutdown_handler(...)` are added after it instead of replacing host behavior. The
-The AgentServer SDK first drains in-flight responses, then the handlers run in order, then the agent host closes its agent. A
+All four hosts accept `on_shutdown`, a sync or async callable run during graceful shutdown. Handlers
+registered later with `server.shutdown_handler(...)` are added after it instead of replacing host behavior or
+an earlier handler. On the Responses hosts the AgentServer SDK first drains in-flight responses. Then the
+handlers run in order. Then the agent hosts run their cleanup: the Responses agent host closes its agent, and both
+agent hosts close the default session store provider that they created. A
 failing handler is logged and does not prevent later handlers or host cleanup.
+
+The Invocations hosts take the wait for these handlers from `shutdown_grace_period_seconds`. The AgentServer SDK
+does not call shutdown handlers at all when that wait is zero, which only
+`AGENTSERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS=0` can select; an explicit host value must be positive.
 
 The hosts do not expose a separate hook to wrap the response event stream. To observe or change a run, build the
 agent in a request-aware factory and add agent middleware. Normal runs use streaming regardless of the outer
@@ -181,16 +228,20 @@ for supported metadata shapes.
 Unlike regular MCP tools, Toolbox `approval_mode=None` does not mean no approval.
 Use `"never_require"` to disable local approval or `"always_require"` to require it for every function.
 Any explicit non-`None` policy, including a dictionary or callable, replaces metadata handling entirely.
-Missing metadata defaults to no approval; malformed metadata raises `ToolExecutionException`.
+Missing metadata requires approval; malformed metadata raises `ToolExecutionException`.
+After a failed metadata refresh, cached exemptions are revoked and dispatch remains blocked until
+tool discovery succeeds. Explicit application-owned policies retain their existing defaults.
+Metadata-derived tool functions remain bound to the principal that discovered them. Do not retain and
+reuse those functions for another principal; retrieve that principal's functions from the Toolbox instead.
 
 Metadata filters use remote/original tool names, not local prefixes. Filter criteria must all match;
 `always` wins overlaps and unmatched filter-policy tools require approval. Discovery refreshes and reconnects
-reapply the policy; failed refreshes preserve the previous complete snapshot and approval modes.
+reapply the policy; failed refreshes preserve the catalog but revoke its metadata-derived exemptions.
 
-**Trust boundary:** This Foundry-specific integration trusts the supplied `annotations.readOnlyHint`
-when evaluating `read_only` filters, including rules that skip approval. It does not independently
-verify that classification or enforce read-only behavior. Applications must trust the classifications
-supplied through their configured Toolbox. The private metadata parser is intended only for Foundry
+**Trust boundary:** Remote `annotations.readOnlyHint` values do not prove read-only behavior.
+A `never` filter containing either value of `read_only` cannot grant an exemption. An `always` filter
+whose names match requires approval regardless of that annotation. Use an explicit application-owned
+policy to exempt tools based on independently trusted classification. The private metadata parser is intended only for Foundry
 Toolbox; reusing it elsewhere provides no security or compatibility guarantees. It is not a
 general-purpose MCP approval policy.
 
@@ -199,6 +250,10 @@ including the caller's call ID. `FoundryToolbox` therefore accepts only an HTTPS
 (`*.services.ai.azure.com` or `*.cognitiveservices.azure.com`), whether it comes from `url`, `TOOLBOX_ENDPOINT`
 or `FOUNDRY_PROJECT_ENDPOINT`, and raises `ValueError` otherwise. Pass `allow_non_foundry_endpoint=True` only
 for an endpoint you trust with those credentials, such as a sovereign-cloud Foundry host or a local test server.
+This endpoint opt-in does not validate platform identity or turn remote annotations into trusted policy.
+The token, cookies, and `Foundry-Features` header are sent only to the configured endpoint's origin (scheme,
+host, and port); requests to any other origin have them removed. `TOOLBOX_NAME` must be a single URL path
+segment using only letters, digits, `.`, `_`, `~`, or `-` (not `.` or `..`).
 
 ## Toolbox search citations
 
@@ -213,16 +268,36 @@ The other `tool_result_content` modes and custom `parse_tool_results` bypass thi
 
 `ResponsesHostServer` and `InvocationsHostServer` accept an agent instance or a callable through the
 `agent` parameter. The callable may be synchronous or asynchronous, must return an object implementing
-`SupportsAgentRun`, and is invoked once for each request as `factory(request=request)`.
-Factories must declare a required parameter named `request`, either keyword-only or positional-or-keyword.
-Additional parameters may have defaults, and the factory may ignore the request.
-Zero-argument factories and factories with only optional configuration parameters are rejected at construction;
-add a required `request` parameter when migrating them. Responses factories receive a
+`SupportsAgentRun`, and is invoked once for each request.
+
+All four hosts pass the request to an agent or workflow factory with one rule:
+
+1. A factory with a parameter named `request` receives the request by keyword, `factory(request=request)`.
+   The parameter can be keyword-only or positional-or-keyword, with or without a default.
+2. Otherwise the first positional parameter receives it, `factory(request)`. That parameter must have no
+   default, or be `*args`.
+3. Every other parameter must have a default. The factory may ignore the request.
+
+Zero-argument factories, factories with only optional configuration parameters, and factories that accept only
+`**kwargs` are rejected at construction: the host does not guess which optional parameter means the request.
+Add a `request` parameter when migrating them. Responses factories receive a
 `ResponsesRequest`, with trusted scope, synchronous current-turn input helpers, normalized `ChatOptions` in
 `options`, and the copied raw payload in `raw_request`. Item references are resolved asynchronously before
 the factory or parser runs; the helpers themselves perform no I/O.
-Invocations factories receive the Starlette `Request`. On both hosts, `parse_input` runs before the factory.
+Invocations factories receive the Starlette `Request`.
 Factory exceptions are not retried with another call shape.
+
+The order of the parser and the factory is the same for one kind of host on both protocols:
+
+| Hosts | Order for each request |
+| --- | --- |
+| Both agent hosts | `parse_input`, then the factory. Input that the parser rejects builds no agent. |
+| Both workflow hosts | The factory, the stored workflow state, `parse_input`, validation of the turn, entry of the factory's agents, the claim of the workflow, the run. |
+
+A workflow parser decodes replies against the pending requests of the stored checkpoint, and the host needs the
+workflow to load that checkpoint. So a workflow factory also runs for a request that the parser then rejects:
+it builds a workflow and the host reads the workflow state, but nothing is entered, claimed or run. Do not
+depend on parser side effects in a workflow factory, or on factory side effects in an agent parser.
 
 ```python
 server = ResponsesHostServer(agent=create_agent)
@@ -329,6 +404,11 @@ class AttachmentReview(Executor):
         await ctx.yield_output(f"Received {len(attachments)} attachments for: {prompt}")
 ```
 
+With the default `CheckpointStoreProvider`, both workflow hosts check the type of a stored turn's start input
+and of every reply against `allowed_checkpoint_types` before they claim the turn. A type that is not on the
+list fails the request with a message that names the setting. The pending reply batch stays usable, so the
+caller can send it again after the host is configured.
+
 Continuations must answer every pending request in the exact checkpoint together; approvals and
 rejections may be mixed. Incomplete, duplicate, unknown, or mixed-input MCP approval batches fail
 after `response.created` with `error.code="invalid_prompt"`, leaving the checkpoint unchanged.
@@ -387,13 +467,18 @@ read; migration starts a fresh Responses chain.
 For Responses integrations, use a factory when a provider, tool cache, client or
 credential carries request identity or needs request-owned cleanup.
 `FoundryToolbox` resolves platform headers at each operation boundary and
-rebinds its MCP session when that identity changes, so a long-lived Toolbox does
-not retain the first request's call ID. The integration samples still construct
+replaces its MCP session, HTTP client, and discovery state when the effective headers or platform user identity
+change. Operations already using the previous identity drain before replacement. Owned clients reject response
+cookies and close after MCP teardown, including failed connection attempts. Skill caches are identity-scoped;
+retained skills and prefetched resources reject access by another platform user. The integration samples still construct
 it inside the factory because they also own request-scoped clients, credentials
 and providers.
 
 Factory agents are entered/exited for each request, including failed entry and
-cancellation. `Agent` manages context-managed clients and MCP tools, but it does
+cancellation. The host enters them after it has validated the turn and directly
+before it claims the workflow. A turn that the host rejects therefore opens no
+connection, and an agent that fails to open changes no workflow state: the caller
+can send the turn again. `Agent` manages context-managed clients and MCP tools, but it does
 not automatically manage every context provider or external credential. The
 [integration samples](../../samples/04-hosting/foundry-hosted-agents/) explicitly
 own their model-client HTTP transports, credentials and providers: Search is request-owned;
@@ -658,17 +743,15 @@ def parse_input(request: ResponsesRequest) -> ParsedHostedAgentRequest:
 ```
 
 Raise `InvalidHostedRequest` for a client-visible parser error; its message is returned to the caller as a failed
-response (Responses) or HTTP 400 (Invocations). Any other exception raised by the parser, including `TypeError`
-and `ValueError`, is an internal failure with a generic message (HTTP 500 for Invocations). A parser that returns
-something other than `ParsedHostedAgentRequest` also fails the request with a public error. The Responses workflow
-host likewise returns an `InvalidHostedRequest` message and replaces other parser errors with a generic message. The
-Invocations workflow host returns the message of any `TypeError` or `ValueError` (including `InvalidHostedRequest`)
-as HTTP 400, and replaces other parser errors with a generic HTTP 500, so do not put sensitive details in those
-exception messages. Native workflow hosts also reject
+response with `invalid_prompt` (Responses) or as HTTP 400 `invalid_request` (Invocations). Any other exception
+raised by the parser, including `TypeError` and `ValueError`, is an internal failure: the host logs it and returns
+fixed text, as `server_error` (Responses) or HTTP 500 `request_preparation_failed` (Invocations). A parser that
+returns the wrong type fails the same way, with a message that names the expected type. All four hosts apply these
+rules; [Request failures](#request-failures) has the complete table. Native workflow hosts also reject
 model options or client kwargs that override hosting, agent, or
 transport controls, and skip `parse_input` when recovering a background response, because the checkpoint already
 holds that turn's input; the workflow factory still runs and receives `is_recovery=True`. The agent host calls
-`parse_input` on recovery too. See the
+`parse_input` on recovery too; [What runs again on recovery](#what-runs-again-on-recovery) compares the two. See the
 [agent history and options samples](../../samples/04-hosting/foundry-hosted-agents/responses/basic/) and
 [input parsing samples](../../samples/04-hosting/foundry-hosted-agents/responses/input_parsing/).
 
@@ -692,8 +775,8 @@ Do not repack the whole request: `extra_body` can override ordinary fields, incl
 
 ### OAuth consent origin allowlist
 
-OAuth consent links must be absolute HTTPS URLs, and their origin must be on the host's allowlist. When
-`allowed_oauth_consent_origins` is omitted, both Responses hosts and `InvocationsWorkflowHostServer` allow only the
+OAuth consent links must be absolute HTTPS URLs, and their origin must be on the host's allowlist. All four hosts
+relay consent and have the `allowed_oauth_consent_origins` parameter. When it is omitted, a host allows only the
 Foundry connector consent origins in `DEFAULT_OAUTH_CONSENT_ORIGINS`:
 
 - `https://*.consent.azure-apihub.net`
@@ -713,8 +796,8 @@ server = ResponsesHostServer(
 
 Entries are origins, so paths and query strings belong on the emitted consent link, not in the configuration.
 An entry such as `https://*.partner.example` matches every subdomain of `partner.example` on the default port,
-but not `partner.example` itself. A consent link outside the allowlist fails the response instead of being
-relayed to the client. If your Foundry connections issue consent links from another origin, for example in a
+but not `partner.example` itself. A consent link outside the allowlist fails the response or the invocation
+instead of being relayed to the client. If your Foundry connections issue consent links from another origin, for example in a
 sovereign cloud, add that origin.
 
 Consent links can carry per-user state. The host logs only their origin unless Agent Framework sensitive-data
@@ -757,6 +840,83 @@ For native workflows, a pause for user input or approval is not a final answer. 
 sources in the exact scoped checkpoint/output pair until the workflow produces its final answer text, even when
 non-text output follows that text.
 
+## Request failures
+
+All four hosts sort a failed request into the same classes. Only the message of an `InvalidHostedRequest` and the
+host's own texts reach the caller. The host logs every other exception and returns fixed text in its place, so
+exception text from a library never reaches the caller.
+
+A Responses host reports a failure in the response itself: `status: "failed"` with `error.code` and
+`error.message`, or a `response.failed` event when streaming. The HTTP status is 200 once the response exists.
+An Invocations host reports an HTTP status and one error object.
+
+| Failure | Responses hosts | Invocations hosts |
+| --- | --- | --- |
+| The body is not JSON, or not a JSON object. | HTTP 400 from the AgentServer SDK | 400 `invalid_request` |
+| The default input policy, `parse_input` or a factory rejects the request with `InvalidHostedRequest`. | `invalid_prompt` with the message. The agent host's default input policy answers HTTP 400 before a response exists. | 400 `invalid_request` with the message |
+| `parse_input` or a factory raises another exception or returns the wrong type, or the host's setup does not permit the turn. | `server_error` | 500 `request_preparation_failed` |
+| The turn has a type or an option that the host cannot run: a type mismatch, a type that is not checkpoint-allowlisted, an option that overrides a host control, `store=false` where the turn needs storage. | `invalid_prompt` with the reason | 400 `invalid_workflow_turn` (workflow) or `invalid_agent_turn` (agent) with the reason |
+| The turn does not fit the stored state: new input while replies are pending, an incomplete, duplicate or unknown reply batch, a tool result for a call that waits for approval, a continuation from another user or sandbox, a fork that the history source does not allow. | `invalid_prompt` with the reason | 409 `invalid_workflow_turn` (workflow) or `invalid_agent_turn` (agent) with the reason |
+| A turn already runs in this process for the session or the named conversation. | HTTP 400 `conversation_locked` before a response exists | 400 `conversation_locked` |
+| Another request advanced the session, the conversation or the workflow first. | `conversation_locked` | 409 `session_conflict` (agent) or `workflow_conflict` (workflow) |
+| The workflow lineage is blocked after a failed or interrupted turn, or a service-backed conversation still carries the claim of an earlier turn. | `invalid_prompt` | 409 `workflow_blocked` |
+| The output cannot be sent: it is not JSON-serializable, a consent link is not on the allowlist, or the agent asks the caller to run a tool and the host has no `parse_input`. | `server_error` | 500 `invalid_workflow_output` (workflow) or `invalid_agent_output` (agent) |
+| The agent, the workflow or storage fails. | `server_error` | 500 `invocation_failed` (agent) or `workflow_invocation_failed` (workflow) |
+
+A `server_error` or a 500 means that the developer or the operator must act; the host log has the reason. The
+other rows are for the caller: change the request (400, `invalid_prompt`), or reload the state and send a turn
+that fits it (409, `conversation_locked`). The Invocations workflow host also answers 403 `workflow_scope` when
+stored state belongs to another trusted scope, and 409 `replay_unavailable` to a retry of a completed call
+whose output was not stored (see [Workflow checkpoints](#workflow-checkpoints)).
+
+The Invocations error object has three members:
+
+```json
+{"message": "This workflow is awaiting replies; do not replace them with new input.", "code": "invalid_workflow_turn", "status": 409}
+```
+
+A non-streaming failure returns it as `{"error": {...}}`, with `status` as the HTTP status. A failure after the
+stream started sends the same object as the data of an SSE `error` event. The HTTP status is then 200, so read
+`status` from the event. `parse_input` selects the transport, so a parser failure is always a JSON error. The
+workflow host calls its factory and reads the stored state before the parser, so those failures are JSON errors
+too. The agent host calls its factory after the stream started, so a factory failure on a streaming request is
+an `error` event there.
+
+An Invocations parser reads the raw body itself. When it raises `json.JSONDecodeError` or `UnicodeDecodeError`,
+the host reports 400 `invalid_request` with fixed text, because the caller sent the malformed body.
+
+On the Responses workflow host, `invalid_prompt` and `conversation_locked` tell the caller that the stored state
+is unchanged. The host reports them only after it has released the turn's claim. If that write fails, the code is
+`server_error`.
+
+### One turn at a time
+
+Each host runs one turn at a time for a session or a named conversation in one process. A second request does
+not wait: the host rejects it at once with HTTP 400 `conversation_locked`, and the request can be sent again.
+This is what the OpenAI service does for a busy conversation. A request that waited would run on state that it
+read before the first turn ended.
+
+| Host | What is busy | Result for the second request |
+| --- | --- | --- |
+| Both Invocations hosts | The session (the trusted user and the sandbox session). | HTTP 400 `{"error": {"message": ..., "code": "conversation_locked", "status": 400}}`, for a JSON and for a streaming request. |
+| Responses agent host | The named `conversation` of the trusted user. A request with only `previous_response_id`, or without a continuation, is not checked: two requests from one response are a legal fork. | HTTP 400 with the body of the OpenAI service, before the SDK creates a response: `{"error": {"message": "Another process is currently operating on this conversation. Please retry in a few seconds.", "type": "invalid_request_error", "param": "conversation", "code": "conversation_locked"}}`. |
+| Responses workflow host | The named `conversation` of the trusted user. A request with only `previous_response_id`, or without a continuation, is checked when the workflow claims its state. | HTTP 400 with the body of the OpenAI service when the route sees a busy conversation. If two requests pass that check before either claims the workflow, the loser fails after response creation with `conversation_locked`, before the workflow runs. |
+
+The session or conversation is busy from the start of the turn until its state is saved, also when the caller
+disconnects. A background response keeps its conversation busy until it ends, and a background turn that hangs
+keeps it busy until it is cancelled. The Responses agent host reserves a named conversation before the SDK
+prefetches history, so a competing request cannot run with a stale history snapshot. On the Responses workflow
+host, two requests can pass the route check together; the workflow claim rejects the loser with
+`conversation_locked` in `response.failed`, before the workflow runs. An Invocations stream frees its session
+before it sends `done`, `error` or held `request_info` frames, so a caller can answer at once. A recovered
+background response is never rejected.
+
+The check covers one process. Requests that reach different processes are decided by the stores' conditional
+writes, as before: the loser gets `conversation_locked` (Responses) or HTTP 409 (Invocations). With
+`history_source="host_managed"` that check is at commit, so across processes the losing turn has already run
+its agent and tools. Neither check gives exactly-once execution of tools. See
+[Forks, the conversation lock and repeated side effects](#forks-the-conversation-lock-and-repeated-side-effects).
+
 ## Security model
 
 ### Hosted in Foundry
@@ -784,7 +944,7 @@ Outside Foundry none of the platform protections exist, and this package does no
 - **No trusted identity.** `x-agent-user-id`, `x-agent-foundry-call-id`, `x-agent-response-id` and
   `agent_session_id` are accepted as the client sent them, so `request.scope.user_id` is whatever the client
   claims. A client can read another user's stored response by sending that user's ID.
-- **No user isolation of agent sessions.** The local `agent_sessions` and `invocation_sessions` stores are shared
+- **No user isolation of agent sessions.** The local `agent_sessions` store is shared
   by all callers. Anyone who names the same conversation ID, `previous_response_id` or `agent_session_id` reads
   and continues the same `AgentSession`, including its history and pending approvals.
 - **All network interfaces by default.** The AgentServer SDK binds `0.0.0.0:8088` (or `PORT`). On a shared or
@@ -836,6 +996,14 @@ the Invocations host accepts the verified routed-query alternative. Its
 `storage_key` is a bounded hash of the framed user and sandbox IDs, not a caller
 conversation or response ID.
 
+Both agent hosts get their session store from `get_store(config=..., platform_context=...)`.
+In the routed-query mode `get_store` cannot derive the sandbox, so `InvocationsHostServer`
+calls `AgentSessionStoreProvider.get_store_for_scope(scope=..., platform_context=...)` with the
+scope that it verified. It does this for the default provider and for every subclass of it; a
+subclass that needs another store in that mode overrides `get_store_for_scope`. Any other
+custom provider receives `get_store` and must resolve the sandbox itself.
+`CheckpointStoreProvider.get_store_for_scope` is the same pattern for workflow checkpoints.
+
 | Identifier | Purpose |
 | --- | --- |
 | Foundry session ID | Platform sandbox for the hosted request and its MAF state. |
@@ -868,17 +1036,28 @@ reading unscoped data by user alone is not safe.
 
 `ResponsesHostServer` and `InvocationsHostServer` persist the Agent Framework `AgentSession`
 durably. By default they use `FoundryAgentSessionStore`, backed by Foundry storage when hosted
-and file-based storage locally. Responses sessions use the `agent_sessions` logical store;
-Invocations sessions use the separate `invocation_sessions` store.
+and file-based storage locally. Both agent hosts use the `agent_sessions` logical store by default.
+Responses keys are response and conversation IDs. `InvocationsHostServer` prefixes its keys with
+`invocations/` when it uses its own default provider, so a Responses conversation and an Invocations
+session with the same ID are different items. `AgentSession.session_id` does not carry the prefix.
+
+The prefix applies only to the default provider that `InvocationsHostServer` creates. With a provider that
+you pass in `agent_session_store_provider`, the host writes unprefixed keys, so sessions that an application
+already stored stay readable. If you give one provider, or two providers with one store name, to a Responses
+host and an Invocations host, their keys share one namespace: use different store names. The pre-RC
+`InvocationsHostServer` used the default store `invocation_sessions` with unprefixed keys. To keep reading
+those sessions, pass `AgentSessionStoreProvider(store_name="invocation_sessions")`.
 
 Each stored agent turn saves a snapshot under its **own** outer `response.id`. For a named `conversation`, a
 separate mutable conversation-head key is also updated. Loaded MAF sessions use PR1's ETag condition for that key:
 a competing turn that advanced the head causes a visible conflict rather than a stale overwrite. In
-`"host_managed"` mode this check happens at commit, so the losing concurrent turn has already run its agent and
-tools; the host does not serialize same-conversation requests. A superseded
+`"host_managed"` mode this check happens at commit, so a losing turn in another process has already run its agent
+and tools. In one process the host rejects a second request on a busy named conversation before it runs; see
+[One turn at a time](#one-turn-at-a-time). A superseded
 steered turn saves its response snapshot but skips the head update. In `"inference_service"` or `"agent_managed"` history mode, a
 stored named-conversation turn first claims that head with a conditional write *before* calling the inner agent.
-Another request that read the old head loses the CAS; one that reads the claim fails before touching the provider.
+Another request that read the old head loses the CAS; one that reads the claim fails with `invalid_prompt` before
+touching the provider.
 The claim is cleared when the winning turn successfully commits the new head. If a dispatched turn fails or is
 cancelled, the claim remains: the provider may already have changed its thread, so start a new conversation
 instead of retrying this one blindly. A recovered provider-background turn must still own the same claim.
@@ -891,6 +1070,12 @@ cannot reuse the same downstream service thread; attempting to fork a named serv
 New hosted keys are created only if absent. Custom store providers must provide equivalent scoped conditional
 writes for concurrent turns, including the pre-dispatch claim. Local callers can still upsert directly without
 first loading a session.
+
+A session store reports a lost conditional write by raising `AgentSessionConflictError` from `set`. The default
+store does this. A custom `SessionStore` must raise the same class; both agent hosts recognize it by type and
+return their conflict result with the host's own text. A store built directly on `FoundryStateStore` can also
+let the Foundry storage conflict propagate. Every other exception from `set`, also a `RuntimeError` with the
+same text, is a storage failure and returns a server error.
 
 A response ID identifies one session snapshot. The AgentServer SDK rejects a second `POST /responses` with the
 same caller-supplied response ID (`x-agent-response-id`) while the first execution or its replay is retained. After
@@ -957,6 +1142,41 @@ applications should use separate state roots or store providers.
 By default, they use the `FoundryCheckpointStore`, backed by Foundry storage when hosted and file-based storage
 locally. Stored checkpoints are scoped under `checkpoints`.
 
+Each turn writes one workflow record and at least two checkpoints. `reclaim_superseded_state` on both workflow
+hosts selects what happens to the state of earlier turns:
+
+| | `False` (default) | `True` |
+| --- | --- | --- |
+| Stored state | Every turn's record and checkpoints stay until the store's expiry (30 days after the last write for the default stores). | The current turn and the turn that it continued from. A turn deletes older records and checkpoints when it claims the workflow. |
+| Storage growth | Grows with each turn. An Invocations sandbox has one lineage, so its state grows for the life of the sandbox. | Bounded. |
+| Retry of an earlier Invocations call ID | Replays the stored output of any earlier turn. | Replays the current turn and the turn before it. An older call ID starts normal turn validation. |
+| Continuation from an earlier response (Responses) | Fails with `invalid_prompt`: the continuation is stale or forked. | Fails with `invalid_prompt`: the previous response has no completed checkpoint. |
+| Recovery of a completed background response (Responses) | Returns the stored output while the record exists. | Fails once two later turns have claimed the workflow. |
+| Cost | None. | Each claim lists the stored checkpoints of the lineage and deletes the superseded ones. The default checkpoint store reads every checkpoint to list them. |
+| `GET /responses/{id}` | Not affected: the response store is separate. | Not affected. |
+| Custom checkpoint store | Owns its retention. | Must support `delete`. |
+
+Reclaim lags one turn on purpose. A request from another process that read the workflow head just before a
+claim still finds the turn that it continues from, so it loses with a conflict and not with a storage error.
+A failed deletion is logged and a later claim tries again; it never changes a committed result.
+
+Each workflow record also stores a copy of the turn's output. `max_stored_output_bytes` (4 MiB by default)
+limits that copy on both workflow hosts. The limit never fails a turn that can still finish: the caller of
+the request receives the full output, and the workflow state advances.
+
+| | `InvocationsWorkflowHostServer` | `ResponsesWorkflowHostServer` |
+| --- | --- | --- |
+| What the copy is for | A retry of the same call ID replays it without running the workflow again. | Background recovery continues from it. `GET /responses/{id}` reads the separate response store, which this setting does not limit. |
+| What the limit counts | The UTF-8 size of the stored `output` and `request_info` frames. Adjacent frames that only append plain text to one message of one executor are stored as one frame, so a long streamed answer is one frame and not one frame for each model update. A replay returns the stored frames. | The UTF-8 size of the response snapshot that is paired with each checkpoint. It holds output items, never stream deltas. |
+| Past the limit | The host stores no output for the turn. When the turn paused, it still stores the `request_info` frames and the frames after them, so a retry returns the request IDs to answer. A retry of a turn without stored frames gets HTTP 409 `replay_unavailable`; the turn itself completed, so continue with the next turn. | The record keeps the response ID and the host's internal metadata, without output. Recovery of that response then fails with `server_error`. A turn that had completed stays committed and later turns continue from it. A turn that had not completed blocks its lineage, as any failed turn does. |
+
+One case does fail a turn on the Invocations host. Frames from the first `request_info` of a turn on are held
+back until the turn is committed, so that an emitted request ID always refers to durable state. The host must
+keep those frames in memory. When they pass the limit on their own, the turn fails with HTTP 500
+`invalid_workflow_output`. The held frames are sent merged, in the stored form. The agent hosts have no such
+setting: the Invocations agent host stores no output, and the Responses agent host stores output only in the
+response store.
+
 ### Function approvals
 
 The native agent tracks pending approvals, validates decisions, and consumes them
@@ -964,6 +1184,8 @@ in its `AgentSession`. Hosting persists and restores the complete native session
 through `agent_session_store_provider`; it does not maintain a second approval store.
 An approval reply must continue the issuing session through `previous_response_id`
 or a named conversation. The wire approval ID alone does not establish authority.
+`InvocationsHostServer` applies the same rules to the session of its sandbox; its wire shape is described in
+[Pauses](#pauses-approvals-oauth-consent-and-tools-that-the-caller-runs).
 
 Custom agents must establish matching native pending state by the end of a run
 that emits an approval request and emit every newly pending, unqueued approval in
@@ -980,15 +1202,8 @@ native pending request snapshot. Hosting resolves the wire metadata through the
 scoped response provider, independently of model-history limits, then delegates
 binding and consumption to Core. Native workflow authority remains in its exact checkpoint.
 
-**Known limitation: an approved call can run more than once.** The hosts do not guarantee
-that an approved function runs exactly once. The host saves session snapshots under both the
-response ID and the conversation ID, and each snapshot can still show the same approval as pending.
-A client that switches between a `previous_response_id` chain and a named conversation, or that
-continues from an older response, can approve and run the same function again. Separate workers
-that load different snapshots can do the same. A function also stays pending until the run completes
-and the session is saved, so if the host stops while the approved function runs, a retry can run it
-again (#10650). Make functions with side effects idempotent, or deduplicate them in the application,
-for example with the approval or call ID.
+**An approved call can run more than once.** The hosts do not guarantee that an approved function runs
+exactly once. See [Forks, the conversation lock and repeated side effects](#forks-the-conversation-lock-and-repeated-side-effects).
 
 **Continuation batches (#9530):** `ResponsesHostServer` requires one decision for
 every unanswered MCP approval already issued to the client. A complete batch may
@@ -1019,7 +1234,7 @@ record to private session state, saved with the same guarded session write. Each
 the approver's platform user ID (from the request identity headers, never from run state), the
 caller-facing and native approval IDs, the function call ID and name, a SHA-256 of the canonical
 arguments, the decision, any reason, and a UTC timestamp. Only the last 100 records are kept.
-Native workflows do not write decision records.
+Native workflows and `InvocationsHostServer` do not write decision records.
 
 **MCP call identity (#8418):** when a hosted `mcp_call` answers an approval this host issued,
 its `approval_request_id` is the caller-facing approval ID, including in stored history. The
@@ -1030,21 +1245,55 @@ Remove `function_approval_store_provider` and imports of `FunctionApprovalStore`
 Old approval-store records and wire approvals emitted before occurrence correlation
 are not migrated. Start a fresh conversation rather than resuming those approvals.
 
-Each response keeps its own immutable session snapshot. With host-managed history, a caller can continue twice
-from the same `previous_response_id`; if both requests carry the same approval, the approved call can run twice,
-because the pending request is still present in that snapshot. Only the same user in the same sandbox can do this.
-Make side-effecting tools idempotent, or use a named `conversation`, whose head advances with a conditional write.
-
 Approval output waits for native finalization, and the session is saved before
 an approval request is published. This preserves Core's existing session-level
 guarantees, not durable single-consumption across
 concurrent workers or independently restored old snapshots. Stronger session-store
 coordination is separate work.
 
+#### Forks, the conversation lock and repeated side effects
+
+Response chaining with `previous_response_id` can continue from any valid earlier response. This is intended. The
+Responses protocol gives no reason to forbid a fork, also not at an approval boundary. A continuation never changes
+the earlier response or its stored state: the host does not mark a response as used, because other branches can
+depend on it. Two continuations from the same response can therefore carry the same approval, and the approved
+function can run in both. Only the same user in the same sandbox can do this.
+
+When a developer enables response chaining, the developer accepts this risk. These mechanisms limit it; none of them
+makes a function run exactly once:
+
+- **The conversation lock.** The lock in [One turn at a time](#one-turn-at-a-time) serializes overlapping turns of
+  one named `conversation` or one Invocations session in one process. It does not reject a later turn that sends
+  the same decision again, it does not check `previous_response_id` chains, and it covers one process only.
+- **The conditional write of a conversation head.** A named `conversation` advances its head with a conditional
+  write, so only one of two competing turns is committed. With `history_source="host_managed"` that check is at
+  commit, so the losing turn has already run its agent and tools.
+- **The workflow host's continuation checks.** `ResponsesWorkflowHostServer` keeps one workflow head for each
+  response chain or conversation. It rejects a stale or forked continuation with `invalid_prompt` before the
+  workflow runs. `InvocationsWorkflowHostServer` keeps one lineage for each session and accepts replies only for
+  the requests that are pending in its current checkpoint.
+
+An agent that requires approval inside a workflow has more limits:
+
+- The pending approval is part of the workflow checkpoint, not of an `AgentSession`. The agent-host rules in this
+  section (session snapshots, decision records, forks from `previous_response_id`) do not apply to it.
+- A recovered background response continues from the last saved checkpoint. An approved function that ran after
+  that checkpoint runs again. See [What runs again on recovery](#what-runs-again-on-recovery).
+- The workflow host cannot tell whether an approved function finished when the process stopped during the turn.
+
+On the agent hosts, a function stays pending until its turn completes and the host saves the session. If the host
+stops while the approved function runs, a retry can run it again.
+
+Make functions with side effects idempotent, or deduplicate them in the application, for example with the approval
+ID or the function call ID. To prevent forks in the agent host, continue with a named `conversation` instead of
+`previous_response_id`.
+
 ## Invocations agent requests and wire compatibility
 
 By default, `POST /invocations` accepts `{"messages": "Hi", "stream": false}`. `messages` is a string, a serialized
-MAF `Message` or `Content` object, or a non-empty list of them. Other keys are not used as run options; the
+MAF `Message` or `Content` object, or a non-empty list of them. To answer approval requests, send `responses`
+instead of `messages`; see [Pauses](#pauses-approvals-oauth-consent-and-tools-that-the-caller-runs). Other keys are
+not used as run options; the
 `extra_fields` policy reports them (`"warn"` default, `"ignore"` or `"error"`). Invocations does not support
 background execution, so `background: true` is rejected. A `RawAgent` must not set `background=True` in
 `default_options`; `background=False` remains valid.
@@ -1052,21 +1301,89 @@ background execution, so `background: true` is rejected. A `RawAgent` must not s
 Applications can supply a sync or async `parse_input(request)` that returns
 `ParsedHostedAgentRequest(messages, options, stream)`, the same type used by the Responses host, to accept their own
 JSON shape and explicit run options. A **copy** of the options is used for this turn without changing the agent's
-`default_options`. The parser owns the options it returns: the host checks only that they are a string-keyed
-mapping and forwards them without inspecting keys or `extra_body` contents. Agents that cannot accept runtime
+`default_options`. The parser owns the options it returns: the host checks that they are a string-keyed
+mapping and rejects `background=True`, as `ResponsesHostServer` does for a request that is not a background
+request. The host cannot poll a provider-background job, so such a request fails with HTTP 500
+`request_preparation_failed` before the agent runs. The host forwards every other option without inspecting keys
+or `extra_body` contents. Agents that cannot accept runtime
 options fail when run; streaming failures are reported in an SSE `error` event. Raise `InvalidHostedRequest` to
 report a client input error; other parser exceptions are internal failures.
+
+### Pauses: approvals, OAuth consent and tools that the caller runs
+
+The agent can pause a turn to ask the caller for something. A pause is HTTP 200 and carries `request_info`
+frames, the frame that `InvocationsWorkflowHostServer` uses, without `source_executor_id`:
+
+- Non-streaming: `{"response": "<text so far>", "requests": [<frame>, ...]}`. `requests` is present only
+  when the agent paused, so a turn without a pause keeps the body `{"response": "..."}`.
+- Streaming: text deltas stay live. One `event: request_info` for each frame follows after the session is saved,
+  directly before `done`. If the session cannot be saved, the host sends an `error` event and no frame.
+
+| The agent asks for | Frame | What the caller does |
+| --- | --- | --- |
+| Approval of a tool call | `{"type": "request_info", "request_id": "apr_...", "data": {"type": "function_approval_request", "id": "apr_...", "function_call": {...}}}` | Shows `data.function_call` to the user and replies with the decision. |
+| OAuth consent | `{"type": "request_info", "data": {"type": "oauth_consent_request", "consent_link": "https://..."}}`. There is no `request_id`, because consent takes no reply. | Sends the user to `consent_link`. After consent, sends the next turn as a new message. |
+| A tool that the caller runs | `{"type": "request_info", "request_id": "<call ID>", "data": {"type": "function_call", "call_id": "<call ID>", "name": "...", "arguments": "..."}}` | Runs the tool and returns the result through `parse_input`. |
+
+The default body for approval decisions is `responses`, keyed by `request_id`. It cannot be combined with
+`messages`:
+
+```json
+{"responses": {"apr_59e4b16ef564fee4f18cf128af0e2860": {"approved": true}}, "stream": false}
+```
+
+A custom `parse_input` returns each decision as `function_approval_response` content in `messages`, with `id`
+set to the `request_id`. When the caller sends the frame's `data` back, this is
+`Content.from_dict(data).to_function_approval_response(approved)`. The host reads only the `id` and the
+decision from that content. It takes the function call from the session, so a caller cannot change the call
+that it approves.
+
+The host checks a reply before the agent runs, and a reply that it rejects changes nothing (HTTP 409
+`invalid_agent_turn`, see [Request failures](#request-failures)):
+
+- A `request_id` is opaque and names one issued request. The ID of an earlier request cannot approve a later
+  one, also when the model reuses its call ID.
+- Answer the complete batch that was issued: one decision for each pending approval, without duplicates or
+  unknown IDs. A batch may mix approvals and rejections.
+- Do not combine decisions with new input. The result of a tool that the caller runs is not new input: when
+  one batch asks for an approval and for such a tool, send the decision and the result together.
+- A tool result cannot answer a call that waits for approval: the caller sends the decision, and the host runs
+  the tool.
+
+A turn that leaves issued approvals pending, for example a reply to only a part of a batch, sends their frames
+again with the same request IDs.
+
+A tool that the caller runs needs `parse_input`, as on `ResponsesHostServer`: the default body cannot carry a
+tool result. Without a parser, a turn in which the agent asks the caller to run a tool fails with HTTP 500
+`invalid_agent_output` and a message that names `parse_input`. A consent link must be on the host's
+[allowlist](#oauth-consent-origin-allowlist); another link fails the turn with the same code. A consent error
+that the Foundry gateway reports when the host opens a factory's agent, or when the agent runs, becomes consent
+frames too.
+
+Known limits. The Invocations protocol has no route that returns a stored result, so a caller that loses a
+pause response sees the pending approval requests again only with its next turn, and the request of a tool that
+the caller runs is not sent again. The session is saved also when a run fails, so "changes nothing" holds for a
+turn that the host rejects before the run. A turn whose requests the host cannot send (HTTP 500
+`invalid_agent_output`) is not recorded in the session either, so the session does not wait for an answer that
+no caller can give; tools that already ran in that turn are not undone. The host writes no
+[decision records](#function-approvals), and an approved call can run more than once under the conditions
+described there.
+
+### Output and errors
 
 Non-streaming success is JSON `{"response": "..."}`. Streaming success is real SSE
 `event: delta` with `{"text": "..."}`, followed by `event: done` with the platform sandbox `session_id`.
 Text replacement snapshots emit only the suffix not already streamed; identical snapshots emit no extra delta.
 A snapshot that rewrites or removes already-streamed text fails with an SSE `error`, since deltas cannot retract text.
 The `done` event is sent only after the final MAF `ResponseStream` is finalized and the session is persisted.
-Client validation errors return JSON HTTP 400 before streaming where possible. Provider errors are logged and
-sanitized as JSON HTTP 500 or an SSE `error`; a cross-process ETag conflict is JSON HTTP 409 or an SSE `error`
-with `code: "session_conflict"` and `status: 409`. A stream may emit deltas before an error. The host serializes
-same-session requests in one process, but a CAS conflict can still follow external tool effects in separate
-processes; it does not guarantee exactly-once execution. See the
+Every failure carries one error object, `{"message", "code", "status"}`: in a JSON body as `{"error": {...}}`, or
+as the data of an SSE `error` event once the stream started. Client validation errors are HTTP 400
+`invalid_request`. Provider errors are logged and replaced by fixed text with HTTP 500 `invocation_failed`; a
+cross-process ETag conflict is HTTP 409 `session_conflict`. [Request failures](#request-failures) lists every
+class. A stream may emit deltas before an error. The host runs one turn at a time for a session in one
+process and rejects a second request with HTTP 400 `conversation_locked`; see
+[One turn at a time](#one-turn-at-a-time). A CAS conflict can still follow external tool effects in separate
+processes; the host does not guarantee exactly-once execution. See the
 [Invocations agent/parser example](../../samples/04-hosting/foundry-hosted-agents/invocations/basic/).
 
 ## Native Invocations workflows
@@ -1099,7 +1416,9 @@ with stable name, executor IDs and graph identity. Build fresh executors, agents
 clients, providers and tools for each request; allocation must not execute tools or
 workflow side effects. Both hosted and local workflows require a factory; built instances
 are rejected at construction. Factory-owned agents are entered and
-closed per turn; applications must explicitly own external credentials/providers
+closed per turn. The host enters them after it has validated the turn and directly
+before it claims the workflow, so an agent that fails to open returns HTTP 500 for
+that request only and does not block the sandbox. Applications must explicitly own external credentials/providers
 through their resource-managing agent subclasses. Do not configure another
 checkpoint store on `WorkflowBuilder` or share mutable graphs between requests.
 
@@ -1113,6 +1432,16 @@ in that fresh agent's defaults. Unsafe/custom agents, mismatched overrides and
 unexpected downstream continuation are rejected before successful output or
 commit. The host never forwards duplicate `options=` through client kwargs, and
 caller JSON cannot assert factory ownership.
+
+The Responses protocol defines continuation: a request names a `previous_response_id`
+or a `conversation`, and `store=false` asks for a turn without stored state.
+`ResponsesWorkflowHostServer` therefore keeps one workflow lineage for each response
+chain or conversation, and honors `store=false`. The Invocations protocol defines no
+continuation: the host receives a sandbox session ID and nothing else. This host
+therefore keeps exactly one lineage for each trusted user and sandbox session, and it
+stores every turn. An application that needs several independent workflow instances
+for one user uses one sandbox session for each, or keeps them apart in its own
+workflow state. A turn without stored state is not available on this host.
 
 The workflow uses one fixed Invocations lineage inside the trusted user and
 platform sandbox scope. Later turns restore the **exact** committed checkpoint,
@@ -1132,6 +1461,8 @@ declares. Tools read the trusted user and call IDs from
 Non-streaming responses are JSON `{"output": [...]}` containing typed `output` and
 `request_info` event objects. JSON primitives, dataclasses, Pydantic models and
 framework `Message`, `Content` and response values retain their supported encoding.
+`date` and `datetime` values are written as ISO 8601 text, the same text that
+`ResponsesWorkflowHostServer` writes.
 All nested mappings, including mappings returned by model/dataclass/framework
 serializers, require string keys before JSON conversion so key coercion cannot
 silently collide. Private provider continuation tokens are omitted;
@@ -1139,10 +1470,12 @@ unsupported/nonfinite/circular values fail explicitly. Streaming emits framed
 `output`/`request_info` SSE,
 then `done` with the **sandbox** `session_id`. Live output is provisional until
 `done`; pending authority and following frames are buffered until the exact cursor
-is conditionally committed. Snapshot retention is bounded by both event count and
-encoded bytes; exceeding either limit fails the turn without `done`. A conflict,
+is conditionally committed. The stored copy of a turn's output is limited by
+`max_stored_output_bytes`; see [Workflow checkpoints](#workflow-checkpoints) for what
+it counts and what happens past it. A conflict,
 encoding failure, execution failure or
-interruption cannot emit successful completion. Failed claimed turns are blocked
+interruption cannot emit successful completion; [Request failures](#request-failures)
+lists the status and code of each. Failed claimed turns are blocked
 to avoid replaying uncertain effects; start a new sandbox instead of blindly
 retrying non-idempotent work. Checkpoints do not provide exactly-once tool effects.
 If a connection drops after commit, retrying the same trusted user/sandbox/call ID
@@ -1152,18 +1485,17 @@ retrieve that snapshot.
 Local callers also use a request-aware factory, including one-shot non-pausing
 runs. Each request receives a fresh graph; a continuation restores and consumes
 its durable reply from the exact scoped checkpoint.
-After a newer Invocations head is durably committed, the host reclaims completed
-ancestor response records and checkpoints oldest-first, retaining only current,
-pending, active or blocked authority. Cleanup failures are logged and retried by
-a later successful turn without changing the already committed result; default
-store expiry remains a backstop. Custom checkpoint providers own their conditional
-delete and retention behavior.
+The host keeps the records and checkpoints of earlier turns until the store's
+expiry. Set `reclaim_superseded_state=True` to delete them as the workflow
+advances; [Workflow checkpoints](#workflow-checkpoints) lists what each value
+costs. Custom checkpoint providers own their conditional delete and retention
+behavior.
 
 The existing Invocations sandbox-routing and trusted user/call requirements apply,
 including the verified `agent_session_id` query alternative when the platform
 does not configure `FOUNDRY_AGENT_SESSION_ID`. Body/header IDs cannot establish
 sandbox routing or select private checkpoints. The agent path still uses its
-separate `invocation_sessions` store, existing hooks/defaults and JSON/`delta` SSE
+session store, existing hooks/defaults and JSON/`delta` SSE
 contract. Agent-only `extra_fields` and
 `agent_session_store_provider` are rejected for native workflows rather than
 silently reinterpreted.

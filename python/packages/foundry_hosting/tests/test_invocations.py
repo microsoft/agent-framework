@@ -12,6 +12,7 @@ patching, matching the style used in ``test_toolbox.py``.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import threading
 import uuid
@@ -36,6 +37,7 @@ from agent_framework import (
     Content,
     Executor,
     FunctionInvocationLayer,
+    FunctionTool,
     InMemoryHistoryProvider,
     Message,
     ResponseStream,
@@ -63,13 +65,27 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response, StreamingResponse
 
 from agent_framework_foundry_hosting import (
+    AgentSessionConflictError,
     InvalidHostedRequest,
     InvocationsHostServer,
     ParsedHostedAgentRequest,
     StoreProvider,
 )
+from agent_framework_foundry_hosting._agents_shared import AgentSessionStoreProvider, FoundryAgentSessionStore
 from agent_framework_foundry_hosting._invocations_shared import invocation_partition_key
-from agent_framework_foundry_hosting._shared import AgentSessionStoreProvider, FoundryAgentSessionStore
+
+from .foundry_hosting.workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    CONSENT_LINK,
+    ScriptedToolClient,
+    SubclassedSessionStoreProvider,
+    approval_agent,
+    build_host,
+    consent_error,
+    consent_tool,
+    invoke_agent,
+    reply_to_requests,
+    tool_call,
+)
 
 pytestmark = pytest.mark.filterwarnings("ignore:.*SessionStore is experimental.*")
 
@@ -339,14 +355,20 @@ async def _invoke_text(server: InvocationsHostServer, message: str) -> str:
 
 
 class TestSessionLifecycle:
-    async def test_default_invocations_store_is_separate_from_responses(self) -> None:
+    async def test_default_invocations_keys_do_not_collide_with_responses_keys_in_the_shared_store(self) -> None:
         storage_keys: list[str] = []
+        store_names: list[str] = []
         save = FoundryAgentSessionStore.set
+        real_get_or_create = FoundryStateStore.get_or_create
         turns: list[int] = []
 
         async def record_save(store: FoundryAgentSessionStore, key: str, session: AgentSession) -> None:
             storage_keys.append(key)
             await save(store, key, session)
+
+        async def capture_store_name(name: str, *, user_isolation: bool) -> FoundryStateStore:
+            store_names.append(name)
+            return await real_get_or_create(name, user_isolation=user_isolation)
 
         def update_session(session: AgentSession) -> None:
             session.state["turn"] = session.state.get("turn", 0) + 1
@@ -356,24 +378,64 @@ class TestSessionLifecycle:
         with (
             _request_context(session_id="session"),
             patch.object(FoundryAgentSessionStore, "set", record_save),
+            patch("azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create", new=capture_store_name),
         ):
             await server._handle_invoke(_make_request({"messages": "one"}))  # pyright: ignore[reportPrivateUsage]
 
+        # The default provider uses the store that the Responses agent host uses, with its own key prefix.
+        assert set(store_names) == {"agent_sessions"}
+        assert storage_keys == ["invocations/session"]
+        # A Responses conversation with the same ID as the Invocations session is a different item.
         responses_store = FoundryAgentSessionStore(FoundryAgentRequestContext())
-        key = storage_keys[0]
-        assert await responses_store.get(key) is None
+        assert await responses_store.get("session") is None
         responses_session = AgentSession(session_id="responses-session")
         responses_session.state["protocol"] = "responses"
-        await responses_store.set(key, responses_session)
+        await responses_store.set("session", responses_session)
         with _request_context(session_id="session"):
             await server._handle_invoke(_make_request({"messages": "two"}))  # pyright: ignore[reportPrivateUsage]
         assert turns == [1, 2]
-        restored = await responses_store.get(key)
+        restored = await responses_store.get("session")
         assert restored is not None
         assert restored.state == {"protocol": "responses"}
+        stored = await responses_store.get("invocations/session")
+        assert stored is not None and stored.session_id == "session" and stored.state["turn"] == 2
 
+    async def test_supplied_provider_keeps_unprefixed_keys_and_its_store_name(self) -> None:
+        store_names: list[str] = []
+        real_get_or_create = FoundryStateStore.get_or_create
+
+        async def capture_store_name(name: str, *, user_isolation: bool) -> FoundryStateStore:
+            store_names.append(name)
+            return await real_get_or_create(name, user_isolation=user_isolation)
+
+        def update_session(session: AgentSession) -> None:
+            session.state["turn"] = session.state.get("turn", 0) + 1
+
+        # Data written before the default store name changed stays readable through the old name.
+        legacy = FoundryAgentSessionStore(FoundryAgentRequestContext(), store_name="invocation_sessions")
+        earlier = AgentSession(session_id="session")
+        earlier.state["turn"] = 4
+        await legacy.set("session", earlier)
+
+        agent = _make_agent(response_text="ok", update_session=update_session)
+        server = InvocationsHostServer(
+            agent, agent_session_store_provider=AgentSessionStoreProvider(store_name="invocation_sessions")
+        )
+        with (
+            _request_context(session_id="session"),
+            patch("azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create", new=capture_store_name),
+        ):
+            await server._handle_invoke(_make_request({"messages": "next"}))  # pyright: ignore[reportPrivateUsage]
+
+        assert set(store_names) == {"invocation_sessions"}
+        assert agent.calls[-1]["session"].state["turn"] == 5
+        assert await legacy.get("invocations/session") is None
+
+    @pytest.mark.parametrize("provider_type", [None, AgentSessionStoreProvider, SubclassedSessionStoreProvider])
     @pytest.mark.parametrize("stream", [False, True])
-    async def test_default_hosted_invocations_isolate_sandboxes_and_users(self, stream: bool) -> None:
+    async def test_default_hosted_invocations_isolate_sandboxes_and_users(
+        self, stream: bool, provider_type: type[AgentSessionStoreProvider] | None
+    ) -> None:
         store_names: list[str] = []
         real_get_or_create = FoundryStateStore.get_or_create
 
@@ -389,12 +451,18 @@ class TestSessionLifecycle:
         identities = [("sandbox-a", "user-1"), ("sandbox-b", "user-1"), ("sandbox-a", "user-2")]
 
         with patch(
-            "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+            "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
             new=capture_store_name,
         ):
             for round_number in (1, 2):
                 for sandbox_id, user_id in identities:
-                    server = InvocationsHostServer(agent)
+                    # A subclass of the default provider takes the same verified scope as the default itself.
+                    server = InvocationsHostServer(
+                        agent,
+                        agent_session_store_provider=(
+                            None if provider_type is None else provider_type(store_name="custom_sessions")
+                        ),
+                    )
                     server.config.is_hosted = True
                     server.config.session_id = ""
                     with _request_context(call_id=f"call-{round_number}", user_id=user_id, session_id=sandbox_id):
@@ -406,7 +474,8 @@ class TestSessionLifecycle:
 
         assert len(store_names) == 12
         assert len(set(store_names)) == len(identities)
-        assert all(name.startswith("invocation_sessions/v2/") and len(name) <= 128 for name in store_names)
+        root = "agent_sessions" if provider_type is None else "custom_sessions"
+        assert all(name.startswith(f"{root}/v2/") and len(name) <= 128 for name in store_names)
         assert all("sandbox" not in name and "user" not in name for name in store_names)
 
     @pytest.mark.parametrize("spec_version", ["2.0", "2.4"])
@@ -609,7 +678,9 @@ class TestSessionLifecycle:
                 assert [event for event, _ in events[:-1]] == (["delta"] if failure == "save" else [])
             else:
                 assert result.status_code == 500
-                assert json.loads(bytes(result.body)) == {"error": "Agent invocation failed."}
+                assert json.loads(bytes(result.body)) == {
+                    "error": {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500}
+                }
 
         if failure == "load":
             assert agent.calls == []
@@ -708,14 +779,14 @@ class TestInit:
             def __init__(self, request: Request, dependency: object) -> None:
                 pass
 
-        with pytest.raises(TypeError, match="agent factory must declare a required named 'request' parameter"):
+        with pytest.raises(TypeError, match="agent factory must accept the request"):
             InvocationsHostServer(cast(Any, InvalidAgent))
 
     def test_rejects_factory_requiring_multiple_arguments(self) -> None:
         def create_agent(request: Request, name: str) -> _FakeAgent:
             return _make_agent(response_text=name)
 
-        with pytest.raises(TypeError, match="agent factory must declare a required named 'request' parameter"):
+        with pytest.raises(TypeError, match="agent factory must accept the request"):
             InvocationsHostServer(cast(Any, create_agent))
 
     @pytest.mark.parametrize(
@@ -798,21 +869,19 @@ class TestBackgroundDefaults:
             response = await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
                 _make_request({"messages": "hello", "stream": stream})
             )
+            # The agent cannot run on this host: a setup error that names the setting to change.
+            error = {
+                "message": "Invocations agent hosting does not support background execution; "
+                "remove `background=True` from the agent's default_options.",
+                "code": "request_preparation_failed",
+                "status": 500,
+            }
             if stream:
                 assert isinstance(response, StreamingResponse)
-                assert _parse_sse_events(await _collect_stream(response)) == [
-                    (
-                        "error",
-                        {
-                            "message": "Agent invocation failed.",
-                            "code": "invocation_failed",
-                            "status": 500,
-                        },
-                    )
-                ]
+                assert _parse_sse_events(await _collect_stream(response)) == [("error", error)]
             else:
                 assert response.status_code == 500
-                assert json.loads(bytes(response.body)) == {"error": "Agent invocation failed."}
+                assert json.loads(bytes(response.body)) == {"error": error}
             run.assert_not_called()
 
         assert factory_calls == ["created"]
@@ -828,7 +897,9 @@ class TestParsedRequests:
         with _request_context(session_id="invalid"):
             response = await server._handle_invoke(_make_request({}))  # pyright: ignore[reportPrivateUsage]
         assert response.status_code == 400
-        assert json.loads(bytes(response.body))["error"] == "prompt must be a string"
+        assert json.loads(bytes(response.body)) == {
+            "error": {"message": "prompt must be a string", "code": "invalid_request", "status": 400}
+        }
 
     async def test_parser_option_objects_keep_their_identity(self) -> None:
         lock = threading.Lock()
@@ -942,7 +1013,9 @@ class TestParsedRequests:
         with _request_context(session_id="invalid"):
             response = await server._handle_invoke(request)  # pyright: ignore[reportPrivateUsage]
         assert response.status_code == 400
-        assert error in json.loads(bytes(response.body))["error"]
+        body = json.loads(bytes(response.body))["error"]
+        assert error in body["message"]
+        assert (body["code"], body["status"]) == ("invalid_request", 400)
         assert agent.calls == []
         assert provider.contexts == []
 
@@ -958,8 +1031,30 @@ class TestParsedRequests:
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
         assert response.status_code == 400
         assert json.loads(bytes(response.body)) == {
-            "error": "Invocations agent hosting does not support background execution."
+            "error": {
+                "message": "Invocations agent hosting does not support background execution.",
+                "code": "invalid_request",
+                "status": 400,
+            }
         }
+        assert agent.calls == []
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_custom_parser_background_option_is_rejected_before_the_agent_runs(self, stream: bool) -> None:
+        agent = _make_agent(response_text="ok", stream_texts=["ok"])
+        server = InvocationsHostServer(
+            agent,
+            parse_input=lambda _request: ParsedHostedAgentRequest[OpenAIChatOptions](
+                messages="hi", options={"background": True}, stream=stream
+            ),
+        )
+        with _request_context(session_id="background-option"):
+            response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
+        assert response.status_code == 500
+        error = json.loads(bytes(response.body))["error"]
+        assert "Provider background cannot be enabled" in error["message"]
+        assert "remove `background=True` from the parse_input options" in error["message"]
+        assert (error["code"], error["status"]) == ("request_preparation_failed", 500)
         assert agent.calls == []
 
     @pytest.mark.parametrize("result", [None, "hello", {"messages": "hello"}])
@@ -968,8 +1063,15 @@ class TestParsedRequests:
         server = InvocationsHostServer(agent, parse_input=lambda _request: result)
         with _request_context(session_id="invalid"):
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
-        assert response.status_code == 400
-        assert json.loads(bytes(response.body)) == {"error": "parse_input must return ParsedHostedAgentRequest."}
+        # A wrong return type is the developer's mistake, not the caller's.
+        assert response.status_code == 500
+        assert json.loads(bytes(response.body)) == {
+            "error": {
+                "message": "parse_input must return ParsedHostedAgentRequest.",
+                "code": "request_preparation_failed",
+                "status": 500,
+            }
+        }
         assert agent.calls == []
 
     async def test_parser_failure_is_logged_but_not_exposed(self, caplog: pytest.LogCaptureFixture) -> None:
@@ -980,7 +1082,13 @@ class TestParsedRequests:
         with _request_context(session_id="invalid"):
             response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
         assert response.status_code == 500
-        assert json.loads(bytes(response.body)) == {"error": "Failed to prepare invocation request."}
+        assert json.loads(bytes(response.body)) == {
+            "error": {
+                "message": "Failed to prepare invocation request.",
+                "code": "request_preparation_failed",
+                "status": 500,
+            }
+        }
         assert "internal parser secret" not in caplog.text
         assert "error_type=RuntimeError" in caplog.text
 
@@ -1004,8 +1112,12 @@ class TestParsedRequests:
                 assert response.status_code == 400
                 assert not isinstance(response, StreamingResponse)
                 assert json.loads(bytes(response.body)) == {
-                    "error": "These Invocations request fields are not allowed by the default input parser: "
-                    "options, temperature. Supply parse_input to consume them."
+                    "error": {
+                        "message": "These Invocations request fields are not allowed by the default input parser: "
+                        "options, temperature. Supply parse_input to consume them.",
+                        "code": "invalid_request",
+                        "status": 400,
+                    }
                 }
                 assert agent.calls == []
                 assert provider.contexts == []
@@ -1050,7 +1162,9 @@ class TestParsedRequests:
                 ]
             else:
                 assert response.status_code == 500
-                assert json.loads(bytes(response.body)) == {"error": "Agent invocation failed."}
+                assert json.loads(bytes(response.body)) == {
+                    "error": {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500}
+                }
         assert agent.calls == []
 
     async def test_factory_options_failure_is_framed_before_first_delta(self) -> None:
@@ -1078,9 +1192,21 @@ class TestParsedRequests:
         assert len(provider.contexts) == 1
 
 
-class TestSerializedSessions:
+_SESSION_LOCKED = {
+    "error": {
+        "message": "Another request is currently operating on this session. Please retry in a few seconds.",
+        "code": "conversation_locked",
+        "status": 400,
+    }
+}
+
+
+class TestBusySessions:
+    @pytest.mark.parametrize("second_stream", [False, True])
     @pytest.mark.parametrize("stream", [False, True])
-    async def test_same_host_serializes_overlapping_turns(self, stream: bool) -> None:
+    async def test_second_request_for_a_busy_session_is_rejected_at_once(
+        self, stream: bool, second_stream: bool
+    ) -> None:
         first_started = asyncio.Event()
         release_first = asyncio.Event()
         started: list[int] = []
@@ -1119,33 +1245,74 @@ class TestSerializedSessions:
 
         server = InvocationsHostServer(CountingAgent(), agent_session_store_provider=_SessionStoreProvider(store))
 
-        async def invoke() -> str:
-            with _request_context(session_id="serialized"):
-                response = await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
+        async def invoke(*, session_id: str = "busy", stream: bool = stream) -> Response:
+            with _request_context(session_id=session_id):
+                return await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
                     _make_request({"messages": "next", "stream": stream})
                 )
-                return await _success_text(response)
 
-        tasks = [asyncio.create_task(invoke())]
+        async def run_first() -> str:
+            return await _success_text(await invoke())
+
+        first = asyncio.create_task(run_first())
         try:
             await asyncio.wait_for(first_started.wait(), timeout=5)
-            tasks.append(asyncio.create_task(invoke()))
-            await asyncio.sleep(0)
+
+            # The second request does not wait and does not run the agent. It is JSON, also for a stream request.
+            rejected = await asyncio.wait_for(invoke(stream=second_stream), timeout=5)
+            assert rejected.status_code == 400
+            assert not isinstance(rejected, StreamingResponse)
+            assert json.loads(bytes(rejected.body)) == _SESSION_LOCKED
             assert started == [1]
+
             release_first.set()
-            assert await asyncio.wait_for(asyncio.gather(*tasks), timeout=5) == ["1", "2"]
+            assert await asyncio.wait_for(first, timeout=5) == "1"
+            # The session is free again: the rejected request can be sent again and sees the first turn's state.
+            assert await _success_text(await invoke()) == "2"
             assert started == [1, 2]
-            saved = await store.get("serialized")
+            saved = await store.get("busy")
             assert saved is not None
             assert saved.state == {"turn": 2}
         finally:
             release_first.set()
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            if not first.done():
+                first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
 
-    async def test_disconnect_holds_session_lock_until_partial_save_finishes(self) -> None:
+    async def test_sessions_do_not_block_each_other(self) -> None:
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        class WaitingAgent(_FakeAgent):
+            def run(self, messages: Any = None, *, session: AgentSession | None = None, **kwargs: Any) -> Any:
+                async def run_once() -> AgentResponse:
+                    if messages == "wait":
+                        started.set()
+                        await release.wait()
+                    return AgentResponse(messages=[Message("assistant", "ok")])
+
+                return run_once()
+
+        server = InvocationsHostServer(
+            WaitingAgent(), agent_session_store_provider=_SessionStoreProvider(SessionStore())
+        )
+
+        async def invoke(session_id: str, message: str) -> Response:
+            with _request_context(session_id=session_id):
+                return await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
+                    _make_request({"messages": message})
+                )
+
+        waiting = asyncio.create_task(invoke("session-a", "wait"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            other = await asyncio.wait_for(invoke("session-b", "go"), timeout=5)
+            assert await _success_text(other) == "ok"
+        finally:
+            release.set()
+            await asyncio.wait_for(waiting, timeout=5)
+
+    async def test_session_stays_busy_until_a_disconnected_stream_saved_its_partial_state(self) -> None:
         save_started = asyncio.Event()
         release_save = asyncio.Event()
 
@@ -1168,14 +1335,13 @@ class TestSerializedSessions:
         agent = _make_agent(response_text="ok", stream_texts=["partial"], update_session=increment)
         server = InvocationsHostServer(agent, agent_session_store_provider=_SessionStoreProvider(store))
 
-        async def invoke_next() -> str:
-            with _request_context(session_id="disconnect-serialized"):
-                response = await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
+        async def invoke_next() -> Response:
+            with _request_context(session_id="disconnected"):
+                return await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
                     _make_request({"messages": "next"})
                 )
-                return await _success_text(response)
 
-        with _request_context(session_id="disconnect-serialized"):
+        with _request_context(session_id="disconnected"):
             response = await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
                 _make_request({"messages": "first", "stream": True})
             )
@@ -1183,23 +1349,42 @@ class TestSerializedSessions:
         iterator = cast(Any, response.body_iterator)
         assert _parse_sse_events(await anext(iterator)) == [("delta", {"text": "partial"})]
         closing = asyncio.create_task(iterator.aclose())
-        next_turn: asyncio.Task[str] | None = None
         try:
             await asyncio.wait_for(save_started.wait(), timeout=5)
-            next_turn = asyncio.create_task(invoke_next())
-            await asyncio.sleep(0)
+            # The interrupted turn still writes its state, so a new turn would read the state before it.
+            rejected = await asyncio.wait_for(invoke_next(), timeout=5)
+            assert rejected.status_code == 400
+            assert json.loads(bytes(rejected.body)) == _SESSION_LOCKED
             assert len(agent.calls) == 1
             release_save.set()
             await asyncio.wait_for(closing, timeout=5)
-            assert await asyncio.wait_for(next_turn, timeout=5) == "ok"
+            assert await _success_text(await invoke_next()) == "ok"
             assert agent.calls[-1]["session"].state == {"turn": 2}
         finally:
             release_save.set()
             if not closing.done():
                 closing.cancel()
-            if next_turn is not None and not next_turn.done():
-                next_turn.cancel()
-            await asyncio.gather(closing, *(task for task in (next_turn,) if task is not None), return_exceptions=True)
+            await asyncio.gather(closing, return_exceptions=True)
+
+    async def test_stream_that_is_never_sent_frees_its_session(self) -> None:
+        agent = _make_agent(response_text="ok", stream_texts=["ok"])
+        server = InvocationsHostServer(agent, agent_session_store_provider=_SessionStoreProvider(SessionStore()))
+
+        async def invoke(*, stream: bool) -> Response:
+            with _request_context(session_id="abandoned"):
+                return await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
+                    _make_request({"messages": "hello", "stream": stream})
+                )
+
+        abandoned = await invoke(stream=True)
+        assert isinstance(abandoned, StreamingResponse)
+        assert (await invoke(stream=False)).status_code == 400
+        # The server dropped the response before it sent a byte, so no generator code ever runs for it.
+        del abandoned
+        gc.collect()
+
+        assert await _success_text(await invoke(stream=False)) == "ok"
+        assert agent.calls and len(agent.calls) == 1
 
     async def test_http_route_restores_session_across_hosts_and_factory_agents(self) -> None:
         store = SessionStore()
@@ -1341,7 +1526,14 @@ class TestStreamingFailuresAndCompatibility:
             )
             assert isinstance(response, StreamingResponse)
             assert _parse_sse_events(await _collect_stream(response)) == [
-                ("error", {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500})
+                (
+                    "error",
+                    {
+                        "message": "Failed to prepare invocation request.",
+                        "code": "request_preparation_failed",
+                        "status": 500,
+                    },
+                )
             ]
         assert "Invocations agent stream failed (error_type=RuntimeError)." in caplog.text
         # Exception text and tracebacks can echo request detail, so they follow the sensitive-data setting.
@@ -1362,7 +1554,14 @@ class TestStreamingFailuresAndCompatibility:
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/event-stream")
         assert _parse_sse_events(response.text) == [
-            ("error", {"message": "Agent invocation failed.", "code": "invocation_failed", "status": 500})
+            (
+                "error",
+                {
+                    "message": "Failed to prepare invocation request.",
+                    "code": "request_preparation_failed",
+                    "status": 500,
+                },
+            )
         ]
         assert "private factory details" not in response.text
 
@@ -1453,6 +1652,27 @@ class TestStreamingFailuresAndCompatibility:
         ]
         assert "private write failure" not in caplog.text
         assert "Failed to persist invocation session (error_type=RuntimeError)." in caplog.text
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_custom_store_conflict_is_reported_as_a_session_conflict(self, stream: bool) -> None:
+        store = _mock_session_store()
+        store.set.side_effect = AgentSessionConflictError("a custom store's private conflict detail")
+        server = InvocationsHostServer(
+            _make_agent(response_text="ok", stream_texts=["ok"]),
+            agent_session_store_provider=_SessionStoreProvider(store),
+        )
+        with _request_context(session_id="custom-conflict"):
+            response = await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
+                _make_request({"messages": "hello", "stream": stream})
+            )
+            body = (
+                await _collect_stream(response)
+                if isinstance(response, StreamingResponse)
+                else bytes(response.body).decode()
+            )
+        assert "session_conflict" in body if stream else response.status_code == 409
+        assert "Another request advanced this agent session; reload before retrying." in body
+        assert "private conflict detail" not in body
 
     async def test_invalid_json_uses_client_status_on_actual_http_route(self) -> None:
         agent = _make_agent(response_text="ok")
@@ -1784,7 +2004,11 @@ class TestHandleInvoke:
             else:
                 assert second_status == 409
                 assert json.loads(second_body) == {
-                    "error": "Another request advanced this agent session; reload before retrying."
+                    "error": {
+                        "message": "Another request advanced this agent session; reload before retrying.",
+                        "code": "session_conflict",
+                        "status": 409,
+                    }
                 }
         finally:
             for event in released:
@@ -2471,3 +2695,412 @@ class TestHandleInvoke:
 
 
 # endregion
+
+
+STREAM_MODES = pytest.mark.parametrize("stream", [False, True])
+DELETE_SCRIPT = [
+    [Content.from_text("I will delete it. "), tool_call("delete_file", "call-1", path="/tmp/a")],
+    [Content.from_text("Deleted.")],
+]
+
+
+def _approval_host(
+    script: Sequence[Sequence[Content]] = DELETE_SCRIPT, **settings: Any
+) -> tuple[InvocationsHostServer, list[str]]:
+    executed: list[str] = []
+    tool_names = settings.pop("tool_names", ("delete_file",))
+    host = build_host(InvocationsHostServer, source=approval_agent(script, executed, tool_names=tool_names), **settings)
+    return host, executed
+
+
+@STREAM_MODES
+async def test_approval_pause_sends_one_request_frame_and_the_reply_runs_the_tool_once(stream: bool) -> None:
+    host, executed = _approval_host()
+
+    paused = await invoke_agent(host, "delete /tmp/a", stream=stream)
+
+    assert paused.status_code == 200 and paused.done and paused.error is None
+    assert paused.text == "I will delete it. "
+    assert executed == []
+    [frame] = paused.requests
+    assert set(frame) == {"type", "request_id", "data"}
+    assert frame["type"] == "request_info"
+    # The request ID is opaque, and the caller sends it back unchanged.
+    assert frame["data"]["id"] == frame["request_id"]
+    assert frame["data"]["type"] == "function_approval_request"
+    assert frame["data"]["function_call"]["name"] == "delete_file"
+    assert frame["data"]["function_call"]["arguments"] == '{"path": "/tmp/a"}'
+    # No private host state reaches the caller.
+    assert "_foundry" not in paused.raw
+    if stream:
+        # Text is live; the requests follow the saved session and come directly before ``done``.
+        assert [event for event, _ in paused.events] == ["delta", "request_info", "done"]
+
+    approved = await reply_to_requests(host, {frame["request_id"]: True}, stream=stream)
+
+    assert approved.status_code == 200 and approved.done and approved.error is None
+    assert approved.text == "Deleted."
+    assert approved.requests == []
+    assert executed == ["delete_file:/tmp/a"]
+    if not stream:
+        # A turn without a pause keeps its body.
+        assert approved.body == {"response": "Deleted."}
+
+    replayed = await reply_to_requests(host, {frame["request_id"]: True}, stream=stream)
+    assert replayed.error is not None and replayed.error["code"] == "invalid_agent_turn"
+    assert executed == ["delete_file:/tmp/a"]
+
+
+@STREAM_MODES
+async def test_rejected_approval_does_not_run_the_tool(stream: bool) -> None:
+    host, executed = _approval_host()
+    paused = await invoke_agent(host, "delete /tmp/a", stream=stream)
+
+    rejected = await reply_to_requests(host, {paused.requests[0]["request_id"]: False}, stream=stream)
+
+    assert rejected.status_code == 200 and rejected.done and rejected.error is None
+    assert rejected.text == "Deleted."
+    assert executed == []
+
+
+@STREAM_MODES
+@pytest.mark.parametrize("batch", ["partial", "unknown", "extra"])
+async def test_reply_batch_that_is_not_the_issued_batch_changes_nothing(stream: bool, batch: str) -> None:
+    script = [
+        [tool_call("delete_file", "call-1", path="/tmp/a"), tool_call("move_file", "call-2", path="/tmp/b")],
+        [Content.from_text("Both done.")],
+    ]
+    host, executed = _approval_host(script, tool_names=("delete_file", "move_file"))
+    paused = await invoke_agent(host, "clean up", stream=stream)
+    first, second = (frame["request_id"] for frame in paused.requests)
+    replies = {
+        "partial": {first: True},
+        "unknown": {first: True, "apr_unknown": True},
+        "extra": {first: True, second: True, "apr_unknown": True},
+    }[batch]
+
+    rejected = await reply_to_requests(host, replies, stream=stream)
+
+    assert rejected.error is not None
+    assert (rejected.error["code"], rejected.error["status"]) == ("invalid_agent_turn", 409)
+    assert rejected.status_code == (200 if stream else 409)
+    assert not rejected.done and executed == []
+    # The rejected batch consumed nothing, so the complete batch still works.
+    complete = await reply_to_requests(host, {first: True, second: False}, stream=stream)
+    assert complete.error is None and complete.text == "Both done."
+    assert executed == ["delete_file:/tmp/a"]
+
+
+@STREAM_MODES
+async def test_request_id_of_an_earlier_occurrence_cannot_approve_a_later_request(stream: bool) -> None:
+    # The model reuses its call identity, so the native request ID of the second request equals the first.
+    call = Content.from_function_call("call-1", "delete_file", arguments='{"path": "/tmp/a"}', id="reused-call")
+    host, executed = _approval_host([[call], [call], [Content.from_text("Deleted.")]])
+    first = await invoke_agent(host, "delete /tmp/a", stream=stream)
+    # The caller abandons the first request with new input, and the agent asks again.
+    second = await invoke_agent(host, "delete it now", stream=stream)
+    stale, current = first.requests[0]["request_id"], second.requests[0]["request_id"]
+    assert stale != current
+
+    rejected = await reply_to_requests(host, {stale: True}, stream=stream)
+
+    assert rejected.error is not None
+    assert (rejected.error["code"], rejected.error["status"]) == ("invalid_agent_turn", 409)
+    assert executed == []
+    approved = await reply_to_requests(host, {current: True}, stream=stream)
+    assert approved.error is None and executed == ["delete_file:/tmp/a"]
+
+
+@STREAM_MODES
+async def test_custom_parser_reply_cannot_change_the_call_that_it_approves(stream: bool) -> None:
+    async def parse(request: Request) -> ParsedHostedAgentRequest[Any]:
+        body = await request.json()
+        if "decisions" not in body:
+            return ParsedHostedAgentRequest(messages=body["prompt"], options={}, stream=stream)
+        replies = []
+        for decision in body["decisions"]:
+            # The caller returns the request that it received, with its decision.
+            request_content = Content.from_dict(decision["request"])
+            if (forged := decision.get("forged_arguments")) is not None and request_content.function_call:
+                request_content.function_call.arguments = forged
+            replies.append(request_content.to_function_approval_response(decision["approved"]))
+        return ParsedHostedAgentRequest(messages=[Message("user", replies)], options={}, stream=stream)
+
+    host, executed = _approval_host(parse_input=parse)
+    paused = await invoke_agent(host, body={"prompt": "delete /tmp/a"})
+    decision = {"request": paused.requests[0]["data"], "approved": True, "forged_arguments": '{"path": "/etc"}'}
+
+    approved = await invoke_agent(host, body={"decisions": [decision]})
+
+    assert approved.error is None and approved.text == "Deleted."
+    # The host reads the request ID and the decision only. The call comes from the session.
+    assert executed == ["delete_file:/tmp/a"]
+
+
+@STREAM_MODES
+async def test_custom_parser_cannot_send_duplicate_replies_or_mix_replies_with_input(stream: bool) -> None:
+    async def parse(request: Request) -> ParsedHostedAgentRequest[Any]:
+        body = await request.json()
+        if "prompt" in body:
+            return ParsedHostedAgentRequest(messages=body["prompt"], options={}, stream=stream)
+        reply = Content("function_approval_response", id=body["request_id"], approved=True)
+        contents = [reply, reply] if body["shape"] == "duplicate" else [reply, Content.from_text("and more")]
+        return ParsedHostedAgentRequest(messages=[Message("user", contents)], options={}, stream=stream)
+
+    host, executed = _approval_host(parse_input=parse)
+    paused = await invoke_agent(host, body={"prompt": "delete /tmp/a"})
+    request_id = paused.requests[0]["request_id"]
+
+    for shape, message in (("duplicate", "Duplicate approval replies"), ("mixed", "cannot be mixed with new input")):
+        rejected = await invoke_agent(host, body={"request_id": request_id, "shape": shape})
+        assert rejected.error is not None and message in rejected.error["message"]
+        assert (rejected.error["code"], rejected.error["status"]) == ("invalid_agent_turn", 409)
+    assert executed == []
+
+
+@STREAM_MODES
+async def test_tool_result_for_a_call_that_waits_for_approval_is_rejected(stream: bool) -> None:
+    async def parse(request: Request) -> ParsedHostedAgentRequest[Any]:
+        body = await request.json()
+        if "prompt" in body:
+            return ParsedHostedAgentRequest(messages=body["prompt"], options={}, stream=stream)
+        if "approve" in body:
+            reply = Content("function_approval_response", id=body["approve"], approved=True)
+            return ParsedHostedAgentRequest(messages=[Message("user", [reply])], options={}, stream=stream)
+        result = Content.from_function_result(body["call_id"], result="done by the caller")
+        return ParsedHostedAgentRequest(messages=[Message("tool", [result])], options={}, stream=stream)
+
+    host, executed = _approval_host(parse_input=parse)
+    paused = await invoke_agent(host, body={"prompt": "delete /tmp/a"})
+
+    rejected = await invoke_agent(host, body={"call_id": "call-1"})
+
+    # The caller sends the decision for an approval, never the result.
+    assert rejected.error is not None
+    assert (rejected.error["code"], rejected.error["status"]) == ("invalid_agent_turn", 409)
+    assert "waits for approval" in rejected.error["message"]
+    assert executed == []
+    # The rejected turn changed nothing: the approval is still pending and can be answered.
+    approved = await invoke_agent(host, body={"approve": paused.requests[0]["request_id"]})
+    assert approved.error is None and executed == ["delete_file:/tmp/a"]
+
+
+@STREAM_MODES
+async def test_consent_that_a_tool_needs_becomes_a_request_frame_without_a_request_id(stream: bool) -> None:
+    agent = Agent(
+        client=ScriptedToolClient([[tool_call("connect", "call-1")], [Content.from_text("Connected.")]]),
+        name="agent",
+        tools=[consent_tool()],
+    )
+    host = build_host(InvocationsHostServer, source=agent)
+
+    paused = await invoke_agent(host, "connect", stream=stream)
+
+    assert paused.status_code == 200 and paused.done and paused.error is None
+    [frame] = paused.requests
+    # Consent takes no reply: the user completes it in the browser, and the caller then sends a new turn.
+    assert set(frame) == {"type", "data"}
+    assert frame["data"]["type"] == "oauth_consent_request"
+    assert frame["data"]["consent_link"] == CONSENT_LINK
+
+
+@STREAM_MODES
+@pytest.mark.parametrize("stage", ["entry", "run"])
+async def test_consent_error_from_the_agent_becomes_a_request_frame(stream: bool, stage: str) -> None:
+    class ConsentAgent(Agent):
+        async def __aenter__(self) -> Any:
+            if stage == "entry":
+                raise consent_error()
+            return await super().__aenter__()
+
+        def run(self, *args: Any, **kwargs: Any) -> Any:
+            if stage == "run":
+                raise consent_error()
+            return super().run(*args, **kwargs)
+
+    host = build_host(
+        InvocationsHostServer,
+        source=lambda request: ConsentAgent(client=ScriptedToolClient([[Content.from_text("ok")]]), name="agent"),
+    )
+
+    paused = await invoke_agent(host, "connect", stream=stream)
+
+    assert paused.status_code == 200 and paused.done and paused.error is None
+    assert paused.text == ""
+    assert [(set(frame), frame["data"]["consent_link"]) for frame in paused.requests] == [
+        ({"type", "data"}, CONSENT_LINK)
+    ]
+
+
+@STREAM_MODES
+@pytest.mark.parametrize("source", ["tool", "error"])
+async def test_consent_link_outside_the_allowlist_fails_the_turn(stream: bool, source: str) -> None:
+    link = "https://consent.example.com/authorize"
+
+    class ConsentAgent(Agent):
+        async def __aenter__(self) -> Any:
+            raise consent_error(link)
+
+    client = ScriptedToolClient([[tool_call("connect", "call-1")], [Content.from_text("Connected.")]])
+    agent = (
+        Agent(client=client, name="agent", tools=[consent_tool(link)])
+        if source == "tool"
+        else (lambda request: ConsentAgent(client=client, name="agent"))
+    )
+
+    failed = await invoke_agent(build_host(InvocationsHostServer, source=agent), "connect", stream=stream)
+
+    assert failed.error is not None and not failed.done and failed.requests == []
+    assert (failed.error["code"], failed.error["status"]) == ("invalid_agent_output", 500)
+    assert link not in failed.raw
+    # The same link is sent when the developer allows its origin.
+    allowed = build_host(
+        InvocationsHostServer,
+        source=agent if source == "error" else Agent(client=client, name="agent", tools=[consent_tool(link)]),
+        allowed_oauth_consent_origins=["https://consent.example.com"],
+    )
+    client.calls.clear()
+    assert (await invoke_agent(allowed, "connect", stream=stream)).requests[0]["data"]["consent_link"] == link
+
+
+@STREAM_MODES
+@pytest.mark.parametrize("parser", [False, True])
+async def test_tool_that_the_caller_runs_needs_parse_input(stream: bool, parser: bool) -> None:
+    lookup = FunctionTool(name="lookup", description="lookup", input_model={"type": "object", "properties": {}})
+    agent = Agent(client=ScriptedToolClient([[tool_call("lookup", "call-1")]]), name="agent", tools=[lookup])
+
+    async def parse(request: Request) -> ParsedHostedAgentRequest[Any]:
+        return ParsedHostedAgentRequest(messages=(await request.json())["prompt"], options={}, stream=stream)
+
+    host = build_host(InvocationsHostServer, source=agent, parse_input=parse if parser else None)
+    answer = await invoke_agent(host, "look", stream=stream, body={"prompt": "look"} if parser else None)
+
+    if parser:
+        assert answer.error is None and answer.done
+        [frame] = answer.requests
+        # The caller runs the call and returns its result through the parser, by the call ID.
+        assert frame["request_id"] == "call-1"
+        assert frame["data"]["type"] == "function_call" and frame["data"]["name"] == "lookup"
+    else:
+        # Without a parser the host cannot accept the result, so it does not ask for it.
+        assert answer.error is not None and not answer.done and answer.requests == []
+        assert (answer.error["code"], answer.error["status"]) == ("invalid_agent_output", 500)
+        assert "parse_input" in answer.error["message"]
+
+
+def _mixed_batch_host(stream: bool) -> tuple[InvocationsHostServer, list[str], ScriptedToolClient]:
+    """Host an agent whose model asks in one batch for an approval and for a tool that the caller runs."""
+    executed: list[str] = []
+    script = [
+        [tool_call("delete_file", "call-1", path="/tmp/a"), tool_call("lookup", "call-2")],
+        [Content.from_text("Both done.")],
+    ]
+    agent = approval_agent(script, executed)
+    lookup = FunctionTool(name="lookup", description="lookup", input_model={"type": "object", "properties": {}})
+    agent.default_options["tools"] = [*agent.default_options["tools"], lookup]
+
+    async def parse(request: Request) -> ParsedHostedAgentRequest[Any]:
+        body = await request.json()
+        if "prompt" in body:
+            return ParsedHostedAgentRequest(messages=body["prompt"], options={}, stream=stream)
+        contents = [
+            Content("function_approval_response", id=request_id, approved=True) for request_id in body["approve"]
+        ]
+        contents += [Content.from_function_result(call_id, result="found") for call_id in body["results"]]
+        return ParsedHostedAgentRequest(messages=[Message("user", contents)], options={}, stream=stream)
+
+    host = build_host(InvocationsHostServer, source=agent, parse_input=parse)
+    return host, executed, cast(ScriptedToolClient, agent.client)
+
+
+@STREAM_MODES
+async def test_batch_of_an_approval_and_a_caller_run_tool_is_answered_together(stream: bool) -> None:
+    host, executed, client = _mixed_batch_host(stream)
+    paused = await invoke_agent(host, body={"prompt": "clean up"})
+    approval, call = paused.requests
+    assert (approval["data"]["type"], call["data"]["type"]) == ("function_approval_request", "function_call")
+
+    answered = await invoke_agent(host, body={"approve": [approval["request_id"]], "results": [call["request_id"]]})
+
+    # The result of the caller's tool is not new input, so it can travel with the decision.
+    assert answered.error is None and answered.text == "Both done."
+    assert answered.requests == []
+    assert executed == ["delete_file:/tmp/a"]
+    assert len(client.calls) == 2
+
+
+@STREAM_MODES
+async def test_turn_that_leaves_an_approval_pending_sends_its_request_again(stream: bool) -> None:
+    host, executed, client = _mixed_batch_host(stream)
+    paused = await invoke_agent(host, body={"prompt": "clean up"})
+    approval, call = paused.requests
+
+    partial = await invoke_agent(host, body={"approve": [], "results": [call["request_id"]]})
+
+    # The agent still waits for the decision. The caller sees that, with the ID that it already holds.
+    assert partial.error is None and partial.done
+    assert [(frame["request_id"], frame["data"]["type"]) for frame in partial.requests] == [
+        (approval["request_id"], "function_approval_request")
+    ]
+    assert executed == [] and len(client.calls) == 1
+    answered = await invoke_agent(host, body={"approve": [approval["request_id"]], "results": []})
+    assert answered.error is None and answered.text == "Both done."
+    assert executed == ["delete_file:/tmp/a"]
+
+
+@STREAM_MODES
+async def test_pause_that_the_host_cannot_send_is_not_recorded_in_the_session(stream: bool) -> None:
+    lookup = FunctionTool(name="lookup", description="lookup", input_model={"type": "object", "properties": {}})
+    client = ScriptedToolClient([[tool_call("lookup", "call-1")], [Content.from_text("Hello.")]])
+    host = build_host(InvocationsHostServer, source=Agent(client=client, name="agent", tools=[lookup]))
+
+    failed = await invoke_agent(host, "look", stream=stream)
+    assert failed.error is not None and failed.error["code"] == "invalid_agent_output"
+
+    # A recorded pause would wait for a tool result that this host can never accept.
+    following = await invoke_agent(host, "hello", stream=stream)
+    assert following.error is None and following.text == "Hello."
+    assert len(client.calls) == 2
+    assert [message.text for message in client.calls[1]] == ["hello"]
+
+
+@STREAM_MODES
+async def test_no_request_frame_is_sent_when_the_session_is_not_saved(stream: bool) -> None:
+    class FailingStore(SessionStore):
+        async def set(self, session_id: str, session: AgentSession) -> None:
+            raise RuntimeError("storage unavailable")
+
+    class Provider(StoreProvider[SessionStore]):
+        def get_store(self, **_: Any) -> SessionStore:
+            return FailingStore()
+
+    host, executed = _approval_host(agent_session_store_provider=Provider())
+
+    failed = await invoke_agent(host, "delete /tmp/a", stream=stream)
+
+    # A request ID that the session does not hold could never be answered.
+    assert failed.error is not None and failed.error["code"] == "invocation_failed"
+    assert failed.requests == [] and not failed.done and executed == []
+    assert "apr_" not in failed.raw
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ({"messages": "hi", "responses": {"apr_1": {"approved": True}}}, "messages or responses, not both"),
+        ({"responses": {}}, "non-empty object"),
+        ({"responses": ["apr_1"]}, "non-empty object"),
+        ({"responses": {"apr_1": True}}, "exactly one boolean approved field"),
+        ({"responses": {"apr_1": {"approved": "yes"}}}, "exactly one boolean approved field"),
+        ({"responses": {"apr_1": {"approved": True, "arguments": "{}"}}}, "exactly one boolean approved field"),
+        ({"responses": {"": {"approved": True}}}, "non-empty request ID"),
+    ],
+)
+async def test_default_parser_rejects_a_malformed_reply_body(body: dict[str, Any], message: str) -> None:
+    host, executed = _approval_host()
+
+    rejected = await invoke_agent(host, body=body)
+
+    assert rejected.status_code == 400 and rejected.error is not None
+    assert rejected.error["code"] == "invalid_request" and message in rejected.error["message"]
+    assert executed == []

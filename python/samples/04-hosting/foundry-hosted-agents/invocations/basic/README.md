@@ -10,7 +10,7 @@ developer default; caller options cannot enable service-managed history.
 
 **Invocations does not store conversation history.** The sample's
 `InMemoryHistoryProvider` keeps model messages in the MAF `AgentSession`, which
-the host saves in its separate `invocation_sessions` store. That store uses
+the host saves in the `agent_sessions` store under an `invocations/` key. That store uses
 files locally and Foundry state storage when hosted. A later turn, even in a
 replacement host process, restores the history from the same trusted user and
 sandbox. Sandbox files remain in the Foundry sandbox; they are not part of
@@ -68,9 +68,19 @@ requests retain the AgentServer SDK's single-user generated-ID fallback. See the
 [state-store guide](../../../../../packages/foundry_hosting/README.md#state-store)
 for scope and retention details.
 
-Malformed requests return JSON client errors. Streaming failures produce
-`event: error` instead of `done`; a competing host's session write is reported
-as a conflict, not silently overwritten. Do not blindly retry calls with
+This agent has no tools. When you add a tool that needs approval, a Foundry
+toolbox tool that needs OAuth consent, or a tool that the caller runs, the
+host reports the agent's pause as `request_info` frames: in `requests` beside
+`response`, or as `event: request_info` before `done`. Extend `parse_input`
+to accept the caller's reply; the
+[package guide](../../../../../packages/foundry_hosting/README.md#pauses-approvals-oauth-consent-and-tools-that-the-caller-runs)
+shows the frames and the reply content.
+
+Every failure carries one error object with `message`, `code` and `status`.
+A JSON failure returns it as `{"error": {...}}`; a streaming failure sends it
+as `event: error` instead of `done`. Malformed requests are HTTP 400
+`invalid_request`; a competing host's session write is reported as HTTP 409
+`session_conflict`, not silently overwritten. Do not blindly retry calls with
 non-idempotent tools. Clients must use JSON responses and framed SSE.
 
 Follow the [parent deployment guide](../../README.md#deploying-the-agent-to-foundry)
@@ -144,8 +154,10 @@ so emitted request IDs refer to durable pending state.
 If the connection drops after commit, retry the request with the same trusted
 user, sandbox and platform call ID to replay the complete stored response
 without executing the ticket workflow again.
-Failures produce `error`, not `done`. Non-streaming pauses expose the same
-`request_info` data in the JSON event list.
+Failures produce `error`, not `done`. The parser raises `InvalidHostedRequest`
+for input that the caller must correct (HTTP 400 `invalid_request`); a turn
+that does not fit the pending reviews is HTTP 409 `invalid_workflow_turn`.
+Non-streaming pauses expose the same `request_info` data in the JSON event list.
 
 ### Checkpoints, fresh factories and pending replies
 
