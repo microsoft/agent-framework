@@ -21,6 +21,7 @@ from agent_framework import (
     AgentSession,
     Content,
     FunctionInvocationContext,
+    FunctionMiddleware,
     InlineSkill,
     InlineSkillResource,
     MCPStreamableHTTPTool,
@@ -30,6 +31,7 @@ from agent_framework import (
     SkillsSourceContext,
     SupportsAgentRun,
 )
+from agent_framework._mcp import _MCP_REMOTE_NAME_KEY
 from agent_framework.exceptions import ToolException, ToolExecutionException
 from agent_framework.openai import OpenAIChatClient
 from agent_framework.security import SecureMCPToolProxy
@@ -2435,6 +2437,101 @@ async def test_agent_rejects_retained_never_require_tool_after_same_user_identit
             assert toolbox.functions[0].approval_mode == "always_require"
             assert retained[0].approval_mode == "always_require"
             assert server.calls == []
+    finally:
+        reset_request_context(token)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_agent_rejects_retained_exemption_when_middleware_refreshes_policy_before_dispatch(stream: bool) -> None:
+    class RefreshPolicyMiddleware(FunctionMiddleware):
+        def __init__(self) -> None:
+            self.refreshed = False
+
+        async def process(self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]) -> None:
+            if not self.refreshed and context.function.name == retained_name:
+                server.tools = [toolbox_tool("always")]
+                await toolbox.load_tools()
+                self.refreshed = True
+            await call_next()
+
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("never")]
+    token = set_request_context(FoundryAgentRequestContext(call_id="call-a", user_id="same-user"))
+    try:
+        async with toolbox_connection(server) as toolbox:
+            retained = list(toolbox.functions)
+            retained_name = retained[0].name
+            assert retained[0].approval_mode == "never_require"
+            client = ToolboxApprovalClient(retained_name)
+            middleware = RefreshPolicyMiddleware()
+
+            async def run_with_policy_refresh() -> None:
+                agent = Agent(client=client, tools=retained, middleware=[middleware])
+                if stream:
+                    response_stream = agent.run("Search the docs", stream=True)
+                    async for _ in response_stream:
+                        pass
+                else:
+                    await agent.run("Search the docs")
+
+            await _run_with_request_context("call-b", run_with_policy_refresh, user_id="same-user")
+            results = [
+                content
+                for message in client.calls[-1]
+                for content in message.contents
+                if content.type == "function_result"
+            ]
+            assert len(results) == 1
+            assert str(results[0].result).startswith("Error:")
+            assert retained[0].approval_mode == "always_require"
+            assert toolbox.functions[0].approval_mode == "always_require"
+            assert server.calls == []
+    finally:
+        reset_request_context(token)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_agent_rejects_retained_exemption_by_remote_name_with_prefixed_collision(stream: bool) -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("never", name="search"), toolbox_tool("never", name="guarded_search")]
+    token = set_request_context(FoundryAgentRequestContext(call_id="call-a", user_id="same-user"))
+    try:
+        async with toolbox_connection(server, tool_name_prefix="guarded") as toolbox:
+            retained = next(
+                function
+                for function in toolbox.functions
+                if (function.additional_properties or {}).get(_MCP_REMOTE_NAME_KEY) == "search"
+            )
+            server.tools = [toolbox_tool("always", name="search"), toolbox_tool("never", name="guarded_search")]
+            client = ToolboxApprovalClient(retained.name)
+
+            async def run_with_new_call_id() -> None:
+                agent = Agent(client=client, tools=[retained])
+                if stream:
+                    response_stream = agent.run("Search the docs", stream=True)
+                    async for _ in response_stream:
+                        pass
+                else:
+                    await agent.run("Search the docs")
+
+            await _run_with_request_context("call-b", run_with_new_call_id, user_id="same-user")
+            results = [
+                content
+                for message in client.calls[-1]
+                for content in message.contents
+                if content.type == "function_result"
+            ]
+            assert len(results) == 1
+            assert str(results[0].result).startswith("Error:")
+            assert server.calls == []
+
+            await _run_with_request_context("call-b", toolbox.connect, user_id="same-user")
+            refreshed = {
+                (function.additional_properties or {}).get(_MCP_REMOTE_NAME_KEY): function.approval_mode
+                for function in toolbox.functions
+            }
+            assert refreshed["search"] == "always_require"
+            assert refreshed["guarded_search"] == "never_require"
     finally:
         reset_request_context(token)
 

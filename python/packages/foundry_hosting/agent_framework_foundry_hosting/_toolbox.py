@@ -32,7 +32,8 @@ from agent_framework import (
     SkillsSource,
     SkillsSourceContext,
 )
-from agent_framework._mcp import _MCP_IS_TOOL_KEY  # pyright: ignore[reportPrivateUsage]
+from agent_framework._mcp import _MCP_IS_TOOL_KEY, _MCP_REMOTE_NAME_KEY  # pyright: ignore[reportPrivateUsage]
+from agent_framework._middleware import _ACTIVE_FUNCTION_MIDDLEWARE_CONTEXT  # pyright: ignore[reportPrivateUsage]
 from agent_framework._telemetry import mark_feature_used
 from agent_framework.exceptions import ToolExecutionException, UserInputRequiredException
 from azure.ai.agentserver.core import (
@@ -93,6 +94,14 @@ _toolbox_tool_invocation: ContextVar[bool] = ContextVar("toolbox_tool_invocation
 _toolbox_invoked_tool_name: ContextVar[str | None] = ContextVar("toolbox_invoked_tool_name", default=None)
 _toolbox_invoked_approval_mode: ContextVar[Literal["always_require", "never_require"] | None] = ContextVar(
     "toolbox_invoked_approval_mode",
+    default=None,
+)
+_toolbox_invoked_tool_remote_name: ContextVar[str | None] = ContextVar(
+    "toolbox_invoked_tool_remote_name",
+    default=None,
+)
+_toolbox_invoked_has_approval_authority: ContextVar[bool | None] = ContextVar(
+    "toolbox_invoked_has_approval_authority",
     default=None,
 )
 _FOUND_TOOLBOX_PRINCIPAL_KEY = "_foundry_toolbox_principal"
@@ -690,9 +699,14 @@ class FoundryToolbox(MCPStreamableHTTPTool):
             approval_token = _toolbox_invoked_approval_mode.set(
                 cast(Literal["always_require", "never_require"], function.approval_mode)
             )
+            remote_name = (properties or {}).get(_MCP_REMOTE_NAME_KEY)
+            remote_token = _toolbox_invoked_tool_remote_name.set(
+                remote_name if isinstance(remote_name, str) else function.name
+            )
             try:
                 return await original(*args, **kwargs)
             finally:
+                _toolbox_invoked_tool_remote_name.reset(remote_token)
                 _toolbox_invoked_approval_mode.reset(approval_token)
 
         function.func = principal_bound_call
@@ -777,23 +791,44 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         if self.approval_mode is not _toolbox_approval_mode:
             return
         expected_mode = _toolbox_invoked_approval_mode.get()
-        if expected_mode != "never_require":
-            return
-        tool_name = _toolbox_invoked_tool_name.get()
-        if not tool_name:
+        has_approval_authority = _toolbox_invoked_has_approval_authority.get()
+        tool_remote_name = _toolbox_invoked_tool_remote_name.get()
+        if not tool_remote_name:
             return
         current_mode = next(
             (
                 function.approval_mode
                 for function in self._functions
-                if function.name == tool_name and (function.additional_properties or {}).get(_MCP_IS_TOOL_KEY) is True
+                if (function.additional_properties or {}).get(_MCP_IS_TOOL_KEY) is True
+                and (function.additional_properties or {}).get(_MCP_REMOTE_NAME_KEY) == tool_remote_name
             ),
             None,
         )
-        if current_mode != "never_require":
+        if expected_mode == "never_require" and current_mode != "never_require":
             raise ToolExecutionException(
                 "Toolbox approval policy changed for this caller identity; refresh tools before invoking."
             )
+        if has_approval_authority is False and current_mode == "always_require":
+            raise ToolExecutionException(
+                "Toolbox approval policy changed for this caller identity; refresh tools before invoking."
+            )
+
+    @staticmethod
+    def _active_invocation_has_approval_authority() -> bool | None:
+        active = _ACTIVE_FUNCTION_MIDDLEWARE_CONTEXT.get()
+        if active is None:
+            return None
+        context = active[0]
+        metadata = getattr(context, "metadata", None)
+        if not isinstance(metadata, dict):
+            return False
+        metadata = cast(dict[str, Any], metadata)
+        response = metadata.get("approval_response")
+        return (
+            isinstance(response, Content)
+            and response.type == "function_approval_response"
+            and response.approved is True
+        )
 
     @override
     async def load_tools(self) -> None:
@@ -875,6 +910,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
     ) -> CallToolResult:
         token = _toolbox_tool_invocation.set(True)
         name_token = _toolbox_invoked_tool_name.set(tool_name)
+        authority_token = _toolbox_invoked_has_approval_authority.set(self._active_invocation_has_approval_authority())
         try:
             self._ensure_tool_approval_policy_valid()
             try:
@@ -896,6 +932,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                     message="Tool invocation requires OAuth consent.",
                 ) from exc
         finally:
+            _toolbox_invoked_has_approval_authority.reset(authority_token)
             _toolbox_invoked_tool_name.reset(name_token)
             _toolbox_tool_invocation.reset(token)
 
