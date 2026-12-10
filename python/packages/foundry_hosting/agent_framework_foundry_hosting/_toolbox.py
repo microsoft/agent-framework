@@ -34,7 +34,10 @@ from agent_framework import (
 )
 from agent_framework._mcp import _MCP_IS_TOOL_KEY, _MCP_REMOTE_NAME_KEY  # pyright: ignore[reportPrivateUsage]
 from agent_framework._telemetry import mark_feature_used
-from agent_framework._tools import _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT  # pyright: ignore[reportPrivateUsage]
+from agent_framework._tools import (
+    _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT,  # pyright: ignore[reportPrivateUsage]
+    _CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT,  # pyright: ignore[reportPrivateUsage]
+)
 from agent_framework.exceptions import ToolExecutionException, UserInputRequiredException
 from azure.ai.agentserver.core import (
     FoundryAgentRequestContext,
@@ -695,7 +698,8 @@ class FoundryToolbox(MCPStreamableHTTPTool):
             expected_mode: Literal["always_require", "never_require"] = cast(
                 Literal["always_require", "never_require"], function.approval_mode
             )
-            if _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.get() is True:
+            classified_name = _CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT.get()
+            if _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.get() is True and classified_name == function.name:
                 expected_mode = "never_require"
             approval_token = _toolbox_invoked_approval_mode.set(
                 expected_mode

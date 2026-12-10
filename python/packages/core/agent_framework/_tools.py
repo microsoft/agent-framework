@@ -145,6 +145,10 @@ _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT: Final[contextvars.ContextVar[bool | None]]
     "agent_framework_core_classified_without_approval",
     default=None,
 )
+_CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT: Final[contextvars.ContextVar[str | None]] = contextvars.ContextVar(
+    "agent_framework_core_classified_without_approval_function_name",
+    default=None,
+)
 _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT: Final[
     contextvars.ContextVar[tuple[Any, Callable[[Any], None], asyncio.Task[Any] | None] | None]
 ] = contextvars.ContextVar("agent_framework_core_security_argument_materialization_context", default=None)
@@ -2530,7 +2534,10 @@ async def _auto_invoke_function(
     if invocation_session is not None:
         runtime_kwargs["session"] = invocation_session
     args = dict(parsed_args)
-    effective_classified_without_approval = classified_without_approval and approval_response is None
+    effective_classified_without_approval = classified_without_approval and (
+        approval_response is None
+        or bool((approval_response.additional_properties or {}).get("_approval_exemption_only"))
+    )
 
     from ._middleware import FunctionInvocationContext, MiddlewareFailure
 
@@ -2556,6 +2563,9 @@ async def _auto_invoke_function(
                 if host_payload_budget is not None:
                     direct_context.metadata[_FUNCTION_RESULT_PAYLOAD_BUDGET_CONTEXT_KEY] = host_payload_budget
             classified_token = _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.set(effective_classified_without_approval)
+            classified_name_token = _CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT.set(
+                function_call_content.name if effective_classified_without_approval else None
+            )
             try:
                 function_result = await tool.invoke(
                     arguments=args,
@@ -2563,6 +2573,7 @@ async def _auto_invoke_function(
                     tool_call_id=function_call_content.call_id,
                 )
             finally:
+                _CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT.reset(classified_name_token)
                 _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.reset(classified_token)
             return _finalize_function_result(
                 call_id=function_call_content.call_id,  # type: ignore[arg-type]
@@ -2632,6 +2643,9 @@ async def _auto_invoke_function(
         nonlocal final_handler_started
         final_handler_started = True
         classified_token = _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.set(effective_classified_without_approval)
+        classified_name_token = _CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT.set(
+            function_call_content.name if effective_classified_without_approval else None
+        )
         try:
             return await tool.invoke(
                 arguments=context_obj.arguments,
@@ -2639,6 +2653,7 @@ async def _auto_invoke_function(
                 tool_call_id=call_id,
             )
         finally:
+            _CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT.reset(classified_name_token)
             _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.reset(classified_token)
 
     def ensure_short_circuit_arguments_are_authorized() -> None:
@@ -2946,7 +2961,10 @@ async def _try_execute_function_call_groups(
     # Each locally executable call gets its own task so context changes made by
     # one tool cannot leak into another.
     def create_execution_task(function_call: Content) -> asyncio.Task[tuple[list[Content], bool]]:
-        call_requires_approval = function_call.type == "function_approval_response" or (
+        call_requires_approval = (
+            function_call.type == "function_approval_response"
+            and not bool((function_call.additional_properties or {}).get("_approval_exemption_only"))
+        ) or (
             _is_actionable_function_call(function_call)
             and function_call.name is not None
             and function_call.name in approval_tool_names
@@ -3784,6 +3802,14 @@ def _store_already_approved_approval_requests(
     state[_ALREADY_APPROVED_APPROVAL_REQUEST_GROUPS_KEY] = pending_groups
 
 
+def _as_exemption_only_approval_response(request: Content) -> Content:
+    response = request.to_function_approval_response(approved=True)
+    if response.additional_properties is None:
+        response.additional_properties = {}
+    response.additional_properties["_approval_exemption_only"] = True
+    return response
+
+
 def _stage_approval_batch_responses(
     invocation_session: AgentSession | None,
     approval_responses: Sequence[Content],
@@ -3878,7 +3904,7 @@ def _stage_approval_batch_responses(
                 request = _content_from_state(raw_request)
                 if request is None or request.type != "function_approval_request":
                     continue
-                responses.append(request.to_function_approval_response(approved=True))
+                responses.append(_as_exemption_only_approval_response(request))
         for request_id in group_ids:
             pending_requests.pop(request_id, None)
     if remaining_groups:

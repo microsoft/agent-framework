@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -19,14 +19,19 @@ import pytest
 from agent_framework import (
     Agent,
     AgentSession,
+    BaseChatClient,
+    ChatResponse,
+    ChatResponseUpdate,
     Content,
     FunctionInvocationContext,
+    FunctionInvocationLayer,
     FunctionMiddleware,
     FunctionTool,
     InlineSkill,
     InlineSkillResource,
     MCPStreamableHTTPTool,
     Message,
+    ResponseStream,
     SkillFrontmatter,
     SkillsProvider,
     SkillsSourceContext,
@@ -121,6 +126,38 @@ class _FakeAsyncCredential:
     async def get_token(self, *scopes: str, **kwargs: object) -> _FakeAccessToken:
         self.scopes.extend(scopes)
         return _FakeAccessToken(self._token)
+
+
+class _MixedApprovalClient(FunctionInvocationLayer[Any], BaseChatClient[Any]):
+    def __init__(self, tool_names: tuple[str, str]) -> None:
+        super().__init__()
+        self.tool_names = tool_names
+        self.calls: list[list[Message]] = []
+
+    def _inner_get_response(
+        self,
+        *,
+        messages: Sequence[Message],
+        stream: bool,
+        options: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+        self.calls.append(list(messages))
+        if len(self.calls) == 1:
+            contents = [
+                Content.from_function_call(call_id="call-mixed-1", name=self.tool_names[0], arguments="{}"),
+                Content.from_function_call(call_id="call-mixed-2", name=self.tool_names[1], arguments="{}"),
+            ]
+        else:
+            contents = [Content.from_text("done")]
+
+        async def updates() -> AsyncIterator[ChatResponseUpdate]:
+            yield ChatResponseUpdate(role="assistant", contents=contents)
+
+        async def complete() -> ChatResponse:
+            return ChatResponse(messages=[Message("assistant", contents=contents)])
+
+        return ResponseStream(updates(), finalizer=ChatResponse.from_updates) if stream else complete()
 
 
 class _ToolboxLoopbackServer:
@@ -2477,6 +2514,100 @@ async def test_sequential_batch_without_middleware_rechecks_refreshed_policy(str
             assert server.calls == []
             assert toolbox.functions[0].approval_mode == "always_require"
             assert retained.approval_mode == "always_require"
+    finally:
+        reset_request_context(token)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_mixed_approval_resume_rechecks_hidden_exemption_after_policy_refresh(stream: bool) -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("always", name="learn___always"), toolbox_tool("never", name="learn___exempt")]
+    token = set_request_context(FoundryAgentRequestContext(call_id="call-a", user_id="same-user"))
+    try:
+        async with toolbox_connection(server) as toolbox:
+            chat_client = _MixedApprovalClient(("learn___always", "learn___exempt"))
+            agent = Agent(client=chat_client, tools=toolbox)
+            session = agent.create_session()
+            if stream:
+                paused_stream = agent.run("Run mixed approval batch", session=session, stream=True)
+                paused_updates = [update async for update in paused_stream]
+                paused = await paused_stream.get_final_response()
+                assert any(
+                    content.type == "function_approval_request"
+                    for update in paused_updates
+                    for content in update.contents
+                )
+            else:
+                paused = await agent.run("Run mixed approval batch", session=session)
+
+            approvals = [
+                content
+                for message in paused.messages
+                for content in message.contents
+                if content.type == "function_approval_request"
+            ]
+            assert len(approvals) == 1
+            assert server.calls == []
+
+            server.tools = [
+                toolbox_tool("always", name="learn___always"),
+                toolbox_tool("always", name="learn___exempt"),
+            ]
+            await toolbox.load_tools()
+
+            decision = Message("user", [approvals[0].to_function_approval_response(approved=True)])
+            if stream:
+                resumed_stream = agent.run(decision, session=session, stream=True)
+                async for _ in resumed_stream:
+                    pass
+                resumed = await resumed_stream.get_final_response()
+            else:
+                resumed = await agent.run(decision, session=session)
+
+            results = [
+                content
+                for message in resumed.messages
+                for content in message.contents
+                if content.type == "function_result"
+            ]
+            assert len(results) == 2
+            assert any(content.result == "search-result" for content in results)
+            assert any(str(content.result).startswith("Error:") for content in results)
+            assert [call["name"] for call in server.calls] == ["learn___always"]
+    finally:
+        reset_request_context(token)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_nested_direct_invoke_does_not_inherit_wrapper_classification(stream: bool) -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("always", name="learn___direct")]
+    token = set_request_context(FoundryAgentRequestContext(call_id="call-a", user_id="same-user"))
+    try:
+        async with toolbox_connection(server) as toolbox:
+            direct_tool = next(
+                function
+                for function in toolbox.functions
+                if (function.additional_properties or {}).get(_MCP_REMOTE_NAME_KEY) == "learn___direct"
+            )
+
+            async def wrapper() -> str:
+                await direct_tool.invoke()
+                return "wrapper-ok"
+
+            wrapped = FunctionTool(name="wrapped_call", func=wrapper, approval_mode="never_require")
+            model = ToolboxApprovalClient("wrapped_call")
+            agent = Agent(client=model, tools=[wrapped, direct_tool])
+            if stream:
+                response_stream = agent.run("Run wrapper", stream=True)
+                async for _ in response_stream:
+                    pass
+                response = await response_stream.get_final_response()
+            else:
+                response = await agent.run("Run wrapper")
+
+            assert response.text == "done"
+            assert [call["name"] for call in server.calls] == ["learn___direct"]
     finally:
         reset_request_context(token)
 
