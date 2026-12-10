@@ -1086,8 +1086,10 @@ background execution, so `background: true` is rejected. A `RawAgent` must not s
 Applications can supply a sync or async `parse_input(request)` that returns
 `ParsedHostedAgentRequest(messages, options, stream)`, the same type used by the Responses host, to accept their own
 JSON shape and explicit run options. A **copy** of the options is used for this turn without changing the agent's
-`default_options`. The parser owns the options it returns: the host checks only that they are a string-keyed
-mapping and forwards them without inspecting keys or `extra_body` contents. Agents that cannot accept runtime
+`default_options`. The parser owns the options it returns: the host checks that they are a string-keyed
+mapping and rejects `background=True`, as `ResponsesHostServer` does for a request that is not a background
+request. The host cannot poll a provider-background job, so such a request fails with a server error before the
+agent runs. The host forwards every other option without inspecting keys or `extra_body` contents. Agents that cannot accept runtime
 options fail when run; streaming failures are reported in an SSE `error` event. Raise `InvalidHostedRequest` to
 report a client input error; other parser exceptions are internal failures.
 

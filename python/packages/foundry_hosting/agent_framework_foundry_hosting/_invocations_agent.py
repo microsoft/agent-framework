@@ -119,6 +119,10 @@ def _normalize_text_snapshot(contents: Sequence[Content]) -> tuple[str, str | No
     return "".join(snapshot_parts), active_run, active_kind
 
 
+class _UnsupportedParsedOptions(Exception):
+    """A developer parser returned run options that this host cannot execute; the message is public."""
+
+
 def _validate_invocations_agent_defaults(agent: SupportsAgentRun) -> None:
     if not isinstance(agent, RawAgent):
         return
@@ -212,7 +216,8 @@ class InvocationsHostServer(InvocationAgentServerHost):
                 custom parser; they override the agent's `default_options` key by key. The parser runs before
                 the agent for each request. `InvalidHostedRequest` returns HTTP 400 with its message; other
                 parser exceptions return HTTP 500 with a generic message. Background execution is not
-                supported by the Invocations protocol.
+                supported by the Invocations protocol: `ParsedHostedAgentRequest.background=True` is rejected,
+                and `background=True` in the returned options fails the request before the agent runs.
             extra_fields: Policy for request fields the default parser does not consume: `"warn"` logs and
                 ignores them, `"ignore"` drops them silently, and `"error"` rejects the request with 400.
                 It has no effect when `parse_input` is supplied.
@@ -375,6 +380,12 @@ class InvocationsHostServer(InvocationAgentServerHost):
             )
         if turn.background:
             raise ValueError("Invocations agent hosting does not support background execution.")
+        if turn.options.get("background"):
+            # A forwarded provider-background option starts a job that this host never polls.
+            raise _UnsupportedParsedOptions(
+                "Provider background cannot be enabled: Invocations agent hosting does not support background "
+                "execution; remove `background=True` from the parse_input options."
+            )
         return turn
 
     @staticmethod
@@ -414,6 +425,9 @@ class InvocationsHostServer(InvocationAgentServerHost):
                 type(exc.__cause__).__name__ if exc.__cause__ is not None else "unknown",
             )
             return JSONResponse({"error": "Failed to prepare invocation request."}, status_code=500)
+        except _UnsupportedParsedOptions as exc:
+            logger.error("Invocations input parser returned unsupported run options: %s", exc)
+            return JSONResponse({"error": str(exc)}, status_code=500)
         except InvalidHostedRequest as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except (TypeError, ValueError) as exc:

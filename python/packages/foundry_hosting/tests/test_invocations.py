@@ -1020,6 +1020,23 @@ class TestParsedRequests:
         }
         assert agent.calls == []
 
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_custom_parser_background_option_is_rejected_before_the_agent_runs(self, stream: bool) -> None:
+        agent = _make_agent(response_text="ok", stream_texts=["ok"])
+        server = InvocationsHostServer(
+            agent,
+            parse_input=lambda _request: ParsedHostedAgentRequest[OpenAIChatOptions](
+                messages="hi", options={"background": True}, stream=stream
+            ),
+        )
+        with _request_context(session_id="background-option"):
+            response = await server._handle_invoke(_make_request({"messages": "hi"}))  # pyright: ignore[reportPrivateUsage]
+        assert response.status_code == 500
+        message = json.dumps(json.loads(bytes(response.body)))
+        assert "Provider background cannot be enabled" in message
+        assert "remove `background=True` from the parse_input options" in message
+        assert agent.calls == []
+
     @pytest.mark.parametrize("result", [None, "hello", {"messages": "hello"}])
     async def test_custom_parser_must_return_agent_turn(self, result: Any) -> None:
         agent = _make_agent(response_text="ok")
