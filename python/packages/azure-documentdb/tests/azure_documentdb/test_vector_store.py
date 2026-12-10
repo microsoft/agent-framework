@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import math
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from agent_framework import Filter, FilterGroup, VectorStoreCollectionDefinition
+from agent_framework import Filter, FilterGroup, VectorStoreCollectionDefinition, VectorStoreField
 from agent_framework.exceptions import IntegrationException, IntegrationInvalidResponseException
-from bson import ObjectId
+from bson import BSON, ObjectId
+from bson.codec_options import CodecOptions
+from bson.int64 import Int64
+from bson.raw_bson import RawBSONDocument
+from pymongo import AsyncMongoClient
 from pymongo.errors import OperationFailure, PyMongoError
 
 from agent_framework_azure_documentdb import AzureDocumentDBCollection, AzureDocumentDBStore
@@ -24,7 +28,7 @@ from agent_framework_azure_documentdb._vector_store import (
 
 
 class AsyncCursor:
-    def __init__(self, values: Sequence[dict[str, Any]]) -> None:
+    def __init__(self, values: Sequence[Mapping[str, Any]]) -> None:
         self.values = list(values)
         self.skip_value = 0
         self.limit_value: int | None = None
@@ -37,8 +41,8 @@ class AsyncCursor:
         self.limit_value = value
         return self
 
-    def __aiter__(self) -> AsyncIterator[dict[str, Any]]:
-        async def iterate() -> AsyncIterator[dict[str, Any]]:
+    def __aiter__(self) -> AsyncIterator[Mapping[str, Any]]:
+        async def iterate() -> AsyncIterator[Mapping[str, Any]]:
             end = None if self.limit_value is None else self.skip_value + self.limit_value
             for value in self.values[self.skip_value : end]:
                 yield value
@@ -122,6 +126,134 @@ async def test_keys_are_strict_before_io(collection, pymongo_objects, record_fac
         await collection.get([cast(Any, key)])
     pymongo_objects[2].bulk_write.assert_not_awaited()
     pymongo_objects[2].find.assert_not_called()
+
+
+@pytest.mark.parametrize("big", [2**40, -(2**63), 2**63 - 1])
+async def test_get_returns_plain_ints_for_bson_int64_values(definition_factory, pymongo_objects, big):
+    """PyMongo returns integers that need 64 bits as bson Int64; they come back as int and can be written again."""
+    collection = AzureDocumentDBCollection(
+        dict, definition=definition_factory(key_type="int"), collection=pymongo_objects[2]
+    )
+    pymongo_objects[2].find.return_value = AsyncCursor([
+        {
+            "_id": Int64(big),
+            "body": "x",
+            "category": "db",
+            "number": Int64(big),
+            "ratio": 1.0,
+            "flag": True,
+            "tags": [Int64(big), [Int64(big)], {"nested": [Int64(big)]}],
+            "contentVector": [1.0, 0.0, 0.0],
+        }
+    ])
+
+    records = await collection.get([big], include_vectors=True)
+
+    assert type(records[0]["id"]) is int and records[0]["id"] == big
+    assert type(records[0]["number"]) is int
+    tags = records[0]["tags"]
+    assert type(tags[0]) is int
+    assert type(tags[1][0]) is int
+    assert type(tags[2]["nested"][0]) is int
+    await collection.upsert(records, generate_vectors=False)
+    pymongo_objects[2].bulk_write.assert_awaited_once()
+
+
+@pytest.mark.parametrize("operation", ["get", "search"])
+@pytest.mark.parametrize("source", ["client", "database", "collection"])
+async def test_raw_bson_documents_return_plain_nested_ints_for_read_and_upsert(
+    definition_factory: Callable[..., VectorStoreCollectionDefinition], operation: str, source: str
+) -> None:
+    codec_options = CodecOptions(document_class=RawBSONDocument)
+    client: AsyncMongoClient[RawBSONDocument] = AsyncMongoClient(
+        "mongodb://localhost:27017", connect=False, document_class=RawBSONDocument
+    )
+    async with client:
+        database = client.get_database("test_database", codec_options=codec_options)
+        definition = definition_factory(key_type="int")
+        definition = VectorStoreCollectionDefinition(
+            [*definition.fields, VectorStoreField("data", name="attributes", type_="dict")],
+            collection_name="documents",
+        )
+        if source == "client":
+            collection = AzureDocumentDBCollection(
+                dict, definition=definition, client=client, database_name="test_database"
+            )
+        elif source == "database":
+            collection = AzureDocumentDBCollection(dict, definition=definition, database=database)
+        else:
+            collection = AzureDocumentDBCollection(
+                dict, definition=definition, collection=database.get_collection("documents")
+            )
+        mongo_collection = collection.collection
+        assert mongo_collection.codec_options.document_class is RawBSONDocument
+        big, minimum, maximum = 2**40, -(2**63), 2**63 - 1
+        document = {
+            "_id": big,
+            "body": "x",
+            "category": "db",
+            "number": minimum,
+            "ratio": 1.0,
+            "flag": True,
+            "tags": [{"items": [big, {"minimum": minimum, "maximum": maximum}, False]}, [big]],
+            "attributes": {"count": big, "deep": [{"maximum": maximum}], "small": 7, "flag": True},
+            "contentVector": [1.0, 0.0, 0.0],
+        }
+        if operation == "search":
+            document["_af_documentdb_score"] = 0.9
+        raw_document = BSON.encode(document).decode(codec_options=codec_options)
+        assert isinstance(raw_document["attributes"], RawBSONDocument)
+        assert isinstance(raw_document["tags"][0], RawBSONDocument)
+        with (
+            patch.object(mongo_collection, "find", return_value=AsyncCursor([raw_document])),
+            patch.object(
+                mongo_collection, "aggregate", new_callable=AsyncMock, return_value=AsyncCursor([raw_document])
+            ),
+            patch.object(mongo_collection, "bulk_write", new_callable=AsyncMock) as bulk_write,
+        ):
+            if operation == "get":
+                record = (await collection.get([big], include_vectors=True))[0]
+            else:
+                results = await collection.search(vector=[1, 0, 0], include_vectors=True)
+                record = [result async for result in results][0]["record"]
+
+            assert type(record["id"]) is int and record["id"] == big
+            assert record["number"] == minimum
+            attributes = record["attributes"]
+            tags = record["tags"]
+            assert type(attributes) is dict and type(attributes["deep"][0]) is dict
+            assert type(tags[0]) is dict and type(tags[0]["items"][1]) is dict
+            assert attributes == {"count": big, "deep": [{"maximum": maximum}], "small": 7, "flag": True}
+            assert tags == [{"items": [big, {"minimum": minimum, "maximum": maximum}, False]}, [big]]
+            assert attributes["flag"] is True and tags[0]["items"][2] is False
+            assert all(
+                type(value) is int
+                for value in (
+                    record["number"],
+                    attributes["count"],
+                    attributes["deep"][0]["maximum"],
+                    tags[0]["items"][0],
+                    tags[0]["items"][1]["minimum"],
+                    tags[0]["items"][1]["maximum"],
+                    tags[1][0],
+                )
+            )
+            assert isinstance(raw_document["attributes"]["count"], Int64)
+            await collection.upsert([record], generate_vectors=False)
+            bulk_write.assert_awaited_once()
+
+
+async def test_bson_int64_input_keys_remain_invalid(definition_factory, pymongo_objects, record_factory):
+    collection = AzureDocumentDBCollection(
+        dict, definition=definition_factory(key_type="int"), collection=pymongo_objects[2]
+    )
+    key = Int64(2**40)
+    with pytest.raises((TypeError, NotImplementedError)):
+        await collection.get([key])
+    with pytest.raises((TypeError, NotImplementedError)):
+        await collection.upsert([record_factory(key)], generate_vectors=False)
+    pymongo_objects[2].find.assert_not_called()
+    pymongo_objects[2].bulk_write.assert_not_awaited()
 
 
 def test_object_id_response_is_not_implicitly_encoded(collection):

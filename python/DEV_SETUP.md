@@ -66,7 +66,7 @@ You can then run the following commands manually:
 ```bash
 # Install every Python version covered by CI
 uv python install 3.11 3.12 3.13 3.14 3.15
-# Use Python 3.11 through 3.14 for a normal full-workspace development environment
+# Use Python 3.11 through 3.14 for a full-workspace development environment
 PYTHON_VERSION="3.13"
 uv venv --python $PYTHON_VERSION
 # Install AF and all workspace dependencies
@@ -78,13 +78,10 @@ uv run poe prek-install
 Python 3.11 or later is required. Use Python 3.11–3.15 for supported development
 environments, subject to the workspace and integration-specific limits below.
 
-The checked-in root workspace lock supports the common Python 3.11–3.14
-development range. CI validates the Python 3.15 boundary by temporarily
-excluding workspace packages whose own Python constraints do not cover that
-version; see `.github/actions/python-setup/action.yml`. For local work
-specifically targeting Python 3.15, use an isolated package-scoped environment
-or the corresponding CI lane rather than expecting the frozen full-workspace
-install above to resolve unchanged.
+The checked-in root workspace lock supports Python 3.11–3.14. CI validates
+Python 3.15 with integration-specific workspace exclusions. For local Python
+3.15 work, use an isolated package-scoped environment or the corresponding CI
+lane rather than a frozen full-workspace install.
 
 Alternatively, you can reinstall the venv, packages, dependencies and prek
 hooks with a single command. Poe is part of the cross-version development
@@ -103,6 +100,46 @@ cd packages/lab
 uv sync --all-extras --all-groups
 uv run poe test
 ```
+
+## Dependencies and lockfiles
+
+### What `uv.lock` is for
+
+`uv.lock` exists only to make development, CI, and release builds repeatable. It is not part of the published
+packages. After a package is built and published, the dependency ranges in its `pyproject.toml` are the source of
+truth: users get any versions in those ranges that their resolver selects, not the versions in `uv.lock`.
+
+So:
+
+- Declare the real supported range for every runtime dependency in the package's `pyproject.toml`. Do not rely on
+  the lockfile to keep users away from incompatible versions.
+- Do not pin a runtime dependency to a single version only because that version is in the lockfile.
+- In many cases, there is no need to update the lockfile when raising a dependency's upper bound. If the code starts
+  using a new API from that dependency, evaluate the new version and update the lockfile to test it.
+- Use the dependency bounds tasks (`validate-dependency-bounds-*` below) to check that the declared ranges work.
+
+### Package index and version holdoff
+
+The root workspace and standalone Lab project configure a seven-day `exclude-newer` cutoff on the public PyPI index.
+This setting uses uv's `index-exclude-newer` preview feature. It applies only when resolving packages from PyPI. If a
+command overrides the default index with the Microsoft package proxy, this PyPI cutoff does not apply; the proxy
+applies its own availability delay. The cutoff affects dependency resolution only. It does not change packages
+already recorded in a frozen lockfile. Isolated CI commands that do not load project configuration specify the same
+cutoff when using PyPI.
+
+The committed lockfiles use PyPI registry and artifact URLs. A lockfile generated through a proxy can contain proxy
+URLs; do not commit those URLs. If your network cannot access PyPI, use an environment that can, or ask a maintainer
+to refresh the lockfile.
+
+Run lock updates from the `python/` directory:
+
+```bash
+uv lock --upgrade-package <dependency-name>
+uv run poe install
+```
+
+The pre-commit checks verify that the root lockfile is current. Frozen installs download the URLs in the lockfile;
+setting `UV_DEFAULT_INDEX` alone does not redirect those downloads to a proxy.
 
 ## VSCode Setup
 
@@ -282,10 +319,13 @@ and added only to commands that need them. Package-specific test fixtures use
 `test` groups. The standalone Lab project keeps its own development and
 feature groups, including `tau2`, under `packages/lab/pyproject.toml`.
 For intentional dependency upgrades, run `uv lock --upgrade-package <dependency-name>` and then run `uv run poe install`.
+See [Dependencies and lockfiles](#dependencies-and-lockfiles) before you raise a lower bound or pin a new release.
 
 For repo-wide development dependency refreshes, run `uv run poe upgrade-dev-dependencies` to repin exact
 dependencies in development groups and `tooling/`, refresh
 `uv.lock`, and rerun validation and typing.
+The pin updater uses the configured uv indexes and validates proposed pins before changing the workspace files.
+Universal resolution checks lockability, not installation on every Python version and platform.
 This root task does not update Lab; use `uv lock --upgrade` from `packages/lab` or its dedicated Dependabot updates.
 
 #### `venv`

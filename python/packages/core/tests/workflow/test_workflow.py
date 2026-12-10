@@ -1838,7 +1838,7 @@ async def test_workflow_run_inflight_messages_guard(simple_executor: Executor) -
     test_message = WorkflowMessage(data="test", source_id="test", target_id=None)
 
     # Simulate an aborted prior run by leaving a message in the runner context.
-    workflow._runner.context._messages["test"] = [test_message]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    workflow._runner.context._messages["test"] = [test_message]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert await workflow._runner.context.has_messages()
 
     with pytest.raises(RuntimeError, match="in-flight executor messages"):

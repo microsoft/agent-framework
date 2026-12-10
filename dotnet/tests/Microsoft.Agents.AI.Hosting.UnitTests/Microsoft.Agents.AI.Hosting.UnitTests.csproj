@@ -1,8 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>$(TargetFrameworksCore)</TargetFrameworks>
+    <TargetFrameworks>$(TestTargetFrameworksCore)</TargetFrameworks>
     <InjectSharedUnitTestCode>true</InjectSharedUnitTestCode>
+    <InjectSharedSessionIsolation>true</InjectSharedSessionIsolation>
   </PropertyGroup>
 
   <ItemGroup>

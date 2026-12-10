@@ -6,11 +6,11 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, MutableSequence
 from contextlib import AbstractContextManager, nullcontext
-from typing import Any, cast
+from typing import Any
 
 import httpx
 import pytest
-from ag_ui.core import Interrupt, ResumeEntry
+from ag_ui.core import Interrupt, ResumeEntry, RunAgentInput
 from agent_framework import (
     Agent,
     AgentResponseUpdate,
@@ -25,11 +25,35 @@ from agent_framework import (
     ResponseStream,
     tool,
 )
+from fastapi import FastAPI
 from pytest import MonkeyPatch
+from starlette.responses import StreamingResponse
 
 from agent_framework_ag_ui._client import AGUIChatClient
 from agent_framework_ag_ui._event_converters import AGUIEventConverter
 from agent_framework_ag_ui._http_service import AGUIHttpService
+
+
+@pytest.mark.parametrize("mode", ["aggregated", "streaming", "final-response"])
+async def test_public_client_preserves_streamed_http_status_error(mode: str):
+    """A rejected run must expose the HTTP failure through each public consumption path."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, stream=httpx.ByteStream(b'{"error":"unauthorized"}'))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        async with AGUIChatClient(endpoint="https://agui.example.test/run", http_client=http_client) as client:
+            messages = [Message(role="user", contents=["Hello"])]
+            with pytest.raises(httpx.HTTPStatusError) as caught:
+                if mode == "streaming":
+                    _ = [update async for update in client.get_response(messages, stream=True)]
+                elif mode == "final-response":
+                    await client.get_response(messages, stream=True).get_final_response()
+                else:
+                    await client.get_response(messages)
+
+            assert caught.value.response.status_code == 401
+            assert not caught.value.response.is_stream_consumed
 
 
 class StubAGUIChatClient(AGUIChatClient):
@@ -677,7 +701,7 @@ class TestAGUIChatClient:
             )
 
         assert response is not None
-        assert "state" not in captured_request
+        assert captured_request["state"] is None
         assert captured_request["messages"] == [
             {
                 "id": "msg-json-document",
@@ -722,7 +746,7 @@ class TestAGUIChatClient:
             response = await client.inner_get_response(messages=[message], options={})
 
         assert response is not None
-        assert "state" not in captured_request
+        assert captured_request["state"] is None
         assert captured_request["messages"] == [
             {
                 "id": "msg-json-only-document",
@@ -815,7 +839,7 @@ class TestAGUIChatClient:
         stream = client.inner_get_response(messages=messages, stream=True, options=chat_options)
         assert isinstance(stream, ResponseStream)
         async for update in stream:
-            updates.append(cast(ChatResponseUpdate, update))
+            updates.append(update)
 
         assert len(updates) == 4
         assert updates[0].additional_properties is not None
@@ -1835,7 +1859,7 @@ class TestAGUIChatClient:
         stream = client.inner_get_response(messages=messages, stream=True, options={"tools": [my_tool]})
         assert isinstance(stream, ResponseStream)
         async for update in stream:
-            updates.append(cast(ChatResponseUpdate, update))
+            updates.append(update)
 
         # Find the function_call content - it should have agui_thread_id
         found = False
@@ -2143,3 +2167,39 @@ class TestAGUIChatClient:
         )
 
         assert response is not None
+
+
+@pytest.mark.parametrize("mode", ["aggregated", "streaming", "final-response"])
+async def test_public_client_calls_server_validating_official_run_input(mode: str):
+    """A default request must work with an endpoint using the official input model."""
+    app = FastAPI()
+    received: list[RunAgentInput] = []
+
+    @app.post("/run")
+    async def run(input_data: RunAgentInput):
+        received.append(input_data)
+        events = [
+            {"type": "RUN_STARTED", "threadId": input_data.thread_id, "runId": input_data.run_id},
+            {"type": "TEXT_MESSAGE_START", "messageId": "m1", "role": "assistant"},
+            {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "Hello"},
+            {"type": "TEXT_MESSAGE_END", "messageId": "m1"},
+            {"type": "RUN_FINISHED", "threadId": input_data.thread_id, "runId": input_data.run_id},
+        ]
+        return StreamingResponse(
+            iter(f"data: {json.dumps(event)}\n\n" for event in events), media_type="text/event-stream"
+        )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http_client:
+        async with AGUIChatClient(endpoint="https://agui.example.test/run", http_client=http_client) as client:
+            messages = [Message(role="user", contents=["Hello"])]
+            if mode == "streaming":
+                text = "".join([update.text async for update in client.get_response(messages, stream=True)])
+            elif mode == "final-response":
+                text = (await client.get_response(messages, stream=True).get_final_response()).text
+            else:
+                text = (await client.get_response(messages)).text
+
+    assert text == "Hello"
+    assert len(received) == 1
+    assert received[0].state is None and received[0].forwarded_props is None
+    assert received[0].tools == [] and received[0].context == []

@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeAlias
 
 from ..exceptions import WorkflowCheckpointException
@@ -205,6 +205,14 @@ class CheckpointStorage(Protocol):
         ...
 
 
+def _parse_checkpoint_timestamp(timestamp: str) -> datetime:
+    """Parse an ISO 8601 timestamp string into a timezone-aware UTC datetime for comparison."""
+    dt = datetime.fromisoformat(timestamp)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def _select_latest_checkpoint(checkpoints: list[WorkflowCheckpoint]) -> WorkflowCheckpoint:
     """Return the latest checkpoint, resolving timestamp ties through the lineage chain.
 
@@ -214,8 +222,8 @@ def _select_latest_checkpoint(checkpoints: list[WorkflowCheckpoint]) -> Workflow
     If several unsuperseded candidates remain, the one with the greatest ``checkpoint_id``
     is returned, so the choice among them is stable too.
     """
-    newest_timestamp = max(datetime.fromisoformat(cp.timestamp) for cp in checkpoints)
-    candidates = [cp for cp in checkpoints if datetime.fromisoformat(cp.timestamp) == newest_timestamp]
+    newest_timestamp = max(_parse_checkpoint_timestamp(cp.timestamp) for cp in checkpoints)
+    candidates = [cp for cp in checkpoints if _parse_checkpoint_timestamp(cp.timestamp) == newest_timestamp]
     superseded_ids = {cp.previous_checkpoint_id for cp in candidates}
     leaves = [cp for cp in candidates if cp.checkpoint_id not in superseded_ids]
     return max(leaves or candidates, key=lambda cp: cp.checkpoint_id)
@@ -557,6 +565,10 @@ def _release_one_write(ticket: _WriteTicket) -> None:
 class FileCheckpointStorage:
     """File-based checkpoint storage for persistence.
 
+    Checkpoint IDs must be relative paths on the current platform and must resolve
+    within the storage directory. Absolute paths and Windows root- or drive-prefixed
+    paths are not supported.
+
     This storage implements a hybrid approach where the checkpoint metadata and structure are
     stored in JSON format, while the actual state data (which may contain complex Python objects)
     is serialized using pickle and embedded as base64-encoded strings within the JSON. This allows
@@ -616,9 +628,12 @@ class FileCheckpointStorage:
             The validated file path.
 
         Raises:
-            WorkflowCheckpointException: If the checkpoint ID would resolve outside the storage directory.
+            WorkflowCheckpointException: If the checkpoint ID is anchored or resolves outside the storage directory.
         """
-        file_path = (self.storage_path / f"{checkpoint_id}.json").resolve()
+        filename = f"{checkpoint_id}.json"
+        if PurePath(filename).anchor:
+            raise WorkflowCheckpointException(f"Invalid checkpoint ID: {checkpoint_id}")
+        file_path = (self.storage_path / filename).resolve()
         if not file_path.is_relative_to(self.storage_path.resolve()):
             raise WorkflowCheckpointException(f"Invalid checkpoint ID: {checkpoint_id}")
         return file_path
@@ -638,8 +653,9 @@ class FileCheckpointStorage:
             The unique ID of the saved checkpoint.
 
         Raises:
-            WorkflowCheckpointException: If the checkpoint cannot be encoded or would
-                fail to decode under this storage's ``allowed_checkpoint_types``.
+            WorkflowCheckpointException: If the checkpoint ID is invalid, the checkpoint
+                cannot be encoded, or it would fail to decode under this storage's
+                ``allowed_checkpoint_types``.
         """
         file_path = self._validate_file_path(checkpoint.checkpoint_id)
         encoded_checkpoint = _encode_checkpoint_for_storage(checkpoint, self._allowed_types)
@@ -795,8 +811,8 @@ class FileCheckpointStorage:
             The WorkflowCheckpoint object corresponding to the given ID.
 
         Raises:
-            WorkflowCheckpointException: If no checkpoint with the given ID exists,
-                or if checkpoint decoding fails.
+            WorkflowCheckpointException: If the checkpoint ID is invalid, no checkpoint
+                with the given ID exists, or checkpoint decoding fails.
         """
         file_path = self._validate_file_path(checkpoint_id)
 
@@ -866,6 +882,9 @@ class FileCheckpointStorage:
 
         Returns:
             True if the checkpoint was successfully deleted, False if no checkpoint with the given ID exists.
+
+        Raises:
+            WorkflowCheckpointException: If the checkpoint ID is invalid.
         """
         file_path = self._validate_file_path(checkpoint_id)
         file_lock = self._delete_lock(file_path)

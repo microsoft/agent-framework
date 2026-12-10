@@ -1,20 +1,28 @@
 // Copyright (c) Microsoft. All rights reserved.
 
-const checkTeamMembership = require('./check_team_membership.js');
+const checkAuthorPermission = require('./check_author_permission.js');
 const { stopReason } = require('./issue-routing-publish.js');
+const { automaticSkipReason } = require('./issue-routing-history.js');
 
-async function prepareIssueRouting({ github, context, core, issueNumber = '', teamSlug = '' }) {
+// `github` reads issues and the author's repository permission. `actionsGithub`
+// reads this repository's earlier workflow runs. Both can use the workflow token.
+// `automatic` marks a dispatched run that must pass the same checks as an issue event.
+async function prepareIssueRouting({ github, actionsGithub, context, core, issueNumber = '', automatic = false }) {
   // Keep the agent disabled unless every required check below passes.
   core.setOutput('should_route', 'false');
 
-  // Manual runs take an explicit issue number; automatic runs come from issue events.
-  const manual = context.eventName === 'workflow_dispatch';
-  if (!manual && context.eventName !== 'issues') {
-    throw new Error('Issue routing requires an issue event or manual dispatch.');
+  // Dispatched runs take an explicit issue number; other automatic runs come from
+  // issue events or a reporter's reply comment. Dispatched runs marked automatic
+  // keep every automatic check.
+  const dispatched = context.eventName === 'workflow_dispatch';
+  const manual = dispatched && !automatic;
+  const reply = context.eventName === 'issue_comment';
+  if (!dispatched && !reply && context.eventName !== 'issues') {
+    throw new Error('Issue routing requires an issue event, a reply comment, or manual dispatch.');
   }
 
   // Validate the number before making API calls or passing it to later jobs.
-  const input = String(manual ? issueNumber : context.payload.issue?.number ?? '');
+  const input = String(dispatched ? issueNumber : context.payload.issue?.number ?? '');
   if (!/^[1-9][0-9]*$/.test(input) || !Number.isSafeInteger(Number(input))) {
     throw new Error('Issue number must be a positive, safe integer.');
   }
@@ -46,22 +54,42 @@ async function prepareIssueRouting({ github, context, core, issueNumber = '', te
     return;
   }
 
-  // Skip developer-team authors on automatic runs, checking the fetched author
-  // rather than the event actor. Manual runs bypass this check; lookup errors stop the run.
+  // Skip maintainer authors (write access or higher) on automatic runs, checking the
+  // fetched author rather than the event actor. Manual runs bypass this check; lookup
+  // errors stop the run.
   if (!manual) {
-    if (!teamSlug.trim() || !issue.user?.login) {
-      throw new Error('The developer team and current issue author are required for automatic routing.');
+    if (!issue.user?.login) {
+      throw new Error('The current issue author is required for automatic routing.');
     }
-    const { isTeamMember } = await checkTeamMembership({
+    const { hasWriteAccess } = await checkAuthorPermission({
       github,
       context,
       core,
-      teamSlug: teamSlug.trim(),
       issueNumber: input,
       username: issue.user.login,
     });
-    if (isTeamMember) {
-      core.info('Skipping automatic routing: the issue author belongs to the developer team.');
+    if (hasWriteAccess) {
+      core.info('Skipping automatic routing: the issue author has write access to the repository.');
+      return;
+    }
+
+    // Reply re-runs need a reply from the original reporter while details were
+    // requested. Recheck the fetched issue rather than trusting the event payload.
+    if (reply) {
+      const labels = (issue.labels ?? []).map(label => typeof label === 'string' ? label : label?.name);
+      if (context.payload.comment?.user?.login !== issue.user.login || !labels.includes('requested-info')) {
+        core.info('Skipping automatic routing: the comment is not a reporter reply to a request for details.');
+        return;
+      }
+    }
+
+    // Avoid routing the same issue twice.
+    if (!actionsGithub) {
+      throw new Error('A workflow-run reader is required for automatic routing.');
+    }
+    const skip = await automaticSkipReason({ github: actionsGithub, context, issue });
+    if (skip) {
+      core.info(`Skipping automatic routing: ${skip}`);
       return;
     }
   }

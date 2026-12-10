@@ -388,7 +388,9 @@ class ToolApprovalMiddleware(AgentMiddleware):
         Reusing the session with a different or rebuilt agent, or with a changed
         tool set, can let another tool with the same name match an earlier rule.
         This is especially important when tools can come from an outside source
-        such as MCP. Before passing such a session to the agent, ensure its
+        such as MCP: a server can change its behavior without changing its tool
+        definition. Approval does not verify or restrict server behavior. Before
+        passing such a session to the agent, ensure its
         standing approvals are still valid for all tools the agent can use. A
         changed tool does not always require a new approval. For example, an
         upgraded agent may use an improved version of a tool for which the old
@@ -422,11 +424,13 @@ class ToolApprovalMiddleware(AgentMiddleware):
                     argument-aware matching). A rule provided for one feature
                     (for example a provider's read-only rule) may auto-approve
                     **any** local tool whose name matches, not just the tool the
-                    rule was designed for. When adding rules here, ensure no
-                    unrelated tools you register collide with a name approved by
-                    any rule in this list, otherwise that tool may be
-                    auto-approved without a human prompt, bypassing the approval
-                    boundary.
+                    rule was designed for. This includes tools loaded from a
+                    directly connected MCP server, which chooses its own tool
+                    names. When adding rules here, ensure no unrelated tools you
+                    register collide with a name approved by any rule in this
+                    list (for example, set ``tool_name_prefix`` on MCP tools),
+                    otherwise that tool may be auto-approved without a human
+                    prompt, bypassing the approval boundary.
         """
         self.source_id = source_id
         self.auto_approval_rules = tuple(auto_approval_rules or ())
@@ -436,6 +440,19 @@ class ToolApprovalMiddleware(AgentMiddleware):
         mark_feature_used(FeatureIndex.CORE_TOOL_APPROVAL)
         if context.session is None:
             raise RuntimeError("ToolApprovalMiddleware requires an AgentSession.")
+
+        from .._tools import _PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY  # pyright: ignore[reportPrivateUsage]
+
+        # Claim this middleware's session-state key for the run. Agent tools that share the session, such as
+        # Agent.as_tool(propagate_session=True), keep claimed keys isolated, including for middleware that is
+        # supplied for one run instead of at agent construction. As for the other readers of this private channel,
+        # only a frozenset is an existing claim; any other value is no claim.
+        invocation_kwargs = context.function_invocation_kwargs
+        claim = invocation_kwargs.get(_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY)
+        claimed_source_ids: frozenset[str] = (
+            cast("frozenset[str]", claim) if isinstance(claim, frozenset) else frozenset()
+        )
+        invocation_kwargs[_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY] = claimed_source_ids | {self.source_id}
 
         state = _get_state(context.session, source_id=self.source_id)
         session_budget = context.session.state.setdefault(_FUNCTION_INVOCATION_BUDGET_STATE_KEY, {})

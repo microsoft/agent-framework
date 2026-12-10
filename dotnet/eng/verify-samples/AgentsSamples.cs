@@ -878,8 +878,8 @@ internal static class AgentsSamples
 
         new SampleDefinition
         {
-            Name = "Agent_With_GitHubCopilot",
-            ProjectPath = "samples/02-agents/AgentProviders/github-copilot/Agent_With_GitHubCopilot",
+            Name = "Agent_With_MicrosoftCopilot",
+            ProjectPath = "samples/02-agents/AgentProviders/microsoft-copilot/Agent_With_MicrosoftCopilot",
             RequiredEnvironmentVariables = [],
             // The sample prompts for shell command approval; provide "Y" for each possible permission request
             Inputs = ["Y", "Y", "Y"],
@@ -893,8 +893,8 @@ internal static class AgentsSamples
 
         new SampleDefinition
         {
-            Name = "Agent_With_GitHubCopilot_BYOK",
-            ProjectPath = "samples/02-agents/AgentProviders/github-copilot/Agent_With_GitHubCopilot_BYOK",
+            Name = "Agent_With_MicrosoftCopilot_BYOK",
+            ProjectPath = "samples/02-agents/AgentProviders/microsoft-copilot/Agent_With_MicrosoftCopilot_BYOK",
             RequiredEnvironmentVariables = ["BYOK_BASE_URL", "BYOK_API_KEY"],
             OptionalEnvironmentVariables = ["BYOK_PROVIDER_TYPE", "BYOK_MODEL_ID"],
             ExpectedOutputDescription =
@@ -920,6 +920,14 @@ internal static class AgentsSamples
                 "The output should contain two labeled sections, each with a joke about a pirate from a different Gemini client.",
                 "The output should not contain error messages or stack traces.",
             ],
+        },
+
+        new SampleDefinition
+        {
+            Name = "Agent_With_FoundryLocal",
+            ProjectPath = "samples/02-agents/AgentProviders/foundry-local/Agent_With_FoundryLocal",
+            OptionalEnvironmentVariables = ["FOUNDRY_LOCAL_MODEL"],
+            SkipReason = "Requires local Foundry Local runtime and model download.",
         },
 
         new SampleDefinition
@@ -1172,6 +1180,15 @@ internal static class AgentsSamples
         {
             Name = "DevUI_Step01_BasicUsage",
             ProjectPath = "samples/02-agents/DevUI/DevUI_Step01_BasicUsage",
+            RequiredEnvironmentVariables = ["AZURE_OPENAI_ENDPOINT"],
+            OptionalEnvironmentVariables = ["AZURE_OPENAI_DEPLOYMENT_NAME"],
+            SkipReason = "ASP.NET Core web server that does not exit on its own.",
+        },
+
+        new SampleDefinition
+        {
+            Name = "DevUI_Step02_McpApprovals",
+            ProjectPath = "samples/02-agents/DevUI/DevUI_Step02_McpApprovals",
             RequiredEnvironmentVariables = ["AZURE_OPENAI_ENDPOINT"],
             OptionalEnvironmentVariables = ["AZURE_OPENAI_DEPLOYMENT_NAME"],
             SkipReason = "ASP.NET Core web server that does not exit on its own.",

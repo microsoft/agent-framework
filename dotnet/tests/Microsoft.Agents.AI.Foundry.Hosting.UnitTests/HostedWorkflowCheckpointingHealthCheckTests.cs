@@ -107,29 +107,58 @@ public class HostedWorkflowCheckpointingHealthCheckTests
     }
 
     [Fact]
-    public void ApplyWorkflowCheckpointing_NotInAFoundryContainer_UsesTheSdkLocalFallback()
+    public async Task CheckHealthAsync_WorkflowAgentCheckpointedInFoundryBeforeWrapping_IsHealthyAsync()
     {
-        // Arrange
-        AIAgent agent = BuildWorkflowAgent(executionEnvironment: null);
+        // Arrange: the factory moved the checkpoints to Foundry, then added middleware, as hosting does.
+        AIAgent checkpointed = BuildWorkflowAgent(executionEnvironment: null)
+            .WithFoundryCheckpointing(new ServiceCollection().BuildServiceProvider());
+        using var telemetry = new OpenTelemetryAgent(checkpointed, "Microsoft.Agents.AI.Foundry.Hosting.UnitTests.Readiness");
+        var check = BuildCheckFor(new PassThroughAgent(telemetry));
 
         // Act
-        AIAgent result = FoundryHostingExtensions.ApplyWorkflowCheckpointing(agent);
+        var result = await check.CheckHealthAsync(NewContext(), CancellationToken.None);
 
-        // Assert: a redirected copy is returned even locally; the SDK chooses its local backend.
-        Assert.NotSame(agent, result);
-        Assert.True(result.GetService<WorkflowAgentMetadata>()?.UsesOwnCheckpointStorage);
+        // Assert
+        Assert.Equal(HealthStatus.Healthy, result.Status);
     }
 
-    private static HostedWorkflowCheckpointingHealthCheck BuildCheckFor(AIAgent agent)
+    [Fact]
+    public async Task CheckHealthAsync_ScopedWorkflowAgentFactory_IsCreatedFromAScopeAsync()
     {
+        // Arrange: the factory resolves a scoped dependency, which fails from the root container when scopes
+        // are validated.
+        var environment = InProcessExecution.OffThread.WithCheckpointing(CheckpointManager.CreateInMemory());
         var services = new ServiceCollection();
-        services.AddSingleton(agent);
-
-        return new HostedWorkflowCheckpointingHealthCheck(services.BuildServiceProvider())
+        services.AddScoped(_ => new ScopedDependency());
+        var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        var agentSource = new FoundryHostedAgentSource(
+            sp =>
+            {
+                _ = sp.GetRequiredService<ScopedDependency>();
+                return BuildWorkflowAgent(environment);
+            },
+            ServiceLifetime.Scoped,
+            provider);
+        var check = new HostedWorkflowCheckpointingHealthCheck(provider, agentSource)
         {
             IsHosted = true,
         };
+
+        // Act
+        var result = await check.CheckHealthAsync(NewContext(), CancellationToken.None);
+
+        // Assert: the agent was resolved and inspected rather than failing the readiness probe.
+        Assert.Equal(HealthStatus.Unhealthy, result.Status);
+        Assert.Equal(["WorkflowAgent"], Assert.IsType<List<string>>(result.Data["incompatibleAgents"]));
     }
+
+    private static HostedWorkflowCheckpointingHealthCheck BuildCheckFor(AIAgent agent)
+        => new(new ServiceCollection().BuildServiceProvider(), new FoundryHostedAgentSource(agent))
+        {
+            IsHosted = true,
+        };
+
+    private sealed class ScopedDependency;
 
     private static AIAgent BuildWorkflowAgent(InProcessExecutionEnvironment? executionEnvironment)
     {

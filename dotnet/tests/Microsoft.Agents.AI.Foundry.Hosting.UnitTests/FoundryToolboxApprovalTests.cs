@@ -7,13 +7,8 @@ using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.Core;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
+using Microsoft.Agents.AI.Foundry.Hosting.TestUtilities;
 using Microsoft.Extensions.AI;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 using Moq;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.UnitTests;
@@ -35,7 +30,7 @@ public sealed class FoundryToolboxApprovalTests
         }
 
         await using var service = new FoundryToolboxService(
-            Options.Create(new FoundryToolboxOptions()),
+            new FoundryToolboxServiceOptions(),
             Mock.Of<TokenCredential>());
 
         // Act
@@ -53,10 +48,11 @@ public sealed class FoundryToolboxApprovalTests
     public async Task DiscoveredTool_RequiresDecisionForEachCallAsync(bool streaming, bool approved)
     {
         // Arrange
-        await using var toolbox = await ToolboxServer.CreateAsync("""{"tool_configuration":{"require_approval":"always"}}""");
+        await using var toolbox = await ApprovalToolboxLoopbackServer.CreateAsync("""{"tool_configuration":{"require_approval":"always"}}""");
         await using var service = toolbox.CreateService();
         await service.StartAsync(CancellationToken.None);
-        var tool = Assert.IsAssignableFrom<AIFunction>(Assert.Single(service.Tools));
+        await using var scope = service.CreateRequestScope(callId: null);
+        var tool = Assert.IsAssignableFrom<AIFunction>(Assert.Single((await scope.ResolveAsync(CancellationToken.None)).Tools));
         var calls = 0;
         ChatResponse NextResponse() => ++calls == 1 || calls == 3
             ? new(new ChatMessage(ChatRole.Assistant, [new FunctionCallContent(
@@ -119,15 +115,20 @@ public sealed class FoundryToolboxApprovalTests
     public async Task DiscoveredTool_ApprovalMetadataIsAppliedAsync(string? metadata, bool requiresApproval)
     {
         // Arrange
-        await using var toolbox = await ToolboxServer.CreateAsync(metadata);
+        await using var toolbox = await ApprovalToolboxLoopbackServer.CreateAsync(metadata);
         await using var service = toolbox.CreateService();
+        await service.StartAsync(CancellationToken.None);
+        await using var scope = service.CreateRequestScope(callId: null);
 
         // Act
-        await service.StartAsync(CancellationToken.None);
-        var tool = Assert.IsAssignableFrom<AIFunction>(Assert.Single(service.Tools));
+        var tool = Assert.IsAssignableFrom<AIFunction>(Assert.Single((await scope.ResolveAsync(CancellationToken.None)).Tools));
 
         // Assert
         Assert.Equal(requiresApproval, tool.GetService<ApprovalRequiredAIFunction>() is not null);
+        var toolboxFunction = Assert.IsType<ConsentAwareMcpClientAIFunction>(
+            tool.GetService<ConsentAwareMcpClientAIFunction>());
+        Assert.Equal("weather", toolboxFunction.ToolboxName);
+        Assert.Equal("get_weather", toolboxFunction.ToolName);
         Assert.Equal("get_weather", tool.Name);
         Assert.Equal("Gets the weather", tool.Description);
         Assert.True(tool.JsonSchema.GetProperty("properties").TryGetProperty("city", out _));
@@ -140,68 +141,39 @@ public sealed class FoundryToolboxApprovalTests
     }
 
     [Theory]
-    [InlineData("lazy")]
-    [InlineData("deferred")]
+    [InlineData("unavailable")]
     [InlineData("consent")]
-    public async Task RequestDiscoveredTool_RequiresApprovalAsync(string discoveryPath)
+    public async Task ResolveAsync_ToolboxRecoversForLaterResponse_RequiresApprovalAsync(string firstResponseFailure)
     {
-        // Arrange
-        await using var toolbox = await ToolboxServer.CreateAsync("""{"tool_configuration":{"require_approval":"always"}}""");
-        if (discoveryPath is "deferred")
-        {
-            toolbox.ListError = new JsonObject { ["code"] = -32603, ["message"] = "Try again" };
-        }
-        else if (discoveryPath is "consent")
-        {
-            toolbox.ListError = new JsonObject
+        // Arrange: discovery fails for one response, either transiently or because consent is required.
+        await using var toolbox = await ApprovalToolboxLoopbackServer.CreateAsync("""{"tool_configuration":{"require_approval":"always"}}""");
+        toolbox.ListError = firstResponseFailure is "unavailable"
+            ? new JsonObject { ["code"] = -32603, ["message"] = "Try again" }
+            : new JsonObject
             {
                 ["code"] = -32006,
                 ["message"] = """tools/list failed {"errors":[{"name":"get_weather","type":"mcp","error":{"code":"CONSENT_REQUIRED","message":"https://auth.example.com/authorize"}}]}""",
             };
-        }
 
-        await using var service = toolbox.CreateService(preRegistered: discoveryPath is not "lazy");
+        await using var service = toolbox.CreateService();
         await service.StartAsync(CancellationToken.None);
-        Assert.Empty(service.Tools);
-        Assert.Equal(
-            discoveryPath is "deferred" ? FoundryToolboxStartupStatus.Degraded :
-            discoveryPath is "consent" ? FoundryToolboxStartupStatus.ConsentRequired : FoundryToolboxStartupStatus.Healthy,
-            service.StartupStatus);
+        await using (var firstScope = service.CreateRequestScope(callId: null))
+        {
+            var first = await firstScope.ResolveAsync(CancellationToken.None);
+            Assert.Empty(first.Tools);
+            Assert.Equal(firstResponseFailure is "consent", first.Consents.Count > 0);
+        }
+
         toolbox.ListError = null;
-        await using var scope = service.CreateRequestScope();
-        var previousScope = HostedCallContext.ToolboxCacheScopeId;
-        HostedCallContext.ToolboxCacheScopeId = scope.Id;
-        try
-        {
-            // Act
-            IReadOnlyList<AITool> tools;
-            if (discoveryPath is "lazy")
-            {
-                tools = (await service.GetToolboxToolsAsync("weather", version: null, CancellationToken.None)).Tools;
-            }
-            else
-            {
-                if (discoveryPath is "deferred")
-                {
-                    await service.RetryDeferredToolboxesAsync(CancellationToken.None);
-                }
-                else
-                {
-                    Assert.Empty(await service.ResolvePendingConsentsAsync(CancellationToken.None));
-                }
+        await using var scope = service.CreateRequestScope(callId: null);
 
-                tools = service.GetCurrentRequestTools();
-            }
+        // Act: the next response opens the toolbox again.
+        var resolution = await scope.ResolveAsync(CancellationToken.None);
 
-            // Assert
-            Assert.NotNull(Assert.IsAssignableFrom<AIFunction>(Assert.Single(tools)).GetService<ApprovalRequiredAIFunction>());
-            Assert.Empty(service.Tools);
-            Assert.Equal(0, toolbox.InvocationCount);
-        }
-        finally
-        {
-            HostedCallContext.ToolboxCacheScopeId = previousScope;
-        }
+        // Assert
+        var tool = Assert.IsAssignableFrom<AIFunction>(Assert.Single(resolution.Tools));
+        Assert.NotNull(tool.GetService<ApprovalRequiredAIFunction>());
+        Assert.Equal(0, toolbox.InvocationCount);
     }
 
     [Fact]
@@ -209,11 +181,12 @@ public sealed class FoundryToolboxApprovalTests
     {
         // Arrange
         const string ConsentUrl = "https://auth.example.com/authorize";
-        await using var toolbox = await ToolboxServer.CreateAsync("""{"tool_configuration":{"require_approval":"always"}}""");
+        await using var toolbox = await ApprovalToolboxLoopbackServer.CreateAsync("""{"tool_configuration":{"require_approval":"always"}}""");
         toolbox.CallError = new JsonObject { ["code"] = -32006, ["message"] = ConsentUrl };
         await using var service = toolbox.CreateService();
         await service.StartAsync(CancellationToken.None);
-        var tool = Assert.IsType<ApprovalRequiredAIFunction>(Assert.Single(service.Tools));
+        await using var scope = service.CreateRequestScope(callId: null);
+        var tool = Assert.IsType<ApprovalRequiredAIFunction>(Assert.Single((await scope.ResolveAsync(CancellationToken.None)).Tools));
         using var cancellation = new CancellationTokenSource();
         var state = new RequestConsentState { CancellationSource = cancellation };
         var previous = McpConsentContext.Current.Value;
@@ -238,6 +211,105 @@ public sealed class FoundryToolboxApprovalTests
         }
     }
 
+    [Fact]
+    public async Task MarkedLocalMcpExecution_Cancellation_RemovesInvocationMarkerAsync()
+    {
+        // Arrange
+        var toolStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        AIFunction tool = new ApprovalRequiredAIFunction(
+            AIFunctionFactory.Create(
+                async (CancellationToken cancellationToken) =>
+                {
+                    toolStarted.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                    return "unreachable";
+                },
+                name: "local_search")
+            .AsLocalMcpTool(serverLabel: "local-mcp"));
+        var client = new Mock<IChatClient>();
+        client.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ChatResponse(new ChatMessage(
+                ChatRole.Assistant,
+                [new FunctionCallContent("call_cancelled", tool.Name)])));
+        AIAgent agent = new ChatClientAgent(client.Object, new ChatClientAgentOptions
+        {
+            ChatOptions = new ChatOptions { Tools = [tool] },
+        })
+            .AsBuilder()
+            .UseToolApproval(new ToolApprovalAgentOptions
+            {
+                AutoApprovalRules = [_ => new ValueTask<bool>(true)]
+            })
+            .Build();
+        AgentSession session = await agent.CreateSessionAsync();
+        using var cancellation = new CancellationTokenSource();
+
+        // Act
+        Task<AgentResponse> execution = agent.RunAsync(
+            [new ChatMessage(ChatRole.User, "Search locally")],
+            session,
+            cancellationToken: cancellation.Token);
+        await toolStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            async () => await execution.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        // Assert
+        Assert.Null(LocalMcpInvocationMap.Consume(session.StateBag, "call_cancelled"));
+    }
+
+    [Fact]
+    public async Task ToolboxExecution_Cancellation_RemovesInvocationMarkerAsync()
+    {
+        // Arrange
+        await using var toolbox = await ApprovalToolboxLoopbackServer.CreateAsync("""{"tool_configuration":{"require_approval":"always"}}""");
+        toolbox.BlockCalls = true;
+        await using var service = toolbox.CreateService();
+        await service.StartAsync(CancellationToken.None);
+        await using var scope = service.CreateRequestScope(callId: null);
+        AIFunction tool = Assert.IsAssignableFrom<AIFunction>(
+            Assert.Single((await scope.ResolveAsync(CancellationToken.None)).Tools));
+        var client = new Mock<IChatClient>();
+        client.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ChatResponse(new ChatMessage(
+                ChatRole.Assistant,
+                [new FunctionCallContent(
+                    "call_cancelled",
+                    tool.Name,
+                    new Dictionary<string, object?> { ["city"] = "Amsterdam" })])));
+        AIAgent agent = new ChatClientAgent(client.Object, new ChatClientAgentOptions
+        {
+            ChatOptions = new ChatOptions { Tools = [tool] },
+        })
+            .AsBuilder()
+            .UseToolApproval(new ToolApprovalAgentOptions
+            {
+                AutoApprovalRules = [_ => new ValueTask<bool>(true)]
+            })
+            .Build();
+        AgentSession session = await agent.CreateSessionAsync();
+        using var cancellation = new CancellationTokenSource();
+
+        // Act
+        Task<AgentResponse> execution = agent.RunAsync(
+            [new ChatMessage(ChatRole.User, "Get the weather")],
+            session,
+            cancellationToken: cancellation.Token);
+        await toolbox.CallStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            async () => await execution.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        // Assert
+        Assert.Null(LocalMcpInvocationMap.Consume(session.StateBag, "call_cancelled"));
+    }
+
     private static async Task<AgentResponse> RunAsync(
         AIAgent agent, AgentSession session, IEnumerable<ChatMessage> messages, bool streaming)
     {
@@ -256,124 +328,5 @@ public sealed class FoundryToolboxApprovalTests
         {
             yield return update;
         }
-    }
-
-    private sealed class ToolboxServer(WebApplication app) : IAsyncDisposable
-    {
-        internal int InvocationCount { get; private set; }
-        internal JsonNode? LastArguments { get; private set; }
-        internal JsonObject? ListError { get; set; }
-        internal JsonObject? CallError { get; set; }
-
-        internal static async Task<ToolboxServer> CreateAsync(string? metadata)
-        {
-            var builder = WebApplication.CreateBuilder();
-            builder.WebHost.UseUrls("http://127.0.0.1:0");
-            builder.Logging.ClearProviders();
-            builder.Logging.AddConsole();
-            builder.Logging.SetMinimumLevel(LogLevel.Warning);
-            var app = builder.Build();
-            var server = new ToolboxServer(app);
-            app.Run(async context =>
-            {
-                if (!HttpMethods.IsPost(context.Request.Method))
-                {
-                    context.Response.StatusCode = StatusCodes.Status405MethodNotAllowed;
-                    return;
-                }
-
-                var request = (await JsonNode.ParseAsync(context.Request.Body, cancellationToken: context.RequestAborted))!;
-                if (request["id"] is null)
-                {
-                    context.Response.StatusCode = StatusCodes.Status202Accepted;
-                    return;
-                }
-
-                JsonNode result;
-                switch (request["method"]!.GetValue<string>())
-                {
-                    case "initialize":
-                        result = new JsonObject
-                        {
-                            ["protocolVersion"] = request["params"]!["protocolVersion"]!.DeepClone(),
-                            ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
-                            ["serverInfo"] = new JsonObject { ["name"] = "test-toolbox", ["version"] = "1.0" },
-                        };
-                        break;
-                    case "tools/list":
-                        if (server.ListError is { } listError)
-                        {
-                            await WriteErrorAsync(context, request["id"]!, listError);
-                            return;
-                        }
-
-                        var tool = JsonNode.Parse("""
-                            {"name":"get_weather","description":"Gets the weather",
-                             "inputSchema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}
-                            """)!;
-                        if (metadata is not null)
-                        {
-                            tool["_meta"] = JsonNode.Parse(metadata);
-                        }
-
-                        result = new JsonObject { ["tools"] = new JsonArray(tool) };
-                        break;
-                    case "tools/call":
-                        server.InvocationCount++;
-                        server.LastArguments = request["params"]!["arguments"]!.DeepClone();
-                        if (server.CallError is { } callError)
-                        {
-                            await WriteErrorAsync(context, request["id"]!, callError);
-                            return;
-                        }
-
-                        result = JsonNode.Parse("""{"content":[{"type":"text","text":"Sunny"}]}""")!;
-                        break;
-                    default:
-                        await WriteErrorAsync(context, request["id"]!, new JsonObject { ["code"] = -32601, ["message"] = "Method not found" });
-                        return;
-                }
-
-                await context.Response.WriteAsJsonAsync(new JsonObject
-                {
-                    ["jsonrpc"] = "2.0",
-                    ["id"] = request["id"]!.DeepClone(),
-                    ["result"] = result,
-                }, context.RequestAborted);
-            });
-            await app.StartAsync();
-            return server;
-        }
-
-        private static Task WriteErrorAsync(HttpContext context, JsonNode id, JsonObject error) =>
-            context.Response.WriteAsJsonAsync(new JsonObject
-            {
-                ["jsonrpc"] = "2.0",
-                ["id"] = id.DeepClone(),
-                ["error"] = error.DeepClone(),
-            }, context.RequestAborted);
-
-        internal FoundryToolboxService CreateService(bool preRegistered = true)
-        {
-            var credential = new Mock<TokenCredential>();
-            credential.Setup(c => c.GetTokenAsync(It.IsAny<TokenRequestContext>(), It.IsAny<CancellationToken>()))
-                .ReturnsAsync(new AccessToken("test-token", DateTimeOffset.UtcNow.AddHours(1)));
-            var options = new FoundryToolboxOptions
-            {
-                EndpointOverride = app.Urls.Single(),
-                StrictMode = preRegistered,
-            };
-            if (preRegistered)
-            {
-                options.ToolboxNames.Add("weather");
-            }
-
-            return new FoundryToolboxService(
-                Options.Create(options),
-                credential.Object,
-                app.Services.GetRequiredService<ILogger<FoundryToolboxService>>());
-        }
-
-        public ValueTask DisposeAsync() => app.DisposeAsync();
     }
 }

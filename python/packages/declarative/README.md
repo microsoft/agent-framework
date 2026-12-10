@@ -22,9 +22,32 @@ This package ships at two different stability levels:
   **experimental** and may change or be removed in future versions without notice.
   Using any of these symbols emits an `ExperimentalWarning` on first use.
 
+`WorkflowFactory` creates its default `AgentFactory` lazily when loading an
+agent definition from the workflow's `agents` section, including references to
+agent YAML files. That path uses the experimental declarative-agent APIs and
+emits the corresponding warning. When no custom `agent_factory` is supplied,
+`WorkflowFactory` loads `env_file` during initialization, independently of agent
+creation. Workflow expressions such as `=Env.NAME` can read those variables when
+`restrict_env_to_configuration=False`; explicit `configuration` values still
+take precedence.
+
+Workflows containing only workflow actions use the stable workflow APIs. To use
+agents through that surface, create them with the appropriate client and pass
+them through `WorkflowFactory(agents=...)` or `register_agent(...)`. Registered
+agents take precedence over matching YAML definitions and bypass declarative
+agent loading.
+
 ## Declarative features
 
 The declarative packages provides support for building agents based on a declarative yaml specification.
+
+## Agent loading diagnostics
+
+When workflow agent creation fails, the error log identifies the agent and exception
+type without including the raw exception message, which can contain referenced-file
+content. The raised `DeclarativeWorkflowError` retains the original error details and
+exception cause for application diagnostics. Applications must not expose those details
+to callers who are not authorized to read the referenced configuration.
 
 ## HTTP request client ownership and cookies
 
@@ -72,7 +95,7 @@ on HTTPX internals. Compatibility tests cover HTTPX 0.27.0 and 0.28.1.
 
 ## MCP handler session lifetime
 
-**Breaking change:** `DefaultMCPToolHandler` creates and closes a fresh MCP
+**Security fix:** `DefaultMCPToolHandler` creates and closes a fresh MCP
 tool/session for every invocation, including `tools/list`. Independently
 constructed workflows may safely share a handler without sharing MCP protocol
 state, even with identical endpoint and header configuration. There is no
@@ -91,8 +114,13 @@ produce `MCPToolResult(is_error=True)` and populate `output.result` with an erro
 string. Custom handlers should return error results only for tool-level errors;
 raised exceptions are not converted into workflow results.
 
-The handler no longer accepts `cache_max_size` or implements `aclose()` or an
-async context manager. Replace `async with DefaultMCPToolHandler() as handler:`
+The legacy `cache_max_size` parameter is accepted for compatibility, but is
+deprecated and ignored. Passing any non-`None` value emits `DeprecationWarning`;
+the value is not validated. Omitting it or passing `None` emits no warning.
+It cannot restore session caching or sharing.
+
+The handler no longer implements `aclose()` or an async context manager.
+Replace `async with DefaultMCPToolHandler() as handler:`
 with `handler = DefaultMCPToolHandler()` and remove handler shutdown calls.
 Continue to manage caller-owned HTTP clients with their own context manager.
 Hosts must cancel and await active invocations before closing borrowed clients;

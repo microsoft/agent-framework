@@ -4,5 +4,5 @@ namespace Microsoft.Agents.AI.Foundry.Hosting;
 
 internal enum FeatureIndex
 {
-    FoundryHosting = 53,
+    FoundryToolbox = 52,
 }

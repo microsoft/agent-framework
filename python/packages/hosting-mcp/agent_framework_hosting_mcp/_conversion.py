@@ -70,18 +70,24 @@ def mcp_from_run(
     ``AgentResponse`` values are flattened in message order. User-role
     messages are omitted. Text, external URI, and inline data content become
     the corresponding native MCP content block types. Content-level metadata
-    is preserved in each block's ``_meta`` field.
+    is preserved in each block's ``_meta`` field. Content marked as requiring
+    user input raises because MCP result conversion does not manage continuation.
 
     Args:
-        result: A completed response or response message.
+        result: Current-run output, not replayed conversation history.
 
     Returns:
         Native MCP content blocks ready for a ``CallToolResult``.
 
     Raises:
-        ValueError: If Agent Framework data content contains an invalid data URI.
+        ValueError: If the output requires user input or data content contains an invalid data URI.
     """
     items: Sequence[Message] = result.messages if isinstance(result, AgentResponse) else [result]
+    if any(content.user_input_request for item in items for content in item.contents):
+        raise ValueError(
+            "The agent requires external input. MCP tool result conversion does not manage "
+            "human-in-the-loop continuation; handle it in the application contract."
+        )
 
     blocks: list[types.ContentBlock] = []
     for item in items:

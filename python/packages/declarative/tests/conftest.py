@@ -5,11 +5,24 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from agent_framework import (
+    BaseChatClient,
+    ChatOptions,
+    ChatResponse,
+    ChatResponseUpdate,
+    FunctionInvocationLayer,
+    FunctionTool,
+    Message,
+    ResponseStream,
+    _feature_stage,
+)
+from pydantic import BaseModel, field_validator
 
 if TYPE_CHECKING:
     import httpx2 as httpx
@@ -18,6 +31,88 @@ if TYPE_CHECKING:
 # Skip all tests in this directory on Python 3.14+ because powerfx doesn't support it yet
 if sys.version_info >= (3, 14):
     collect_ignore_glob = ["test_*.py"]
+
+
+class _FunctionCallingTestClient(FunctionInvocationLayer[ChatOptions], BaseChatClient[ChatOptions]):
+    """Minimal client that exercises the real function-invocation layer."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.responses: list[ChatResponse] = []
+
+    def _inner_get_response(
+        self,
+        *,
+        messages: Sequence[Message],
+        stream: bool,
+        options: Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Awaitable[ChatResponse] | ResponseStream[ChatResponseUpdate, ChatResponse]:
+        if stream:
+            raise AssertionError("Streaming is not supported by this test client.")
+
+        async def get_response() -> ChatResponse:
+            return self.responses.pop(0)
+
+        return get_response()
+
+
+@pytest.fixture
+def function_call_client() -> _FunctionCallingTestClient:
+    """Create a client backed by the framework function-invocation layer."""
+    return _FunctionCallingTestClient()
+
+
+@pytest.fixture(params=[False, True], ids=["sync", "async"])
+def validated_function_tool(request: pytest.FixtureRequest) -> tuple[FunctionTool, list[str], list[Any]]:
+    class Arguments(BaseModel):
+        value: str
+
+        @field_validator("value")
+        @classmethod
+        def validate_value(cls, value: str) -> str:
+            value = value.strip()
+            if value not in {"allowed", "fail"}:
+                raise ValueError("Value is not allowed")
+            return value
+
+    calls: list[str] = []
+    parsed_results: list[Any] = []
+
+    def execute(value: str) -> dict[str, str]:
+        calls.append(value)
+        if value == "fail":
+            raise ValueError("Tool execution failed")
+        return {"value": value}
+
+    async def execute_async(value: str) -> dict[str, str]:
+        return execute(value)
+
+    def parse_result(result: Any) -> str:
+        parsed_results.append(result)
+        return "parsed result"
+
+    registered_tool = FunctionTool(
+        name="validated_tool",
+        description="Validate inputs before executing.",
+        func=execute_async if request.param else execute,
+        input_model=Arguments,
+        result_parser=parse_result,
+    )
+    return registered_tool, calls, parsed_results
+
+
+@pytest.fixture
+def fresh_feature_warnings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate once-per-feature warnings from other tests."""
+    monkeypatch.setattr(_feature_stage, "_WARNED_FEATURES", set())
+
+
+def pytest_configure() -> None:
+    """Ensure the declarative test directory is on sys.path so helper modules can be imported by name."""
+    test_dir = str(Path(__file__).resolve().parent / "declarative")
+    if test_dir not in sys.path:
+        sys.path.insert(0, test_dir)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

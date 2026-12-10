@@ -4,7 +4,7 @@ description = "Debug UI for Microsoft Agent Framework with OpenAI-compatible API
 authors = [{ name = "Microsoft", email = "af-support@microsoft.com"}]
 readme = "README.md"
 requires-python = ">=3.11"
-version = "1.0.0b261030"
+version = "1.0.0b261208"
 license-files = ["LICENSE"]
 urls.homepage = "https://github.com/microsoft/agent-framework"
 urls.source = "https://github.com/microsoft/agent-framework/tree/main/python"
@@ -23,7 +23,7 @@ classifiers = [
   "Typing :: Typed",
 ]
  dependencies = [
-     "agent-framework-core>=1.23.0,<2",
+     "agent-framework-core>=1.27.0,<2",
      "openai>=2.45.0,<4",
      "opentelemetry-sdk>=1.39.0,<2",
      "fastapi>=0.115.0,<0.163.0",
@@ -32,13 +32,13 @@ classifiers = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest==9.1.1",
-    "watchdog==6.0.0",
+    "pytest==9.2.0",
+    "watchdog==7.1.0",
     "agent-framework-orchestrations>=1.0,<2.0",
 ]
 all = [
-    "pytest==9.1.1",
-    "watchdog==6.0.0",
+    "pytest==9.2.0",
+    "watchdog==7.1.0",
 ]
 
 [project.scripts]

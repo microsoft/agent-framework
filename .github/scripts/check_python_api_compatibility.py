@@ -255,14 +255,20 @@ def _write_summary(
         lines.extend(
             [
                 "",
-                "Published API breakages were acknowledged by the `breaking change` label.",
+                (
+                    "Published API breakages were acknowledged by the `breaking change` label "
+                    + "or `!` in the PR title, e.g. `feat(python:core)!: ...`."
+                ),
             ]
         )
     elif breakages:
         lines.extend(
             [
                 "",
-                "Restore compatibility or acknowledge the intentional break with the `breaking change` label.",
+                (
+                    "Restore compatibility or acknowledge the intentional break with the `breaking change` label "
+                    + "or `!` in the PR title, e.g. `feat(python:core)!: ...`."
+                ),
             ]
         )
 

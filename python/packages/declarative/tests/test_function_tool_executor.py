@@ -19,6 +19,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from agent_framework import FunctionTool
 
 try:
     import powerfx  # noqa: F401
@@ -246,6 +247,95 @@ class TestInvokeFunctionToolExecutor:
 
 class TestInvokeFunctionToolWithWorkflowFactory:
     """Tests for InvokeFunctionTool with WorkflowFactory registration."""
+
+    @pytest.mark.parametrize("requires_approval", [False, True])
+    @pytest.mark.parametrize("value", ["blocked", " allowed "])
+    async def test_registered_tool_input_validation(
+        self,
+        validated_function_tool: tuple[FunctionTool, list[str], list[Any]],
+        requires_approval: bool,
+        value: str,
+    ) -> None:
+        registered_tool, calls, parsed_results = validated_function_tool
+        if requires_approval:
+            registered_tool.approval_mode = "always_require"
+        result_field = "error" if value == "blocked" else "value"
+        yaml_content = f"""
+name: registered_tool_validation
+inputs:
+  value:
+    type: string
+actions:
+  - kind: InvokeFunctionTool
+    id: invoke
+    functionName: validated_tool
+    requireApproval: false
+    arguments:
+      value: =Workflow.Inputs.value
+    output:
+      result: Local.result
+      autoSend: false
+  - kind: SendActivity
+    id: output
+    activity:
+      text: =Local.result.{result_field}
+"""
+        factory = WorkflowFactory().register_tool("validated_tool", registered_tool)
+        workflow = factory.create_workflow_from_yaml(yaml_content)
+
+        events = await workflow.run({"value": value})
+        if requires_approval:
+            requests = events.get_request_info_events()
+            assert len(requests) == 1
+            assert calls == []
+            assert registered_tool.invocation_count == 0
+            events = await workflow.run(responses={requests[0].request_id: ToolApprovalResponse(approved=True)})
+        else:
+            assert events.get_request_info_events() == []
+
+        outputs = events.get_outputs()
+        if value == "blocked":
+            assert calls == []
+            assert registered_tool.invocation_count == 0
+            assert len(outputs) == 1
+            assert "Value is not allowed" in outputs[0]
+        else:
+            assert calls == ["allowed"]
+            assert registered_tool.invocation_count == 1
+            assert outputs == ["allowed"]
+        assert parsed_results == []
+
+    @pytest.mark.parametrize("fails", [False, True])
+    async def test_registered_tool_invocation_limits(
+        self,
+        validated_function_tool: tuple[FunctionTool, list[str], list[Any]],
+        mock_state: MagicMock,
+        fails: bool,
+    ) -> None:
+        from agent_framework.exceptions import ToolException
+
+        registered_tool, calls, _ = validated_function_tool
+        if fails:
+            registered_tool.max_invocation_exceptions = 1
+        else:
+            registered_tool.max_invocations = 1
+        executor = InvokeFunctionToolExecutor({"kind": "InvokeFunctionTool", "id": "invoke"})
+        state = DeclarativeWorkflowState(mock_state)
+        arguments = {"value": "fail" if fails else "allowed"}
+
+        if fails:
+            with pytest.raises(ValueError, match="Tool execution failed"):
+                await executor._invoke_tool(registered_tool, "validated_tool", arguments, state)
+        else:
+            assert await executor._invoke_tool(registered_tool, "validated_tool", arguments, state) == {
+                "value": "allowed"
+            }
+
+        with pytest.raises(ToolException, match="maximum exception limit" if fails else "maximum invocation limit"):
+            await executor._invoke_tool(registered_tool, "validated_tool", arguments, state)
+        assert calls == [arguments["value"]]
+        assert registered_tool.invocation_count == 1
+        assert registered_tool.invocation_exception_count == int(fails)
 
     @pytest.mark.asyncio
     async def test_register_tool_method(self):

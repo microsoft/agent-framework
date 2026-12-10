@@ -49,6 +49,20 @@ public sealed class AggregatorPromptAgentFactoryTests
         Assert.Equal(agentToReturn, agent);
     }
 
+    [Fact]
+    public async Task CreateFromYamlAsync_ReportsUnsupportedAgentWhenNoFactoryAcceptsItAsync()
+    {
+        // Arrange
+        var factory = new AggregatorPromptAgentFactory([new TestAgentFactory()]);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            factory.CreateFromYamlAsync(PromptAgents.AgentWithOutputSchema, TestContext.Current.CancellationToken));
+
+        // Assert
+        Assert.Contains("is not supported", exception.Message, StringComparison.Ordinal);
+    }
+
     private sealed class TestAgentFactory : PromptAgentFactory
     {
         private readonly AIAgent? _agentToReturn;

@@ -3,12 +3,14 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Shared.Diagnostics;
 
 namespace Microsoft.Agents.AI.Tools.Shell;
 
@@ -67,7 +69,7 @@ internal sealed class ShellSession : IAsyncDisposable
 
     private readonly ResolvedShell _shell;
     private readonly string? _workingDirectory;
-    private readonly bool _confineWorkingDirectory;
+    private readonly bool _resetWorkingDirectoryEachCall;
     private readonly IReadOnlyDictionary<string, string?>? _environment;
     private readonly bool _cleanEnvironment;
     private readonly int _maxOutputBytes;
@@ -93,14 +95,14 @@ internal sealed class ShellSession : IAsyncDisposable
     public ShellSession(
         ResolvedShell shell,
         string? workingDirectory,
-        bool confineWorkingDirectory,
+        bool resetWorkingDirectoryEachCall,
         IReadOnlyDictionary<string, string?>? environment,
         bool cleanEnvironment,
         int maxOutputBytes)
     {
         this._shell = shell;
         this._workingDirectory = workingDirectory;
-        this._confineWorkingDirectory = confineWorkingDirectory;
+        this._resetWorkingDirectoryEachCall = resetWorkingDirectoryEachCall;
         this._environment = environment;
         this._cleanEnvironment = cleanEnvironment;
         this._maxOutputBytes = maxOutputBytes;
@@ -200,6 +202,8 @@ internal sealed class ShellSession : IAsyncDisposable
                     }
                 }
             }
+
+            EnvironmentSanitizer.RestrictExecutableSearch(startInfo.Environment);
 
             this._stdoutBuf.Clear();
             this._stderrBuf.Clear();
@@ -559,10 +563,11 @@ internal sealed class ShellSession : IAsyncDisposable
 
     private string BuildScript(string command, string sentinel)
     {
-        // Idempotent re-anchor: in confined mode every command is prefixed
-        // with a `cd` back to the configured workdir so a `cd` inside one
-        // command doesn't leak to the next.
-        var effective = this.MaybeReanchor(command);
+        // Idempotent reset: when enabled, every command is prefixed with a
+        // `cd` back to the configured workdir so a `cd` inside one command
+        // doesn't leak to the next. This only sets the starting directory;
+        // it does not restrict what the command can reach.
+        var effective = this.MaybeResetWorkingDirectory(command);
 
         if (this._shell.Kind == ShellKind.PowerShell)
         {
@@ -615,9 +620,9 @@ internal sealed class ShellSession : IAsyncDisposable
                $"printf '\\n{sentinel}_%s\\n' \"$__af_rc\"\n";
     }
 
-    private string MaybeReanchor(string command)
+    private string MaybeResetWorkingDirectory(string command)
     {
-        if (!this._confineWorkingDirectory || string.IsNullOrEmpty(this._workingDirectory))
+        if (!this._resetWorkingDirectoryEachCall || string.IsNullOrEmpty(this._workingDirectory))
         {
             return command;
         }
@@ -699,7 +704,7 @@ internal sealed class ShellSession : IAsyncDisposable
         await Task.CompletedTask.ConfigureAwait(false);
     }
 
-    private static bool TryFindSetsid(out string fullPath)
+    private static bool TryFindSetsid([NotNullWhen(true)] out string? fullPath)
     {
         // Check well-known locations first to avoid PATH-based lookups when possible.
         foreach (var c in new[] { "/usr/bin/setsid", "/bin/setsid", "/usr/local/bin/setsid" })
@@ -711,25 +716,7 @@ internal sealed class ShellSession : IAsyncDisposable
             }
         }
         // Fall back to PATH.
-        var pathEnv = Environment.GetEnvironmentVariable("PATH");
-        if (!string.IsNullOrEmpty(pathEnv))
-        {
-            foreach (var dir in pathEnv!.Split(Path.PathSeparator))
-            {
-                if (string.IsNullOrEmpty(dir))
-                {
-                    continue;
-                }
-                var candidate = Path.Combine(dir, "setsid");
-                if (File.Exists(candidate))
-                {
-                    fullPath = candidate;
-                    return true;
-                }
-            }
-        }
-        fullPath = string.Empty;
-        return false;
+        return PathValidation.TryFindOnPath(Environment.GetEnvironmentVariable("PATH"), "setsid", out fullPath);
     }
 
     private static class NativeMethods

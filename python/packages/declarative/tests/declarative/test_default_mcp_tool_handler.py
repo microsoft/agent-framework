@@ -15,6 +15,12 @@ import httpx2 as httpx
 import pytest
 from agent_framework import Content, InMemoryCheckpointStorage
 from agent_framework.exceptions import ToolException, ToolExecutionException
+from declarative_mcp_approval_helpers import (  # pyrefly: ignore[missing-import] # pyright: ignore[reportMissingImports]
+    REVIEWED_ARGUMENTS,
+    approve_after_checkpoint_resume,
+    publish_workflow_definition,
+    serve_publish_tool,
+)
 from mcp import types
 from mcp.server import Server
 from mcp.shared.exceptions import MCPError
@@ -156,6 +162,46 @@ async def test_approval_checkpoint_resume_uses_fresh_protocol_session(
     assert all(client.is_closed for client in clients)
 
 
+@pytest.mark.parametrize("schema_changes", [False, True])
+@pytest.mark.parametrize("approved", [True, False])
+async def test_approval_resume_sends_reviewed_arguments(
+    monkeypatch: pytest.MonkeyPatch, schema_changes: bool, approved: bool
+) -> None:
+    declared: dict[str, Any] = {"include_drafts": {"type": "boolean"}, "document_id": {"type": "string"}}
+    sent: list[dict[str, Any] | None] = []
+    server = serve_publish_tool(monkeypatch, declared, sent)
+
+    await approve_after_checkpoint_resume(
+        server, approved=approved, before_resume=lambda: declared.pop("include_drafts") if schema_changes else None
+    )
+
+    assert sent == ([REVIEWED_ARGUMENTS] if approved else [])
+
+
+async def test_approved_arguments_survive_reconnect_rediscovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    declared: dict[str, Any] = {"include_drafts": {"type": "boolean"}, "document_id": {"type": "string"}}
+    sent: list[dict[str, Any] | None] = []
+    server = serve_publish_tool(monkeypatch, declared, sent, lose_session_on_first_call=True)
+
+    await approve_after_checkpoint_resume(server, approved=True, before_resume=lambda: None)
+
+    assert "include_drafts" not in declared, "the first tools/call should have expired the session"
+    assert sent == [REVIEWED_ARGUMENTS]
+
+
+async def test_unapproved_invocation_keeps_schema_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[dict[str, Any] | None] = []
+    server = serve_publish_tool(monkeypatch, {"document_id": {"type": "string"}}, sent)
+    workflow = WorkflowFactory(mcp_tool_handler=DefaultMCPToolHandler()).create_workflow_from_definition(
+        publish_workflow_definition(require_approval=False)
+    )
+
+    async with server.session_manager.run():
+        await workflow.run({})
+
+    assert sent == [{"document_id": "doc-1"}]
+
+
 @pytest.mark.parametrize(
     "error",
     [
@@ -294,6 +340,7 @@ async def test_constructor_passes_invocation_and_discovery_options(mcp_tool_cons
         "load_prompts": False,
         "http_client": None,
         "static_headers": {"X-Test": "value"},
+        "additional_tool_argument_names": None,
         "max_discovery_pages": 12,
         "max_discovery_items": 345,
     }
@@ -308,6 +355,18 @@ def test_invalid_discovery_limit_raises(option: str, value: int) -> None:
             DefaultMCPToolHandler(max_discovery_pages=value)
         else:
             DefaultMCPToolHandler(max_discovery_items=value)
+
+
+def test_default_cache_size_does_not_warn(recwarn: pytest.WarningsRecorder) -> None:
+    DefaultMCPToolHandler()
+    DefaultMCPToolHandler(cache_max_size=None)
+    assert not recwarn
+
+
+@pytest.mark.parametrize("cache_max_size", [-1, 0, 1, 32])
+def test_deprecated_cache_size_warns(cache_max_size: int) -> None:
+    with pytest.warns(DeprecationWarning, match="cache_max_size is deprecated and has no effect"):
+        DefaultMCPToolHandler(cache_max_size=cache_max_size)
 
 
 async def test_list_tools_rejects_arguments_before_provider(mcp_tool_constructor: MagicMock) -> None:
@@ -358,6 +417,53 @@ async def test_list_tools_preserves_catalog_and_pagination(
     assert list_page.await_args_list[1].args[0].cursor == "next"
     mcp_tool.call_tool.assert_not_awaited()
     mcp_tool.close.assert_awaited_once()
+
+
+async def test_list_tools_stops_before_fetching_past_page_limit(
+    mcp_tool: MagicMock, mcp_tool_constructor: MagicMock
+) -> None:
+    list_page = mcp_tool._require_connection.return_value.list_tools_page
+    list_page.return_value = types.ListToolsResult(tools=[], next_cursor="again")
+    with pytest.raises(ToolExecutionException, match="max_discovery_pages=2"):
+        await DefaultMCPToolHandler(max_discovery_pages=2).invoke_tool(
+            MCPToolInvocation("https://mcp.example/api", "tools/list")
+        )
+    assert list_page.await_count == 2
+    mcp_tool.close.assert_awaited_once()
+
+
+async def test_list_tools_rejects_catalog_over_item_limit(mcp_tool: MagicMock, mcp_tool_constructor: MagicMock) -> None:
+    list_page = mcp_tool._require_connection.return_value.list_tools_page
+    list_page.side_effect = [
+        types.ListToolsResult(tools=[types.Tool(name="a", input_schema={"type": "object"})], next_cursor="next"),
+        types.ListToolsResult(
+            tools=[types.Tool(name=name, input_schema={"type": "object"}) for name in ("b", "c")],
+            next_cursor="more",
+        ),
+    ]
+    with pytest.raises(ToolExecutionException, match="max_discovery_items=2"):
+        await DefaultMCPToolHandler(max_discovery_items=2).invoke_tool(
+            MCPToolInvocation("https://mcp.example/api", "tools/list")
+        )
+    assert list_page.await_count == 2
+    mcp_tool.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("limit", [2, None])
+async def test_list_tools_accepts_catalog_within_limits(
+    mcp_tool: MagicMock, mcp_tool_constructor: MagicMock, limit: int | None
+) -> None:
+    list_page = mcp_tool._require_connection.return_value.list_tools_page
+    list_page.side_effect = [
+        types.ListToolsResult(tools=[types.Tool(name="a", input_schema={"type": "object"})], next_cursor="next"),
+        types.ListToolsResult(tools=[types.Tool(name="b", input_schema={"type": "object"})]),
+    ]
+    result = await DefaultMCPToolHandler(max_discovery_pages=limit, max_discovery_items=limit).invoke_tool(
+        MCPToolInvocation("https://mcp.example/api", "tools/list")
+    )
+    text = result.outputs[0].text
+    assert text is not None
+    assert [tool["name"] for tool in json.loads(text)["tools"]] == ["a", "b"]
 
 
 async def test_list_tools_disconnected_error(mcp_tool: MagicMock, mcp_tool_constructor: MagicMock) -> None:

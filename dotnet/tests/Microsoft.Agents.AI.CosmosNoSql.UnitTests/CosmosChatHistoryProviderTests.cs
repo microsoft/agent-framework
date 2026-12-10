@@ -37,7 +37,7 @@ namespace Microsoft.Agents.AI.CosmosNoSql.UnitTests;
 /// - Run specific test category in preserve mode: $env:COSMOSDB_PRESERVE_CONTAINERS="true"; dotnet test tests/Microsoft.Agents.AI.CosmosNoSql.UnitTests/ --filter "Category=CosmosDB"
 /// - Reset to cleanup mode: $env:COSMOSDB_PRESERVE_CONTAINERS=""; dotnet test tests/Microsoft.Agents.AI.CosmosNoSql.UnitTests/
 /// </summary>
-[Collection("CosmosDB")]
+[Collection(nameof(FeatureUsageTestGroup))]
 public sealed class CosmosChatHistoryProviderTests : IAsyncLifetime, IDisposable
 {
     private static readonly AIAgent s_mockAgent = new Moq.Mock<AIAgent>().Object;
@@ -751,7 +751,7 @@ public sealed class CosmosChatHistoryProviderTests : IAsyncLifetime, IDisposable
         // Wait a moment for eventual consistency
         await Task.Delay(100);
 
-        // Act - Create a new provider that uses a different intializer, but we will use the same session.
+        // Act - Create a new provider that uses a different initializer, but we will use the same session.
         using var newStore = new CosmosChatHistoryProvider(this._connectionString, s_testDatabaseId, HierarchicalTestContainerId,
             _ => new CosmosChatHistoryProvider.State(Guid.NewGuid().ToString()));
 

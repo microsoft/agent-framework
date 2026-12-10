@@ -23,10 +23,17 @@ from agent_framework import (
 )
 from agent_framework._telemetry import FeatureIndex, mark_feature_used
 from agent_framework._vector_filters import FilterExpression
-from agent_framework._vectors import EmbeddingClient, SearchType, Vector
+from agent_framework._vectors import (
+    _VECTOR_MODEL_REGISTRY,  # pyright: ignore[reportPrivateUsage]
+    EmbeddingClient,
+    SearchType,
+    Vector,
+)
 from agent_framework.exceptions import IntegrationException, IntegrationInvalidResponseException
 from bson import BSON
 from bson.errors import InvalidDocument
+from bson.int64 import Int64
+from bson.raw_bson import RawBSONDocument
 from pymongo import AsyncMongoClient, ReplaceOne
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.asynchronous.database import AsyncDatabase
@@ -37,9 +44,9 @@ KeyT = TypeVar("KeyT", default=Any)
 ModelT = TypeVar("ModelT", default=Any)
 
 _Document = dict[str, Any]
-_ClientType = AsyncMongoClient[_Document]
-_DatabaseType = AsyncDatabase[_Document]
-_CollectionType = AsyncCollection[_Document]
+_ClientType = AsyncMongoClient[_Document] | AsyncMongoClient[RawBSONDocument]
+_DatabaseType = AsyncDatabase[_Document] | AsyncDatabase[RawBSONDocument]
+_CollectionType = AsyncCollection[_Document] | AsyncCollection[RawBSONDocument]
 
 _MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
 _MAX_ID_BYTES = 2 * 1024
@@ -108,6 +115,35 @@ def _validate_collection_name(name: Any) -> str:
     return name
 
 
+class _AzureDocumentDBDatabaseSettings(TypedDict, total=False):
+    database_name: str | None
+
+
+class _AzureDocumentDBCollectionSettings(TypedDict, total=False):
+    collection_name: str | None
+
+
+def _resolve_resource_name(value: str | None, kind: str) -> str:
+    if value is None:
+        if kind == "database":
+            settings = load_settings(
+                _AzureDocumentDBDatabaseSettings,
+                env_prefix="AZURE_DOCUMENTDB_",
+                required_fields=["database_name"],
+            )
+            value = settings.get("database_name")
+        else:
+            settings = load_settings(
+                _AzureDocumentDBCollectionSettings,
+                env_prefix="AZURE_DOCUMENTDB_",
+                required_fields=["collection_name"],
+            )
+            value = settings.get("collection_name")
+    if kind == "database":
+        return _validate_database_name(value)
+    return _validate_collection_name(value)
+
+
 def _validate_storage_name(name: str, *, indexed: bool) -> str:
     encoded = name.encode("utf-8")
     if not name or "\0" in name or "." in name or name.startswith("$"):
@@ -163,29 +199,18 @@ def _create_client(
     env_file_encoding: str | None,
 ) -> _Client:
     if database is not None:
-        if any(
-            value is not None
-            for value in (
-                connection_string,
-                database_name,
-                client,
-                client_options,
-                env_file_path,
-                env_file_encoding,
-            )
-        ):
-            raise ValueError("database cannot be combined with a client or connection settings.")
+        if client is not None:
+            raise ValueError("Provide at most one of client or database.")
         if not isinstance(database, AsyncDatabase):
             raise TypeError("database must be a PyMongo AsyncDatabase.")
+        resolved_name = _validate_database_name(database.name)
+        if database_name is not None and database_name != resolved_name:
+            raise ValueError("database_name must match the injected database.")
         return _Client(database.client, database, owned=False)
     if client is not None:
-        if any(value is not None for value in (connection_string, client_options, env_file_path, env_file_encoding)):
-            raise ValueError("client cannot be combined with connection settings or client_options.")
         if not isinstance(client, AsyncMongoClient):
             raise TypeError("client must be a PyMongo AsyncMongoClient.")
-        if database_name is None:
-            raise ValueError("database_name is required with an injected client.")
-        resolved_database_name = _validate_database_name(database_name)
+        resolved_database_name = _resolve_resource_name(database_name, "database")
         return _Client(client, client[resolved_database_name], owned=False)
 
     settings = load_settings(
@@ -222,6 +247,17 @@ def _prepare_key(value: Any, expected_type: str | None) -> str | int:
             raise ValueError(f"Azure DocumentDB string keys cannot exceed {_MAX_ID_BYTES} UTF-8 bytes.")
     elif not -(2**63) <= value < 2**63:
         raise ValueError("Azure DocumentDB integer keys must fit a signed 64-bit BSON integer.")
+    return value
+
+
+def _normalize_returned_ints(value: Any) -> Any:
+    """Convert returned mappings to dicts and BSON ``Int64`` values to plain ints."""
+    if isinstance(value, Int64):
+        return int(value)
+    if isinstance(value, Mapping):
+        return {key: _normalize_returned_ints(item) for key, item in cast(Mapping[Any, Any], value).items()}
+    if isinstance(value, list):
+        return [_normalize_returned_ints(item) for item in cast(list[Any], value)]
     return value
 
 
@@ -610,38 +646,41 @@ class AzureDocumentDBCollection(
         Args:
             record_type: Registered model type, or ``dict`` with an explicit definition.
             connection_string: MongoDB connection string for a connector-owned client.
-            database_name: Database selected for a created or injected client.
-            client: Caller-owned PyMongo async client. Requires ``database_name``.
-            database: Caller-owned resolved PyMongo async database.
-            collection: Caller-owned resolved PyMongo async collection.
+                Ignored when a client, database, or collection is injected.
+            database_name: Database selected for a created or injected client. An injected account
+                client falls back to ``AZURE_DOCUMENTDB_DATABASE_NAME`` when this is omitted.
+            client: Caller-owned PyMongo async client taking precedence over connection settings.
+            database: Caller-owned resolved PyMongo async database taking precedence over connection settings.
+            collection: Caller-owned resolved PyMongo async collection taking precedence over connection settings.
             client_options: Created-client options limited to ``tls``, ``retryWrites``, and ``appname``.
+                Ignored when a client, database, or collection is injected.
             definition: Explicit dictionary schema.
-            collection_name: Collection name overriding the model definition.
+            collection_name: Collection name overriding the model definition. With an injected client
+                or database, ``AZURE_DOCUMENTDB_COLLECTION_NAME`` is the fallback when neither an
+                explicit value nor the model definition supplies a name.
             embedding_generator: Default local embedding generator.
-            env_file_path: Optional selected settings file.
-            env_file_encoding: Encoding of the selected settings file.
+            env_file_path: Optional selected settings file, ignored for injected objects.
+            env_file_encoding: Encoding of the selected settings file, ignored for injected objects.
         """
         if collection is not None:
             if not isinstance(collection, AsyncCollection):
                 raise TypeError("collection must be a PyMongo AsyncCollection.")
+            if client is not None or database is not None:
+                raise ValueError("Provide at most one of client, database, or collection.")
             if collection_name is not None and collection_name != collection.name:
                 raise ValueError("collection_name must match the injected collection.")
-            if any(
-                value is not None
-                for value in (
-                    connection_string,
-                    database_name,
-                    client,
-                    database,
-                    client_options,
-                    env_file_path,
-                    env_file_encoding,
-                )
-            ):
-                raise ValueError("collection cannot be combined with a client, database, or connection settings.")
             resolved_collection_name = collection.name
         else:
             resolved_collection_name = collection_name
+        if collection is not None or client is not None or database is not None:
+            registration = _VECTOR_MODEL_REGISTRY.get(record_type)
+            registered_definition = definition or (registration.definition if registration is not None else None)
+            configured_name = (
+                resolved_collection_name
+                if resolved_collection_name is not None
+                else getattr(registered_definition, "collection_name", None)
+            )
+            resolved_collection_name = _resolve_resource_name(configured_name, "collection")
         super().__init__(
             record_type,
             definition=definition,
@@ -853,7 +892,7 @@ class AzureDocumentDBCollection(
         for item in records:
             if not isinstance(item, Mapping):
                 raise IntegrationInvalidResponseException("Azure DocumentDB returned a non-document record.")
-            document = dict(cast(Mapping[str, Any], item))
+            document = cast(dict[str, Any], _normalize_returned_ints(dict(cast(Mapping[str, Any], item))))
             if "_id" not in document:
                 raise IntegrationInvalidResponseException("Azure DocumentDB returned a document without '_id'.")
             document[key_name] = _prepare_key(document.pop("_id"), self.definition.key_field.type_)
@@ -899,7 +938,8 @@ class AzureDocumentDBCollection(
         try:
             for start in range(0, len(documents), _MAX_WRITES_PER_BATCH):
                 batch = documents[start : start + _MAX_WRITES_PER_BATCH]
-                await self.collection.bulk_write(
+                # PyMongo accepts dict replacements even when the collection decodes raw documents.
+                await cast(AsyncCollection[_Document], self.collection).bulk_write(
                     [ReplaceOne({"_id": document["_id"]}, document, upsert=True) for document in batch],
                     ordered=True,
                 )
@@ -921,7 +961,7 @@ class AzureDocumentDBCollection(
         order_by: Mapping[str, bool] | None = None,
         include_vectors: bool = False,
         operation_options: Mapping[str, Any] | None = None,
-    ) -> Sequence[_Document]:
+    ) -> Sequence[Mapping[str, Any]]:
         _validate_operation_options(operation_options)
         self._client.ensure_open()
         if order_by:
@@ -936,7 +976,7 @@ class AzureDocumentDBCollection(
         prepared_keys = [_prepare_key(key, self.definition.key_field.type_) for key in keys]
         if not prepared_keys:
             return []
-        documents: list[_Document] = []
+        documents: list[Mapping[str, Any]] = []
         for start in range(0, len(prepared_keys), _KEY_BATCH_SIZE):
             cursor = self.collection.find(
                 {"_id": {"$in": prepared_keys[start : start + _KEY_BATCH_SIZE]}},
@@ -1116,13 +1156,16 @@ class AzureDocumentDBStore(BaseVectorStore):
 
         Args:
             connection_string: MongoDB connection string for a connector-owned client.
-            database_name: Database selected for a created or injected client.
-            client: Caller-owned PyMongo async client. Requires ``database_name``.
-            database: Caller-owned resolved PyMongo async database.
+                Ignored when a client or database is injected.
+            database_name: Database selected for a created or injected client. An injected account
+                client falls back to ``AZURE_DOCUMENTDB_DATABASE_NAME`` when this is omitted.
+            client: Caller-owned PyMongo async client taking precedence over connection settings.
+            database: Caller-owned resolved PyMongo async database taking precedence over connection settings.
             client_options: Created-client options limited to ``tls``, ``retryWrites``, and ``appname``.
+                Ignored when a client or database is injected.
             embedding_generator: Default embedding generator for child collections.
-            env_file_path: Optional selected settings file.
-            env_file_encoding: Encoding of the selected settings file.
+            env_file_path: Optional selected settings file, ignored for injected objects.
+            env_file_encoding: Encoding of the selected settings file, ignored for injected objects.
         """
         super().__init__(
             embedding_generator=embedding_generator,

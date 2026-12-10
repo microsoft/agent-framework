@@ -156,7 +156,12 @@ while (true)
 
             List<ChatMessage> decisions = approvals.ConvertAll(approval =>
             {
-                string name = (approval.ToolCall as FunctionCallContent)?.Name ?? "tool";
+                string name = approval.ToolCall switch
+                {
+                    FunctionCallContent functionCall => functionCall.Name,
+                    McpServerToolCallContent mcpCall => mcpCall.Name,
+                    _ => "tool",
+                };
                 Console.ForegroundColor = ConsoleColor.Yellow;
                 Console.Write($"Approve tool call '{name}'? [Y/N] ");
                 Console.ResetColor();
@@ -175,6 +180,9 @@ while (true)
                 return new ChatMessage(ChatRole.User, [decision]);
             });
 
+            // Reuse the AgentSession so the client sends the same conversation id. An approval
+            // response belongs to that explicit conversation; previous_response_id alone selects
+            // the separate implicit-chain path, and the Responses API rejects sending both.
             response = await agent.RunAsync(decisions, session);
         }
 

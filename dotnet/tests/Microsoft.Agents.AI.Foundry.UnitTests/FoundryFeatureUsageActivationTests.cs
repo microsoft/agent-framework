@@ -41,13 +41,46 @@ public sealed class FoundryFeatureUsageActivationTests : IDisposable
             testClient.Client,
             "memory-store",
             _ => new(new FoundryMemoryProviderScope("scope")));
-#if NET8_0_OR_GREATER
+#if NET10_0_OR_GREATER
         _ = new FoundryEvals(testClient.Client, "gpt-4o-mini");
 #endif
-        _ = FoundryAITool.CreateHostedMcpToolbox("toolbox");
 
         // Assert
         Assert.Null(GetFeatureToken());
+    }
+
+    [Fact]
+    public async Task HostedEndpoint_ResponseClientsUseSameRouteAsync()
+    {
+        // Arrange
+        List<Uri?> requestUris = [];
+        using HttpHandlerAssert handler = new(request =>
+        {
+            requestUris.Add(request.RequestUri);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(TestDataUtil.GetOpenAIDefaultResponseJson(), Encoding.UTF8, "application/json"),
+            };
+        });
+        using HttpClient httpClient = CreateHttpClient(handler);
+        var options = new ProjectOpenAIClientOptions
+        {
+            AgentName = "test-agent",
+            Transport = new HttpClientPipelineTransport(httpClient),
+        };
+        var client = new ProjectOpenAIClient(
+            new Uri("https://test.services.ai.azure.com/api/projects/test"),
+            new FakeAuthenticationTokenProvider(),
+            options);
+
+        // Act
+        await client.GetProjectResponsesClient().CreateResponseAsync("model", "Hello");
+        await client.GetResponsesClient().CreateResponseAsync("model", "Hello");
+
+        // Assert
+        Assert.Equal(2, requestUris.Count);
+        Assert.Equal(requestUris[0], requestUris[1]);
+        Assert.Contains("/agents/test-agent/endpoint/protocols/openai/responses", requestUris[1]!.AbsolutePath, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -135,7 +168,7 @@ public sealed class FoundryFeatureUsageActivationTests : IDisposable
         AssertFeatureUsed(FeatureIndex.FoundryMemory);
     }
 
-#if NET8_0_OR_GREATER
+#if NET10_0_OR_GREATER
     [Fact]
     public async Task FoundryEvals_FirstEvaluationMarksFeatureAsync()
     {
@@ -156,45 +189,6 @@ public sealed class FoundryFeatureUsageActivationTests : IDisposable
         AssertFeatureUsed(FeatureIndex.FoundryEvals);
     }
 #endif
-
-    [Fact]
-    public async Task FoundryToolbox_MarksOnlyWhenMarkerParticipatesInOutgoingRequestAsync()
-    {
-        // Arrange
-        string? requestBody = null;
-        string? userAgent = null;
-        using HttpHandlerAssert handler = new(async request =>
-        {
-            requestBody = request.Content is null
-                ? null
-                : await request.Content.ReadAsStringAsync().ConfigureAwait(false);
-            userAgent = GetHeader(request, "User-Agent");
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(TestDataUtil.GetOpenAIDefaultResponseJson(), Encoding.UTF8, "application/json"),
-            };
-        });
-        using HttpClient httpClient = CreateHttpClient(handler);
-        AIProjectClient projectClient = CreateProjectClient(httpClient);
-        var chatClient = new FoundryChatClient(projectClient, "gpt-4o-mini");
-        var options = new ChatOptions
-        {
-            Tools = [FoundryAITool.CreateHostedMcpToolbox("calendar-tools", "v2")],
-        };
-
-        Assert.Null(GetFeatureToken());
-
-        // Act
-        _ = await chatClient.GetResponseAsync([new ChatMessage(ChatRole.User, "Hello")], options);
-
-        // Assert
-        Assert.Contains("\"type\":\"mcp\"", requestBody, StringComparison.Ordinal);
-        Assert.Contains("calendar-tools", requestBody, StringComparison.Ordinal);
-        Assert.Contains("v2", requestBody, StringComparison.Ordinal);
-        AssertFeatureUsed(FeatureIndex.FoundryChatClient);
-        AssertFeatureUsed(FeatureIndex.FoundryToolbox);
-        Assert.Contains($"(feat={GetFeatureToken()})", userAgent, StringComparison.Ordinal);
-    }
 
     private static AIProjectClient CreateProjectClient(HttpClient httpClient)
         => new(

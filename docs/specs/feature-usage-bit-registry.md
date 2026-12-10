@@ -189,7 +189,8 @@ only to approved first-party endpoints.
 | 87 | `hosting.telegram` | Telegram hosting converters | `agent_framework_hosting_telegram.telegram_to_run` |
 | 88 | `lab` | Experimental Agent Framework Lab features | `agent_framework.lab` feature entry points |
 | 89 | `nvidia` | NVIDIA NIM embedding client | `agent_framework_nvidia.NvidiaEmbeddingClient` |
-| 90–127 | _reserved_ | future packages | — |
+| 90 | `cohere` | Cohere embedding clients | `agent_framework_cohere.CohereEmbeddingClient` / `CohereFoundryEmbeddingClient` |
+| 91–127 | _reserved_ | future packages | — |
 
 ## Index table — .NET (`agent-framework-dotnet`, version 1)
 
@@ -226,12 +227,12 @@ only to approved first-party endpoints.
 | 49 | `foundry.agent` | Foundry agent | `Microsoft.Agents.AI.Foundry.FoundryAgent` |
 | 50 | `foundry.memory` | Foundry memory provider | `Microsoft.Agents.AI.Foundry.FoundryMemoryProvider` |
 | 51 | `foundry.evals` | Foundry evaluations | `Microsoft.Agents.AI.Foundry.FoundryEvals` |
-| 52 | `foundry.toolbox` | Foundry Toolbox MCP tool | `Microsoft.Agents.AI.Foundry.HostedMcpToolboxAITool` |
-| 53 | `foundry_hosting` | Foundry hosting layer | `Microsoft.Agents.AI.Foundry.Hosting.FoundryHostingExtensions.AddFoundryResponses` |
+| 52 | `foundry.toolbox` | Foundry Toolbox MCP integration | `Microsoft.Agents.AI.Foundry.Hosting.ServiceCollectionExtensions.AddFoundryToolboxService` |
+| 53 | `foundry_hosting` | Foundry hosting layer | `Microsoft.Agents.AI.Foundry.Hosting.ResponsesServiceCollectionExtensions.AddFoundryResponses` |
 | 54 | `openai` | OpenAI integration | `Microsoft.Agents.AI.OpenAI` |
 | 55 | `anthropic` | Anthropic integration | `Microsoft.Agents.AI.Anthropic` |
 | 56 | `copilotstudio` | Copilot Studio agent | `Microsoft.Agents.AI.CopilotStudio.CopilotStudioAgent` |
-| 57 | `github_copilot` | GitHub Copilot agent | `Microsoft.Agents.AI.GitHub.Copilot.GitHubCopilotAgent` |
+| 57 | `github_copilot` | GitHub Copilot agent (legacy) | `Microsoft.Agents.AI.GitHub.Copilot.GitHubCopilotAgent` |
 | 58 | `azure_cosmos` | Cosmos history / checkpoint store | `Microsoft.Agents.AI.CosmosChatHistoryProvider` |
 | 59 | `valkey` | Valkey chat-history provider | `Microsoft.Agents.AI.Valkey.ValkeyChatHistoryProvider` |
 | 60 | `mem0` | Mem0 memory provider | `Microsoft.Agents.AI.Mem0.Mem0Provider` |
@@ -245,11 +246,12 @@ only to approved first-party endpoints.
 | 68 | `azurefunctions` | Azure Functions agent host | `Microsoft.Agents.AI.Hosting.AzureFunctions` |
 | 69 | `tools.shell` | Shell tools | `Microsoft.Agents.AI.Tools.Shell.ShellExecutor` |
 | 70 | `hyperlight` | Hyperlight CodeAct provider | `Microsoft.Agents.AI.Hyperlight.HyperlightCodeActProvider` |
-| 71 | `hosting.agent` | Hosted AF agent wrapper | `Microsoft.Agents.AI.Hosting.AIHostAgent` |
+| 71 | `hosting.agent` | Hosted AF agent | Marked on each agent run by `Microsoft.Agents.AI.Hosting.A2A.A2AAgentHandler`, `Microsoft.Agents.AI.Hosting.AGUI.AspNetCore.AGUIEndpointRouteBuilderExtensions.MapAGUIServer` and `Microsoft.Agents.AI.Hosting.OpenAI.Responses.AgentResponseExecution` |
 | 72 | `local_codeact` | Local Python CodeAct provider | `Microsoft.Agents.AI.LocalCodeAct.LocalCodeActProvider` |
 | 73 | `hosting.a2a` | A2A hosting endpoints | `Microsoft.AspNetCore.Builder.A2AEndpointRouteBuilderExtensions.MapA2AJsonRpc` |
 | 74 | `hosting.openai` | OpenAI-compatible hosting endpoints | `Microsoft.AspNetCore.Builder.MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExtensions.MapOpenAIResponses` |
-| 75–127 | _reserved_ | future packages | — |
+| 75 | `microsoft_copilot` | Microsoft Copilot agent | `Microsoft.Agents.AI.Copilot.MicrosoftCopilotAgent` |
+| 76–127 | _reserved_ | future packages | — |
 
 ## Opt-out
 
@@ -281,7 +283,10 @@ whole-User-Agent opt-out is outside this design.
    decoders keep working because the version prefix disambiguates the mapping.
 5. A repository validation test gathers all package-local declarations for each
    `(language, version)` and asserts exact table parity, complete non-reserved
-   coverage, `0..127` range, and **no duplicate/overlapping indexes**.
+   coverage, `0..127` range, and **no duplicate/overlapping indexes**. The one exception
+   is a feature that several packages mark independently (for example .NET `hosting.agent`,
+   marked by the A2A, AG-UI and OpenAI hosting packages). Each of those packages declares the
+   same index in its own `FeatureIndex`, and the test lists the allowed packages explicitly.
 
 > **No machine-readable registry file ships today.** Nothing consumes one at
 > runtime (packages own private declarations). If/when a programmatic decoder is built, this

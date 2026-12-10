@@ -27,7 +27,10 @@ The core helpers work with any native A2A `AgentExecutor`:
 
 ```python
 run = a2a_to_run(context.message, stream=False)
-session_id = f"a2a:{context.tenant}:{context.context_id}"
+# The client chooses context_id and tenant, so bind the session to the
+# principal that your server authenticated (see below).
+owner = context.call_context.user.user_name
+session_id = scoped_session_key(owner, f"{context.tenant}:{context.context_id}")
 session = await state.get_or_create_session(session_id)
 result = await agent.run(
     run["messages"],
@@ -40,6 +43,15 @@ parts = a2a_from_run(result)
 
 # Native A2A SDK application code publishes `parts` with TaskUpdater.
 ```
+
+`scoped_session_key(...)` from `agent-framework-hosting` binds the
+client-chosen ids to the owner, so another caller with the same ids cannot
+continue the conversation. The owner must be a stable, unique principal id. The
+A2A SDK's Starlette adapter returns Starlette's `BaseUser.display_name` as
+`user_name`, so make sure your authentication backend puts a unique id there,
+or set your own `ServerCallContextBuilder`. Reject callers whose
+`context.call_context.user.is_authenticated` is `False`: their `user_name` is
+empty, and `scoped_session_key(...)` raises `ValueError`.
 
 `a2a_from_run(...)` returns a flat part list and preserves content-level
 metadata. The application decides how to group those parts into A2A messages
@@ -70,6 +82,13 @@ Custom mode strings may still be advertised. They pass validation when the
 native part already carries that exact media type, but conversion raises when
 it would need to synthesize that representation without a built-in parser.
 Configured mode values must be non-empty strings.
+
+An input URL part is validated with its declared media type. When it has none,
+a `data:` URI uses its embedded media type and any other URL counts as
+`application/octet-stream`, so a `text`-only contract rejects untyped links.
+Mode validation does not fetch URLs and does not restrict their scheme or host.
+If your agent or its tools dereference caller-supplied URLs, apply your own
+scheme and host policy before the run.
 
 ## Supported interfaces
 
@@ -176,6 +195,15 @@ It also exposes `await adapter.a2a_to_run(message)` and
 against the effective card modes by default. When workflow output modes are
 inferred, call `get_card()` before converting output so the adapter has
 resolved the advertised contract.
+
+A workflow keeps its state between runs, and an `AgentExecutor` keeps one
+`AgentSession` between runs. When different A2A contexts or tenants call the
+same workflow, pass `WorkflowState(create_workflow, cache_target=False)` with a
+factory that creates the workflow and its executors. See
+[When caching a workflow is safe](../hosting/README.md#when-caching-a-workflow-is-safe).
+
+`AgentA2AAdapter` does not accept `workflow.as_agent()` targets. Use
+`WorkflowA2AAdapter` for workflows.
 
 Streaming workflow progress, artifacts, task status, checkpoints, and
 human-in-the-loop continuation remain part of the native executor and

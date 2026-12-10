@@ -7,20 +7,24 @@ items". An item is either a content part (``input_text`` / ``input_image``
 / ``input_file``) or a message envelope ``{type: "message", role,
 content: [...]}``. We translate that into an Agent Framework ``Message``
 list and remap the generation-control fields the API also carries into
-``ChatOptions``-shaped keys. App-owned route code decides which options to
-pass through to ``agent.run(...)`` and which request-owned fields to drop.
+``ChatOptions``-shaped keys. ``responses_to_run`` forwards only an allowed set
+of those options; app-owned route code chooses that set.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
+import mimetypes
 import time
 import uuid
 import warnings
-from collections.abc import AsyncIterator, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Collection, Iterator, Mapping, MutableMapping, Sequence
 from copy import copy
-from typing import Any, Literal, cast
+from enum import Enum
+from typing import Any, Final, Literal, cast
 
 from agent_framework import (
     AgentResponse,
@@ -32,6 +36,7 @@ from agent_framework import (
     get_namespaced_value,
 )
 from agent_framework._telemetry import mark_feature_used
+from agent_framework.exceptions import ContentError
 from agent_framework.observability import OBSERVABILITY_SETTINGS
 from agent_framework_hosting import AgentRunArgs
 from openai.types.responses import (
@@ -48,6 +53,7 @@ from openai.types.responses import (
     ResponseOutputRefusal,
     ResponseOutputText,
 )
+from openai.types.responses.response_create_params import ResponseCreateParamsBase
 from openai.types.responses.response_usage import ResponseUsage
 from pydantic import TypeAdapter, ValidationError
 
@@ -79,6 +85,38 @@ _RESPONSES_CONTINUATION_KEYS = ("previous_response_id", "conversation", "convers
 _RESPONSES_INPUT_MESSAGE_ROLES = frozenset({"user", "assistant", "system", "developer"})
 _RESPONSES_STATUSES = frozenset({"completed", "failed", "in_progress", "cancelled", "queued", "incomplete"})
 _STREAMING_TERMINAL_STATUSES = frozenset({"completed", "failed", "incomplete"})
+
+
+class _AllResponsesOptions(Enum):
+    ALL = "all"
+
+    def __repr__(self) -> str:
+        return "ALL_RESPONSES_OPTIONS"
+
+
+ALL_RESPONSES_OPTIONS: Final = _AllResponsesOptions.ALL
+"""Pass as ``allowed_options`` to forward every caller-supplied option to the run."""
+
+DEFAULT_RESPONSES_OPTIONS: Final[frozenset[str]] = frozenset({"temperature", "top_p", "max_tokens", "stop", "seed"})
+"""Options that :func:`responses_to_run` forwards by default, by Agent Framework name.
+
+These options tune generation only. Options that change the model, tools,
+instructions, storage, or the remote service request are not included.
+"""
+
+# Option names a developer may expect to pass through. A dropped option in this
+# bounded set warns once per process; other caller-chosen names log at debug level
+# so untrusted callers cannot grow the warning registry. OpenAI clients always send
+# ``model``, and hosts usually choose the model themselves, so it does not warn.
+_KNOWN_RESPONSES_OPTIONS = frozenset(
+    {
+        _RESPONSES_OPTION_REMAP.get(key, key)
+        for key in ResponseCreateParamsBase.__optional_keys__ | ResponseCreateParamsBase.__required_keys__
+    }
+    | ChatOptions.__optional_keys__
+    | ChatOptions.__required_keys__
+) - {"model"}
+_warned_dropped_options: set[str] = set()
 
 
 def _log_stream_failure(response_id: str, exc: Exception) -> None:
@@ -141,8 +179,8 @@ def _content_from_input_item(item: Mapping[str, Any]) -> Content:
     """Convert a single OpenAI Responses ``input`` item into a :class:`Content` part.
 
     Handles the ``input_text``/``output_text``/``text`` text variants,
-    ``input_image`` URL references, and ``input_file`` references via either
-    a public URL or a hosted ``file_id``. Raises ``ValueError`` for any
+    ``input_image`` URL references, and ``input_file`` references via a public
+    URL, a hosted ``file_id``, or inline ``file_data``. Raises ``ValueError`` for any
     unsupported item type so the surrounding parser can return a 422.
     """
     item_type = item.get("type")
@@ -208,7 +246,33 @@ def _content_from_input_item(item: Mapping[str, Any]) -> Content:
                     **({"filename": filename} if isinstance(filename, str) else {}),
                 },
             )
-        raise ValueError("input_file requires a non-empty string `file_url` or `file_id`")
+        file_data = item.get("file_data")
+        if file_data is not None:
+            if not isinstance(file_data, str) or not file_data:
+                raise ValueError("input_file `file_data` must be a non-empty string")
+            filename = item.get("filename")
+            if file_data.startswith("data:"):
+                header, comma, payload = file_data.partition(",")
+                if not comma or not header.endswith(";base64"):
+                    raise ValueError("input_file `file_data` must be a base64 data URI or plain base64")
+            else:
+                # Plain base64 without a data URI prefix; take the media type from the filename.
+                guessed = mimetypes.guess_type(filename)[0] if isinstance(filename, str) else None
+                header, payload = f"data:{guessed or 'application/octet-stream'};base64", file_data
+            try:
+                base64.b64decode(payload, validate=True)
+                return Content.from_uri(
+                    uri=f"{header},{payload}",
+                    name=filename if isinstance(filename, str) else None,
+                    additional_properties={
+                        "openai": {"content_type": "input_file"},
+                        "openai_content_type": "input_file",
+                        **({"filename": filename} if isinstance(filename, str) else {}),
+                    },
+                )
+            except (binascii.Error, ContentError) as exc:
+                raise ValueError(f"input_file `file_data` is not valid base64 data: {exc}") from exc
+        raise ValueError("input_file requires a non-empty string `file_url`, `file_id`, or `file_data`")
     raise ValueError(f"Unsupported Responses input content type: {item_type!r}")
 
 
@@ -349,31 +413,83 @@ def _responses_session_id(
     return value, True
 
 
-def responses_to_run(body: Mapping[str, Any]) -> AgentRunArgs:
+def responses_to_run(
+    body: Mapping[str, Any],
+    *,
+    allowed_options: Collection[str] | Literal[_AllResponsesOptions.ALL] | None = None,
+) -> AgentRunArgs:
     """Convert a Responses request body into Agent Framework run values.
+
+    Request options are caller-controlled. By default only the generation
+    options in :data:`DEFAULT_RESPONSES_OPTIONS` reach ``options``; the
+    function drops every other option, such as ``model``, ``tools``,
+    ``instructions``, or ``store``.
 
     Args:
         body: OpenAI Responses-shaped request body.
+
+    Keyword Args:
+        allowed_options: Agent Framework option names to forward, after the
+            Responses names are mapped (``max_output_tokens`` becomes
+            ``max_tokens`` and ``parallel_tool_calls`` becomes
+            ``allow_multiple_tool_calls``). ``None`` uses
+            :data:`DEFAULT_RESPONSES_OPTIONS` and warns once per process for
+            each well-known option it drops. Pass your own collection, for
+            example ``DEFAULT_RESPONSES_OPTIONS | {"reasoning"}``, to choose
+            the options; dropped options then log at debug level only. Pass
+            :data:`ALL_RESPONSES_OPTIONS` to forward every option.
 
     Returns:
         Arguments corresponding to ``Agent.run``.
 
     Raises:
         ValueError: If the request body has invalid ``input`` or continuation fields.
+        TypeError: If ``allowed_options`` is a string.
     """
     mark_feature_used(FeatureIndex.HOSTING_RESPONSES)
+    if isinstance(allowed_options, str):
+        raise TypeError("allowed_options must be a collection of option names or ALL_RESPONSES_OPTIONS, not a str")
+    warn_on_drop = allowed_options is None
+    if allowed_options is None:
+        allowed_options = DEFAULT_RESPONSES_OPTIONS
     _responses_session_id(body, warn=False)
     messages = messages_from_responses_input(body.get("input"))
     options: dict[str, Any] = {}
+    dropped: list[str] = []
     for key, value in body.items():
         if key in _RESPONSES_RUN_TRANSPORT_KEYS or value is None:
             continue
-        options[_RESPONSES_OPTION_REMAP.get(key, key)] = value
+        option = _RESPONSES_OPTION_REMAP.get(key, key)
+        if allowed_options is ALL_RESPONSES_OPTIONS or option in allowed_options:
+            options[option] = value
+        else:
+            dropped.append(option)
+    if dropped:
+        _report_dropped_options(dropped, warn=warn_on_drop)
     return AgentRunArgs(
         messages=messages,
         options=cast("ChatOptions[Any]", options),
         stream=bool(body.get("stream", False)),
     )
+
+
+def _report_dropped_options(dropped: Sequence[str], *, warn: bool) -> None:
+    if not warn:
+        logger.debug("responses_to_run dropped %d request option(s) outside allowed_options.", len(dropped))
+        return
+    unknown_count = 0
+    for option in dropped:
+        if option not in _KNOWN_RESPONSES_OPTIONS:
+            unknown_count += 1
+        elif option not in _warned_dropped_options:
+            _warned_dropped_options.add(option)
+            warnings.warn(
+                f"responses_to_run dropped the request option {option!r}. Pass allowed_options to forward it.",
+                UserWarning,
+                stacklevel=3,
+            )
+    if unknown_count:
+        logger.debug("responses_to_run dropped %d other request option(s).", unknown_count)
 
 
 def responses_from_run(
@@ -1550,6 +1666,8 @@ async def responses_from_streaming_run(
 
 
 __all__ = [
+    "ALL_RESPONSES_OPTIONS",
+    "DEFAULT_RESPONSES_OPTIONS",
     "create_response_id",
     "messages_from_responses_input",
     "responses_from_run",

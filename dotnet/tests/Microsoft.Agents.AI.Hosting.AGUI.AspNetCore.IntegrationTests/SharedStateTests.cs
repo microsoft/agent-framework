@@ -288,6 +288,8 @@ public sealed class SharedStateTests : IAsyncDisposable
 [SuppressMessage("Performance", "CA1812:Avoid uninstantiated internal classes", Justification = "Instantiated in tests")]
 internal sealed class FakeStateAgent : AIAgent
 {
+    public override string? Name => "FakeStateAgent";
+
     public override string? Description => "Agent for state testing";
 
     protected override Task<AgentResponse> RunCoreAsync(IEnumerable<ChatMessage> messages, AgentSession? session = null, AgentRunOptions? options = null, CancellationToken cancellationToken = default)

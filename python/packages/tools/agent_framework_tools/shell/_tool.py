@@ -17,7 +17,7 @@ from agent_framework._tools import SHELL_TOOL_KIND_VALUE
 from .._feature_usage import FeatureIndex
 from ._executor import run_stateless
 from ._policy import ShellPolicy, ShellRequest
-from ._resolve import is_powershell, resolve_shell
+from ._resolve import is_powershell, resolve_shell, restrict_executable_search
 from ._session import ShellSession
 from ._truncate import _validate_output_limit  # pyright: ignore[reportPrivateUsage] - shared limit validation
 from ._types import (
@@ -105,24 +105,48 @@ class LocalShellTool:
         shell: Optional shell argv override. String values are tokenised.
             When omitted, the platform default is used (``pwsh`` or
             ``powershell`` on Windows, ``bash`` or ``sh`` on Unix). May also
-            be overridden via the ``AGENT_FRAMEWORK_SHELL`` env var.
+            be overridden via the ``AGENT_FRAMEWORK_SHELL`` env var. On
+            Windows, a bare executable name (the default or an override) is
+            looked up only in the fully qualified entries of ``PATH``; the
+            current directory is never searched. Pass an absolute path to
+            select a specific executable.
         workdir: Working directory for commands. Defaults to the current
-            working directory. In persistent mode, each command is
-            re-anchored to this directory when ``confine_workdir=True`` —
-            see that argument for the exact semantics and caveats.
-        confine_workdir: When ``True`` (default), each command in persistent
-            mode is prefixed with a ``cd`` back into ``workdir`` so
-            ``cd``-wandering in one call does not leak to the next. This is
-            a **re-anchor**, not a hard confinement — a command that does
-            ``cd /tmp && rm -rf .`` in one call can still touch ``/tmp``.
-            :class:`ShellPolicy` only filters command text; it does not
-            restrict file access. Use an executor with separately enforced
-            isolation and restricted permissions to limit access.
+            working directory. This is only where commands start; it does
+            not limit which files a command can reach. In persistent mode,
+            each command starts here again unless
+            ``disable_workdir_reset_on_each_call=True`` — see that argument.
+        disable_workdir_reset_on_each_call: When ``False`` (default), each
+            command in persistent mode is prefixed with a ``cd`` back into
+            ``workdir``, so a ``cd`` in one call does not carry over to the
+            next. Set to ``True`` to let a ``cd`` carry over to later calls.
+            The reset only happens when ``workdir`` is set explicitly. This
+            argument has no effect in stateless mode, where every command
+            already starts in ``workdir``.
+
+            **The reset does not restrict file access.** It only sets where a
+            command starts. A command can still change directory or use
+            absolute paths within the same call: ``cd /tmp && rm -rf .``
+            touches ``/tmp``, and ``cat /etc/passwd`` reads a file outside
+            ``workdir``. :class:`ShellPolicy` only filters command text; it
+            does not restrict file access either. To limit what commands can
+            reach, use an executor with separately enforced isolation and
+            restricted permissions, such as :class:`DockerShellTool`.
         env: Seed environment. In stateless mode this replaces the child's
             environment unless ``clean_env=False``. In persistent mode the
             variables are exported before the session is used.
         clean_env: When ``True``, do **not** inherit ``os.environ``; only
             the variables supplied in ``env`` are visible to commands.
+
+            In every case, empty and relative ``PATH`` entries are removed
+            from the shell's environment so commands are never looked up in
+            the current directory. On Windows
+            ``NoDefaultCurrentDirectoryInExePath=1`` is also set, so
+            ``cmd.exe`` runs a program from the working directory only when
+            the command includes its relative path. On Linux and macOS a
+            :class:`ValueError` is raised when no full directory path is left
+            in ``PATH`` (for example ``clean_env=True`` without a ``PATH`` in
+            ``env``), because an empty or missing ``PATH`` would search the
+            current directory.
         policy: Policy applied before approval. Defaults to an empty
             :class:`ShellPolicy()` which allows every command; supply
             explicit ``denylist``/``allowlist`` patterns to filter. The
@@ -156,7 +180,7 @@ class LocalShellTool:
         mode: ShellMode = "persistent",
         shell: str | Sequence[str] | None = None,
         workdir: str | os.PathLike[str] | None = None,
-        confine_workdir: bool = True,
+        disable_workdir_reset_on_each_call: bool = False,
         env: Mapping[str, str] | None = None,
         clean_env: bool = False,
         policy: ShellPolicy | None = None,
@@ -183,7 +207,7 @@ class LocalShellTool:
         self._mode: ShellMode = mode
         self._shell_override = shell
         self._workdir: str | None = os.fspath(workdir) if workdir is not None else None
-        self._confine_workdir = confine_workdir
+        self._reset_workdir_each_call = not disable_workdir_reset_on_each_call
         self._policy = policy or ShellPolicy()
         self._timeout = timeout
         self._max_stdout_bytes = max_stdout_bytes
@@ -191,14 +215,11 @@ class LocalShellTool:
         self._approval_mode: Literal["always_require", "never_require"] = approval_mode
         self._on_command = on_command
 
-        merged_env: dict[str, str] | None
-        if env is None and not clean_env:
-            merged_env = None  # inherit
-        elif clean_env:
-            merged_env = dict(env) if env is not None else {}
-        else:
-            merged_env = {**os.environ, **dict(env or {})}
-        self._env = merged_env
+        self._env_overrides = dict(env or {})
+        self._clean_env = clean_env
+        # Check PATH now so a bad configuration fails here; the environment used to start a shell is
+        # rebuilt at launch so later changes to os.environ are still inherited.
+        self._launch_env()
 
         self._interactive_argv = resolve_shell(self._shell_override, interactive=True)
         self._stateless_argv = resolve_shell(self._shell_override, interactive=False)
@@ -213,6 +234,11 @@ class LocalShellTool:
 
     # ------------------------------------------------------------------ lifecycle
 
+    def _launch_env(self) -> dict[str, str]:
+        """Build the environment for a new shell process, with ``PATH`` restricted to full directory paths."""
+        base = {} if self._clean_env else dict(os.environ)
+        return restrict_executable_search({**base, **self._env_overrides})
+
     async def start(self) -> None:
         """Eagerly spawn the persistent session (no-op in stateless mode)."""
         if self._mode != "persistent":
@@ -222,7 +248,7 @@ class LocalShellTool:
                 self._session = ShellSession(
                     self._interactive_argv,
                     workdir=self._workdir,
-                    env=self._env,
+                    env=self._launch_env(),
                     max_stdout_bytes=self._max_stdout_bytes,
                     max_stderr_bytes=self._max_stderr_bytes,
                 )
@@ -281,14 +307,14 @@ class LocalShellTool:
                 await self.start()
             if self._session is None:
                 raise RuntimeError("LocalShellTool session failed to start")
-            effective = self._maybe_reanchor(command)
+            effective = self._maybe_reset_workdir(command)
             return await self._session.run(effective, timeout=effective_timeout)
 
         return await run_stateless(
             self._stateless_argv,
             command,
             workdir=self._workdir,
-            env=self._env,
+            env=self._launch_env(),
             timeout=effective_timeout,
             max_stdout_bytes=self._max_stdout_bytes,
             max_stderr_bytes=self._max_stderr_bytes,
@@ -343,12 +369,13 @@ class LocalShellTool:
 
     # ------------------------------------------------------------------ helpers
 
-    def _maybe_reanchor(self, command: str) -> str:
-        """Prefix ``cd`` when confinement is enabled and workdir is set."""
-        if not self._confine_workdir or self._workdir is None:
+    def _maybe_reset_workdir(self, command: str) -> str:
+        """Prefix ``cd`` unless the reset is disabled or workdir is not set."""
+        if not self._reset_workdir_each_call or self._workdir is None:
             return command
         # Idempotent prefix: cd back before each command so a `cd` in one
-        # call does not leak workdir state to the next.
+        # call does not leak workdir state to the next. This only sets the
+        # starting directory; it does not restrict what the command can reach.
         if self._interactive_argv and is_powershell(self._interactive_argv):
             return f"Set-Location -LiteralPath {_quote_powershell(self._workdir)}\n{command}"
         return f"cd -- {_quote_posix(self._workdir)}\n{command}"

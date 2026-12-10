@@ -11,8 +11,8 @@ hosting libraries expose an application; infrastructure tooling deploys it.
 | Microsoft Foundry Agent Server | [Foundry hosted agents](https://learn.microsoft.com/agent-framework/hosting/foundry-hosted-agent) |
 | Durable execution or Azure Functions | [Durable agent samples](https://github.com/microsoft/agent-framework/tree/main/dotnet/samples/04-hosting/DurableAgents) and [durable workflow samples](https://github.com/microsoft/agent-framework/tree/main/dotnet/samples/04-hosting/DurableWorkflows) |
 
-`Microsoft.Agents.AI.Hosting` registers agents and workflows with dependency injection (`AddAIAgent(...)`,
-`WithSessionStore(...)`, `WithAITool(...)`). Protocol adapters sit on top of it for ASP.NET Core: OpenAI-compatible
+`Microsoft.Agents.AI.Hosting` registers agents and workflows with dependency injection. Protocol adapters sit on top
+of it for ASP.NET Core: OpenAI-compatible
 Responses, Chat Completions, and Conversations (`Microsoft.Agents.AI.Hosting.OpenAI`), A2A
 (`Microsoft.Agents.AI.Hosting.A2A.AspNetCore`), and AG-UI (`Microsoft.Agents.AI.Hosting.AGUI.AspNetCore`).
 `Microsoft.Agents.AI.Foundry.Hosting` is specific to the Foundry Agent Server. Check current package maturity (most
@@ -39,7 +39,7 @@ application code.
   results are not success, and OAuth authorization does not replace a separate tool-approval decision.
   A `store=true` response can be continued through its stored conversation or `previous_response_id`;
   a `store=false` response is ephemeral, so resend the prompt without using that response as a replay anchor.
-  Use `FoundryResponsesOptions.OAuthConsentInterruptedToolResult` to customize the model-facing result
+  Use `FoundryResponsesServerOptions.OAuthConsentInterruptedToolResult` to customize the model-facing result
   for other calls skipped after consent; describe that the user must authorize access rather than telling
   the model to perform authorization.
   When downstream stored output is explicitly allowed, the host performs a final no-tools inference
