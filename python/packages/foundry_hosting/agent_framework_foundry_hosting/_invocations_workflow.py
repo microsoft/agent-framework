@@ -79,7 +79,9 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         """Create a native workflow host with explicit parsing and checkpoint ownership.
 
         Args:
-            workflow: Sync or async request-aware factory, called for each request. Build fresh workflows,
+            workflow: Sync or async request-aware factory, called for each request. It receives the Starlette
+                `Request`: by keyword when it has a parameter named `request`, otherwise as its first
+                positional parameter. Build fresh workflows,
                 executors, agents, clients, providers, and mutable tools inside the factory. Keep workflow
                 and executor IDs stable for checkpoint restoration. The host enters and closes context-managed
                 agents; applications own other resource cleanup. Known shared execution resources are rejected.

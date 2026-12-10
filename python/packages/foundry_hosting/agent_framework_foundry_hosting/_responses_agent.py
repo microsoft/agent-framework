@@ -965,8 +965,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
 
         Args:
             agent: The agent to handle responses for, or a sync/async callable that creates one for each request.
-                Factories must declare a required parameter named `request`, accepting a `ResponsesRequest`
-                passed by keyword. Extra parameters must have defaults. The factory may ignore the request.
+                A factory receives a `ResponsesRequest`: by keyword when it has a parameter named `request`,
+                otherwise as its first positional parameter. Other parameters must have defaults. The factory
+                may ignore the request.
                 Factories run after request parsing; the request exposes trusted scope and this turn's input.
                 Use a callable for agents that keep mutable state outside `AgentSession`.
                 `WorkflowAgent` instances and factory results are rejected. Use `ResponsesWorkflowHostServer`

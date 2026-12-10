@@ -11,8 +11,51 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from agent_framework import Workflow
 from azure.ai.agentserver.core import AgentConfig
 from azure.ai.agentserver.responses import ResponsesServerOptions
+
+from agent_framework_foundry_hosting import WorkflowTurn
+from agent_framework_foundry_hosting._shared import resolve_agent
+
+from .host_consistency_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    ACCEPTED_FACTORY_FORMS,
+    REJECTED_FACTORIES,
+    MinimalAgent,
+    build_minimal_workflow,
+    make_factory,
+)
+
+
+def _construct_with_factory(host_type: type[Any], factory: Any) -> Any:
+    if "Workflow" in host_type.__name__:
+        return host_type(factory, parse_input=lambda request: WorkflowTurn(input="x"))
+    return host_type(factory)
+
+
+@pytest.mark.parametrize("form", ACCEPTED_FACTORY_FORMS)
+async def test_every_host_passes_the_request_to_each_accepted_factory_form(host_type: type[Any], form: str) -> None:
+    received: list[object] = []
+    request = object()
+    if "Workflow" in host_type.__name__:
+        host = _construct_with_factory(host_type, make_factory(form, build_minimal_workflow, received))
+        built = await host._workflow_resolver.resolve(request)  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(built, Workflow)
+    else:
+        host = _construct_with_factory(host_type, make_factory(form, MinimalAgent, received))
+        built = await resolve_agent(host._agent_source, request)  # pyright: ignore[reportPrivateUsage]
+        assert isinstance(built, MinimalAgent)
+    assert received == [request]
+
+
+@pytest.mark.parametrize("form", sorted(REJECTED_FACTORIES))
+def test_every_host_rejects_a_factory_that_cannot_receive_the_request(host_type: type[Any], form: str) -> None:
+    with (
+        patch.object(host_type.__bases__[0], "__init__") as initialize,
+        pytest.raises(TypeError, match="factory must accept the request"),
+    ):
+        _construct_with_factory(host_type, REJECTED_FACTORIES[form])
+    initialize.assert_not_called()
 
 
 @pytest.mark.parametrize("host_type", ["ResponsesHostServer"], indirect=True)

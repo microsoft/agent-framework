@@ -109,12 +109,14 @@ any values it passes to an inner client. Do not repack the whole request: an out
 host storage controls.
 Do not retain aliases for the former parser keywords or request-type name.
 
-Agent hosts accept an instance or a sync/async factory implementing a named-request callable protocol.
-Factories must declare a required `request` parameter and are called as `factory(request=request)`.
-Additional parameters may have defaults; the factory may ignore the request. Reject zero-argument,
-positional-only request, and implicit `**kwargs`-only factories rather than guessing which parameter
-represents request context. Validate the signature before invocation. Never retry a factory-body
-exception with a different call shape: that could duplicate side effects.
+Agent hosts accept an instance or a sync/async factory. Agent and workflow factories on all four hosts
+receive the request through one rule. A parameter named `request` that accepts a keyword receives it as
+`factory(request=request)`. Otherwise the first positional parameter receives it as `factory(request)`; that
+parameter has no default, or is `*args`. Additional parameters must have defaults; the factory may ignore the
+request. Reject zero-argument factories, factories with only optional parameters that are not named `request`,
+and implicit `**kwargs`-only factories rather than guessing which parameter represents request context.
+Validate the signature before invocation and choose the call form from the signature alone. Never retry a
+factory-body exception with a different call shape: that could duplicate side effects.
 
 Responses agent factories receive trusted scope and current-turn input; Invocations agent factories
 receive the Starlette `Request`. On both protocols `parse_input` runs before the factory. Keep the

@@ -212,11 +212,19 @@ The other `tool_result_content` modes and custom `parse_tool_results` bypass thi
 
 `ResponsesHostServer` and `InvocationsHostServer` accept an agent instance or a callable through the
 `agent` parameter. The callable may be synchronous or asynchronous, must return an object implementing
-`SupportsAgentRun`, and is invoked once for each request as `factory(request=request)`.
-Factories must declare a required parameter named `request`, either keyword-only or positional-or-keyword.
-Additional parameters may have defaults, and the factory may ignore the request.
-Zero-argument factories and factories with only optional configuration parameters are rejected at construction;
-add a required `request` parameter when migrating them. Responses factories receive a
+`SupportsAgentRun`, and is invoked once for each request.
+
+All four hosts pass the request to an agent or workflow factory with one rule:
+
+1. A factory with a parameter named `request` receives the request by keyword, `factory(request=request)`.
+   The parameter can be keyword-only or positional-or-keyword, with or without a default.
+2. Otherwise the first positional parameter receives it, `factory(request)`. That parameter must have no
+   default, or be `*args`.
+3. Every other parameter must have a default. The factory may ignore the request.
+
+Zero-argument factories, factories with only optional configuration parameters, and factories that accept only
+`**kwargs` are rejected at construction: the host does not guess which optional parameter means the request.
+Add a `request` parameter when migrating them. Responses factories receive a
 `ResponsesRequest`, with trusted scope, synchronous current-turn input helpers, normalized `ChatOptions` in
 `options`, and the copied raw payload in `raw_request`. Item references are resolved asynchronously before
 the factory or parser runs; the helpers themselves perform no I/O.

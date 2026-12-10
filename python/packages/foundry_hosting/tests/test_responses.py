@@ -2015,7 +2015,7 @@ class TestResponsesHostServerInit:
             ResponsesHostServer(agent)
 
     def test_zero_argument_agent_class_is_rejected_as_factory(self) -> None:
-        with pytest.raises(TypeError, match="required named 'request' parameter"):
+        with pytest.raises(TypeError, match="agent factory must accept the request"):
             _make_server(cast(Any, _StrictCustomAgent), history_source="agent_managed")
 
     def test_init_basic(self) -> None:

@@ -619,14 +619,69 @@ def validate_extra_fields_policy(policy: str) -> ExtraFieldsPolicy:
 
 
 class AgentFactory(Protocol[AgentRequestT]):
-    """Create a request-owned agent from the protocol's request context."""
+    """Create a request-owned agent from a request passed by the name ``request``."""
 
     def __call__(self, *, request: AgentRequestT) -> SupportsAgentRun | Awaitable[SupportsAgentRun]:
         """Create an agent, optionally using the current request."""
         ...
 
 
-AgentSource: TypeAlias = SupportsAgentRun | AgentFactory[RequestT]
+AgentSource: TypeAlias = (
+    SupportsAgentRun | AgentFactory[RequestT] | Callable[[RequestT], SupportsAgentRun | Awaitable[SupportsAgentRun]]
+)
+
+_RequestCallStyle: TypeAlias = Literal["keyword", "positional"]
+
+
+def _request_call_style(factory: Callable[..., object], kind: str) -> _RequestCallStyle:
+    """Decide how a host passes the request to an agent or workflow factory.
+
+    A parameter named ``request`` that accepts a keyword receives the request by keyword. Otherwise the
+    first positional parameter without a default, or ``*args``, receives it by position. The factory must
+    have no other required parameter, so the host never guesses which optional parameter means the request.
+
+    Raises:
+        TypeError: If the factory cannot receive the request in one of these two ways.
+    """
+    message = (
+        f"{kind} factory must accept the request as a parameter named 'request' or as its first positional "
+        "parameter, with no other required arguments."
+    )
+    try:
+        signature = inspect.signature(factory)
+    except (TypeError, ValueError) as exc:
+        raise TypeError(message) from exc
+    named = signature.parameters.get("request")
+    if named is not None and named.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        try:
+            signature.bind(request=object())
+        except TypeError:
+            pass
+        else:
+            return "keyword"
+    first = next(iter(signature.parameters.values()), None)
+    if first is not None and (
+        first.kind is inspect.Parameter.VAR_POSITIONAL
+        or (
+            first.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            and first.default is inspect.Parameter.empty
+        )
+    ):
+        try:
+            signature.bind(object())
+        except TypeError:
+            pass
+        else:
+            return "positional"
+    raise TypeError(message)
+
+
+def _call_factory(factory: Callable[..., Any], request: object, style: _RequestCallStyle) -> Any:
+    """Call a validated factory once; a factory exception is never retried with the other call form."""
+    return factory(request=request) if style == "keyword" else factory(request)
 
 
 def is_agent(value: object) -> TypeGuard[SupportsAgentRun]:
@@ -639,7 +694,7 @@ def validate_agent_source(source: object) -> None:
         return
     if not callable(source):
         raise TypeError("agent must be an agent instance or a callable that creates one.")
-    _validate_agent_factory(source)
+    _request_call_style(source, "agent")
 
 
 def _validate_agent_type(agent: SupportsAgentRun) -> None:
@@ -650,36 +705,14 @@ def _validate_agent_type(agent: SupportsAgentRun) -> None:
         )
 
 
-def _validate_agent_factory(factory: Callable[..., object]) -> None:
-    message = (
-        "agent factory must declare a required named 'request' parameter and accept "
-        "request=request with no other required arguments."
-    )
-    try:
-        signature = inspect.signature(factory)
-    except (TypeError, ValueError) as exc:
-        raise TypeError(message) from exc
-    parameter = signature.parameters.get("request")
-    if (
-        parameter is None
-        or parameter.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        or parameter.default is not inspect.Parameter.empty
-    ):
-        raise TypeError(message)
-    try:
-        signature.bind(request=object())
-    except TypeError as exc:
-        raise TypeError(message) from exc
-
-
 async def resolve_agent(source: AgentSource[RequestT], request: RequestT) -> SupportsAgentRun:
     """Resolve an agent instance or request-scoped agent factory."""
     if is_agent(source):
         _validate_agent_type(source)
         return source
 
-    factory = cast(AgentFactory[RequestT], source)
-    result = factory(request=request)
+    factory = cast(Callable[..., Any], source)
+    result = _call_factory(factory, request, _request_call_style(factory, "agent"))
     agent = await result if inspect.isawaitable(result) else result
     if not is_agent(agent):
         raise TypeError("The agent factory must return an object implementing SupportsAgentRun.")
@@ -687,7 +720,15 @@ async def resolve_agent(source: AgentSource[RequestT], request: RequestT) -> Sup
     return agent
 
 
-WorkflowSource: TypeAlias = Callable[[RequestT], Workflow | Awaitable[Workflow]]
+class WorkflowFactory(Protocol[AgentRequestT]):
+    """Create a freshly built workflow from a request passed by the name ``request``."""
+
+    def __call__(self, *, request: AgentRequestT) -> Workflow | Awaitable[Workflow]:
+        """Build a workflow, optionally using the current request."""
+        ...
+
+
+WorkflowSource: TypeAlias = Callable[[RequestT], Workflow | Awaitable[Workflow]] | WorkflowFactory[RequestT]
 
 
 _MAX_STRONG_RESOURCE_IDENTITIES = 1024
@@ -941,10 +982,7 @@ def validate_workflow_source(source: object) -> None:
     """Require a factory accepting the protocol's request object."""
     if isinstance(source, (Workflow, SupportsAgentRun)) or not callable(source) or inspect.isclass(source):
         raise TypeError("workflow must be a request-aware factory returning a freshly built Workflow.")
-    try:
-        inspect.signature(source).bind(object())
-    except (TypeError, ValueError) as exc:
-        raise TypeError("A workflow factory must accept one request argument.") from exc
+    _request_call_style(source, "workflow")
 
 
 class WorkflowResolver(Generic[RequestT]):
@@ -958,12 +996,13 @@ class WorkflowResolver(Generic[RequestT]):
     def __init__(self, source: WorkflowSource[RequestT]) -> None:
         validate_workflow_source(source)
         self.source = source
+        self._call_style: _RequestCallStyle = _request_call_style(source, "workflow")
         self._owned: dict[int, weakref.ReferenceType[Any]] = {}
         self._strong_owned: OrderedDict[int, object] = OrderedDict()
 
     async def resolve(self, request: RequestT) -> Workflow:
         """Resolve one fresh built graph without sharing executors, agents, clients, or providers."""
-        result = self.source(request)
+        result = _call_factory(self.source, request, self._call_style)
         workflow = await result if inspect.isawaitable(result) else result
         if not isinstance(workflow, Workflow):
             raise TypeError(

@@ -182,9 +182,9 @@ class InvocationsHostServer(InvocationAgentServerHost):
         """Create an agent host with session-backed application turns.
 
         Args:
-            agent: Agent instance or sync/async factory called once per request. Factories must declare a
-                required parameter named `request`, accepting the Starlette `Request` passed by keyword.
-                Extra parameters must have defaults. The factory may ignore the request.
+            agent: Agent instance or sync/async factory called once per request. A factory receives the
+                Starlette `Request`: by keyword when it has a parameter named `request`, otherwise as its
+                first positional parameter. Other parameters must have defaults. The factory may ignore the request.
                 Factories run after request parsing. Use a factory when mutable state
                 is not session-scoped. The host enters and closes factory-owned
                 context-managed agents; injected instances remain application-owned. `WorkflowAgent` is

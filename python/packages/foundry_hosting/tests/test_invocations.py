@@ -708,14 +708,14 @@ class TestInit:
             def __init__(self, request: Request, dependency: object) -> None:
                 pass
 
-        with pytest.raises(TypeError, match="agent factory must declare a required named 'request' parameter"):
+        with pytest.raises(TypeError, match="agent factory must accept the request"):
             InvocationsHostServer(cast(Any, InvalidAgent))
 
     def test_rejects_factory_requiring_multiple_arguments(self) -> None:
         def create_agent(request: Request, name: str) -> _FakeAgent:
             return _make_agent(response_text=name)
 
-        with pytest.raises(TypeError, match="agent factory must declare a required named 'request' parameter"):
+        with pytest.raises(TypeError, match="agent factory must accept the request"):
             InvocationsHostServer(cast(Any, create_agent))
 
     @pytest.mark.parametrize(

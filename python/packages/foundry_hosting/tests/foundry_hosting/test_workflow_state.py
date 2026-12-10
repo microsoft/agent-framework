@@ -201,7 +201,7 @@ async def test_resolver_requires_fresh_built_graphs_and_resources() -> None:
     def zero_argument_factory() -> Workflow:
         return _workflow()
 
-    with pytest.raises(TypeError, match="one request"):
+    with pytest.raises(TypeError, match="workflow factory must accept the request"):
         WorkflowResolver(cast(Any, zero_argument_factory))
 
     def builder_factory(request: object) -> Any:

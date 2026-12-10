@@ -103,7 +103,8 @@ def create_agent():
 server = ResponsesHostServer(agent=create_agent)
 ```
 
-The new API calls a sync or async agent factory as `factory(request=request)`:
+The new API passes the request to a sync or async agent factory, by keyword when the factory has a parameter
+named `request`:
 
 ```python
 from agent_framework.foundry import ResponsesHostServer, ResponsesRequest
@@ -116,9 +117,15 @@ def create_agent(*, request: ResponsesRequest):
 server = ResponsesHostServer(agent=create_agent)
 ```
 
-Declare a **required parameter named `request`**, keyword-only or positional-or-keyword, even when unused.
-`request=None`, `_request`, positional-only parameters, and a catch-all `**kwargs` are not substitutes.
+Declare a **parameter that receives the request**, even when unused. A parameter named `request` receives it
+by keyword (`def create_agent(*, request)`, `def create_agent(request)`, `def create_agent(request=None)`).
+Without that name, the first positional parameter receives it (`def create_agent(context)`,
+`def create_agent(request, /)`, `def create_agent(*args)`); it must have no default. A zero-argument factory,
+a factory with only optional configuration parameters, and a catch-all `**kwargs` are rejected at construction.
 Other factory parameters must have defaults. Factory exceptions do not trigger a retry with a different signature.
+Workflow factories follow the same rule, so a keyword-only `request` also works there. One edge changes for
+workflow factories: a factory whose only parameters are optional and not named `request` used to receive the
+request in its first parameter and is now rejected.
 Invocations agent factories instead receive a Starlette `Request`. On both agent hosts, `parse_input` runs
 before the factory, so do not depend on factory side effects during parsing.
 

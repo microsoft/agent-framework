@@ -520,6 +520,8 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
 
         Args:
             workflow: Sync or async request-aware factory, called once per request (including recovery).
+                It receives a `ResponsesRequest`: by keyword when it has a parameter named `request`,
+                otherwise as its first positional parameter.
                 Build fresh workflows, executors, agents, clients, providers, and mutable tools inside the
                 factory. Keep workflow and executor IDs stable for checkpoint restoration. The host closes
                 context-managed agents returned by the factory; applications own other resource cleanup.
