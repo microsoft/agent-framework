@@ -954,7 +954,13 @@ class TestListedMCPSkill:
             descriptor.resources = "dynamic"
         else:
             assert isinstance(descriptor.resources, list)
-            descriptor.resources.append(MCPListedSkillResource(uri=supporting_uri, digest="sha256:" + "0" * 64, size=1))
+            descriptor.resources.append(
+                MCPListedSkillResource(
+                    uri=supporting_uri,
+                    digest="sha256:" + hashlib.sha256(b"Supporting content.").hexdigest(),
+                    size=len(b"Supporting content."),
+                )
+            )
         skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
         provider = SkillsProvider([skill], disable_read_skill_resource_approval=True)
         _, _, tools = await provider._create_context(_SOURCE_CTX)  # pyright: ignore[reportPrivateUsage]
