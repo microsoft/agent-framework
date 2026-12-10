@@ -215,6 +215,19 @@ public static class AgentFrameworkBuilderExtensions
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(agentService);
 
+        if (agents is not null)
+        {
+            foreach (var agent in agents)
+            {
+                // Polyglot ATS DTO properties are optional in generated SDKs (for example TypeScript),
+                // so deserialization can produce null or empty IDs that would advertise unusable "prefix/" entities.
+                if (agent is null || string.IsNullOrWhiteSpace(agent.Id))
+                {
+                    throw new ArgumentException("Each agent entry must be non-null and have a non-empty Id.", nameof(agents));
+                }
+            }
+        }
+
         // Default to a single agent named after the service resource
         agents ??= [new AgentEntityInfo(agentService.Resource.Name)];
 
