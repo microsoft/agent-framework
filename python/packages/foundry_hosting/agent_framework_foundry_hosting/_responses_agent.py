@@ -69,6 +69,7 @@ from azure.ai.agentserver.responses.streaming._checkpoint import ResponseCheckpo
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 
 from ._agents_shared import (
     AgentSessionStoreProvider,
@@ -105,7 +106,9 @@ from ._responses_shared import (
     _await_before_signal,  # pyright: ignore[reportPrivateUsage]
     _busy_conversation_rejection,  # pyright: ignore[reportPrivateUsage]
     _check_input_file_size,  # pyright: ignore[reportPrivateUsage]
+    _conversation_key_from_request,  # pyright: ignore[reportPrivateUsage]
     _conversation_locked_events,  # pyright: ignore[reportPrivateUsage]
+    _conversation_locked_response,  # pyright: ignore[reportPrivateUsage]
     _conversation_turn_key,  # pyright: ignore[reportPrivateUsage]
     _ConversationLockedFailure,  # pyright: ignore[reportPrivateUsage]
     _create_response_event_stream,  # pyright: ignore[reportPrivateUsage]
@@ -143,6 +146,48 @@ from ._toolbox import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _ConversationTurnReservation:
+    def __init__(self, release: Callable[[], None]) -> None:
+        self._release = release
+        self._handler_claimed = False
+        self._handler_finished = False
+        self._response_finished = False
+        self._released = False
+
+    def claim(self) -> None:
+        self._handler_claimed = True
+
+    def handler_finished(self) -> None:
+        self._handler_finished = True
+        self._release_if_finished()
+
+    def response_finished(self) -> None:
+        self._response_finished = True
+        self._release_if_finished()
+
+    def _release_if_finished(self) -> None:
+        if self._released:
+            return
+        if self._response_finished and (not self._handler_claimed or self._handler_finished):
+            self._released = True
+            self._release()
+
+
+class _ResponseWithFinalizer(Response):
+    def __init__(self, response: Response, finalize: Callable[[], None]) -> None:
+        super().__init__(content=b"", status_code=response.status_code)
+        self.raw_headers = response.raw_headers
+        self.background = response.background
+        self._response = response
+        self._finalize = finalize
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await self._response(scope, receive, send)
+        finally:
+            self._finalize()
 
 
 _HOSTED_RESPONSES_HISTORY_SOURCE_ID = "_foundry_responses_history"
@@ -1112,6 +1157,7 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         self._parse_input = parse_input
         self._extra_fields: ExtraFieldsPolicy = extra_fields
         self._running_turns = _RunningTurns()
+        self._pending_conversation_reservations: dict[tuple[str, str], _ConversationTurnReservation] = {}
         self._bind_request_preflight(prefix=prefix)
         self._host_options = options
         self._uses_agent_server_history = (
@@ -1163,7 +1209,31 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 rejection = await self._preflight_request(request) or await _busy_conversation_rejection(
                     request, self._running_turns
                 )
-                return rejection if rejection is not None else await handler(request)
+                if rejection is not None:
+                    return rejection
+
+                if self._host_options.steerable_conversations:
+                    key = None
+                else:
+                    key = await _conversation_key_from_request(request)
+                reservation: _ConversationTurnReservation | None = None
+                if key is not None:
+                    slot = self._running_turns.start(key)
+                    if slot is None:
+                        return _conversation_locked_response()
+                    reservation = _ConversationTurnReservation(slot.release)
+                    self._pending_conversation_reservations[key] = reservation
+
+                try:
+                    response = await handler(request)
+                except BaseException:
+                    if key is not None and reservation is not None:
+                        self._finish_conversation_reservation(key, reservation)
+                    raise
+
+                if key is None or reservation is None:
+                    return response
+                return _ResponseWithFinalizer(response, lambda: self._finish_conversation_reservation(key, reservation))
 
             self.router.routes[index] = Route(
                 route.path,
@@ -1174,6 +1244,11 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             )
             return
         raise RuntimeError("The Responses create route is unavailable.")
+
+    def _finish_conversation_reservation(self, key: tuple[str, str], reservation: _ConversationTurnReservation) -> None:
+        if self._pending_conversation_reservations.get(key) is reservation:
+            del self._pending_conversation_reservations[key]
+        reservation.response_finished()
 
     async def _preflight_request(self, request: Request) -> Response | None:
         """Return an HTTP 400 for a request the selected parser cannot accept, or ``None`` to continue."""
@@ -1336,9 +1411,14 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         # With steering, the SDK starts a newer turn on a conversation on purpose while it cancels the older one.
         steering = self._host_options.steerable_conversations
         key = None if steering else _conversation_turn_key(get_request_context().user_id, context.conversation_id)
-        slot = self._running_turns.start(key) if key is not None else None
+        reservation = self._pending_conversation_reservations.pop(key, None) if key is not None else None
+        slot = None
+        if reservation is not None:
+            reservation.claim()
+        elif key is not None:
+            slot = self._running_turns.start(key)
         # A recovered response is the turn that was running, so it is never rejected here.
-        if key is not None and slot is None and not context.is_recovery:
+        if key is not None and slot is None and reservation is None and not context.is_recovery:
             # Two requests passed the route check at the same instant, and this one lost.
             for event in _conversation_locked_events(_create_response_event_stream(context, request)):
                 yield event
@@ -1351,7 +1431,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             try:
                 await turn.aclose()
             finally:
-                if slot is not None:
+                if reservation is not None:
+                    reservation.handler_finished()
+                elif slot is not None:
                     slot.release()
 
     async def _handle_turn(

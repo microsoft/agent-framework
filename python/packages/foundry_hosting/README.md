@@ -871,14 +871,17 @@ read before the first turn ended.
 | Host | What is busy | Result for the second request |
 | --- | --- | --- |
 | Both Invocations hosts | The session (the trusted user and the sandbox session). | HTTP 400 `{"error": {"message": ..., "code": "conversation_locked", "status": 400}}`, for a JSON and for a streaming request. |
-| Both Responses hosts | The named `conversation` of the trusted user. A request with only `previous_response_id`, or without a continuation, is not checked: on the agent host two requests from one response are a legal fork, and the workflow host checks them when it claims the workflow. | HTTP 400 with the body of the OpenAI service, before a response is created or stored: `{"error": {"message": "Another process is currently operating on this conversation. Please retry in a few seconds.", "type": "invalid_request_error", "param": "conversation", "code": "conversation_locked"}}`. |
+| Responses agent host | The named `conversation` of the trusted user. A request with only `previous_response_id`, or without a continuation, is not checked: two requests from one response are a legal fork. | HTTP 400 with the body of the OpenAI service, before the SDK creates a response: `{"error": {"message": "Another process is currently operating on this conversation. Please retry in a few seconds.", "type": "invalid_request_error", "param": "conversation", "code": "conversation_locked"}}`. |
+| Responses workflow host | The named `conversation` of the trusted user. A request with only `previous_response_id`, or without a continuation, is checked when the workflow claims its state. | HTTP 400 with the body of the OpenAI service when the route sees a busy conversation. If two requests pass that check before either claims the workflow, the loser fails after response creation with `conversation_locked`, before the workflow runs. |
 
 The session or conversation is busy from the start of the turn until its state is saved, also when the caller
 disconnects. A background response keeps its conversation busy until it ends, and a background turn that hangs
-keeps it busy until it is cancelled. An Invocations stream frees its session before it sends `done`, `error`
-or held `request_info` frames, so a caller can answer at once. On the Responses hosts two requests that arrive
-at the same instant can both pass the check; the second then fails with `conversation_locked` in
-`response.failed`, before its agent or workflow runs. A recovered background response is never rejected.
+keeps it busy until it is cancelled. The Responses agent host reserves a named conversation before the SDK
+prefetches history, so a competing request cannot run with a stale history snapshot. On the Responses workflow
+host, two requests can pass the route check together; the workflow claim rejects the loser with
+`conversation_locked` in `response.failed`, before the workflow runs. An Invocations stream frees its session
+before it sends `done`, `error` or held `request_info` frames, so a caller can answer at once. A recovered
+background response is never rejected.
 
 The check covers one process. Requests that reach different processes are decided by the stores' conditional
 writes, as before: the loser gets `conversation_locked` (Responses) or HTTP 409 (Invocations). With

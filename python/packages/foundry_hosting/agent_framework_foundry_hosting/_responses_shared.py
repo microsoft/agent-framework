@@ -192,6 +192,14 @@ async def _busy_conversation_rejection(  # pyright: ignore[reportUnusedFunction]
     The check runs on the create route, before the AgentServer SDK creates, stores or streams a response.
     A request that cannot be read is left to the SDK's own validation.
     """
+    key = await _conversation_key_from_request(request)
+    if key is None or not running_turns.is_busy(key):
+        return None
+    return _conversation_locked_response()
+
+
+async def _conversation_key_from_request(request: Request) -> tuple[str, str] | None:
+    """Return the named conversation key from a valid JSON object, or ``None`` for requests the SDK must validate."""
     try:
         # Starlette caches the body on the request, so the SDK parses the same bytes afterwards.
         payload = await request.json()
@@ -203,9 +211,11 @@ async def _busy_conversation_rejection(  # pyright: ignore[reportUnusedFunction]
     conversation = cast(dict[str, Any], payload).get("conversation")
     if isinstance(conversation, dict):
         conversation = cast(dict[str, Any], conversation).get("id")
-    key = _conversation_turn_key(request.headers.get(_USER_ID_HEADER), str(conversation) if conversation else None)
-    if key is None or not running_turns.is_busy(key):
-        return None
+    return _conversation_turn_key(request.headers.get(_USER_ID_HEADER), str(conversation) if conversation else None)
+
+
+def _conversation_locked_response() -> Response:
+    """Return the HTTP 400 used when another request owns a named conversation."""
     return JSONResponse(
         {
             "error": {

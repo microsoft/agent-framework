@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from agent_framework import Workflow
 from azure.ai.agentserver.core import (
@@ -21,6 +22,7 @@ from azure.ai.agentserver.core import (
     set_request_context,
 )
 from azure.ai.agentserver.responses import CreateResponse, ResponseContext, ResponsesServerOptions
+from starlette.responses import JSONResponse
 
 from agent_framework_foundry_hosting import (
     AgentSessionConflictError,
@@ -514,13 +516,149 @@ async def test_request_that_passed_the_route_check_while_busy_fails_before_it_ru
                 post_turn(host, "second", stream=stream, conversation="conv_race"), timeout=5
             )
 
-        failure = response_failure(second)
-        assert (failure.http_status, failure.code) == (200, "conversation_locked")
-        assert failure.message == OPENAI_CONVERSATION_LOCKED["error"]["message"]
+        if responses_host is ResponsesHostServer:
+            assert second.status_code == 400
+            assert second.json() == OPENAI_CONVERSATION_LOCKED
+        else:
+            failure = response_failure(second)
+            assert (failure.http_status, failure.code) == (200, "conversation_locked")
+            assert failure.message == OPENAI_CONVERSATION_LOCKED["error"]["message"]
         assert runs == ["first"]
     finally:
         gate.set()
         assert _completed(responses_host, await asyncio.wait_for(first, timeout=5))
+
+
+async def test_responses_agent_reserves_named_conversation_before_sdk_history_prefetch() -> None:
+    agent_gate = asyncio.Event()
+    prefetch_gate = asyncio.Event()
+    prefetch_started = asyncio.Event()
+    host, started, runs = gated_host(ResponsesHostServer, agent_gate)
+    endpoint = host._endpoint  # pyright: ignore[reportPrivateUsage]
+    original_prefetch = endpoint._prefetch_history_ids  # pyright: ignore[reportPrivateUsage]
+    prefetch_calls = 0
+
+    async def gated_prefetch(ctx: Any, *, span: Any, agent_session_id: str | None) -> Any:
+        nonlocal prefetch_calls
+        prefetch_calls += 1
+        if prefetch_calls == 1:
+            prefetch_started.set()
+            await prefetch_gate.wait()
+        return await original_prefetch(ctx, span=span, agent_session_id=agent_session_id)
+
+    first = asyncio.create_task(post_turn(host, "first", conversation="conv_prefetch_race"))
+    try:
+        with (
+            patch(
+                f"{ResponsesHostServer.__module__}._busy_conversation_rejection",
+                new=AsyncMock(return_value=None),
+            ),
+            patch.object(endpoint, "_prefetch_history_ids", side_effect=gated_prefetch),  # pyright: ignore[reportPrivateUsage]
+        ):
+            await asyncio.wait_for(prefetch_started.wait(), timeout=5)
+            second = await asyncio.wait_for(post_turn(host, "second", conversation="conv_prefetch_race"), timeout=5)
+
+        assert second.status_code == 400
+        assert second.json() == OPENAI_CONVERSATION_LOCKED
+        assert prefetch_calls == 1
+        assert runs == []
+
+        prefetch_gate.set()
+        await asyncio.wait_for(started.wait(), timeout=5)
+        agent_gate.set()
+        assert _completed(ResponsesHostServer, await asyncio.wait_for(first, timeout=5))
+    finally:
+        prefetch_gate.set()
+        agent_gate.set()
+        if not first.done():
+            first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+
+
+async def test_responses_agent_releases_unclaimed_reservation_after_sdk_prefetch_failure() -> None:
+    host, _, runs = gated_host(ResponsesHostServer, asyncio.Event())
+    endpoint = host._endpoint  # pyright: ignore[reportPrivateUsage]
+
+    async def fail_prefetch(ctx: Any, *, span: Any, agent_session_id: str | None) -> JSONResponse:
+        return JSONResponse({"error": "history unavailable"}, status_code=503)
+
+    with patch.object(
+        endpoint,
+        "_prefetch_history_ids",
+        side_effect=fail_prefetch,  # pyright: ignore[reportPrivateUsage]
+    ):
+        failed = await post_turn(host, "first", conversation="conv_prefetch_failure")
+
+    assert failed.status_code == 503
+    assert len(host._running_turns) == 0  # pyright: ignore[reportPrivateUsage]
+    assert _completed(
+        ResponsesHostServer,
+        await post_turn(host, "second", conversation="conv_prefetch_failure"),
+    )
+    assert runs == ["second"]
+
+
+async def test_responses_agent_keeps_reservation_until_sdk_finishes_sending_response() -> None:
+    host, _, runs = gated_host(ResponsesHostServer, asyncio.Event(), held_text="not-held")
+    response_body_ready = asyncio.Event()
+    allow_response_to_finish = asyncio.Event()
+
+    async def hold_response_body(scope: Any, receive: Any, send: Any) -> None:
+        async def gated_send(message: Any) -> None:
+            if message["type"] == "http.response.body":
+                response_body_ready.set()
+                await allow_response_to_finish.wait()
+            await send(message)
+
+        await host(scope, receive, gated_send)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=hold_response_body), base_url="http://test"
+    ) as client:
+        first = asyncio.create_task(
+            client.post(
+                "/responses",
+                params={"agent_session_id": "session"},
+                headers={"x-agent-user-id": "user", "x-agent-foundry-call-id": "call-first"},
+                json={"input": "first", "stream": False, "conversation": "conv_send"},
+            )
+        )
+        try:
+            await asyncio.wait_for(response_body_ready.wait(), timeout=5)
+            assert runs == ["first"]
+            assert host._running_turns.is_busy(("user", "conv_send"))  # pyright: ignore[reportPrivateUsage]
+
+            second = await post_turn(host, "second", conversation="conv_send")
+            assert second.status_code == 400
+            assert second.json() == OPENAI_CONVERSATION_LOCKED
+        finally:
+            allow_response_to_finish.set()
+            await asyncio.gather(first, return_exceptions=True)
+
+    assert first.result().status_code == 200
+    assert len(host._running_turns) == 0  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_responses_agent_background_turn_owns_reservation_until_turn_finishes() -> None:
+    gate = asyncio.Event()
+    host, started, runs = gated_host(ResponsesHostServer, gate)
+
+    created = await post_turn(host, "first", conversation="conv_background", background=True)
+    assert created.status_code == 200
+    await asyncio.wait_for(started.wait(), timeout=5)
+    assert host._running_turns.is_busy(("user", "conv_background"))  # pyright: ignore[reportPrivateUsage]
+
+    second = await post_turn(host, "second", conversation="conv_background")
+    assert second.status_code == 400
+    assert second.json() == OPENAI_CONVERSATION_LOCKED
+    assert runs == ["first"]
+
+    gate.set()
+    for _ in range(100):
+        if len(host._running_turns) == 0:  # pyright: ignore[reportPrivateUsage]
+            break
+        await asyncio.sleep(0.01)
+    assert len(host._running_turns) == 0  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_recovered_workflow_response_is_not_rejected_for_a_busy_conversation() -> None:
