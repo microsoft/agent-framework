@@ -349,6 +349,11 @@ class AttachmentReview(Executor):
         await ctx.yield_output(f"Received {len(attachments)} attachments for: {prompt}")
 ```
 
+With the default `CheckpointStoreProvider`, both workflow hosts check the type of a stored turn's start input
+and of every reply against `allowed_checkpoint_types` before they claim the turn. A type that is not on the
+list fails the request with a message that names the setting. The pending reply batch stays usable, so the
+caller can send it again after the host is configured.
+
 Continuations must answer every pending request in the exact checkpoint together; approvals and
 rejections may be mixed. Incomplete, duplicate, unknown, or mixed-input MCP approval batches fail
 after `response.created` with `error.code="invalid_prompt"`, leaving the checkpoint unchanged.

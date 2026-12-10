@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from agent_framework import (
@@ -28,6 +29,7 @@ from agent_framework import (
     WorkflowBuilder,
     WorkflowContext,
     handler,
+    response_handler,
 )
 
 BuiltT = TypeVar("BuiltT")
@@ -187,3 +189,28 @@ def build_agent_workflow(events: list[str], *, fail_enter: bool = False, name: s
     """Build a fresh workflow whose only executor runs an agent with a context-managed client."""
     agent = Agent(client=ContextChatClient(events, fail_enter=fail_enter), name="agent")
     return WorkflowBuilder(name=name, start_executor=AgentExecutor(agent, id="agent")).build()
+
+
+@dataclass(frozen=True)
+class UnlistedReply:
+    """Application reply type that no test puts on a checkpoint allowlist."""
+
+    value: str
+
+
+class AnyReplyExecutor(Executor):
+    """Ask for two replies of any type and record each reply that a response handler receives."""
+
+    def __init__(self, replies: list[object]) -> None:
+        super().__init__("any-reply")
+        self.replies = replies
+
+    @handler
+    async def start(self, message: str, ctx: WorkflowContext[None, str]) -> None:
+        await ctx.request_info(f"{message}:first", response_type=object, request_id="first")
+        await ctx.request_info(f"{message}:second", response_type=object, request_id="second")
+
+    @response_handler
+    async def decide(self, request: str, response: object, ctx: WorkflowContext[None, str]) -> None:
+        self.replies.append(response)
+        await ctx.yield_output(f"{request}:answered")

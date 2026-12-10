@@ -1399,6 +1399,34 @@ class CheckpointStoreProvider(ContextScopedStoreProvider[CheckpointStorage]):
         )
 
 
+def validate_turn_checkpoint_types(
+    provider: ContextScopedStoreProvider[CheckpointStorage], turn: WorkflowTurn[Any], *, stored: bool
+) -> None:
+    """Fail a stored turn whose input or reply the default checkpoint decoder would not restore.
+
+    Native hosts call this before ``claim()``, so an omitted application allowlist fails before the host
+    consumes a reply batch or runs an executor. A custom provider owns its own type policy.
+
+    Raises:
+        InvalidHostedRequest: If the input or a reply uses a type that is not checkpoint-allowlisted.
+    """
+    if not stored or not isinstance(provider, CheckpointStoreProvider):
+        return
+    values: list[tuple[str, object]] = []
+    if turn.input is not None:
+        values.append(("input", turn.input))
+    if turn.responses is not None:
+        values.extend(("reply", reply) for reply in turn.responses.values())
+    for kind, value in values:
+        try:
+            provider.validate_checkpoint_value(value)
+        except WorkflowCheckpointException as exc:
+            raise InvalidHostedRequest(
+                f"Stored native workflow {kind} uses an application type that is not checkpoint-allowlisted. "
+                'Configure CheckpointStoreProvider(allowed_checkpoint_types=["module:qualname"]).'
+            ) from exc
+
+
 # endregion Checkpoint persistence
 
 # region Agent session persistence

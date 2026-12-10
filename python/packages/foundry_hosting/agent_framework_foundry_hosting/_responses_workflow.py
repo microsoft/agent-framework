@@ -26,7 +26,6 @@ from agent_framework import (
     FinishReason,
     Message,
     WorkflowCheckpoint,
-    WorkflowCheckpointException,
     WorkflowEvent,
 )
 from agent_framework._telemetry import mark_feature_used
@@ -76,6 +75,7 @@ from ._shared import (
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     prepare_workflow_kwargs,
+    validate_turn_checkpoint_types,
     validate_workflow_source,
     workflow_agents,
 )
@@ -738,18 +738,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 approval_wire_ids = _reply_approval_wire_ids(run)
                 if approval_wire_ids:
                     _hosted_internal_metadata(stream)[_MCP_APPROVAL_WIRE_IDS_KEY] = approval_wire_ids
-            if (
-                run.stored
-                and turn.input is not None
-                and isinstance(self._checkpoint_store_provider, CheckpointStoreProvider)
-            ):
-                try:
-                    self._checkpoint_store_provider.validate_checkpoint_value(turn.input)
-                except WorkflowCheckpointException as exc:
-                    raise _WorkflowRequestError(
-                        "Stored native workflow input uses an application type that is not checkpoint-allowlisted. "
-                        'Configure CheckpointStoreProvider(allowed_checkpoint_types=["module:qualname"]).'
-                    ) from exc
+            validate_turn_checkpoint_types(self._checkpoint_store_provider, turn, stored=run.stored)
             client_kwargs, function_kwargs = prepare_workflow_kwargs(
                 workflow,
                 turn,

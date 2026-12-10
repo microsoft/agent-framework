@@ -69,6 +69,8 @@ from agent_framework_foundry_hosting._shared import (
 )
 
 from .host_consistency_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    AnyReplyExecutor,
+    UnlistedReply,
     build_agent_workflow,
 )
 from .usage_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
@@ -849,6 +851,45 @@ async def test_failed_agent_entry_does_not_claim_the_conversation() -> None:
     assert failed["status"] == "failed", failed
     retried = await _post(server, "two", conversation="conv_entry")
     assert retried["status"] == "completed", retried
+
+
+async def test_unallowlisted_reply_is_rejected_before_claim_and_valid_retry_succeeds() -> None:
+    replies: list[object] = []
+
+    async def parse(request: ResponsesRequest) -> WorkflowTurn[Any]:
+        if not any(item.get("type") == "function_call_output" for item in request.get_input_items()):
+            return WorkflowTurn(input=request.get_input_text())
+        return WorkflowTurn(
+            responses={
+                request_id: UnlistedReply(value["value"]) if value.get("kind") == "custom" else value
+                for request_id, value in request.get_workflow_responses().items()
+            }
+        )
+
+    server = _server(lambda request: _build(AnyReplyExecutor(replies), name="any-reply"), parser=parse)
+    first = await _post(server, "review")
+    assert first["status"] == "completed", first
+    call_ids = [item["call_id"] for item in first["output"]]
+    assert len(call_ids) == 2
+
+    def reply(second: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            {"type": "function_call_output", "call_id": call_ids[0], "output": json.dumps({"accepted": True})},
+            {"type": "function_call_output", "call_id": call_ids[1], "output": json.dumps(second)},
+        ]
+
+    rejected = await _post(
+        server, reply({"kind": "custom", "value": "private-token"}), previous_response_id=first["id"]
+    )
+    assert rejected["status"] == "failed", rejected
+    assert rejected["error"]["code"] == "invalid_prompt", rejected
+    assert "reply uses an application type that is not checkpoint-allowlisted" in rejected["error"]["message"]
+    assert "private-token" not in json.dumps(rejected)
+    assert replies == []
+
+    completed = await _post(server, reply({"accepted": False}), previous_response_id=first["id"])
+    assert completed["status"] == "completed", completed
+    assert replies == [{"accepted": True}, {"accepted": False}]
 
 
 @pytest.mark.parametrize("stream", [False, True])

@@ -15,7 +15,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from contextvars import Token
 from typing import Any, Literal
 
-from agent_framework import CheckpointStorage, WorkflowCheckpointException
+from agent_framework import CheckpointStorage
 from agent_framework._telemetry import mark_feature_used
 from anyio import CancelScope
 from azure.ai.agentserver.core import (
@@ -47,12 +47,14 @@ from ._shared import (
     ContextScopedStoreProvider,
     FoundryRequestScope,
     HostedWorkflowRun,
+    InvalidHostedRequest,
     WorkflowResolver,
     WorkflowSource,
     WorkflowTurn,
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     invocations_shutdown_kwargs,
     validate_sse_keep_alive_interval,
+    validate_turn_checkpoint_types,
     workflow_agents,
 )
 from ._toolbox import _normalize_allowed_oauth_consent_origins  # pyright: ignore[reportPrivateUsage]
@@ -265,31 +267,10 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                 turn = run.validate_turn(turn)
             except (TypeError, ValueError) as exc:
                 raise _WorkflowRequestError(str(exc)) from exc
-            if (
-                run.stored
-                and turn.input is not None
-                and isinstance(self._checkpoint_store_provider, CheckpointStoreProvider)
-            ):
-                try:
-                    self._checkpoint_store_provider.validate_checkpoint_value(turn.input)
-                except WorkflowCheckpointException as exc:
-                    raise _WorkflowRequestError(
-                        "Stored native workflow input uses an application type that is not checkpoint-allowlisted. "
-                        'Configure CheckpointStoreProvider(allowed_checkpoint_types=["module:qualname"]).'
-                    ) from exc
-            if (
-                run.stored
-                and turn.responses is not None
-                and isinstance(self._checkpoint_store_provider, CheckpointStoreProvider)
-            ):
-                try:
-                    for reply in turn.responses.values():
-                        self._checkpoint_store_provider.validate_checkpoint_value(reply)
-                except WorkflowCheckpointException as exc:
-                    raise _WorkflowRequestError(
-                        "Stored native workflow reply uses an application type that is not checkpoint-allowlisted. "
-                        'Configure CheckpointStoreProvider(allowed_checkpoint_types=["module:qualname"]).'
-                    ) from exc
+            try:
+                validate_turn_checkpoint_types(self._checkpoint_store_provider, turn, stored=run.stored)
+            except InvalidHostedRequest as exc:
+                raise _WorkflowRequestError(str(exc)) from exc
             committed = False
             resources = AsyncExitStack()
             try:
