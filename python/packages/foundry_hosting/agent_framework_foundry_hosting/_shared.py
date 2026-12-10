@@ -135,7 +135,18 @@ def _input_uri_error(part: object, allowed_uri_schemes: Collection[str]) -> str 
         if field not in fields:
             continue
         uri = fields.get(field)
-        if not isinstance(uri, str) or not uri or _INVALID_URI_CHARACTERS.search(uri) is not None:
+        if not isinstance(uri, str) or not uri:
+            return field
+        inline_data = uri.startswith("data:")
+        if not inline_data and len(uri) > _MAX_ATTACHMENT_URI_LENGTH:
+            return field
+        if _INVALID_URI_CHARACTERS.search(uri) is not None:
+            return field
+        if inline_data:
+            if "data" not in allowed_uri_schemes:
+                return field
+            continue
+        if field == "file_data":
             return field
         separator = uri.find(":")
         if separator <= 0:
@@ -149,12 +160,6 @@ def _input_uri_error(part: object, allowed_uri_schemes: Collection[str]) -> str 
         if scheme not in allowed_uri_schemes:
             return field
         if scheme == "data":
-            if not uri.startswith("data:"):
-                return field
-            continue
-        if field == "file_data":
-            return field
-        if len(uri) > _MAX_ATTACHMENT_URI_LENGTH:
             return field
         try:
             parsed_uri = urlsplit(uri)

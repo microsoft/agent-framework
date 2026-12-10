@@ -287,6 +287,41 @@ def test_uri_validation_rejects_unsupported_and_oversized_uris_before_url_parser
     cached_urlsplit.assert_not_called()
 
 
+def test_uri_validation_rejects_oversized_scheme_before_scanning() -> None:
+    from agent_framework_foundry_hosting import _shared
+
+    uri = f"{'a' * (16 * 1024 * 1024)}://example.com/image.png"
+    with (
+        patch.object(_shared, "_INVALID_URI_CHARACTERS") as character_scan,
+        patch.object(_shared, "urlsplit") as url_parser,
+    ):
+        assert _shared._input_uri_error({"type": "input_image", "image_url": uri}, {"https"}) == "image_url"
+
+    character_scan.search.assert_not_called()
+    url_parser.assert_not_called()
+
+
+@pytest.mark.parametrize(("length", "accepted"), [(8192, True), (8193, False)])
+def test_uri_validation_non_data_length_boundary(length: int, accepted: bool) -> None:
+    from agent_framework_foundry_hosting import _shared
+
+    prefix = "https://example.com/"
+    uri = prefix + "a" * (length - len(prefix))
+    error = _shared._input_uri_error({"type": "input_image", "image_url": uri}, {"https"})
+
+    assert (error is None) is accepted
+
+
+def test_uri_validation_keeps_large_inline_data_exempt_from_url_length_limit() -> None:
+    from agent_framework_foundry_hosting import _shared
+
+    uri = "data:image/png;base64," + "a" * 8193
+    with patch.object(_shared, "urlsplit") as url_parser:
+        assert _shared._input_uri_error({"type": "input_image", "image_url": uri}, {"data"}) is None
+
+    url_parser.assert_not_called()
+
+
 def test_input_messages_can_override_allowed_uri_schemes() -> None:
     context = MagicMock(spec=ResponseContext)
     context.response_id = "outer-id"
