@@ -227,16 +227,20 @@ for supported metadata shapes.
 Unlike regular MCP tools, Toolbox `approval_mode=None` does not mean no approval.
 Use `"never_require"` to disable local approval or `"always_require"` to require it for every function.
 Any explicit non-`None` policy, including a dictionary or callable, replaces metadata handling entirely.
-Missing metadata defaults to no approval; malformed metadata raises `ToolExecutionException`.
+Missing metadata requires approval; malformed metadata raises `ToolExecutionException`.
+After a failed metadata refresh, cached exemptions are revoked and dispatch remains blocked until
+tool discovery succeeds. Explicit application-owned policies retain their existing defaults.
+Metadata-derived tool functions remain bound to the principal that discovered them. Do not retain and
+reuse those functions for another principal; retrieve that principal's functions from the Toolbox instead.
 
 Metadata filters use remote/original tool names, not local prefixes. Filter criteria must all match;
 `always` wins overlaps and unmatched filter-policy tools require approval. Discovery refreshes and reconnects
-reapply the policy; failed refreshes preserve the previous complete snapshot and approval modes.
+reapply the policy; failed refreshes preserve the catalog but revoke its metadata-derived exemptions.
 
-**Trust boundary:** This Foundry-specific integration trusts the supplied `annotations.readOnlyHint`
-when evaluating `read_only` filters, including rules that skip approval. It does not independently
-verify that classification or enforce read-only behavior. Applications must trust the classifications
-supplied through their configured Toolbox. The private metadata parser is intended only for Foundry
+**Trust boundary:** Remote `annotations.readOnlyHint` values do not prove read-only behavior.
+A `never` filter containing either value of `read_only` cannot grant an exemption. An `always` filter
+whose names match requires approval regardless of that annotation. Use an explicit application-owned
+policy to exempt tools based on independently trusted classification. The private metadata parser is intended only for Foundry
 Toolbox; reusing it elsewhere provides no security or compatibility guarantees. It is not a
 general-purpose MCP approval policy.
 
@@ -245,6 +249,10 @@ including the caller's call ID. `FoundryToolbox` therefore accepts only an HTTPS
 (`*.services.ai.azure.com` or `*.cognitiveservices.azure.com`), whether it comes from `url`, `TOOLBOX_ENDPOINT`
 or `FOUNDRY_PROJECT_ENDPOINT`, and raises `ValueError` otherwise. Pass `allow_non_foundry_endpoint=True` only
 for an endpoint you trust with those credentials, such as a sovereign-cloud Foundry host or a local test server.
+This endpoint opt-in does not validate platform identity or turn remote annotations into trusted policy.
+The token, cookies, and `Foundry-Features` header are sent only to the configured endpoint's origin (scheme,
+host, and port); requests to any other origin have them removed. `TOOLBOX_NAME` must be a single URL path
+segment using only letters, digits, `.`, `_`, `~`, or `-` (not `.` or `..`).
 
 ## Toolbox search citations
 
@@ -458,8 +466,10 @@ read; migration starts a fresh Responses chain.
 For Responses integrations, use a factory when a provider, tool cache, client or
 credential carries request identity or needs request-owned cleanup.
 `FoundryToolbox` resolves platform headers at each operation boundary and
-rebinds its MCP session when that identity changes, so a long-lived Toolbox does
-not retain the first request's call ID. The integration samples still construct
+replaces its MCP session, HTTP client, and discovery state when the effective headers or platform user identity
+change. Operations already using the previous identity drain before replacement. Owned clients reject response
+cookies and close after MCP teardown, including failed connection attempts. Skill caches are identity-scoped;
+retained skills and prefetched resources reject access by another platform user. The integration samples still construct
 it inside the factory because they also own request-scoped clients, credentials
 and providers.
 

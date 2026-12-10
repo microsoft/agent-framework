@@ -10,9 +10,11 @@ import logging
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import _AsyncGeneratorContextManager  # pyright: ignore[reportPrivateUsage]
+from contextlib import _AsyncGeneratorContextManager, asynccontextmanager  # pyright: ignore[reportPrivateUsage]
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import wraps
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeGuard, cast
 from urllib.parse import urlparse, urlsplit
 
@@ -21,15 +23,28 @@ from agent_framework import (
     CachingSkillsSource,
     Content,
     DeduplicatingSkillsSource,
+    FunctionTool,
     MCPSkillsSource,
     MCPStreamableHTTPTool,
+    Skill,
+    SkillResource,
     SkillsProvider,
     SkillsSource,
     SkillsSourceContext,
 )
+from agent_framework._mcp import _MCP_IS_TOOL_KEY, _MCP_REMOTE_NAME_KEY  # pyright: ignore[reportPrivateUsage]
 from agent_framework._telemetry import mark_feature_used
+from agent_framework._tools import (
+    _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT,  # pyright: ignore[reportPrivateUsage]
+    _CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT,  # pyright: ignore[reportPrivateUsage]
+)
 from agent_framework.exceptions import ToolExecutionException, UserInputRequiredException
-from azure.ai.agentserver.core import get_request_context
+from azure.ai.agentserver.core import (
+    FoundryAgentRequestContext,
+    get_request_context,
+    reset_request_context,
+    set_request_context,
+)
 from mcp import MCPError
 from mcp.types import Tool
 from typing_extensions import override
@@ -40,7 +55,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
     from datetime import timedelta
 
-    from agent_framework import Skill
+    from agent_framework import SkillFrontmatter
     from agent_framework._mcp import MCPSpecificApproval
     from azure.core.credentials import AccessToken, TokenCredential
     from azure.core.credentials_async import AsyncTokenCredential
@@ -66,9 +81,10 @@ DEFAULT_OAUTH_CONSENT_ORIGINS: Final[tuple[str, ...]] = (
 A ``https://*.`` entry matches any subdomain of the host that follows it.
 """
 _WILDCARD_ORIGIN_PREFIX = "https://*."
+_SAFE_TOOLBOX_NAME: Final = re.compile(r"[A-Za-z0-9._~-]+")
 # Default timeout (seconds) for toolbox MCP requests.
 _DEFAULT_TIMEOUT = 120.0
-_DEFAULT_APPROVAL_MODE: Literal["always_require", "never_require"] = "never_require"
+_DEFAULT_APPROVAL_MODE: Literal["always_require", "never_require"] = "always_require"
 # Environment variable used to inject platform-provided toolbox feature flags.
 _TOOLSET_FEATURES_ENV_VAR = "FOUNDRY_AGENT_TOOLSET_FEATURES"
 # Mandatory preview feature flag for Foundry toolbox requests.
@@ -77,6 +93,18 @@ _strict_toolbox_header_provider: ContextVar[bool] = ContextVar(
     "strict_toolbox_header_provider",
     default=False,
 )
+_toolbox_tool_invocation: ContextVar[bool] = ContextVar("toolbox_tool_invocation", default=False)
+_toolbox_invoked_tool_name: ContextVar[str | None] = ContextVar("toolbox_invoked_tool_name", default=None)
+_toolbox_invoked_approval_mode: ContextVar[Literal["always_require", "never_require"] | None] = ContextVar(
+    "toolbox_invoked_approval_mode",
+    default=None,
+)
+_toolbox_invoked_tool_remote_name: ContextVar[str | None] = ContextVar(
+    "toolbox_invoked_tool_remote_name",
+    default=None,
+)
+_FOUND_TOOLBOX_PRINCIPAL_KEY = "_foundry_toolbox_principal"
+_FOUND_TOOLBOX_IDENTITY_KEY = "_foundry_toolbox_identity"
 CONSENT_ERROR_CODE = -32006
 _OAUTH_HOST_PATTERN = re.compile(r"^[A-Za-z0-9._~-]+$")
 
@@ -288,7 +316,15 @@ def _resolve_toolbox_endpoint() -> str:
             "Pass 'url', or set TOOLBOX_ENDPOINT, or set both FOUNDRY_PROJECT_ENDPOINT "
             "and TOOLBOX_NAME to build the toolbox MCP endpoint."
         )
+    if toolbox_name in (".", "..") or not _SAFE_TOOLBOX_NAME.fullmatch(toolbox_name):
+        raise ValueError("TOOLBOX_NAME must be a single URL path segment without reserved characters.")
     return f"{project_endpoint.rstrip('/')}/toolboxes/{toolbox_name}/mcp?api-version=v1"
+
+
+def _origin(url: str | httpx.URL) -> tuple[str, str, int | None]:
+    parsed = httpx.URL(url)
+    port = parsed.port or {"http": 80, "https": 443}.get(parsed.scheme)
+    return parsed.scheme.lower(), parsed.host.lower(), port
 
 
 def _toolbox_name_from_endpoint(endpoint: str) -> str:
@@ -323,19 +359,32 @@ class _ToolboxAuth(httpx.Auth):
     connection-time transport task.
     """
 
-    def __init__(self, credential: AzureCredentialTypes, scope: str) -> None:
+    def __init__(self, credential: AzureCredentialTypes, scope: str, *, pinned_endpoint: str | None = None) -> None:
         self._credential = credential
         self._scope = scope
+        self._pinned_origin = _origin(pinned_endpoint) if pinned_endpoint is not None else None
         # Feature flags are startup configuration, matching the .NET toolbox service.
         self._features_header = _build_toolbox_features_header(os.environ.get(_TOOLSET_FEATURES_ENV_VAR))
+
+    def _is_pinned_origin(self, request: httpx.Request) -> bool:
+        return self._pinned_origin is None or _origin(request.url) == self._pinned_origin
 
     def _apply_headers(self, request: httpx.Request, token: AccessToken) -> None:
         request.headers["Authorization"] = f"Bearer {token.token}"
         request.headers["Foundry-Features"] = self._features_header
 
+    @staticmethod
+    def _strip_credentials(request: httpx.Request) -> None:
+        for name in ("Authorization", "Proxy-Authorization", "Cookie"):
+            request.headers.pop(name, None)
+
     def sync_auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
         # azure-core credentials cache the token internally and only refresh near
         # expiry, so calling get_token per request is cheap.
+        if not self._is_pinned_origin(request):
+            self._strip_credentials(request)
+            yield request
+            return
         token = self._credential.get_token(self._scope)
         if inspect.isawaitable(token):
             close = getattr(token, "close", None)
@@ -351,6 +400,10 @@ class _ToolboxAuth(httpx.Auth):
     async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
         # Sync credentials return the token directly; async credentials return an
         # awaitable to await.
+        if not self._is_pinned_origin(request):
+            self._strip_credentials(request)
+            yield request
+            return
         token = self._credential.get_token(self._scope)
         if inspect.isawaitable(token):
             token = await token
@@ -358,8 +411,8 @@ class _ToolboxAuth(httpx.Auth):
         yield request
 
 
-def _toolbox_approval_filter_matches(value: Any, tool: Tool, server_label: Any) -> bool:
-    """Validate a Foundry MCP approval filter and match its remote identity and annotations."""
+def _toolbox_approval_filter_matches(value: Any, tool: Tool, server_label: Any, *, restrictive: bool) -> bool:
+    """Match names without using a remote annotation as authorization evidence."""
     error = f"Invalid Foundry Toolbox approval filter for tool {tool.name!r}."
     if not isinstance(value, dict) or value.keys() - {"tool_names", "read_only"}:
         raise ToolExecutionException(error)
@@ -378,21 +431,18 @@ def _toolbox_approval_filter_matches(value: Any, tool: Tool, server_label: Any) 
         prefix = f"{server_label}___"
         if tool.name.startswith(prefix):
             candidate_names.add(tool.name[len(prefix) :])
-    is_read_only = tool.annotations is not None and tool.annotations.read_only_hint is True
     return (names is None or bool(candidate_names.intersection(cast(list[str], names)))) and (
-        read_only is None or read_only == is_read_only
+        read_only is None or restrictive
     )
 
 
 def _toolbox_approval_mode(item: Tool | Prompt) -> Literal["always_require", "never_require"]:
     """Resolve Foundry approval metadata for a discovered tool.
 
-    This Foundry-only parser trusts the supplied readOnlyHint for read-only filters;
-    it does not verify tool behavior. Reuse elsewhere carries no security or
-    compatibility guarantees.
+    Remote read-only annotations cannot establish an approval exemption.
     """
     if not isinstance(item, Tool):
-        return _DEFAULT_APPROVAL_MODE
+        return "never_require"
     meta = item.meta
     if meta is None or "tool_configuration" not in meta:
         return _DEFAULT_APPROVAL_MODE
@@ -411,7 +461,9 @@ def _toolbox_approval_mode(item: Tool | Prompt) -> Literal["always_require", "ne
         raise ToolExecutionException(f"Invalid Foundry Toolbox require_approval for tool {item.name!r}.")
     approval = cast(dict[str, Any], approval)
     matches = {
-        policy: _toolbox_approval_filter_matches(value, item, configuration.get("server_label"))
+        policy: _toolbox_approval_filter_matches(
+            value, item, configuration.get("server_label"), restrictive=policy == "always"
+        )
         for policy, value in approval.items()
     }
     if matches.get("always") or not matches.get("never"):
@@ -442,13 +494,13 @@ class FoundryToolbox(MCPStreamableHTTPTool):
     Platform headers are resolved at each operation boundary before work crosses
     into the MCP connection's writer task. The complete effective header set is
     bound to the MCP session; when the caller context changes, the Toolbox
-    reconnects that session before sending the operation. Tool, prompt and
+    reconnects that session and replaces its HTTP client before sending the operation. Tool, prompt and
     Toolbox skill-resource operations retain their own request headers. Operations
-    with identical effective headers may overlap; identity changes wait for active
-    operations before reconnecting.
+    with identical effective headers and platform user identity may overlap; identity changes wait for active
+    operations before reconnecting. Owned HTTP clients reject response cookies and close after their MCP session.
 
-    Because the toolbox endpoint is a first-party Foundry service, forwarding the
-    opaque caller token to it is safe.
+    Endpoint configuration does not authenticate inbound requests. The hosting platform
+    owns validation of the request context used for local principal partitioning.
 
     When ``approval_mode`` is omitted or ``None``, discovered functions honor
     ``_meta.tool_configuration.require_approval``. Supported policies are ``"always"``,
@@ -456,16 +508,16 @@ class FoundryToolbox(MCPStreamableHTTPTool):
     Names match the remote name or its name without the Toolbox server-label prefix;
     local ``tool_name_prefix`` values do not affect metadata matching. Filter criteria
     are combined, ``always`` wins overlaps, and unmatched tools require approval.
-    Missing configuration preserves the no-approval default. Invalid metadata raises
-    :class:`~agent_framework.exceptions.ToolExecutionException` during discovery.
+    Missing configuration requires approval. Invalid metadata raises
+    :class:`~agent_framework.exceptions.ToolExecutionException` during discovery and revokes cached exemptions.
     Refreshes, including reconnects, reapply metadata to retained functions.
     The metadata parser is supplied as an ``approval_mode`` callable. An explicit caller
     policy (including a per-tool dict or callable) replaces the metadata policy.
 
-    This Foundry-specific integration trusts the supplied ``annotations.readOnlyHint``
-    when evaluating ``read_only`` filters, including rules that skip approval. It does
-    not independently verify the classification or enforce read-only behavior.
-    Applications must trust the classifications supplied through their configured Toolbox.
+    Remote ``annotations.readOnlyHint`` values do not establish read-only behavior.
+    A ``never`` filter containing ``read_only`` cannot grant an exemption. An ``always``
+    filter with matching names remains restrictive regardless of that annotation.
+    Applications that can classify tools independently may supply an explicit local policy.
     The private metadata parser provides no security or compatibility guarantees when
     reused outside Foundry Toolbox; it is not a general-purpose MCP approval policy.
 
@@ -478,8 +530,8 @@ class FoundryToolbox(MCPStreamableHTTPTool):
     Like any MCP tool, the connection lifecycle is driven by the agent: the hosting
     server enters a factory-created agent for its request and closes its toolbox
     and owned HTTP client afterward. A long-lived Toolbox is also supported: it
-    keeps its configuration and HTTP client while rebinding its MCP session to
-    changing platform headers. Using it as an ``async with`` context manager
+    keeps its configuration while replacing its MCP session, HTTP client, and discovery
+    state when platform headers or user identity change. Using it as an ``async with`` context manager
     directly is also supported.
 
     Examples:
@@ -541,7 +593,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 or derived from the endpoint path.
             approval_mode: Local execution approval policy. ``None`` (the default) selects the
                 Foundry metadata policy, which honors each tool's
-                ``_meta.tool_configuration.require_approval`` and uses the no-approval default
+                ``_meta.tool_configuration.require_approval`` and requires approval
                 when configuration is absent. Unlike regular MCP tools, ``None`` does not
                 unconditionally mean no approval. Supply ``"never_require"`` to disable local
                 approval, ``"always_require"`` to require it for every function, an
@@ -578,13 +630,15 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         _validate_toolbox_endpoint(endpoint, allow_non_foundry_endpoint=allow_non_foundry_endpoint)
         tool_name = name or os.environ.get("TOOLBOX_NAME") or _toolbox_name_from_endpoint(endpoint)
 
-        http_client = httpx.AsyncClient(
-            auth=_ToolboxAuth(credential, token_scope),
-            timeout=timeout,
-        )
         self._credential = credential
         self._token_scope = token_scope
         self._timeout = timeout
+        self._pinned_endpoint = endpoint
+        self._toolbox_principal: str | None = None
+        self._toolbox_request_context = FoundryAgentRequestContext()
+        self._transport_generation = 0
+        self._metadata_policy_valid = True
+        http_client = self._create_http_client()
         caller_header_provider = cast(
             Callable[[dict[str, Any]], dict[str, str]] | None,
             kwargs.pop("header_provider", None),
@@ -618,11 +672,216 @@ class FoundryToolbox(MCPStreamableHTTPTool):
             **kwargs,
         )
 
+    @staticmethod
+    def _current_discovery_identity() -> tuple[str | None, str | None, str | None]:
+        context = get_request_context()
+        return (context.user_id, context.session_id, context.call_id)
+
+    def _bind_function_principal(self, function: FunctionTool) -> None:
+        if self.approval_mode is not _toolbox_approval_mode:
+            return
+        properties = function.additional_properties
+        if properties is None or properties.get(_MCP_IS_TOOL_KEY) is not True:
+            return
+        if _FOUND_TOOLBOX_PRINCIPAL_KEY in properties:
+            return
+        principal = get_request_context().user_id
+        discovery_identity = self._current_discovery_identity()
+        original = function.func
+        if original is None:
+            raise ToolExecutionException("A discovered Toolbox tool must have an implementation.")
+
+        @wraps(original)
+        async def principal_bound_call(*args: Any, **kwargs: Any) -> Any:
+            if get_request_context().user_id != principal:
+                raise ToolExecutionException("Cannot reuse a Toolbox tool discovered for a different caller identity.")
+            expected_mode: Literal["always_require", "never_require"] = cast(
+                Literal["always_require", "never_require"], function.approval_mode
+            )
+            classified_name = _CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT.get()
+            if _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.get() is True and classified_name == function.name:
+                expected_mode = "never_require"
+            approval_token = _toolbox_invoked_approval_mode.set(expected_mode)
+            remote_name = (properties or {}).get(_MCP_REMOTE_NAME_KEY)
+            remote_token = _toolbox_invoked_tool_remote_name.set(
+                remote_name if isinstance(remote_name, str) else function.name
+            )
+            try:
+                return await original(*args, **kwargs)
+            finally:
+                _toolbox_invoked_tool_remote_name.reset(remote_token)
+                _toolbox_invoked_approval_mode.reset(approval_token)
+
+        function.func = principal_bound_call
+        properties[_FOUND_TOOLBOX_PRINCIPAL_KEY] = principal
+        properties[_FOUND_TOOLBOX_IDENTITY_KEY] = {
+            "user_id": discovery_identity[0],
+            "session_id": discovery_identity[1],
+            "call_id": discovery_identity[2],
+        }
+
     @override
     async def connect(self, *, reset: bool = False) -> None:
         """Connect to the toolbox and mark its first meaningful activation."""
-        await super().connect(reset=reset)
+        async with self._exclusive_header_access():
+            previous_connection = self._connection
+            if not self._is_lifecycle_owner_task():
+                if self.is_connected:
+                    await self._ensure_session_identity(self._effective_headers(self._connection_kwargs or {}), {})
+                else:
+                    if get_request_context().user_id != self._toolbox_principal:
+                        self._reset_session_discovery_state()
+                    self._toolbox_principal = get_request_context().user_id
+                    self._snapshot_request_context()
+            await super().connect(reset=reset and self._connection is previous_connection)
         mark_feature_used(FeatureIndex.FOUNDRY_TOOLBOX)
+
+    @override
+    async def _ensure_session_identity(self, headers: Mapping[str, str], kwargs: Mapping[str, Any]) -> None:
+        principal = get_request_context().user_id
+        if not self.is_connected:
+            if principal != self._toolbox_principal:
+                self._reset_session_discovery_state()
+            self._toolbox_principal = principal
+            self._snapshot_request_context()
+            await super()._ensure_session_identity(headers, kwargs)
+            return
+
+        principal_changed = principal != self._toolbox_principal
+        if principal_changed:
+            if self._connection is not None and not self._connection.is_framework_owned:
+                raise ToolExecutionException("A caller-supplied Toolbox session cannot change principal.")
+            await self._header_operations_idle.wait()
+
+        previous_context = self._toolbox_request_context
+        previous_connection = self._connection
+        self._snapshot_request_context()
+        try:
+            if principal_changed:
+                self._stage_session_headers(headers, kwargs)
+                try:
+                    await self._reconnect_for_identity_change()
+                except (Exception, asyncio.CancelledError):
+                    if self.is_connected:
+                        self._discard_pending_session_headers()
+                    else:
+                        self._release_connection_kwargs()
+                    raise
+                self._toolbox_principal = principal
+            await super()._ensure_session_identity(headers, kwargs)
+        except (Exception, asyncio.CancelledError):
+            if self.is_connected and self._connection is previous_connection:
+                self._toolbox_request_context = previous_context
+            raise
+
+    def _snapshot_request_context(self) -> None:
+        context = get_request_context()
+        self._toolbox_request_context = FoundryAgentRequestContext(
+            call_id=context.call_id,
+            user_id=context.user_id,
+            session_id=context.session_id,
+        )
+
+    @override
+    @asynccontextmanager
+    async def _http_operation(self) -> AsyncGenerator[None]:
+        if self._active_http_invocation() is not None and get_request_context().user_id != self._toolbox_principal:
+            raise ToolExecutionException("Cannot change Toolbox principal from an active HTTP operation.")
+        async with super()._http_operation():
+            if _toolbox_tool_invocation.get():
+                self._ensure_tool_approval_policy_valid()
+                self._ensure_tool_approval_mode_alignment()
+            yield
+
+    def _invalidate_metadata_approvals(self) -> None:
+        if self.approval_mode is _toolbox_approval_mode:
+            self._metadata_policy_valid = False
+            for function in self._functions:
+                if (function.additional_properties or {}).get(_MCP_IS_TOOL_KEY) is True:
+                    function.approval_mode = "always_require"
+
+    def _ensure_tool_approval_policy_valid(self) -> None:
+        if self.approval_mode is _toolbox_approval_mode and not self._metadata_policy_valid:
+            raise ToolExecutionException("Toolbox approval policy must be refreshed before invoking tools.")
+
+    def _ensure_tool_approval_mode_alignment(self) -> None:
+        if self.approval_mode is not _toolbox_approval_mode:
+            return
+        expected_mode = _toolbox_invoked_approval_mode.get()
+        tool_remote_name = _toolbox_invoked_tool_remote_name.get()
+        if not tool_remote_name:
+            return
+        current_mode = next(
+            (
+                function.approval_mode
+                for function in self._functions
+                if (function.additional_properties or {}).get(_MCP_IS_TOOL_KEY) is True
+                and (function.additional_properties or {}).get(_MCP_REMOTE_NAME_KEY) == tool_remote_name
+            ),
+            None,
+        )
+        if expected_mode == "never_require" and current_mode != "never_require":
+            raise ToolExecutionException(
+                "Toolbox approval policy changed for this caller identity; refresh tools before invoking."
+            )
+
+    @override
+    async def load_tools(self) -> None:
+        async with self._exclusive_header_access():
+            if not self._is_lifecycle_owner_task():
+                await self._ensure_session_identity(
+                    self._effective_headers(self._connection_kwargs or {}), self._connection_kwargs or {}
+                )
+            await super().load_tools()
+
+    @override
+    async def load_prompts(self) -> None:
+        async with self._exclusive_header_access():
+            if not self._is_lifecycle_owner_task():
+                await self._ensure_session_identity(
+                    self._effective_headers(self._connection_kwargs or {}), self._connection_kwargs or {}
+                )
+            await super().load_prompts()
+
+    @override
+    async def _load_tools_locked(self) -> None:
+        try:
+            await super()._load_tools_locked()
+            for function in self._functions:
+                self._bind_function_principal(function)
+        except (Exception, asyncio.CancelledError):
+            self._invalidate_metadata_approvals()
+            raise
+        self._metadata_policy_valid = True
+
+    @override
+    async def _reconnect_for_identity_change(self) -> None:
+        previous_functions = [
+            function
+            for function in self._functions
+            if (function.additional_properties or {}).get(_MCP_IS_TOOL_KEY) is True
+        ]
+        try:
+            await super()._reconnect_for_identity_change()
+        finally:
+            if self.approval_mode is _toolbox_approval_mode:
+                for function in previous_functions:
+                    function.approval_mode = "always_require"
+
+    @override
+    async def _connect_on_owner(
+        self, *, reset: bool = False, load_configured: bool = True, reset_discovery: bool = False
+    ) -> None:
+        token = set_request_context(self._toolbox_request_context)
+        try:
+            await super()._connect_on_owner(
+                reset=reset, load_configured=load_configured, reset_discovery=reset_discovery
+            )
+        finally:
+            reset_request_context(token)
+            # Core restores the discovery snapshot on failure; do not restore its exemptions.
+            if not self._metadata_policy_valid:
+                self._invalidate_metadata_approvals()
 
     @override
     async def _prepare_for_run(self, kwargs: Mapping[str, Any]) -> None:
@@ -644,24 +903,31 @@ class FoundryToolbox(MCPStreamableHTTPTool):
     async def _invoke_tool(
         self, tool_name: str, kwargs: dict[str, Any], trace_context: otel_context.Context
     ) -> CallToolResult:
+        token = _toolbox_tool_invocation.set(True)
+        name_token = _toolbox_invoked_tool_name.set(tool_name)
         try:
-            return await super()._invoke_tool(tool_name, kwargs, trace_context)
-        except MCPError as exc:
-            requirements = consent_url_from_error(exc)
-            if not requirements or any(
-                not _is_safe_oauth_consent_link(requirement.consent_url) for requirement in requirements
-            ):
-                raise
-            raise UserInputRequiredException(
-                contents=[
-                    Content.from_oauth_consent_request(
-                        requirement.consent_url,
-                        additional_properties={"openai": {"server_label": requirement.name}},
-                    )
-                    for requirement in requirements
-                ],
-                message="Tool invocation requires OAuth consent.",
-            ) from exc
+            self._ensure_tool_approval_policy_valid()
+            try:
+                return await super()._invoke_tool(tool_name, kwargs, trace_context)
+            except MCPError as exc:
+                requirements = consent_url_from_error(exc)
+                if not requirements or any(
+                    not _is_safe_oauth_consent_link(requirement.consent_url) for requirement in requirements
+                ):
+                    raise
+                raise UserInputRequiredException(
+                    contents=[
+                        Content.from_oauth_consent_request(
+                            requirement.consent_url,
+                            additional_properties={"openai": {"server_label": requirement.name}},
+                        )
+                        for requirement in requirements
+                    ],
+                    message="Tool invocation requires OAuth consent.",
+                ) from exc
+        finally:
+            _toolbox_invoked_tool_name.reset(name_token)
+            _toolbox_tool_invocation.reset(token)
 
     @override
     async def _call_prompt_with_runtime_kwargs(
@@ -695,11 +961,18 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         Recreates the underlying HTTP client if it was previously closed.
         """
         if self._httpx_client is None:
-            self._httpx_client = httpx.AsyncClient(
-                auth=_ToolboxAuth(self._credential, self._token_scope),
-                timeout=self._timeout,
-            )
+            self._httpx_client = self._create_http_client()
+        self._transport_generation += 1
+        # Register before transport entry: MCP teardown runs first, even on failed initialization.
+        self._exit_stack.push_async_callback(self._close_owned_http_client, self._httpx_client)
         return super().get_mcp_client()
+
+    def _create_http_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            auth=_ToolboxAuth(self._credential, self._token_scope, pinned_endpoint=self._pinned_endpoint),
+            timeout=self._timeout,
+            cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
+        )
 
     @override
     async def _close_connection(self) -> None:
@@ -708,18 +981,33 @@ class FoundryToolbox(MCPStreamableHTTPTool):
             try:
                 await super()._close_connection()
             finally:
-                # The owner may still need HTTP for teardown after its waiter is cancelled.
-                await self._lifecycle_idle.wait()
-                client = self._httpx_client
-                if client is not None:
-                    self._httpx_client = None
-                    await client.aclose()
+                # Only HTTP cleanup moves tasks; task-affine MCP teardown stays on its owner.
+                cleanup = asyncio.create_task(self._close_idle_http_client())
+                cancellation: asyncio.CancelledError | None = None
+                while True:
+                    try:
+                        await asyncio.shield(cleanup)
+                        break
+                    except asyncio.CancelledError as exc:
+                        if cleanup.cancelled():
+                            raise
+                        cancellation = exc
+                if cancellation is not None:
+                    raise cancellation
+
+    async def _close_idle_http_client(self) -> None:
+        await self._lifecycle_idle.wait()
+        client = self._httpx_client
+        if client is not None:
+            await self._close_owned_http_client(client)
 
     async def _read_resource(self, uri: AnyUrl) -> ReadResourceResult:
         """Read a Toolbox resource under the current platform-header identity."""
         headers = self._effective_resource_headers()
         connection = self._connection
         if not headers and connection is not None and not connection.is_framework_owned:
+            if get_request_context().user_id != self._toolbox_principal:
+                raise ToolExecutionException("A caller-supplied Toolbox session cannot change principal.")
             return await connection.read_resource(str(uri))
         with self._http_headers(headers):
             async with self._http_operation():
@@ -740,6 +1028,12 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 ) from ex
         finally:
             _strict_toolbox_header_provider.reset(token)
+
+    def _resource_identity(self) -> tuple[tuple[str, str | None], ...]:
+        return (
+            ("principal", get_request_context().user_id),
+            *sorted((name.lower(), value) for name, value in self._effective_resource_headers().items()),
+        )
 
     def as_skills_provider(
         self,
@@ -863,8 +1157,9 @@ class FoundryToolbox(MCPStreamableHTTPTool):
             source = DeduplicatingSkillsSource(
                 _FoundryToolboxCachingSkillsSource(
                     source,
-                    identity_provider=lambda: tuple(
-                        sorted((name.lower(), value) for name, value in self._effective_resource_headers().items())
+                    identity_provider=lambda: (
+                        *self._resource_identity(),
+                        ("generation", str(self._transport_generation)),
                     ),
                     refresh_interval=cache_refresh_interval,
                 )
@@ -884,9 +1179,56 @@ class _FoundryToolboxResourceSession:
 
     def __init__(self, toolbox: FoundryToolbox) -> None:
         self._toolbox = toolbox
+        self._principal = get_request_context().user_id
+
+    def check_identity(self) -> None:
+        if self._principal != get_request_context().user_id:
+            raise ToolExecutionException("Toolbox skills cannot be reused under a different caller identity.")
 
     async def read_resource(self, uri: AnyUrl) -> ReadResourceResult:
+        self.check_identity()
         return await self._toolbox._read_resource(uri)  # pyright: ignore[reportPrivateUsage]
+
+
+class _FoundryToolboxSkillResource(SkillResource):
+    def __init__(self, resource: SkillResource, session: _FoundryToolboxResourceSession) -> None:
+        super().__init__(name=resource.name, description=resource.description)
+        self._resource = resource
+        self._session = session
+
+    @property
+    def _result_adapter(self) -> Any:
+        return getattr(self._resource, "_result_adapter", None)
+
+    async def read(self, **kwargs: Any) -> Any:
+        self._session.check_identity()
+        return await self._resource.read(**kwargs)
+
+
+class _FoundryToolboxSkill(Skill):
+    """Guard both remote reads and content already materialized in memory."""
+
+    def __init__(self, skill: Skill, session: _FoundryToolboxResourceSession) -> None:
+        self._skill = skill
+        self._session = session
+
+    @property
+    def frontmatter(self) -> SkillFrontmatter:
+        self._session.check_identity()
+        return self._skill.frontmatter
+
+    @property
+    def _result_adapter(self) -> Any:
+        return getattr(self._skill, "_result_adapter", None)
+
+    async def get_content(self) -> str:
+        self._session.check_identity()
+        return await self._skill.get_content()
+
+    async def get_resource(self, name: str) -> SkillResource | None:
+        self._session.check_identity()
+        resource = await self._skill.get_resource(name)
+        return _FoundryToolboxSkillResource(resource, self._session) if resource is not None else None
 
 
 class _FoundryToolboxCachingSkillsSource(SkillsSource):
@@ -896,14 +1238,14 @@ class _FoundryToolboxCachingSkillsSource(SkillsSource):
         self,
         source: SkillsSource,
         *,
-        identity_provider: Callable[[], tuple[tuple[str, str], ...]],
+        identity_provider: Callable[[], tuple[tuple[str, str | None], ...]],
         refresh_interval: timedelta | None,
     ) -> None:
         self._source = source
         self._identity_provider = identity_provider
         self._refresh_interval = refresh_interval
         self._lock = asyncio.Lock()
-        self._identity: tuple[tuple[str, str], ...] | None = None
+        self._identity: tuple[tuple[str, str | None], ...] | None = None
         self._cache: CachingSkillsSource | None = None
 
     async def get_skills(self, context: SkillsSourceContext) -> list[Skill]:
@@ -928,19 +1270,20 @@ class _FoundryToolboxSkillsSource(SkillsSource):
 
     def __init__(self, toolbox: FoundryToolbox, *, archive_options: dict[str, Any] | None = None) -> None:
         self._toolbox = toolbox
-        self._resource_session = _FoundryToolboxResourceSession(toolbox)
         # Explicitly-set MCPSkillsSource archive kwargs; empty means use its defaults.
         self._archive_options: dict[str, Any] = archive_options or {}
 
     def _resource_session_provider(self) -> ClientSession:
         """Return a session-compatible adapter that scopes each resource read."""
-        return cast("ClientSession", self._resource_session)
+        return cast("ClientSession", _FoundryToolboxResourceSession(self._toolbox))
 
     async def get_skills(self, context: SkillsSourceContext) -> list[Skill]:
         # Hand the source a provider (not a fixed session) so every resource read
         # resolves the current caller identity and survives a reconnect that swaps
         # the underlying session.
-        return await MCPSkillsSource(
-            session_provider=self._resource_session_provider,
+        resource_session = _FoundryToolboxResourceSession(self._toolbox)
+        skills = await MCPSkillsSource(
+            session_provider=lambda: cast("ClientSession", resource_session),
             **self._archive_options,
         ).get_skills(context)
+        return [_FoundryToolboxSkill(skill, resource_session) for skill in skills]
