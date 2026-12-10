@@ -106,8 +106,10 @@ from azure.ai.agentserver.responses.streaming._builders import (
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from ._shared import (
+from ._agents_shared import (
     _NATIVE_APPROVAL_OCCURRENCE_KEY,  # pyright: ignore[reportPrivateUsage]
+)
+from ._shared import (
     _SESSION_CONFLICT_MESSAGE,  # pyright: ignore[reportPrivateUsage]
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
     _RunningTurns,  # pyright: ignore[reportPrivateUsage]

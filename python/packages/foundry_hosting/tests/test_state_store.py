@@ -13,12 +13,14 @@ from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext
 from azure.ai.agentserver.core.storage import FoundryStateStore
 
 from agent_framework_foundry_hosting import AgentSessionConflictError, ContextScopedStoreProvider, StoreProvider
-from agent_framework_foundry_hosting._shared import (
+from agent_framework_foundry_hosting._agents_shared import (
     AgentSessionStoreProvider,
-    CheckpointStoreProvider,
     FoundryAgentSessionStore,
-    FoundryCheckpointStore,
     _FoundryStateStoreCache,  # pyright: ignore[reportPrivateUsage]
+)
+from agent_framework_foundry_hosting._workflows_shared import (
+    CheckpointStoreProvider,
+    FoundryCheckpointStore,
 )
 
 
@@ -90,7 +92,7 @@ async def test_save_uses_context_scoped_store() -> None:
     checkpoint = _checkpoint("checkpoint-1")
 
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ) as get_or_create:
         result = await FoundryCheckpointStore("context-1", _platform_context()).save(checkpoint)
@@ -106,7 +108,7 @@ async def test_load_returns_checkpoint() -> None:
     store.get_item = AsyncMock(return_value=SimpleNamespace(value=checkpoint.to_dict()))
 
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ):
         result = await FoundryCheckpointStore("context-1", _platform_context()).load("checkpoint-1")
@@ -129,7 +131,7 @@ async def test_load_restricts_checkpoint_deserialization() -> None:
 
     with (
         patch(
-            "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+            "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
             new=AsyncMock(return_value=store),
         ),
         pytest.raises(WorkflowCheckpointException),
@@ -146,7 +148,7 @@ async def test_load_accepts_a_declared_checkpoint_type() -> None:
     store.get_item = AsyncMock(return_value=SimpleNamespace(value=value))
 
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ):
         result = await FoundryCheckpointStore(
@@ -170,7 +172,7 @@ async def test_list_checkpoints_restricts_checkpoint_deserialization() -> None:
 
     with (
         patch(
-            "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+            "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
             new=AsyncMock(return_value=store),
         ),
         pytest.raises(WorkflowCheckpointException),
@@ -200,7 +202,7 @@ async def test_provider_forwards_allowed_checkpoint_types() -> None:
     )
 
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ):
         result = await storage.load("checkpoint-1")
@@ -224,7 +226,7 @@ async def test_provider_restricts_by_default() -> None:
 
     with (
         patch(
-            "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+            "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
             new=AsyncMock(return_value=store),
         ),
         pytest.raises(WorkflowCheckpointException),
@@ -238,7 +240,7 @@ async def test_load_raises_for_missing_checkpoint() -> None:
 
     with (
         patch(
-            "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+            "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
             new=AsyncMock(return_value=store),
         ),
         pytest.raises(WorkflowCheckpointException, match="No checkpoint found with ID missing"),
@@ -267,7 +269,7 @@ async def test_list_checkpoints_paginates_and_filters_by_workflow() -> None:
     )
 
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ):
         result = await FoundryCheckpointStore("context-1", _platform_context()).list_checkpoints(
@@ -286,7 +288,7 @@ async def test_delete_reports_whether_checkpoint_existed(deleted_id: str | None,
     store.delete_item = AsyncMock(return_value=SimpleNamespace(id=deleted_id))
 
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ):
         result = await FoundryCheckpointStore("context-1", _platform_context()).delete("checkpoint-1")
@@ -376,7 +378,7 @@ async def test_get_latest_accepts_mixed_naive_and_aware_timestamps_after_save(
         last_id=None,
     )
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ):
         storage = FoundryCheckpointStore("context-1", _platform_context())
@@ -438,7 +440,7 @@ async def test_set_agent_session_uses_scoped_store() -> None:
     session.state["turn_count"] = 2
 
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ) as get_or_create:
         await FoundryAgentSessionStore(_platform_context()).set("storage-session-1", session)
@@ -450,7 +452,7 @@ async def test_set_agent_session_uses_scoped_store() -> None:
 async def test_agent_session_provider_selects_a_separate_logical_store() -> None:
     store = _store()
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ) as get_or_create:
         provider = AgentSessionStoreProvider(store_name="invocation_sessions")
@@ -507,7 +509,7 @@ async def test_get_agent_session_returns_deserialized_session() -> None:
     store.get_item = AsyncMock(return_value=SimpleNamespace(value=session.to_dict(), etag="etag-1"))
 
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ) as get_or_create:
         result = await FoundryAgentSessionStore(_platform_context()).get("storage-session-1")
@@ -524,7 +526,7 @@ async def test_get_missing_agent_session_returns_none() -> None:
     store.get_item = AsyncMock(return_value=None)
 
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ):
         result = await FoundryAgentSessionStore(_platform_context()).get("missing")
@@ -536,7 +538,7 @@ async def test_delete_agent_session_is_idempotent() -> None:
     store = _store()
 
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ):
         await FoundryAgentSessionStore(_platform_context()).delete("storage-session-1")
@@ -575,7 +577,7 @@ def test_agent_session_storage_provider_uses_foundry_store(is_hosted: bool) -> N
 
 
 def test_agent_session_storage_provider_creates_request_scoped_storage() -> None:
-    with patch("agent_framework_foundry_hosting._shared.FoundryAgentSessionStore") as storage_type:
+    with patch("agent_framework_foundry_hosting._agents_shared.FoundryAgentSessionStore") as storage_type:
         provider = AgentSessionStoreProvider()
         config = _config(is_hosted=False)
         first_context = _platform_context("call-1")
@@ -596,7 +598,7 @@ async def test_agent_session_provider_reuses_hosted_store_client_across_requests
     provider = AgentSessionStoreProvider()
     config = _config(is_hosted=False)
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ) as get_or_create:
         for call_id in ("call-1", "call-2"):
@@ -632,7 +634,7 @@ async def test_agent_session_provider_opens_local_store_per_operation() -> None:
     store.get_item = AsyncMock(return_value=None)
     provider = AgentSessionStoreProvider()
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ) as get_or_create:
         storage = provider.get_store(config=_config(is_hosted=False), platform_context=_platform_context("call"))
@@ -654,7 +656,7 @@ async def test_store_cache_resolves_concurrent_requests_once() -> None:
 
     cache = _FoundryStateStoreCache()
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create", new=AsyncMock(side_effect=resolve)
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create", new=AsyncMock(side_effect=resolve)
     ) as get_or_create:
 
         async def open_store() -> Any:
@@ -674,7 +676,7 @@ async def test_store_cache_retries_after_failed_resolution() -> None:
     store = _store()
     cache = _FoundryStateStoreCache()
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(side_effect=[RuntimeError("metadata unavailable"), store]),
     ) as get_or_create:
 
@@ -701,7 +703,7 @@ async def test_store_cache_waiter_cancellation_keeps_shared_resolution() -> None
 
     cache = _FoundryStateStoreCache()
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create", new=AsyncMock(side_effect=resolve)
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create", new=AsyncMock(side_effect=resolve)
     ) as get_or_create:
 
         async def open_store() -> Any:
@@ -729,7 +731,7 @@ async def test_store_cache_uses_operation_scoped_store_after_capacity() -> None:
         store.aclose = AsyncMock()
 
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(side_effect=lambda name, *args, **kwargs: stores[name]),
     ) as get_or_create:
         for name in ("a", "b", "a", "c", "b", "c"):
@@ -753,7 +755,7 @@ async def test_hosted_store_cache_shares_credential_and_connection_pool(
         store.aclose = AsyncMock()
     cache = _FoundryStateStoreCache()
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(side_effect=lambda name, *args, **kwargs: stores[name]),
     ) as get_or_create:
         for name in ("a", "b"):
@@ -790,7 +792,7 @@ async def test_store_cache_waits_for_active_store_operations_before_closing() ->
             await release.wait()
 
     with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+        "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
         new=AsyncMock(return_value=store),
     ):
         operation = asyncio.create_task(use_store())
@@ -824,9 +826,7 @@ async def test_store_cache_shutdown_cancels_pending_resolution() -> None:
         async with cache.open_store("sessions"):
             pass
 
-    with patch(
-        "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create", new=AsyncMock(side_effect=resolve)
-    ):
+    with patch("azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create", new=AsyncMock(side_effect=resolve)):
         operation = asyncio.create_task(use_store())
         await started.wait()
         await cache.aclose()
@@ -852,7 +852,7 @@ def test_store_cache_rejects_cross_loop_use_and_close(
 
     try:
         with patch(
-            "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+            "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
             new=AsyncMock(return_value=store),
         ):
             assert first_loop.run_until_complete(use_store()) is store
@@ -909,7 +909,7 @@ async def test_hosted_store_names_partition_sandbox_and_forward_call_id() -> Non
         _platform_context(call_id="call-2", session_id="other-sandbox"),
     ]
 
-    with patch("agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create", new=get_store):
+    with patch("azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create", new=get_store):
         for context in contexts:
             config = _config(is_hosted=True, session_id=context.session_id)
             sessions = AgentSessionStoreProvider().get_store(config=config, platform_context=context)
@@ -1053,7 +1053,7 @@ async def test_loaded_session_without_an_etag_fails_closed() -> None:
     )
     with (
         patch(
-            "agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create",
+            "azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create",
             new=AsyncMock(return_value=store),
         ),
         pytest.raises(RuntimeError, match="without an ETag"),

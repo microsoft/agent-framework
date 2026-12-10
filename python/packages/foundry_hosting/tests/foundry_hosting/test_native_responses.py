@@ -62,18 +62,13 @@ from agent_framework_foundry_hosting import (
 )
 from agent_framework_foundry_hosting._responses_shared import _OutputItemTracker, _SignalledIterator
 from agent_framework_foundry_hosting._responses_workflow import _record_buffered_usage, _validate_reply_part
-from agent_framework_foundry_hosting._shared import (
+from agent_framework_foundry_hosting._workflows_shared import (
     FoundryWorkflowBindingStore,
     HostedWorkflowRun,
     WorkflowConflictError,
     WorkflowHead,
 )
 
-from .host_consistency_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
-    AnyReplyExecutor,
-    UnlistedReply,
-    build_agent_workflow,
-)
 from .usage_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     UsageOutputExecutor,
     UsageSequenceExecutor,
@@ -96,7 +91,10 @@ from .web_search_test_helpers import (  # pyrefly: ignore[missing-import] - pyte
     _recoverable_citation_workflow,
     _TextThenStructuredExecutor,
 )
-from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    AnyReplyExecutor,
+    UnlistedReply,
+    build_agent_workflow,
     continuation_workflow,
 )
 
@@ -1383,8 +1381,8 @@ async def test_partial_conversation_approval_batch_is_rejected_before_claiming_t
 
 async def test_store_false_has_no_durable_native_state_and_cannot_pause() -> None:
     with (
-        patch("agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create") as bindings,
-        patch("agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create") as checkpoints,
+        patch("azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create") as bindings,
+        patch("azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create") as checkpoints,
     ):
         response = await _post(_server(), '{"text":"one"}', store=False)
         assert response["status"] == "completed", response

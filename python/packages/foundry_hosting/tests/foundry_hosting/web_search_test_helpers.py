@@ -28,7 +28,7 @@ from azure.ai.agentserver.responses.models import Item
 from httpx import Response
 
 from agent_framework_foundry_hosting._responses_shared import _SignalledIterator
-from agent_framework_foundry_hosting._shared import HostedWorkflowRun
+from agent_framework_foundry_hosting._workflows_shared import HostedWorkflowRun
 
 from .toolbox_approval_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     ToolboxApprovalServer,

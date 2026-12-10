@@ -102,6 +102,10 @@ from agent_framework_foundry_hosting import (
     ResponsesHostServer,
     ResponsesRequest,
 )
+from agent_framework_foundry_hosting._agents_shared import (
+    AgentSessionStoreProvider,
+    FoundryAgentSessionStore,
+)
 from agent_framework_foundry_hosting._responses_shared import (
     _APPROVAL_DECISIONS_KEY,  # pyright: ignore[reportPrivateUsage]
     _HOSTED_PROVIDER_USAGE_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -126,8 +130,6 @@ from agent_framework_foundry_hosting._responses_shared import (
 )
 from agent_framework_foundry_hosting._responses_workflow import _snapshot  # pyright: ignore[reportPrivateUsage]
 from agent_framework_foundry_hosting._shared import (
-    AgentSessionStoreProvider,
-    FoundryAgentSessionStore,
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
 )
 from agent_framework_foundry_hosting._toolbox import (

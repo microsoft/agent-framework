@@ -35,6 +35,24 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from typing_extensions import Sentinel
 
+from . import INVOCATIONS_ALLOWED_REQUEST_FIELDS
+from ._agents_shared import (
+    AgentSessionStoreProvider,
+    AgentSource,
+    ExtraFieldsPolicy,
+    ParsedHostedAgentRequest,
+    _ApprovalOutputError,  # pyright: ignore[reportPrivateUsage]
+    apply_extra_fields_policy,
+    bind_approval_replies,
+    is_agent,
+    issue_approval_requests,
+    parse_agent_turn,
+    prune_approval_aliases,
+    resolve_agent,
+    unanswered_approval_requests,
+    validate_agent_source,
+    validate_extra_fields_policy,
+)
 from ._feature_usage import FeatureIndex
 from ._invocations_shared import (
     INVALID_JSON_MESSAGE,
@@ -55,33 +73,17 @@ from ._invocations_shared import (
     preparation_failure,
     session_locked_response,
 )
-from ._request_fields import INVOCATIONS_ALLOWED_REQUEST_FIELDS
 from ._shared import (
-    AgentSessionStoreProvider,
-    AgentSource,
-    ExtraFieldsPolicy,
     FoundryRequestScope,
     InvalidHostedRequest,
-    ParsedHostedAgentRequest,
     StoreProvider,
-    _ApprovalOutputError,  # pyright: ignore[reportPrivateUsage]
     _FactoryFailure,  # pyright: ignore[reportPrivateUsage]
     _InvalidContinuationError,  # pyright: ignore[reportPrivateUsage]
     _InvalidTurnError,  # pyright: ignore[reportPrivateUsage]
     _ParserContractError,  # pyright: ignore[reportPrivateUsage]
     _RunningTurns,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
-    apply_extra_fields_policy,
-    bind_approval_replies,
     invocations_shutdown_kwargs,
-    is_agent,
-    issue_approval_requests,
-    parse_agent_turn,
-    prune_approval_aliases,
-    resolve_agent,
-    unanswered_approval_requests,
-    validate_agent_source,
-    validate_extra_fields_policy,
     validate_sse_keep_alive_interval,
 )
 from ._toolbox import (

@@ -72,7 +72,7 @@ from agent_framework_foundry_hosting._invocations_shared import (
     _WorkflowOutputError,
 )
 from agent_framework_foundry_hosting._responses_workflow import _wire_value
-from agent_framework_foundry_hosting._shared import (
+from agent_framework_foundry_hosting._workflows_shared import (
     FoundryCheckpointStore,
     FoundryWorkflowBindingStore,
     HostedWorkflowRun,
@@ -80,17 +80,15 @@ from agent_framework_foundry_hosting._shared import (
     WorkflowHead,
 )
 
-from .host_consistency_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     STAMP,
     StampedExecutor,
     StampedOutput,
     build_agent_workflow,
+    continuation_workflow,
     output_frame,
     scripted_invocations_host,
     text_update,
-)
-from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
-    continuation_workflow,
 )
 
 

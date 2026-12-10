@@ -70,6 +70,24 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
+from ._agents_shared import (
+    AgentSessionStoreProvider,
+    AgentSource,
+    ExtraFieldsPolicy,
+    ParsedHostedAgentRequest,
+    _approval_aliases,  # pyright: ignore[reportPrivateUsage]
+    _ApprovalOutputError,  # pyright: ignore[reportPrivateUsage]
+    _issued_approval_occurrences,  # pyright: ignore[reportPrivateUsage]
+    _record_emitted_approvals,  # pyright: ignore[reportPrivateUsage]
+    _store_approval_aliases,  # pyright: ignore[reportPrivateUsage]
+    apply_extra_fields_policy,
+    is_agent,
+    parse_agent_turn,
+    resolve_agent,
+    response_extra_fields,
+    validate_agent_source,
+    validate_extra_fields_policy,
+)
 from ._feature_usage import FeatureIndex
 from ._responses_shared import (
     _APPROVAL_DECISIONS_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -107,31 +125,15 @@ from ._responses_shared import (
     _SignalledIterator,  # pyright: ignore[reportPrivateUsage]
 )
 from ._shared import (
-    AgentSessionStoreProvider,
-    AgentSource,
-    ExtraFieldsPolicy,
     FoundryRequestScope,
     InvalidHostedRequest,
-    ParsedHostedAgentRequest,
     ResponsesRequest,
     StoreProvider,
-    _approval_aliases,  # pyright: ignore[reportPrivateUsage]
-    _ApprovalOutputError,  # pyright: ignore[reportPrivateUsage]
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
-    _issued_approval_occurrences,  # pyright: ignore[reportPrivateUsage]
     _ParserContractError,  # pyright: ignore[reportPrivateUsage]
-    _record_emitted_approvals,  # pyright: ignore[reportPrivateUsage]
     _RunningTurns,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
-    _store_approval_aliases,  # pyright: ignore[reportPrivateUsage]
-    apply_extra_fields_policy,
-    is_agent,
-    parse_agent_turn,
-    resolve_agent,
-    response_extra_fields,
-    validate_agent_source,
-    validate_extra_fields_policy,
 )
 from ._toolbox import (
     _is_allowed_oauth_consent_link,  # pyright: ignore[reportPrivateUsage]
