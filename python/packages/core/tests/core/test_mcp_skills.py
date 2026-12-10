@@ -1293,7 +1293,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
             client.extensions = [] if registered else [Skills()]
             skills = await MCPSkillsSource(client=client).get_skills(_SOURCE_CTX)
 
-        assert [type(skill) for skill in skills] == ([_ListedMCPSkill] if registered else [MCPSkill])
+        expected_type: type[MCPSkill] = _ListedMCPSkill if registered else MCPSkill
+        assert [type(skill) for skill in skills] == [expected_type]
         assert reads == ([] if registered else ["skill://index.json"])
 
     async def test_caller_owned_session_stays_legacy_only(self) -> None:
