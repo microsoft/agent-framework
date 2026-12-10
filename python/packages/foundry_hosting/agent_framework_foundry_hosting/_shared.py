@@ -30,7 +30,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from dataclasses import fields as dataclass_fields
 from datetime import datetime, timezone
-from types import MappingProxyType
+from types import MappingProxyType, MemberDescriptorType
 from typing import Any, Final, Generic, Literal, Protocol, TypeAlias, TypeGuard, cast
 from urllib.parse import urlsplit
 
@@ -99,6 +99,7 @@ AgentRequestT = TypeVar("AgentRequestT", contravariant=True)
 ExtraFieldsPolicy: TypeAlias = Literal["ignore", "warn", "error"]
 DEFAULT_ALLOWED_URI_SCHEMES: Final[frozenset[str]] = frozenset({"data", "file", "https"})
 _INVALID_URI_CHARACTERS = re.compile(r"[\s\x00-\x1f\x7f]")
+_MAX_ATTACHMENT_URI_LENGTH = 8 * 1024
 
 _URI_CONTENT_FIELDS: dict[str, tuple[str, ...]] = {
     "input_image": ("image_url",),
@@ -136,23 +137,33 @@ def _input_uri_error(part: object, allowed_uri_schemes: Collection[str]) -> str 
         uri = fields.get(field)
         if not isinstance(uri, str) or not uri or _INVALID_URI_CHARACTERS.search(uri) is not None:
             return field
-        # Inline data payloads must not reach urlsplit, whose process-wide cache retains the whole string.
-        if uri[:5].lower() == "data:":
-            if "data" not in allowed_uri_schemes or not uri.startswith("data:"):
+        separator = uri.find(":")
+        if separator <= 0:
+            return field
+        scheme = uri[:separator]
+        if not (scheme[0].isascii() and scheme[0].isalpha()) or any(
+            not (character.isascii() and (character.isalnum() or character in "+-.")) for character in scheme[1:]
+        ):
+            return field
+        scheme = scheme.lower()
+        if scheme not in allowed_uri_schemes:
+            return field
+        if scheme == "data":
+            if not uri.startswith("data:"):
                 return field
             continue
         if field == "file_data":
             return field
+        if len(uri) > _MAX_ATTACHMENT_URI_LENGTH:
+            return field
         try:
             parsed_uri = urlsplit(uri)
-            scheme = parsed_uri.scheme.lower()
             hostname = parsed_uri.hostname if scheme == "https" else None
             port = parsed_uri.port if scheme == "https" else None
         except ValueError:
             return field
         if (
-            scheme not in allowed_uri_schemes
-            or scheme == "data"
+            parsed_uri.scheme.lower() != scheme
             or (scheme == "https" and not hostname)
             or (scheme == "https" and port is not None and not 0 <= port <= 65535)
         ):
@@ -223,19 +234,41 @@ def _filter_input_uri_schemes(
 
 def _workflow_reply_children(value: object) -> list[Any]:
     """Return nested values of every shape workflow reply type coercion can produce."""
-    if isinstance(value, Mapping):
-        return list(cast(Mapping[Any, Any], value).values())
-    if isinstance(value, Collection):
-        return list(cast(Collection[Any], value))
-    if isinstance(value, type) or callable(value):
+    if isinstance(value, type) or inspect.isroutine(value):
         return []
-    if is_dataclass(value):
-        return [getattr(value, field.name, None) for field in dataclass_fields(value)]
+
+    children: list[Any] = []
+    if isinstance(value, Mapping):
+        children.extend(cast(Mapping[Any, Any], value).values())
+    elif isinstance(value, Collection):
+        children.extend(cast(Collection[Any], value))
+    if is_dataclass(cast(object, value)):
+        children.extend(getattr(cast(object, value), field.name, None) for field in dataclass_fields(cast(Any, value)))
     if isinstance(value, BaseModel):
-        return [*value.__dict__.values(), *(value.model_extra or {}).values()]
-    # Other coerced objects, such as from_dict() serialization types, expose their state in __dict__.
-    state = getattr(value, "__dict__", None)
-    return list(cast(Mapping[str, Any], state).values()) if isinstance(state, Mapping) else []
+        children.extend(value.__dict__.values())
+        children.extend((value.model_extra or {}).values())
+    # Other coerced objects can store state in __dict__ or in slots.
+    state = getattr(cast(object, value), "__dict__", None)
+    if isinstance(state, Mapping):
+        children.extend(cast(Mapping[str, Any], state).values())
+    value_type = type(cast(object, value))
+    for owner in value_type.__mro__:
+        slot_names = owner.__dict__.get("__slots__", ())
+        if isinstance(slot_names, str):
+            slot_names = (slot_names,)
+        for slot_name in cast(Iterable[str], slot_names):
+            if slot_name in ("__dict__", "__weakref__"):
+                continue
+            descriptor_name = slot_name
+            if slot_name.startswith("__") and not slot_name.endswith("__"):
+                descriptor_name = f"_{owner.__name__.lstrip('_')}{slot_name}"
+            descriptor = owner.__dict__.get(descriptor_name)
+            if isinstance(descriptor, MemberDescriptorType):
+                try:
+                    children.append(descriptor.__get__(cast(object, value), value_type))
+                except AttributeError:
+                    continue
+    return children
 
 
 def _validate_workflow_reply_uri_schemes(  # pyright: ignore[reportUnusedFunction]

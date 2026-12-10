@@ -76,6 +76,7 @@ from .uri_policy_test_helpers import (
     DataclassAttachmentReply,
     ModelAttachmentReply,
     SlotsAttachmentReply,
+    SlotsSerializationReply,
     UriPolicyReplyExecutor,
     parse_workflow_with_uri_policy,
 )
@@ -375,6 +376,7 @@ def _server(
             allowed_checkpoint_types=[
                 f"{_Ticket.__module__}:{_Ticket.__qualname__}",
                 f"{DataclassAttachmentReply.__module__}:{DataclassAttachmentReply.__qualname__}",
+                f"{SlotsSerializationReply.__module__}:{SlotsSerializationReply.__qualname__}",
             ],
         ),
         agent_server_kwargs={"configure_observability": None},
@@ -976,6 +978,8 @@ def test_validate_reply_part_rejects_malformed_fields(part: object) -> None:
         (dict[str, Content], '{"attachment":{"type":"uri","uri":"gs://bucket/file.pdf"}}'),
         (DataclassAttachmentReply, {"attachment": {"type": "uri", "uri": "gs://bucket/file.pdf"}}),
         (DataclassAttachmentReply, '{"attachment":{"type":"uri","uri":"gs://bucket/file.pdf"}}'),
+        (SlotsSerializationReply, {"attachment": {"type": "uri", "uri": "gs://bucket/file.pdf"}}),
+        (SlotsSerializationReply, '{"attachment":{"type":"uri","uri":"gs://bucket/file.pdf"}}'),
     ],
     ids=[
         "content",
@@ -988,6 +992,8 @@ def test_validate_reply_part_rejects_malformed_fields(part: object) -> None:
         "json-dict",
         "dataclass",
         "json-dataclass",
+        "slots-from-dict",
+        "json-slots-from-dict",
     ],
 )
 async def test_workflow_reply_uri_policy_rejects_coerced_attachments_before_claim(
@@ -1046,7 +1052,7 @@ async def test_workflow_reply_uri_policy_rejects_coerced_attachments_before_clai
             "role": "user",
             "contents": [{"type": "uri", "uri": "https://example.com/file.pdf"}],
         })
-    elif response_type in (dict[str, Content], DataclassAttachmentReply):
+    elif response_type in (dict[str, Content], DataclassAttachmentReply, SlotsSerializationReply):
         safe_reply = json.dumps({"attachment": {"type": "uri", "uri": "https://example.com/file.pdf"}})
     completed = await _post(
         server,

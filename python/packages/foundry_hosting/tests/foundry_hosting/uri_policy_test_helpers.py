@@ -28,6 +28,24 @@ class SlotsAttachmentReply:
     attachments: tuple[Content, ...]
 
 
+class _SlotsSerializationReplyBase:
+    __slots__ = ("attachment",)
+
+
+class SlotsSerializationReply(_SlotsSerializationReplyBase):
+    __slots__ = ("unset",)
+
+    def __init__(self, attachment: Content) -> None:
+        self.attachment = attachment
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SlotsSerializationReply:
+        attachment = data["attachment"]
+        if not isinstance(attachment, Content):
+            attachment = Content.from_dict(attachment)
+        return cls(attachment)
+
+
 class ModelAttachmentReply(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="allow")
 
@@ -72,7 +90,12 @@ class UriPolicyReplyExecutor(Executor):
     async def resume(
         self,
         request: str,
-        response: Content | list[Content] | Message | DataclassAttachmentReply | dict[str, Any],
+        response: Content
+        | list[Content]
+        | Message
+        | DataclassAttachmentReply
+        | SlotsSerializationReply
+        | dict[str, Any],
         ctx: WorkflowContext[str, str],
     ) -> None:
         self.observed.append(response)

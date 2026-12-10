@@ -271,6 +271,22 @@ def test_inline_data_uris_are_not_passed_to_cached_url_parser(response_request_c
     assert [call.args[0] for call in urlsplit.call_args_list] == ["https://example.com/image.png"]
 
 
+def test_uri_validation_rejects_unsupported_and_oversized_uris_before_url_parser() -> None:
+    from agent_framework_foundry_hosting import _shared
+
+    rejected_scheme_uri = "gs://bucket/file.pdf"
+    oversized_uri = f"https://example.com/{'x' * 100_000}"
+
+    with patch.object(_shared, "urlsplit", wraps=_shared.urlsplit) as cached_urlsplit:
+        assert (
+            _shared._input_uri_error({"type": "input_image", "image_url": rejected_scheme_uri}, {"https"})
+            == "image_url"
+        )
+        assert _shared._input_uri_error({"type": "input_image", "image_url": oversized_uri}, {"https"}) == "image_url"
+
+    cached_urlsplit.assert_not_called()
+
+
 def test_input_messages_can_override_allowed_uri_schemes() -> None:
     context = MagicMock(spec=ResponseContext)
     context.response_id = "outer-id"
