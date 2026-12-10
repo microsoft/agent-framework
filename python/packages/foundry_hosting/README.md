@@ -910,34 +910,6 @@ and user ID. Consumers must use it as a whole and must not parse it or depend on
 representation. Repeated requests for the same identifier pair restore the saved session.
 Locally, the platform session ID is used unchanged.
 
-### Invocations agent requests and wire compatibility
-
-By default, `POST /invocations` accepts `{"messages": "Hi", "stream": false}`. `messages` is a string, a serialized
-MAF `Message` or `Content` object, or a non-empty list of them. Other keys are not used as run options; the
-`extra_fields` policy reports them (`"warn"` default, `"ignore"` or `"error"`). Invocations does not support
-background execution, so `background: true` is rejected. A `RawAgent` must not set `background=True` in
-`default_options`; `background=False` remains valid.
-
-Applications can supply a sync or async `parse_input(request)` that returns
-`ParsedHostedAgentRequest(messages, options, stream)`, the same type used by the Responses host, to accept their own
-JSON shape and explicit run options. A **copy** of the options is used for this turn without changing the agent's
-`default_options`. The parser owns the options it returns: the host checks only that they are a string-keyed
-mapping and forwards them without inspecting keys or `extra_body` contents. Agents that cannot accept runtime
-options fail when run; streaming failures are reported in an SSE `error` event. Raise `InvalidHostedRequest` to
-report a client input error; other parser exceptions are internal failures.
-
-Non-streaming success is JSON `{"response": "..."}`. Streaming success is real SSE
-`event: delta` with `{"text": "..."}`, followed by `event: done` with the platform sandbox `session_id`.
-Text replacement snapshots emit only the suffix not already streamed; identical snapshots emit no extra delta.
-A snapshot that rewrites or removes already-streamed text fails with an SSE `error`, since deltas cannot retract text.
-The `done` event is sent only after the final MAF `ResponseStream` is finalized and the session is persisted.
-Client validation errors return JSON HTTP 400 before streaming where possible. Provider errors are logged and
-sanitized as JSON HTTP 500 or an SSE `error`; a cross-process ETag conflict is JSON HTTP 409 or an SSE `error`
-with `code: "session_conflict"` and `status: 409`. A stream may emit deltas before an error. The host serializes
-same-session requests in one process, but a CAS conflict can still follow external tool effects in separate
-processes; it does not guarantee exactly-once execution. See the
-[Invocations agent/parser example](../../samples/04-hosting/foundry-hosted-agents/invocations/basic/).
-
 Both hosts accept `agent_session_store_provider` to select a `StoreProvider[SessionStore]`.
 Session state must support `AgentSession` serialization. Use `register_state_type()` codecs for
 custom types; unsupported live objects fail during persistence. Restored sessions preserve
@@ -1050,6 +1022,34 @@ an approval request is published. This preserves Core's existing session-level
 guarantees, not durable single-consumption across
 concurrent workers or independently restored old snapshots. Stronger session-store
 coordination is separate work.
+
+## Invocations agent requests and wire compatibility
+
+By default, `POST /invocations` accepts `{"messages": "Hi", "stream": false}`. `messages` is a string, a serialized
+MAF `Message` or `Content` object, or a non-empty list of them. Other keys are not used as run options; the
+`extra_fields` policy reports them (`"warn"` default, `"ignore"` or `"error"`). Invocations does not support
+background execution, so `background: true` is rejected. A `RawAgent` must not set `background=True` in
+`default_options`; `background=False` remains valid.
+
+Applications can supply a sync or async `parse_input(request)` that returns
+`ParsedHostedAgentRequest(messages, options, stream)`, the same type used by the Responses host, to accept their own
+JSON shape and explicit run options. A **copy** of the options is used for this turn without changing the agent's
+`default_options`. The parser owns the options it returns: the host checks only that they are a string-keyed
+mapping and forwards them without inspecting keys or `extra_body` contents. Agents that cannot accept runtime
+options fail when run; streaming failures are reported in an SSE `error` event. Raise `InvalidHostedRequest` to
+report a client input error; other parser exceptions are internal failures.
+
+Non-streaming success is JSON `{"response": "..."}`. Streaming success is real SSE
+`event: delta` with `{"text": "..."}`, followed by `event: done` with the platform sandbox `session_id`.
+Text replacement snapshots emit only the suffix not already streamed; identical snapshots emit no extra delta.
+A snapshot that rewrites or removes already-streamed text fails with an SSE `error`, since deltas cannot retract text.
+The `done` event is sent only after the final MAF `ResponseStream` is finalized and the session is persisted.
+Client validation errors return JSON HTTP 400 before streaming where possible. Provider errors are logged and
+sanitized as JSON HTTP 500 or an SSE `error`; a cross-process ETag conflict is JSON HTTP 409 or an SSE `error`
+with `code: "session_conflict"` and `status: 409`. A stream may emit deltas before an error. The host serializes
+same-session requests in one process, but a CAS conflict can still follow external tool effects in separate
+processes; it does not guarantee exactly-once execution. See the
+[Invocations agent/parser example](../../samples/04-hosting/foundry-hosted-agents/invocations/basic/).
 
 ## Native Invocations workflows
 
