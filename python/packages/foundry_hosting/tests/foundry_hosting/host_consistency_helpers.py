@@ -31,13 +31,20 @@ from agent_framework import (
     Workflow,
     WorkflowBuilder,
     WorkflowContext,
+    WorkflowEvent,
     handler,
     response_handler,
 )
 from azure.ai.agentserver.responses import InMemoryResponseProvider
 from starlette.requests import Request
 
-from agent_framework_foundry_hosting import AgentSessionStoreProvider, ResponsesRequest, WorkflowTurn
+from agent_framework_foundry_hosting import (
+    AgentSessionStoreProvider,
+    InvocationsWorkflowHostServer,
+    ResponsesRequest,
+    WorkflowTurn,
+)
+from agent_framework_foundry_hosting._invocations_shared import _workflow_frame
 
 BuiltT = TypeVar("BuiltT")
 
@@ -223,6 +230,56 @@ class AnyReplyExecutor(Executor):
         await ctx.yield_output(f"{request}:answered")
 
 
+class ScriptedOutputExecutor(Executor):
+    """Yield fixed outputs for each message; optionally ask for one reply before the output at ``pause_before``."""
+
+    def __init__(self, outputs: Sequence[Any], *, pause_before: int | None = None) -> None:
+        super().__init__("scripted")
+        self.outputs = list(outputs)
+        self.pause_before = pause_before
+
+    @handler
+    async def start(self, message: str, ctx: WorkflowContext[None, Any]) -> None:
+        for index, output in enumerate(self.outputs):
+            if index == self.pause_before:
+                await ctx.request_info("confirm", response_type=bool, request_id="confirm")
+            await ctx.yield_output(output)
+        if self.pause_before == len(self.outputs):
+            await ctx.request_info("confirm", response_type=bool, request_id="confirm")
+
+    @response_handler
+    async def decide(self, request: str, response: bool, ctx: WorkflowContext[None, Any]) -> None:
+        await ctx.yield_output(f"confirmed:{response}")
+
+
+def scripted_invocations_host(
+    outputs: Sequence[Any], *, max_stored_output_bytes: int, pause_before: int | None = None
+) -> InvocationsWorkflowHostServer:
+    """Host a workflow that yields ``outputs`` for each turn, with the given limit on stored output."""
+    return InvocationsWorkflowHostServer(
+        workflow=lambda request: WorkflowBuilder(
+            name="scripted", start_executor=ScriptedOutputExecutor(outputs, pause_before=pause_before)
+        ).build(),
+        parse_input=parse_invocations_text_turn,
+        max_stored_output_bytes=max_stored_output_bytes,
+        agent_server_kwargs={"configure_observability": None},
+    )
+
+
+def output_frame(data: Any, *, executor_id: str = "agent") -> dict[str, Any]:
+    """Build the Invocations wire frame of one workflow output."""
+    frame = _workflow_frame(WorkflowEvent("output", data=data, executor_id=executor_id))
+    assert frame is not None
+    return frame
+
+
+def text_update(text: str, *, message_id: str = "message-1", **fields: Any) -> AgentResponseUpdate:
+    """Build one streamed text update of an assistant message."""
+    return AgentResponseUpdate(
+        contents=[Content.from_text(text)], role="assistant", message_id=message_id, response_id="response-1", **fields
+    )
+
+
 STAMP = datetime(2026, 12, 10, 9, 30, tzinfo=timezone.utc)
 
 
@@ -258,8 +315,10 @@ def is_workflow_host(host_type: type[Any]) -> bool:
 
 
 async def parse_invocations_text_turn(request: Request) -> WorkflowTurn[str]:
-    """Read ``{"text": ..., "stream": ...}`` as one workflow turn."""
+    """Read ``{"text": ..., "stream": ...}`` or ``{"responses": {...}, "stream": ...}`` as one workflow turn."""
     payload = await request.json()
+    if "responses" in payload:
+        return WorkflowTurn(responses=payload["responses"], stream=payload.get("stream", False))
     return WorkflowTurn(input=payload["text"], stream=payload.get("stream", False))
 
 

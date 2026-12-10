@@ -326,3 +326,19 @@ def test_workflow_hosts_keep_superseded_state_by_default(workflow_host: type[Any
     assert build_host(workflow_host)._reclaim_superseded_state is False  # pyright: ignore[reportPrivateUsage]
     reclaiming = build_host(workflow_host, reclaim_superseded_state=True)
     assert reclaiming._reclaim_superseded_state is True  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("workflow_host", WORKFLOW_HOSTS)
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [(0, ValueError), (-1, ValueError), (True, TypeError), ("4096", TypeError), (1.5, TypeError), (None, TypeError)],
+)
+def test_workflow_hosts_reject_an_invalid_stored_output_limit(
+    workflow_host: type[Any], value: Any, error: type[Exception]
+) -> None:
+    with (
+        patch.object(workflow_host.__bases__[0], "__init__") as initialize,
+        pytest.raises(error, match="max_stored_output_bytes"),
+    ):
+        build_host(workflow_host, max_stored_output_bytes=value)
+    initialize.assert_not_called()

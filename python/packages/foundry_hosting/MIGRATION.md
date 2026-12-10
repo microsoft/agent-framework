@@ -531,6 +531,16 @@ must now pass `reclaim_superseded_state=True`. With `True`, a turn keeps the tur
 deletes older ones, so one more turn stays stored than before. The package README lists the
 [consequences of each value](README.md#workflow-checkpoints).
 
+**The stored copy of a turn's output has one limit, and passing it no longer fails the turn.** Earlier versions
+of the new API failed an Invocations workflow turn, and blocked its sandbox, when the turn produced more than
+4096 frames or 4 MiB of frames; every streamed model update counted as one frame. Both workflow hosts now have
+`max_stored_output_bytes` (4 MiB by default). The count of frames is gone, and adjacent text updates of one
+message are stored as one frame. A turn that passes the limit completes; only the stored copy is left out, so
+a retry of that call ID gets HTTP 409 `replay_unavailable` (Invocations) and background recovery of that
+response fails (Responses). Clients that retry a call ID after a lost connection must handle
+`replay_unavailable` as "the call completed". A replay returns the merged frames, so do not depend on the
+number of `output` frames of a replay.
+
 ## 6. Replace AgentServer SDK options bags and loose constructor kwargs
 
 All four hosts have explicit signatures. Unknown top-level kwargs raise `TypeError` before construction.

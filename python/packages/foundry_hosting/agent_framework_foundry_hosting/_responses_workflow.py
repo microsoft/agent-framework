@@ -65,6 +65,8 @@ from ._responses_shared import (
 )
 from ._shared import (
     _NO_PREVIOUS_CHECKPOINT,  # pyright: ignore[reportPrivateUsage]
+    DEFAULT_MAX_STORED_OUTPUT_BYTES,
+    OUTPUT_OMITTED_KEY,
     CheckpointStoreProvider,
     ContextScopedStoreProvider,
     FoundryRequestScope,
@@ -88,6 +90,7 @@ from ._shared import (
     encode_wire_date,
     parse_workflow_turn,
     prepare_workflow_kwargs,
+    validate_max_stored_output_bytes,
     validate_reclaim_superseded_state,
     validate_turn_checkpoint_types,
     validate_workflow_source,
@@ -177,6 +180,26 @@ def _wire_value(value: Any) -> Any:
 
 def _snapshot(stream: ResponseEventStream) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(json.dumps(_wire_value(stream.response), allow_nan=False)))
+
+
+_OUTPUT_NOT_STORED = (
+    "The output of this response was larger than max_stored_output_bytes and was not stored, so the response "
+    "cannot be recovered."
+)
+
+
+def _stored_snapshot(snapshot: dict[str, Any], max_bytes: int) -> dict[str, Any]:
+    """Return the copy of a response snapshot that the workflow record keeps for recovery.
+
+    A snapshot within the limit is kept whole. A larger one keeps its identity and the host's internal
+    metadata, which the next turn reads, and leaves out the output.
+    """
+    size = len(json.dumps(snapshot, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+    if size <= max_bytes:
+        return snapshot
+    kept = {key: snapshot[key] for key in ("id", "internal_metadata") if key in snapshot}
+    kept[OUTPUT_OMITTED_KEY] = True
+    return kept
 
 
 _TEXT_REPLY_FIELDS: dict[str, str] = {
@@ -543,6 +566,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         response_store: ResponseProviderProtocol | None = None,
         checkpoint_store_provider: ContextScopedStoreProvider[CheckpointStorage] | None = None,
         reclaim_superseded_state: bool = False,
+        max_stored_output_bytes: int = DEFAULT_MAX_STORED_OUTPUT_BYTES,
         allowed_oauth_consent_origins: Sequence[str] | None = None,
         sse_keep_alive_interval_seconds: int | None = None,
         shutdown_grace_period_seconds: int = 10,
@@ -577,6 +601,11 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 state of turns older than the one it continues from; background recovery of an older
                 response then fails. Each claim then lists the stored checkpoints. `GET /responses/{id}`
                 is not affected: the response store is separate.
+            max_stored_output_bytes: Positive limit, in UTF-8 bytes, on the response snapshot that the
+                workflow record keeps beside each checkpoint for recovery, defaulting to 4 MiB. The snapshot
+                holds output items, not stream deltas. A turn that passes the limit still completes and
+                the caller receives its full output; the record then keeps no output, so background
+                recovery of that response fails. The response store is not limited by this setting.
             allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission allows
                 only the known Foundry consent origins in `DEFAULT_OAUTH_CONSENT_ORIGINS`; a provided
                 sequence replaces them, and an empty sequence rejects all origins. Entries are origins
@@ -601,7 +630,8 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
 
         Raises:
             TypeError: If the workflow is not a request-aware factory, the parser is not callable, an
-                agent-only setting is supplied, or the reclaim setting is not a boolean.
+                agent-only setting is supplied, the reclaim setting is not a boolean, or the output limit
+                is not an integer.
             ValueError: If a supported host setting has an invalid value.
         """
         validate_workflow_source(workflow)
@@ -610,6 +640,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         if on_shutdown is not None and not callable(on_shutdown):
             raise TypeError("on_shutdown must be a callable.")
         validate_reclaim_superseded_state(reclaim_superseded_state)
+        validate_max_stored_output_bytes(max_stored_output_bytes)
         allowed_origins = _normalize_allowed_oauth_consent_origins(allowed_oauth_consent_origins)
         options = _build_response_server_options(
             sse_keep_alive_interval_seconds=sse_keep_alive_interval_seconds,
@@ -630,6 +661,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         )
         self._background_recovery = background_recovery
         self._reclaim_superseded_state = reclaim_superseded_state
+        self._max_stored_output_bytes = max_stored_output_bytes
         self._allowed_oauth_consent_origins = allowed_origins
         self._bind_streaming_route(
             prefix=prefix,
@@ -770,14 +802,17 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 fresh_factory=True,
                 reclaim_superseded=self._reclaim_superseded_state,
             )
+            output_omitted = False
             if context.is_recovery and run.snapshot is not None:
                 if run.snapshot.get("id") != context.response_id:
                     raise _PublicResponseFailure(
                         RuntimeError("The recovered output does not match this exact outer response.")
                     )
-                stream = ResponseEventStream(
-                    response_id=context.response_id, response=cast(ResponseObject, run.snapshot)
-                )
+                output_omitted = run.snapshot.get(OUTPUT_OMITTED_KEY) is True
+                if not output_omitted:
+                    stream = ResponseEventStream(
+                        response_id=context.response_id, response=cast(ResponseObject, run.snapshot)
+                    )
             yield wire(stream.emit_created())
             yield wire(stream.emit_in_progress())
             hosted_request._set_workflow_responses(lambda: _load_replies(hosted_request, run))  # pyright: ignore[reportPrivateUsage]
@@ -808,6 +843,22 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 if isinstance(agent, AbstractAsyncContextManager):
                     await resources.enter_async_context(agent)
             await run.claim()
+            if output_omitted:
+                if not run.has_completed_output or run.snapshot is None:
+                    # The output so far is gone, so the response cannot continue. As any failed turn,
+                    # the claimed lineage is then blocked.
+                    raise _PublicResponseFailure(RuntimeError(f"{_OUTPUT_NOT_STORED} Start a fresh workflow lineage."))
+                # The turn itself completed. Finish its commit so that later turns continue from it,
+                # and fail only this response.
+                await run.commit(run.snapshot)
+                completed = True
+                yield wire(
+                    stream.emit_failed(
+                        code="server_error",
+                        message=f"{_OUTPUT_NOT_STORED} The workflow turn completed; continue from this response.",
+                    )
+                )
+                return
             if not context.is_recovery and turn.responses is not None and run.previous_snapshot is not None:
                 previous_metadata = run.previous_snapshot.get("internal_metadata", {})
                 if not isinstance(previous_metadata, Mapping):
@@ -877,7 +928,11 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 if final_answer:
                     next_tracker.discard_pending_citations()
                 _hosted_internal_metadata(draft)[_HOSTED_PROVIDER_USAGE_KEY] = next_tracker.usage_details
-                await run.stage(_snapshot(draft), approvals=next_aliases, checkpoint_id=checkpoint_id)
+                await run.stage(
+                    _stored_snapshot(_snapshot(draft), self._max_stored_output_bytes),
+                    approvals=next_aliases,
+                    checkpoint_id=checkpoint_id,
+                )
                 stream, tracker, aliases = draft, next_tracker, next_aliases
                 buffered.clear()
                 return events
@@ -951,7 +1006,10 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                             ):
                                 buffered.append(event)
                             elif event.type == "superstep_started" and run.stored and run.snapshot is None:
-                                await run.stage(_snapshot(stream), checkpoint_id=iterator.stamp)
+                                await run.stage(
+                                    _stored_snapshot(_snapshot(stream), self._max_stored_output_bytes),
+                                    checkpoint_id=iterator.stamp,
+                                )
                                 if resilient:
                                     yield stream.checkpoint()
                             elif event.type == "superstep_completed":
@@ -1000,7 +1058,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 if tracker.oauth_consent_requested or tracker.incomplete_reason is not None
                 else stream.emit_completed(usage=tracker.usage)
             )
-            await run.commit(_snapshot(stream))
+            await run.commit(_stored_snapshot(_snapshot(stream), self._max_stored_output_bytes))
             completed = True
             yield wire(terminal)
         except (asyncio.CancelledError, GeneratorExit):

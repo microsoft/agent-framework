@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import gc
 import json
 import uuid
@@ -22,6 +23,7 @@ from agent_framework import (
     AgentExecutor,
     AgentResponse,
     AgentResponseUpdate,
+    Annotation,
     BaseChatClient,
     ChatMiddlewareLayer,
     ChatOptions,
@@ -65,7 +67,9 @@ from agent_framework_foundry_hosting import (
 )
 from agent_framework_foundry_hosting._invocations_shared import (
     _workflow_frame,
+    _workflow_frame_size,
     _workflow_output,
+    _WorkflowFrameBuffer,
     _WorkflowOutputError,
 )
 from agent_framework_foundry_hosting._responses_workflow import _wire_value
@@ -82,6 +86,9 @@ from .host_consistency_helpers import (  # pyrefly: ignore[missing-import] - pyt
     StampedExecutor,
     StampedOutput,
     build_agent_workflow,
+    output_frame,
+    scripted_invocations_host,
+    text_update,
 )
 from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     continuation_workflow,
@@ -1624,48 +1631,6 @@ class TestNativeWorkflowStreamingLifecycle:
         assert events[0]["status"] == 409
         assert replies == []
 
-    @pytest.mark.parametrize("stream", [False, True])
-    @pytest.mark.parametrize("limit_kind", ["events", "bytes"])
-    async def test_snapshot_retention_limits_abort_without_done_or_cross_session_impact(
-        self, stream: bool, limit_kind: str
-    ) -> None:
-        class Fanout(Executor):
-            @handler
-            async def handle(self, _: Ticket, ctx: WorkflowContext[None, str]) -> None:
-                values = ["one", "two", "three"] if limit_kind == "events" else ["x" * 512]
-                for value in values:
-                    await ctx.yield_output(value)
-
-        server = _host(lambda _: WorkflowBuilder(name="fanout", start_executor=Fanout("start")).build())
-        event_limit = 2 if limit_kind == "events" else 100
-        byte_limit = 4096 if limit_kind == "events" else 128
-        with (
-            patch(
-                "agent_framework_foundry_hosting._invocations_workflow._MAX_WORKFLOW_SNAPSHOT_EVENTS",
-                event_limit,
-            ),
-            patch(
-                "agent_framework_foundry_hosting._invocations_workflow._MAX_WORKFLOW_SNAPSHOT_BYTES",
-                byte_limit,
-            ),
-        ):
-            response, events = await _invoke(server, {"ticket_id": "T-1", "stream": stream}, session_id="limited")
-        assert response.status_code == (200 if stream else 500)
-        assert events[-1]["event"] == "error"
-        assert "bounded Invocations snapshot limit" in events[-1]["message"]
-        assert not any(event["event"] == "done" for event in events)
-        store = FoundryWorkflowBindingStore(FoundryRequestScope("limited", None, None, False))
-        head, _ = await store.get_head("invocations", None)
-        assert head is not None and head.blocked
-
-        other, other_events = await _invoke(
-            _host(lambda _: WorkflowBuilder(name="tickets", start_executor=_TicketExecutor([])).build()),
-            {"ticket_id": "T-2"},
-            session_id="unrelated",
-        )
-        assert other.status_code == 200
-        assert other_events[0]["event"] == "output"
-
     async def test_same_call_replays_complete_committed_pending_batch_after_first_frame_disconnect(self) -> None:
         replies: list[tuple[str, bool]] = []
         starts: list[str] = []
@@ -1940,3 +1905,170 @@ def test_workflow_frames_relay_only_allowed_oauth_consent_links(event_type: str)
     with pytest.raises(_WorkflowOutputError, match="consent link"):
         frame("https://evil.example/phish")
     assert frame("https://evil.example/phish", frozenset({"https://evil.example"})) is not None
+
+
+class TestWorkflowFrameBuffer:
+    def test_adjacent_text_updates_of_one_message_become_one_frame_of_the_same_size(self) -> None:
+        frames = [output_frame(text_update(text)) for text in ("Hel", "lo", " wörld", ' "quoted"\n', "")]
+        sent = copy.deepcopy(frames)
+        buffer = _WorkflowFrameBuffer(4096)
+        assert all(buffer.add(frame) for frame in frames)
+
+        held = buffer.frames()
+
+        assert len(held) == 1
+        assert held[0]["data"]["contents"][0]["text"] == 'Hello wörld "quoted"\n'
+        # The frames that the caller receives are not changed by the merge.
+        assert frames == sent
+        # The limit counts the merged frame: it fits exactly at its own size, and not one byte below.
+        size = _workflow_frame_size(held[0])
+        exact, short = _WorkflowFrameBuffer(size), _WorkflowFrameBuffer(size - 1)
+        assert all(exact.add(frame) for frame in copy.deepcopy(sent))
+        assert not all(short.add(frame) for frame in copy.deepcopy(sent))
+
+    @pytest.mark.parametrize(
+        "later",
+        [
+            text_update("b", message_id="message-2"),
+            text_update("b", finish_reason="stop"),
+            text_update("b", author_name="other"),
+            AgentResponseUpdate(
+                contents=[Content.from_text("b", merge_mode="replace")],
+                role="assistant",
+                message_id="message-1",
+                response_id="response-1",
+            ),
+            AgentResponseUpdate(
+                contents=[Content.from_text("b", annotations=[Annotation(type="citation", url="https://example.com")])],
+                role="assistant",
+                message_id="message-1",
+                response_id="response-1",
+            ),
+            AgentResponseUpdate(
+                contents=[Content.from_text("b"), Content.from_text("c")],
+                role="assistant",
+                message_id="message-1",
+                response_id="response-1",
+            ),
+            AgentResponseUpdate(
+                contents=[Content.from_usage({"input_token_count": 1})],
+                role="assistant",
+                message_id="message-1",
+                response_id="response-1",
+            ),
+            "b",
+            {"text": "b"},
+        ],
+        ids=[
+            "another-message",
+            "finish-reason",
+            "another-author",
+            "replace-merge-mode",
+            "annotations",
+            "two-parts",
+            "usage",
+            "plain-string",
+            "application-object",
+        ],
+    )
+    def test_frames_that_are_not_plain_appended_text_stay_apart(self, later: Any) -> None:
+        frames = [output_frame(text_update("a")), output_frame(later), output_frame(text_update("c"))]
+        sent = copy.deepcopy(frames)
+        buffer = _WorkflowFrameBuffer(4096)
+        assert all(buffer.add(frame) for frame in frames)
+
+        assert buffer.frames() == sent
+
+    def test_updates_of_different_executors_stay_apart(self) -> None:
+        frames = [
+            output_frame(text_update("a"), executor_id="first"),
+            output_frame(text_update("b"), executor_id="second"),
+        ]
+        buffer = _WorkflowFrameBuffer(4096)
+        assert all(buffer.add(frame) for frame in frames)
+        assert [frame["executor_id"] for frame in buffer.frames()] == ["first", "second"]
+
+    def test_past_the_limit_the_buffer_drops_every_frame_and_stays_empty(self) -> None:
+        buffer = _WorkflowFrameBuffer(256)
+        assert buffer.add(output_frame("small"))
+        assert not buffer.add(output_frame("x" * 512))
+        assert not buffer.add(output_frame("small"))
+        assert buffer.exceeded
+        assert buffer.frames() == []
+
+
+class TestStoredOutputLimit:
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_long_streamed_answer_is_stored_as_one_frame_and_replays(self, stream: bool) -> None:
+        chunks = [f"word{number} " for number in range(200)]
+        outputs = [*(text_update(chunk) for chunk in chunks), text_update("", finish_reason="stop")]
+        # The 201 frames as sent are about 30 KiB; the merged copy is under 4 KiB.
+        host = scripted_invocations_host(outputs, max_stored_output_bytes=4096)
+
+        response, events = await _invoke(host, {"text": "go", "stream": stream}, call_id="call-1")
+        assert response.status_code == 200
+        assert len([event for event in events if event["event"] == "output"]) == 201
+
+        replay, replayed = await _invoke(host, {"text": "go", "stream": stream}, call_id="call-1")
+        assert replay.status_code == 200
+        stored = [event for event in replayed if event["event"] == "output"]
+        assert len(stored) == 2
+        assert stored[0]["data"]["contents"][0]["text"] == "".join(chunks)
+        assert stored[1]["data"]["finish_reason"] == "stop"
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_turn_over_the_limit_completes_and_only_its_replay_is_unavailable(self, stream: bool) -> None:
+        host = scripted_invocations_host(["x" * 2048], max_stored_output_bytes=512)
+        turn = {"text": "go", "stream": stream}
+
+        response, events = await _invoke(host, turn, session_id="large", call_id="call-1")
+        # The caller of the request gets the full output and a normal completion.
+        assert response.status_code == 200
+        assert [event["event"] for event in events] == (["output", "done"] if stream else ["output"])
+        assert events[0]["data"] == "x" * 2048
+
+        replay, replayed = await _invoke(host, turn, session_id="large", call_id="call-1")
+        assert replay.status_code == (200 if stream else 409)
+        assert [(event["event"], event["code"], event["status"]) for event in replayed] == [
+            ("error", "replay_unavailable", 409)
+        ]
+        assert "max_stored_output_bytes" in replayed[0]["message"]
+
+        # The sandbox is not blocked: the next call runs.
+        following, following_events = await _invoke(host, turn, session_id="large", call_id="call-2")
+        assert following.status_code == 200
+        assert following_events[0]["data"] == "x" * 2048
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_pending_requests_stay_replayable_when_earlier_output_passes_the_limit(self, stream: bool) -> None:
+        host = scripted_invocations_host(["x" * 2048], pause_before=1, max_stored_output_bytes=512)
+        turn = {"text": "go", "stream": stream}
+
+        response, events = await _invoke(host, turn, session_id="paused", call_id="call-1")
+        assert response.status_code == 200
+        assert [event["event"] for event in events][:2] == ["output", "request_info"]
+
+        # A caller that lost the response still learns the request IDs that it must answer.
+        replay, replayed = await _invoke(host, turn, session_id="paused", call_id="call-1")
+        assert replay.status_code == 200
+        assert [event["event"] for event in replayed if event["event"] != "done"] == ["request_info"]
+        assert replayed[0]["request_id"] == events[1]["request_id"] == "confirm"
+
+        answered, answer_events = await _invoke(
+            host, {"responses": {"confirm": True}, "stream": stream}, session_id="paused", call_id="call-2"
+        )
+        assert answered.status_code == 200
+        assert answer_events[0]["data"] == "confirmed:True"
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_output_that_must_wait_for_the_commit_fails_the_turn_past_the_limit(self, stream: bool) -> None:
+        host = scripted_invocations_host(["x" * 2048], pause_before=0, max_stored_output_bytes=512)
+
+        response, events = await _invoke(host, {"text": "go", "stream": stream}, session_id="held")
+
+        assert response.status_code == (200 if stream else 500)
+        # No request frame is sent for a turn that was not committed.
+        assert [(event["event"], event["code"], event["status"]) for event in events] == [
+            ("error", "invalid_workflow_output", 500)
+        ]
+        assert "max_stored_output_bytes" in events[0]["message"]

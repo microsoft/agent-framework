@@ -66,6 +66,7 @@ from agent_framework_foundry_hosting._shared import (
     FoundryWorkflowBindingStore,
     HostedWorkflowRun,
     WorkflowConflictError,
+    WorkflowHead,
 )
 
 from .host_consistency_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
@@ -2413,6 +2414,109 @@ async def test_native_workflow_rejects_agent_default_provider_background(
     assert result["status"] == "failed", result
     assert "input validation (ValueError)" in caplog.text
     assert calls == []
+
+
+@pytest.mark.parametrize("limit", [None, 64])
+async def test_response_over_the_stored_output_limit_completes_and_the_workflow_continues(limit: int | None) -> None:
+    server = _server(**({} if limit is None else {"max_stored_output_bytes": limit}))
+
+    first = await _post(server, '{"text":"one"}')
+
+    # The caller gets the full output with either limit.
+    assert first["status"] == "completed", first
+    assert first["output"][0]["output"] == {"text": "one", "count": 1}
+    store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", "user", "call", False))
+    record, _ = await store.get_response(first["id"])
+    assert record is not None and record.status == "completed" and record.snapshot is not None
+    assert record.snapshot["id"] == first["id"]
+    if limit is None:
+        assert record.snapshot["output"]
+    else:
+        # Past the limit the record keeps the identity and the internal metadata, not the output.
+        assert set(record.snapshot) <= {"id", "internal_metadata", "output_omitted"}
+        assert record.snapshot["output_omitted"] is True
+
+    second = await _post(server, '{"text":"two"}', previous_response_id=first["id"])
+    assert second["status"] == "completed", second
+    assert second["output"][0]["output"] == {"text": "two", "count": 2}
+
+
+@pytest.mark.parametrize("state", ["interrupted", "completed"])
+async def test_recovery_without_stored_output_fails_the_response_and_keeps_a_completed_turn(
+    state: str, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    server = _server(
+        # The direct handler calls below carry no input items, so the parser supplies the input.
+        parser=lambda request: WorkflowTurn(input=_Ticket(text="turn")),
+        response_store=FileResponseStore(storage_dir=tmp_path / "responses"),
+        background_recovery=True,
+        max_stored_output_bytes=64,
+    )
+    request = CreateResponse(input="ignored", store=True, background=True)
+    context = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+    store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", "user", "call", False))
+    token = set_request_context(FoundryAgentRequestContext(session_id="sandbox", user_id="user", call_id="call"))
+    try:
+        if state == "interrupted":
+            with (
+                patch.object(
+                    _SignalledIterator, "__anext__", new=_interrupt_after_workflow_event(signal=context.shutdown)
+                ),
+                patch.object(
+                    ResponseContext, "exit_for_recovery", new=AsyncMock(side_effect=ResponseExitForRecovery())
+                ),
+                pytest.raises(ResponseExitForRecovery),
+            ):
+                await _collect_workflow_events(server, request, context, asyncio.Event())
+            record, _ = await store.get_response(context.response_id)
+            assert record is not None and record.status == "active"
+        else:
+            events = await _collect_workflow_events(server, request, context, asyncio.Event())
+            assert events[-1]["type"] == "response.completed"
+            record, _ = await store.get_response(context.response_id)
+            assert record is not None and record.status == "completed"
+            # Restore the stored state of a process that stopped between the record write and the head write.
+            head, etag = await store.get_head(context.response_id, None)
+            assert head is not None
+            await store.save_head(
+                WorkflowHead(head.lineage_id, None, None, context.response_id, record.owner), expected_etag=etag
+            )
+        assert record.snapshot is not None and record.snapshot["output_omitted"] is True
+
+        recovered = ResponseContext(response_id=context.response_id, mode_flags=MagicMock())
+        recovered.is_recovery = True
+        events = await _collect_workflow_events(server, request, recovered, asyncio.Event())
+
+        failed = next(event for event in events if isinstance(event, Mapping) and event["type"] == "response.failed")
+        assert failed["response"]["error"]["code"] == "server_error"
+        assert "max_stored_output_bytes" in failed["response"]["error"]["message"]
+        head, _ = await store.get_head(context.response_id, None)
+        assert head is not None
+        if state == "interrupted":
+            # The output so far is gone, so the turn cannot continue: the lineage is blocked as for any failed turn.
+            assert "Start a fresh workflow lineage" in failed["response"]["error"]["message"]
+            assert head.blocked
+            return
+        # The completed turn is committed, so the next turn continues from it.
+        assert "continue from this response" in failed["response"]["error"]["message"]
+        assert not head.blocked and head.owner is None
+        assert head.binding is not None and head.binding.response_id == context.response_id
+        following = ResponseContext(response_id=IdGenerator.new_id("resp"), mode_flags=MagicMock())
+        events = await _collect_workflow_events(
+            server,
+            CreateResponse(input="ignored", store=True, previous_response_id=context.response_id),
+            following,
+            asyncio.Event(),
+        )
+        completed = next(
+            event["response"]
+            for event in events
+            if isinstance(event, Mapping) and event.get("type") == "response.completed"
+        )
+        assert completed["output"][0]["output"] == {"text": "turn", "count": 2}
+    finally:
+        reset_request_context(token)
 
 
 async def test_native_workflow_rejects_unstored_background_recovery(

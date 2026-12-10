@@ -162,6 +162,20 @@ def validate_sse_keep_alive_interval(value: int | None) -> None:
             raise ValueError("sse_keep_alive_interval_seconds must be positive when supplied.")
 
 
+DEFAULT_MAX_STORED_OUTPUT_BYTES = 4 * 1024 * 1024
+# Marks a stored workflow output snapshot from which the host left out output that passed the size limit.
+OUTPUT_OMITTED_KEY = "output_omitted"
+
+
+def validate_max_stored_output_bytes(value: int) -> int:
+    """Validate the workflow hosts' limit on the output that one turn stores for replay or recovery."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("max_stored_output_bytes must be an integer.")
+    if value <= 0:
+        raise ValueError("max_stored_output_bytes must be positive.")
+    return value
+
+
 def validate_reclaim_superseded_state(value: bool) -> bool:
     """Validate the workflow hosts' reclaim setting; a truthy non-boolean would delete state by accident."""
     if not isinstance(value, bool):

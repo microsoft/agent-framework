@@ -227,6 +227,15 @@ is the one that loses nothing. When reclaim is on, it lags one turn: a turn keep
 from. A request from another process that read the workflow head before the claim then still finds that turn
 and loses with a conflict, not with a storage error.
 
+Limit the copy of a turn's output that a workflow record stores, with `max_stored_output_bytes` on both
+workflow hosts. That copy serves replay of an Invocations call ID and recovery of a Responses background
+response; it is a convenience, and the workflow state does not depend on it. Passing the limit therefore
+leaves out the copy and never fails a turn that can finish. Count stored output, not stream deltas: the
+Invocations host stores adjacent text-only updates of one message as one frame. Keep the pending
+`request_info` frames past the limit, because a caller that lost the response needs their request IDs to
+continue. Fail the turn only when the frames that must wait for the commit pass the limit, because the host
+cannot hold an unbounded amount in memory.
+
 ### Background execution and recovery
 
 Treat outer background execution, inner inference-service background execution, and recovery permission

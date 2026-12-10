@@ -34,8 +34,8 @@ from ._invocations_shared import (
     _sse,  # pyright: ignore[reportPrivateUsage]
     _workflow_failure,  # pyright: ignore[reportPrivateUsage]
     _workflow_frame,  # pyright: ignore[reportPrivateUsage]
-    _workflow_frame_size,  # pyright: ignore[reportPrivateUsage]
     _workflow_snapshot_frames,  # pyright: ignore[reportPrivateUsage]
+    _WorkflowFrameBuffer,  # pyright: ignore[reportPrivateUsage]
     _WorkflowOutputError,  # pyright: ignore[reportPrivateUsage]
     _WorkflowStreamingResponse,  # pyright: ignore[reportPrivateUsage]
     invocation_error_event,
@@ -47,6 +47,8 @@ from ._invocations_shared import (
     preparation_failure,
 )
 from ._shared import (
+    DEFAULT_MAX_STORED_OUTPUT_BYTES,
+    OUTPUT_OMITTED_KEY,
     CheckpointStoreProvider,
     ContextScopedStoreProvider,
     FoundryRequestScope,
@@ -60,6 +62,7 @@ from ._shared import (
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     invocations_shutdown_kwargs,
     parse_workflow_turn,
+    validate_max_stored_output_bytes,
     validate_reclaim_superseded_state,
     validate_sse_keep_alive_interval,
     validate_turn_checkpoint_types,
@@ -68,9 +71,6 @@ from ._shared import (
 from ._toolbox import _normalize_allowed_oauth_consent_origins  # pyright: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)
-
-_MAX_WORKFLOW_SNAPSHOT_EVENTS = 4096
-_MAX_WORKFLOW_SNAPSHOT_BYTES = 4 * 1024 * 1024
 
 
 class InvocationsWorkflowHostServer(InvocationAgentServerHost):
@@ -87,6 +87,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         openapi_spec: dict[str, Any] | None = None,
         checkpoint_store_provider: ContextScopedStoreProvider[CheckpointStorage] | None = None,
         reclaim_superseded_state: bool = False,
+        max_stored_output_bytes: int = DEFAULT_MAX_STORED_OUTPUT_BYTES,
         allowed_oauth_consent_origins: Sequence[str] | None = None,
         sse_keep_alive_interval_seconds: int | None = None,
         shutdown_grace_period_seconds: int | None = None,
@@ -118,6 +119,13 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                 one sandbox grows with each turn. With `True` each turn deletes the state of turns older
                 than the one it continues from; a retry of an older call ID can then no longer replay its
                 stored output. Each claim then lists the stored checkpoints.
+            max_stored_output_bytes: Positive limit, in UTF-8 bytes, on the output frames that one turn
+                stores for replay, defaulting to 4 MiB. Adjacent frames that only append text to one
+                streamed message are stored as one frame. A turn that passes the limit still completes
+                and the caller receives its full output; the host then stores only the `request_info`
+                frames and the frames after them, or nothing, and a retry of a call ID without stored
+                frames gets HTTP 409 `replay_unavailable`. The frames from the first `request_info` on
+                are held until the turn is committed; when they pass the limit on their own, the turn fails.
             allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links in workflow output
                 and request frames. Omission allows only the known Foundry consent origins in
                 `DEFAULT_OAUTH_CONSENT_ORIGINS`; a provided sequence replaces them, and an empty sequence
@@ -139,15 +147,16 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
 
         Raises:
             TypeError: If the workflow is not a request-aware factory, the parser or shutdown hook is
-                invalid, or the heartbeat, shutdown wait or reclaim setting type is invalid.
-            ValueError: If the heartbeat interval or shutdown wait is nonpositive, or a consent origin
-                is invalid.
+                invalid, or the heartbeat, shutdown wait, reclaim setting or output limit type is invalid.
+            ValueError: If the heartbeat interval, shutdown wait or output limit is nonpositive, or a
+                consent origin is invalid.
         """
         self._workflow_resolver = WorkflowResolver(workflow)
         if not callable(parse_input):
             raise TypeError("parse_input must be a callable.")
         validate_sse_keep_alive_interval(sse_keep_alive_interval_seconds)
         self._reclaim_superseded_state = validate_reclaim_superseded_state(reclaim_superseded_state)
+        self._max_stored_output_bytes = validate_max_stored_output_bytes(max_stored_output_bytes)
         shutdown_kwargs = invocations_shutdown_kwargs(shutdown_grace_period_seconds, on_shutdown)
         allowed_origins = _normalize_allowed_oauth_consent_origins(allowed_oauth_consent_origins)
         super().__init__(
@@ -253,9 +262,11 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         context: FoundryAgentRequestContext,
         partition_key: str | tuple[str, str],
     ) -> AsyncGenerator[dict[str, Any]]:
-        frames: list[dict[str, Any]] = []
-        snapshot_bytes = 0
-        deferred: list[dict[str, Any]] = []
+        # ``stored`` is the replay copy of the turn. ``held`` are the frames from the first pending request
+        # on, which wait for the commit. Past the limit, ``stored`` is dropped; ``held`` cannot be.
+        stored = _WorkflowFrameBuffer(self._max_stored_output_bytes)
+        held = _WorkflowFrameBuffer(self._max_stored_output_bytes)
+        held_frames: list[dict[str, Any]] = []
         defer = False
         lock = self._session_locks.setdefault(partition_key, asyncio.Lock())
         async with lock:
@@ -307,26 +318,25 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                         frame = _workflow_frame(event, self._allowed_oauth_consent_origins)
                         if frame is None:
                             continue
-                        frame_size = _workflow_frame_size(frame)
-                        if (
-                            len(frames) >= _MAX_WORKFLOW_SNAPSHOT_EVENTS
-                            or snapshot_bytes + frame_size > _MAX_WORKFLOW_SNAPSHOT_BYTES
-                        ):
-                            raise _WorkflowOutputError(
-                                "Workflow output exceeds the bounded Invocations snapshot limit."
-                            )
-                        snapshot_bytes += frame_size
-                        frames.append(frame)
+                        stored.add(frame)
                         defer = defer or event.type == "request_info"
-                        if defer:
-                            deferred.append(frame)
-                        else:
+                        if not defer:
                             yield frame
+                        elif not held.add(frame):
+                            raise _WorkflowOutputError(
+                                "Workflow output after a pending request exceeds max_stored_output_bytes; "
+                                "the host must hold it until the turn is committed."
+                            )
                 finally:
                     # Starlette cancellation must not interrupt core/resource cleanup.
                     with CancelScope(shield=True):
                         await resources.__aexit__(*sys.exc_info())
-                await run.commit({"output": frames})
+                held_frames = held.frames()
+                await run.commit(
+                    {"output": held_frames, OUTPUT_OMITTED_KEY: True}
+                    if stored.exceeded
+                    else {"output": stored.frames()}
+                )
                 committed = True
             finally:
                 if not committed:
@@ -343,5 +353,5 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                                 "Workflow invocation failed and its interrupted state could not be persisted."
                             ) from exc
         # Pending reply authority is durable, and a reply need not wait on this stream's lock.
-        for frame in deferred:
+        for frame in held_frames:
             yield frame

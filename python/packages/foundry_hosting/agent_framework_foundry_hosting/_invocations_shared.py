@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -23,6 +24,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from ._shared import (
+    OUTPUT_OMITTED_KEY,
     FoundryRequestScope,
     InvalidHostedRequest,
     WorkflowBlockedError,
@@ -100,6 +102,10 @@ def invocation_request_scope(
 
 class _WorkflowOutputError(TypeError):
     """Workflow application data cannot be represented as JSON."""
+
+
+class _ReplayUnavailableError(RuntimeError):
+    """A completed call cannot be replayed, because its output passed the stored output limit."""
 
 
 class _PreparationError(RuntimeError):
@@ -259,8 +265,20 @@ def _workflow_frame(  # pyright: ignore[reportUnusedFunction]
 def _workflow_snapshot_frames(  # pyright: ignore[reportUnusedFunction]
     snapshot: Mapping[str, Any] | None,
 ) -> list[dict[str, Any]]:
-    if snapshot is None or set(snapshot) != {"output"} or not isinstance(snapshot["output"], list):
+    """Return the frames that a retry of a completed call replays.
+
+    Raises:
+        _ReplayUnavailableError: If the call's output passed the stored output limit and no frame was kept.
+    """
+    if (
+        snapshot is None
+        or not {"output"} <= set(snapshot) <= {"output", OUTPUT_OMITTED_KEY}
+        or not isinstance(snapshot["output"], list)
+        or snapshot.get(OUTPUT_OMITTED_KEY, True) is not True
+    ):
         raise RuntimeError("The stored Invocations workflow output snapshot is invalid.")
+    if OUTPUT_OMITTED_KEY in snapshot and not snapshot["output"]:
+        raise _ReplayUnavailableError("The output of this call was not stored.")
     frames: list[dict[str, Any]] = []
     for item in cast(list[Any], snapshot["output"]):
         if not isinstance(item, Mapping):
@@ -278,10 +296,111 @@ def _workflow_snapshot_frames(  # pyright: ignore[reportUnusedFunction]
     return frames
 
 
-def _workflow_frame_size(  # pyright: ignore[reportUnusedFunction]
-    frame: Mapping[str, Any],
-) -> int:
+def _workflow_frame_size(frame: Mapping[str, Any]) -> int:
     return len(json.dumps(frame, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+
+
+_TEXT_UPDATE_TYPES = frozenset({"agent_response_update", "chat_response_update"})
+# An update with any other member (a finish reason, a merge mode, a continuation) is stored as its own frame.
+_TEXT_UPDATE_KEYS = frozenset({
+    "type",
+    "contents",
+    "role",
+    "author_name",
+    "agent_id",
+    "response_id",
+    "message_id",
+    "created_at",
+    "additional_properties",
+})
+
+
+def _appended_text(frame: Mapping[str, Any]) -> str | None:
+    """Return the text of an output frame that only appends plain text to a streamed message, else ``None``."""
+    data = frame.get("data")
+    if frame.get("type") != "output" or not isinstance(data, dict):
+        return None
+    update = cast(dict[str, Any], data)
+    if (
+        update.get("type") not in _TEXT_UPDATE_TYPES
+        or not _TEXT_UPDATE_KEYS.issuperset(update)
+        or update.get("additional_properties")
+    ):
+        return None
+    contents = update.get("contents")
+    if not isinstance(contents, list) or len(cast(list[Any], contents)) != 1:
+        return None
+    part = cast(list[Any], contents)[0]
+    if not isinstance(part, dict):
+        return None
+    content = cast(dict[str, Any], part)
+    text = content.get("text")
+    if (
+        content.get("type") != "text"
+        or not isinstance(text, str)
+        # Annotations, a replace merge mode and other members change what the text means.
+        or set(content) - {"type", "text", "additional_properties"}
+        or content.get("additional_properties")
+    ):
+        return None
+    return text
+
+
+def _continues_text(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> bool:
+    """Whether two text-only update frames belong to one message of one executor."""
+    first, second = cast(dict[str, Any], earlier["data"]), cast(dict[str, Any], later["data"])
+    return (
+        earlier.get("executor_id") == later.get("executor_id")
+        and {key: value for key, value in first.items() if key != "contents"}
+        == {key: value for key, value in second.items() if key != "contents"}
+        and set(first["contents"][0]) == set(second["contents"][0])
+    )
+
+
+class _WorkflowFrameBuffer:  # pyright: ignore[reportUnusedClass]
+    """Hold the frames of one turn within a byte limit.
+
+    Adjacent frames that only append plain text to one message are held as one frame, so a long streamed
+    answer is one frame and not one frame for each model update. The size is the UTF-8 size of the held frames.
+    """
+
+    def __init__(self, max_bytes: int) -> None:
+        self._max_bytes = max_bytes
+        self._frames: list[dict[str, Any]] = []
+        self._text_parts: list[str] | None = None
+        self._size = 0
+        self.exceeded = False
+
+    def add(self, frame: dict[str, Any]) -> bool:
+        """Hold one frame. Past the limit, drop every held frame and return ``False`` from then on."""
+        if self.exceeded:
+            return False
+        text = _appended_text(frame)
+        if text is not None and self._text_parts is not None and _continues_text(self._frames[-1], frame):
+            self._text_parts.append(text)
+            # JSON escapes each character on its own, so the merged frame grows by the escaped text.
+            self._size += len(json.dumps(text, ensure_ascii=False).encode("utf-8")) - 2
+        else:
+            self._seal()
+            # The caller also sends this frame, so a frame that later grows is a copy.
+            self._frames.append(copy.deepcopy(frame) if text is not None else frame)
+            self._text_parts = None if text is None else [text]
+            self._size += _workflow_frame_size(frame)
+        if self._size > self._max_bytes:
+            self.exceeded = True
+            self._frames.clear()
+            self._text_parts = None
+        return not self.exceeded
+
+    def _seal(self) -> None:
+        if self._text_parts is not None and len(self._text_parts) > 1:
+            self._frames[-1]["data"]["contents"][0]["text"] = "".join(self._text_parts)
+        self._text_parts = None
+
+    def frames(self) -> list[dict[str, Any]]:
+        """Return the held frames. Call it once, after the last ``add``."""
+        self._seal()
+        return self._frames
 
 
 def _sse(event: str, data: Mapping[str, Any]) -> str:
@@ -389,6 +508,12 @@ def _workflow_failure(  # pyright: ignore[reportUnusedFunction]
 ) -> tuple[str, int, str]:
     if isinstance(exc, _WorkflowOutputError):
         return str(exc), 500, "invalid_workflow_output"
+    if isinstance(exc, _ReplayUnavailableError):
+        message = (
+            "This call completed, but its output was larger than max_stored_output_bytes and was not stored. "
+            "Do not send the call again; continue with the next turn."
+        )
+        return message, 409, "replay_unavailable"
     # Classify a wrapped developer exception first, so that its cause chain cannot select a caller-visible code.
     known = preparation_failure(exc, turn_code="invalid_workflow_turn")
     if known is not None:

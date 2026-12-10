@@ -70,6 +70,7 @@ Use first-class host parameters rather than importing an AgentServer SDK options
 | `shutdown_grace_period_seconds: int \| None = None` | Both Invocations hosts | A positive shutdown wait in seconds, passed to the AgentServer SDK constructor as `graceful_shutdown_timeout`. It limits the shutdown handlers and the server's drain of open connections. `None` supplies no override and keeps `AGENTSERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS` or the installed AgentServer SDK default (30 seconds with `azure-ai-agentserver-core` 2.3.0). It is not a request or inference timeout. |
 | `on_shutdown=None` | All four hosts | A sync or async callable run during graceful shutdown. See [Request context and shutdown hooks](#request-context-and-shutdown-hooks). |
 | `reclaim_superseded_state: bool = False` | Both workflow hosts | Whether a turn deletes the workflow records and checkpoints of earlier turns. See [Workflow checkpoints](#workflow-checkpoints) for the consequences of each value. |
+| `max_stored_output_bytes: int = 4194304` | Both workflow hosts | A positive limit, in UTF-8 bytes, on the output that one turn stores for replay (Invocations) or recovery (Responses). A turn that passes it still completes. See [Workflow checkpoints](#workflow-checkpoints). |
 | `background_recovery: bool = False` | Both Responses hosts; regular-agent host requires inference-service history and background | Permits the AgentServer SDK to recover eligible stored background responses after a host restart. When false, the host does not resume them after a restart. This is a reliability option, not an access-control or security feature; recovery can replay work and does not guarantee exactly-once side effects. |
 
 `prefix`, `response_store`, and `background_recovery` exist only on the Responses hosts. The AgentServer
@@ -792,7 +793,8 @@ An Invocations host reports an HTTP status and one error object.
 A `server_error` or a 500 means that the developer or the operator must act; the host log has the reason. The
 other rows are for the caller: change the request (400, `invalid_prompt`), or reload the state and send a turn
 that fits it (409, `conversation_locked`). The Invocations workflow host also answers 403 `workflow_scope` when
-stored state belongs to another trusted scope.
+stored state belongs to another trusted scope, and 409 `replay_unavailable` to a retry of a completed call
+whose output was not stored (see [Workflow checkpoints](#workflow-checkpoints)).
 
 The Invocations error object has three members:
 
@@ -1053,6 +1055,23 @@ Reclaim lags one turn on purpose. A request from another process that read the w
 claim still finds the turn that it continues from, so it loses with a conflict and not with a storage error.
 A failed deletion is logged and a later claim tries again; it never changes a committed result.
 
+Each workflow record also stores a copy of the turn's output. `max_stored_output_bytes` (4 MiB by default)
+limits that copy on both workflow hosts. The limit never fails a turn that can still finish: the caller of
+the request receives the full output, and the workflow state advances.
+
+| | `InvocationsWorkflowHostServer` | `ResponsesWorkflowHostServer` |
+| --- | --- | --- |
+| What the copy is for | A retry of the same call ID replays it without running the workflow again. | Background recovery continues from it. `GET /responses/{id}` reads the separate response store, which this setting does not limit. |
+| What the limit counts | The UTF-8 size of the stored `output` and `request_info` frames. Adjacent frames that only append plain text to one message of one executor are stored as one frame, so a long streamed answer is one frame and not one frame for each model update. A replay returns the stored frames. | The UTF-8 size of the response snapshot that is paired with each checkpoint. It holds output items, never stream deltas. |
+| Past the limit | The host stores no output for the turn. When the turn paused, it still stores the `request_info` frames and the frames after them, so a retry returns the request IDs to answer. A retry of a turn without stored frames gets HTTP 409 `replay_unavailable`; the turn itself completed, so continue with the next turn. | The record keeps the response ID and the host's internal metadata, without output. Recovery of that response then fails with `server_error`. A turn that had completed stays committed and later turns continue from it. A turn that had not completed blocks its lineage, as any failed turn does. |
+
+One case does fail a turn on the Invocations host. Frames from the first `request_info` of a turn on are held
+back until the turn is committed, so that an emitted request ID always refers to durable state. The host must
+keep those frames in memory. When they pass the limit on their own, the turn fails with HTTP 500
+`invalid_workflow_output`. The held frames are sent merged, in the stored form. The agent hosts have no such
+setting: the Invocations agent host stores no output, and the Responses agent host stores output only in the
+response store.
+
 ### Function approvals
 
 The native agent tracks pending approvals, validates decisions, and consumes them
@@ -1244,8 +1263,9 @@ unsupported/nonfinite/circular values fail explicitly. Streaming emits framed
 `output`/`request_info` SSE,
 then `done` with the **sandbox** `session_id`. Live output is provisional until
 `done`; pending authority and following frames are buffered until the exact cursor
-is conditionally committed. Snapshot retention is bounded by both event count and
-encoded bytes; exceeding either limit fails the turn without `done`. A conflict,
+is conditionally committed. The stored copy of a turn's output is limited by
+`max_stored_output_bytes`; see [Workflow checkpoints](#workflow-checkpoints) for what
+it counts and what happens past it. A conflict,
 encoding failure, execution failure or
 interruption cannot emit successful completion; [Request failures](#request-failures)
 lists the status and code of each. Failed claimed turns are blocked
