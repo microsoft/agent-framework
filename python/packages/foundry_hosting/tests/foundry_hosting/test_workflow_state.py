@@ -472,30 +472,76 @@ async def test_default_store_integrity_hashes_the_persisted_encoding_without_rep
     assert set(second.pending_requests) == {"approval-1"}
 
 
-async def test_superseded_cleanup_failure_is_retried_after_later_commit(
+async def test_superseded_cleanup_lags_one_turn_and_retries_a_failed_delete(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     first = await _prepare("one", reclaim_superseded=True)
     assert await _finish(first, WorkflowTurn(input=1)) == [1]
     second = await _prepare("two", previous_response_id="one", reclaim_superseded=True)
+    assert await _finish(second, WorkflowTurn(input=1)) == [2]
+    store = FoundryWorkflowBindingStore(_scope())
+    # The turn that "two" continues from stays until the next claim.
+    assert (await store.get_response("one"))[0] is not None
+
+    third = await _prepare("three", previous_response_id="two", reclaim_superseded=True)
     with patch.object(
         FoundryWorkflowBindingStore,
         "delete_response",
         AsyncMock(side_effect=RuntimeError("private cleanup detail")),
     ):
-        assert await _finish(second, WorkflowTurn(input=1)) == [2]
-    store = FoundryWorkflowBindingStore(_scope())
+        assert await _finish(third, WorkflowTurn(input=1)) == [3]
     old, _ = await store.get_response("one")
-    current, _ = await store.get_response("two")
+    current, _ = await store.get_response("three")
     assert old is not None and current is not None and current.status == "completed"
     assert "Failed to reclaim superseded native workflow state" in caplog.text
 
-    third = await _prepare("three", previous_response_id="two", reclaim_superseded=True)
-    assert await _finish(third, WorkflowTurn(input=1)) == [3]
+    fourth = await _prepare("four", previous_response_id="three", reclaim_superseded=True)
+    assert await _finish(fourth, WorkflowTurn(input=1)) == [4]
     assert await store.get_response("one") == (None, None)
     assert await store.get_response("two") == (None, None)
-    final, _ = await store.get_response("three")
+    assert (await store.get_response("three"))[0] is not None
+    final, _ = await store.get_response("four")
     assert final is not None and final.status == "completed"
+
+
+async def test_reclaim_leaves_a_request_that_read_the_head_before_the_claim_with_a_conflict() -> None:
+    assert await _finish(await _prepare("one", reclaim_superseded=True), WorkflowTurn(input=1)) == [1]
+    assert await _finish(
+        await _prepare("two", previous_response_id="one", reclaim_superseded=True), WorkflowTurn(input=1)
+    ) == [2]
+    winner = await _prepare("three", previous_response_id="two", reclaim_superseded=True)
+    winner.validate_turn(WorkflowTurn(input=1))
+    read_head = FoundryWorkflowBindingStore.get_head
+    claimed: list[bool] = []
+
+    async def read_head_then_lose(self: FoundryWorkflowBindingStore, lineage_id: str, conversation_id: Any) -> Any:
+        head = await read_head(self, lineage_id, conversation_id)
+        if not claimed:
+            # Another process claims the workflow between this request's read of the head and its next read.
+            claimed.append(True)
+            await winner.claim()
+        return head
+
+    with patch.object(FoundryWorkflowBindingStore, "get_head", read_head_then_lose):
+        loser = await _prepare("late", previous_response_id="two", reclaim_superseded=True)
+    loser.validate_turn(WorkflowTurn(input=1))
+
+    # The loser still found the turn that it continues from, so it loses on the conditional write.
+    with pytest.raises(WorkflowConflictError):
+        await loser.claim()
+    store = FoundryWorkflowBindingStore(_scope())
+    assert await store.get_response("one") == (None, None)
+    assert (await store.get_response("two"))[0] is not None
+
+
+async def test_state_is_kept_without_reclaim() -> None:
+    for number, (response_id, previous) in enumerate([("one", None), ("two", "one"), ("three", "two")], start=1):
+        run = await _prepare(response_id, previous_response_id=previous)
+        assert await _finish(run, WorkflowTurn(input=1)) == [number]
+    store = FoundryWorkflowBindingStore(_scope())
+    for response_id in ("one", "two", "three"):
+        record, _ = await store.get_response(response_id)
+        assert record is not None and record.status == "completed"
 
 
 @pytest.mark.parametrize("scope", [_scope(user="other"), _scope(sandbox="other")])

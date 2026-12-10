@@ -60,6 +60,7 @@ from ._shared import (
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     invocations_shutdown_kwargs,
     parse_workflow_turn,
+    validate_reclaim_superseded_state,
     validate_sse_keep_alive_interval,
     validate_turn_checkpoint_types,
     workflow_agents,
@@ -85,6 +86,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         parse_input: Callable[[Request], WorkflowTurn[Any] | Awaitable[WorkflowTurn[Any]]],
         openapi_spec: dict[str, Any] | None = None,
         checkpoint_store_provider: ContextScopedStoreProvider[CheckpointStorage] | None = None,
+        reclaim_superseded_state: bool = False,
         allowed_oauth_consent_origins: Sequence[str] | None = None,
         sse_keep_alive_interval_seconds: int | None = None,
         shutdown_grace_period_seconds: int | None = None,
@@ -111,6 +113,11 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
             openapi_spec: Application OpenAPI specification forwarded to AgentServer.
             checkpoint_store_provider: Scoped checkpoint storage. Defaults to `CheckpointStoreProvider`.
                 Native workflow history and pending replies are checkpoint-owned, not agent-session-owned.
+            reclaim_superseded_state: Delete the workflow records and checkpoints of earlier turns, defaulting
+                to `False`. With `False` every turn's state stays until the store's expiry, so the state of
+                one sandbox grows with each turn. With `True` each turn deletes the state of turns older
+                than the one it continues from; a retry of an older call ID can then no longer replay its
+                stored output. Each claim then lists the stored checkpoints.
             allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links in workflow output
                 and request frames. Omission allows only the known Foundry consent origins in
                 `DEFAULT_OAUTH_CONSENT_ORIGINS`; a provided sequence replaces them, and an empty sequence
@@ -132,7 +139,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
 
         Raises:
             TypeError: If the workflow is not a request-aware factory, the parser or shutdown hook is
-                invalid, or the heartbeat or shutdown wait type is invalid.
+                invalid, or the heartbeat, shutdown wait or reclaim setting type is invalid.
             ValueError: If the heartbeat interval or shutdown wait is nonpositive, or a consent origin
                 is invalid.
         """
@@ -140,6 +147,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
         if not callable(parse_input):
             raise TypeError("parse_input must be a callable.")
         validate_sse_keep_alive_interval(sse_keep_alive_interval_seconds)
+        self._reclaim_superseded_state = validate_reclaim_superseded_state(reclaim_superseded_state)
         shutdown_kwargs = invocations_shutdown_kwargs(shutdown_grace_period_seconds, on_shutdown)
         allowed_origins = _normalize_allowed_oauth_consent_origins(allowed_oauth_consent_origins)
         super().__init__(
@@ -268,7 +276,7 @@ class InvocationsWorkflowHostServer(InvocationAgentServerHost):
                 stored=True,
                 replay_completed=True,
                 fresh_factory=True,
-                reclaim_superseded=True,
+                reclaim_superseded=self._reclaim_superseded_state,
             )
             if run.has_completed_output:
                 for frame in _workflow_snapshot_frames(run.snapshot):

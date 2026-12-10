@@ -69,6 +69,7 @@ Use first-class host parameters rather than importing an AgentServer SDK options
 | `shutdown_grace_period_seconds: int = 10` | Both Responses hosts | A positive shutdown wait in seconds. The AgentServer SDK also uses it when DELETE waits for response persistence. It is not a request or inference timeout. |
 | `shutdown_grace_period_seconds: int \| None = None` | Both Invocations hosts | A positive shutdown wait in seconds, passed to the AgentServer SDK constructor as `graceful_shutdown_timeout`. It limits the shutdown handlers and the server's drain of open connections. `None` supplies no override and keeps `AGENTSERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS` or the installed AgentServer SDK default (30 seconds with `azure-ai-agentserver-core` 2.3.0). It is not a request or inference timeout. |
 | `on_shutdown=None` | All four hosts | A sync or async callable run during graceful shutdown. See [Request context and shutdown hooks](#request-context-and-shutdown-hooks). |
+| `reclaim_superseded_state: bool = False` | Both workflow hosts | Whether a turn deletes the workflow records and checkpoints of earlier turns. See [Workflow checkpoints](#workflow-checkpoints) for the consequences of each value. |
 | `background_recovery: bool = False` | Both Responses hosts; regular-agent host requires inference-service history and background | Permits the AgentServer SDK to recover eligible stored background responses after a host restart. When false, the host does not resume them after a restart. This is a reliability option, not an access-control or security feature; recovery can replay work and does not guarantee exactly-once side effects. |
 
 `prefix`, `response_store`, and `background_recovery` exist only on the Responses hosts. The AgentServer
@@ -1034,6 +1035,24 @@ applications should use separate state roots or store providers.
 By default, they use the `FoundryCheckpointStore`, backed by Foundry storage when hosted and file-based storage
 locally. Stored checkpoints are scoped under `checkpoints`.
 
+Each turn writes one workflow record and at least two checkpoints. `reclaim_superseded_state` on both workflow
+hosts selects what happens to the state of earlier turns:
+
+| | `False` (default) | `True` |
+| --- | --- | --- |
+| Stored state | Every turn's record and checkpoints stay until the store's expiry (30 days after the last write for the default stores). | The current turn and the turn that it continued from. A turn deletes older records and checkpoints when it claims the workflow. |
+| Storage growth | Grows with each turn. An Invocations sandbox has one lineage, so its state grows for the life of the sandbox. | Bounded. |
+| Retry of an earlier Invocations call ID | Replays the stored output of any earlier turn. | Replays the current turn and the turn before it. An older call ID starts normal turn validation. |
+| Continuation from an earlier response (Responses) | Fails with `invalid_prompt`: the continuation is stale or forked. | Fails with `invalid_prompt`: the previous response has no completed checkpoint. |
+| Recovery of a completed background response (Responses) | Returns the stored output while the record exists. | Fails once two later turns have claimed the workflow. |
+| Cost | None. | Each claim lists the stored checkpoints of the lineage and deletes the superseded ones. The default checkpoint store reads every checkpoint to list them. |
+| `GET /responses/{id}` | Not affected: the response store is separate. | Not affected. |
+| Custom checkpoint store | Owns its retention. | Must support `delete`. |
+
+Reclaim lags one turn on purpose. A request from another process that read the workflow head just before a
+claim still finds the turn that it continues from, so it loses with a conflict and not with a storage error.
+A failed deletion is logged and a later claim tries again; it never changes a committed result.
+
 ### Function approvals
 
 The native agent tracks pending approvals, validates decisions, and consumes them
@@ -1239,12 +1258,11 @@ retrieve that snapshot.
 Local callers also use a request-aware factory, including one-shot non-pausing
 runs. Each request receives a fresh graph; a continuation restores and consumes
 its durable reply from the exact scoped checkpoint.
-After a newer Invocations head is durably committed, the host reclaims completed
-ancestor response records and checkpoints oldest-first, retaining only current,
-pending, active or blocked authority. Cleanup failures are logged and retried by
-a later successful turn without changing the already committed result; default
-store expiry remains a backstop. Custom checkpoint providers own their conditional
-delete and retention behavior.
+The host keeps the records and checkpoints of earlier turns until the store's
+expiry. Set `reclaim_superseded_state=True` to delete them as the workflow
+advances; [Workflow checkpoints](#workflow-checkpoints) lists what each value
+costs. Custom checkpoint providers own their conditional delete and retention
+behavior.
 
 The existing Invocations sandbox-routing and trusted user/call requirements apply,
 including the verified `agent_session_id` query alternative when the platform

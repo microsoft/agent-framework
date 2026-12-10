@@ -523,6 +523,14 @@ Native workflows disable inner service storage and reject private provider conti
 On background recovery, a Responses workflow skips `parse_input` because the stored checkpoint owns the input,
 but still calls the fresh workflow factory with `is_recovery=True`. A Responses agent calls its parser again.
 
+**Workflow state of earlier turns is kept by default.** Both workflow hosts have `reclaim_superseded_state`,
+with the default `False`: every turn's workflow record and checkpoints stay until the store's expiry. Earlier
+versions of the new API always deleted superseded state on `InvocationsWorkflowHostServer` and never on
+`ResponsesWorkflowHostServer`. An Invocations workflow host that depends on that deletion to bound its storage
+must now pass `reclaim_superseded_state=True`. With `True`, a turn keeps the turn that it continued from and
+deletes older ones, so one more turn stays stored than before. The package README lists the
+[consequences of each value](README.md#workflow-checkpoints).
+
 ## 6. Replace AgentServer SDK options bags and loose constructor kwargs
 
 All four hosts have explicit signatures. Unknown top-level kwargs raise `TypeError` before construction.

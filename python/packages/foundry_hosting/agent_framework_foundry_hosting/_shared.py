@@ -162,6 +162,13 @@ def validate_sse_keep_alive_interval(value: int | None) -> None:
             raise ValueError("sse_keep_alive_interval_seconds must be positive when supplied.")
 
 
+def validate_reclaim_superseded_state(value: bool) -> bool:
+    """Validate the workflow hosts' reclaim setting; a truthy non-boolean would delete state by accident."""
+    if not isinstance(value, bool):
+        raise TypeError("reclaim_superseded_state must be a boolean.")
+    return value
+
+
 def invocations_shutdown_kwargs(
     shutdown_grace_period_seconds: int | None,
     on_shutdown: Callable[[], Awaitable[None] | None] | None,
@@ -2686,21 +2693,32 @@ class HostedWorkflowRun:
         self._claimed = False
 
     async def _reclaim_completed_ancestors(self) -> None:
-        """Best-effort reclaim after the new head is durably committed.
+        """Best-effort reclaim of superseded state after this turn's claim is durably saved.
 
-        Cleanup is oldest-first. If a deletion fails, newer records retain the
-        chain needed for a later successful commit to retry cleanup.
+        Reclaim lags one turn: the record and the checkpoint of the turn that this turn continues from
+        stay until the next claim. A request that read the head before this claim then still finds that
+        turn and loses with a conflict, not with a storage error. Cleanup is oldest-first. If a deletion
+        fails, newer records retain the chain needed for a later claim to retry cleanup.
         """
         if not self.reclaim_superseded or self._storage is None:
             return
-        response_id = self.binding.previous_response_id
         records: list[tuple[WorkflowRecord, str]] = []
         visited: set[str] = set()
         try:
-            current_checkpoint_id = self.binding.checkpoint_id
+            retained = {self.binding.checkpoint_id}
+            if self._checkpoint is not None:
+                retained.add(self._checkpoint.checkpoint_id)
+            response_id = self.binding.previous_response_id
+            if response_id is not None:
+                continued, _ = await self.store.get_response(response_id)
+                if continued is None:
+                    response_id = None
+                else:
+                    retained.add(continued.binding.checkpoint_id)
+                    response_id = continued.binding.previous_response_id
             checkpoint_ids = await self._storage.storage.list_checkpoint_ids(workflow_name=self.binding.workflow_name)
             for checkpoint_id in checkpoint_ids:
-                if current_checkpoint_id is None or checkpoint_id != current_checkpoint_id:
+                if checkpoint_id not in retained:
                     await self._storage.storage.delete(checkpoint_id)
             while response_id is not None:
                 if response_id in visited:
@@ -2721,7 +2739,7 @@ class HostedWorkflowRun:
             for record, etag in reversed(records):
                 await self.store.delete_response(record.binding.response_id, expected_etag=etag)
         except Exception:
-            logger.exception("Failed to reclaim superseded native workflow state; a later commit can retry cleanup")
+            logger.exception("Failed to reclaim superseded native workflow state; a later claim can retry cleanup")
 
     async def abort(self) -> None:
         """Block interrupted/failed authority instead of permitting unsafe reply or effect replay."""

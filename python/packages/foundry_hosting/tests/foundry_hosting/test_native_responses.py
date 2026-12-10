@@ -506,6 +506,37 @@ async def test_native_continuation_rejects_cross_scope(different: dict[str, str]
     assert not second["output"]
 
 
+@pytest.mark.parametrize("reclaim", [False, True])
+async def test_reclaim_setting_selects_which_earlier_turns_keep_their_workflow_state(reclaim: bool) -> None:
+    server = _server(reclaim_superseded_state=reclaim)
+    response_ids: list[str] = []
+    for number in range(1, 5):
+        continuation = {"previous_response_id": response_ids[-1]} if response_ids else {}
+        response = await _post(server, json.dumps({"text": f"turn {number}"}), **continuation)
+        assert response["status"] == "completed", response
+        assert response["output"][0]["output"]["count"] == number
+        response_ids.append(response["id"])
+
+    store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", "user", "call", False))
+    kept = [(await store.get_response(response_id))[0] is not None for response_id in response_ids]
+    # Reclaim lags one turn: it keeps the current turn and the turn that it continued from.
+    assert kept == ([False, False, True, True] if reclaim else [True, True, True, True])
+
+    # A continuation from an earlier response is the caller's mistake with either setting.
+    stale = await _post_raw(server, '{"text":"fork"}', previous_response_id=response_ids[0])
+    _assert_failed_in_stream(stale, "no completed workflow checkpoint" if reclaim else "stale or forked")
+    # The response store is separate, so the earlier response itself stays readable.
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://test") as client:
+        stored = await client.get(
+            f"/responses/{response_ids[0]}",
+            params={"agent_session_id": "sandbox"},
+            headers={"x-agent-user-id": "user", "x-agent-foundry-call-id": "call"},
+        )
+    assert stored.status_code == 200 and stored.json()["status"] == "completed"
+    latest = await _post(server, '{"text":"next"}', previous_response_id=response_ids[-1])
+    assert latest["status"] == "completed" and latest["output"][0]["output"]["count"] == 5
+
+
 async def test_graph_change_cannot_choose_a_new_unrelated_checkpoint() -> None:
     provider = InMemoryResponseProvider()
     first = await _post(_server(response_store=provider), '{"text":"one"}')

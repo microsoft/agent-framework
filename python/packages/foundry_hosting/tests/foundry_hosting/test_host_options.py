@@ -15,13 +15,14 @@ from agent_framework import Workflow
 from azure.ai.agentserver.core import AgentConfig
 from azure.ai.agentserver.responses import ResponsesServerOptions
 
-from agent_framework_foundry_hosting import WorkflowTurn
+from agent_framework_foundry_hosting import InvocationsWorkflowHostServer, ResponsesWorkflowHostServer, WorkflowTurn
 from agent_framework_foundry_hosting._shared import resolve_agent
 
 from .host_consistency_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     ACCEPTED_FACTORY_FORMS,
     REJECTED_FACTORIES,
     MinimalAgent,
+    build_host,
     build_minimal_workflow,
     make_factory,
 )
@@ -304,3 +305,24 @@ def test_invalid_invocations_shutdown_settings_fail_before_sdk_construction(
 def test_invocations_shutdown_wait_collides_with_the_same_sdk_keyword(host_constructor: partial[Any]) -> None:
     with pytest.raises(TypeError, match="graceful_shutdown_timeout"):
         host_constructor(shutdown_grace_period_seconds=5, agent_server_kwargs={"graceful_shutdown_timeout": 9})
+
+
+WORKFLOW_HOSTS = [ResponsesWorkflowHostServer, InvocationsWorkflowHostServer]
+
+
+@pytest.mark.parametrize("workflow_host", WORKFLOW_HOSTS)
+@pytest.mark.parametrize("value", [1, "true", None])
+def test_workflow_hosts_reject_a_reclaim_setting_that_is_not_a_boolean(workflow_host: type[Any], value: Any) -> None:
+    with (
+        patch.object(workflow_host.__bases__[0], "__init__") as initialize,
+        pytest.raises(TypeError, match="reclaim_superseded_state must be a boolean"),
+    ):
+        build_host(workflow_host, reclaim_superseded_state=value)
+    initialize.assert_not_called()
+
+
+@pytest.mark.parametrize("workflow_host", WORKFLOW_HOSTS)
+def test_workflow_hosts_keep_superseded_state_by_default(workflow_host: type[Any]) -> None:
+    assert build_host(workflow_host)._reclaim_superseded_state is False  # pyright: ignore[reportPrivateUsage]
+    reclaiming = build_host(workflow_host, reclaim_superseded_state=True)
+    assert reclaiming._reclaim_superseded_state is True  # pyright: ignore[reportPrivateUsage]

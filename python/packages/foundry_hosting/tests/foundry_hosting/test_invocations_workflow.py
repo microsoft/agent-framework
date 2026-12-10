@@ -753,7 +753,8 @@ class TestNativeWorkflowTurns:
         assert events[0]["data"]["turn"] == 2
         assert events[0]["data"]["previous_ticket"] == "T-1"
 
-    async def test_multiple_host_restarts_retain_only_current_response_and_checkpoint(self) -> None:
+    @pytest.mark.parametrize("reclaim", [False, True])
+    async def test_host_restarts_retain_state_according_to_the_reclaim_setting(self, reclaim: bool) -> None:
         calls: list[tuple[Ticket, str | None]] = []
         stores: list[FoundryCheckpointStore] = []
 
@@ -778,19 +779,29 @@ class TestNativeWorkflowTurns:
         provider = RecordingCheckpoints(
             allowed_checkpoint_types=[f"{__name__}:{value.__qualname__}" for value in (Ticket, TicketState)]
         )
+
+        def host() -> InvocationsWorkflowHostServer:
+            return InvocationsWorkflowHostServer(
+                workflow=factory,
+                parse_input=_parse_ticket,
+                checkpoint_store_provider=provider,
+                reclaim_superseded_state=reclaim,
+                agent_server_kwargs={"configure_observability": None},
+            )
+
         for number in range(1, 6):
             response, events = await _invoke(
-                _host(factory, checkpoints=provider),
-                {"ticket_id": f"T-{number}"},
-                session_id="retained",
-                call_id=f"call-{number}",
+                host(), {"ticket_id": f"T-{number}"}, session_id="retained", call_id=f"call-{number}"
             )
             assert response.status_code == 200
             assert events[0]["data"]["turn"] == number
 
         binding_store = FoundryWorkflowBindingStore(FoundryRequestScope("retained", None, None, False))
-        for number in range(1, 5):
-            assert await binding_store.get_response(f"call-{number}") == (None, None)
+        # Reclaim lags one turn: it keeps the current turn and the turn that it continued from.
+        kept = {4, 5} if reclaim else {1, 2, 3, 4, 5}
+        for number in range(1, 6):
+            record, _ = await binding_store.get_response(f"call-{number}")
+            assert (record is not None) is (number in kept)
         current, _ = await binding_store.get_response("call-5")
         head, _ = await binding_store.get_head("invocations", None)
         assert current is not None and current.status == "completed"
@@ -798,19 +809,19 @@ class TestNativeWorkflowTurns:
         raw_bindings = await binding_store._get_store()  # pyright: ignore[reportPrivateUsage]
         async with raw_bindings:
             keys = await raw_bindings.list_keys(call_id=None)
-        assert len(keys.keys) == 2  # Current response record plus the fixed lineage head.
-        # The current turn retains its entry and final checkpoints; prior turns are reclaimed.
-        assert len(await stores[-1].list_checkpoint_ids(workflow_name="tickets")) == 2
+        assert len(keys.keys) == len(kept) + 1  # The kept response records plus the fixed lineage head.
+        # Each turn writes an entry and a final checkpoint. Reclaim keeps the current turn's two and the
+        # final checkpoint of the turn before it.
+        assert len(await stores[-1].list_checkpoint_ids(workflow_name="tickets")) == (3 if reclaim else 10)
 
         before = list(calls)
-        replay, events = await _invoke(
-            _host(factory, checkpoints=provider),
-            {"ticket_id": "T-5"},
-            session_id="retained",
-            call_id="call-5",
-        )
-        assert replay.status_code == 200
-        assert events[0]["data"]["turn"] == 5
+        for number in sorted(kept):
+            # A retry of a kept call ID replays its stored output without running the workflow again.
+            replay, events = await _invoke(
+                host(), {"ticket_id": f"T-{number}"}, session_id="retained", call_id=f"call-{number}"
+            )
+            assert replay.status_code == 200
+            assert events[0]["data"]["turn"] == number
         assert calls == before
 
     @pytest.mark.parametrize("change", ["name", "executor"])

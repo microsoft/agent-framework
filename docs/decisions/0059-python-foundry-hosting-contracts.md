@@ -219,6 +219,14 @@ as explicit alternatives. `agent_managed` permits developer-owned history provid
 service storage; it is not restricted to `HistoryProvider`. Remove the constructor `store=` alias,
 including acceptance of `None`, without changing the wire flag or downstream storage controls.
 
+Keep the workflow records and checkpoints of earlier turns by default on both workflow hosts, and let the
+application opt in to deletion with `reclaim_superseded_state=True`. Kept state costs storage until the store's
+expiry; deleted state ends the replay of an earlier Invocations call ID and the recovery of an earlier
+completed Responses background response. Neither host can know which the application prefers, so the default
+is the one that loses nothing. When reclaim is on, it lags one turn: a turn keeps the turn that it continued
+from. A request from another process that read the workflow head before the claim then still finds that turn
+and loses with a conflict, not with a storage error.
+
 ### Background execution and recovery
 
 Treat outer background execution, inner inference-service background execution, and recovery permission

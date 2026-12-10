@@ -88,6 +88,7 @@ from ._shared import (
     encode_wire_date,
     parse_workflow_turn,
     prepare_workflow_kwargs,
+    validate_reclaim_superseded_state,
     validate_turn_checkpoint_types,
     validate_workflow_source,
     workflow_agents,
@@ -541,6 +542,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
         prefix: str = "",
         response_store: ResponseProviderProtocol | None = None,
         checkpoint_store_provider: ContextScopedStoreProvider[CheckpointStorage] | None = None,
+        reclaim_superseded_state: bool = False,
         allowed_oauth_consent_origins: Sequence[str] | None = None,
         sse_keep_alive_interval_seconds: int | None = None,
         shutdown_grace_period_seconds: int = 10,
@@ -569,6 +571,12 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             response_store: Backend for caller-facing Responses persistence, not the wire-level `store` flag.
             checkpoint_store_provider: Scoped checkpoint storage. Defaults to `CheckpointStoreProvider`.
                 Native workflow history and pending replies are checkpoint-owned, not agent-session-owned.
+            reclaim_superseded_state: Delete the workflow records and checkpoints of earlier turns, defaulting
+                to `False`. With `False` every turn's state stays until the store's expiry, so the state of
+                one conversation or response chain grows with each turn. With `True` each turn deletes the
+                state of turns older than the one it continues from; background recovery of an older
+                response then fails. Each claim then lists the stored checkpoints. `GET /responses/{id}`
+                is not affected: the response store is separate.
             allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links. Omission allows
                 only the known Foundry consent origins in `DEFAULT_OAUTH_CONSENT_ORIGINS`; a provided
                 sequence replaces them, and an empty sequence rejects all origins. Entries are origins
@@ -592,8 +600,8 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 Hosting does not validate their contents or mutate the mapping. SDK errors propagate.
 
         Raises:
-            TypeError: If the workflow is not a request-aware factory, the parser is not callable, or an
-                agent-only setting is supplied.
+            TypeError: If the workflow is not a request-aware factory, the parser is not callable, an
+                agent-only setting is supplied, or the reclaim setting is not a boolean.
             ValueError: If a supported host setting has an invalid value.
         """
         validate_workflow_source(workflow)
@@ -601,6 +609,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             raise TypeError("parse_input must be a callable.")
         if on_shutdown is not None and not callable(on_shutdown):
             raise TypeError("on_shutdown must be a callable.")
+        validate_reclaim_superseded_state(reclaim_superseded_state)
         allowed_origins = _normalize_allowed_oauth_consent_origins(allowed_oauth_consent_origins)
         options = _build_response_server_options(
             sse_keep_alive_interval_seconds=sse_keep_alive_interval_seconds,
@@ -620,6 +629,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
             CheckpointStoreProvider() if checkpoint_store_provider is None else checkpoint_store_provider
         )
         self._background_recovery = background_recovery
+        self._reclaim_superseded_state = reclaim_superseded_state
         self._allowed_oauth_consent_origins = allowed_origins
         self._bind_streaming_route(
             prefix=prefix,
@@ -758,6 +768,7 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                 stored=request.get("store") is not False,
                 recovery=context.is_recovery,
                 fresh_factory=True,
+                reclaim_superseded=self._reclaim_superseded_state,
             )
             if context.is_recovery and run.snapshot is not None:
                 if run.snapshot.get("id") != context.response_id:
