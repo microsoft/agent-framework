@@ -584,6 +584,64 @@ public sealed class EvaluationTests
         Assert.True(results.AllPassed);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AgentEvaluationResults_MetricWithErrorDiagnostic_Fails(bool withNonFailingInterpretation)
+    {
+        // Arrange
+        EvaluationMetric metric = withNonFailingInterpretation
+            ? new NumericMetric("Relevance", 5.0)
+            {
+                Interpretation = new EvaluationMetricInterpretation(EvaluationRating.Exceptional, failed: false),
+            }
+            : new EvaluationMetric("Relevance");
+        metric.AddDiagnostics(EvaluationDiagnostic.Error("Evaluator failed."));
+        var evalResult = new EvaluationResult(metric);
+
+        // Act
+        var results = new AgentEvaluationResults("test", [evalResult]);
+
+        // Assert
+        Assert.Equal(1, results.Total);
+        Assert.Equal(0, results.Passed);
+        Assert.Equal(1, results.Failed);
+        Assert.False(results.AllPassed);
+        var exception = Assert.Throws<InvalidOperationException>(() => results.AssertAllPassed());
+        Assert.Contains("0 passed", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("1 failed", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AgentEvaluationResults_MetricWithNonErrorDiagnostics_Passes()
+    {
+        // Arrange
+        var scoredMetric = new NumericMetric("Relevance", 5.0)
+        {
+            Interpretation = new EvaluationMetricInterpretation(EvaluationRating.Exceptional, failed: false),
+        };
+        scoredMetric.AddDiagnostics(
+            EvaluationDiagnostic.Informational("Model's evaluation chain of thought."),
+            EvaluationDiagnostic.Warning("Non-fatal evaluation warning."));
+
+        var informationalMetric = new NumericMetric("LatencyMs", 120.0);
+        informationalMetric.AddDiagnostics(
+            EvaluationDiagnostic.Informational("Timing note."),
+            EvaluationDiagnostic.Warning("Timing jitter."));
+
+        var evalResult = new EvaluationResult(scoredMetric, informationalMetric);
+
+        // Act
+        var results = new AgentEvaluationResults("test", [evalResult]);
+
+        // Assert
+        Assert.Equal(1, results.Total);
+        Assert.Equal(1, results.Passed);
+        Assert.Equal(0, results.Failed);
+        Assert.True(results.AllPassed);
+        results.AssertAllPassed();
+    }
+
     [Fact]
     public void AgentEvaluationResults_SubResults_AllPassedChecksChildren()
     {
@@ -2153,6 +2211,79 @@ public sealed class EvaluationTests
         Assert.Equal(2, stub.Calls.Count);
         Assert.Equal(2, results.Items.Count);
         Assert.Equal(2, results.Total);
+    }
+
+    [Fact]
+    public async Task EvaluateAsync_CompositeEvaluatorWithThrowingEvaluator_CountsItemAsFailedAsync()
+    {
+        // Arrange
+        var agent = new TestAIAgent
+        {
+            RunAsyncFunc = (_, _, _, _) => Task.FromResult(new AgentResponse(new ChatMessage(ChatRole.Assistant, "Paris."))),
+        };
+        using var chatClient = new StubChatClient();
+        var evaluator = new CompositeEvaluator(new ThrowingEvaluator("Relevance"));
+
+        // Act
+        var results = await agent.EvaluateAsync(
+            ["What is the capital of France?"],
+            evaluator,
+            new ChatConfiguration(chatClient));
+
+        // Assert
+        Assert.Equal(1, results.Total);
+        Assert.Equal(0, results.Passed);
+        Assert.Equal(1, results.Failed);
+        Assert.False(results.AllPassed);
+        var metric = Assert.Single(results.Items[0].Metrics.Values);
+        Assert.Equal("Relevance", metric.Name);
+        Assert.Null(metric.Interpretation);
+        Assert.True(metric.ContainsDiagnostics(static d => d.Severity == EvaluationDiagnosticSeverity.Error));
+        Assert.Throws<InvalidOperationException>(() => results.AssertAllPassed());
+    }
+
+    [Fact]
+    public async Task EvaluateAsync_CompositeEvaluatorWithMixedPassingAndThrowingEvaluators_CountsItemAsFailedAsync()
+    {
+        // Arrange
+        var agent = new TestAIAgent
+        {
+            RunAsyncFunc = (_, _, _, _) => Task.FromResult(new AgentResponse(new ChatMessage(ChatRole.Assistant, "Paris."))),
+        };
+        using var chatClient = new StubChatClient();
+        var evaluator = new CompositeEvaluator(new StubEvaluator(), new ThrowingEvaluator("Relevance"));
+
+        // Act
+        var results = await agent.EvaluateAsync(
+            ["What is the capital of France?"],
+            evaluator,
+            new ChatConfiguration(chatClient));
+
+        // Assert
+        Assert.Equal(1, results.Total);
+        Assert.Equal(0, results.Passed);
+        Assert.Equal(1, results.Failed);
+        Assert.False(results.AllPassed);
+        Assert.Equal(2, results.Items[0].Metrics.Count);
+        Assert.True(results.Items[0].Metrics.ContainsKey("stub_check"));
+        Assert.True(results.Items[0].Metrics["Relevance"].ContainsDiagnostics(static d => d.Severity == EvaluationDiagnosticSeverity.Error));
+        Assert.Throws<InvalidOperationException>(() => results.AssertAllPassed());
+    }
+
+    /// <summary>Stub IEvaluator that always throws to exercise CompositeEvaluator error diagnostics.</summary>
+    private sealed class ThrowingEvaluator(string metricName) : IEvaluator
+    {
+        public IReadOnlyCollection<string> EvaluationMetricNames { get; } = [metricName];
+
+        public ValueTask<EvaluationResult> EvaluateAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatResponse modelResponse,
+            ChatConfiguration? chatConfiguration = null,
+            IEnumerable<EvaluationContext>? additionalContext = null,
+            CancellationToken cancellationToken = default)
+        {
+            throw new InvalidOperationException("HTTP 400 (invalid_request_error: unsupported_value): temperature");
+        }
     }
 
     /// <summary>Stub IEvaluator that records calls and returns a fixed BooleanMetric.</summary>

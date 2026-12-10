@@ -25,6 +25,7 @@ See `./.github/skills/project-structure/SKILL.md` for an overview of the project
 
 ## Pull Requests
 
+Use a Conventional Commits PR title such as `fix(dotnet:workflows-declarative): handle empty input`; see `../CONTRIBUTING.md#pull-request-titles`.
 See `./.github/skills/pull-requests/SKILL.md` for guidance on writing PR descriptions and handling/resolving PR review comments.
 
 ### Core types

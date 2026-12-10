@@ -24,7 +24,7 @@ namespace Microsoft.Agents.AI.Hosting;
 /// </para>
 /// <para>
 /// Configure these options per session store with the <c>configureIsolation</c> callback of
-/// <see cref="AgentHostBuilderExtensions.WithSessionStore(IAgentHostBuilder, Func{IServiceProvider, string, AgentSessionStore}, ServiceLifetime, Action{AgentSessionIsolationOptions})"/>
+/// <see cref="AgentHostBuilderExtensions.WithSessionStore(IAgentHostBuilder, Func{IServiceProvider, string, AgentSessionStore}, Action{AgentSessionIsolationOptions}, ServiceLifetime)"/>
 /// or the related <c>With...SessionStore</c> methods. They apply only to the agent sessions of that store. They do not
 /// apply to Foundry hosting, or to the response, conversation, and task storage of the hosting protocols.
 /// </para>

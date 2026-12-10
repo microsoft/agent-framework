@@ -87,8 +87,8 @@ public sealed class ResponseSessionRegressionTests
         builder.AddAIAgent(AgentName, (_, _) => agent)
             .WithSessionStore(
                 (_, _) => new InMemoryAgentSessionStore(),
-                ServiceLifetime.Scoped,
-                configureIsolation: o => o.DisableIsolationKeyProvider = true);
+                configureIsolation: o => o.DisableIsolationKeyProvider = true,
+                lifetime: ServiceLifetime.Scoped);
         builder.AddOpenAIResponses();
 
         await using WebApplication app = builder.Build();
@@ -172,8 +172,8 @@ public sealed class ResponseSessionRegressionTests
         builder.AddAIAgent(AgentName, (_, _) => agent)
             .WithSessionStore(
                 (_, _) => storeTracker.CreateStore(),
-                ServiceLifetime.Scoped,
-                configureIsolation: o => o.DisableIsolationKeyProvider = true);
+                configureIsolation: o => o.DisableIsolationKeyProvider = true,
+                lifetime: ServiceLifetime.Scoped);
         builder.AddOpenAIResponses();
 
         await using WebApplication app = builder.Build();

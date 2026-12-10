@@ -104,6 +104,54 @@ in the pull request's **Related Issue** section.
 Note that your pull request may receive automated review comments from a bot; addressing or
 at least replying to those comments will help fast track the eventual human review.
 
+### Pull Request Titles
+
+Pull request titles follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/).
+Pull requests are squash-merged, so the title becomes the commit message on `main`. Release
+notes and future release tooling read it from there.
+
+```text
+<type>(<language>:<target>)[!]: <description>
+```
+
+- **type**: one of `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`,
+  or `revert`.
+- **language**: `python` or `dotnet`.
+- **target**: the package, optionally followed by a feature with dashes. Use the package
+  name without the common prefix: `core` for `agent-framework-core`, `abstractions` for
+  `Microsoft.Agents.AI.Abstractions`, and `ai` for `Microsoft.Agents.AI`. For example,
+  `python:core-mcp`, `python:declarative-workflows`, or `dotnet:workflows-declarative`.
+  Use `samples`, `tests`, `tooling`, or `docs` for changes outside a package.
+- **`!`**: marks a breaking change, see [Breaking Changes](#breaking-changes).
+- **description**: a short, imperative summary in lowercase, without a trailing period.
+
+Examples:
+
+```text
+feat(python:core-mcp): add tool filtering
+fix(dotnet:workflows-declarative): handle empty input
+feat(python:core)!: remove deprecated chat options
+docs(python:samples): fix broken links
+ci: update pinned actions
+```
+
+Prefer one language per pull request. If a change must touch both, list both sides with
+commas: `feat(python,dotnet:core,abstractions): add agent metadata`. Several targets in one
+language use the same form: `fix(python:core,openai): ...`. Leave out the scope only for
+changes outside `python/` and `dotnet/`, such as `ci: ...` or `docs: ...`. A repository-wide
+change that also edits files under `python/` or `dotnet/` names those languages, for example
+`ci(python,dotnet:docs,tooling): ...`.
+
+The **Conventional PR title** check validates the title against the changed files. A
+workflow adds the language label, a `type: <type>` label, and the `breaking change` label
+from the title. It never edits the title.
+
+For a breaking revert, use a title such as `revert(python:core)!: remove added API`.
+GitHub's generated `Revert "..."` title does not mark the revert itself as breaking.
+
+Issue titles are plain descriptions without prefixes. The issue template sets the issue
+type and language label.
+
 ### DOs and DON'Ts
 
 DO's:
@@ -142,7 +190,11 @@ DON'Ts:
 Contributions must maintain API signature and behavioral compatibility. Contributions
 that include breaking changes require explicit maintainer approval and documentation.
 Please file an issue and agree on the direction before implementing a breaking change.
-A breaking-change label or title declares intent; it does not grant design approval.
+Mark a breaking change with `!` before the colon in the pull request title, for example
+`feat(python:core)!: remove deprecated chat options`. A workflow then adds the `breaking change`
+label. Use `!` for every breaking change, including in alpha, beta, and release-candidate
+packages: release tooling decides the version bump from the package stage, not from `!`.
+The `!` declares intent; it does not grant design approval.
 
 #### Python Public API Compatibility
 
@@ -167,9 +219,9 @@ trusted base commit. Instance-attribute initializer values are excluded because 
 constructor control flow and can report implementation-only assignment changes; other
 Griffe-detected attribute value changes remain checked.
 
-If a breaking change is intentional, add the `breaking change` label to the pull request
-or add `[BREAKING]` to its title. Existing title/label automation keeps those signals
-synchronized. The label declares that the detected break is intentional; normal repository
+If a breaking change is intentional, add `!` to the pull request title (see
+[Pull Request Titles](#pull-request-titles)); a workflow adds the `breaking change` label.
+The label declares that the detected break is intentional; normal repository
 review and merge policies determine whether the change is approved. The compatibility
 workflow still reports acknowledged changes but succeeds. Without the label, the comparison
 step fails; the job is configured as non-blocking so it cannot prevent a merge while the
@@ -244,6 +296,7 @@ We use and recommend the following workflow:
 5. Add new tests corresponding to your change, if applicable.
 6. Run the relevant scripts in [the section below](#development-setup) to ensure that your build is clean and all tests are passing.
 7. Create a PR against the repository's **main** branch.
+   - Give it a [Conventional Commits title](#pull-request-titles).
    - Link the agreed issue with a closing keyword, or explain why the change is a
      trivial exception.
    - Complete the AI assistance disclosure in the pull request template.
