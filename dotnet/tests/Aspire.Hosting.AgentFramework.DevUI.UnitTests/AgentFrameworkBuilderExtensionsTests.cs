@@ -2,6 +2,7 @@
 
 using System;
 using System.Linq;
+using System.Reflection;
 using Aspire.Hosting.ApplicationModel;
 using Moq;
 
@@ -537,6 +538,70 @@ public class AgentFrameworkBuilderExtensionsTests
         var annotation2 = devui2.Resource.Annotations.OfType<AgentServiceAnnotation>().Single();
         Assert.Equal("prefix1", annotation1.EntityIdPrefix);
         Assert.Equal("prefix2", annotation2.EntityIdPrefix);
+    }
+
+    #endregion
+
+    #region ATS Export Tests
+
+    /// <summary>
+    /// Verifies that AddDevUI is exported for Aspire Type System (ATS) usage using the convention-derived ID.
+    /// </summary>
+    [Fact]
+    public void AddDevUI_HasAspireExportAttribute()
+    {
+        // Arrange
+        var method = typeof(AgentFrameworkBuilderExtensions)
+            .GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Single(m => string.Equals(m.Name, nameof(AgentFrameworkBuilderExtensions.AddDevUI), StringComparison.Ordinal));
+
+        // Act
+        var exportAttribute = method.GetCustomAttribute<AspireExportAttribute>();
+
+        // Assert
+        Assert.NotNull(exportAttribute);
+        Assert.Null(exportAttribute.Id);
+    }
+
+    /// <summary>
+    /// Verifies that AddDevUI marks the name parameter as a resource name for ATS tooling.
+    /// </summary>
+    [Fact]
+    public void AddDevUI_NameParameter_HasResourceNameAttribute()
+    {
+        // Arrange
+        var method = typeof(AgentFrameworkBuilderExtensions)
+            .GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Single(m => string.Equals(m.Name, nameof(AgentFrameworkBuilderExtensions.AddDevUI), StringComparison.Ordinal));
+        var nameParameter = method.GetParameters()
+            .Single(p => string.Equals(p.Name, "name", StringComparison.Ordinal));
+
+        // Act
+        var resourceNameAttribute = nameParameter.GetCustomAttribute<ResourceNameAttribute>();
+
+        // Assert
+        Assert.NotNull(resourceNameAttribute);
+    }
+
+    /// <summary>
+    /// Verifies that WithAgentService is exported for Aspire Type System (ATS) usage using the convention-derived ID.
+    /// </summary>
+    [Fact]
+    public void WithAgentService_HasAspireExportAttribute()
+    {
+        // Arrange
+        var method = typeof(AgentFrameworkBuilderExtensions)
+            .GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Single(m => string.Equals(m.Name, nameof(AgentFrameworkBuilderExtensions.WithAgentService), StringComparison.Ordinal)
+                && m.IsGenericMethodDefinition
+                && m.GetGenericArguments().Length == 1);
+
+        // Act
+        var exportAttribute = method.GetCustomAttribute<AspireExportAttribute>();
+
+        // Assert
+        Assert.NotNull(exportAttribute);
+        Assert.Null(exportAttribute.Id);
     }
 
     #endregion
