@@ -4921,7 +4921,14 @@ class MCPSkill(Skill):
             result = await self._connection_provider().read_resource(uri)
         except Exception as ex:
             if _is_mcp_resource_not_found(ex):
-                logger.debug("MCP resource '%s' not available: %s", uri, ex)
+                _log_mcp_exception(
+                    logging.DEBUG,
+                    ex,
+                    "MCP resource '%s' not available: %s",
+                    uri,
+                    ex,
+                    redacted_message="MCP skill resource not available",
+                )
                 return None
             raise
 
@@ -5285,7 +5292,6 @@ class _ArchiveEntryLoader:
 
     def __init__(
         self,
-        connection_provider: Callable[[], _MCPConnection],
         *,
         resource_extensions: tuple[str, ...] | None,
         resource_search_depth: int,
@@ -5294,7 +5300,6 @@ class _ArchiveEntryLoader:
         max_uncompressed_size_bytes: int,
         result_adapter_factory: _SkillResultAdapterFactory | None,
     ) -> None:
-        self._connection_provider = connection_provider
         self._result_adapter_factory = result_adapter_factory
         self._resource_extensions: tuple[str, ...] = (
             resource_extensions if resource_extensions is not None else DEFAULT_RESOURCE_EXTENSIONS
@@ -5304,13 +5309,22 @@ class _ArchiveEntryLoader:
         self._max_size_bytes = max_size_bytes
         self._max_uncompressed_size_bytes = max_uncompressed_size_bytes
 
-    async def load(self, entries: list[_McpSkillIndexEntry], context: SkillsSourceContext) -> list[Skill]:
+    async def load(
+        self,
+        entries: list[_McpSkillIndexEntry],
+        context: SkillsSourceContext,
+        *,
+        connection: _MCPConnection,
+    ) -> list[Skill]:
         """Download and unpack every valid archive entry into an in-memory skill.
 
         Args:
             entries: The ``archive`` index entries. May be empty.
             context: Accepted for symmetry with the skill-md path; unused, since archive
                 discovery does not depend on the invoking agent or session.
+
+        Keyword Args:
+            connection: The connection selected for this discovery pass.
 
         Returns:
             A list of discovered :class:`FileSkill` instances (in-memory backed).
@@ -5326,7 +5340,7 @@ class _ArchiveEntryLoader:
                 logger.debug("Skipping entry '%s': missing required 'url' field", entry.name)
                 continue
 
-            downloaded = await self._download(entry)
+            downloaded = await self._download(entry, connection)
             if downloaded is None:
                 continue
 
@@ -5348,7 +5362,9 @@ class _ArchiveEntryLoader:
 
         return skills
 
-    async def _download(self, entry: _McpSkillIndexEntry) -> tuple[bytes, str | None, ReadResourceResult] | None:
+    async def _download(
+        self, entry: _McpSkillIndexEntry, connection: _MCPConnection
+    ) -> tuple[bytes, str | None, ReadResourceResult] | None:
         """Download and decode the binary content of a skill's archive resource.
 
         Only "resource not found" MCP errors are swallowed (the skill is skipped);
@@ -5367,7 +5383,7 @@ class _ArchiveEntryLoader:
                 while reading the archive resource is re-raised.
         """
         try:
-            result = await self._connection_provider().read_resource(cast(str, entry.url))
+            result = await connection.read_resource(cast(str, entry.url))
         except Exception as ex:
             if _is_mcp_resource_not_found(ex):
                 logger.debug("Archive resource '%s' for skill '%s' not available: %s", entry.url, entry.name, ex)
@@ -5717,7 +5733,6 @@ class MCPSkillsSource(SkillsSource):
         self._connection_provider = _resolve_mcp_connection_provider(client, session_provider)
         self._result_adapter_factory = _result_adapter_factory
         self._archive_loader = _ArchiveEntryLoader(
-            self._connection_provider,
             resource_extensions=archive_resource_extensions,
             resource_search_depth=archive_resource_search_depth,
             max_file_count=archive_max_file_count,
@@ -5750,7 +5765,8 @@ class MCPSkillsSource(SkillsSource):
             return await self._get_listed_skills(skills_client, connection.client)
 
         # Deprecated compatibility fallback; remove with ClientSession support in vNext.
-        index = await self._try_read_index()
+        # Reuse the connection that was checked for Skills so discovery stays on one server.
+        index = await self._try_read_index(connection)
 
         skill_md_entries: list[_McpSkillIndexEntry] = []
         archive_entries: list[_McpSkillIndexEntry] = []
@@ -5782,7 +5798,7 @@ class MCPSkillsSource(SkillsSource):
 
         # Always invoke the archive loader (even with no archive entries) so the
         # dispatch mirrors the skill-md path; it simply returns an empty list.
-        skills.extend(await self._archive_loader.load(archive_entries, context))
+        skills.extend(await self._archive_loader.load(archive_entries, context, connection=connection))
 
         logger.info("Successfully loaded %d skills from MCP server", len(skills))
         return skills
@@ -5840,15 +5856,18 @@ class MCPSkillsSource(SkillsSource):
         logger.info("Successfully listed %d skills from MCP server", len(skills))
         return skills
 
-    async def _try_read_index(self) -> _McpSkillIndex | None:
+    async def _try_read_index(self, connection: _MCPConnection) -> _McpSkillIndex | None:
         """Attempt to read and parse the deprecated ``skill://index.json`` from the MCP server.
+
+        Args:
+            connection: The connection selected for this discovery pass.
 
         Returns:
             A parsed :class:`_McpSkillIndex`, or ``None`` if the index is
             absent, empty, or malformed.
         """
         try:
-            result = await self._connection_provider().read_resource(self._INDEX_URI)
+            result = await connection.read_resource(self._INDEX_URI)
         except Exception as ex:
             if _is_mcp_resource_not_found(ex):
                 logger.debug("No skill://index.json resource available on MCP server: %s", ex)
