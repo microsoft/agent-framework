@@ -816,7 +816,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
     @override
     async def load_tools(self) -> None:
         async with self._exclusive_header_access():
-            if not self._is_lifecycle_owner_task() and self.is_connected:
+            if not self._is_lifecycle_owner_task():
                 await self._ensure_session_identity(
                     self._effective_headers(self._connection_kwargs or {}), self._connection_kwargs or {}
                 )
@@ -825,7 +825,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
     @override
     async def load_prompts(self) -> None:
         async with self._exclusive_header_access():
-            if not self._is_lifecycle_owner_task() and self.is_connected:
+            if not self._is_lifecycle_owner_task():
                 await self._ensure_session_identity(
                     self._effective_headers(self._connection_kwargs or {}), self._connection_kwargs or {}
                 )

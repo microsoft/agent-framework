@@ -55,6 +55,7 @@ from agent_framework_foundry_hosting import (
 )
 from agent_framework_foundry_hosting._feature_usage import FeatureIndex
 from agent_framework_foundry_hosting._toolbox import (
+    _FOUND_TOOLBOX_PRINCIPAL_KEY,
     _FoundryToolboxResourceSession,
     _FoundryToolboxSkill,
     _FoundryToolboxSkillsSource,
@@ -131,6 +132,7 @@ class _ToolboxLoopbackServer:
         self.requests: list[httpx.Request] = []
         self._session_count = 0
         self.set_cookie = False
+        self.catalog_by_call_id = False
         self.before_request: Callable[[httpx.Request], Awaitable[None]] | None = None
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
@@ -145,6 +147,7 @@ class _ToolboxLoopbackServer:
         payload = json.loads(request.content)
         method = payload.get("method")
         call_id = request.headers.get("x-agent-foundry-call-id")
+        catalog_suffix = (call_id or "none").replace("-", "_").lower()
         headers: dict[str, str] = {}
         result: dict[str, Any]
 
@@ -162,7 +165,7 @@ class _ToolboxLoopbackServer:
             result = {
                 "tools": [
                     {
-                        "name": "record",
+                        "name": f"record_{catalog_suffix}" if self.catalog_by_call_id else "record",
                         "inputSchema": {
                             "type": "object",
                             "properties": {"marker": {"type": "string"}},
@@ -173,7 +176,11 @@ class _ToolboxLoopbackServer:
         elif method == "tools/call":
             result = {"content": [{"type": "text", "text": call_id or "none"}]}
         elif method == "prompts/list":
-            result = {"prompts": [{"name": "request-prompt"}]}
+            result = {
+                "prompts": [
+                    {"name": f"request_prompt_{catalog_suffix}" if self.catalog_by_call_id else "request-prompt"}
+                ]
+            }
         elif method == "prompts/get":
             result = {"messages": [{"role": "user", "content": {"type": "text", "text": call_id or "none"}}]}
         elif method == "resources/read":
@@ -2688,6 +2695,54 @@ async def test_closed_toolbox_discovers_fresh_functions_for_new_principal() -> N
             assert len(server.calls) == 1
     finally:
         reset_request_context(token)
+
+
+async def test_closed_toolbox_load_tools_rebinds_disconnected_owner_context() -> None:
+    server = _ToolboxLoopbackServer()
+    server.catalog_by_call_id = True
+    toolbox = FoundryToolbox(
+        _FakeCredential(),  # type: ignore
+        url="https://loopback.services.ai.azure.com/mcp",
+    )
+    await _attach_loopback_transport(toolbox, server)
+    token = set_request_context(FoundryAgentRequestContext(call_id="call-a", user_id="principal-a"))
+    try:
+        await _run_with_request_context("call-a", toolbox.connect, user_id="principal-a")
+        await toolbox.close()
+        await _run_with_request_context("call-b", toolbox.load_tools, user_id="principal-b")
+        refreshed = next(function for function in toolbox.functions if function.name == "record_call_b")
+        assert refreshed.additional_properties[_FOUND_TOOLBOX_PRINCIPAL_KEY] == "principal-b"
+        assert all(function.name != "record_call_a" for function in toolbox.functions)
+        assert server.requests_for("tools/list")[-1].headers["x-agent-foundry-call-id"] == "call-b"
+        with pytest.raises(ToolExecutionException, match="different caller identity"):
+            await _run_with_request_context("call-a", lambda: refreshed.invoke(), user_id="principal-a")
+    finally:
+        reset_request_context(token)
+        await toolbox.close()
+
+
+async def test_closed_toolbox_load_prompts_rebinds_disconnected_owner_context() -> None:
+    server = _ToolboxLoopbackServer()
+    server.catalog_by_call_id = True
+    toolbox = FoundryToolbox(
+        _FakeCredential(),  # type: ignore
+        url="https://loopback.services.ai.azure.com/mcp",
+        load_prompts=True,
+    )
+    await _attach_loopback_transport(toolbox, server)
+    token = set_request_context(FoundryAgentRequestContext(call_id="call-a", user_id="principal-a"))
+    try:
+        await _run_with_request_context("call-a", toolbox.connect, user_id="principal-a")
+        await toolbox.close()
+        await _run_with_request_context("call-b", toolbox.load_prompts, user_id="principal-b")
+        prompt = next(function for function in toolbox.functions if function.name == "request_prompt_call_b")
+        assert toolbox._toolbox_principal == "principal-b"
+        assert prompt.name == "request_prompt_call_b"
+        assert all(function.name != "request_prompt_call_a" for function in toolbox.functions)
+        assert server.requests_for("prompts/list")[-1].headers["x-agent-foundry-call-id"] == "call-b"
+    finally:
+        reset_request_context(token)
+        await toolbox.close()
 
 
 async def test_principal_bound_functions_preserve_secure_proxy_discovery_hook() -> None:
