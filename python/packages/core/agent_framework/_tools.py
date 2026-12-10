@@ -140,6 +140,11 @@ _APPROVED_ARGUMENTS_CONTEXT_KEY: Final[str] = "_approved_function_arguments"
 _SECURITY_ARGUMENTS_SNAPSHOT_CONTEXT_KEY: Final[str] = "_security_function_arguments"
 _PREPARED_ARGUMENTS_CONTEXT_KEY: Final[str] = "_prepared_function_arguments"
 _AUTO_ARGUMENT_PREPARATION_CONTEXT_KEY: Final[str] = "_auto_prepare_function_arguments"
+_CLASSIFIED_WITHOUT_APPROVAL_CONTEXT_KEY: Final[str] = "_classified_without_approval"
+_CLASSIFIED_WITHOUT_APPROVAL_CONTEXT: Final[contextvars.ContextVar[bool | None]] = contextvars.ContextVar(
+    "agent_framework_core_classified_without_approval",
+    default=None,
+)
 _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT: Final[
     contextvars.ContextVar[tuple[Any, Callable[[Any], None], asyncio.Task[Any] | None] | None]
 ] = contextvars.ContextVar("agent_framework_core_security_argument_materialization_context", default=None)
@@ -2419,6 +2424,7 @@ async def _auto_invoke_function(
     function_call_content: Content,
     custom_args: dict[str, Any] | None = None,
     *,
+    classified_without_approval: bool = False,
     config: FunctionInvocationConfiguration,
     tool_map: dict[str, FunctionTool],
     invocation_session: AgentSession | None = None,
@@ -2431,6 +2437,7 @@ async def _auto_invoke_function(
     Args:
         function_call_content: The function call content from the model.
         custom_args: Additional custom arguments to merge with parsed arguments.
+        classified_without_approval: Whether this invocation was classified in the no-approval path.
 
     Keyword Args:
         config: The function invocation configuration.
@@ -2504,6 +2511,7 @@ async def _auto_invoke_function(
             "conversation_id",
             _PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY,
             _PARENT_SERVICE_SESSION_STATE_KEYS_CONTEXT_KEY,
+            _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT_KEY,
         }
     }
     raw_parent_approval_source_ids = (custom_args or {}).get(_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY)
@@ -2522,6 +2530,7 @@ async def _auto_invoke_function(
     if invocation_session is not None:
         runtime_kwargs["session"] = invocation_session
     args = dict(parsed_args)
+    effective_classified_without_approval = classified_without_approval and approval_response is None
 
     from ._middleware import FunctionInvocationContext, MiddlewareFailure
 
@@ -2539,13 +2548,22 @@ async def _auto_invoke_function(
                     tools=live_tools,
                 )
                 direct_context.metadata[_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY] = parent_approval_source_ids
+                direct_context.metadata[_CLASSIFIED_WITHOUT_APPROVAL_CONTEXT_KEY] = (
+                    effective_classified_without_approval
+                )
+                if approval_response is not None:
+                    direct_context.metadata["approval_response"] = approval_response
                 if host_payload_budget is not None:
                     direct_context.metadata[_FUNCTION_RESULT_PAYLOAD_BUDGET_CONTEXT_KEY] = host_payload_budget
-            function_result = await tool.invoke(
-                arguments=args,
-                context=direct_context,
-                tool_call_id=function_call_content.call_id,
-            )
+            classified_token = _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.set(effective_classified_without_approval)
+            try:
+                function_result = await tool.invoke(
+                    arguments=args,
+                    context=direct_context,
+                    tool_call_id=function_call_content.call_id,
+                )
+            finally:
+                _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.reset(classified_token)
             return _finalize_function_result(
                 call_id=function_call_content.call_id,  # type: ignore[arg-type]
                 id=function_call_content.id,
@@ -2580,6 +2598,7 @@ async def _auto_invoke_function(
         tools=live_tools,
     )
     middleware_context.metadata[_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY] = parent_approval_source_ids
+    middleware_context.metadata[_CLASSIFIED_WITHOUT_APPROVAL_CONTEXT_KEY] = effective_classified_without_approval
     if host_payload_budget is not None:
         middleware_context.metadata[_FUNCTION_RESULT_PAYLOAD_BUDGET_CONTEXT_KEY] = host_payload_budget
     middleware_context.metadata[_AUTO_ARGUMENT_PREPARATION_CONTEXT_KEY] = True
@@ -2612,11 +2631,15 @@ async def _auto_invoke_function(
     async def final_function_handler(context_obj: Any) -> Any:
         nonlocal final_handler_started
         final_handler_started = True
-        return await tool.invoke(
-            arguments=context_obj.arguments,
-            context=context_obj,
-            tool_call_id=call_id,
-        )
+        classified_token = _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.set(effective_classified_without_approval)
+        try:
+            return await tool.invoke(
+                arguments=context_obj.arguments,
+                context=context_obj,
+                tool_call_id=call_id,
+            )
+        finally:
+            _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.reset(classified_token)
 
     def ensure_short_circuit_arguments_are_authorized() -> None:
         current_arguments = tool._arguments_as_mapping(  # pyright: ignore[reportPrivateUsage]
@@ -2741,6 +2764,7 @@ async def _execute_single_function_call(
     middleware_pipeline: FunctionMiddlewarePipeline | None,
     live_tools: list[ToolTypes] | None,
     host_payload_budget: _FunctionResultPayloadBudget | None,
+    classified_without_approval: bool,
 ) -> tuple[list[Content], bool]:
     from ._middleware import MiddlewareTermination
     from ._sessions import _suspend_run_persistence_gate  # pyright: ignore[reportPrivateUsage]
@@ -2763,6 +2787,7 @@ async def _execute_single_function_call(
             result = await _auto_invoke_function(
                 function_call_content=function_call,
                 custom_args=custom_args,
+                classified_without_approval=classified_without_approval,
                 tool_map=tool_map,
                 invocation_session=invocation_session,
                 middleware_pipeline=middleware_pipeline,
@@ -2921,6 +2946,11 @@ async def _try_execute_function_call_groups(
     # Each locally executable call gets its own task so context changes made by
     # one tool cannot leak into another.
     def create_execution_task(function_call: Content) -> asyncio.Task[tuple[list[Content], bool]]:
+        call_requires_approval = function_call.type == "function_approval_response" or (
+            _is_actionable_function_call(function_call)
+            and function_call.name is not None
+            and function_call.name in approval_tool_names
+        )
         return contextvars.copy_context().run(
             asyncio.create_task,
             _execute_single_function_call(
@@ -2932,6 +2962,7 @@ async def _try_execute_function_call_groups(
                 middleware_pipeline=middleware_pipeline,
                 live_tools=live_tools,
                 host_payload_budget=host_payload_budget,
+                classified_without_approval=not call_requires_approval,
             ),
         )
 

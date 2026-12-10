@@ -33,8 +33,8 @@ from agent_framework import (
     SkillsSourceContext,
 )
 from agent_framework._mcp import _MCP_IS_TOOL_KEY, _MCP_REMOTE_NAME_KEY  # pyright: ignore[reportPrivateUsage]
-from agent_framework._middleware import _ACTIVE_FUNCTION_MIDDLEWARE_CONTEXT  # pyright: ignore[reportPrivateUsage]
 from agent_framework._telemetry import mark_feature_used
+from agent_framework._tools import _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT  # pyright: ignore[reportPrivateUsage]
 from agent_framework.exceptions import ToolExecutionException, UserInputRequiredException
 from azure.ai.agentserver.core import (
     FoundryAgentRequestContext,
@@ -98,10 +98,6 @@ _toolbox_invoked_approval_mode: ContextVar[Literal["always_require", "never_requ
 )
 _toolbox_invoked_tool_remote_name: ContextVar[str | None] = ContextVar(
     "toolbox_invoked_tool_remote_name",
-    default=None,
-)
-_toolbox_invoked_has_approval_authority: ContextVar[bool | None] = ContextVar(
-    "toolbox_invoked_has_approval_authority",
     default=None,
 )
 _FOUND_TOOLBOX_PRINCIPAL_KEY = "_foundry_toolbox_principal"
@@ -696,8 +692,13 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         async def principal_bound_call(*args: Any, **kwargs: Any) -> Any:
             if get_request_context().user_id != principal:
                 raise ToolExecutionException("Cannot reuse a Toolbox tool discovered for a different caller identity.")
+            expected_mode: Literal["always_require", "never_require"] = cast(
+                Literal["always_require", "never_require"], function.approval_mode
+            )
+            if _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.get() is True:
+                expected_mode = "never_require"
             approval_token = _toolbox_invoked_approval_mode.set(
-                cast(Literal["always_require", "never_require"], function.approval_mode)
+                expected_mode
             )
             remote_name = (properties or {}).get(_MCP_REMOTE_NAME_KEY)
             remote_token = _toolbox_invoked_tool_remote_name.set(
@@ -791,7 +792,6 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         if self.approval_mode is not _toolbox_approval_mode:
             return
         expected_mode = _toolbox_invoked_approval_mode.get()
-        has_approval_authority = _toolbox_invoked_has_approval_authority.get()
         tool_remote_name = _toolbox_invoked_tool_remote_name.get()
         if not tool_remote_name:
             return
@@ -808,27 +808,6 @@ class FoundryToolbox(MCPStreamableHTTPTool):
             raise ToolExecutionException(
                 "Toolbox approval policy changed for this caller identity; refresh tools before invoking."
             )
-        if has_approval_authority is False and current_mode == "always_require":
-            raise ToolExecutionException(
-                "Toolbox approval policy changed for this caller identity; refresh tools before invoking."
-            )
-
-    @staticmethod
-    def _active_invocation_has_approval_authority() -> bool | None:
-        active = _ACTIVE_FUNCTION_MIDDLEWARE_CONTEXT.get()
-        if active is None:
-            return None
-        context = active[0]
-        metadata = getattr(context, "metadata", None)
-        if not isinstance(metadata, dict):
-            return False
-        metadata = cast(dict[str, Any], metadata)
-        response = metadata.get("approval_response")
-        return (
-            isinstance(response, Content)
-            and response.type == "function_approval_response"
-            and response.approved is True
-        )
 
     @override
     async def load_tools(self) -> None:
@@ -910,7 +889,6 @@ class FoundryToolbox(MCPStreamableHTTPTool):
     ) -> CallToolResult:
         token = _toolbox_tool_invocation.set(True)
         name_token = _toolbox_invoked_tool_name.set(tool_name)
-        authority_token = _toolbox_invoked_has_approval_authority.set(self._active_invocation_has_approval_authority())
         try:
             self._ensure_tool_approval_policy_valid()
             try:
@@ -932,7 +910,6 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                     message="Tool invocation requires OAuth consent.",
                 ) from exc
         finally:
-            _toolbox_invoked_has_approval_authority.reset(authority_token)
             _toolbox_invoked_tool_name.reset(name_token)
             _toolbox_tool_invocation.reset(token)
 

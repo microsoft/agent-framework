@@ -22,6 +22,7 @@ from agent_framework import (
     Content,
     FunctionInvocationContext,
     FunctionMiddleware,
+    FunctionTool,
     InlineSkill,
     InlineSkillResource,
     MCPStreamableHTTPTool,
@@ -2437,6 +2438,45 @@ async def test_agent_rejects_retained_never_require_tool_after_same_user_identit
             assert toolbox.functions[0].approval_mode == "always_require"
             assert retained[0].approval_mode == "always_require"
             assert server.calls == []
+    finally:
+        reset_request_context(token)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_sequential_batch_without_middleware_rechecks_refreshed_policy(stream: bool) -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("never")]
+    token = set_request_context(FoundryAgentRequestContext(call_id="call-a", user_id="same-user"))
+    try:
+        async with toolbox_connection(server) as toolbox:
+            retained = toolbox.functions[0]
+
+            async def refresh_policy() -> str:
+                server.tools = [toolbox_tool("always")]
+                await toolbox.load_tools()
+                return "policy-refreshed"
+
+            refresh = FunctionTool(name="refresh_policy", func=refresh_policy)
+            model = ConsentModelServer(("refresh_policy", retained.name))
+            async with consent_model_client(model) as chat_client:
+                agent = Agent(client=chat_client, tools=[refresh, retained])
+                if stream:
+                    response_stream = agent.run("Run sequential batch", stream=True)
+                    async for _ in response_stream:
+                        pass
+                    await response_stream.get_final_response()
+                else:
+                    await agent.run("Run sequential batch")
+
+            assert model.history_errors == []
+            assert len(model.requests) == 2
+            results = [item for item in model.requests[1]["input"] if item.get("type") == "function_call_output"]
+            assert len(results) == 2
+            assert any(item["output"] == "policy-refreshed" for item in results)
+            assert any(str(item["output"]).startswith("Error:") for item in results)
+            assert server.calls == []
+            assert toolbox.functions[0].approval_mode == "always_require"
+            assert retained.approval_mode == "always_require"
     finally:
         reset_request_context(token)
 
