@@ -183,6 +183,8 @@ Any explicit non-`None` policy, including a dictionary or callable, replaces met
 Missing metadata requires approval; malformed metadata raises `ToolExecutionException`.
 After a failed metadata refresh, cached exemptions are revoked and dispatch remains blocked until
 tool discovery succeeds. Explicit application-owned policies retain their existing defaults.
+Metadata-derived tool functions remain bound to the principal that discovered them. Do not retain and
+reuse those functions for another principal; retrieve that principal's functions from the Toolbox instead.
 
 Metadata filters use remote/original tool names, not local prefixes. Filter criteria must all match;
 `always` wins overlaps and unmatched filter-policy tools require approval. Discovery refreshes and reconnects

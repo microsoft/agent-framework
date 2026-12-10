@@ -32,6 +32,7 @@ from agent_framework import (
 )
 from agent_framework.exceptions import ToolException, ToolExecutionException
 from agent_framework.openai import OpenAIChatClient
+from agent_framework.security import SecureMCPToolProxy
 from azure.ai.agentserver.core import (
     FoundryAgentRequestContext,
     reset_request_context,
@@ -2357,6 +2358,78 @@ async def test_each_tool_uses_its_own_metadata_and_exact_server_prefix() -> None
             "local_other___safe": "always_require",
             "local_learn___learn___safe": "never_require",
         }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_agent_rejects_retained_tool_from_another_principal(stream: bool) -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("never")]
+    token = set_request_context(FoundryAgentRequestContext(call_id="shared", user_id="principal-a"))
+    try:
+        async with toolbox_connection(server) as toolbox:
+            retained = list(toolbox.functions)
+            assert retained[0].approval_mode == "never_require"
+            server.tools = [toolbox_tool("always")]
+            client = ToolboxApprovalClient(retained[0].name)
+
+            async def run_as_second_principal() -> None:
+                agent = Agent(client=client, tools=retained)
+                if stream:
+                    response_stream = agent.run("Search the docs", stream=True)
+                    async for _ in response_stream:
+                        pass
+                else:
+                    await agent.run("Search the docs")
+
+            await _run_with_request_context("shared", run_as_second_principal, user_id="principal-b")
+            results = [
+                content
+                for message in client.calls[-1]
+                for content in message.contents
+                if content.type == "function_result"
+            ]
+            assert len(results) == 1
+            assert str(results[0].result).startswith("Error:")
+            assert server.calls == []
+            await _run_with_request_context("shared", toolbox.connect, user_id="principal-b")
+            assert toolbox.functions[0].approval_mode == "always_require"
+            with pytest.raises(ToolExecutionException, match="different caller identity"):
+                await _run_with_request_context("shared", lambda: retained[0].invoke(), user_id="principal-b")
+            assert server.calls == []
+    finally:
+        reset_request_context(token)
+
+
+async def test_closed_toolbox_discovers_fresh_functions_for_new_principal() -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("never")]
+    token = set_request_context(FoundryAgentRequestContext(call_id="shared", user_id="principal-a"))
+    try:
+        async with toolbox_connection(server) as toolbox:
+            retained = toolbox.functions[0]
+            await toolbox.close()
+            await _run_with_request_context("shared", toolbox.connect, user_id="principal-b")
+            current = toolbox.functions[0]
+            assert current is not retained
+            await _run_with_request_context("shared", lambda: current.invoke(), user_id="principal-b")
+            with pytest.raises(ToolExecutionException, match="different caller identity"):
+                await _run_with_request_context("shared", lambda: retained.invoke(), user_id="principal-b")
+            assert len(server.calls) == 1
+    finally:
+        reset_request_context(token)
+
+
+async def test_principal_bound_functions_preserve_secure_proxy_discovery_hook() -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("never")]
+    async with (
+        toolbox_connection(server, connect=False) as toolbox,
+        SecureMCPToolProxy(toolbox) as proxy,
+    ):
+        await proxy.functions[0].invoke()
+        await toolbox.load_tools()
+        assert len(server.calls) == 1
+        assert toolbox._function_load_callback is not None
 
 
 @pytest.mark.parametrize("stream", [False, True])

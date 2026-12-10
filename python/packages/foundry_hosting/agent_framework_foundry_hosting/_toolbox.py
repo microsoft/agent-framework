@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import _AsyncGeneratorContextManager, asynccontextmanager  # pyright: ignore[reportPrivateUsage]
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import wraps
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeGuard, cast
 from urllib.parse import urlparse, urlsplit
@@ -22,6 +23,7 @@ from agent_framework import (
     CachingSkillsSource,
     Content,
     DeduplicatingSkillsSource,
+    FunctionTool,
     MCPSkillsSource,
     MCPStreamableHTTPTool,
     Skill,
@@ -655,6 +657,29 @@ class FoundryToolbox(MCPStreamableHTTPTool):
             **kwargs,
         )
 
+    def _bind_function_principal(self, function: FunctionTool) -> None:
+        if self.approval_mode is not _toolbox_approval_mode:
+            return
+        properties = function.additional_properties
+        if properties is None or properties.get(_MCP_IS_TOOL_KEY) is not True:
+            return
+        principal_key = "_foundry_toolbox_principal"
+        if principal_key in properties:
+            return
+        principal = get_request_context().user_id
+        original = function.func
+        if original is None:
+            raise ToolExecutionException("A discovered Toolbox tool must have an implementation.")
+
+        @wraps(original)
+        async def principal_bound_call(*args: Any, **kwargs: Any) -> Any:
+            if get_request_context().user_id != principal:
+                raise ToolExecutionException("Cannot reuse a Toolbox tool discovered for a different caller identity.")
+            return await original(*args, **kwargs)
+
+        function.func = principal_bound_call
+        properties[principal_key] = principal
+
     @override
     async def connect(self, *, reset: bool = False) -> None:
         """Connect to the toolbox and mark its first meaningful activation."""
@@ -664,6 +689,8 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 if self.is_connected:
                     await self._ensure_session_identity(self._effective_headers(self._connection_kwargs or {}), {})
                 else:
+                    if get_request_context().user_id != self._toolbox_principal:
+                        self._reset_session_discovery_state()
                     self._toolbox_principal = get_request_context().user_id
                     self._snapshot_request_context()
             await super().connect(reset=reset and self._connection is previous_connection)
@@ -674,6 +701,8 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         self._snapshot_request_context()
         principal = get_request_context().user_id
         if not self.is_connected:
+            if principal != self._toolbox_principal:
+                self._reset_session_discovery_state()
             self._toolbox_principal = principal
         elif principal != self._toolbox_principal:
             if self._connection is not None and not self._connection.is_framework_owned:
@@ -742,6 +771,8 @@ class FoundryToolbox(MCPStreamableHTTPTool):
     async def _load_tools_locked(self) -> None:
         try:
             await super()._load_tools_locked()
+            for function in self._functions:
+                self._bind_function_principal(function)
         except (Exception, asyncio.CancelledError):
             self._invalidate_metadata_approvals()
             raise
