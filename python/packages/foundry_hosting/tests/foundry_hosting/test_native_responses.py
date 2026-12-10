@@ -64,12 +64,21 @@ from agent_framework_foundry_hosting import (
 from agent_framework_foundry_hosting._responses_shared import _OutputItemTracker, _SignalledIterator
 from agent_framework_foundry_hosting._responses_workflow import _record_buffered_usage, _validate_reply_part
 from agent_framework_foundry_hosting._shared import (
+    DEFAULT_ALLOWED_URI_SCHEMES,
     FoundryWorkflowBindingStore,
     HostedWorkflowRun,
     WorkflowConflictError,
+    _validate_workflow_reply_uri_schemes,
 )
 
-from .uri_policy_test_helpers import UriPolicyReplyExecutor, parse_workflow_with_uri_policy
+from .uri_policy_test_helpers import (
+    CyclicReply,
+    DataclassAttachmentReply,
+    ModelAttachmentReply,
+    SlotsAttachmentReply,
+    UriPolicyReplyExecutor,
+    parse_workflow_with_uri_policy,
+)
 from .usage_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     UsageOutputExecutor,
     UsageSequenceExecutor,
@@ -363,7 +372,10 @@ def _server(
         parse_input=parser,
         response_store=response_store or InMemoryResponseProvider(),
         checkpoint_store_provider=CheckpointStoreProvider(
-            allowed_checkpoint_types=[f"{_Ticket.__module__}:{_Ticket.__qualname__}"],
+            allowed_checkpoint_types=[
+                f"{_Ticket.__module__}:{_Ticket.__qualname__}",
+                f"{DataclassAttachmentReply.__module__}:{DataclassAttachmentReply.__qualname__}",
+            ],
         ),
         agent_server_kwargs={"configure_observability": None},
         **kwargs,
@@ -962,8 +974,21 @@ def test_validate_reply_part_rejects_malformed_fields(part: object) -> None:
         ),
         (dict[str, Content], {"attachment": {"type": "uri", "uri": "gs://bucket/file.pdf"}}),
         (dict[str, Content], '{"attachment":{"type":"uri","uri":"gs://bucket/file.pdf"}}'),
+        (DataclassAttachmentReply, {"attachment": {"type": "uri", "uri": "gs://bucket/file.pdf"}}),
+        (DataclassAttachmentReply, '{"attachment":{"type":"uri","uri":"gs://bucket/file.pdf"}}'),
     ],
-    ids=["content", "json-list", "message", "message-nested-items", "nested-items", "screenshot", "dict", "json-dict"],
+    ids=[
+        "content",
+        "json-list",
+        "message",
+        "message-nested-items",
+        "nested-items",
+        "screenshot",
+        "dict",
+        "json-dict",
+        "dataclass",
+        "json-dataclass",
+    ],
 )
 async def test_workflow_reply_uri_policy_rejects_coerced_attachments_before_claim(
     stream: bool, response_type: Any, output: Any
@@ -1021,7 +1046,7 @@ async def test_workflow_reply_uri_policy_rejects_coerced_attachments_before_clai
             "role": "user",
             "contents": [{"type": "uri", "uri": "https://example.com/file.pdf"}],
         })
-    elif response_type == dict[str, Content]:
+    elif response_type in (dict[str, Content], DataclassAttachmentReply):
         safe_reply = json.dumps({"attachment": {"type": "uri", "uri": "https://example.com/file.pdf"}})
     completed = await _post(
         server,
@@ -1030,6 +1055,26 @@ async def test_workflow_reply_uri_policy_rejects_coerced_attachments_before_clai
     )
     assert completed["status"] == "completed", completed
     assert len(observed) == 1
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda content: SlotsAttachmentReply(attachments=(content,)),
+        lambda content: ModelAttachmentReply(attachment=content),
+        lambda content: ModelAttachmentReply(extra=[content]),
+        lambda content: {"nested": frozenset({CyclicReply(content)})},
+    ],
+    ids=["slots-dataclass", "model-field", "model-extra", "set-and-cycle"],
+)
+def test_workflow_reply_uri_policy_traverses_coerced_shapes(build: Callable[[Content], Any]) -> None:
+    rejected = build(Content.from_uri("gs://bucket/file.pdf", media_type="application/pdf"))
+    allowed = build(Content.from_uri("https://example.com/file.pdf", media_type="application/pdf"))
+
+    with pytest.raises(InvalidHostedRequest, match="attachment URI"):
+        _validate_workflow_reply_uri_schemes([rejected], DEFAULT_ALLOWED_URI_SCHEMES)
+    _validate_workflow_reply_uri_schemes([allowed], DEFAULT_ALLOWED_URI_SCHEMES)
+    _validate_workflow_reply_uri_schemes([{"type": "uri", "uri": "gs://bucket/plain.pdf"}], DEFAULT_ALLOWED_URI_SCHEMES)
 
 
 async def test_workflow_reply_uri_policy_preserves_application_dicts() -> None:

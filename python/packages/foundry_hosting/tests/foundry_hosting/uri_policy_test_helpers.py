@@ -5,15 +5,42 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from dataclasses import dataclass
 from typing import Any
 
 from agent_framework import Content, Executor, Message, WorkflowContext, handler, response_handler
+from pydantic import BaseModel, ConfigDict
 
 from agent_framework_foundry_hosting import (
     ParsedHostedAgentRequest,
     ResponsesRequest,
     WorkflowTurn,
 )
+
+
+@dataclass
+class DataclassAttachmentReply:
+    attachment: Content
+
+
+@dataclass(slots=True)
+class SlotsAttachmentReply:
+    attachments: tuple[Content, ...]
+
+
+class ModelAttachmentReply(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="allow")
+
+    attachment: Content | None = None
+
+
+@dataclass(eq=False)
+class CyclicReply:
+    attachment: Content
+    parent: "CyclicReply | None" = None
+
+    def __post_init__(self) -> None:
+        self.parent = self
 
 
 def parse_input_allowing_gs(request: ResponsesRequest) -> ParsedHostedAgentRequest[Any]:
@@ -43,7 +70,10 @@ class UriPolicyReplyExecutor(Executor):
 
     @response_handler
     async def resume(
-        self, request: str, response: Content | list[Content] | Message | dict[str, Any], ctx: WorkflowContext[str, str]
+        self,
+        request: str,
+        response: Content | list[Content] | Message | DataclassAttachmentReply | dict[str, Any],
+        ctx: WorkflowContext[str, str],
     ) -> None:
         self.observed.append(response)
         await ctx.yield_output("received")

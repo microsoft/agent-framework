@@ -27,7 +27,8 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, is_dataclass, replace
+from dataclasses import fields as dataclass_fields
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Final, Generic, Literal, Protocol, TypeAlias, TypeGuard, cast
@@ -85,6 +86,7 @@ from azure.ai.agentserver.core.storage import (
 )
 from azure.ai.agentserver.responses import ResponseContext, ResponsesServerOptions
 from azure.ai.agentserver.responses.models import CreateResponse, Item
+from pydantic import BaseModel
 from typing_extensions import TypeVar
 
 from ._request_fields import RESPONSES_ALLOWED_REQUEST_FIELDS
@@ -219,6 +221,23 @@ def _filter_input_uri_schemes(
     return filtered_items, removed_parts
 
 
+def _workflow_reply_children(value: object) -> list[Any]:
+    """Return nested values of every shape workflow reply type coercion can produce."""
+    if isinstance(value, Mapping):
+        return list(cast(Mapping[Any, Any], value).values())
+    if isinstance(value, Collection):
+        return list(cast(Collection[Any], value))
+    if isinstance(value, type) or callable(value):
+        return []
+    if is_dataclass(value):
+        return [getattr(value, field.name, None) for field in dataclass_fields(value)]
+    if isinstance(value, BaseModel):
+        return [*value.__dict__.values(), *(value.model_extra or {}).values()]
+    # Other coerced objects, such as from_dict() serialization types, expose their state in __dict__.
+    state = getattr(value, "__dict__", None)
+    return list(cast(Mapping[str, Any], state).values()) if isinstance(state, Mapping) else []
+
+
 def _validate_workflow_reply_uri_schemes(  # pyright: ignore[reportUnusedFunction]
     replies: Sequence[Any], allowed_uri_schemes: Collection[str] | None
 ) -> None:
@@ -227,19 +246,18 @@ def _validate_workflow_reply_uri_schemes(  # pyright: ignore[reportUnusedFunctio
         return
     allowed = _validate_uri_scheme_filter(allowed_uri_schemes)
     remaining = list(replies)
+    visited: set[int] = set()
     while remaining:
         reply = remaining.pop()
-        if isinstance(reply, (list, tuple, set, frozenset)):
-            remaining.extend(cast(Collection[Any], reply))
+        if reply is None or isinstance(reply, (str, bytes, bytearray, int, float, bool)) or id(reply) in visited:
             continue
-        if isinstance(reply, Mapping):
-            # Only typed values are validated; plain application fields stay untouched.
-            remaining.extend(cast(Mapping[Any, Any], reply).values())
-            continue
+        visited.add(id(reply))
         if isinstance(reply, Message):
             remaining.extend(reply.contents)
             continue
         if not isinstance(reply, Content):
+            # Only typed Content/Message is validated; plain application fields are traversed, not checked.
+            remaining.extend(_workflow_reply_children(reply))
             continue
         if reply.type in ("uri", "data"):
             invalid_field = _input_uri_error({"type": "input_image", "image_url": reply.uri}, allowed)
