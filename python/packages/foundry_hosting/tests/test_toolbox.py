@@ -571,6 +571,15 @@ def test_resolve_endpoint_missing_inputs_raises(monkeypatch: pytest.MonkeyPatch)
         _resolve_toolbox_endpoint()
 
 
+@pytest.mark.parametrize("name", ["foo/../other", "..", ".", "a?b", "a#b", "a%2fb", "a b", "a\\b"])
+def test_resolve_endpoint_rejects_unsafe_toolbox_name(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    monkeypatch.delenv("TOOLBOX_ENDPOINT", raising=False)
+    monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", "https://proj.services.ai.azure.com")
+    monkeypatch.setenv("TOOLBOX_NAME", name)
+    with pytest.raises(ValueError, match="single URL path segment"):
+        _resolve_toolbox_endpoint()
+
+
 @pytest.mark.parametrize(
     ("endpoint", "expected"),
     [
@@ -1140,6 +1149,39 @@ def test_sync_auth_flow_rejects_async_credential() -> None:
 
     with pytest.raises(RuntimeError, match="async credential"):
         next(auth.sync_auth_flow(request))
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://other.example/toolboxes/tb/mcp",
+        "http://h.services.ai.azure.com/toolboxes/tb/mcp",
+        "https://h.services.ai.azure.com:8443/toolboxes/tb/mcp",
+    ],
+)
+async def test_auth_flow_attaches_credentials_only_to_pinned_origin(target: str) -> None:
+    cred = _FakeCredential("pinned")
+    auth = _ToolboxAuth(cred, "scope", pinned_endpoint="https://H.services.ai.azure.com:443/toolboxes/tb/mcp")  # type: ignore
+    same = httpx.Request("POST", "https://h.services.ai.azure.com/toolboxes/tb/mcp")
+    other = httpx.Request("POST", target, headers={"Authorization": "Bearer stale", "Cookie": "a=b"})
+
+    assert (await anext(auth.async_auth_flow(same))).headers["Authorization"] == "Bearer pinned"
+    prepared = next(auth.sync_auth_flow(other))
+
+    assert "Authorization" not in prepared.headers
+    assert "Cookie" not in prepared.headers
+    assert "Foundry-Features" not in prepared.headers
+    assert cred.scopes == ["scope"]
+
+
+def test_toolbox_client_pins_credentials_to_configured_endpoint() -> None:
+    toolbox = FoundryToolbox(_FakeCredential(), url="https://h.services.ai.azure.com/toolboxes/tb/mcp")  # type: ignore
+    client = toolbox._httpx_client  # pyright: ignore[reportPrivateUsage]
+    assert client is not None
+    assert client.auth is not None
+    request = httpx.Request("POST", "https://other.example/mcp")
+
+    assert "Authorization" not in next(client.auth.sync_auth_flow(request)).headers
 
 
 async def test_toolbox_header_provider_forwards_platform_headers_and_preserves_caller_headers() -> None:

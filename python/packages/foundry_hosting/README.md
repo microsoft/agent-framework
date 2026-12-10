@@ -201,6 +201,9 @@ including the caller's call ID. `FoundryToolbox` therefore accepts only an HTTPS
 or `FOUNDRY_PROJECT_ENDPOINT`, and raises `ValueError` otherwise. Pass `allow_non_foundry_endpoint=True` only
 for an endpoint you trust with those credentials, such as a sovereign-cloud Foundry host or a local test server.
 This endpoint opt-in does not validate platform identity or turn remote annotations into trusted policy.
+The token, cookies, and `Foundry-Features` header are sent only to the configured endpoint's origin (scheme,
+host, and port); requests to any other origin have them removed. `TOOLBOX_NAME` must be a single URL path
+segment using only letters, digits, `.`, `_`, `~`, or `-` (not `.` or `..`).
 
 ## Toolbox search citations
 

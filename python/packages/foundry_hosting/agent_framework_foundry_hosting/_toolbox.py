@@ -74,6 +74,7 @@ DEFAULT_OAUTH_CONSENT_ORIGINS: Final[tuple[str, ...]] = (
 A ``https://*.`` entry matches any subdomain of the host that follows it.
 """
 _WILDCARD_ORIGIN_PREFIX = "https://*."
+_SAFE_TOOLBOX_NAME: Final = re.compile(r"[A-Za-z0-9._~-]+")
 # Default timeout (seconds) for toolbox MCP requests.
 _DEFAULT_TIMEOUT = 120.0
 _DEFAULT_APPROVAL_MODE: Literal["always_require", "never_require"] = "always_require"
@@ -296,7 +297,15 @@ def _resolve_toolbox_endpoint() -> str:
             "Pass 'url', or set TOOLBOX_ENDPOINT, or set both FOUNDRY_PROJECT_ENDPOINT "
             "and TOOLBOX_NAME to build the toolbox MCP endpoint."
         )
+    if toolbox_name in (".", "..") or not _SAFE_TOOLBOX_NAME.fullmatch(toolbox_name):
+        raise ValueError("TOOLBOX_NAME must be a single URL path segment without reserved characters.")
     return f"{project_endpoint.rstrip('/')}/toolboxes/{toolbox_name}/mcp?api-version=v1"
+
+
+def _origin(url: str | httpx.URL) -> tuple[str, str, int | None]:
+    parsed = httpx.URL(url)
+    port = parsed.port or {"http": 80, "https": 443}.get(parsed.scheme)
+    return parsed.scheme.lower(), parsed.host.lower(), port
 
 
 def _toolbox_name_from_endpoint(endpoint: str) -> str:
@@ -331,19 +340,32 @@ class _ToolboxAuth(httpx.Auth):
     connection-time transport task.
     """
 
-    def __init__(self, credential: AzureCredentialTypes, scope: str) -> None:
+    def __init__(self, credential: AzureCredentialTypes, scope: str, *, pinned_endpoint: str | None = None) -> None:
         self._credential = credential
         self._scope = scope
+        self._pinned_origin = _origin(pinned_endpoint) if pinned_endpoint is not None else None
         # Feature flags are startup configuration, matching the .NET toolbox service.
         self._features_header = _build_toolbox_features_header(os.environ.get(_TOOLSET_FEATURES_ENV_VAR))
+
+    def _is_pinned_origin(self, request: httpx.Request) -> bool:
+        return self._pinned_origin is None or _origin(request.url) == self._pinned_origin
 
     def _apply_headers(self, request: httpx.Request, token: AccessToken) -> None:
         request.headers["Authorization"] = f"Bearer {token.token}"
         request.headers["Foundry-Features"] = self._features_header
 
+    @staticmethod
+    def _strip_credentials(request: httpx.Request) -> None:
+        for name in ("Authorization", "Proxy-Authorization", "Cookie"):
+            request.headers.pop(name, None)
+
     def sync_auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
         # azure-core credentials cache the token internally and only refresh near
         # expiry, so calling get_token per request is cheap.
+        if not self._is_pinned_origin(request):
+            self._strip_credentials(request)
+            yield request
+            return
         token = self._credential.get_token(self._scope)
         if inspect.isawaitable(token):
             close = getattr(token, "close", None)
@@ -359,6 +381,10 @@ class _ToolboxAuth(httpx.Auth):
     async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
         # Sync credentials return the token directly; async credentials return an
         # awaitable to await.
+        if not self._is_pinned_origin(request):
+            self._strip_credentials(request)
+            yield request
+            return
         token = self._credential.get_token(self._scope)
         if inspect.isawaitable(token):
             token = await token
@@ -588,6 +614,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         self._credential = credential
         self._token_scope = token_scope
         self._timeout = timeout
+        self._pinned_endpoint = endpoint
         self._toolbox_principal: str | None = None
         self._toolbox_request_context = FoundryAgentRequestContext()
         self._transport_generation = 0
@@ -817,7 +844,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
 
     def _create_http_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            auth=_ToolboxAuth(self._credential, self._token_scope),
+            auth=_ToolboxAuth(self._credential, self._token_scope, pinned_endpoint=self._pinned_endpoint),
             timeout=self._timeout,
             cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
         )
