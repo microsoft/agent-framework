@@ -10,6 +10,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import secrets
 import weakref
 from abc import ABC, abstractmethod
@@ -95,6 +96,7 @@ AgentRequestT = TypeVar("AgentRequestT", contravariant=True)
 
 ExtraFieldsPolicy: TypeAlias = Literal["ignore", "warn", "error"]
 DEFAULT_ALLOWED_URI_SCHEMES: Final[frozenset[str]] = frozenset({"data", "file", "https"})
+_INVALID_URI_CHARACTERS = re.compile(r"[\s\x00-\x1f\x7f]")
 
 _URI_CONTENT_FIELDS: dict[str, tuple[str, ...]] = {
     "input_image": ("image_url",),
@@ -130,11 +132,7 @@ def _input_uri_error(part: object, allowed_uri_schemes: Collection[str]) -> str 
         if field not in fields:
             continue
         uri = fields.get(field)
-        if (
-            not isinstance(uri, str)
-            or not uri
-            or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in uri)
-        ):
+        if not isinstance(uri, str) or not uri or _INVALID_URI_CHARACTERS.search(uri) is not None:
             return field
         try:
             parsed_uri = urlsplit(uri)
@@ -227,6 +225,9 @@ def _validate_workflow_reply_uri_schemes(  # pyright: ignore[reportUnusedFunctio
         reply = remaining.pop()
         if isinstance(reply, (list, tuple)):
             remaining.extend(cast(Sequence[Any], reply))
+            continue
+        if isinstance(reply, Message):
+            remaining.extend(reply.contents)
             continue
         if not isinstance(reply, Content):
             continue

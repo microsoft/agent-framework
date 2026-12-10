@@ -944,6 +944,14 @@ def test_validate_reply_part_rejects_malformed_fields(part: object) -> None:
     [
         (Content, {"type": "uri", "uri": "gs://bucket/file.pdf"}),
         (list[Content], '[{"type":"uri","uri":"gs://bucket/file.pdf"}]'),
+        (Message, '{"role":"user","contents":[{"type":"uri","uri":"gs://bucket/file.pdf"}]}'),
+        (
+            Message,
+            (
+                '{"role":"user","contents":[{"type":"function_result","call_id":"nested",'
+                '"items":[{"type":"uri","uri":"gs://bucket/file.pdf"}]}]}'
+            ),
+        ),
         (
             Content,
             {"type": "function_result", "call_id": "nested", "items": [{"type": "uri", "uri": "gs://bucket/file.pdf"}]},
@@ -953,7 +961,7 @@ def test_validate_reply_part_rejects_malformed_fields(part: object) -> None:
             {"type": "computer_tool_result", "screenshot": {"type": "uri", "uri": "gs://bucket/screenshot.png"}},
         ),
     ],
-    ids=["content", "json-list", "nested-items", "screenshot"],
+    ids=["content", "json-list", "message", "message-nested-items", "nested-items", "screenshot"],
 )
 async def test_workflow_reply_uri_policy_rejects_coerced_attachments_before_claim(
     stream: bool, response_type: Any, output: Any
@@ -1006,6 +1014,11 @@ async def test_workflow_reply_uri_policy_rejects_coerced_attachments_before_clai
     safe_reply: Any = [{"type": "input_file", "file_url": "https://example.com/file.pdf"}]
     if response_type == list[Content]:
         safe_reply = json.dumps([{"type": "uri", "uri": "https://example.com/file.pdf"}])
+    elif response_type is Message:
+        safe_reply = json.dumps({
+            "role": "user",
+            "contents": [{"type": "uri", "uri": "https://example.com/file.pdf"}],
+        })
     completed = await _post(
         server,
         [{"type": "function_call_output", "call_id": call_id, "output": safe_reply}],

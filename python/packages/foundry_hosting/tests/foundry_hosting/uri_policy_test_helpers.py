@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Collection
 from typing import Any
 
-from agent_framework import Content, Executor, WorkflowContext, handler, response_handler
+from agent_framework import Content, Executor, Message, WorkflowContext, handler, response_handler
 
 from agent_framework_foundry_hosting import (
     ParsedHostedAgentRequest,
@@ -43,7 +43,7 @@ class UriPolicyReplyExecutor(Executor):
 
     @response_handler
     async def resume(
-        self, request: str, response: Content | list[Content] | dict[str, Any], ctx: WorkflowContext[str, str]
+        self, request: str, response: Content | list[Content] | Message | dict[str, Any], ctx: WorkflowContext[str, str]
     ) -> None:
         self.observed.append(response)
         await ctx.yield_output("received")

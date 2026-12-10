@@ -218,6 +218,32 @@ def test_input_messages_allow_default_uri_schemes(uri: str) -> None:
     assert messages[0].contents[0].uri == uri
 
 
+@pytest.mark.parametrize(
+    "character",
+    [chr(value) for value in range(33)]
+    + ["\x7f", "\x85", "\u00a0", "\u1680", "\u2000", "\u2028", "\u2029", "\u202f", "\u205f", "\u3000"],
+)
+@pytest.mark.parametrize("prefix", ["https://example.com/", "data:image/png;base64,"])
+def test_input_messages_reject_whitespace_and_control_characters(
+    response_request_context: MagicMock, character: str, prefix: str
+) -> None:
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        response_request_context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": f"{prefix}cG{character}5n"}],
+            }
+        ],
+    )
+
+    with pytest.raises(InvalidHostedRequest, match="image_url"):
+        request.get_input_messages()
+
+
 def test_input_messages_can_override_allowed_uri_schemes() -> None:
     context = MagicMock(spec=ResponseContext)
     context.response_id = "outer-id"
