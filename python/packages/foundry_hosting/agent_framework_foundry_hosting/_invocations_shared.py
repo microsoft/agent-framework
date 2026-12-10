@@ -17,13 +17,18 @@ from agent_framework import AgentResponse, AgentResponseUpdate, ChatResponse, Ch
 from agent_framework.observability import OBSERVABILITY_SETTINGS
 from anyio import CancelScope
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext, get_request_context
-from azure.ai.agentserver.core.storage import FoundryStorageConflictError, FoundryStoragePreconditionError
 from pydantic import BaseModel
 from starlette.requests import Request
 from starlette.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from ._shared import FoundryRequestScope, WorkflowBlockedError, WorkflowConflictError, encode_wire_date
+from ._shared import (
+    FoundryRequestScope,
+    WorkflowBlockedError,
+    WorkflowConflictError,
+    encode_wire_date,
+    is_agent_session_conflict,
+)
 from ._toolbox import _is_allowed_oauth_consent_link  # pyright: ignore[reportPrivateUsage]
 
 
@@ -280,11 +285,8 @@ def log_invocation_failure(logger: logging.Logger, message: str) -> None:
 
 
 def _invocation_failure(exc: Exception) -> tuple[str, int, str]:
-    cause: BaseException | None = exc
-    while cause is not None:
-        if isinstance(cause, (FoundryStorageConflictError, FoundryStoragePreconditionError)):
-            return "Another request advanced this agent session; reload before retrying.", 409, "session_conflict"
-        cause = cause.__cause__
+    if is_agent_session_conflict(exc):
+        return "Another request advanced this agent session; reload before retrying.", 409, "session_conflict"
     return "Agent invocation failed.", 500, "invocation_failed"
 
 

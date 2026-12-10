@@ -12,7 +12,7 @@ from agent_framework._workflows._checkpoint_encoding import encode_checkpoint_va
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext
 from azure.ai.agentserver.core.storage import FoundryStateStore
 
-from agent_framework_foundry_hosting import ContextScopedStoreProvider, StoreProvider
+from agent_framework_foundry_hosting import AgentSessionConflictError, ContextScopedStoreProvider, StoreProvider
 from agent_framework_foundry_hosting._shared import (
     AgentSessionStoreProvider,
     CheckpointStoreProvider,
@@ -1004,7 +1004,7 @@ async def test_hosted_session_rejects_a_stale_etag_without_overwriting_the_winne
     first_session.state["winner"] = True
     second_session.state["winner"] = False
     await first.set("conversation-1", first_session)
-    with pytest.raises(RuntimeError, match="Another request advanced this agent session"):
+    with pytest.raises(AgentSessionConflictError, match="Another request advanced this agent session"):
         await second.set("conversation-1", second_session)
 
     current_store = provider.get_store(config=config, platform_context=_platform_context("call-3"))
@@ -1021,7 +1021,7 @@ async def test_concurrent_new_hosted_sessions_conflict_on_create() -> None:
     assert await second.get("conversation-1") is None
 
     await first.set("conversation-1", AgentSession())
-    with pytest.raises(RuntimeError, match="Another request advanced this agent session"):
+    with pytest.raises(AgentSessionConflictError, match="Another request advanced this agent session"):
         await second.set("conversation-1", AgentSession())
 
 

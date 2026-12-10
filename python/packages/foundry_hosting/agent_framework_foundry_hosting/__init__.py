@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from ._responses_agent import ResponsesHostServer
     from ._responses_workflow import ResponsesWorkflowHostServer
     from ._shared import (
+        AgentSessionConflictError,
         AgentSessionStoreProvider,
         CheckpointStoreProvider,
         ContextScopedStoreProvider,
@@ -38,6 +39,7 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
     "DEFAULT_OAUTH_CONSENT_ORIGINS": "._toolbox",
     "INVOCATIONS_ALLOWED_REQUEST_FIELDS": "._request_fields",
     "RESPONSES_ALLOWED_REQUEST_FIELDS": "._request_fields",
+    "AgentSessionConflictError": "._shared",
     "AgentSessionStoreProvider": "._shared",
     "CheckpointStoreProvider": "._shared",
     "ContextScopedStoreProvider": "._shared",
@@ -61,6 +63,7 @@ __all__ = [
     "DEFAULT_OAUTH_CONSENT_ORIGINS",
     "INVOCATIONS_ALLOWED_REQUEST_FIELDS",
     "RESPONSES_ALLOWED_REQUEST_FIELDS",
+    "AgentSessionConflictError",
     "AgentSessionStoreProvider",
     "CheckpointStoreProvider",
     "ContextScopedStoreProvider",

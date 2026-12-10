@@ -63,6 +63,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response, StreamingResponse
 
 from agent_framework_foundry_hosting import (
+    AgentSessionConflictError,
     InvalidHostedRequest,
     InvocationsHostServer,
     ParsedHostedAgentRequest,
@@ -1453,6 +1454,27 @@ class TestStreamingFailuresAndCompatibility:
         ]
         assert "private write failure" not in caplog.text
         assert "Failed to persist invocation session (error_type=RuntimeError)." in caplog.text
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_custom_store_conflict_is_reported_as_a_session_conflict(self, stream: bool) -> None:
+        store = _mock_session_store()
+        store.set.side_effect = AgentSessionConflictError("a custom store's private conflict detail")
+        server = InvocationsHostServer(
+            _make_agent(response_text="ok", stream_texts=["ok"]),
+            agent_session_store_provider=_SessionStoreProvider(store),
+        )
+        with _request_context(session_id="custom-conflict"):
+            response = await server._handle_invoke(  # pyright: ignore[reportPrivateUsage]
+                _make_request({"messages": "hello", "stream": stream})
+            )
+            body = (
+                await _collect_stream(response)
+                if isinstance(response, StreamingResponse)
+                else bytes(response.body).decode()
+            )
+        assert "session_conflict" in body if stream else response.status_code == 409
+        assert "Another request advanced this agent session; reload before retrying." in body
+        assert "private conflict detail" not in body
 
     async def test_invalid_json_uses_client_status_on_actual_http_route(self) -> None:
         agent = _make_agent(response_text="ok")

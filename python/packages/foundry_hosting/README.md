@@ -903,6 +903,12 @@ New hosted keys are created only if absent. Custom store providers must provide 
 writes for concurrent turns, including the pre-dispatch claim. Local callers can still upsert directly without
 first loading a session.
 
+A session store reports a lost conditional write by raising `AgentSessionConflictError` from `set`. The default
+store does this. A custom `SessionStore` must raise the same class; both agent hosts recognize it by type and
+return their conflict result with the host's own text. A store built directly on `FoundryStateStore` can also
+let the Foundry storage conflict propagate. Every other exception from `set`, also a `RuntimeError` with the
+same text, is a storage failure and returns a server error.
+
 A response ID identifies one session snapshot. The AgentServer SDK rejects a second `POST /responses` with the
 same caller-supplied response ID (`x-agent-response-id`) while the first execution or its replay is retained. After
 that, the host checks the session store before running the agent: a stored request whose response ID already has

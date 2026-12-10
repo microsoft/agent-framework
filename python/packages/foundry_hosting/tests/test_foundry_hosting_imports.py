@@ -87,6 +87,7 @@ def test_native_workflow_and_storage_exports_match_runtime_and_typing_namespace(
     import agent_framework_foundry_hosting as hosting
 
     for name in (
+        "AgentSessionConflictError",
         "AgentSessionStoreProvider",
         "CheckpointStoreProvider",
         "ContextScopedStoreProvider",

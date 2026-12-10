@@ -96,6 +96,7 @@ from pydantic import TypeAdapter
 
 from agent_framework_foundry_hosting import (
     DEFAULT_OAUTH_CONSENT_ORIGINS,
+    AgentSessionConflictError,
     InvalidHostedRequest,
     ParsedHostedAgentRequest,
     ResponsesHostServer,
@@ -805,13 +806,14 @@ class _FailingSessionStore(SessionStore):
 
 
 class _ConflictingConversationStore(SessionStore):
-    def __init__(self) -> None:
+    def __init__(self, error: Exception | None = None) -> None:
         super().__init__()
         self.fail_conversation = False
+        self.error = error or AgentSessionConflictError("a custom store's private conflict detail")
 
     async def set(self, session_id: str, session: AgentSession) -> None:
         if self.fail_conversation and session_id == "conversation-head":
-            raise RuntimeError("Another request advanced this agent session; reload before writing.")
+            raise self.error
         await super().set(session_id, session)
 
 
@@ -5068,6 +5070,33 @@ class TestAgentSessionPersistence:
                 with suppress(asyncio.CancelledError):
                     await pending
 
+    async def test_conflict_is_recognized_by_type_not_by_message_text(self) -> None:
+        # A custom store signals a lost conditional write with AgentSessionConflictError. A RuntimeError
+        # that only carries the default store's text is an ordinary failure.
+        store = _ConflictingConversationStore(
+            RuntimeError("Another request advanced this agent session; reload before writing.")
+        )
+        await store.set("conversation-head", AgentSession())
+        store.fail_conversation = True
+        agent = _make_agent()
+        agent.run = MagicMock(
+            side_effect=lambda **kwargs: ResponseStream(
+                _single_state_update(kwargs["session"]), finalizer=AgentResponse.from_updates
+            )
+        )
+        server = _make_server(agent, session_store=store)
+        context = ResponseContext(response_id="text-only", conversation_id="conversation-head", mode_flags=MagicMock())
+        with (
+            patch.object(ResponseContext, "get_input_items", new=AsyncMock(return_value=[])),
+            patch.object(ResponseContext, "get_history", new=AsyncMock(return_value=[])),
+        ):
+            events = [
+                event
+                async for event in server._handle_response(CreateResponse(input="hello"), context, asyncio.Event())
+            ]
+
+        assert _failure_message(events) == "An internal server error occurred."
+
     async def test_conversation_write_conflict_keeps_response_snapshot(self) -> None:
         store = _ConflictingConversationStore()
         await store.set("conversation-head", AgentSession())
@@ -5091,7 +5120,8 @@ class TestAgentSessionPersistence:
                 async for event in server._handle_response(CreateResponse(input="hello"), context, asyncio.Event())
             ]
 
-        assert "Another request advanced" in _failure_message(events)
+        # The caller gets the host's text, not the custom store's message.
+        assert _failure_message(events) == "Another request advanced this agent session; reload before writing."
         snapshot = await store.get("conflicting-response")
         conversation_head = await store.get("conversation-head")
         assert snapshot is not None and snapshot.state["turn"] == 1

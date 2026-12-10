@@ -699,6 +699,9 @@ be round-tripped through the pre-RC adapter.
 Also verify that retained native workflow checkpoints use the same graph identity and checkpoint codecs, and
 that application custom providers preserve scoped isolation, session serialization, existing-snapshot reads,
 create-only writes, and ETag conditions. Unconditional upserts are not equivalent.
+A custom `SessionStore` must raise `AgentSessionConflictError` from `set` when a conditional write loses. The
+agent hosts recognize the conflict by this type. A store that raised `RuntimeError` with the default store's
+message text was recognized by the Responses host before; it now gets a server error until it raises the new class.
 The new `AgentSessionStoreProvider` described here caches hosted storage clients; hosts close their own
 default provider. If the new package exposes this behavior and the application supplies its own provider,
 call `await provider.aclose()` on its owning event loop when finished. Do not close it per request or expect

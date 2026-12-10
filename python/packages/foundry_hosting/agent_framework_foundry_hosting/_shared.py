@@ -1561,6 +1561,35 @@ class _FoundryStateStoreCache:
                     await credential.close()
 
 
+_SESSION_CONFLICT_MESSAGE = "Another request advanced this agent session; reload before writing."
+
+
+class AgentSessionConflictError(RuntimeError):
+    """Another request advanced an agent session before this conditional write.
+
+    The default session store raises this when a write loses to a newer one. A custom ``SessionStore``
+    raises it from ``set`` to report the same condition. Both agent hosts then answer with their conflict
+    result instead of a server error. The hosts send their own text to the caller, not this message.
+    """
+
+    def __init__(self, message: str = _SESSION_CONFLICT_MESSAGE) -> None:
+        super().__init__(message)
+
+
+def is_agent_session_conflict(exc: BaseException) -> bool:
+    """Report whether a failed session write, or an exception that wraps one, lost a conditional write.
+
+    A store built directly on ``FoundryStateStore`` can let the storage conflict propagate, so that is
+    accepted beside ``AgentSessionConflictError``.
+    """
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, (AgentSessionConflictError, FoundryStorageConflictError, FoundryStoragePreconditionError)):
+            return True
+        cause = cause.__cause__
+    return False
+
+
 class FoundryAgentSessionStore(SessionStore):
     """Agent session store backed by the `FoundryStateStore`."""
 
@@ -1625,7 +1654,7 @@ class FoundryAgentSessionStore(SessionStore):
                 else:
                     result = await store.set_item(session_id, session.to_dict(), call_id=self.platform_context.call_id)
             except (FoundryStorageConflictError, FoundryStoragePreconditionError) as exc:
-                raise RuntimeError("Another request advanced this agent session; reload before writing.") from exc
+                raise AgentSessionConflictError from exc
         if not result.etag:
             raise RuntimeError("Foundry agent session storage did not return an ETag after saving.")
         self._etags[session_id] = result.etag

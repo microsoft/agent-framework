@@ -104,7 +104,11 @@ from azure.ai.agentserver.responses.streaming._builders import (
     TextContentBuilder,
 )
 
-from ._shared import _InputParserFailure  # pyright: ignore[reportPrivateUsage]
+from ._shared import (
+    _SESSION_CONFLICT_MESSAGE,  # pyright: ignore[reportPrivateUsage]
+    _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
+    is_agent_session_conflict,
+)
 from ._toolbox import _is_allowed_oauth_consent_link  # pyright: ignore[reportPrivateUsage]
 
 logger = logging.getLogger(__name__)
@@ -159,9 +163,10 @@ async def _set_agent_session(  # pyright: ignore[reportUnusedFunction]
     """Persist a session while preserving the established public conflict contract."""
     try:
         await session_store.set(session_id, session)
-    except RuntimeError as exc:
-        if str(exc) == "Another request advanced this agent session; reload before writing.":
-            raise _PublicResponseFailure(exc) from None
+    except Exception as exc:
+        if is_agent_session_conflict(exc):
+            # The public text is the host's own, also when a custom store supplies another message.
+            raise _PublicResponseFailure(exc, _SESSION_CONFLICT_MESSAGE) from None
         raise
 
 
