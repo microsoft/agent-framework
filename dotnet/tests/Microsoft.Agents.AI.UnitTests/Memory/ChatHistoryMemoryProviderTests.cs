@@ -9,6 +9,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.VectorData;
 using Moq;
+using Moq.Protected;
 
 namespace Microsoft.Agents.AI.Memory.UnitTests;
 
@@ -53,6 +54,27 @@ public class ChatHistoryMemoryProviderTests
                 It.IsAny<string>(),
                 It.IsAny<VectorStoreCollectionDefinition>()))
             .Returns(this._vectorStoreCollectionMock.Object);
+    }
+
+    /// <summary>The provider releases the collection once, even if its owner disposes it repeatedly.</summary>
+    [Fact]
+    public void Dispose_ReleasesCollectionExactlyOnceWithoutInitializingIt()
+    {
+        // Arrange
+        this._vectorStoreCollectionMock.Protected().Setup("Dispose", args: [true]);
+        var provider = new ChatHistoryMemoryProvider(
+            this._vectorStoreMock.Object,
+            TestCollectionName,
+            1,
+            _ => new ChatHistoryMemoryProvider.State(new ChatHistoryMemoryProviderScope { UserId = "reader" }));
+
+        // Act
+        provider.Dispose();
+        provider.Dispose();
+
+        // Assert
+        this._vectorStoreCollectionMock.Protected().Verify("Dispose", Times.Once(), args: [true]);
+        this._vectorStoreCollectionMock.Verify(collection => collection.EnsureCollectionExistsAsync(It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -136,6 +158,44 @@ public class ChatHistoryMemoryProviderTests
     }
 
     #region InvokedAsync Tests
+
+    /// <summary>Overlapping writes share one collection initialization and neither write is lost.</summary>
+    [Fact]
+    public async Task InvokedAsync_ConcurrentWritesShareCollectionInitializationAsync()
+    {
+        // Arrange
+        var initialize = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        this._vectorStoreCollectionMock
+            .Setup(collection => collection.EnsureCollectionExistsAsync(It.IsAny<CancellationToken>()))
+            .Returns(initialize.Task);
+        this._vectorStoreCollectionMock
+            .Setup(collection => collection.UpsertAsync(It.IsAny<IEnumerable<Dictionary<string, object?>>>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+        var provider = new ChatHistoryMemoryProvider(
+            this._vectorStoreMock.Object,
+            TestCollectionName,
+            1,
+            _ => new ChatHistoryMemoryProvider.State(new ChatHistoryMemoryProviderScope { UserId = "reader" }));
+        var firstContext = new AIContextProvider.InvokedContext(s_mockAgent, new TestAgentSession(), [new ChatMessage(ChatRole.User, "First page")], []);
+        var secondContext = new AIContextProvider.InvokedContext(s_mockAgent, new TestAgentSession(), [new ChatMessage(ChatRole.User, "Second page")], []);
+
+        // Act
+        var first = provider.InvokedAsync(firstContext).AsTask();
+        var second = provider.InvokedAsync(secondContext).AsTask();
+        bool bothWaited = !first.IsCompleted && !second.IsCompleted;
+        initialize.SetResult(true);
+        await Task.WhenAll(first, second);
+
+        // Assert
+        Assert.True(bothWaited, "Neither write should complete before the collection is initialized.");
+        this._vectorStoreCollectionMock.Verify(collection => collection.EnsureCollectionExistsAsync(It.IsAny<CancellationToken>()), Times.Once);
+        this._vectorStoreCollectionMock.Verify(
+            collection => collection.UpsertAsync(It.Is<IEnumerable<Dictionary<string, object?>>>(items => Equals(items.Single()["Content"], "First page")), It.IsAny<CancellationToken>()),
+            Times.Once);
+        this._vectorStoreCollectionMock.Verify(
+            collection => collection.UpsertAsync(It.Is<IEnumerable<Dictionary<string, object?>>>(items => Equals(items.Single()["Content"], "Second page")), It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
 
     [Fact]
     public async Task InvokedAsync_UpsertsMessages_ToCollectionAsync()

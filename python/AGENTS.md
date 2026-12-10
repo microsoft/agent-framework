@@ -16,7 +16,8 @@ Instructions for AI coding agents working in the Python codebase.
 - `python-feature-lifecycle` — package-stage meaning plus staged API decorators, enums, and feature promotion
 - `python-package-management` — package creation and promotion, meta-package membership, lazy loading, and versioning
 - `pull-requests` — writing PR descriptions (template) and handling/resolving PR review comments
-- `agent-framework-py-release` — Python release PR workflow, CHANGELOG-driven package bumps, lifecycle version rules, and dependency-floor validation
+- [`agent-framework-py-release`](.github/skills/agent-framework-py-release/SKILL.md) — Python release PR workflow,
+  CHANGELOG-driven package bumps, lifecycle version rules, dependency-floor validation, and the GitHub release handoff
 
 ## Maintaining Documentation
 
@@ -59,7 +60,8 @@ This restriction concerns public consumer skills, not repository task skills und
 
 ## Pull Request Description Guidance
 
-When preparing a PR description:
+When preparing a PR:
+- Use a Conventional Commits title such as `fix(python:core-mcp): handle empty tool list`; see `CONTRIBUTING.md#pull-request-titles`.
 - Follow the repository PR template at `.github/pull_request_template.md` and keep its structure/headings.
 - Describe the net change relative to `main` (this is implied; do not call it out explicitly as "vs main").
 - Do not add ad-hoc validation sections (for example, "Validation" or "Tests run"); CI/CD and the template checklist cover validation status.

@@ -426,6 +426,34 @@ public class AgentHooksBoundaryRegressionTests
         Assert.Contains(callTools, tool => tool?["name"]?.GetValue<string>() == "get_weather");
     }
 
+    /// <summary>The startup snapshot includes tools declared both on the agent and on the run.</summary>
+    [Fact]
+    public async Task StartupRecordsToolsDeclaredOnAgentAndRunAsync()
+    {
+        // Arrange
+        var client = new MockChatClient().EnqueueText("done");
+        var guard = new AllowGuard();
+        var agent = client.AsAIAgentWithAgentHooks(
+            new AgentHooksOptions(guard),
+            new ChatClientAgentOptions
+            {
+                ChatOptions = new() { Tools = [AIFunctionFactory.Create(() => "inventory", name: "check_inventory")] },
+            });
+        var options = new ChatClientAgentRunOptions(
+            new ChatOptions { Tools = [AIFunctionFactory.Create(() => "shipping", name: "check_shipping")] });
+
+        // Act
+        var response = await agent.RunAsync(UserMessage("check availability"), options: options);
+
+        // Assert
+        Assert.Equal("done", response.Text);
+        var startupTools = Assert.IsType<System.Text.Json.Nodes.JsonArray>(
+            guard.Context("agent_startup")["agent_init"]?["tools_registered"]);
+        Assert.Collection(startupTools,
+            tool => Assert.Equal("check_inventory", tool?.GetValue<string>()),
+            tool => Assert.Equal("check_shipping", tool?.GetValue<string>()));
+    }
+
     [Fact]
     public async Task ContextProviderAddedToolDenyBlocksInvocationAsync()
     {

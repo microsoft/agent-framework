@@ -14,6 +14,49 @@ namespace Microsoft.Agents.AI.Tools.Shell.UnitTests;
 /// </summary>
 public sealed class LocalShellExecutorTests
 {
+    /// <summary>The approval prompt identifies the configured shell, state mode, and output limits.</summary>
+    [Theory]
+    [InlineData("pwsh.exe", ShellMode.Persistent, "Shell: PowerShell", "Use PowerShell syntax", 12)]
+    [InlineData("cmd.exe", ShellMode.Stateless, "Shell: cmd.exe", null, 12)]
+    [InlineData("bash.exe", ShellMode.Persistent, "Shell: bash", "Use POSIX shell syntax", 0)]
+    [InlineData("dash.exe", ShellMode.Stateless, "Shell: POSIX sh", "This is a minimal POSIX sh", 0)]
+    public async Task AsAIFunction_DefaultDescriptionReflectsConfiguredShellAsync(
+        string binaryName, ShellMode mode, string shellDescription, string? syntaxDescription, int timeoutSeconds)
+    {
+        // Arrange
+        Assert.Equal(binaryName, Path.GetFileName(binaryName));
+        string shell = Path.GetFullPath(Path.Join(Path.GetTempPath(), binaryName));
+        await using LocalShellExecutor executor = new(new LocalShellExecutorOptions
+        {
+            Shell = shell,
+            Mode = mode,
+            Timeout = timeoutSeconds > 0 ? TimeSpan.FromSeconds(timeoutSeconds) : null,
+            MaxOutputBytes = 8192,
+        });
+
+        // Act
+        var tool = executor.AsAIFunction();
+
+        // Assert
+        Assert.IsType<ApprovalRequiredAIFunction>(tool);
+        Assert.Contains(shellDescription, tool.Description, StringComparison.Ordinal);
+        Assert.Contains(mode == ShellMode.Persistent ? "PERSISTENT MODE" : "STATELESS MODE", tool.Description, StringComparison.Ordinal);
+        Assert.Contains("8192 bytes", tool.Description, StringComparison.Ordinal);
+        if (syntaxDescription is not null)
+        {
+            Assert.Contains(syntaxDescription, tool.Description, StringComparison.Ordinal);
+        }
+
+        if (timeoutSeconds > 0)
+        {
+            Assert.Contains("Per-call timeout: 12s", tool.Description, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.DoesNotContain("Per-call timeout:", tool.Description, StringComparison.Ordinal);
+        }
+    }
+
     // ShellPolicy ships with no default patterns. Tests that exercise
     // the deny-list mechanism supply their own patterns; this mirrors how
     // an operator would configure the policy in practice.
@@ -416,10 +459,10 @@ public sealed class LocalShellExecutorTests
     }
 
     [Fact]
-    public async Task Persistent_ConfineWorkdir_ReanchorsAfterCdAwayAsync()
+    public async Task Persistent_ByDefault_StartsInWorkingDirectoryAfterCdAwayAsync()
     {
         var rootDir = Path.GetTempPath();
-        var subDir = Path.Combine(rootDir, "af-shell-confine-" + Guid.NewGuid().ToString("N")[..8]);
+        var subDir = Path.Join(rootDir, "af-shell-reset-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(subDir);
         try
         {
@@ -427,7 +470,6 @@ public sealed class LocalShellExecutorTests
             {
                 Mode = ShellMode.Persistent,
                 WorkingDirectory = rootDir,
-                ConfineWorkingDirectory = true,
                 Timeout = TimeSpan.FromSeconds(20),
             });
 
@@ -437,7 +479,7 @@ public sealed class LocalShellExecutorTests
                 : $"cd \"{subDir}\"";
             _ = await shell.RunAsync(cd);
 
-            // Second call: pwd. With confinement we should be re-anchored to rootDir.
+            // Second call: pwd. With the reset enabled we should start in rootDir again.
             var pwdCmd = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "(Get-Location).Path" : "pwd";
             var result = await shell.RunAsync(pwdCmd);
             Assert.Equal(0, result.ExitCode);
@@ -452,10 +494,51 @@ public sealed class LocalShellExecutorTests
     }
 
     [Fact]
-    public async Task Persistent_ConfineDisabled_AllowsCdToLeakAsync()
+    public async Task Persistent_WorkingDirectoryReset_DoesNotRestrictFileAccessAsync()
+    {
+        // Arrange
+        var rootDir = Path.Join(Path.GetTempPath(), "af-shell-access-" + Guid.NewGuid().ToString("N")[..8]);
+        var workDir = Path.Join(rootDir, "work");
+        Directory.CreateDirectory(workDir);
+        var outsideFile = Path.Join(rootDir, "outside.txt");
+        File.WriteAllText(outsideFile, "outside-content");
+        try
+        {
+            await using var shell = new LocalShellExecutor(new()
+            {
+                Mode = ShellMode.Persistent,
+                WorkingDirectory = workDir,
+                Timeout = TimeSpan.FromSeconds(20),
+            });
+            var isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+            var readAfterCd = isWindows
+                ? "Set-Location ..; Get-Content -Raw outside.txt"
+                : "cd .. && cat outside.txt";
+            var readByPath = isWindows
+                ? $"Get-Content -Raw -LiteralPath '{outsideFile}'"
+                : $"cat '{outsideFile}'";
+
+            // Act
+            var afterCd = await shell.RunAsync(readAfterCd);
+            var byPath = await shell.RunAsync(readByPath);
+
+            // Assert: the option only sets where a command starts; it does not block access outside it.
+            Assert.Equal(0, afterCd.ExitCode);
+            Assert.Contains("outside-content", afterCd.Stdout, StringComparison.Ordinal);
+            Assert.Equal(0, byPath.ExitCode);
+            Assert.Contains("outside-content", byPath.Stdout, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(rootDir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    [Fact]
+    public async Task Persistent_DisableWorkingDirectoryResetOnEachCall_AllowsCdToLeakAsync()
     {
         var rootDir = Path.GetTempPath();
-        var subDir = Path.Combine(rootDir, "af-shell-noconfine-" + Guid.NewGuid().ToString("N")[..8]);
+        var subDir = Path.Join(rootDir, "af-shell-noreset-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(subDir);
         try
         {
@@ -463,7 +546,7 @@ public sealed class LocalShellExecutorTests
             {
                 Mode = ShellMode.Persistent,
                 WorkingDirectory = rootDir,
-                ConfineWorkingDirectory = false,
+                DisableWorkingDirectoryResetOnEachCall = true,
                 Timeout = TimeSpan.FromSeconds(20),
             });
 

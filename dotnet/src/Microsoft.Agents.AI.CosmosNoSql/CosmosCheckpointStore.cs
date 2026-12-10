@@ -246,7 +246,7 @@ public class CosmosCheckpointStore<T> : JsonCheckpointStore, IDisposable
     /// Represents the result of a checkpoint query.
     /// </summary>
     [SuppressMessage("Performance", "CA1812:Avoid uninstantiated internal classes", Justification = "Instantiated by Cosmos DB query deserialization")]
-    private sealed class CheckpointQueryResult
+    internal sealed class CheckpointQueryResult
     {
         public string SessionId { get; set; } = string.Empty;
         public string CheckpointId { get; set; } = string.Empty;

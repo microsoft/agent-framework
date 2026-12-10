@@ -11,8 +11,8 @@ hosting libraries expose an application; infrastructure tooling deploys it.
 | Microsoft Foundry Agent Server | [Foundry hosted agents](https://learn.microsoft.com/agent-framework/hosting/foundry-hosted-agent) |
 | Durable execution or Azure Functions | [Durable agent samples](https://github.com/microsoft/agent-framework/tree/main/dotnet/samples/04-hosting/DurableAgents) and [durable workflow samples](https://github.com/microsoft/agent-framework/tree/main/dotnet/samples/04-hosting/DurableWorkflows) |
 
-`Microsoft.Agents.AI.Hosting` registers agents and workflows with dependency injection (`AddAIAgent(...)`,
-`WithSessionStore(...)`, `WithAITool(...)`). Protocol adapters sit on top of it for ASP.NET Core: OpenAI-compatible
+`Microsoft.Agents.AI.Hosting` registers agents and workflows with dependency injection. Protocol adapters sit on top
+of it for ASP.NET Core: OpenAI-compatible
 Responses, Chat Completions, and Conversations (`Microsoft.Agents.AI.Hosting.OpenAI`), A2A
 (`Microsoft.Agents.AI.Hosting.A2A.AspNetCore`), and AG-UI (`Microsoft.Agents.AI.Hosting.AGUI.AspNetCore`).
 `Microsoft.Agents.AI.Foundry.Hosting` is specific to the Foundry Agent Server. Check current package maturity (most

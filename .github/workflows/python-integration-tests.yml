@@ -19,12 +19,6 @@ on:
     secrets:
       ANTHROPIC_API_KEY:
         required: true
-      AZURE_CLIENT_ID:
-        required: true
-      AZURE_TENANT_ID:
-        required: true
-      AZURE_SUBSCRIPTION_ID:
-        required: true
       FOUNDRY_MODELS_API_KEY:
         required: false
       OPENAI__APIKEY:
@@ -44,7 +38,7 @@ jobs:
     timeout-minutes: 15
     services:
       qdrant:
-        image: qdrant/qdrant:v1.16.2
+        image: qdrant/qdrant:v1.16.2@sha256:dab6de32f7b2cc599985a7c764db3e8b062f70508fb85ca074aa856f829bf335
         env:
           QDRANT__TELEMETRY_DISABLED: "true"
         ports:
@@ -208,7 +202,6 @@ jobs:
     name: Python Integration Tests - Azure OpenAI
     permissions:
       contents: read
-      id-token: write
     runs-on: ubuntu-latest
     environment: integration
     timeout-minutes: 60
@@ -232,12 +225,6 @@ jobs:
         with:
           python-version: ${{ env.UV_PYTHON }}
           os: ${{ runner.os }}
-      - name: Azure CLI Login
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: Test with pytest (Azure OpenAI integration)
         run: >
           uv run pytest --import-mode=importlib
@@ -263,6 +250,11 @@ jobs:
     runs-on: ubuntu-latest
     environment: integration
     timeout-minutes: 60
+    services:
+      ollama:
+        image: ollama/ollama:0.40.18@sha256:1cabd20e1762a7a8444bf4a7110b346d923cd77ab6c97c984434140638c913ec
+        ports:
+          - 11434:11434
     env:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       ANTHROPIC_CHAT_MODEL: ${{ vars.ANTHROPIC_CHAT_MODEL_ID }}
@@ -284,37 +276,36 @@ jobs:
         with:
           python-version: ${{ env.UV_PYTHON }}
           os: ${{ runner.os }}
-      - name: Install Ollama
-        run: curl -fsSL https://ollama.com/install.sh | sh
-        working-directory: .
       - name: Cache Ollama models
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.ollama/models
           key: ollama-models-qwen2.5-1.5b-nomic-embed-text-v1
-      - name: Start Ollama and pull models
+      - name: Wait for Ollama and pull models
         run: |
-          # Stop any Ollama instance auto-started by the install script
-          pkill ollama || true
-          sleep 2
-          ollama serve &
+          set -euo pipefail
           for i in $(seq 1 30); do
             if curl -sf http://localhost:11434/api/tags > /dev/null 2>&1; then
               break
             fi
             sleep 1
           done
+          curl --fail --silent http://localhost:11434/api/tags > /dev/null
+          mkdir -p ~/.ollama/models
+          docker exec "${{ job.services.ollama.id }}" mkdir -p /root/.ollama/models
+          docker cp ~/.ollama/models/. "${{ job.services.ollama.id }}:/root/.ollama/models/"
           # Pull models with retry for transient 429 rate limits
           for model in qwen2.5:1.5b nomic-embed-text; do
             pulled=false
             for attempt in 1 2 3; do
-              if ollama pull "$model"; then
+              if docker exec "${{ job.services.ollama.id }}" ollama pull "$model"; then
                 pulled=true
                 break
               fi
               echo "Retry $attempt for $model (waiting 15s)..."
               sleep 15
             done
+            docker cp "${{ job.services.ollama.id }}:/root/.ollama/models/." ~/.ollama/models/
             if [ "$pulled" != "true" ]; then
               echo "ERROR: Failed to pull $model after 3 attempts"
               exit 1
@@ -377,7 +368,6 @@ jobs:
     name: Python Integration Tests - Foundry
     permissions:
       contents: read
-      id-token: write
     runs-on: ubuntu-latest
     environment: integration
     timeout-minutes: 60
@@ -389,7 +379,6 @@ jobs:
       FOUNDRY_MODELS_ENDPOINT: ${{ vars.FOUNDRY_MODELS_ENDPOINT || '' }}
       FOUNDRY_MODELS_API_KEY: ${{ secrets.FOUNDRY_MODELS_API_KEY || '' }}
       FOUNDRY_EMBEDDING_MODEL: ${{ vars.FOUNDRY_EMBEDDING_MODEL || '' }}
-      FOUNDRY_IMAGE_EMBEDDING_MODEL: ${{ vars.FOUNDRY_IMAGE_EMBEDDING_MODEL || '' }}
       LOCAL_MCP_URL: ${{ vars.LOCAL_MCP__URL }}
     defaults:
       run:
@@ -405,12 +394,6 @@ jobs:
         with:
           python-version: ${{ env.UV_PYTHON }}
           os: ${{ runner.os }}
-      - name: Azure CLI Login
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: Test with pytest
         timeout-minutes: 15
         run: >
@@ -434,7 +417,6 @@ jobs:
     name: Python Integration Tests - Foundry Hosting
     permissions:
       contents: read
-      id-token: write
     runs-on: ubuntu-latest
     environment: integration
     timeout-minutes: 60
@@ -455,12 +437,6 @@ jobs:
         with:
           python-version: ${{ env.UV_PYTHON }}
           os: ${{ runner.os }}
-      - name: Azure CLI Login
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - name: Test with pytest (Foundry Hosting integration)
         timeout-minutes: 15
         run: >
@@ -487,7 +463,7 @@ jobs:
     timeout-minutes: 60
     services:
       cosmosdb:
-        image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview
+        image: mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview@sha256:c274ac17c19a5f74dbadbc99f259bc49a8640a03f6789f54d7f76cbfc33ff6b6
         ports:
           - 8081:8081
     env:
@@ -631,7 +607,7 @@ jobs:
       contents: read
     services:
       redis:
-        image: redis:8.0.3
+        image: redis:8.0.3@sha256:be0a135f1955140436b9114da96dd22fbedb874469400b6ef458cc0d42155de0
         ports:
           - 6379:6379
         options: >-

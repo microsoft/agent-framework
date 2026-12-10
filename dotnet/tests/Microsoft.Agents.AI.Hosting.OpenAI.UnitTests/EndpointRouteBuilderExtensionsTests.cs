@@ -20,7 +20,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient chatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", chatClient);
-        builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
         AIAgent agent = app.Services.GetRequiredKeyedService<AIAgent>("agent");
@@ -32,7 +32,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         AssertFeatureUsed(74);
     }
 
-    private static void AssertFeatureUsed(int featureIndex)
+    internal static void AssertFeatureUsed(int featureIndex)
     {
 #pragma warning disable MAAI001
         string userAgent = FeatureUsage.ApplyToUserAgent(string.Empty);
@@ -102,7 +102,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
         builder.AddOpenAIResponses();
-        builder.AddAIAgent(invalidName, "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent(invalidName, "Instructions", chatClientServiceKey: "chat-client");
         using WebApplication app = builder.Build();
         AIAgent agent = app.Services.GetRequiredKeyedService<AIAgent>(invalidName);
 
@@ -130,7 +130,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent(validName, "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent(validName, "Instructions", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
         AIAgent agent = app.Services.GetRequiredKeyedService<AIAgent>(validName);
@@ -150,7 +150,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
         AIAgent agent = app.Services.GetRequiredKeyedService<AIAgent>("agent");
@@ -170,8 +170,8 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent("agent1", "Instructions1", chatClientServiceKey: "chat-client");
-        builder.AddAIAgent("agent2", "Instructions2", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent("agent1", "Instructions1", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent("agent2", "Instructions2", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
         AIAgent agent1 = app.Services.GetRequiredKeyedService<AIAgent>("agent1");
@@ -194,7 +194,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent(longName, "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent(longName, "Instructions", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
         AIAgent agent = app.Services.GetRequiredKeyedService<AIAgent>(longName);
@@ -214,7 +214,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent("test-agent", "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent("test-agent", "Instructions", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
 
@@ -251,7 +251,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent("test-agent", "Instructions", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent("test-agent", "Instructions", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
 
@@ -261,7 +261,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that MapOpenAIResponses throws ArgumentNullException for null endpoints when using IHostedAgentBuilder.
+    /// Verifies that MapOpenAIResponses throws ArgumentNullException for null endpoints when using IAgentHostBuilder.
     /// </summary>
     [Fact]
     public void MapOpenAIResponses_WithAgentBuilder_NullEndpoints_ThrowsArgumentNullException()
@@ -271,7 +271,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
 
         // Act & Assert
         ArgumentNullException exception = Assert.Throws<ArgumentNullException>(() =>
@@ -292,7 +292,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
-        IHostedAgentBuilder agentBuilder = null!;
+        IAgentHostBuilder agentBuilder = null!;
 
         // Act & Assert
         ArgumentNullException exception = Assert.Throws<ArgumentNullException>(() =>
@@ -302,7 +302,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that MapOpenAIResponses with IHostedAgentBuilder correctly resolves and maps the agent.
+    /// Verifies that MapOpenAIResponses with IAgentHostBuilder correctly resolves and maps the agent.
     /// </summary>
     [Fact]
     public void MapOpenAIResponses_WithAgentBuilder_Succeeds()
@@ -311,7 +311,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent("agent", "Instructions", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
 
@@ -321,7 +321,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that MapOpenAIResponses with IHostedAgentBuilder and custom path works correctly.
+    /// Verifies that MapOpenAIResponses with IAgentHostBuilder and custom path works correctly.
     /// </summary>
     [Fact]
     public void MapOpenAIResponses_WithAgentBuilder_CustomPath_Succeeds()
@@ -330,7 +330,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent("my-agent", "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent("my-agent", "Instructions", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
 
@@ -340,7 +340,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that multiple agents can be mapped using IHostedAgentBuilder.
+    /// Verifies that multiple agents can be mapped using IAgentHostBuilder.
     /// </summary>
     [Fact]
     public void MapOpenAIResponses_WithAgentBuilder_MultipleAgents_Succeeds()
@@ -349,8 +349,8 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agent1Builder = builder.AddAIAgent("agent1", "Instructions1", chatClientServiceKey: "chat-client");
-        IHostedAgentBuilder agent2Builder = builder.AddAIAgent("agent2", "Instructions2", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agent1Builder = builder.AddChatClientAgent("agent1", "Instructions1", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agent2Builder = builder.AddChatClientAgent("agent2", "Instructions2", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
 
@@ -361,7 +361,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that IHostedAgentBuilder overload validates agent name characters.
+    /// Verifies that IAgentHostBuilder overload validates agent name characters.
     /// </summary>
     [Theory]
     [InlineData("agent with spaces")]
@@ -374,7 +374,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent(invalidName, "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent(invalidName, "Instructions", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
 
@@ -386,7 +386,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that IHostedAgentBuilder overload accepts valid agent names.
+    /// Verifies that IAgentHostBuilder overload accepts valid agent names.
     /// </summary>
     [Theory]
     [InlineData("agent-name")]
@@ -400,7 +400,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent(validName, "Instructions", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agentBuilder = builder.AddChatClientAgent(validName, "Instructions", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
 
@@ -410,7 +410,7 @@ public sealed class EndpointRouteBuilderExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that IHostedAgentBuilder overload with custom paths can be specified.
+    /// Verifies that IAgentHostBuilder overload with custom paths can be specified.
     /// </summary>
     [Fact]
     public void MapOpenAIResponses_WithAgentBuilder_MultipleAgentsWithCustomPaths_Succeeds()
@@ -419,8 +419,8 @@ public sealed class EndpointRouteBuilderExtensionsTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient();
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        IHostedAgentBuilder agent1Builder = builder.AddAIAgent("agent1", "Instructions1", chatClientServiceKey: "chat-client");
-        IHostedAgentBuilder agent2Builder = builder.AddAIAgent("agent2", "Instructions2", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agent1Builder = builder.AddChatClientAgent("agent1", "Instructions1", chatClientServiceKey: "chat-client");
+        IAgentHostBuilder agent2Builder = builder.AddChatClientAgent("agent2", "Instructions2", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
         using WebApplication app = builder.Build();
 

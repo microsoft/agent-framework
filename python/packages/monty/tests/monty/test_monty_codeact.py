@@ -209,11 +209,11 @@ class _FakeMonty:
 def fake_monty_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Install a fake ``pydantic_monty`` module for the duration of each test."""
     fake = types.ModuleType("pydantic_monty")
-    fake.AsyncMonty = _FakeMonty  # type: ignore[attr-defined] # ty: ignore[unresolved-attribute]
-    fake.MontyComplete = _FakeMontyComplete  # type: ignore[attr-defined] # ty: ignore[unresolved-attribute]
-    fake.AsyncFunctionSnapshot = _FakeFunctionSnapshot  # type: ignore[attr-defined] # ty: ignore[unresolved-attribute]
-    fake.AsyncFutureSnapshot = _FakeFutureSnapshot  # type: ignore[attr-defined] # ty: ignore[unresolved-attribute]
-    fake.AsyncNameLookupSnapshot = _FakeNameLookupSnapshot  # type: ignore[attr-defined] # ty: ignore[unresolved-attribute]
+    fake.AsyncMonty = _FakeMonty  # type: ignore[attr-defined] # ty: ignore[missing-attribute]
+    fake.MontyComplete = _FakeMontyComplete  # type: ignore[attr-defined] # ty: ignore[missing-attribute]
+    fake.AsyncFunctionSnapshot = _FakeFunctionSnapshot  # type: ignore[attr-defined] # ty: ignore[missing-attribute]
+    fake.AsyncFutureSnapshot = _FakeFutureSnapshot  # type: ignore[attr-defined] # ty: ignore[missing-attribute]
+    fake.AsyncNameLookupSnapshot = _FakeNameLookupSnapshot  # type: ignore[attr-defined] # ty: ignore[missing-attribute]
 
     monkeypatch.setitem(sys.modules, "pydantic_monty", fake)
     _current_script[0] = None

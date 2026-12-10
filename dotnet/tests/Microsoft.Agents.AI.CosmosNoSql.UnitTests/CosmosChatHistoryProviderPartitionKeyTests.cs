@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -136,6 +137,56 @@ public sealed class CosmosChatHistoryProviderPartitionKeyTests
         // Assert
         Assert.Same(expectedException, exception);
         Assert.Same(state, observedState);
+    }
+
+    [Fact]
+    public async Task ClearMessagesAsync_SkipsEmptyIdsAndExecutesOnlyNonemptyBatchesAsync()
+    {
+        // Arrange
+        const string ConversationId = "conversation";
+        var key = new PartitionKey(ConversationId);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var emptyPage = new Mock<FeedResponse<string>>();
+        IEnumerable<string> emptyIds = [string.Empty];
+        emptyPage.Setup(p => p.GetEnumerator()).Returns(emptyIds.GetEnumerator);
+        var populatedPage = new Mock<FeedResponse<string>>();
+        IEnumerable<string> ids = ["message-one", string.Empty, "message-two"];
+        populatedPage.Setup(p => p.GetEnumerator()).Returns(ids.GetEnumerator);
+        var feed = new Mock<FeedIterator<string>>();
+        feed.SetupSequence(f => f.HasMoreResults).Returns(true).Returns(true).Returns(false);
+        feed.SetupSequence(f => f.ReadNextAsync(cancellationToken)).ReturnsAsync(emptyPage.Object).ReturnsAsync(populatedPage.Object);
+        var batch = new Mock<TransactionalBatch>(MockBehavior.Strict);
+        batch.Setup(b => b.DeleteItem("message-one", null)).Returns(batch.Object);
+        batch.Setup(b => b.DeleteItem("message-two", null)).Returns(batch.Object);
+        batch.Setup(b => b.ExecuteAsync(cancellationToken)).ReturnsAsync(new Mock<TransactionalBatchResponse>().Object);
+        var container = new Mock<Container>(MockBehavior.Strict);
+        container.Setup(c => c.GetItemQueryIterator<string>(
+            It.IsAny<QueryDefinition>(),
+            null,
+            It.Is<QueryRequestOptions>(options => options.PartitionKey.Equals(key) && options.MaxItemCount == 3)))
+            .Returns(feed.Object);
+        container.Setup(c => c.CreateTransactionalBatch(key)).Returns(batch.Object);
+        var client = new Mock<CosmosClient>();
+        client.SetupGet(c => c.ClientOptions).Returns(new CosmosClientOptions());
+        client.Setup(c => c.GetContainer("database", "container")).Returns(container.Object);
+        using var provider = new CosmosChatHistoryProvider(client.Object, "database", "container",
+            _ => new CosmosChatHistoryProvider.State(ConversationId))
+        {
+            MaxItemCount = 3,
+        };
+
+        // Act
+        var count = await provider.ClearMessagesAsync(null, cancellationToken);
+
+        // Assert
+        Assert.Equal(2, count);
+        batch.Verify(b => b.DeleteItem("message-one", null), Times.Once);
+        batch.Verify(b => b.DeleteItem("message-two", null), Times.Once);
+        batch.Verify(b => b.ExecuteAsync(cancellationToken), Times.Once);
+        var queryCall = Assert.Single(container.Invocations, i => i.Method.Name == nameof(Container.GetItemQueryIterator));
+        var query = Assert.IsType<QueryDefinition>(queryCall.Arguments[0]);
+        Assert.Contains(("@conversationId", ConversationId), query.GetQueryParameters());
+        Assert.Contains(("@type", "ChatMessage"), query.GetQueryParameters());
     }
 
     [Fact]

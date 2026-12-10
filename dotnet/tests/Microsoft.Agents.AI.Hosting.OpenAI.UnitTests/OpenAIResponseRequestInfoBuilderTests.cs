@@ -92,6 +92,63 @@ public sealed class OpenAIResponseRequestInfoBuilderTests
         Assert.Null(info.ToolChoice);
     }
 
+    /// <summary>An explicit choice without a function equivalent remains distinguishable from omission.</summary>
+    [Theory]
+    [InlineData("""{"type":"file_search"}""")]
+    [InlineData("""{"name":"lookup"}""")]
+    [InlineData("""{"type":2,"name":"lookup"}""")]
+    [InlineData("""{"type":"function"}""")]
+    [InlineData("""{"type":"function","name":42}""")]
+    [InlineData("""{"type":"function","name":""}""")]
+    [InlineData("[]")]
+    public void ToRequestInfo_PreservesPresenceOfUnmappedChoice(string json)
+    {
+        // Arrange
+        var request = CreateRequestWithToolChoice(json);
+
+        // Act
+        var info = request.ToRequestInfo();
+
+        // Assert
+        Assert.True(info.HasToolChoice);
+        Assert.Null(info.ToolChoice);
+    }
+
+    /// <summary>Extracting client functions leaves other wire descriptors available to the host in order.</summary>
+    [Fact]
+    public void ConvertClientFunctionTools_PartitionsMixedDescriptors()
+    {
+        // Arrange
+        JsonElement[] tools =
+        [
+            ParseElement("""{"type":"file_search","vector_store_ids":["vs_notes"]}"""),
+            ParseElement("""{"type":"function","name":"read_title"}"""),
+            ParseElement("""{"type":"function","name":""}"""),
+            ParseElement("""{"type":"function","name":"read_page","parameters":[],"description":42,"strict":"true"}"""),
+            ParseElement("""{"type":"extension"}""")
+        ];
+
+        // Act
+        var (clientTools, remainingTools) = tools.ConvertClientFunctionTools();
+
+        // Assert
+        Assert.NotNull(clientTools);
+        Assert.Collection(clientTools,
+            tool => Assert.Equal("read_title", Assert.IsAssignableFrom<AIFunctionDeclaration>(tool).Name),
+            tool =>
+            {
+                var function = Assert.IsAssignableFrom<AIFunctionDeclaration>(tool);
+                Assert.Equal("read_page", function.Name);
+                Assert.Equal(JsonValueKind.Object, function.JsonSchema.ValueKind);
+                Assert.False(function.AdditionalProperties.ContainsKey("strict"));
+            });
+        Assert.NotNull(remainingTools);
+        Assert.Collection(remainingTools,
+            tool => Assert.True(JsonElement.DeepEquals(tools[0], tool)),
+            tool => Assert.True(JsonElement.DeepEquals(tools[2], tool)),
+            tool => Assert.True(JsonElement.DeepEquals(tools[4], tool)));
+    }
+
     [Fact]
     public void ToRequestInfo_PreservesFunctionToolAsRawTool()
     {

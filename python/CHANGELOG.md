@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.27.0] - 2026-12-08
+
+### Added
+- **agent-framework-core**, **agent-framework-hyperlight**, **agent-framework-monty**: Preserve MCP server information-flow labels on generated tool results and retain restrictions across retries, persistence, and replay ([#9879](https://github.com/microsoft/agent-framework/pull/9879))
+- **samples**: Add a Freehand-inspired harness example ([#10631](https://github.com/microsoft/agent-framework/pull/10631))
+
+### Changed
+- **agent-framework-core**: [BREAKING] Reject absolute, rooted, and drive-prefixed `FileCheckpointStorage` IDs before path resolution; use relative checkpoint IDs such as `./Round-A` ([#10479](https://github.com/microsoft/agent-framework/pull/10479))
+- **agent-framework-tools**: [BREAKING] Require full paths for configured shells and Docker runtimes, reject relative `PATH` entries, and rename `confine_workdir` to `disable_workdir_reset_on_each_call` ([#10318](https://github.com/microsoft/agent-framework/pull/10318), [#10487](https://github.com/microsoft/agent-framework/pull/10487))
+
+  **Migration:** Pass a full path to `shell`, `AGENT_FRAMEWORK_SHELL`, and the required `DockerShellTool(docker_binary=...)`. On Linux and macOS, provide a `PATH` containing at least one absolute directory when using `LocalShellTool(clean_env=True)`. Replace `confine_workdir=True` by omitting the option; replace `confine_workdir=False` with `disable_workdir_reset_on_each_call=True`. Commands no longer discover executables through relative `PATH` entries; invoke a local executable with `./tool` or `.\tool`.
+- **agent-framework-monty**: Run guest code in worker processes without blocking the event loop and apply a 30-second execution limit by default; concurrent calls can overlap, while calls sharing writable mounts are serialized ([#10312](https://github.com/microsoft/agent-framework/pull/10312))
+
+  **Migration:** Set `resource_limits={"max_feed_duration_secs": <seconds>}` for a longer limit. To remove the default, set `resource_limits={"max_feed_duration_secs": None}`; passing `resource_limits=None` keeps the 30-second default. Bound application concurrency when running many guest programs.
+- **agent-framework-hyperlight**: Require Hyperlight SDK packages 0.10.x ([#10434](https://github.com/microsoft/agent-framework/pull/10434))
+- **agent-framework-devui**: Add framing headers to DevUI responses ([#10404](https://github.com/microsoft/agent-framework/pull/10404))
+- **agent-framework-ag-ui**, **agent-framework-redis**: Expand supported AG-UI protocol versions and Redis versions. With Redis 8, configure injected Redis clients with `protocol=2` ([#10435](https://github.com/microsoft/agent-framework/pull/10435))
+- **agent-framework-azure-cosmos-memory**: [BREAKING] Leave injected memory clients configured and owned by the caller; validate their topology without initializing or closing them ([#10457](https://github.com/microsoft/agent-framework/pull/10457))
+
+  **Migration:** Initialize an injected client with `create_memory_store()` or `connect_cosmos()` before entering the provider, and configure cadence on the client with `cadence_thresholds`. The provider ignores `prompts_dir`, `auto_extract`, and `processor_config` for injected clients and warns when those options are supplied.
+- **agent-framework-azure-ai-search**: [BREAKING] Give injected search clients precedence over connection settings and keep them caller-owned ([#10455](https://github.com/microsoft/agent-framework/pull/10455))
+
+  **Migration:** Close injected clients in application code. `managed_client=True` no longer transfers ownership and emits a deprecation warning; pass connection settings instead when the connector should create and close the client.
+- **agent-framework-hosting**, **agent-framework-hosting-a2a**, **agent-framework-hosting-mcp**, **agent-framework-hosting-responses**, **agent-framework-hosting-telegram**: [BREAKING] Harden workflow state, response-option, MCP error, A2A input-mode, and Telegram file-URL defaults. Add opt-in caller-scoped session keys ([#10492](https://github.com/microsoft/agent-framework/pull/10492))
+
+  **Migration:** Pass `allowed_options` to `responses_to_run()` when forwarding options outside its default allow-list. Use `WorkflowState` for workflow agents instead of `AgentState`. With A2A `input_modes`, URL parts are now validated; Telegram file resolvers must return a `data:` URI or a credential-free URL. MCP failures now return an error result with fixed text instead of exposing exception text through a JSON-RPC error.
+- **agent-framework-core**: Clarify that recorded approval for a mixed tool batch is not revoked by changing `approval_mode` before resume ([#10481](https://github.com/microsoft/agent-framework/pull/10481))
+- **agent-framework-declarative**: [BREAKING] Store external-loop continuations per request. Runs checkpointed by an older version while waiting for external input cannot resume; restart those workflow runs ([#10600](https://github.com/microsoft/agent-framework/pull/10600))
+- **agent-framework-declarative**: Enforce MCP catalog page and item limits on the reserved `tools/list` operation and send approved tool arguments unchanged ([#10601](https://github.com/microsoft/agent-framework/pull/10601), [#10602](https://github.com/microsoft/agent-framework/pull/10602))
+- **agent-framework-foundry**, **agent-framework-cohere**, **agent-framework-azure-contentunderstanding**, **agent-framework-foundry-hosting**: [BREAKING] Move Foundry Models embeddings to the resource's OpenAI-compatible route, remove image support and legacy serverless inference hosts, add Cohere multimodal embedding clients, and update dependent Foundry version bounds ([#10493](https://github.com/microsoft/agent-framework/pull/10493))
+
+  **Migration:** Use `FoundryEmbeddingClient` for text embeddings on a Foundry resource endpoint. Move Cohere image or multimodal embeddings to `CohereEmbeddingClient` or `CohereFoundryEmbeddingClient` from `agent-framework-cohere`. Remove `text_client`, `image_client`, and `image_model`; legacy `*.inference.ai.azure.com` and `*.models.ai.azure.com` endpoints are not supported.
+- **agent-framework-core**: Refresh retained MCP tool descriptions and schemas after a successful reload while preserving tool instances and caller configuration ([#10572](https://github.com/microsoft/agent-framework/pull/10572))
+- **agent-framework-core**: Forward new invocation and client kwargs when resuming nested workflows ([#10476](https://github.com/microsoft/agent-framework/pull/10476))
+- **agent-framework-core**: Support both legacy and current OpenTelemetry logs APIs; logging export with SDK 1.46 or later requires `opentelemetry-instrumentation-logging` ([#10620](https://github.com/microsoft/agent-framework/pull/10620))
+- **tests**: Harden Python CI permissions, isolate integration jobs, and run API compatibility checks with standard pull-request permissions ([#10424](https://github.com/microsoft/agent-framework/pull/10424), [#10426](https://github.com/microsoft/agent-framework/pull/10426), [#10453](https://github.com/microsoft/agent-framework/pull/10453), [#10467](https://github.com/microsoft/agent-framework/pull/10467))
+- **tooling**: Exclude packages published to PyPI in the previous seven days from new root and Lab dependency resolutions; existing frozen locks remain unchanged ([#10643](https://github.com/microsoft/agent-framework/pull/10643))
+- **docs**: Require Python draft release titles to match the full `python-<version>` tag ([#10311](https://github.com/microsoft/agent-framework/pull/10311))
+
+### Fixed
+- **agent-framework-azure-documentdb**: Convert BSON `Int64` values and raw BSON document mappings to ordinary Python integers and dictionaries on reads ([#10460](https://github.com/microsoft/agent-framework/pull/10460))
+- **agent-framework-hosting-mcp**: Reject agent results that request external input instead of returning them as successful MCP results ([#10478](https://github.com/microsoft/agent-framework/pull/10478))
+- **agent-framework-declarative**: Validate registered function-tool inputs before invocation and limit agent-loading logs to the exception type while preserving full errors for callers ([#10503](https://github.com/microsoft/agent-framework/pull/10503), [#10502](https://github.com/microsoft/agent-framework/pull/10502))
+- **agent-framework-github-copilot**: Send an empty text result to GitHub Copilot when a tool returns no text instead of a `Content` list representation ([#10272](https://github.com/microsoft/agent-framework/pull/10272))
+- **agent-framework-ag-ui**: Preserve HTTP status errors for rejected streamed responses ([#10403](https://github.com/microsoft/agent-framework/pull/10403))
+- **docs**: Remove a broken community-project link and clarify MCP tool auto-approval name-collision guidance ([#10517](https://github.com/microsoft/agent-framework/pull/10517), [#10491](https://github.com/microsoft/agent-framework/pull/10491))
+
 ## [1.26.0] - 2026-11-12
 
 ### Added
@@ -19,9 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **agent-framework-github-copilot**: [BREAKING] Require GitHub Copilot CLI 1.0.85 or later and fail startup when its version is older or cannot be determined ([#10156](https://github.com/microsoft/agent-framework/pull/10156))
 
   **Migration:** Upgrade custom runtimes selected by `cli_path`, `GITHUB_COPILOT_CLI_PATH`, or `COPILOT_CLI_PATH` to CLI 1.0.85 or later. Default SDK installations already meet this minimum: the existing SDK floor, 1.0.16, bundles CLI 1.0.90. This integration releases as 2.2.0 with the additive structured-output support.
-- **agent-framework-hyperlight**: [BREAKING] Interrupt cancelled guest execution and apply a finite 30-second execution budget by default, using the released Hyperlight SDK 0.9.0 interruption API ([#10152](https://github.com/microsoft/agent-framework/pull/10152))
+- **agent-framework-hyperlight**: [BREAKING] Interrupt cancelled guest execution and apply a finite 30-second execution budget by default, using the Hyperlight SDK interruption API ([#10152](https://github.com/microsoft/agent-framework/pull/10152))
 
-  **Migration:** Set a larger positive, finite `execution_timeout_seconds` on `HyperlightCodeActProvider` or `HyperlightExecuteCodeTool` when workloads need more than 30 seconds. Timeouts return error content; caller cancellation propagates `asyncio.CancelledError`. Runtime initialization and host callbacks cannot be interrupted and must enforce their own limits.
+  **Migration:** Guest execution requires an SDK that provides `Sandbox.interrupt_handle()`, documented for Hyperlight SDK 0.9.0 or later. Installation permits SDK 0.8.0 but does not add a fallback for older SDKs. Set a larger positive, finite `execution_timeout_seconds` on `HyperlightCodeActProvider` or `HyperlightExecuteCodeTool` when workloads need more than 30 seconds. Timeouts return error content; caller cancellation propagates `asyncio.CancelledError`. Runtime initialization and host callbacks cannot be interrupted and must enforce their own limits.
 - **agent-framework-declarative**: Create the experimental default `AgentFactory` only when a workflow needs an agent, while retaining environment-file loading during workflow-factory initialization ([#10114](https://github.com/microsoft/agent-framework/pull/10114))
 - **agent-framework**, **agent-framework-core**: Advance the exact Core pin and standard-install dependency cohort to the versions in this release, including GitHub Copilot 2.2.
 - **agent-framework-ag-ui**, **agent-framework-github-copilot**, **agent-framework-openai**, **agent-framework-redis**: Require Core 1.26 for FIDES replay-provenance hooks, alias-aware structured output, service-history continuation checks, or atomic approval-message grouping. Retain other Core floors under the strict API-usage policy.
@@ -31,6 +78,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **agent-framework-devui**, **tests**: Refresh exact development and tool dependencies, including uv, pytest-asyncio, prek, Ruff, pyrefly, PyYAML stubs, and the DevUI watchdog extra. Update the standalone Lab development dependencies separately; Lab remains outside this release batch.
 - **tests**: Apply minimal lint cleanups and exercise prepared OpenAI shell tools through the public SDK API instead of a removed private helper. The Cosmos Memory cleanup only removes a stale lint suppression and does not require a package release.
 - **agent-framework-core**, **docs**, **samples**: Correct workflow and sample docstrings, remove an unused telemetry sentinel, add the agent-framework-dxmt community project, and clarify the consumer-skill maintenance scope ([#10168](https://github.com/microsoft/agent-framework/pull/10168), [#10203](https://github.com/microsoft/agent-framework/pull/10203), [#10233](https://github.com/microsoft/agent-framework/pull/10233), [#10239](https://github.com/microsoft/agent-framework/pull/10239), [#10160](https://github.com/microsoft/agent-framework/pull/10160), [#10185](https://github.com/microsoft/agent-framework/pull/10185))
+- **docs**: Require Python draft release titles to exactly match the full release tag, including the `python-` prefix ([#10311](https://github.com/microsoft/agent-framework/pull/10311))
 - **tests**: Remove a nonexistent console entry point from the excluded standalone Lab project ([#10169](https://github.com/microsoft/agent-framework/pull/10169))
 
 ### Deprecated
@@ -39,6 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **Migration:** Use `FileMemoryProvider` with an `AgentFileStore`, such as `FileSystemAgentFileStore`, for new file-based memory. This is not a drop-in replacement: it uses a different storage layout, does not automatically extract memories or provide transcript history, and does not migrate existing files. Configure an explicit scope when memory must span sessions; the default is session-scoped.
 
 ### Fixed
+- **agent-framework-hyperlight**: Restore the minimum versions of `hyperlight-sandbox`, `hyperlight-sandbox-backend-wasm`, and `hyperlight-sandbox-python-guest` to 0.8.0, allowing installation with 0.8 or 0.9 packages while retaining the `<0.10` upper bounds ([#10313](https://github.com/microsoft/agent-framework/pull/10313))
 - **agent-framework-ag-ui**, **agent-framework-core**: Preserve backend Thread Snapshot provenance through AG-UI history normalization, keep fresh client results outside restored FIDES coverage, and fold new replay data before confirmation or approval safe-point snapshots. Retain authenticated approval-result authority and fail closed when service-owned history is unavailable ([#9878](https://github.com/microsoft/agent-framework/pull/9878))
 - **agent-framework-core**, **agent-framework-openai**: Bind FIDES policy state to the effective service-history continuation, require exact local-history coverage, and reject opaque, changed, malformed, or partially archived continuations before approval execution or model dispatch ([#9877](https://github.com/microsoft/agent-framework/pull/9877))
 - **agent-framework-core**: Classify unstamped replay conservatively, authenticate session-owned hidden placeholders, and bind approvals to canonical stored calls, exact live controls, and pending session snapshots ([#9876](https://github.com/microsoft/agent-framework/pull/9876))
@@ -2075,7 +2124,8 @@ Release candidate for **agent-framework-core** and **agent-framework-azure-ai** 
 
 For more information, see the [announcement blog post](https://devblogs.microsoft.com/foundry/introducing-microsoft-agent-framework-the-open-source-engine-for-agentic-ai-apps/).
 
-[Unreleased]: https://github.com/microsoft/agent-framework/compare/python-1.26.0...HEAD
+[Unreleased]: https://github.com/microsoft/agent-framework/compare/python-1.27.0...HEAD
+[1.27.0]: https://github.com/microsoft/agent-framework/compare/python-1.26.0...python-1.27.0
 [1.26.0]: https://github.com/microsoft/agent-framework/compare/python-1.25.0...python-1.26.0
 [1.25.0]: https://github.com/microsoft/agent-framework/compare/python-1.24.0...python-1.25.0
 [1.24.0]: https://github.com/microsoft/agent-framework/compare/python-1.23.0...python-1.24.0
