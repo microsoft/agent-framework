@@ -10,7 +10,7 @@ developer default; caller options cannot enable service-managed history.
 
 **Invocations does not store conversation history.** The sample's
 `InMemoryHistoryProvider` keeps model messages in the MAF `AgentSession`, which
-the host saves in its separate `invocation_sessions` store. That store uses
+the host saves in the `agent_sessions` store under an `invocations/` key. That store uses
 files locally and Foundry state storage when hosted. A later turn, even in a
 replacement host process, restores the history from the same trusted user and
 sandbox. Sandbox files remain in the Foundry sandbox; they are not part of

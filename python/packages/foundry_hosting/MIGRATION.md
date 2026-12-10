@@ -696,6 +696,15 @@ sandbox ownership. The independent AgentServer response store is not automatical
 Back up state and define cutover/rollback behavior; do not assume new-version pending approval snapshots can
 be round-tripped through the pre-RC adapter.
 
+**Invocations agent sessions move to the `agent_sessions` store.** Without `agent_session_store_provider`,
+`InvocationsHostServer` now uses the default `agent_sessions` store, as `ResponsesHostServer` does, and
+prefixes its keys with `invocations/`. Earlier versions of the new API used the store `invocation_sessions`
+with unprefixed keys. A deployed host that relies on the default therefore starts every session empty after
+the upgrade: history, provider state, and pending approvals in the old store are not read. To keep them, pass
+`agent_session_store_provider=AgentSessionStoreProvider(store_name="invocation_sessions")`; a supplied provider
+keeps unprefixed keys. Do not give one store name to a Responses host and an Invocations host through your own
+providers: only the Invocations host's default provider adds the prefix.
+
 Also verify that retained native workflow checkpoints use the same graph identity and checkpoint codecs, and
 that application custom providers preserve scoped isolation, session serialization, existing-snapshot reads,
 create-only writes, and ETag conditions. Unconditional upserts are not equivalent.

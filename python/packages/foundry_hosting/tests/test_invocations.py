@@ -344,14 +344,20 @@ async def _invoke_text(server: InvocationsHostServer, message: str) -> str:
 
 
 class TestSessionLifecycle:
-    async def test_default_invocations_store_is_separate_from_responses(self) -> None:
+    async def test_default_invocations_keys_do_not_collide_with_responses_keys_in_the_shared_store(self) -> None:
         storage_keys: list[str] = []
+        store_names: list[str] = []
         save = FoundryAgentSessionStore.set
+        real_get_or_create = FoundryStateStore.get_or_create
         turns: list[int] = []
 
         async def record_save(store: FoundryAgentSessionStore, key: str, session: AgentSession) -> None:
             storage_keys.append(key)
             await save(store, key, session)
+
+        async def capture_store_name(name: str, *, user_isolation: bool) -> FoundryStateStore:
+            store_names.append(name)
+            return await real_get_or_create(name, user_isolation=user_isolation)
 
         def update_session(session: AgentSession) -> None:
             session.state["turn"] = session.state.get("turn", 0) + 1
@@ -361,26 +367,63 @@ class TestSessionLifecycle:
         with (
             _request_context(session_id="session"),
             patch.object(FoundryAgentSessionStore, "set", record_save),
+            patch("agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create", new=capture_store_name),
         ):
             await server._handle_invoke(_make_request({"messages": "one"}))  # pyright: ignore[reportPrivateUsage]
 
+        # The default provider uses the store that the Responses agent host uses, with its own key prefix.
+        assert set(store_names) == {"agent_sessions"}
+        assert storage_keys == ["invocations/session"]
+        # A Responses conversation with the same ID as the Invocations session is a different item.
         responses_store = FoundryAgentSessionStore(FoundryAgentRequestContext())
-        key = storage_keys[0]
-        assert await responses_store.get(key) is None
+        assert await responses_store.get("session") is None
         responses_session = AgentSession(session_id="responses-session")
         responses_session.state["protocol"] = "responses"
-        await responses_store.set(key, responses_session)
+        await responses_store.set("session", responses_session)
         with _request_context(session_id="session"):
             await server._handle_invoke(_make_request({"messages": "two"}))  # pyright: ignore[reportPrivateUsage]
         assert turns == [1, 2]
-        restored = await responses_store.get(key)
+        restored = await responses_store.get("session")
         assert restored is not None
         assert restored.state == {"protocol": "responses"}
+        stored = await responses_store.get("invocations/session")
+        assert stored is not None and stored.session_id == "session" and stored.state["turn"] == 2
 
-    @pytest.mark.parametrize("provider_type", [AgentSessionStoreProvider, SubclassedSessionStoreProvider])
+    async def test_supplied_provider_keeps_unprefixed_keys_and_its_store_name(self) -> None:
+        store_names: list[str] = []
+        real_get_or_create = FoundryStateStore.get_or_create
+
+        async def capture_store_name(name: str, *, user_isolation: bool) -> FoundryStateStore:
+            store_names.append(name)
+            return await real_get_or_create(name, user_isolation=user_isolation)
+
+        def update_session(session: AgentSession) -> None:
+            session.state["turn"] = session.state.get("turn", 0) + 1
+
+        # Data written before the default store name changed stays readable through the old name.
+        legacy = FoundryAgentSessionStore(FoundryAgentRequestContext(), store_name="invocation_sessions")
+        earlier = AgentSession(session_id="session")
+        earlier.state["turn"] = 4
+        await legacy.set("session", earlier)
+
+        agent = _make_agent(response_text="ok", update_session=update_session)
+        server = InvocationsHostServer(
+            agent, agent_session_store_provider=AgentSessionStoreProvider(store_name="invocation_sessions")
+        )
+        with (
+            _request_context(session_id="session"),
+            patch("agent_framework_foundry_hosting._shared.FoundryStateStore.get_or_create", new=capture_store_name),
+        ):
+            await server._handle_invoke(_make_request({"messages": "next"}))  # pyright: ignore[reportPrivateUsage]
+
+        assert set(store_names) == {"invocation_sessions"}
+        assert agent.calls[-1]["session"].state["turn"] == 5
+        assert await legacy.get("invocations/session") is None
+
+    @pytest.mark.parametrize("provider_type", [None, AgentSessionStoreProvider, SubclassedSessionStoreProvider])
     @pytest.mark.parametrize("stream", [False, True])
     async def test_default_hosted_invocations_isolate_sandboxes_and_users(
-        self, stream: bool, provider_type: type[AgentSessionStoreProvider]
+        self, stream: bool, provider_type: type[AgentSessionStoreProvider] | None
     ) -> None:
         store_names: list[str] = []
         real_get_or_create = FoundryStateStore.get_or_create
@@ -404,7 +447,10 @@ class TestSessionLifecycle:
                 for sandbox_id, user_id in identities:
                     # A subclass of the default provider takes the same verified scope as the default itself.
                     server = InvocationsHostServer(
-                        agent, agent_session_store_provider=provider_type(store_name="invocation_sessions")
+                        agent,
+                        agent_session_store_provider=(
+                            None if provider_type is None else provider_type(store_name="custom_sessions")
+                        ),
                     )
                     server.config.is_hosted = True
                     server.config.session_id = ""
@@ -417,7 +463,8 @@ class TestSessionLifecycle:
 
         assert len(store_names) == 12
         assert len(set(store_names)) == len(identities)
-        assert all(name.startswith("invocation_sessions/v2/") and len(name) <= 128 for name in store_names)
+        root = "agent_sessions" if provider_type is None else "custom_sessions"
+        assert all(name.startswith(f"{root}/v2/") and len(name) <= 128 for name in store_names)
         assert all("sandbox" not in name and "user" not in name for name in store_names)
 
     @pytest.mark.parametrize("spec_version", ["2.0", "2.4"])

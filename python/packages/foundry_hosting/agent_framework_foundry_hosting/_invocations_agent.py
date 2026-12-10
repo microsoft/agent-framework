@@ -60,6 +60,9 @@ from ._shared import (
 logger = logging.getLogger(__name__)
 
 _NO_TEXT_RUN = Sentinel("_NO_TEXT_RUN")
+# The host's default provider shares the `agent_sessions` store with the Responses agent host, whose keys
+# are response and conversation IDs. This prefix keeps the two protocols' keys apart in that store.
+_DEFAULT_STORE_KEY_PREFIX = "invocations/"
 
 
 def _model_output_kind(content: Content) -> object:
@@ -195,8 +198,11 @@ class InvocationsHostServer(InvocationAgentServerHost):
 
         Keyword Args:
             openapi_spec: Application OpenAPI specification forwarded to AgentServer.
-            agent_session_store_provider: Conversation session storage. Defaults to Foundry storage when
-                hosted and file-backed storage locally. Default stores expire 30 days after the last write.
+            agent_session_store_provider: Conversation session storage. Defaults to an
+                `AgentSessionStoreProvider` with the `agent_sessions` store: Foundry storage when hosted and
+                file-backed storage locally. With this default the host prefixes its storage keys with
+                `invocations/`, because `ResponsesHostServer` uses the same store name. A supplied provider
+                keeps unprefixed keys. Default stores expire 30 days after the last write.
             parse_input: Sync or async parser receiving the Starlette `Request` and returning a
                 `ParsedHostedAgentRequest`. Without a parser, accept a JSON object with required `messages`
                 (a string, a serialized Microsoft Agent Framework
@@ -253,9 +259,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
         self._parse_input = parse_input
         self._extra_fields: ExtraFieldsPolicy = extra_fields
         self._agent_session_store_provider = (
-            AgentSessionStoreProvider(store_name="invocation_sessions")
-            if agent_session_store_provider is None
-            else agent_session_store_provider
+            AgentSessionStoreProvider() if agent_session_store_provider is None else agent_session_store_provider
         )
         self._owned_agent_session_store_provider = (
             self._agent_session_store_provider if agent_session_store_provider is None else None
@@ -305,6 +309,12 @@ class InvocationsHostServer(InvocationAgentServerHost):
         session_id = (
             json.dumps(partition_key, separators=(",", ":")) if isinstance(partition_key, tuple) else partition_key
         )
+        # A provider that the developer supplies keeps its keys, so its existing sessions stay readable.
+        storage_key = (
+            f"{_DEFAULT_STORE_KEY_PREFIX}{session_id}"
+            if self._owned_agent_session_store_provider is not None
+            else session_id
+        )
         try:
             provider = self._agent_session_store_provider
             if (
@@ -317,7 +327,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
                 session_store = provider.get_store_for_scope(scope=hosted_scope, platform_context=context)
             else:
                 session_store = provider.get_store(config=self.config, platform_context=context)
-            session = await session_store.get(session_id)
+            session = await session_store.get(storage_key)
             if session is None:
                 session = AgentSession(session_id=session_id)
         except Exception:
@@ -328,7 +338,7 @@ class InvocationsHostServer(InvocationAgentServerHost):
         finally:
             failure = sys.exc_info()[1]
             try:
-                await session_store.set(session_id, session)
+                await session_store.set(storage_key, session)
             except Exception as exc:
                 log_invocation_failure(logger, "Failed to persist invocation session")
                 if failure is None:

@@ -795,7 +795,7 @@ Outside Foundry none of the platform protections exist, and this package does no
 - **No trusted identity.** `x-agent-user-id`, `x-agent-foundry-call-id`, `x-agent-response-id` and
   `agent_session_id` are accepted as the client sent them, so `request.scope.user_id` is whatever the client
   claims. A client can read another user's stored response by sending that user's ID.
-- **No user isolation of agent sessions.** The local `agent_sessions` and `invocation_sessions` stores are shared
+- **No user isolation of agent sessions.** The local `agent_sessions` store is shared
   by all callers. Anyone who names the same conversation ID, `previous_response_id` or `agent_session_id` reads
   and continues the same `AgentSession`, including its history and pending approvals.
 - **All network interfaces by default.** The AgentServer SDK binds `0.0.0.0:8088` (or `PORT`). On a shared or
@@ -887,8 +887,17 @@ reading unscoped data by user alone is not safe.
 
 `ResponsesHostServer` and `InvocationsHostServer` persist the Agent Framework `AgentSession`
 durably. By default they use `FoundryAgentSessionStore`, backed by Foundry storage when hosted
-and file-based storage locally. Responses sessions use the `agent_sessions` logical store;
-Invocations sessions use the separate `invocation_sessions` store.
+and file-based storage locally. Both agent hosts use the `agent_sessions` logical store by default.
+Responses keys are response and conversation IDs. `InvocationsHostServer` prefixes its keys with
+`invocations/` when it uses its own default provider, so a Responses conversation and an Invocations
+session with the same ID are different items. `AgentSession.session_id` does not carry the prefix.
+
+The prefix applies only to the default provider that `InvocationsHostServer` creates. With a provider that
+you pass in `agent_session_store_provider`, the host writes unprefixed keys, so sessions that an application
+already stored stay readable. If you give one provider, or two providers with one store name, to a Responses
+host and an Invocations host, their keys share one namespace: use different store names. Earlier versions of
+`InvocationsHostServer` used the default store `invocation_sessions` with unprefixed keys. To keep reading
+those sessions, pass `AgentSessionStoreProvider(store_name="invocation_sessions")`.
 
 Each stored agent turn saves a snapshot under its **own** outer `response.id`. For a named `conversation`, a
 separate mutable conversation-head key is also updated. Loaded MAF sessions use PR1's ETag condition for that key:
@@ -1192,7 +1201,7 @@ The existing Invocations sandbox-routing and trusted user/call requirements appl
 including the verified `agent_session_id` query alternative when the platform
 does not configure `FOUNDRY_AGENT_SESSION_ID`. Body/header IDs cannot establish
 sandbox routing or select private checkpoints. The agent path still uses its
-separate `invocation_sessions` store, existing hooks/defaults and JSON/`delta` SSE
+session store, existing hooks/defaults and JSON/`delta` SSE
 contract. Agent-only `extra_fields` and
 `agent_session_store_provider` are rejected for native workflows rather than
 silently reinterpreted.
