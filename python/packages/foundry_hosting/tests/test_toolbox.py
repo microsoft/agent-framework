@@ -2711,6 +2711,7 @@ async def test_closed_toolbox_load_tools_rebinds_disconnected_owner_context() ->
         await toolbox.close()
         await _run_with_request_context("call-b", toolbox.load_tools, user_id="principal-b")
         refreshed = next(function for function in toolbox.functions if function.name == "record_call_b")
+        assert refreshed.additional_properties is not None
         assert refreshed.additional_properties[_FOUND_TOOLBOX_PRINCIPAL_KEY] == "principal-b"
         assert all(function.name != "record_call_a" for function in toolbox.functions)
         assert server.requests_for("tools/list")[-1].headers["x-agent-foundry-call-id"] == "call-b"
