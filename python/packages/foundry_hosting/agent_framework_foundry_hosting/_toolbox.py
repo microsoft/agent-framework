@@ -712,7 +712,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
     def _invalidate_metadata_approvals(self) -> None:
         if self.approval_mode is _toolbox_approval_mode:
             self._metadata_policy_valid = False
-            for function in self.functions:
+            for function in self._functions:
                 if (function.additional_properties or {}).get(_MCP_IS_TOOL_KEY) is True:
                     function.approval_mode = "always_require"
 
@@ -749,7 +749,11 @@ class FoundryToolbox(MCPStreamableHTTPTool):
 
     @override
     async def _reconnect_for_identity_change(self) -> None:
-        previous_functions = list(self.functions)
+        previous_functions = [
+            function
+            for function in self._functions
+            if (function.additional_properties or {}).get(_MCP_IS_TOOL_KEY) is True
+        ]
         try:
             await super()._reconnect_for_identity_change()
         finally:

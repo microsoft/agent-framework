@@ -2240,6 +2240,41 @@ async def test_failed_connect_discovery_invalidates_restored_tool_exemption_only
         assert not toolbox._metadata_policy_valid
 
 
+async def test_progressive_helpers_keep_approval_modes_after_failed_refresh_and_rebind() -> None:
+    server = ToolboxApprovalServer()
+    server.tools = [toolbox_tool("never")]
+    token = set_request_context(FoundryAgentRequestContext(call_id="shared", user_id="principal-a"))
+    try:
+        async with toolbox_connection(server, use_progressive_disclosure=True) as toolbox:
+            helpers = {
+                function.name: function
+                for function in toolbox.functions
+                if function.name in {"list_mcp_tools", "load_tool", "unload_tool"}
+            }
+            assert set(helpers) == {"list_mcp_tools", "load_tool", "unload_tool"}
+            assert all(function.approval_mode == "never_require" for function in helpers.values())
+
+            async def fail_discovery() -> None:
+                raise MCPError(-32000, "tools/list failed")
+
+            with (
+                patch.object(toolbox, "_load_tools_snapshot", side_effect=fail_discovery),
+                pytest.raises(MCPError, match="tools/list failed"),
+            ):
+                await toolbox.load_tools()
+
+            assert all(function.approval_mode == "never_require" for function in helpers.values())
+            await toolbox.load_tools()
+            await _run_with_request_context(
+                "shared",
+                lambda: toolbox.call_tool("learn___microsoft_docs_search"),
+                user_id="principal-b",
+            )
+            assert all(function.approval_mode == "never_require" for function in helpers.values())
+    finally:
+        reset_request_context(token)
+
+
 @pytest.mark.parametrize(
     ("initial_policy", "refreshed_policy"),
     [("always", "never"), ("never", "always")],
