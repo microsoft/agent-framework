@@ -2825,15 +2825,63 @@ class RawOpenAIChatClient(
                     )
                 )
             else:
+                provider_status = _provider_status(getattr(item, "status", None))
+                empty_local_call = bool(
+                    local_shell_tool_name
+                    and local_call_id
+                    and local_call_item_id
+                    and isinstance(raw_local_command_parts, list)
+                    and not raw_local_command_parts
+                )
                 contents.append(
                     Content.from_shell_tool_call(
                         call_id=local_call_id,
                         commands=[local_command] if local_command else [],
                         timeout_ms=getattr(getattr(item, "action", None), "timeout_ms", None),
-                        status=_provider_status(getattr(item, "status", None)),
-                        raw_representation=item,
+                        status=provider_status,
+                        # An empty ``local_shell_call`` has no replayable local form: its provider
+                        # payload only validates as ``local_shell_call``, which this client never
+                        # emits on replay. A call that ran no commands is equivalent to a
+                        # ``shell_call`` with an empty action, so record that shape and pair it with
+                        # the terminal output below instead of leaving an orphaned shell call.
+                        # The item id also goes into the serialized metadata, because
+                        # ``raw_representation`` does not survive ``Content.to_dict()``.
+                        additional_properties=(
+                            _openai_additional_properties(
+                                {
+                                    _OPENAI_SHELL_OUTPUT_TYPE_NAMESPACE_KEY: OPENAI_SHELL_OUTPUT_TYPE_SHELL_CALL,
+                                    _OPENAI_LOCAL_SHELL_CALL_ITEM_ID_NAMESPACE_KEY: local_call_item_id,
+                                },
+                                legacy={
+                                    OPENAI_SHELL_OUTPUT_TYPE_KEY: OPENAI_SHELL_OUTPUT_TYPE_SHELL_CALL,
+                                    OPENAI_LOCAL_SHELL_CALL_ITEM_ID_KEY: local_call_item_id,
+                                },
+                            )
+                            if empty_local_call
+                            else None
+                        ),
+                        raw_representation=(
+                            {
+                                "id": local_call_item_id,
+                                "type": "shell_call",
+                                "call_id": local_call_id,
+                                "status": provider_status or "completed",
+                                "environment": {"type": "local"},
+                                "action": {"commands": []},
+                            }
+                            if empty_local_call
+                            else item
+                        ),
                     )
                 )
+                if empty_local_call:
+                    contents.append(
+                        Content.from_shell_tool_result(
+                            call_id=local_call_id,
+                            outputs=[],
+                            additional_properties={_LOCAL_TOOL_RESULT_KEY: True},
+                        )
+                    )
         elif item_type == "shell_call_output":
             shell_output_call_id = getattr(item, "call_id", None) or ""
             shell_outputs: list[Content] = []
@@ -3072,6 +3120,8 @@ class RawOpenAIChatClient(
                 output["max_output_length"] = content.max_output_length
             return output
         payload = cls._serialize_provider_payload(content.raw_representation)
+        if payload is None:
+            payload = cls._rebuild_shell_call_payload(content, expected_type)
         if isinstance(payload, Mapping):
             typed_payload = cast("Mapping[str, Any]", payload)
             raw_call_id = typed_payload.get("call_id")
@@ -3091,6 +3141,32 @@ class RawOpenAIChatClient(
             f"Stateless replay cannot reconstruct {expected_type} for shell call {content.call_id!r}. "
             "Use service-side continuation or preserve the original provider response item."
         )
+
+    @classmethod
+    def _rebuild_shell_call_payload(cls, content: Content, expected_type: str) -> dict[str, Any] | None:
+        """Rebuild a shell call payload from the fields ``Content.to_dict()`` keeps.
+
+        ``raw_representation`` is dropped on serialization, so a call restored from a checkpoint
+        only carries its typed fields. An empty local shell call has everything needed to rebuild
+        the wire payload, which is what keeps a restored conversation replayable.
+        """
+        if expected_type != "shell_call" or not content.call_id:
+            return None
+        item_id = _get_openai_metadata(
+            content.additional_properties,
+            _OPENAI_LOCAL_SHELL_CALL_ITEM_ID_NAMESPACE_KEY,
+            OPENAI_LOCAL_SHELL_CALL_ITEM_ID_KEY,
+        )
+        payload: dict[str, Any] = {
+            "type": "shell_call",
+            "call_id": content.call_id,
+            "status": content.status or "completed",
+            "action": {"commands": list(content.commands or [])},
+        }
+        if isinstance(item_id, str) and item_id:
+            payload["id"] = item_id
+            payload["environment"] = {"type": "local"}
+        return payload
 
     @staticmethod
     def _serialize_provider_payload(value: Any) -> Any:
