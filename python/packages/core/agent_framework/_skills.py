@@ -51,14 +51,16 @@ import inspect
 import io
 import json
 import logging
+import math
 import os
 import re
 import time
 import zipfile
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from functools import lru_cache, partial
 from html import escape as xml_escape
@@ -80,10 +82,23 @@ from typing import (
     get_type_hints,
     runtime_checkable,
 )
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 import yaml
 from typing_extensions import Sentinel
+from yaml.events import (
+    AliasEvent,
+    DocumentEndEvent,
+    DocumentStartEvent,
+    Event,
+    MappingEndEvent,
+    MappingStartEvent,
+    ScalarEvent,
+    SequenceEndEvent,
+    SequenceStartEvent,
+    StreamEndEvent,
+    StreamStartEvent,
+)
 from yaml.nodes import MappingNode, Node, ScalarNode
 
 from ._feature_stage import ExperimentalFeature, experimental
@@ -109,6 +124,7 @@ from ._types import SKILL_CONTEXT_NAME_KEY
 if TYPE_CHECKING:
     from mcp import Client, ClientSession
     from mcp.shared.skills import Skill as MCPListedSkill
+    from mcp.shared.skills import SkillResource as MCPListedSkillResource
     from mcp.types import ReadResourceResult
 
     from ._agents import SupportsAgentRun
@@ -4744,6 +4760,8 @@ class MCPSkillResource(SkillResource):
         name: str,
         result: ReadResourceResult,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
+        _verified_content: str | bytes | None = None,
+        _result_adapter: _SkillResultAdapter | None = None,
     ) -> None:
         """Initialize an MCPSkillResource.
 
@@ -4751,10 +4769,15 @@ class MCPSkillResource(SkillResource):
             name: The resource name (e.g. a relative path or identifier).
             result: The result returned by the MCP server's ``resources/read`` request.
             _result_adapter_factory: Private factory for adapting the built-in tool result.
+            _verified_content: Private, already-verified content for a listed skill resource.
+            _result_adapter: Private adapter already created for a verified resource.
         """
         super().__init__(name=name)
         self._result = result
-        self._result_adapter = _result_adapter_factory(result) if _result_adapter_factory is not None else None
+        self._result_adapter = (
+            _result_adapter_factory(result) if _result_adapter_factory is not None else _result_adapter
+        )
+        self._verified_content = _verified_content
 
     async def read(self, **kwargs: Any) -> Any:
         """Read the resource content.
@@ -4764,6 +4787,9 @@ class MCPSkillResource(SkillResource):
             a ``str`` when it contains text, or ``None`` when the server
             returned no content blocks.
         """
+        if self._verified_content is not None:
+            return self._verified_content
+
         from mcp.types import BlobResourceContents, TextResourceContents
 
         for content in self._result.contents:
@@ -4981,7 +5007,7 @@ class MCPSkill(Skill):
             # Control characters anywhere, e.g. "a/\0/b.md", ".\t./x", or ".%09./x".
             or _RESOURCE_CONTROL_CHARS.search(path + suffix)
         ):
-            logger.debug("Rejecting resource name with unsafe path components: %r", name)
+            logger.debug("Rejecting resource name with unsafe path components.")
             return None
         return normalized
 
@@ -4999,14 +5025,214 @@ class MCPSkill(Skill):
         return skill_md_uri + "/"
 
 
+_DEFAULT_MCP_SKILL_MAX_RESOURCES: Final[int] = 512
+_DEFAULT_MCP_SKILL_MAX_TOTAL_BYTES: Final[int] = 16 * 1024 * 1024
+_MAX_MCP_SKILL_FRONTMATTER_DEPTH: Final[int] = 64
+_MCP_SKILL_DIGEST_RE: Final = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+_MCP_JSON_NUMBER_RE: Final = re.compile(r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z")
+_MCP_LINE_BREAK_RE: Final = re.compile(r"\r\n|\r|\n")
+_BASE64_WHITESPACE_TABLE: Final = str.maketrans("", "", " \t\r\n")
+_BASE64_NORMALIZE_CHUNK_CHARS: Final[int] = 64 * 1024
+
+_McpFrontmatterValue: TypeAlias = (
+    str | bool | Decimal | list["_McpFrontmatterValue"] | dict[str, "_McpFrontmatterValue"] | None
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ListedMCPResource:
+    uri: str
+    size: int | None
+    digest: str | None = None
+
+
+def _parse_mcp_frontmatter_scalar(event: ScalarEvent) -> str | bool | Decimal | None:
+    if event.anchor is not None or event.tag is not None or _contains_surrogate_code_points(event.value):
+        raise ValueError("Skill frontmatter contains an unsupported scalar.")
+    if event.style is not None:
+        return event.value
+    if event.value in ("", "null"):
+        return None
+    if event.value == "true":
+        return True
+    if event.value == "false":
+        return False
+    if _MCP_JSON_NUMBER_RE.fullmatch(event.value):
+        try:
+            return Decimal(event.value)
+        except InvalidOperation as exc:
+            raise ValueError("Skill frontmatter contains an invalid JSON number.") from exc
+    return event.value
+
+
+def _parse_mcp_frontmatter_value(event: Event, events: Iterator[Event], depth: int) -> _McpFrontmatterValue:
+    if isinstance(event, AliasEvent):
+        raise ValueError("YAML aliases are not supported in skill frontmatter.")
+    if isinstance(event, ScalarEvent):
+        return _parse_mcp_frontmatter_scalar(event)
+    if not isinstance(event, (MappingStartEvent, SequenceStartEvent)):
+        raise ValueError("Skill frontmatter contains an unsupported YAML node.")
+    if event.anchor is not None or event.tag is not None:
+        raise ValueError("YAML anchors and tags are not supported in skill frontmatter.")
+    if depth >= _MAX_MCP_SKILL_FRONTMATTER_DEPTH:
+        raise ValueError("Skill frontmatter exceeds the maximum nesting depth.")
+
+    if isinstance(event, SequenceStartEvent):
+        sequence: list[_McpFrontmatterValue] = []
+        while not isinstance(item := next(events), SequenceEndEvent):
+            sequence.append(_parse_mcp_frontmatter_value(item, events, depth + 1))
+        return sequence
+
+    mapping: dict[str, _McpFrontmatterValue] = {}
+    while not isinstance(key_event := next(events), MappingEndEvent):
+        if not isinstance(key_event, ScalarEvent):
+            raise ValueError("Skill frontmatter requires string mapping keys.")
+        key = _parse_mcp_frontmatter_scalar(key_event)
+        if not isinstance(key, str) or (key_event.style is None and key == "<<"):
+            raise ValueError("Skill frontmatter requires string keys and does not support YAML merge keys.")
+        if key in mapping:
+            raise ValueError("Skill frontmatter contains a duplicate mapping key.")
+        mapping[key] = _parse_mcp_frontmatter_value(next(events), events, depth + 1)
+    return mapping
+
+
+def _extract_mcp_skill_frontmatter(content: str, uri: str) -> str:
+    # Like .NET's StringReader.ReadLine, accept CRLF, LF, or CR line breaks around the delimiters.
+    # Scan line breaks lazily and stop at the closing delimiter so the body never drives allocation.
+    line_breaks = _MCP_LINE_BREAK_RE.finditer(content)
+    first_break = next(line_breaks, None)
+    if first_break is None or content[: first_break.start()].removeprefix("\ufeff").rstrip(" \t") != "---":
+        raise ValueError(f"SKILL.md resource '{uri}' has no valid frontmatter.")
+    frontmatter_start = line_start = first_break.end()
+    for line_break in line_breaks:
+        if content[line_start : line_break.start()].rstrip(" \t") == "---":
+            return _MCP_LINE_BREAK_RE.sub("\n", content[frontmatter_start:line_start])
+        line_start = line_break.end()
+    if content[line_start:].rstrip(" \t") == "---":
+        return _MCP_LINE_BREAK_RE.sub("\n", content[frontmatter_start:line_start])
+    raise ValueError(f"SKILL.md resource '{uri}' has no valid frontmatter.")
+
+
+def _normalize_mcp_base64(blob: str, max_encoded_chars: int) -> str | None:
+    """Strip Base64 whitespace in bounded chunks; return None once the encoded length exceeds the limit."""
+    chunks: list[str] = []
+    length = 0
+    for start in range(0, len(blob), _BASE64_NORMALIZE_CHUNK_CHARS):
+        chunk = blob[start : start + _BASE64_NORMALIZE_CHUNK_CHARS].translate(_BASE64_WHITESPACE_TABLE)
+        length += len(chunk)
+        if length > max_encoded_chars:
+            return None
+        chunks.append(chunk)
+    return "".join(chunks)
+
+
+def _parse_mcp_skill_frontmatter(content: str, uri: str) -> dict[str, _McpFrontmatterValue]:
+    frontmatter = _extract_mcp_skill_frontmatter(content, uri)
+    try:
+        events = iter(yaml.parse(frontmatter, Loader=yaml.SafeLoader))
+        if not isinstance(next(events), StreamStartEvent) or not isinstance(next(events), DocumentStartEvent):
+            raise ValueError("Skill frontmatter must contain one YAML document.")
+        root = _parse_mcp_frontmatter_value(next(events), events, 0)
+        if not isinstance(root, dict):
+            raise ValueError("Skill frontmatter must be a mapping.")
+        if not isinstance(next(events), DocumentEndEvent) or not isinstance(next(events), StreamEndEvent):
+            raise ValueError("Skill frontmatter must contain one YAML document.")
+        return root
+    except (yaml.YAMLError, ValueError, StopIteration, RecursionError, OverflowError) as exc:
+        raise ValueError(f"SKILL.md resource '{uri}' contains invalid frontmatter.") from exc
+
+
+def _mcp_frontmatter_equal(expected: object, actual: _McpFrontmatterValue) -> bool:
+    if isinstance(actual, dict):
+        if not isinstance(expected, dict):
+            return False
+        expected_mapping = cast(dict[str, object], expected)
+        return expected_mapping.keys() == actual.keys() and all(
+            _mcp_frontmatter_equal(expected_mapping[key], value) for key, value in actual.items()
+        )
+    if isinstance(actual, list):
+        if not isinstance(expected, list):
+            return False
+        expected_sequence = cast(list[object], expected)
+        return len(expected_sequence) == len(actual) and all(
+            _mcp_frontmatter_equal(expected_item, actual_item)
+            for expected_item, actual_item in zip(expected_sequence, actual, strict=True)
+        )
+    if isinstance(actual, Decimal):
+        if isinstance(expected, bool):
+            return False
+        if isinstance(expected, int):
+            return Decimal(expected) == actual
+        # Compare as JSON doubles so values like 0.30000000000000004 match the parsed listing.
+        return isinstance(expected, float) and math.isfinite(expected) and float(actual) == expected  # ruff: ignore[float-equality-comparison]
+    return type(expected) is type(actual) and expected == actual
+
+
+def _decode_listed_mcp_resource(result: ReadResourceResult, uri: str, max_bytes: int) -> tuple[str | bytes, bytes]:
+    from mcp.types import BlobResourceContents, TextResourceContents
+
+    if len(result.contents) != 1:
+        raise ValueError(f"MCP resource '{uri}' must contain exactly one text or binary content block.")
+
+    content = result.contents[0]
+    if isinstance(content, TextResourceContents):
+        if len(content.text) > max_bytes:
+            raise _MCPResourceTooLargeError(
+                f"MCP resource '{uri}' exceeds the maximum resource size of {max_bytes} bytes."
+            )
+        try:
+            data = content.text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"MCP resource '{uri}' contains invalid Unicode text.") from exc
+        value: str | bytes = content.text
+    elif isinstance(content, BlobResourceContents):
+        blob = _normalize_mcp_base64(content.blob, 4 * ((max_bytes + 2) // 3))
+        if blob is None:
+            raise _MCPResourceTooLargeError(
+                f"MCP resource '{uri}' exceeds the maximum resource size of {max_bytes} bytes."
+            )
+        try:
+            data = base64.b64decode(blob, validate=True)
+        except ValueError as exc:
+            raise ValueError(f"MCP resource '{uri}' contains invalid Base64 content.") from exc
+        value = data
+    else:
+        raise ValueError(f"MCP resource '{uri}' contains an unsupported content block.")
+
+    if len(data) > max_bytes:
+        raise _MCPResourceTooLargeError(f"MCP resource '{uri}' exceeds the maximum resource size of {max_bytes} bytes.")
+    return value, data
+
+
+class _MCPResourceTooLargeError(ValueError):
+    """A fetched resource exceeds the configured per-resource size limit."""
+
+
+class _MCPSkillVerificationError(ValueError):
+    """Fetched content differs from the listed size, digest, or frontmatter."""
+
+
+def _verify_listed_mcp_resource(resource: _ListedMCPResource | None, data: bytes) -> None:
+    if resource is None:
+        return
+    if resource.size is not None and resource.size != len(data):
+        raise _MCPSkillVerificationError(
+            f"MCP resource '{resource.uri}' has a byte size that differs from its advertisement."
+        )
+    if resource.digest is not None and hashlib.sha256(data).hexdigest() != resource.digest.removeprefix("sha256:"):
+        raise _MCPSkillVerificationError(
+            f"MCP resource '{resource.uri}' has a SHA-256 digest that differs from its advertisement."
+        )
+
+
 class _ListedMCPSkill(MCPSkill):
     """Retain a Skills-extension descriptor and borrow its originating Client.
 
     Construction performs no I/O and does not discover or enable extensions.
     :class:`MCPSkillsSource` supplies a descriptor returned by ``skills/list`` and
     the already-entered high-level Client it was listed on. Unlike legacy MCPSkill instances, this object never follows
-    a connection provider to a replacement connection. Its content cache and
-    manifest belong only to this descriptor on this connection.
+    a connection provider to a replacement connection. Its manifest belongs only to this descriptor on this
+    connection. Every read is re-verified; response caching is left to the MCP SDK Client.
 
     A static manifest restricts supporting reads to its exact URIs. A ``dynamic``
     manifest has no list, so supporting files within the skill directory are read
@@ -5022,15 +5248,31 @@ class _ListedMCPSkill(MCPSkill):
         *,
         server_name: str | None,
         client: Client,
+        max_skill_resources: int = _DEFAULT_MCP_SKILL_MAX_RESOURCES,
+        max_skill_size_bytes: int = _DEFAULT_MCP_SKILL_MAX_TOTAL_BYTES,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
     ) -> None:
         self._advertised_skill = advertised_skill.model_copy(deep=True)
+        self._listing_client = client
         resources = self._advertised_skill.resources
         self._dynamic_resources = resources == "dynamic"
+        uri = self._advertised_skill.uri
+        parts = urlsplit(uri)
+        path_and_suffix = parts.path.lstrip("/") + (f"?{parts.query}" if parts.query else "")
+        path_and_suffix += f"#{parts.fragment}" if parts.fragment else ""
+        if _RESOURCE_CONTROL_CHARS.search(uri) or self._validate_resource_name(path_and_suffix) is None:
+            raise ValueError("The advertised SKILL.md URI has unsafe path components.")
+
+        self._max_skill_resources = max_skill_resources
+        self._max_skill_size_bytes = max_skill_size_bytes
+        self._resource_metadata: dict[str, _ListedMCPResource] = {}
+        self._resource_sizes: dict[str, int] = {}
+        self._accounted_uris: set[str] = {self._advertised_skill.uri}
+        self._resource_uris: frozenset[str] | None = None
+        if resources != "dynamic":
+            self._load_static_manifest(resources)
+
         self._server_name = server_name
-        self._resource_uris: frozenset[str] | None = (
-            None if resources == "dynamic" else frozenset(resource.uri for resource in resources)
-        )
         super().__init__(
             frontmatter=SkillFrontmatter(
                 name=self._advertised_skill.frontmatter["name"],
@@ -5048,7 +5290,7 @@ class _ListedMCPSkill(MCPSkill):
 
     @property
     def server_name(self) -> str | None:
-        """Return the originating server's advertised name, or ``None`` for an anonymous server."""
+        """Return the host-assigned server label, else the server's untrusted ``serverInfo.name``, or ``None``."""
         return self._server_name
 
     @property
@@ -5057,19 +5299,19 @@ class _ListedMCPSkill(MCPSkill):
         return self._skill_md_uri
 
     async def get_content(self) -> str:
-        """Fetch SKILL.md, requiring exact manifest membership for static descriptors.
-
-        Raises:
-            ValueError: If the advertised SKILL.md URI is absent from the static manifest.
-        """
+        """Fetch and verify SKILL.md on every call; response caching is left to the MCP SDK."""
         if not self._dynamic_resources and (
             self._resource_uris is None or self._skill_md_uri not in self._resource_uris
         ):
             raise ValueError(f"MCP skill URI '{self._skill_md_uri}' is not present in its static resource manifest.")
-        return await super().get_content()
+        _, content, result_adapter = await self._read_verified_resource(self._skill_md_uri)
+        if not isinstance(content, str):
+            raise ValueError(f"The MCP server returned no text content for SKILL.md resource '{self._skill_md_uri}'.")
+        self._result_adapter = result_adapter
+        return content
 
     async def get_resource(self, name: str) -> SkillResource | None:
-        """Fetch a safe relative resource, requiring exact manifest membership for static descriptors.
+        """Fetch and verify a safe relative resource, requiring exact manifest membership for static descriptors.
 
         Dynamic descriptors have no manifest, so supporting files are read on demand,
         with each path segment percent-encoded. The root SKILL.md and its aliases are
@@ -5080,6 +5322,8 @@ class _ListedMCPSkill(MCPSkill):
 
         normalized = self._validate_resource_name(name)
         if normalized is None:
+            return None
+        if self._is_instructions_resource(self._skill_root_uri + normalized):
             return None
 
         # Classify the decoded path without changing the URI sent to the server.
@@ -5110,6 +5354,120 @@ class _ListedMCPSkill(MCPSkill):
                 logger.debug("Rejecting an MCP skill resource absent from its static manifest.")
             return None
         return await self._read_resource(uri, name)
+
+    async def _read_resource(self, uri: str, name: str) -> SkillResource | None:
+        try:
+            result, content, result_adapter = await self._read_verified_resource(uri)
+        except Exception as ex:
+            if _is_mcp_resource_not_found(ex):
+                _log_mcp_exception(
+                    logging.DEBUG,
+                    ex,
+                    "MCP resource '%s' not available: %s",
+                    uri,
+                    ex,
+                    redacted_message="MCP skill resource not available",
+                )
+                return None
+            raise
+        return MCPSkillResource(
+            name=name,
+            result=result,
+            _verified_content=content,
+            _result_adapter=result_adapter,
+        )
+
+    def _check_resource_budget(self, uris: set[str], sizes: Mapping[str, int]) -> None:
+        if len(uris) > self._max_skill_resources:
+            raise ValueError(f"MCP skill exceeds max_skill_resources={self._max_skill_resources}.")
+        if sum(sizes.values()) > self._max_skill_size_bytes:
+            raise ValueError(f"MCP skill exceeds max_skill_size_bytes={self._max_skill_size_bytes}.")
+
+    def _is_instructions_resource(self, uri: str) -> bool:
+        if uri == self._skill_md_uri:
+            return True
+        if not uri.startswith(self._skill_root_uri):
+            return False
+        path = re.split(r"[?#]", uri[len(self._skill_root_uri) :], maxsplit=1)[0]
+        decoded = _fully_unquote(path)
+        if decoded is None:
+            return False
+        return "/".join(segment for segment in decoded.split("/") if segment not in ("", ".")) == self._SKILL_MD_SUFFIX
+
+    async def _read_verified_resource(
+        self, uri: str
+    ) -> tuple[ReadResourceResult, str | bytes, _SkillResultAdapter | None]:
+        """Read and verify a resource against this skill's listed descriptor.
+
+        A size, digest, or frontmatter mismatch never changes this skill object. The first
+        mismatch or oversized response may come from a stale MCP SDK response cache entry, so
+        the resource is read once more with ``cache_mode="refresh"`` and checked again. If that
+        content still differs, the listing itself is out of date and the read fails; the next
+        ``skills/list`` call (on the next :meth:`MCPSkillsSource.get_skills`, or when a wrapping
+        :class:`CachingSkillsSource` refresh interval elapses) returns a new skill object with the
+        current descriptor.
+        """
+        try:
+            return await self._read_and_verify(uri, refresh=False)
+        except (_MCPSkillVerificationError, _MCPResourceTooLargeError):
+            logger.debug("MCP skill resource failed verification; re-reading it without the SDK cache.")
+        try:
+            return await self._read_and_verify(uri, refresh=True)
+        except _MCPSkillVerificationError as mismatch:
+            _log_mcp_exception(
+                logging.WARNING,
+                mismatch,
+                "MCP skill '%s' content differs from its listing; the skills list is out of date: %s",
+                self._frontmatter.name,
+                mismatch,
+                redacted_message="MCP skill content differs from its listing; the skills list is out of date",
+            )
+            raise
+
+    async def _read_and_verify(
+        self, uri: str, *, refresh: bool
+    ) -> tuple[ReadResourceResult, str | bytes, _SkillResultAdapter | None]:
+        if refresh:
+            result = await self._listing_client.read_resource(uri, cache_mode="refresh")
+        else:
+            result = await self._connection_provider().read_resource(uri)
+        content, data = _decode_listed_mcp_resource(result, uri, self._max_skill_size_bytes)
+        _verify_listed_mcp_resource(self._resource_metadata.get(uri), data)
+        if self._is_instructions_resource(uri):
+            if not isinstance(content, str):
+                raise ValueError(f"The MCP server returned no text content for SKILL.md resource '{uri}'.")
+            frontmatter = _parse_mcp_skill_frontmatter(content, uri)
+            if not _mcp_frontmatter_equal(self._advertised_skill.frontmatter, frontmatter):
+                raise _MCPSkillVerificationError(
+                    f"SKILL.md resource '{uri}' has frontmatter that differs from its advertisement."
+                )
+
+        sizes = self._resource_sizes.copy()
+        sizes[uri] = max(sizes.get(uri, 0), len(data))
+        uris = self._accounted_uris | {uri}
+        self._check_resource_budget(uris, sizes)
+        result_adapter = self._result_adapter_factory(result) if self._result_adapter_factory is not None else None
+        self._resource_sizes = sizes
+        self._accounted_uris = uris
+        return result, content, result_adapter
+
+    def _load_static_manifest(self, resources: Sequence[MCPListedSkillResource]) -> None:
+        if len(resources) > self._max_skill_resources:
+            raise ValueError(f"MCP skill exceeds max_skill_resources={self._max_skill_resources}.")
+        metadata: dict[str, _ListedMCPResource] = {}
+        for resource in resources:
+            if resource.uri in metadata:
+                raise ValueError(f"MCP skill manifest contains a duplicate URI: {resource.uri!r}.")
+            if resource.size < 0 or not _MCP_SKILL_DIGEST_RE.fullmatch(resource.digest):
+                raise ValueError(f"MCP skill resource '{resource.uri}' has invalid size or SHA-256 metadata.")
+            metadata[resource.uri] = _ListedMCPResource(resource.uri, resource.size, resource.digest)
+        sizes = {uri: resource.size for uri, resource in metadata.items() if resource.size is not None}
+        accounted = {self._advertised_skill.uri, *metadata}
+        self._check_resource_budget(accounted, sizes)
+        self._resource_metadata = metadata
+        self._resource_sizes = sizes
+        self._accounted_uris = accounted
+        self._resource_uris = frozenset(metadata)
 
 
 _DEFAULT_ARCHIVE_MAX_FILE_COUNT: Final[int] = 20
@@ -5613,6 +5971,14 @@ class MCPSkillsSource(SkillsSource):
     listing files in advance. Extension errors propagate without falling back
     to the legacy index.
 
+    Each extension-listed skill defaults to at most 512 resources and 16 MiB
+    of combined resource content, including SKILL.md. Static manifest sizes and
+    digests are validated, and each fetched resource is checked against any
+    declared size and SHA-256 digest. The SKILL.md frontmatter must match the
+    complete listed descriptor; server-provided ``allowed-tools`` never grants
+    tool permissions. Limits are applied after the SDK receives each response.
+    Legacy index and archive skills do not use these extension-specific checks.
+
     Skills catalog discovery publishes at most 1,000 entries per fetch by
     default; ``None`` disables the limit. The MCP SDK fetches every page before
     the limit applies, so it bounds what is published, not network traffic.
@@ -5654,6 +6020,14 @@ class MCPSkillsSource(SkillsSource):
     modern server ``ttlMs`` / ``cacheScope`` hints through the SDK response cache.
     A caller-supplied ``ClientSession`` remains uncached. This wire-response cache
     is separate from :class:`CachingSkillsSource`, which caches the parsed skill list.
+    Extension-listed resources are re-verified on every read, including reads served
+    from this cache. When content differs from the listing, the resource is read once
+    more with ``cache_mode="refresh"`` to bypass a stale SDK response. If it still differs,
+    the read fails and the skill object stays unchanged; the listing is out of date. This
+    source lists the full catalog on every :meth:`get_skills` call, so the next call
+    returns current descriptors. When wrapped in :class:`CachingSkillsSource`, its
+    *refresh_interval* bounds how long an outdated listing is served (by default, until
+    the cache is discarded).
 
     Connection ownership:
         Caller-created Clients must register ``mcp.client.extensions.skills.Skills()``
@@ -5722,9 +6096,12 @@ class MCPSkillsSource(SkillsSource):
         client: Client | ClientSession | None = None,
         *,
         session_provider: Callable[[], Client | ClientSession] | None = None,
+        server_label: str | None = None,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
         max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
         mcp_skill_discovery_timeout: int | None = _DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS,
+        max_skill_resources: int = _DEFAULT_MCP_SKILL_MAX_RESOURCES,
+        max_skill_size_bytes: int = _DEFAULT_MCP_SKILL_MAX_TOTAL_BYTES,
         archive_resource_extensions: tuple[str, ...] | None = None,
         archive_resource_search_depth: int = DEFAULT_SEARCH_DEPTH,
         archive_max_file_count: int = _DEFAULT_ARCHIVE_MAX_FILE_COUNT,
@@ -5748,6 +6125,9 @@ class MCPSkillsSource(SkillsSource):
                 a replacement connection without reading ``MCPTool.session``.
                 MCPSkillsSource borrows every returned connection and never enters
                 or closes it.
+            server_label: Host-assigned label recorded as each extension-listed
+                skill's ``server_name``. When omitted, the server's self-reported
+                ``serverInfo.name`` is used; treat that fallback as untrusted.
             _result_adapter_factory: Private factory for adapting successful
                 MCP resource reads at the built-in skill tool boundary.
             max_discovery_items: Maximum entries published per skills catalog
@@ -5760,6 +6140,11 @@ class MCPSkillsSource(SkillsSource):
                 to 10 seconds; ``None`` disables the timeout and should be used only
                 with trusted servers. This bounds elapsed time, not the size or
                 number of entries fetched.
+            max_skill_resources: Maximum number of resources per extension-listed skill,
+                including SKILL.md. Defaults to 512 and must be positive.
+            max_skill_size_bytes: Maximum combined declared or fetched resource size,
+                in bytes, per extension-listed skill. Defaults to 16 MiB and must be
+                positive. This does not limit the encoded response received by the SDK.
             archive_resource_extensions: Allowed file extensions for resources discovered
                 in ``archive``-type skills. When ``None`` (the default), the file-source
                 default set (``.md``, ``.json``, ``.yaml``, ``.yml``, ``.csv``, ``.xml``,
@@ -5779,8 +6164,9 @@ class MCPSkillsSource(SkillsSource):
 
         Raises:
             ValueError: If both or neither of *client* and *session_provider* are provided.
-                Also raised if *max_discovery_items* is non-positive or
-                *mcp_skill_discovery_timeout* is not a positive integer or ``None``.
+                Also raised if *max_discovery_items* is non-positive and not ``None``,
+                if *mcp_skill_discovery_timeout* is not a positive integer or ``None``,
+                or if an extension skill resource limit is non-positive.
         """
         if max_discovery_items is not None and max_discovery_items <= 0:
             raise ValueError("max_discovery_items must be positive or None.")
@@ -5790,11 +6176,18 @@ class MCPSkillsSource(SkillsSource):
             or mcp_skill_discovery_timeout <= 0
         ):
             raise ValueError("mcp_skill_discovery_timeout must be a positive integer or None.")
+        if max_skill_resources <= 0:
+            raise ValueError("max_skill_resources must be positive.")
+        if max_skill_size_bytes <= 0:
+            raise ValueError("max_skill_size_bytes must be positive.")
 
         self._connection_provider = _resolve_mcp_connection_provider(client, session_provider)
+        self._server_label = server_label
         self._result_adapter_factory = _result_adapter_factory
         self._max_discovery_items = max_discovery_items
         self._mcp_skill_discovery_timeout = mcp_skill_discovery_timeout
+        self._max_skill_resources = max_skill_resources
+        self._max_skill_size_bytes = max_skill_size_bytes
         self._archive_loader = _ArchiveEntryLoader(
             resource_extensions=archive_resource_extensions,
             resource_search_depth=archive_resource_search_depth,
@@ -5886,7 +6279,7 @@ class MCPSkillsSource(SkillsSource):
             raise
 
         server_info = client.server_info
-        server_name = server_info.name if server_info is not None else None
+        server_name = self._server_label or (server_info.name if server_info is not None else None)
 
         skills: list[Skill] = []
         for advertised_skill in advertised_skills:
@@ -5895,6 +6288,8 @@ class MCPSkillsSource(SkillsSource):
                     advertised_skill,
                     server_name=server_name,
                     client=client,
+                    max_skill_resources=self._max_skill_resources,
+                    max_skill_size_bytes=self._max_skill_size_bytes,
                     _result_adapter_factory=self._result_adapter_factory,
                 )
             except Exception as ex:
