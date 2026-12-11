@@ -5,11 +5,11 @@ import logging
 import os
 from collections.abc import AsyncGenerator
 
-from agent_framework import Agent, AgentSession
+from agent_framework import Agent, AgentResponseUpdate, AgentSession
 from agent_framework.foundry import FoundryChatClient, FoundryChatOptions
 from azure.ai.agentserver.core import get_request_context
 from azure.ai.agentserver.invocations import InvocationAgentServerHost
-from azure.identity import DefaultAzureCredential
+from azure.identity import AzureCliCredential
 from dotenv import load_dotenv
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -28,7 +28,7 @@ _sessions: dict[str | tuple[str, str], AgentSession] = {}
 client = FoundryChatClient(
     project_endpoint=os.environ["FOUNDRY_PROJECT_ENDPOINT"],
     model=os.environ.get("FOUNDRY_MODEL") or os.environ["AZURE_AI_MODEL_DEPLOYMENT_NAME"],
-    credential=DefaultAzureCredential(),
+    credential=AzureCliCredential(),
 )
 
 agent = Agent[FoundryChatOptions](
@@ -73,6 +73,16 @@ def error_body(message: str, code: str, status: int) -> dict[str, object]:
     return {"message": message, "code": code, "status": status}
 
 
+def project_text_delta(update: AgentResponseUpdate, previous_text: str) -> tuple[str, str]:
+    """Project a text update onto append-only SSE deltas."""
+    snapshot = update.text
+    if update.merge_mode == "replace":
+        if not snapshot.startswith(previous_text):
+            raise RuntimeError("Cannot project a divergent replacement text snapshot onto SSE deltas.")
+        return snapshot[len(previous_text) :], snapshot
+    return snapshot, previous_text + snapshot
+
+
 @app.invoke_handler
 async def handle_invoke(request: Request) -> Response:
     """Handle multi-turn chat with JSON or SSE output, written directly against the AgentServer SDK."""
@@ -100,10 +110,35 @@ async def handle_invoke(request: Request) -> Response:
     if stream:
 
         async def stream_response() -> AsyncGenerator[str]:
+            message_text = ""
+            message_id: str | None = None
+            author_name: str | None = None
+            role = "assistant"
+            message_started = False
             try:
                 async for update in agent.run(user_message, session=session, stream=True):
-                    if update.text:
-                        yield sse_event("delta", {"text": update.text})
+                    new_message = (
+                        not message_started
+                        or (update.message_id and message_id and update.message_id != message_id)
+                        or (update.author_name and author_name and update.author_name != author_name)
+                        or (update.role and update.role != role)
+                    )
+                    if new_message:
+                        message_text = ""
+                        message_id = None
+                        author_name = None
+                        role = "assistant"
+                    message_started = True
+                    if update.message_id:
+                        message_id = update.message_id
+                    if update.author_name is not None:
+                        author_name = update.author_name
+                    if update.role is not None:
+                        role = update.role
+
+                    delta, message_text = project_text_delta(update, message_text)
+                    if delta:
+                        yield sse_event("delta", {"text": delta})
             except Exception:
                 logger.exception("Streaming agent run failed.")
                 # Headers are already sent, so report the failure as a terminal SSE event.

@@ -36,6 +36,9 @@ agent declares such a tool without an implementation; the caller runs it and ret
 
 4. The model answers with the result, for example "Your phone is at 87% and is not charging."
 
+The caller stops with an error if a response is not completed; it never runs function calls included
+in a failed or cancelled response.
+
 ## Why `parse_input` is required
 
 The default input policy rejects `function_call_output` with HTTP 400 `invalid_value`. This host opts

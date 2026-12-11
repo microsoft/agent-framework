@@ -26,7 +26,7 @@ from agent_framework.foundry import (
     ResponsesHostServer,
     ResponsesRequest,
 )
-from azure.identity import DefaultAzureCredential
+from azure.identity import AzureCliCredential
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -58,7 +58,7 @@ def main() -> None:
     client = FoundryChatClient(
         project_endpoint=os.environ["FOUNDRY_PROJECT_ENDPOINT"],
         model=os.environ.get("FOUNDRY_MODEL") or os.environ["AZURE_AI_MODEL_DEPLOYMENT_NAME"],
-        credential=DefaultAzureCredential(),
+        credential=AzureCliCredential(),
     )
     agent = Agent(
         client=client,

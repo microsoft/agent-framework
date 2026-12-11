@@ -28,12 +28,25 @@ def get_device_battery(device: str) -> dict[str, Any]:
 LOCAL_TOOLS = {"get_device_battery": get_device_battery}
 
 
+def ensure_completed(response: Any) -> None:
+    """Reject failed, cancelled or otherwise unfinished responses before using their output."""
+    if response.status == "completed":
+        return
+    error = response.error
+    detail = f": {error.message}" if error is not None and error.message else ""
+    raise RuntimeError(f"Agent response ended with status {response.status!r}{detail}")
+
+
 async def main() -> None:
     # The local host does not authenticate; the OpenAI client requires some API key.
     client = AsyncOpenAI(base_url=os.environ.get("AGENT_BASE_URL", "http://localhost:8088"), api_key="local")
     async with client:
         response = await client.responses.create(input="How charged is my phone?", store=True)
-        while calls := [item for item in response.output if item.type == "function_call"]:
+        while True:
+            ensure_completed(response)
+            calls = [item for item in response.output if item.type == "function_call"]
+            if not calls:
+                break
             outputs: list[Any] = []
             for call in calls:
                 result = LOCAL_TOOLS[call.name](**json.loads(call.arguments))
