@@ -74,7 +74,7 @@ from agent_framework_foundry_hosting._workflows_shared import (
     WorkflowHead,
 )
 
-from .uri_policy_test_helpers import (
+from .uri_policy_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     CyclicReply,
     DataclassAttachmentReply,
     ModelAttachmentReply,

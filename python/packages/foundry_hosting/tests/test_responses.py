@@ -141,7 +141,9 @@ from agent_framework_foundry_hosting._toolbox import (
     consent_url_from_error,
 )
 
-from .foundry_hosting.uri_policy_test_helpers import parse_input_allowing_gs
+from .foundry_hosting.uri_policy_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+    parse_input_allowing_gs,
+)
 from .foundry_hosting.usage_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     create_stream_with_restored_usage,
     yield_updates,

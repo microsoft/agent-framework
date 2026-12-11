@@ -347,7 +347,7 @@ def approval_agent(
             executed.append(f"{name}:{path}")
             return f"{name} finished"
 
-        return cast(FunctionTool, tool(run, name=name, description=name, approval_mode="always_require"))
+        return tool(run, name=name, description=name, approval_mode="always_require")
 
     return Agent(client=ScriptedToolClient(script), name="agent", tools=[build(name) for name in tool_names])
 
@@ -370,7 +370,7 @@ def consent_tool(link: str = CONSENT_LINK) -> FunctionTool:
         request = Content.from_oauth_consent_request(link, additional_properties={"openai": {"server_label": "learn"}})
         raise UserInputRequiredException(contents=[request])
 
-    return cast(FunctionTool, tool(connect, name="connect", description="connect"))
+    return tool(connect, name="connect", description="connect")
 
 
 class InvocationReply:
