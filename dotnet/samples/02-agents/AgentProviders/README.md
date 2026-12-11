@@ -99,6 +99,19 @@ covering basics, function tools, structured output, middleware, MCP, code interp
 | [Create from Response Client](./openai/Agent_OpenAI_Step04_CreateFromOpenAIResponseClient/) | Create agent from OpenAI Response client |
 | [Conversation](./openai/Agent_OpenAI_Step05_Conversation/) | Multi-turn conversations with OpenAI |
 | [Code Interpreter](./openai/Agent_OpenAI_Step06_CodeInterpreterFileDownload/) | Code interpreter with file downloads |
+| [Decision Tool](./openai/Agent_OpenAI_Step07_DecisionTool/) | Give an OpenAI agent a typed decision tool backed by `OpenAIClient.GetDecisionsClient().AsIDecisionClient(...)` |
+
+### [System One](./systemone/)
+
+These samples target Microsoft Foundry's `Microsoft-Decision-1.1` System One endpoint (`/providers/microsoft/v1/systemone`)
+with `DefaultAzureCredential` by default, adapting the community `TypeSafe.AI.Sdk` NuGet package to MEAI's
+`IDecisionClient` through a shared sample-local [`SystemOneDecisionClient`](./systemone/SystemOneDecisionClient.cs) adapter.
+
+| Sample | Description |
+| --- | --- |
+| [Loop judge](./systemone/Agent_SystemOne_Step01_LoopJudge/) | Use a System One model (`Microsoft-Decision-1.1`) as the judge of a LoopAgent through `IDecisionClient` and a typed decision definition |
+| [Decision tool](./systemone/Agent_SystemOne_Step02_DecisionTool/) | Give an agent a decision as a tool with `DecisionDefinition.AsAIFunction`, and answer it with System One (`Microsoft-Decision-1.1`) or a local decision client |
+| [Decision routing](./systemone/Agent_SystemOne_Step03_DecisionRouting/) | Route each request of an agent to a fast or a reasoning model, with System One (`Microsoft-Decision-1.1`) choosing the route through `RoutingChatClient` |
 
 ## Running the samples
 
