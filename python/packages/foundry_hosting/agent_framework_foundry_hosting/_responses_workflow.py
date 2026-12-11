@@ -9,7 +9,7 @@ import inspect
 import json
 import logging
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, is_dataclass
@@ -73,12 +73,15 @@ from ._shared import (
     ResponsesRequest,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
     _FactoryFailure,  # pyright: ignore[reportPrivateUsage]
+    _input_uri_error,  # pyright: ignore[reportPrivateUsage]
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
     _InvalidContinuationError,  # pyright: ignore[reportPrivateUsage]
     _InvalidTurnError,  # pyright: ignore[reportPrivateUsage]
     _ParserContractError,  # pyright: ignore[reportPrivateUsage]
     _RunningTurns,  # pyright: ignore[reportPrivateUsage]
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
+    _validate_uri_scheme_filter,  # pyright: ignore[reportPrivateUsage]
+    _validate_workflow_reply_uri_schemes,  # pyright: ignore[reportPrivateUsage]
 )
 from ._toolbox import _normalize_allowed_oauth_consent_origins  # pyright: ignore[reportPrivateUsage]
 from ._workflows_shared import (
@@ -278,8 +281,13 @@ def _stored_approval_wire_ids(stream: ResponseEventStream) -> dict[str, str]:
     return dict(cast(Mapping[str, str], raw))
 
 
-def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str, Any]:
+def _load_replies(
+    request: ResponsesRequest,
+    run: HostedWorkflowRun,
+    allowed_uri_schemes: Collection[str] | None,
+) -> dict[str, Any]:
     items = request.get_input_items()
+    allowed = _validate_uri_scheme_filter(allowed_uri_schemes) if allowed_uri_schemes is not None else None
     if not run.pending_requests or not items:
         raise _InvalidContinuationError("Workflow replies require an exact pending stored checkpoint.")
     replies: dict[str, Any] = {}
@@ -333,8 +341,17 @@ def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str
                 ) == (Content,)
                 if isinstance(response, list) and (pending.response_type is Content or content_list_response):
                     try:
-                        parts = cast(list[object], response)
-                        contents = [_convert_message_content(_validate_reply_part(part)) for part in parts]
+                        parts = [_validate_reply_part(part) for part in cast(list[object], response)]
+                    except (ContentError, KeyError, TypeError, ValueError) as exc:
+                        raise _InvalidTurnError(
+                            "A typed content workflow reply must contain supported Responses content parts."
+                        ) from exc
+                    if allowed is not None and any(_input_uri_error(part, allowed) is not None for part in parts):
+                        raise InvalidHostedRequest(
+                            "A typed content workflow reply contains an invalid or disallowed attachment URI."
+                        )
+                    try:
+                        contents = [_convert_message_content(part) for part in parts]
                     except (ContentError, KeyError, TypeError, ValueError) as exc:
                         raise _InvalidTurnError(
                             "A typed content workflow reply must contain supported Responses content parts."
@@ -358,6 +375,7 @@ def _load_replies(request: ResponsesRequest, run: HostedWorkflowRun) -> dict[str
     if set(replies) != set(run.pending_requests):
         raise _InvalidContinuationError("Answer exactly the complete pending workflow request batch.")
     validated = run.validate_turn(WorkflowTurn(responses=replies))
+    _validate_workflow_reply_uri_schemes(list((validated.responses or {}).values()), allowed)
     return dict(validated.responses or {})
 
 
@@ -844,7 +862,9 @@ class ResponsesWorkflowHostServer(ResponsesAgentServerHost):
                     )
             yield wire(stream.emit_created())
             yield wire(stream.emit_in_progress())
-            hosted_request._set_workflow_responses(lambda: _load_replies(hosted_request, run))  # pyright: ignore[reportPrivateUsage]
+            hosted_request._set_workflow_responses(  # pyright: ignore[reportPrivateUsage]
+                lambda allowed_uri_schemes: _load_replies(hosted_request, run, allowed_uri_schemes)
+            )
             phase = "input parsing"
             turn = (
                 run.recovery_turn()

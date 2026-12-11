@@ -128,11 +128,13 @@ from ._responses_shared import (
     _SignalledIterator,  # pyright: ignore[reportPrivateUsage]
 )
 from ._shared import (
+    DEFAULT_ALLOWED_URI_SCHEMES,
     FoundryRequestScope,
     InvalidHostedRequest,
     ResponsesRequest,
     StoreProvider,
     _build_response_server_options,  # pyright: ignore[reportPrivateUsage]
+    _filter_input_uri_schemes,  # pyright: ignore[reportPrivateUsage]
     _InputParserFailure,  # pyright: ignore[reportPrivateUsage]
     _ParserContractError,  # pyright: ignore[reportPrivateUsage]
     _RunningTurns,  # pyright: ignore[reportPrivateUsage]
@@ -509,14 +511,13 @@ async def _exclude_uncommitted_history(
     return [item for item in visible_items if item is not None], rejected_ids, next_boundary
 
 
-def _history_items_to_messages(
+def _parsed_history_groups(
     history: Sequence[OutputItem],
     parsed_input_history: Mapping[str, Any],
     *,
     custom_parser_enabled: bool,
-    mcp_approval_ids: Mapping[str, str] | None = None,
-) -> list[Message]:
-    """Restore parsed inputs while keeping unparsed historical inputs from leaking into model history."""
+) -> dict[str, list[tuple[str, int, int, Mapping[str, Any]]]]:
+    """Validate parsed-input markers and require complete groups before policy filtering or replay."""
     grouped_markers: dict[str, list[tuple[str, int, int, Mapping[str, Any]]]] = {}
     for item in history:
         item_id = item.get("id")
@@ -552,8 +553,7 @@ def _history_items_to_messages(
             raise _PublicResponseFailure(ValueError("Stored parsed Responses history is invalid."))
         grouped_markers.setdefault(group_id, []).append((cast(str, item_id), index, count, marker))
 
-    parsed_groups: dict[str, list[Message]] = {}
-    for group_id, entries in grouped_markers.items():
+    for entries in grouped_markers.values():
         count = entries[0][2]
         indices = [index for _, index, entry_count, _ in entries if entry_count == count]
         if len(indices) != count or sorted(indices) != list(range(count)) or len(indices) != len(entries):
@@ -563,6 +563,20 @@ def _history_items_to_messages(
                     "Increase max_history_items or start a new conversation."
                 )
             )
+    return grouped_markers
+
+
+def _history_items_to_messages(
+    history: Sequence[OutputItem],
+    parsed_input_history: Mapping[str, Any],
+    *,
+    custom_parser_enabled: bool,
+    mcp_approval_ids: Mapping[str, str] | None = None,
+) -> list[Message]:
+    """Restore parsed inputs while keeping unparsed historical inputs from leaking into model history."""
+    grouped_markers = _parsed_history_groups(history, parsed_input_history, custom_parser_enabled=custom_parser_enabled)
+    parsed_groups: dict[str, list[Message]] = {}
+    for group_id, entries in grouped_markers.items():
         first_marker = next(marker for _, index, _, marker in entries if index == 0)
         raw_messages = cast(list[Message | Mapping[str, Any]], first_marker.get("messages"))
         if not isinstance(raw_messages, list) or any(
@@ -873,6 +887,7 @@ def _validate_default_input_items(items: Sequence[Any]) -> None:
                     "The default Responses input accepts only user-role messages. "
                     "Supply parse_input to accept other roles."
                 )
+            _filter_input_uri_schemes((item_data,), DEFAULT_ALLOWED_URI_SCHEMES)
         elif not isinstance(item_type, str) or item_type not in _DEFAULT_INPUT_ITEM_TYPES:
             raise ValueError(
                 "The default Responses input accepts only user messages and approval replies. Supply parse_input "
@@ -903,6 +918,12 @@ def _accepted_history_items(
     parsed-input marker with a custom parser, the default input policy otherwise.
     """
     accepted: list[OutputItem] = []
+    rejected_groups: set[str] = set()
+    parsed_groups = (
+        _parsed_history_groups(history, parsed_input_history, custom_parser_enabled=False)
+        if not custom_parser_enabled
+        else {}
+    )
     for item in history:
         item_data = cast(Mapping[str, Any], item)
         if item_data.get("response_id"):
@@ -911,6 +932,14 @@ def _accepted_history_items(
 
         item_id = item_data.get("id")
         if isinstance(item_id, str) and item_id in parsed_input_history:
+            if not custom_parser_enabled:
+                try:
+                    _validate_default_input_items((item,))
+                except ValueError:
+                    marker = cast(Mapping[str, Any], parsed_input_history[item_id])
+                    rejected_groups.add(cast(str, marker["group_id"]))
+                    logger.warning("Skipped a stored Responses input item that the default input policy rejects.")
+                    continue
             accepted.append(item)
         elif custom_parser_enabled:
             if item_data.get("type") == "message" and item_data.get("role") == "user":
@@ -925,6 +954,9 @@ def _accepted_history_items(
                 logger.warning("Skipped a stored Responses input item that the default input policy rejects.")
                 continue
             accepted.append(item)
+    if rejected_groups:
+        rejected_ids = {item_id for group_id in rejected_groups for item_id, _, _, _ in parsed_groups[group_id]}
+        accepted = [item for item in accepted if item.get("response_id") or item.get("id") not in rejected_ids]
     return accepted
 
 
@@ -1272,9 +1304,9 @@ class ResponsesHostServer(ResponsesAgentServerHost):
                 code = "invalid_value"
             if isinstance(input_items, list):
                 items = cast(list[Any], input_items)
+                _validate_input_file_sizes(items)
                 if self._parse_input is None:
                     _validate_default_input_items(items)
-                _validate_input_file_sizes(items)
         except _PublicResponseFailure as exc:
             message = exc.public_message
         except ValueError as exc:
@@ -2005,6 +2037,8 @@ class ResponsesHostServer(ResponsesAgentServerHost):
         if not isinstance(raw_parsed_history, Mapping) or any(not isinstance(key, str) for key in raw_parsed_history):
             raise _PublicResponseFailure(ValueError("Stored parsed Responses history state is invalid."))
         parsed_history = dict(raw_parsed_history)
+        # Keep markers for rejected groups too, so their members stay rejected on later continuations.
+        history_item_ids = {item_id for item in history_items if isinstance(item_id := item.get("id"), str)}
         history_items = _accepted_history_items(
             history_items, parsed_history, custom_parser_enabled=self._parse_input is not None
         )
@@ -2018,7 +2052,6 @@ class ResponsesHostServer(ResponsesAgentServerHost):
             state[_HOSTED_REJECTED_HISTORY_IDS_KEY] = sorted(rejected_ids)
         if history_boundary is not None and stored:
             state[_HOSTED_HISTORY_BOUNDARY_KEY] = history_boundary
-        history_item_ids = {item_id for item in history_items if isinstance(item_id := item.get("id"), str)}
         parsed_history = {item_id: marker for item_id, marker in parsed_history.items() if item_id in history_item_ids}
         if parsed_history or _HOSTED_PARSED_INPUTS_KEY in state:
             state[_HOSTED_PARSED_INPUTS_KEY] = parsed_history

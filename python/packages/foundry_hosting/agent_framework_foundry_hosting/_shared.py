@@ -8,22 +8,27 @@ import hashlib
 import inspect
 import json
 import logging
+import re
 from abc import ABC, abstractmethod
 from collections.abc import (
     Awaitable,
     Callable,
     Collection,
     Hashable,
+    Iterable,
     Mapping,
     Sequence,
 )
 from copy import deepcopy
-from dataclasses import dataclass
-from types import MappingProxyType
-from typing import Any, Generic, Literal, TypeAlias, cast
+from dataclasses import dataclass, is_dataclass
+from dataclasses import fields as dataclass_fields
+from types import MappingProxyType, MemberDescriptorType
+from typing import Any, Final, Generic, Literal, TypeAlias, cast
+from urllib.parse import urlsplit
 
 from agent_framework import (
     ChatOptions,
+    Content,
     Message,
 )
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext
@@ -33,11 +38,228 @@ from azure.ai.agentserver.core.storage import (
 )
 from azure.ai.agentserver.responses import ResponseContext, ResponsesServerOptions
 from azure.ai.agentserver.responses.models import CreateResponse, Item
+from pydantic import BaseModel
 from typing_extensions import TypeVar
 
 from . import RESPONSES_ALLOWED_REQUEST_FIELDS
 
 logger = logging.getLogger(__name__)
+
+
+DEFAULT_ALLOWED_URI_SCHEMES: Final[frozenset[str]] = frozenset({"data", "file", "https"})
+_INVALID_URI_CHARACTERS = re.compile(r"[\s\x00-\x1f\x7f]")
+_MAX_ATTACHMENT_URI_LENGTH = 8 * 1024
+
+_URI_CONTENT_FIELDS: dict[str, tuple[str, ...]] = {
+    "input_image": ("image_url",),
+    "input_file": ("file_url", "file_data"),
+    "computer_screenshot": ("image_url",),
+}
+
+
+def _validate_uri_scheme_filter(values: Collection[str]) -> frozenset[str]:
+    if isinstance(values, str) or not isinstance(values, Collection):
+        raise TypeError("allowed_uri_schemes must be a collection of URI scheme strings.")
+    if any(
+        not isinstance(value, str)
+        or not value
+        or not (value[0].isascii() and value[0].isalpha())
+        or any(not (character.isascii() and (character.isalnum() or character in "+-.")) for character in value[1:])
+        for value in values
+    ):
+        raise ValueError("allowed_uri_schemes must contain valid URI scheme names.")
+    return frozenset(value.lower() for value in values)
+
+
+def _input_uri_error(part: object, allowed_uri_schemes: Collection[str]) -> str | None:
+    if not isinstance(part, Mapping):
+        return None
+    fields = cast(Mapping[str, Any], part)
+    part_type = fields.get("type")
+    uri_fields = _URI_CONTENT_FIELDS.get(part_type) if isinstance(part_type, str) else None
+    if uri_fields is None:
+        return None
+
+    for field in uri_fields:
+        if field not in fields:
+            continue
+        uri = fields.get(field)
+        if not isinstance(uri, str) or not uri:
+            return field
+        inline_data = uri.startswith("data:")
+        if not inline_data and len(uri) > _MAX_ATTACHMENT_URI_LENGTH:
+            return field
+        if _INVALID_URI_CHARACTERS.search(uri) is not None:
+            return field
+        if inline_data:
+            if "data" not in allowed_uri_schemes:
+                return field
+            continue
+        if field == "file_data":
+            return field
+        separator = uri.find(":")
+        if separator <= 0:
+            return field
+        scheme = uri[:separator]
+        if not (scheme[0].isascii() and scheme[0].isalpha()) or any(
+            not (character.isascii() and (character.isalnum() or character in "+-.")) for character in scheme[1:]
+        ):
+            return field
+        scheme = scheme.lower()
+        if scheme not in allowed_uri_schemes:
+            return field
+        if scheme == "data":
+            return field
+        try:
+            parsed_uri = urlsplit(uri)
+            hostname = parsed_uri.hostname if scheme == "https" else None
+            port = parsed_uri.port if scheme == "https" else None
+        except ValueError:
+            return field
+        if (
+            parsed_uri.scheme.lower() != scheme
+            or (scheme == "https" and not hostname)
+            or (scheme == "https" and port is not None and not 0 <= port <= 65535)
+        ):
+            return field
+    return None
+
+
+def _filter_input_uri_schemes(
+    items: Sequence[Any],
+    allowed_uri_schemes: Collection[str] | None,
+    *,
+    on_disallowed: Literal["raise", "warn"] = "raise",
+) -> tuple[list[Any], int]:
+    """Validate or remove disallowed attachment references in user message content."""
+    if allowed_uri_schemes is None:
+        return list(items), 0
+    allowed = _validate_uri_scheme_filter(allowed_uri_schemes)
+    filtered_items: list[Any] = []
+    removed_parts = 0
+    removed_messages = 0
+    for item in items:
+        if not isinstance(item, Mapping):
+            filtered_items.append(item)
+            continue
+        item_mapping = cast(Mapping[str, Any], item)
+        if item_mapping.get("type") == "computer_call_output":
+            output = item_mapping.get("output")
+            invalid_field = _input_uri_error(output, allowed)
+            if invalid_field is not None:
+                if on_disallowed == "raise":
+                    raise InvalidHostedRequest(
+                        f"Input contains an invalid or disallowed attachment URI in `{invalid_field}`."
+                    )
+                removed_parts += 1
+                continue
+        content = item_mapping.get("content")
+        if item_mapping.get("type", "message") != "message" or not isinstance(content, list):
+            filtered_items.append(item)
+            continue
+        parts = cast(list[object], content)
+        retained_parts: list[Any] = []
+        for part in parts:
+            invalid_field = _input_uri_error(part, allowed)
+            if invalid_field is None:
+                retained_parts.append(part)
+                continue
+            if on_disallowed == "raise":
+                raise InvalidHostedRequest(
+                    f"Input contains an invalid or disallowed attachment URI in `{invalid_field}`."
+                )
+            removed_parts += 1
+        if len(retained_parts) == len(parts):
+            filtered_items.append(item)
+        elif not retained_parts:
+            removed_messages += 1
+        else:
+            filtered_item = dict(item_mapping)
+            filtered_item["content"] = retained_parts
+            filtered_items.append(filtered_item)
+    if removed_parts or removed_messages:
+        logger.warning(
+            "Responses input URI filtering removed messages=%d, content_items=%d.",
+            removed_messages,
+            removed_parts,
+        )
+    return filtered_items, removed_parts
+
+
+def _workflow_reply_children(value: object) -> list[Any]:
+    """Return nested values of every shape workflow reply type coercion can produce."""
+    if isinstance(value, type) or inspect.isroutine(value):
+        return []
+
+    children: list[Any] = []
+    if isinstance(value, Mapping):
+        children.extend(cast(Mapping[Any, Any], value).values())
+    elif isinstance(value, Collection):
+        children.extend(cast(Collection[Any], value))
+    if is_dataclass(cast(object, value)):
+        children.extend(getattr(cast(object, value), field.name, None) for field in dataclass_fields(cast(Any, value)))
+    if isinstance(value, BaseModel):
+        children.extend(value.__dict__.values())
+        children.extend((value.model_extra or {}).values())
+    # Other coerced objects can store state in __dict__ or in slots.
+    state = getattr(cast(object, value), "__dict__", None)
+    if isinstance(state, Mapping):
+        children.extend(cast(Mapping[str, Any], state).values())
+    value_type = type(cast(object, value))
+    for owner in value_type.__mro__:
+        slot_names = owner.__dict__.get("__slots__", ())
+        if isinstance(slot_names, str):
+            slot_names = (slot_names,)
+        for slot_name in cast(Iterable[str], slot_names):
+            if slot_name in ("__dict__", "__weakref__"):
+                continue
+            descriptor_name = slot_name
+            if slot_name.startswith("__") and not slot_name.endswith("__"):
+                descriptor_name = f"_{owner.__name__.lstrip('_')}{slot_name}"
+            descriptor = owner.__dict__.get(descriptor_name)
+            if isinstance(descriptor, MemberDescriptorType):
+                try:
+                    children.append(descriptor.__get__(cast(object, value), value_type))
+                except AttributeError:
+                    continue
+    return children
+
+
+def _validate_workflow_reply_uri_schemes(  # pyright: ignore[reportUnusedFunction]
+    replies: Sequence[Any], allowed_uri_schemes: Collection[str] | None
+) -> None:
+    """Validate coerced Content attachments, not application mappings or tool-result data."""
+    if allowed_uri_schemes is None:
+        return
+    allowed = _validate_uri_scheme_filter(allowed_uri_schemes)
+    remaining = list(replies)
+    visited: set[int] = set()
+    while remaining:
+        reply = remaining.pop()
+        if reply is None or isinstance(reply, (str, bytes, bytearray, int, float, bool)) or id(reply) in visited:
+            continue
+        visited.add(id(reply))
+        if isinstance(reply, Message):
+            remaining.extend(reply.contents)
+            continue
+        if not isinstance(reply, Content):
+            # Only typed Content/Message is validated; plain application fields are traversed, not checked.
+            remaining.extend(_workflow_reply_children(reply))
+            continue
+        if reply.type in ("uri", "data"):
+            invalid_field = _input_uri_error({"type": "input_image", "image_url": reply.uri}, allowed)
+            if invalid_field is not None:
+                raise InvalidHostedRequest(
+                    "A typed content workflow reply contains an invalid or disallowed attachment URI."
+                )
+        remaining.extend([
+            reply.screenshot,
+            reply.function_call,
+            reply.items,
+            reply.inputs,
+            reply.outputs,
+            reply.output,
+        ])
 
 
 RequestT = TypeVar("RequestT")
@@ -357,7 +579,7 @@ class ResponsesRequest:
         self.client_headers: Mapping[str, str] = MappingProxyType(dict(context.client_headers))
         self.is_recovery = context.is_recovery
         self._input_items = deepcopy(list(input_items))
-        self._workflow_responses: Callable[[], dict[str, Any]] | None = None
+        self._workflow_responses: Callable[[Collection[str] | None], dict[str, Any]] | None = None
         self._options: ChatOptions | None = None
         self._options_error: InvalidHostedRequest | None = None
         try:
@@ -436,6 +658,7 @@ class ResponsesRequest:
         *,
         allowed_roles: Collection[str] | None = None,
         allowed_content_types: Collection[str] | None = None,
+        allowed_uri_schemes: Collection[str] | None = DEFAULT_ALLOWED_URI_SCHEMES,
         on_disallowed: Literal["raise", "warn"] = "raise",
     ) -> list[Message]:
         """Convert current input to messages, excluding native approval controls.
@@ -446,6 +669,9 @@ class ResponsesRequest:
         ``allowed_roles`` and ``allowed_content_types`` filter converted messages and
         their content. Disallowed input raises ``InvalidHostedRequest`` by default.
         With ``on_disallowed="warn"``, it is removed and a warning reports only counts.
+        ``allowed_uri_schemes`` defaults to ``https``, ``data``, and ``file``. Set an
+        application-specific scheme collection to accept other attachment references;
+        explicitly pass ``None`` to disable URI filtering for trusted callers.
         """
         if on_disallowed not in ("raise", "warn"):
             raise ValueError("on_disallowed must be 'raise' or 'warn'.")
@@ -454,7 +680,11 @@ class ResponsesRequest:
         content_filter = self._validate_filter(allowed_content_types, "allowed_content_types")
         from ._responses_shared import _items_to_messages  # pyright: ignore[reportPrivateUsage]
 
-        items = self.get_input_items()
+        items, _ = _filter_input_uri_schemes(
+            self.get_input_items(),
+            allowed_uri_schemes,
+            on_disallowed=on_disallowed,
+        )
         messages = _items_to_messages([
             item for item in items if item["type"] not in ("mcp_approval_request", "mcp_approval_response")
         ])
@@ -498,18 +728,23 @@ class ResponsesRequest:
             )
         return filtered_messages
 
-    def get_workflow_responses(self) -> dict[str, Any]:
+    def get_workflow_responses(
+        self, *, allowed_uri_schemes: Collection[str] | None = DEFAULT_ALLOWED_URI_SCHEMES
+    ) -> dict[str, Any]:
         """Decode replies against this turn's exact scoped workflow checkpoint.
 
         Use this explicitly in ``parse_input`` to resume a native workflow.
         Unknown, duplicate, stale, and incomplete reply batches are rejected before
-        the host claims the workflow or executes any response handler.
+        the host claims the workflow or executes any response handler. Typed attachment
+        replies accept ``https``, ``data``, and ``file`` schemes by default; pass an
+        application-specific collection to change that policy, or ``None`` to disable
+        URI filtering for trusted callers.
         """
         if self._workflow_responses is None:
             raise RuntimeError("Workflow replies require a native workflow host and a pending stored checkpoint.")
-        return self._workflow_responses()
+        return self._workflow_responses(allowed_uri_schemes)
 
-    def _set_workflow_responses(self, loader: Callable[[], dict[str, Any]]) -> None:
+    def _set_workflow_responses(self, loader: Callable[[Collection[str] | None], dict[str, Any]]) -> None:
         self._workflow_responses = loader
 
 

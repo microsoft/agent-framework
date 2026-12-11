@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from ._responses_agent import ResponsesHostServer
     from ._responses_workflow import ResponsesWorkflowHostServer
     from ._shared import (
+        DEFAULT_ALLOWED_URI_SCHEMES,
         AgentSessionConflictError,
         ContextScopedStoreProvider,
         FoundryRequestScope,
@@ -72,6 +73,7 @@ except importlib.metadata.PackageNotFoundError:
     __version__ = "0.0.0"
 
 _LAZY_EXPORTS: Final[dict[str, str]] = {
+    "DEFAULT_ALLOWED_URI_SCHEMES": "._shared",
     "DEFAULT_OAUTH_CONSENT_ORIGINS": "._toolbox",
     "AgentSessionConflictError": "._shared",
     "AgentSessionStoreProvider": "._agents_shared",
@@ -94,6 +96,7 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
 }
 
 __all__ = [
+    "DEFAULT_ALLOWED_URI_SCHEMES",
     "DEFAULT_OAUTH_CONSENT_ORIGINS",
     "INVOCATIONS_ALLOWED_REQUEST_FIELDS",
     "RESPONSES_ALLOWED_REQUEST_FIELDS",

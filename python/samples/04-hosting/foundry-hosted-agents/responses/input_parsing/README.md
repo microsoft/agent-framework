@@ -17,22 +17,24 @@ Anything else is rejected with HTTP 400 before a response is created: `system`, 
 would be able to override the agent's instructions or invent tool results.
 
 User messages are converted as sent. That includes `input_image` and `input_file` content that
-names a `file_id` or a URL: the host does not fetch them, but the model provider reads them with the
-agent's identity.
+names a `file_id` or an allowed URI: the host does not fetch them, but the model provider reads
+them with the agent's identity. By default, the host allows `https`, `data` and invocator-scoped
+`file` URIs. It does not block private or link-local HTTPS hosts.
 
 ## Widening or narrowing the input
 
 Supply `parse_input` to decide for yourself. The callable receives the `ResponsesRequest` and returns
 `ParsedHostedAgentRequest(messages, options)`. `request.get_input_messages()` converts the current
-turn and can filter it with `allowed_roles` and `allowed_content_types`. By default, disallowed input
-raises `InvalidHostedRequest`; `on_disallowed="warn"` logs counts and removes it instead. The
-callable can also apply custom checks or return the messages unchanged. The host resolves input references before
-the callable runs. The input helpers are synchronous, so the callable can also be synchronous unless it performs
-other I/O.
+turn and can filter it with `allowed_roles` and `allowed_content_types`. It applies the default URI
+scheme policy unless you pass a custom `allowed_uri_schemes` collection. Pass `None` only for fully
+trusted callers to disable URI filtering. By default, disallowed input raises `InvalidHostedRequest`;
+`on_disallowed="warn"` logs counts and removes it instead. The callable can also apply custom checks
+or return the messages unchanged. The host resolves input references before the callable runs. The
+input helpers are synchronous, so the callable can also be synchronous unless it performs other I/O.
 
 | Sample | Policy |
 | --- | --- |
-| [passthrough.py](passthrough.py) | Accept everything. Only for callers you trust to write the whole transcript. |
+| [passthrough.py](passthrough.py) | Accept everything, including arbitrary URI schemes. Only for callers you trust to write the whole transcript. |
 | [allow_assistant_messages.py](allow_assistant_messages.py) | Accept plain-text `user` and `assistant` messages for clients that resend the conversation; reject `system` and `developer` messages and all tool items. |
 | [filter_file_references.py](filter_file_references.py) | Accept `user` messages with text and inline data; reject `file_id` and URL content. |
 | [options_handling.py](options_handling.py) | Select a supplied `temperature` and cap the normalized `max_tokens`; drop `model` and every other caller setting so the agent defaults apply. |

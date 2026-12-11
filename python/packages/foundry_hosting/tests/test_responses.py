@@ -140,6 +140,7 @@ from agent_framework_foundry_hosting._toolbox import (
     consent_url_from_error,
 )
 
+from .foundry_hosting.uri_policy_test_helpers import parse_input_allowing_gs
 from .foundry_hosting.usage_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     create_stream_with_restored_usage,
     yield_updates,
@@ -3221,6 +3222,104 @@ class TestAgentSessionPersistence:
         # Nothing was stored, so the rejected item cannot reappear as host-managed history.
         assert await response_store.get_history_item_ids(None, "conv_injected", 10) == []
 
+    @pytest.mark.parametrize(
+        "part",
+        [
+            {"type": "input_image", "image_url": "gs://bucket/image.png"},
+            {"type": "input_image", "image_url": "http://example.com/image.png"},
+            {"type": "input_image", "image_url": "https:///image.png"},
+            {"type": "input_image", "image_url": "https://[x/image.png"},
+            {"type": "input_image", "image_url": "https://example.com:bad/image.png"},
+            {"type": "input_image", "image_url": " https://example.com/image.png"},
+            {"type": "input_image", "image_url": "DATA:image/png;base64,cG5n"},
+            {"type": "input_image", "image_url": None, "file_id": "file_scoped_to_invocator"},
+            {"type": "input_file", "file_url": "gs://bucket/file.pdf"},
+            {"type": "input_file", "file_data": "gs://bucket/file.pdf"},
+        ],
+        ids=[
+            "gs",
+            "http",
+            "missing-host",
+            "malformed-host",
+            "malformed-port",
+            "whitespace",
+            "mixed-case-data",
+            "non-string",
+            "gs-file-url",
+            "non-data-file-data",
+        ],
+    )
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_default_input_rejects_disallowed_uri_schemes_before_response_creation(
+        self, stream: bool, part: dict[str, Any]
+    ) -> None:
+        agent = _make_agent()
+        response_store = InMemoryResponseProvider()
+        server = _make_server(agent, response_store=response_store)
+        conversation = f"conv_{'1' * 50}"
+        payload = {
+            "input": [{"type": "message", "role": "user", "content": [part]}],
+            "stream": stream,
+            "conversation": conversation,
+        }
+
+        response = await _post_json(server, payload)
+
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "invalid_value"
+        assert response.json()["error"]["type"] == "invalid_request_error"
+        assert "attachment URI" in response.json()["error"]["message"]
+        assert "gs://" not in response.json()["error"]["message"]
+        agent.run.assert_not_called()
+        assert await response_store.get_history_item_ids(None, conversation, 10) == []
+
+    @pytest.mark.parametrize(
+        "part",
+        [
+            {"type": "input_image", "image_url": "https://example.com/image.png"},
+            {"type": "input_image", "image_url": "HtTpS://example.com/image.png"},
+            {"type": "input_image", "image_url": "FILE:///invocator/files/image.png"},
+            {"type": "input_image", "image_url": "data:image/png;base64,cG5n"},
+            {"type": "input_file", "file_url": "file:///invocator/files/file.pdf"},
+            {"type": "input_image", "file_id": "file_scoped_to_invocator"},
+            {"type": "input_image", "image_url": "https://169.254.0.1/image.png"},
+        ],
+        ids=["https", "mixed-case-https", "file", "data", "file-url", "file-id", "https-private-host"],
+    )
+    async def test_default_input_accepts_allowed_uri_schemes(self, part: dict[str, Any]) -> None:
+        agent = _make_agent(
+            response=AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("ok")])])
+        )
+        response = await _post_json(
+            _make_server(agent),
+            {"input": [{"type": "message", "role": "user", "content": [part]}]},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "completed"
+        agent.run.assert_called_once()
+
+    async def test_custom_parser_can_override_allowed_uri_schemes(self) -> None:
+        agent = _make_agent(
+            response=AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("ok")])])
+        )
+        response = await _post_json(
+            _make_server(agent, parse_input=parse_input_allowing_gs),
+            {
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_image", "image_url": "gs://bucket/image.png"}],
+                    }
+                ]
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "completed"
+        agent.run.assert_called_once()
+
     async def test_reused_response_id_is_rejected_before_the_agent_runs(self) -> None:
         """A stored snapshot outlives the SDK's in-process reservation, e.g. after a restart."""
         session_store = SessionStore()
@@ -3336,6 +3435,70 @@ class TestAgentSessionPersistence:
             ("assistant", "first answer"),
             ("user", "do it"),
         ]
+
+    @pytest.mark.parametrize("input_order", ["combined", "text-first", "image-first"])
+    @pytest.mark.parametrize("max_history_items", [100, 2])
+    async def test_default_parser_skips_legacy_custom_uri_input_from_host_managed_history(
+        self, input_order: str, max_history_items: int
+    ) -> None:
+        agent = _make_multi_response_agent([
+            AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("first answer")])]),
+            AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("second answer")])]),
+            AgentResponse(messages=[Message(role="assistant", contents=[Content.from_text("third answer")])]),
+        ])
+        session_store = SessionStore()
+        response_store = InMemoryResponseProvider()
+        conversation = f"conv_{'2' * 50}"
+
+        custom_server = _make_server(
+            agent,
+            parse_input=parse_input_allowing_gs,
+            session_store=session_store,
+            response_store=response_store,
+        )
+        text = {"type": "input_text", "text": "old question"}
+        image = {"type": "input_image", "image_url": "gs://bucket/image.png"}
+        contents = [[text, image]] if input_order == "combined" else [[text], [image]]
+        if input_order == "image-first":
+            contents.reverse()
+        first = await _post_json(
+            custom_server,
+            {
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": content,
+                    }
+                    for content in contents
+                ],
+                "conversation": conversation,
+            },
+        )
+        default_server = _make_server(
+            agent, session_store=session_store, response_store=response_store, max_history_items=max_history_items
+        )
+        second = await _post_json(default_server, {"input": "new question", "conversation": conversation})
+
+        assert first.json()["status"] == "completed"
+        if max_history_items == 2 and input_order != "combined":
+            assert second.json()["status"] == "failed"
+            assert "only partially present" in second.json()["error"]["message"]
+            return
+        assert second.json()["status"] == "completed"
+        replayed = agent.run.call_args_list[1].kwargs["messages"]
+        assert [(message.role, message.text) for message in replayed] == [
+            ("assistant", "first answer"),
+            ("user", "new question"),
+        ]
+
+        # A later continuation must keep the whole rejected group out of history.
+        third = await _post_json(default_server, {"input": "third question", "conversation": conversation})
+
+        assert third.json()["status"] == "completed", third.json()
+        replayed = agent.run.call_args_list[2].kwargs["messages"]
+        assert "old question" not in [message.text for message in replayed]
+        assert replayed[-1].text == "third question"
 
     @staticmethod
     def _scripted_agent(replies: list[str | Exception]) -> tuple[Any, list[list[tuple[str, str]]]]:

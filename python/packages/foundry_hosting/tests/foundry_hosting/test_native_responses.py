@@ -6,7 +6,8 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, MutableMapping, Sequence
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, nullcontext, suppress
+from functools import partial
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -62,6 +63,10 @@ from agent_framework_foundry_hosting import (
 )
 from agent_framework_foundry_hosting._responses_shared import _OutputItemTracker, _SignalledIterator
 from agent_framework_foundry_hosting._responses_workflow import _record_buffered_usage, _validate_reply_part
+from agent_framework_foundry_hosting._shared import (
+    DEFAULT_ALLOWED_URI_SCHEMES,
+    _validate_workflow_reply_uri_schemes,
+)
 from agent_framework_foundry_hosting._workflows_shared import (
     FoundryWorkflowBindingStore,
     HostedWorkflowRun,
@@ -69,6 +74,15 @@ from agent_framework_foundry_hosting._workflows_shared import (
     WorkflowHead,
 )
 
+from .uri_policy_test_helpers import (
+    CyclicReply,
+    DataclassAttachmentReply,
+    ModelAttachmentReply,
+    SlotsAttachmentReply,
+    SlotsSerializationReply,
+    UriPolicyReplyExecutor,
+    parse_workflow_with_uri_policy,
+)
 from .usage_test_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace
     UsageOutputExecutor,
     UsageSequenceExecutor,
@@ -365,7 +379,11 @@ def _server(
         parse_input=parser,
         response_store=response_store or InMemoryResponseProvider(),
         checkpoint_store_provider=CheckpointStoreProvider(
-            allowed_checkpoint_types=[f"{_Ticket.__module__}:{_Ticket.__qualname__}"],
+            allowed_checkpoint_types=[
+                f"{_Ticket.__module__}:{_Ticket.__qualname__}",
+                f"{DataclassAttachmentReply.__module__}:{DataclassAttachmentReply.__qualname__}",
+                f"{SlotsSerializationReply.__module__}:{SlotsSerializationReply.__qualname__}",
+            ],
         ),
         agent_server_kwargs={"configure_observability": None},
         **kwargs,
@@ -1074,6 +1092,191 @@ async def test_hitl_foreground_provider_progress_completes_and_persists(
 def test_validate_reply_part_rejects_malformed_fields(part: object) -> None:
     with pytest.raises((TypeError, ValueError)):
         _validate_reply_part(part)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("response_type", "output"),
+    [
+        (Content, {"type": "uri", "uri": "gs://bucket/file.pdf"}),
+        (list[Content], '[{"type":"uri","uri":"gs://bucket/file.pdf"}]'),
+        (Message, '{"role":"user","contents":[{"type":"uri","uri":"gs://bucket/file.pdf"}]}'),
+        (
+            Message,
+            (
+                '{"role":"user","contents":[{"type":"function_result","call_id":"nested",'
+                '"items":[{"type":"uri","uri":"gs://bucket/file.pdf"}]}]}'
+            ),
+        ),
+        (
+            Content,
+            {"type": "function_result", "call_id": "nested", "items": [{"type": "uri", "uri": "gs://bucket/file.pdf"}]},
+        ),
+        (
+            Content,
+            {"type": "computer_tool_result", "screenshot": {"type": "uri", "uri": "gs://bucket/screenshot.png"}},
+        ),
+        (dict[str, Content], {"attachment": {"type": "uri", "uri": "gs://bucket/file.pdf"}}),
+        (dict[str, Content], '{"attachment":{"type":"uri","uri":"gs://bucket/file.pdf"}}'),
+        (DataclassAttachmentReply, {"attachment": {"type": "uri", "uri": "gs://bucket/file.pdf"}}),
+        (DataclassAttachmentReply, '{"attachment":{"type":"uri","uri":"gs://bucket/file.pdf"}}'),
+        (SlotsSerializationReply, {"attachment": {"type": "uri", "uri": "gs://bucket/file.pdf"}}),
+        (SlotsSerializationReply, '{"attachment":{"type":"uri","uri":"gs://bucket/file.pdf"}}'),
+    ],
+    ids=[
+        "content",
+        "json-list",
+        "message",
+        "message-nested-items",
+        "nested-items",
+        "screenshot",
+        "dict",
+        "json-dict",
+        "dataclass",
+        "json-dataclass",
+        "slots-from-dict",
+        "json-slots-from-dict",
+    ],
+)
+async def test_workflow_reply_uri_policy_rejects_coerced_attachments_before_claim(
+    stream: bool, response_type: Any, output: Any
+) -> None:
+    observed: list[Any] = []
+    server = _server(
+        lambda request: _build(UriPolicyReplyExecutor(response_type, observed)),
+        parser=_parse_text,
+    )
+    first = await _post(server, "attach")
+    assert first["status"] == "completed", first
+    call_id = first["output"][0]["call_id"]
+    store = FoundryWorkflowBindingStore(FoundryRequestScope("sandbox", "user", "call", False))
+    before, before_version = await store.get_response(first["id"])
+    assert before is not None
+    items = [{"type": "function_call_output", "call_id": call_id, "output": output}]
+    # Exercise decoded Content mappings too, beyond the SDK wire schema's string/list outputs.
+    with (
+        patch.object(HostedWorkflowRun, "claim", new_callable=AsyncMock) as claim,
+        patch.object(ResponsesRequest, "get_input_items", return_value=items)
+        if isinstance(output, dict)
+        else nullcontext(),
+    ):
+        rejected = await _post_raw(
+            server,
+            [
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": json.dumps(output) if isinstance(output, dict) else output,
+                }
+            ],
+            previous_response_id=first["id"],
+            stream=stream,
+        )
+        _assert_failed_in_stream(rejected, "attachment URI")
+        claim.assert_not_awaited()
+    assert observed == []
+    after, after_version = await store.get_response(first["id"])
+    assert after == before
+    assert after_version == before_version
+    if stream:
+        events = [json.loads(line[6:]) for line in rejected.text.splitlines() if line.startswith("data: ")]
+        rejected_id = events[-1]["response"]["id"]
+    else:
+        rejected_id = rejected.json()["id"]
+    rejected_binding, _ = await store.get_response(rejected_id)
+    assert rejected_binding is None
+
+    safe_reply: Any = [{"type": "input_file", "file_url": "https://example.com/file.pdf"}]
+    if response_type == list[Content]:
+        safe_reply = json.dumps([{"type": "uri", "uri": "https://example.com/file.pdf"}])
+    elif response_type is Message:
+        safe_reply = json.dumps({
+            "role": "user",
+            "contents": [{"type": "uri", "uri": "https://example.com/file.pdf"}],
+        })
+    elif response_type in (dict[str, Content], DataclassAttachmentReply, SlotsSerializationReply):
+        safe_reply = json.dumps({"attachment": {"type": "uri", "uri": "https://example.com/file.pdf"}})
+    completed = await _post(
+        server,
+        [{"type": "function_call_output", "call_id": call_id, "output": safe_reply}],
+        previous_response_id=first["id"],
+    )
+    assert completed["status"] == "completed", completed
+    assert len(observed) == 1
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda content: SlotsAttachmentReply(attachments=(content,)),
+        lambda content: ModelAttachmentReply(attachment=content),
+        lambda content: ModelAttachmentReply(extra=[content]),
+        lambda content: {"nested": frozenset({CyclicReply(content)})},
+    ],
+    ids=["slots-dataclass", "model-field", "model-extra", "set-and-cycle"],
+)
+def test_workflow_reply_uri_policy_traverses_coerced_shapes(build: Callable[[Content], Any]) -> None:
+    rejected = build(Content.from_uri("gs://bucket/file.pdf", media_type="application/pdf"))
+    allowed = build(Content.from_uri("https://example.com/file.pdf", media_type="application/pdf"))
+
+    with pytest.raises(InvalidHostedRequest, match="attachment URI"):
+        _validate_workflow_reply_uri_schemes([rejected], DEFAULT_ALLOWED_URI_SCHEMES)
+    _validate_workflow_reply_uri_schemes([allowed], DEFAULT_ALLOWED_URI_SCHEMES)
+    _validate_workflow_reply_uri_schemes([{"type": "uri", "uri": "gs://bucket/plain.pdf"}], DEFAULT_ALLOWED_URI_SCHEMES)
+
+
+async def test_workflow_reply_uri_policy_preserves_application_dicts() -> None:
+    observed: list[Any] = []
+    server = _server(lambda request: _build(UriPolicyReplyExecutor(dict, observed)), parser=_parse_text)
+    first = await _post(server, "data")
+    assert first["status"] == "completed", first
+    output = {"type": "input_image", "image_url": "gs://bucket/not-an-attachment.png"}
+    items = [{"type": "function_call_output", "call_id": first["output"][0]["call_id"], "output": output}]
+    with patch.object(ResponsesRequest, "get_input_items", return_value=items):
+        completed = await _post(
+            server,
+            [{**items[0], "output": json.dumps(output)}],
+            previous_response_id=first["id"],
+        )
+    assert completed["status"] == "completed", completed
+    assert observed == [output]
+
+
+@pytest.mark.parametrize(
+    ("allowed_uri_schemes", "output", "accepted"),
+    [
+        ({"gs"}, {"type": "uri", "uri": "gs://bucket/file.pdf"}, True),
+        (None, {"type": "uri", "uri": "gs://bucket/file.pdf"}, True),
+        (set(), [{"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg=="}], False),
+        ({"https"}, [{"type": "input_file", "file_data": "data:text/plain;base64,aGVsbG8="}], False),
+        ({"data"}, [{"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg=="}], True),
+        ({"data"}, [{"type": "input_file", "file_data": "data:text/plain;base64,aGVsbG8="}], True),
+    ],
+)
+async def test_workflow_reply_uri_policy_honors_overrides(
+    allowed_uri_schemes: set[str] | None, output: Any, accepted: bool
+) -> None:
+    observed: list[Any] = []
+    server = _server(
+        lambda request: _build(UriPolicyReplyExecutor(Content, observed)),
+        parser=partial(parse_workflow_with_uri_policy, allowed_uri_schemes=allowed_uri_schemes),
+    )
+    first = await _post(server, "attach")
+    response = await _post(
+        server,
+        [
+            {
+                "type": "function_call_output",
+                "call_id": first["output"][0]["call_id"],
+                "output": output if isinstance(output, list) else [{"type": "input_file", "file_url": output["uri"]}],
+            }
+        ],
+        previous_response_id=first["id"],
+    )
+    assert response["status"] == ("completed" if accepted else "failed"), response
+    assert len(observed) == int(accepted)
+    if not accepted:
+        assert "attachment URI" in response["error"]["message"]
 
 
 @pytest.mark.parametrize("stream", [False, True])

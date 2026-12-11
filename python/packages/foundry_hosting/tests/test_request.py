@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any, assert_type, cast
+from typing import Any, Literal, assert_type, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,6 +14,7 @@ from azure.ai.agentserver.responses import ResponseContext
 from azure.ai.agentserver.responses.models import CreateResponse
 
 from agent_framework_foundry_hosting import (
+    DEFAULT_ALLOWED_URI_SCHEMES,
     FoundryRequestScope,
     InvalidHostedRequest,
     ParsedHostedAgentRequest,
@@ -181,6 +182,263 @@ def test_input_message_filters_validate_policy_without_input() -> None:
     )
     with pytest.raises(ValueError, match="on_disallowed"):
         request.get_input_messages(on_disallowed=cast(Any, "ignore"))
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://example.com/image.png",
+        "HtTpS://example.com/image.png",
+        "file:///invocator/files/image.png",
+        "data:image/png;base64,cG5n",
+    ],
+)
+def test_input_messages_allow_default_uri_schemes(uri: str) -> None:
+    context = MagicMock(spec=ResponseContext)
+    context.response_id = "outer-id"
+    context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": uri}],
+            }
+        ],
+    )
+
+    messages = request.get_input_messages()
+
+    assert frozenset({"https", "data", "file"}) == DEFAULT_ALLOWED_URI_SCHEMES
+    assert messages[0].contents[0].uri == uri
+
+
+@pytest.mark.parametrize(
+    "character",
+    [chr(value) for value in range(33)]
+    + ["\x7f", "\x85", "\u00a0", "\u1680", "\u2000", "\u2028", "\u2029", "\u202f", "\u205f", "\u3000"],
+)
+@pytest.mark.parametrize("prefix", ["https://example.com/", "data:image/png;base64,"])
+def test_input_messages_reject_whitespace_and_control_characters(
+    response_request_context: MagicMock, character: str, prefix: str
+) -> None:
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        response_request_context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": f"{prefix}cG{character}5n"}],
+            }
+        ],
+    )
+
+    with pytest.raises(InvalidHostedRequest, match="image_url"):
+        request.get_input_messages()
+
+
+@pytest.mark.parametrize("field", ["image_url", "file_data"])
+def test_inline_data_uris_are_not_passed_to_cached_url_parser(response_request_context: MagicMock, field: str) -> None:
+    from agent_framework_foundry_hosting import _shared
+
+    part_type = "input_image" if field == "image_url" else "input_file"
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        response_request_context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": part_type, field: "data:application/pdf;base64,JVBERg=="},
+                    {"type": "input_image", "image_url": "https://example.com/image.png"},
+                ],
+            }
+        ],
+    )
+
+    with patch.object(_shared, "urlsplit", wraps=_shared.urlsplit) as urlsplit:
+        request.get_input_messages()
+
+    assert [call.args[0] for call in urlsplit.call_args_list] == ["https://example.com/image.png"]
+
+
+def test_uri_validation_rejects_unsupported_and_oversized_uris_before_url_parser() -> None:
+    from agent_framework_foundry_hosting import _shared
+
+    rejected_scheme_uri = "gs://bucket/file.pdf"
+    oversized_uri = f"https://example.com/{'x' * 100_000}"
+
+    with patch.object(_shared, "urlsplit", wraps=_shared.urlsplit) as cached_urlsplit:
+        assert (
+            _shared._input_uri_error({"type": "input_image", "image_url": rejected_scheme_uri}, {"https"})
+            == "image_url"
+        )
+        assert _shared._input_uri_error({"type": "input_image", "image_url": oversized_uri}, {"https"}) == "image_url"
+
+    cached_urlsplit.assert_not_called()
+
+
+def test_uri_validation_rejects_oversized_scheme_before_scanning() -> None:
+    from agent_framework_foundry_hosting import _shared
+
+    uri = f"{'a' * (16 * 1024 * 1024)}://example.com/image.png"
+    with (
+        patch.object(_shared, "_INVALID_URI_CHARACTERS") as character_scan,
+        patch.object(_shared, "urlsplit") as url_parser,
+    ):
+        assert _shared._input_uri_error({"type": "input_image", "image_url": uri}, {"https"}) == "image_url"
+
+    character_scan.search.assert_not_called()
+    url_parser.assert_not_called()
+
+
+@pytest.mark.parametrize(("length", "accepted"), [(8192, True), (8193, False)])
+def test_uri_validation_non_data_length_boundary(length: int, accepted: bool) -> None:
+    from agent_framework_foundry_hosting import _shared
+
+    prefix = "https://example.com/"
+    uri = prefix + "a" * (length - len(prefix))
+    error = _shared._input_uri_error({"type": "input_image", "image_url": uri}, {"https"})
+
+    assert (error is None) is accepted
+
+
+def test_uri_validation_keeps_large_inline_data_exempt_from_url_length_limit() -> None:
+    from agent_framework_foundry_hosting import _shared
+
+    uri = "data:image/png;base64," + "a" * 8193
+    with patch.object(_shared, "urlsplit") as url_parser:
+        assert _shared._input_uri_error({"type": "input_image", "image_url": uri}, {"data"}) is None
+
+    url_parser.assert_not_called()
+
+
+def test_input_messages_can_override_allowed_uri_schemes() -> None:
+    context = MagicMock(spec=ResponseContext)
+    context.response_id = "outer-id"
+    context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": "gs://bucket/image.png"}],
+            }
+        ],
+    )
+
+    with pytest.raises(InvalidHostedRequest, match="image_url"):
+        request.get_input_messages()
+
+    messages = request.get_input_messages(allowed_uri_schemes={"gs"})
+    assert messages[0].contents[0].uri == "gs://bucket/image.png"
+    assert request.get_input_messages(allowed_uri_schemes=None)[0].contents[0].uri == "gs://bucket/image.png"
+
+
+def test_input_messages_validate_computer_screenshot_uris() -> None:
+    context = MagicMock(spec=ResponseContext)
+    context.response_id = "outer-id"
+    context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "computer_call_output",
+                "call_id": "call_1",
+                "output": {"type": "computer_screenshot", "image_url": "gs://bucket/screenshot.png"},
+            }
+        ],
+    )
+
+    with pytest.raises(InvalidHostedRequest, match="image_url"):
+        request.get_input_messages()
+
+
+def test_input_messages_warn_and_remove_disallowed_uri_parts(caplog: pytest.LogCaptureFixture) -> None:
+    context = MagicMock(spec=ResponseContext)
+    context.response_id = "outer-id"
+    context.conversation_id = None
+    context.client_headers = {}
+    context.is_recovery = False
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "keep"},
+                    {"type": "input_image", "image_url": "gs://bucket/image.png"},
+                ],
+            }
+        ],
+    )
+
+    with caplog.at_level("WARNING"):
+        messages = request.get_input_messages(allowed_content_types={"text"}, on_disallowed="warn")
+
+    assert [content.text for content in messages[0].contents] == ["keep"]
+    assert "content_items=1" in caplog.text
+    assert "gs://" not in caplog.text
+
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": "gs://bucket/image.png"}],
+            }
+        ],
+    )
+    assert request.get_input_messages(on_disallowed="warn") == []
+
+
+@pytest.mark.parametrize("allowed_uri_schemes", [set(), {"https"}])
+@pytest.mark.parametrize("on_disallowed", ["raise", "warn"])
+def test_file_data_requires_data_in_the_allowed_uri_schemes(
+    response_request_context: MagicMock, allowed_uri_schemes: set[str], on_disallowed: Literal["raise", "warn"]
+) -> None:
+    request = ResponsesRequest(
+        cast(CreateResponse, {"input": "current"}),
+        response_request_context,
+        FoundryRequestScope("sandbox", "user", "call", True),
+        input_items=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg=="}],
+            }
+        ],
+    )
+    if on_disallowed == "raise":
+        with pytest.raises(InvalidHostedRequest, match="file_data"):
+            request.get_input_messages(allowed_uri_schemes=allowed_uri_schemes)
+    else:
+        assert request.get_input_messages(allowed_uri_schemes=allowed_uri_schemes, on_disallowed="warn") == []
+    assert request.get_input_messages(allowed_uri_schemes={"data"})[0].contents[0].uri.startswith("data:")
 
 
 def test_response_options_normalize_names_and_keep_unconsumed_settings(response_request_context: MagicMock) -> None:

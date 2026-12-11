@@ -27,8 +27,9 @@ the split does not promote them.
   provider-specific `ChatOptions` extensions for typed option keys.
 - In Responses parsers, replace `request.request` with `request.raw_request` or `request.options`. The input and
   workflow response helpers are now synchronous.
-- The default Responses parser accepts only user messages and approval replies. Use `parse_input` to accept other
-  input, including the result of a tool that the caller runs; see [Responses input policy](#responses-input-policy).
+- The default Responses parser accepts only user messages and approval replies. It now also restricts attachment URIs
+  to `https`, `data` and invocator-scoped `file` references. Use `parse_input` to accept other input or to change the
+  URI policy; see [Responses input policy](#responses-input-policy).
 - OAuth consent links default to known Foundry origins. `FoundryToolbox` rejects non-Foundry endpoints unless
   `allow_non_foundry_endpoint=True` is set.
 - Native workflow hosts no longer pass `session_id`, `user_id`, and `call_id` as tool runtime kwargs. Read trusted
@@ -616,6 +617,12 @@ Every other item is rejected with HTTP 400 (`invalid_value`) before a response i
 items, call outputs, reasoning items, and `item_reference` items, which can resolve to any stored item. A caller
 who could send these items would be able to replace the agent's instructions or invent tool calls and results.
 
+The default parser also validates every attachment URI in accepted user messages before response creation or
+streaming. It accepts `https`, `data` and invocator-scoped `file` references; `file_data` must use `data:`. Other
+schemes, HTTPS URLs without a hostname or with a malformed port, and whitespace in URI values are rejected with
+HTTP 400 (`invalid_value`). Scheme matching is case-insensitive, except that `data:` must use its canonical
+lowercase prefix.
+
 *Call output* is Responses protocol terminology for the result of a tool call that the caller ran: a
 `function_call_output` or `computer_call_output` item. The host translates it to MAF `*_result` content in a
 `tool` role message: `function_result` and `computer_tool_result` respectively.
@@ -662,19 +669,30 @@ left out. This check identifies host output by the `response_id` that the AgentS
 item.
 
 To accept more, or less, convert the input in `parse_input`. `request.get_input_messages()` converts the current
-turn without applying the host's default input policy. Pass `allowed_roles` and/or `allowed_content_types` to filter
-messages and content. Disallowed input raises `InvalidHostedRequest` by default; `on_disallowed="warn"` logs only
-counts and removes it. A parser that calls this method without filters and returns its result unchanged accepts
-everything. Do that only when all callers are trusted to write the transcript. The
+turn without applying the host's default role or item policy. It applies the default attachment URI policy
+(`https`, `data` and `file`). Pass `allowed_uri_schemes` to change that policy, or pass `None` to disable URI
+filtering for trusted callers. Pass `allowed_roles` and/or `allowed_content_types` to filter messages and content.
+With URI filtering enabled, `file_data` must use a `data:` URI and `allowed_uri_schemes` must include `data`.
+Disallowed input raises `InvalidHostedRequest` by
+default; `on_disallowed="warn"` logs only counts and removes it. This includes attachment references that do not
+match `allowed_uri_schemes`. A parser that reads
+`raw_request` or otherwise converts input itself owns its URI policy. Do that only when all callers are trusted to
+write the transcript. The
 [input parsing samples](../../samples/04-hosting/foundry-hosted-agents/responses/input_parsing/) show a
 pass-through parser, one that accepts `assistant` but not `system` messages, and one that rejects file IDs and
 URLs. The Invocations default parser accepts user-role text only. Workflow hosts always require a parser, so the
-application owns the policy there; `get_input_messages()` applies only filters explicitly supplied by the parser.
+application owns its input policy. `get_workflow_responses()` applies the default URI scheme policy to typed
+attachments in workflow replies after decoding and type conversion, before claiming the checkpoint or running
+response handlers. Ordinary application dictionaries are not treated as attachments. Pass `allowed_uri_schemes`
+to change the policy.
 
 User messages are converted as sent, including `input_image` and `input_file` content. The host never fetches a
 `file_id`, `image_url` or `file_url`: it passes the reference to the model provider, which reads it with the
-agent's identity. A caller who knows a file ID in the agent's project can therefore ask the model to read that
-file. Reject or filter that content in `parse_input` if callers must not do this.
+agent's identity. The default parser accepts `https`, `data` and `file` URI schemes. Foundry scopes its file
+structure by invocator, so `file` references remain allowed. The host does not block private or link-local HTTPS
+hosts; provider-side URL fetching is outside this host boundary. A caller who knows a file ID in the agent's project
+can also ask the model to read that file. Use a parser that sets `allowed_uri_schemes={"data"}` and filters to
+`text` and `data` content when remote references are not permitted.
 
 **Size limits.** Foundry hosted agents and the AgentServer SDK define no maximum request body size, and this host
 adds none. The Responses protocol requires each input file to be under 50 MB; the host rejects larger inline
