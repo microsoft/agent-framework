@@ -322,8 +322,8 @@ public sealed class FoundryEvalConverterTests
         Assert.Single(criteria);
         var mapping = criteria[0].DataMapping;
         Assert.NotNull(mapping);
-        Assert.True(mapping.ContainsKey("tool_definitions"));
-        Assert.Equal("{{item.tool_definitions}}", mapping["tool_definitions"]);
+        Assert.True(mapping.TryGetValue("tool_definitions", out var toolDefinitions));
+        Assert.Equal("{{item.tool_definitions}}", toolDefinitions);
     }
 
     [Fact]
