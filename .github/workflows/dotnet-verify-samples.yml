@@ -70,6 +70,11 @@ jobs:
         shell: bash
         run: dotnet build dotnet/filtered.slnx -f net10.0 --warnaserror
 
+      - name: Build file-based samples
+        working-directory: dotnet
+        shell: bash
+        run: dotnet build samples/_FileBasedSamples/FileBasedSamples.csproj --warnaserror
+
       - name: Run verify-samples
         id: verify
         working-directory: dotnet

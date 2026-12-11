@@ -5,7 +5,6 @@
     <TargetFrameworks>net10.0</TargetFrameworks>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
     <RootNamespace>UsingE2EResilience</RootNamespace>
     <AssemblyName>using-e2e-resilience</AssemblyName>
     <NoWarn>$(NoWarn);MEAI001;OPENAI001</NoWarn>
