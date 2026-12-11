@@ -71,7 +71,7 @@ members = [
 ]
 overrides = [
     { name = "certifi", specifier = ">=2026.10.19" },
-    { name = "mcp", specifier = ">=2.2.0,<3" },
+    { name = "mcp", git = "https://github.com/modelcontextprotocol/python-sdk?rev=77001c96f9507be0f4d009b83210a384a5e08bda" },
     { name = "python-multipart", specifier = ">=0.0.31" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.34.0" },
 ]
@@ -157,7 +157,7 @@ requires-dist = [{ name = "agent-framework-core", extras = ["all"], editable = "
 dev = [
     { name = "agent-hooks-sdk", specifier = ">=0.1.0b2,<0.2" },
     { name = "azure-monitor-opentelemetry", specifier = ">=1.8.10,<2" },
-    { name = "mcp" },
+    { name = "mcp", git = "https://github.com/modelcontextprotocol/python-sdk?rev=77001c96f9507be0f4d009b83210a384a5e08bda" },
     { name = "opentelemetry-sdk" },
     { name = "poethepoet", specifier = "==0.49.0" },
     { name = "pytest", specifier = "==9.2.0" },
@@ -594,7 +594,7 @@ requires-dist = [
     { name = "agent-framework-purview", marker = "extra == 'all'", editable = "packages/purview" },
     { name = "agent-framework-redis", marker = "extra == 'all'", editable = "packages/redis" },
     { name = "agent-framework-tools", marker = "extra == 'all'", editable = "packages/tools" },
-    { name = "mcp", marker = "extra == 'all'", specifier = ">=2.2.0,<3" },
+    { name = "mcp", marker = "extra == 'all'", git = "https://github.com/modelcontextprotocol/python-sdk?rev=77001c96f9507be0f4d009b83210a384a5e08bda" },
     { name = "msgspec", specifier = ">=0.20.0,<0.23" },
     { name = "opentelemetry-api", specifier = ">=1.39.0,<2" },
     { name = "pydantic", specifier = ">=2,<3" },
@@ -787,7 +787,7 @@ requires-dist = [
     { name = "azure-ai-agentserver-responses", specifier = ">=2.2.0b1,<3" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "httpx2", specifier = ">=2.0.0,<3" },
-    { name = "mcp", specifier = ">=2.2.0,<3" },
+    { name = "mcp", git = "https://github.com/modelcontextprotocol/python-sdk?rev=77001c96f9507be0f4d009b83210a384a5e08bda" },
     { name = "tenacity", specifier = ">=9.1.4,<10" },
 ]
 
@@ -897,7 +897,7 @@ requires-dist = [
     { name = "agent-framework-core", editable = "packages/core" },
     { name = "agent-framework-hosting", editable = "packages/hosting" },
     { name = "jsonschema", specifier = ">=4.20.0,<5" },
-    { name = "mcp", specifier = ">=2.2.0,<3" },
+    { name = "mcp", git = "https://github.com/modelcontextprotocol/python-sdk?rev=77001c96f9507be0f4d009b83210a384a5e08bda" },
     { name = "pydantic", specifier = ">=2,<3" },
 ]
 
@@ -3312,8 +3312,8 @@ wheels = [
 
 [[package]]
 name = "mcp"
-version = "2.3.0"
-source = { registry = "https://pypi.org/simple" }
+version = "2.3.1.dev20+77001c96"
+source = { git = "https://github.com/modelcontextprotocol/python-sdk?rev=77001c96f9507be0f4d009b83210a384a5e08bda#77001c96f9507be0f4d009b83210a384a5e08bda" }
 dependencies = [
     { name = "anyio" },
     { name = "httpx2" },
@@ -3330,22 +3330,14 @@ dependencies = [
     { name = "typing-inspection" },
     { name = "uvicorn", extra = ["standard"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9d/8d/e0d339616f4810e9051d4aba6887afab289ab1f81875fe908b606cdfd0e3/mcp-2.3.0.tar.gz", hash = "sha256:8b147a50441cf059dc88c684e0aeed3687f0aa0f39c6cde7b90330effd2b34d8", size = 4171955, upload-time = "2026-10-02T22:06:56.091Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/20/d7/4a2878f128df729db3ca04e71bfce26405cc2e0c9ebe19c592feeb4c61b9/mcp-2.3.0-py3-none-any.whl", hash = "sha256:dd0c44c089d16453e8ae31a3877a0054d7a2314caaa81f5e0541b9b1734b2377", size = 368664, upload-time = "2026-10-02T22:06:52.119Z" },
-]
 
 [[package]]
 name = "mcp-types"
-version = "2.3.0"
-source = { registry = "https://pypi.org/simple" }
+version = "2.3.1.dev20+77001c96"
+source = { git = "https://github.com/modelcontextprotocol/python-sdk?subdirectory=src%2Fmcp-types&rev=77001c96f9507be0f4d009b83210a384a5e08bda#77001c96f9507be0f4d009b83210a384a5e08bda" }
 dependencies = [
     { name = "pydantic" },
     { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/9e/2d/7c251e34207f6c51000312fc8839111ac45cfe02023f90b44e7f1051dd8e/mcp_types-2.3.0.tar.gz", hash = "sha256:d1e46549edb35ee19a94940fcee6d1addd7e589ab7ea92dda83f5d84781fc362", size = 65898, upload-time = "2026-10-02T22:06:57.863Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/ce/48/32583066b155bb5d4507e7887dc88ee23118cc4de8e2a12870c49719e2a8/mcp_types-2.3.0-py3-none-any.whl", hash = "sha256:968efdbdaedfab06adae40d378a34395f1090c5921d4be3c9cde283aaf76d91d", size = 69108, upload-time = "2026-10-02T22:06:54.099Z" },
 ]
 
 [[package]]
