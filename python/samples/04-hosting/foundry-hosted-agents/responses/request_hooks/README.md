@@ -20,8 +20,18 @@ An exception raised by the middleware or a hook fails the run, and the host retu
 
 ## Run
 
-Set `FOUNDRY_PROJECT_ENDPOINT` and `FOUNDRY_MODEL` in `.env`, then run `python main.py`. The host
-listens on `http://localhost:8088`:
+This sample uses the current workspace packages and has no `requirements.txt`. From a fresh checkout,
+sync the workspace once, set `FOUNDRY_PROJECT_ENDPOINT` and `FOUNDRY_MODEL` in `.env`, sign in with
+`az login`, and run the host:
+
+```bash
+cd agent-framework/python
+uv sync --all-extras --all-groups
+cd samples/04-hosting/foundry-hosted-agents/responses/request_hooks
+uv run --no-sync python main.py
+```
+
+The host listens on `http://localhost:8088`:
 
 ```bash
 curl -X POST http://localhost:8088/responses \

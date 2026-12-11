@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 import json
+import logging
 import os
 from collections.abc import AsyncGenerator
 
@@ -11,10 +12,12 @@ from azure.ai.agentserver.invocations import InvocationAgentServerHost
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
 from starlette.requests import Request
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 # Load environment variables from .env file
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 
 # In-memory session store — keyed by session and user IDs when a user is present.
@@ -61,17 +64,28 @@ def get_session_partition_key() -> str | tuple[str, str]:
     return context.session_id
 
 
+def sse_event(event: str, data: dict[str, object]) -> str:
+    """Frame one Server-Sent Event: an event name, one JSON data line and a blank line."""
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+def error_body(message: str, code: str, status: int) -> dict[str, object]:
+    return {"message": message, "code": code, "status": status}
+
+
 @app.invoke_handler
-async def handle_invoke(request: Request):
-    """Handle streaming multi-turn chat with Azure OpenAI via SSE."""
-    data = await request.json()
-    stream = data.get("stream", False)
-    user_message = data.get("message", None)
-    if user_message is None:
-        error = "Missing 'message' in request"
-        if stream:
-            return StreamingResponse(content=error, status_code=400)
-        return Response(content=error, status_code=400)
+async def handle_invoke(request: Request) -> Response:
+    """Handle multi-turn chat with JSON or SSE output, written directly against the AgentServer SDK."""
+    try:
+        data = await request.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("message"), str) or not data["message"]:
+        # Validation errors are returned before any stream starts, so a plain JSON 400 is correct for both modes.
+        message = "Request body must be JSON with a nonempty string 'message'."
+        return JSONResponse({"error": error_body(message, "invalid_request", 400)}, status_code=400)
+    stream = data.get("stream") is True
+    user_message: str = data["message"]
 
     partition_key = get_session_partition_key()
     session = _sessions.get(partition_key)
@@ -81,12 +95,21 @@ async def handle_invoke(request: Request):
         )
         session = AgentSession(session_id=session_id)
         _sessions[partition_key] = session
+    agent_session_id = get_request_context().session_id
 
     if stream:
 
         async def stream_response() -> AsyncGenerator[str]:
-            async for update in agent.run(user_message, session=session, stream=True):
-                yield update.text
+            try:
+                async for update in agent.run(user_message, session=session, stream=True):
+                    if update.text:
+                        yield sse_event("delta", {"text": update.text})
+            except Exception:
+                logger.exception("Streaming agent run failed.")
+                # Headers are already sent, so report the failure as a terminal SSE event.
+                yield sse_event("error", error_body("The agent run failed.", "server_error", 500))
+                return
+            yield sse_event("done", {"session_id": agent_session_id})
 
         return StreamingResponse(
             stream_response(),
@@ -94,8 +117,12 @@ async def handle_invoke(request: Request):
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
         )
 
-    response = await agent.run([user_message], session=session, stream=stream)
-    return Response(content=response.text)
+    try:
+        response = await agent.run(user_message, session=session)
+    except Exception:
+        logger.exception("Agent run failed.")
+        return JSONResponse({"error": error_body("The agent run failed.", "server_error", 500)}, status_code=500)
+    return JSONResponse({"response": response.text})
 
 
 if __name__ == "__main__":

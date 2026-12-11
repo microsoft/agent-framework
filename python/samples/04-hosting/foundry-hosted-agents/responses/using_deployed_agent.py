@@ -16,7 +16,8 @@ load_dotenv()
 
 """
 This sample demonstrates how to connect to the deployed basic Foundry agent with
-`FoundryAgent`. It shows both service-managed and user-managed hosted-agent sessions.
+`FoundryAgent`. It shows both service-managed and user-managed hosted-agent sessions, and
+both call styles: the first turn is a non-streaming `agent.run(...)` and later turns stream.
 
 The sample uses environment variables for configuration, which can be set in a .env file or in the environment directly:
 Environment variables:
@@ -35,8 +36,14 @@ agents, as this is a preview feature in Foundry.
 
 async def run_conversation(agent: FoundryAgent, session: AgentSession) -> None:
     """Run a multi-turn conversation using the supplied session."""
+    # Non-streaming: wait for the complete response.
+    query = "Hi!"
+    print(f"\nUser: {query}")
+    response = await agent.run(query, session=session)
+    print(f"Agent: {response.text}")
+
+    # Streaming: print the response as it arrives. Both styles share the same session.
     queries = [
-        "Hi!",
         "Your name is Javis. What can you do?",
         "What is your name?",
     ]

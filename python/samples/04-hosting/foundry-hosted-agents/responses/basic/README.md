@@ -22,8 +22,19 @@ stored requests. In none of these cases is the caller's `response.id` the
 downstream service ID.
 
 Run one entry point at a time. `azure.yaml` targets `main.py`; select another script to deploy a different
-mode. Set `FOUNDRY_PROJECT_ENDPOINT` and `FOUNDRY_MODEL` in `.env`, then run `python main.py`.
-Follow the [parent hosting guide](../../README.md) for local and deployed setup.
+mode. Set `FOUNDRY_PROJECT_ENDPOINT` and `FOUNDRY_MODEL` in `.env` and sign in with `az login`.
+`requirements.txt` needs a published hosting release with this API (`>=1.0.0a260630`); until then, run
+against the workspace from a fresh checkout:
+
+```bash
+cd agent-framework/python
+uv sync --all-extras --all-groups
+cd samples/04-hosting/foundry-hosted-agents/responses/basic
+uv run --no-sync python main.py
+```
+
+Follow the [parent hosting guide](../../README.md#running-the-agent-host-locally) for the other local
+options and deployed setup.
 
 ## Outer response storage and background
 
