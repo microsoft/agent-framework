@@ -16,7 +16,6 @@
     <InjectSharedOriginPinning>true</InjectSharedOriginPinning>
     <InjectSharedMcpResponseLimit>true</InjectSharedMcpResponseLimit>
     <NoWarn>$(NoWarn);OPENAI001;MEAI001;MAAI001;AAAS004</NoWarn>
-    <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
   </PropertyGroup>
 
   <Import Project="$(RepoRoot)/dotnet/nuget/nuget-package.props" />
@@ -32,6 +31,7 @@
 
   <ItemGroup>
     <PackageReference Include="Azure.AI.AgentServer.Core" />
+    <PackageReference Include="Azure.Core" />
     <PackageReference Include="Azure.Identity" />
     <PackageReference Include="ModelContextProtocol" />
   </ItemGroup>

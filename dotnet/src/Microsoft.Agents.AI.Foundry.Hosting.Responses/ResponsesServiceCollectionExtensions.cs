@@ -52,7 +52,7 @@ public static class ResponsesServiceCollectionExtensions
     /// <para>
     /// The agent is reused for every request and is never disposed by hosting, because the caller created it.
     /// To have hosting create the agent, per response run if needed, and dispose it, use
-    /// <see cref="AddFoundryResponses(IServiceCollection, Func{IServiceProvider, AIAgent}, ServiceLifetime, FoundryResponsesServerOptions?)"/>.
+    /// <see cref="AddFoundryResponses(IServiceCollection, Func{IServiceProvider, AIAgent}, FoundryResponsesServerOptions?, ServiceLifetime)"/>.
     /// </para>
     /// <para>
     /// A store passed in <paramref name="agentSessionStore"/> is registered the same way
@@ -169,18 +169,18 @@ public static class ResponsesServiceCollectionExtensions
     /// <code>
     /// builder.Services.AddFoundryResponses(
     ///     sp => new MyAgent(sp.GetRequiredService&lt;MyDbContext&gt;()),
-    ///     ServiceLifetime.Scoped);
+    ///     lifetime: ServiceLifetime.Scoped);
     /// </code>
     /// </para>
     /// </remarks>
     /// <param name="services">The service collection.</param>
     /// <param name="agentFactory">Creates the agent from the service provider of the root or of the current response run.</param>
-    /// <param name="lifetime">How long a created agent is reused. Defaults to <see cref="ServiceLifetime.Singleton"/>.</param>
     /// <param name="options">
     /// Optional <see cref="FoundryResponsesServerOptions"/>, for example to allow the
     /// agent's own service to store the responses it produces, or to opt in to durable long-running
     /// (resilient) background responses via <see cref="ResponsesServerOptions.ResilientBackground"/>.
     /// </param>
+    /// <param name="lifetime">How long a created agent is reused. Defaults to <see cref="ServiceLifetime.Singleton"/>.</param>
     /// <returns>The service collection for chaining.</returns>
     /// <exception cref="InvalidOperationException">
     /// <c>AddFoundryResponses</c> was already called for <paramref name="services"/>, or another protocol registration
@@ -189,8 +189,8 @@ public static class ResponsesServiceCollectionExtensions
     public static IServiceCollection AddFoundryResponses(
         this IServiceCollection services,
         Func<IServiceProvider, AIAgent> agentFactory,
-        ServiceLifetime lifetime = ServiceLifetime.Singleton,
-        FoundryResponsesServerOptions? options = null)
+        FoundryResponsesServerOptions? options = null,
+        ServiceLifetime lifetime = ServiceLifetime.Singleton)
     {
         _ = Throw.IfNull(services);
 

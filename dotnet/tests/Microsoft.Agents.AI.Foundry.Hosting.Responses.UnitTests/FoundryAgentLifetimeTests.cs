@@ -237,7 +237,7 @@ public sealed class FoundryAgentLifetimeTests
                     log,
                     onDispose: () => dependencyWasAliveDuringAgentDisposal = !dependency.IsDisposed);
             },
-            ServiceLifetime.Singleton);
+            lifetime: ServiceLifetime.Singleton);
         ServiceProvider provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
         var handler = Assert.IsType<AgentFrameworkResponseHandler>(provider.GetRequiredService<ResponseHandler>());
 
@@ -319,7 +319,7 @@ public sealed class FoundryAgentLifetimeTests
         var factoryServices = new ServiceCollection();
         factoryServices.AddLogging();
         factoryServices.AddFoundryAgentSessionStore(factoryStore);
-        factoryServices.AddFoundryResponses(_ => new TrackingAgent(new AgentLifetimeLog()), lifetime, LifetimeOnlyOptions());
+        factoryServices.AddFoundryResponses(_ => new TrackingAgent(new AgentLifetimeLog()), LifetimeOnlyOptions(), lifetime);
         AgentFrameworkResponseHandler factoryHandler = ResolveHandler(factoryServices);
 
         // Act: one request names an agent and one does not; neither changes the storage location.
@@ -358,7 +358,7 @@ public sealed class FoundryAgentLifetimeTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddFoundryAgentSessionStore(new TestAgentSessionStore());
-        services.AddFoundryResponses(_ => new TrackingAgent(log), lifetime, LifetimeOnlyOptions());
+        services.AddFoundryResponses(_ => new TrackingAgent(log), LifetimeOnlyOptions(), lifetime);
         AgentFrameworkResponseHandler handler = ResolveHandler(services);
 
         // Act
@@ -379,7 +379,7 @@ public sealed class FoundryAgentLifetimeTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddFoundryAgentSessionStore(new TestAgentSessionStore());
-        services.AddFoundryResponses(_ => new TrackingAgent(log), ServiceLifetime.Singleton);
+        services.AddFoundryResponses(_ => new TrackingAgent(log), lifetime: ServiceLifetime.Singleton);
         AgentFrameworkResponseHandler handler = ResolveHandler(services);
 
         // Act
@@ -433,7 +433,7 @@ public sealed class FoundryAgentLifetimeTests
         var stores = new ConcurrentQueue<RecordingSessionStore>();
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddFoundryResponses(_ => new TrackingAgent(new AgentLifetimeLog()), ServiceLifetime.Scoped, LifetimeOnlyOptions());
+        services.AddFoundryResponses(_ => new TrackingAgent(new AgentLifetimeLog()), LifetimeOnlyOptions(), ServiceLifetime.Scoped);
         services.AddFoundryAgentSessionStore(_ =>
         {
             var store = new RecordingSessionStore();
@@ -458,7 +458,7 @@ public sealed class FoundryAgentLifetimeTests
         var store = new RecordingSessionStore();
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddFoundryResponses(_ => new TrackingAgent(new AgentLifetimeLog()), ServiceLifetime.Scoped, LifetimeOnlyOptions());
+        services.AddFoundryResponses(_ => new TrackingAgent(new AgentLifetimeLog()), LifetimeOnlyOptions(), ServiceLifetime.Scoped);
         services.AddFoundryAgentSessionStore(store);
         ServiceProvider provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
         var handler = Assert.IsType<AgentFrameworkResponseHandler>(provider.GetRequiredService<ResponseHandler>());
@@ -479,7 +479,7 @@ public sealed class FoundryAgentLifetimeTests
         // Arrange
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddFoundryResponses(_ => new TrackingAgent(new AgentLifetimeLog()), ServiceLifetime.Scoped, LifetimeOnlyOptions());
+        services.AddFoundryResponses(_ => new TrackingAgent(new AgentLifetimeLog()), LifetimeOnlyOptions(), ServiceLifetime.Scoped);
         services.AddFoundryAgentSessionStore(_ => null!, ServiceLifetime.Scoped);
         AgentFrameworkResponseHandler handler = ResolveHandler(services);
 
@@ -495,7 +495,7 @@ public sealed class FoundryAgentLifetimeTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddFoundryAgentSessionStore(new TestAgentSessionStore());
-        services.AddFoundryResponses(_ => null!, ServiceLifetime.Scoped);
+        services.AddFoundryResponses(_ => null!, lifetime: ServiceLifetime.Scoped);
         AgentFrameworkResponseHandler handler = ResolveHandler(services);
 
         // Act & Assert
@@ -535,7 +535,7 @@ public sealed class FoundryAgentLifetimeTests
         // Act
         if (factoryLifetime is { } lifetime)
         {
-            services.AddFoundryResponses(_ => new TrackingAgent(new AgentLifetimeLog()), lifetime);
+            services.AddFoundryResponses(_ => new TrackingAgent(new AgentLifetimeLog()), lifetime: lifetime);
         }
         else
         {
@@ -658,7 +658,7 @@ public sealed class FoundryAgentLifetimeTests
         var stores = new ConcurrentQueue<RecordingSessionStore>();
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddFoundryResponses(_ => new TrackingAgent(log), lifetime, LifetimeOnlyOptions());
+        services.AddFoundryResponses(_ => new TrackingAgent(log), LifetimeOnlyOptions(), lifetime);
         services.AddFoundryAgentSessionStore(
             _ =>
             {
@@ -697,7 +697,7 @@ public sealed class FoundryAgentLifetimeTests
         var store = new RecordingSessionStore();
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddFoundryResponses(_ => new TrackingAgent(log), ServiceLifetime.Singleton);
+        services.AddFoundryResponses(_ => new TrackingAgent(log), lifetime: ServiceLifetime.Singleton);
         services.AddFoundryAgentSessionStore(_ => store);
         ServiceProvider provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
         var handler = Assert.IsType<AgentFrameworkResponseHandler>(provider.GetRequiredService<ResponseHandler>());
@@ -742,7 +742,7 @@ public sealed class FoundryAgentLifetimeTests
         HostApplicationBuilder builder = Host.CreateApplicationBuilder();
 
         // Act
-        builder.AddFoundryResponses(_ => new TrackingAgent(new AgentLifetimeLog()), ServiceLifetime.Transient);
+        builder.AddFoundryResponses(_ => new TrackingAgent(new AgentLifetimeLog()), lifetime: ServiceLifetime.Transient);
         using ServiceProvider provider = builder.Services.BuildServiceProvider();
 
         // Assert
@@ -805,7 +805,7 @@ public sealed class FoundryAgentLifetimeTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddFoundryAgentSessionStore(new TestAgentSessionStore());
-        services.AddFoundryResponses(_ => new TrackingAgent(log), lifetime);
+        services.AddFoundryResponses(_ => new TrackingAgent(log), lifetime: lifetime);
         AgentFrameworkResponseHandler handler = ResolveHandler(services);
 
         // Act
@@ -824,7 +824,7 @@ public sealed class FoundryAgentLifetimeTests
         var log = new AgentLifetimeLog();
         var services = new ServiceCollection();
         services.AddLogging();
-        services.AddFoundryResponses(_ => new TrackingAgent(log), ServiceLifetime.Scoped);
+        services.AddFoundryResponses(_ => new TrackingAgent(log), lifetime: ServiceLifetime.Scoped);
         await using ServiceProvider provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
 
         // Act
@@ -845,8 +845,8 @@ public sealed class FoundryAgentLifetimeTests
         services.AddLogging();
         services.AddFoundryResponses(
             _ => new TrackingAgent(log),
-            ServiceLifetime.Scoped,
-            new FoundryResponsesServerOptions { InferenceStoredOutputAllowed = true });
+            new FoundryResponsesServerOptions { InferenceStoredOutputAllowed = true },
+            ServiceLifetime.Scoped);
         await using ServiceProvider provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
 
         // Act
@@ -867,7 +867,7 @@ public sealed class FoundryAgentLifetimeTests
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         TestResponsesProvider.ConfigureIsolatedLocalHost(builder);
-        builder.Services.AddFoundryResponses(_ => new TrackingAgent(log, gate), ServiceLifetime.Scoped, LifetimeOnlyOptions());
+        builder.Services.AddFoundryResponses(_ => new TrackingAgent(log, gate), LifetimeOnlyOptions(), ServiceLifetime.Scoped);
         builder.Services.AddFoundryAgentSessionStore(_ => new TestAgentSessionStore(), ServiceLifetime.Scoped);
         builder.Services.AddLogging();
         await using WebApplication app = builder.Build();

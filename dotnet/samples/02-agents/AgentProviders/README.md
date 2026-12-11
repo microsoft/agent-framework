@@ -56,6 +56,12 @@ See the README.md for each sample for the prerequisites for that sample.
 See [foundry/README.md](./foundry/README.md) for the full list of Foundry agent samples,
 covering basics, function tools, structured output, middleware, MCP, code interpreter, and more.
 
+### [Foundry Local](./foundry-local/)
+
+| Sample | Description |
+| --- | --- |
+| [Agent with Foundry Local](./foundry-local/Agent_With_FoundryLocal/) | Create an AIAgent backed by on-device Microsoft Foundry Local using the OpenAI SDK (Responses and Chat Completions APIs) |
+
 ### [Microsoft Copilot](./microsoft-copilot/)
 
 | Sample | Description |

@@ -60,6 +60,7 @@ public static class MicrosoftAgentAIHostingOpenAIServiceCollectionExtensions
     /// Agents that expose <see cref="ApprovalRequiredAIFunction"/> tools must also
     /// configure an <see cref="AgentSessionStore"/>. The store preserves the server-recorded approval request
     /// across HTTP requests so an incoming decision can be matched to the exact function call shown to the user.
+    /// An approval request can be answered only once per conversation branch.
     /// A <c>function_approval_response</c> request is rejected when no session store is configured.
     /// </para>
     /// </remarks>

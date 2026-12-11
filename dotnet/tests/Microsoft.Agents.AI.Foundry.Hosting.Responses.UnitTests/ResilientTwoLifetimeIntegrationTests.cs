@@ -258,7 +258,7 @@ public sealed class ResilientTwoLifetimeIntegrationTests
         var options = new FoundryResponsesServerOptions { ResilientBackground = true, RequireOpenTelemetryAgent = false };
         if (factoryLifetime is { } lifetime)
         {
-            builder.Services.AddFoundryResponses(_ => createAgent(), lifetime, options);
+            builder.Services.AddFoundryResponses(_ => createAgent(), options, lifetime);
             builder.Services.AddFoundryAgentSessionStore(sessionStore);
         }
         else

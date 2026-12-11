@@ -146,7 +146,7 @@ session-scoped. See [Hosting and deployment](hosting-and-deployment.md).
 
 Current examples:
 
-- [Minimal agent](https://github.com/microsoft/agent-framework/blob/main/dotnet/samples/01-get-started/01_hello_agent/Program.cs)
-- [Function tool](https://github.com/microsoft/agent-framework/blob/main/dotnet/samples/01-get-started/02_add_tools/Program.cs)
-- [Multi-turn session](https://github.com/microsoft/agent-framework/blob/main/dotnet/samples/01-get-started/03_multi_turn/Program.cs)
+- [Minimal agent](https://github.com/microsoft/agent-framework/blob/main/dotnet/samples/01-get-started/01_hello_agent.cs)
+- [Function tool](https://github.com/microsoft/agent-framework/blob/main/dotnet/samples/01-get-started/02_add_tools.cs)
+- [Multi-turn session](https://github.com/microsoft/agent-framework/blob/main/dotnet/samples/01-get-started/03_multi_turn.cs)
 - [Agent samples (approvals, structured output, persistence, DI, middleware)](https://github.com/microsoft/agent-framework/tree/main/dotnet/samples/02-agents/Agents)
