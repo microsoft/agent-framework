@@ -7,7 +7,7 @@ import inspect
 import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import _AsyncGeneratorContextManager, asynccontextmanager  # pyright: ignore[reportPrivateUsage]
+from contextlib import _AsyncGeneratorContextManager  # pyright: ignore[reportPrivateUsage]
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
@@ -36,7 +36,6 @@ if TYPE_CHECKING:
 
     from agent_framework import Content, Skill
     from agent_framework._mcp import MCPSpecificApproval
-    from agent_framework._skills import _MCPSkillsOperationScope  # pyright: ignore[reportPrivateUsage]
     from azure.core.credentials import AccessToken, TokenCredential
     from azure.core.credentials_async import AsyncTokenCredential
     from mcp.types import Prompt, ReadResourceResult
@@ -480,23 +479,17 @@ class FoundryToolbox(MCPStreamableHTTPTool):
 
     async def _read_resource(self, uri: AnyUrl) -> ReadResourceResult:
         """Read a Toolbox resource under the current platform-header identity."""
-        async with self._toolbox_skills_operation():
+        async with self._skills_http_operation():
             return await self._require_connection().read_resource(str(uri))
 
     @override
-    def _skills_operation_scope(self) -> _MCPSkillsOperationScope:
-        return self._toolbox_skills_operation
+    def _skills_operation_headers(self) -> dict[str, str]:
+        return self._effective_resource_headers()
 
-    @asynccontextmanager
-    async def _toolbox_skills_operation(self) -> AsyncGenerator[None]:
-        headers = self._effective_resource_headers()
+    @override
+    def _skills_admission_required(self, headers: Mapping[str, str]) -> bool:
         connection = self._connection
-        if not headers and connection is not None and not connection.is_framework_owned:
-            yield
-            return
-        with self._http_headers(headers):
-            async with self._http_operation():
-                yield
+        return bool(headers) or connection is None or connection.is_framework_owned
 
     def _effective_resource_headers(self) -> dict[str, str]:
         """Resolve headers for a resource operation without caller runtime kwargs."""
