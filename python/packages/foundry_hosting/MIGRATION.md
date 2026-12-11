@@ -168,8 +168,11 @@ The host uses its built-in input handling; there is no default callback to impor
   them silently or `"error"` to reject them with HTTP 400 (`unsupported_parameter`). The public
   `RESPONSES_ALLOWED_REQUEST_FIELDS` export lists the fields the default parser consumes without this policy.
 
-User messages can include file and image references; the model provider accesses those references using the
-agent's identity. Use a custom parser if the application needs to restrict that content or accept other inputs.
+User messages can include file and image references. The default parser accepts `https`, `data`, and
+invocator-scoped `file` attachment URIs. It rejects invalid or disallowed URIs with HTTP 400 (`invalid_value`)
+before creating a response. Inline `file_data` must use `data:`. If an existing caller uses another scheme,
+change the caller to use a supported scheme or supply a custom parser with an explicit allowlist.
+The model provider accesses references using the agent's identity.
 The `extra_fields` policy applies only to the default agent parser, not to a custom parser or workflow host.
 Workflow hosts require an explicit parser; Invocations has its own default request shape described below.
 
@@ -250,15 +253,21 @@ are appended, tools are appended (duplicate names fail), and metadata/logit-bias
 them `None` to use the outer request's values, or set matching booleans; a mismatch fails the response.
 Invocations defaults them to false and rejects background execution.
 
-### A custom parser replaces the default input policy
+### A custom parser owns the role and item policy
 
 If existing callers intentionally supply assistant history or another rejected shape, either change those clients
-to use hosted continuation or write a parser with an explicit input policy. `get_input_messages()` with no filters
-converts current input without the default policy; it is **not** a safe drop-in for untrusted callers.
-Use `allowed_roles`, `allowed_content_types`, and, only if intentional, `on_disallowed="warn"` to log counts and
-drop disallowed material instead of rejecting it. Even role-filtered user input may carry file IDs, URLs, or images:
-the host forwards references, and the model provider accesses them with the agent's identity. Restrict content too
-if callers must not use that access. Input helpers do not load prior history or fetch referenced files.
+to use hosted continuation or write a parser with an explicit input policy. `get_input_messages()` does not
+apply the host's default role or item policy, but it does apply the default attachment URI policy. Use
+`allowed_roles` and `allowed_content_types` to restrict the parsed messages. Pass `allowed_uri_schemes` with
+the full set of schemes the application accepts; include `data` if you accept `file_data`. Pass
+`allowed_uri_schemes=None` to disable URI filtering only for trusted callers. Disallowed input raises
+`InvalidHostedRequest` by default. Use `on_disallowed="warn"` only if you intend to log counts and drop
+disallowed material instead.
+
+Even role-filtered input can contain file IDs, URLs, or images. Restrict content too if callers must not use
+the agent's access to those references. A parser that converts `raw_request` itself must enforce its own URI
+policy. Input helpers do not load prior history or fetch referenced files. See the
+[Responses input policy](README.md#responses-input-policy) for details.
 
 `ResponsesRequest` also exposes trusted `scope`, `response_id`, `conversation_id`, `is_recovery`, and forwarded,
 lowercase `x-client-*` values in `client_headers`. Those client headers remain untrusted. Item references are
@@ -531,6 +540,10 @@ Native workflows continue from the exact scoped checkpoint, not a workflow name'
 Reply to the complete pending batch together; incomplete, duplicate, stale, forged, or cross-scope replies must
 not dispatch handlers. Responses parsers use `get_workflow_responses()` for those validated replies; the
 message-conversion helper is for start inputs, not checkpoint selection or approval decoding.
+`get_workflow_responses()` applies the same default URI allowlist to typed attachment replies. If an
+existing reply uses another scheme, update the caller or pass `allowed_uri_schemes` explicitly. A disallowed
+attachment fails validation before the host claims the checkpoint or runs a response handler. This filtering
+does not apply to ordinary application dictionaries or to Invocations requests.
 Workflow `store=False` remains one-shot and cannot support a pause requiring later resumption.
 Native workflows disable inner service storage and reject private provider continuation.
 
@@ -753,9 +766,21 @@ Separately, `FoundryToolbox` now rejects non-HTTPS/non-Foundry endpoints by defa
 or a sovereign-cloud host, explicitly set `allow_non_foundry_endpoint=True` on the Toolbox. This opts into
 sending the Entra token and platform headers there; it does not change consent-origin policy.
 
-Toolbox approval policy remains metadata-driven when `approval_mode` is omitted/`None`; this still does not mean
-automatic approval. Explicit approval policies replace that metadata policy. No blanket approval-policy rewrite
-is required by the new API described here.
+When the Toolbox builds its endpoint from `FOUNDRY_PROJECT_ENDPOINT` and `TOOLBOX_NAME`, use the Toolbox
+name as one URL path segment. It may contain letters (`A-Z`, `a-z`), digits, `.`, `_`, `~`, and `-`, but must
+not be `.` or `..`. Do not put a path, query, or percent-encoded name in `TOOLBOX_NAME`.
+
+When `approval_mode` is omitted or `None`, the Toolbox still uses discovered metadata, but the defaults have
+changed. A tool with missing approval metadata now requires approval, where it previously did not. A `never`
+filter with `read_only` no longer grants an exemption. An `always` filter requires approval when its
+tool-name criteria match, regardless of the remote `readOnlyHint`. Review affected tools before upgrading. Keep
+the new approval requirement unless your application can independently verify which tools to exempt; in that
+case, supply an explicit policy for those tools. Existing explicit policies still replace metadata handling.
+
+If metadata refresh fails, the Toolbox revokes cached exemptions and blocks tool calls until discovery
+succeeds. Metadata-derived functions are bound to the identity that discovered them. If your application
+caches these functions, obtain them again under the current caller's identity instead of reusing them across
+callers. See [Toolbox tool approvals](README.md#toolbox-tool-approvals).
 
 Validated **invocation-time** Toolbox OAuth consent errors now enter the native user-input-required flow.
 For Responses, use `store=true`: the response is incomplete and contains `oauth_consent_request` alongside paired
@@ -854,7 +879,8 @@ Run these checks against the migrated application's actual host/client combinati
 - Assert the **effective inner options** for omitted and supplied model, temperature, token limit, tools,
   instructions, and provider extensions. Check both foreground and streamed calls. Unexpected caller settings
   must not silently change inference or storage. Test malformed parser values and intentional client errors.
-- Exercise accepted and rejected roles/content/references. Confirm a custom parser does not inadvertently restore
+- Exercise accepted and rejected roles/content/references. Include attachment URI schemes used in existing
+  Responses requests and typed workflow replies. Confirm a custom parser does not inadvertently restore
   caller-written instructions or tool calls. Check default-parser `extra_fields` behavior separately.
 - If the agent has tools that the caller runs, test the full round trip with the parser that accepts tool
   results, and confirm that a tool result for a call that waits for approval is rejected.
@@ -868,6 +894,8 @@ Run these checks against the migrated application's actual host/client combinati
   storage. Exercise custom-provider serialization, conflicting writes, and cleanup.
 - Issue fresh approvals, answer a complete mixed approve/reject batch, test invalid/incomplete replies, and check
   for subsequent queued approvals. Verify allowed/disallowed consent origins and trusted Toolbox endpoints.
+  If you rely on Toolbox metadata, test missing metadata and failed refresh. Verify tool discovery for each
+  caller identity and confirm that the Toolbox rejects reuse of a metadata-derived function by another caller.
   Exercise application side-effect deduplication rather than assuming host-level exactly-once dispatch.
 - For native workflows, test start, complete pending replies, exact checkpoint restoration, `store=false`
   restrictions, output encoding, and identity access from tools without injected runtime kwargs. Decide
