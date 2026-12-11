@@ -697,8 +697,9 @@ public class WorkflowHostSmokeTests : AIAgentHostingExecutorTestsBase
     }
 
     [Fact]
-    public async Task Test_AsAgent_UnmatchedResponse_TriggersTurnAndKeepsProgressingAsync()
+    public async Task Test_AsAgent_UnmatchedResponse_RejectsTurnWhileRequestsArePendingAsync()
     {
+        // Arrange
         const string CallId = "unmatched-response-call-id";
         const string FunctionName = "unmatchedResponseFunction";
 
@@ -706,22 +707,22 @@ public class WorkflowHostSmokeTests : AIAgentHostingExecutorTestsBase
         ExecutorBinding agentBinding = requestAgent.BindAsExecutor(
             new AIAgentHostOptions { InterceptUnterminatedFunctionCalls = false, EmitAgentUpdateEvents = true });
         Workflow workflow = new WorkflowBuilder(agentBinding).Build();
-        AIAgent agent = workflow.AsAIAgent("WorkflowAgent");
+        AIAgent agent = workflow.AsAIAgent("WorkflowAgent", includeExceptionDetails: true);
 
         AgentSession session = await agent.CreateSessionAsync();
         List<AgentResponseUpdate> firstCallUpdates = await agent.RunStreamingAsync(new ChatMessage(ChatRole.User, "Start"), session).ToListAsync();
         Assert.Contains(firstCallUpdates, u => u.Contents.Any(c => c is FunctionCallContent));
 
+        // Act
         List<AgentResponseUpdate> secondCallUpdates = await agent.RunStreamingAsync(
             new ChatMessage(ChatRole.Tool, [new FunctionResultContent("different-call-id", "tool output")]),
             session).ToListAsync();
 
-        int functionCallCount = secondCallUpdates
-            .SelectMany(u => u.Contents.OfType<FunctionCallContent>())
-            .Count(c => c.CallId == CallId);
-
-        Assert.Equal(1, functionCallCount);
-        Assert.Empty(secondCallUpdates.SelectMany(u => u.Contents.OfType<ErrorContent>()) ?? []);
+        // Assert
+        Assert.Empty(secondCallUpdates.SelectMany(u => u.Contents.OfType<FunctionCallContent>()));
+        ErrorContent[] errors = secondCallUpdates.SelectMany(u => u.Contents.OfType<ErrorContent>()).ToArray();
+        Assert.NotEmpty(errors);
+        Assert.All(errors, error => Assert.Contains("pending", error.Message));
     }
 
     /// <summary>

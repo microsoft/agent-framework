@@ -61,6 +61,9 @@ public class DynamicRequestPortTests
             return default;
         }
 
+        public bool TryCancelRequest(string requestId)
+            => this.ExternalRequests.RemoveAll(request => string.Equals(request.RequestId, requestId, StringComparison.Ordinal)) > 0;
+
         public IExternalRequestSink RegisterPort(RequestPort port)
         {
             return this;
