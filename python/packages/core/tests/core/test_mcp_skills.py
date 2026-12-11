@@ -28,11 +28,13 @@ from mcp.types import (
     INVALID_PARAMS,
     BlobResourceContents,
     ReadResourceResult,
+    Resource,
     TextResourceContents,
 )
 
 from agent_framework import (
     CachingSkillsSource,
+    Content,
     FileSkill,
     InlineSkill,
     MCPSkill,
@@ -966,6 +968,285 @@ class TestListedMCPSkill:
         result = await _invoke_skill_tool(read_tool, skill_name="unit-converter", resource_name="references/SKILL.md")
         assert result[0].text == "Supporting content."
         client.read_resource.assert_awaited_once_with(supporting_uri, cache_mode="use")
+
+    async def test_directory_capability_requires_literal_true_and_dynamic_manifest(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        from mcp.shared.skills import EXTENSION_ID
+
+        descriptor.resources = "dynamic"
+        client.server_capabilities = type("Capabilities", (), {"extensions": {EXTENSION_ID: {"directoryRead": 1}}})()
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        assert not skill.supports_directory_listing
+
+        client.server_capabilities.extensions[EXTENSION_ID]["directoryRead"] = True
+        assert skill.supports_directory_listing
+
+        descriptor.resources = []
+        static_skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+        assert not static_skill.supports_directory_listing
+
+    async def test_directory_listing_rejects_encoded_escape_and_does_not_read_file_content(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        from types import SimpleNamespace
+
+        from mcp.shared.skills import EXTENSION_ID
+
+        descriptor.resources = "dynamic"
+        client.server_capabilities = SimpleNamespace(extensions={EXTENSION_ID: {"directoryRead": True}})
+        read_directory = AsyncMock(
+            return_value=[
+                Resource(
+                    uri="skill://unit-converter/%252e%252e",
+                    name="escape",
+                    mime_type="text/plain",
+                )
+            ]
+        )
+        client.extension.return_value = SimpleNamespace(read_directory=read_directory)
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+
+        with pytest.raises(ValueError, match="unsafe child path"):
+            await skill.list_directory()
+        with pytest.raises(ValueError, match="unsafe path components"):
+            await skill.list_directory("../other")
+        with pytest.raises(ValueError, match="metadata limit"):
+            await skill.list_directory("x" * (64 * 1024 + 1))
+
+        assert read_directory.await_count == 1
+        client.read_resource.assert_not_awaited()
+        assert skill._resource_sizes == {}
+
+    async def test_directory_listing_bounds_serialized_metadata(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        from types import SimpleNamespace
+
+        from mcp.shared.skills import EXTENSION_ID
+
+        descriptor.resources = "dynamic"
+        client.server_capabilities = SimpleNamespace(extensions={EXTENSION_ID: {"directoryRead": True}})
+        client.extension.return_value = SimpleNamespace(
+            read_directory=AsyncMock(
+                return_value=[
+                    Resource(
+                        uri=f"skill://unit-converter/{'x' * (64 * 1024)}",
+                        name="large-name",
+                        mime_type="text/plain",
+                    )
+                ]
+            )
+        )
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+
+        with (
+            patch("agent_framework._skills._fully_unquote", wraps=_fully_unquote) as unquote,
+            pytest.raises(ValueError, match="metadata exceeds"),
+        ):
+            await skill.list_directory()
+        assert all("x" * 1024 not in unquote_call.args[0] for unquote_call in unquote.call_args_list)
+
+    async def test_directory_listing_enforces_cumulative_limits(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        from types import SimpleNamespace
+
+        from mcp.shared.skills import EXTENSION_ID
+
+        descriptor.resources = "dynamic"
+        client.server_capabilities = SimpleNamespace(extensions={EXTENSION_ID: {"directoryRead": True}})
+        read_directory = AsyncMock(
+            side_effect=[
+                [Resource(uri="skill://unit-converter/first.txt", name="first.txt", mime_type="text/plain", size=6)],
+                [
+                    Resource(
+                        uri="skill://unit-converter/nested/second.txt",
+                        name="second.txt",
+                        mime_type="text/plain",
+                        size=5,
+                    )
+                ],
+            ]
+        )
+        client.extension.return_value = SimpleNamespace(read_directory=read_directory)
+        skill = _ListedMCPSkill(
+            descriptor,
+            server_name="origin",
+            client=client,
+            max_skill_resources=3,
+            max_skill_size_bytes=10,
+        )
+
+        await skill.list_directory()
+        with pytest.raises(ValueError, match="max_skill_size_bytes=10"):
+            await skill.list_directory("nested")
+
+        assert skill._directory_resource_uris == {"skill://unit-converter/first.txt"}
+        assert skill._directory_resource_sizes == {"skill://unit-converter/first.txt": 6}
+        assert skill._resource_sizes == {}
+
+    async def test_directory_listing_enforces_cumulative_resource_count(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        from types import SimpleNamespace
+
+        from mcp.shared.skills import EXTENSION_ID
+
+        descriptor.resources = "dynamic"
+        client.server_capabilities = SimpleNamespace(extensions={EXTENSION_ID: {"directoryRead": True}})
+        client.extension.return_value = SimpleNamespace(
+            read_directory=AsyncMock(
+                side_effect=[
+                    [Resource(uri="skill://unit-converter/first.txt", name="first.txt", mime_type="text/plain")],
+                    [
+                        Resource(
+                            uri="skill://unit-converter/nested/second.txt",
+                            name="second.txt",
+                            mime_type="text/plain",
+                        )
+                    ],
+                ]
+            )
+        )
+        skill = _ListedMCPSkill(
+            descriptor,
+            server_name="origin",
+            client=client,
+            max_skill_resources=2,
+        )
+
+        await skill.list_directory()
+        with pytest.raises(ValueError, match="max_skill_resources=2"):
+            await skill.list_directory("nested")
+
+        assert skill._directory_resource_uris == {"skill://unit-converter/first.txt"}
+
+    async def test_directory_listing_trailing_slash_returns_readable_paths(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        from types import SimpleNamespace
+
+        from mcp.shared.skills import EXTENSION_ID
+
+        descriptor.resources = "dynamic"
+        client.server_capabilities = SimpleNamespace(extensions={EXTENSION_ID: {"directoryRead": True}})
+        read_directory = AsyncMock(
+            return_value=[
+                Resource(
+                    uri="skill://unit-converter/templates/basic.md",
+                    name="basic.md",
+                    mime_type="text/markdown",
+                )
+            ]
+        )
+        client.extension.return_value = SimpleNamespace(read_directory=read_directory)
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+
+        listing = json.loads(await skill.list_directory("templates/"))
+
+        read_directory.assert_awaited_once_with("skill://unit-converter/templates")
+        assert listing["directory"] == "templates"
+        assert listing["entries"] == [{"path": "templates/basic.md", "type": "file"}]
+
+    @pytest.mark.parametrize(
+        "skill_uri",
+        ["skill://catalog/unit-converter//SKILL.md", "skill://catalog/unit-converter%2F/SKILL.md"],
+    )
+    async def test_directory_listing_rejects_roots_with_empty_segments(
+        self, descriptor: MCPListedSkill, client: AsyncMock, skill_uri: str
+    ) -> None:
+        from types import SimpleNamespace
+
+        from mcp.shared.skills import EXTENSION_ID
+
+        descriptor.uri = skill_uri
+        descriptor.resources = "dynamic"
+        client.server_capabilities = SimpleNamespace(extensions={EXTENSION_ID: {"directoryRead": True}})
+        read_directory = AsyncMock(return_value=[])
+        client.extension.return_value = SimpleNamespace(read_directory=read_directory)
+        skill = _ListedMCPSkill(descriptor, server_name="origin", client=client)
+
+        with pytest.raises(ValueError, match="cannot be represented safely"):
+            await skill.list_directory()
+        read_directory.assert_not_awaited()
+
+    async def test_directory_listing_enforces_entry_and_declared_size_limits(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        from types import SimpleNamespace
+
+        from mcp.shared.skills import EXTENSION_ID
+
+        descriptor.resources = "dynamic"
+        client.server_capabilities = SimpleNamespace(extensions={EXTENSION_ID: {"directoryRead": True}})
+        oversized_entries = AsyncMock(
+            return_value=[
+                Resource(
+                    uri=f"skill://unit-converter/file-{index}.txt",
+                    name=f"file-{index}.txt",
+                    mime_type="text/plain",
+                )
+                for index in range(2)
+            ]
+            # The count limit must reject before any per-entry URI validation.
+            + [Resource(uri="skill://other-skill/escape.txt", name="escape.txt", mime_type="text/plain")]
+        )
+        client.extension.return_value = SimpleNamespace(read_directory=oversized_entries)
+        count_limited = _ListedMCPSkill(
+            descriptor,
+            server_name="origin",
+            client=client,
+            max_skill_resources=2,
+        )
+        with pytest.raises(ValueError, match="max_skill_resources=2"):
+            await count_limited.list_directory()
+
+        oversized_bytes = AsyncMock(
+            return_value=[
+                Resource(
+                    uri="skill://unit-converter/large.txt",
+                    name="large.txt",
+                    mime_type="text/plain",
+                    size=11,
+                )
+            ]
+        )
+        client.extension.return_value = SimpleNamespace(read_directory=oversized_bytes)
+        size_limited = _ListedMCPSkill(
+            descriptor,
+            server_name="origin",
+            client=client,
+            max_skill_size_bytes=10,
+        )
+        with pytest.raises(ValueError, match="max_skill_size_bytes=10"):
+            await size_limited.list_directory()
+        assert size_limited._resource_sizes == {}
+        client.read_resource.assert_not_awaited()
+
+    async def test_directory_listing_timeout_covers_the_sdk_call(
+        self, descriptor: MCPListedSkill, client: AsyncMock
+    ) -> None:
+        from types import SimpleNamespace
+
+        from mcp.shared.skills import EXTENSION_ID
+
+        descriptor.resources = "dynamic"
+        client.server_capabilities = SimpleNamespace(extensions={EXTENSION_ID: {"directoryRead": True}})
+
+        async def slow_read_directory(_uri: str) -> list[Resource]:
+            await asyncio.Event().wait()
+            return []
+
+        client.extension.return_value = SimpleNamespace(read_directory=AsyncMock(side_effect=slow_read_directory))
+        skill = _ListedMCPSkill(
+            descriptor,
+            server_name="origin",
+            client=client,
+            directory_read_timeout=1,
+        )
+        with pytest.raises(TimeoutError, match="directory listing exceeded"):
+            await skill.list_directory()
 
     @pytest.mark.parametrize(
         ("resource_limit", "size_adjustment", "error"),
@@ -1993,6 +2274,123 @@ class TestMCPSkillsSourceExtensionDiscovery:
         "skill://unit-converter/SKILL.md": make_skill_md(),
         _CHECKLIST_URI: CHECKLIST_TEXT,
     }
+
+    async def test_dynamic_directory_tool_lists_root_and_nested_children(self) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ReadDirectoryResult
+
+        calls: list[tuple[str, str | None]] = []
+
+        async def read_directory(_ctx: Any, params: Any) -> ReadDirectoryResult:
+            calls.append((params.uri, params.cursor))
+            if params.uri == "skill://unit-converter":
+                if params.cursor is None:
+                    return ReadDirectoryResult(
+                        resources=[
+                            Resource(
+                                uri="skill://unit-converter/SKILL.md",
+                                name="SKILL.md",
+                                mime_type="text/markdown",
+                                size=len(make_skill_md().encode()),
+                            ),
+                            Resource(
+                                uri="skill://unit-converter/templates",
+                                name="templates",
+                                mime_type="inode/directory",
+                            ),
+                        ],
+                        next_cursor="root-next",
+                    )
+                return ReadDirectoryResult(
+                    resources=[
+                        Resource(
+                            uri="skill://unit-converter/README.md",
+                            name="README.md",
+                            mime_type="text/markdown",
+                            size=4,
+                        )
+                    ]
+                )
+            return ReadDirectoryResult(
+                resources=[
+                    Resource(
+                        uri="skill://unit-converter/templates/basic.md",
+                        name="basic.md",
+                        mime_type="text/markdown",
+                        size=6,
+                    )
+                ]
+            )
+
+        server, reads = make_skills_server(
+            self._RESOURCES,
+            dynamic_skills=True,
+            read_directory=read_directory,
+        )
+        async with Client(server, extensions=[Skills()]) as client:
+            source = MCPSkillsSource(client=client)
+            skills = await source.get_skills(_SOURCE_CTX)
+            assert isinstance(skills[0], _ListedMCPSkill)
+            assert skills[0].supports_directory_listing
+
+            tools = await _create_skill_tools(source)
+            tool = tools[SkillsProvider.LIST_SKILL_DIRECTORY_TOOL_NAME]
+            assert tool.approval_mode == "always_require"
+
+            root = await _invoke_skill_tool(tool, skill_name="unit-converter")
+            nested = await _invoke_skill_tool(
+                tool,
+                skill_name="unit-converter",
+                directory_path="templates",
+            )
+
+        root_listing = json.loads(root[0].text)
+        nested_listing = json.loads(nested[0].text)
+        assert root_listing == {
+            "server": "catalog",
+            "skill": "unit-converter",
+            "skill_uri": "skill://unit-converter/SKILL.md",
+            "directory": ".",
+            "entries": [
+                {"path": "templates", "type": "directory"},
+                {"path": "README.md", "type": "file", "size": 4},
+            ],
+        }
+        assert nested_listing["entries"] == [{"path": "templates/basic.md", "type": "file", "size": 6}]
+        assert calls == [
+            ("skill://unit-converter", None),
+            ("skill://unit-converter", "root-next"),
+            ("skill://unit-converter/templates", None),
+        ]
+        assert reads == []
+        call_content = Content.from_function_call(
+            call_id="list-call",
+            name=SkillsProvider.LIST_SKILL_DIRECTORY_TOOL_NAME,
+            arguments={"skill_name": "unit-converter"},
+        )
+        assert not SkillsProvider.read_only_tools_auto_approval_rule(call_content)
+        assert not SkillsProvider.all_tools_auto_approval_rule(call_content)
+
+    async def test_directory_tool_is_not_offered_without_capability_or_for_secure_sources(self) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ReadDirectoryResult
+
+        async def read_directory(_ctx: Any, params: Any) -> ReadDirectoryResult:
+            return ReadDirectoryResult(resources=[])
+
+        server, _ = make_skills_server(self._RESOURCES, dynamic_skills=True)
+        async with Client(server, extensions=[Skills()]) as client:
+            tools = await _create_skill_tools(MCPSkillsSource(client=client))
+        assert SkillsProvider.LIST_SKILL_DIRECTORY_TOOL_NAME not in tools
+
+        server, _ = make_skills_server(
+            self._RESOURCES,
+            dynamic_skills=True,
+            read_directory=read_directory,
+        )
+        async with Client(server, extensions=[Skills()]) as client:
+            tools = await _create_skill_tools(make_secure_skills_source(client))
+        assert SkillsProvider.LIST_SKILL_DIRECTORY_TOOL_NAME not in tools
 
     async def test_negotiated_extension_lists_skills_without_reading_index(self) -> None:
         from mcp.client.extensions.skills import Skills

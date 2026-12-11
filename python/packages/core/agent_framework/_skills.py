@@ -2115,8 +2115,9 @@ When a task aligns with a skill's domain, follow these steps in exact order:
 Only load what is needed, when it is needed."""
 
 RESOURCE_INSTRUCTIONS: Final[str] = (
-    "- Use `read_skill_resource` to read any referenced resources, using the name exactly as listed\n"
-    '   (e.g. `"style-guide"` not `"style-guide.md"`, `"references/FAQ.md"` not `"FAQ.md"`).\n'
+    "- Use `read_skill_resource` to read referenced resources using the name exactly as listed.\n"
+    "- When `list_skill_directory` is available, use it to inspect a skill's files and folders; "
+    "then pass the returned file path to `read_skill_resource`.\n"
 )
 
 SCRIPT_RUNNER_INSTRUCTIONS: Final[str] = (
@@ -2152,7 +2153,8 @@ class SkillsProvider(ContextProvider):
        prompt (~100 tokens per skill).
     2. **Load** — returns the full skill body via ``load_skill``.
     3. **Read resources** — returns supplementary content via
-       ``read_skill_resource``.
+       ``read_skill_resource``. Dynamic MCP skills may also expose
+       ``list_skill_directory`` when the server supports it.
 
     **Security:** file-based metadata is XML-escaped before prompt injection,
     and file-based resource reads are guarded against path traversal and
@@ -2170,15 +2172,17 @@ class SkillsProvider(ContextProvider):
     the source. Only enable script-capable or external sources you trust.
 
     **Tool approval:** by default every tool exposed by this provider
-    (``load_skill``, ``read_skill_resource``, and ``run_skill_script``) is
-    registered with ``approval_mode="always_require"``, so each skill operation
+    (``load_skill``, ``read_skill_resource``, ``run_skill_script``, and eligible
+    ``list_skill_directory`` tools) is registered with
+    ``approval_mode="always_require"``, so each skill operation
     needs approval.  To run unattended, pass one of the static
     auto-approval rules to :class:`~agent_framework.ToolApprovalMiddleware` (via
     ``auto_approval_rules``):
     :meth:`read_only_tools_auto_approval_rule` approves only the read-only tools
     (``load_skill`` and ``read_skill_resource``) while still prompting for
-    ``run_skill_script``, and :meth:`all_tools_auto_approval_rule` approves every
-    skill tool including script execution.  Alternatively, for trusted skills,
+    ``run_skill_script`` and ``list_skill_directory``. Directory listing is not
+    covered by either rule. :meth:`all_tools_auto_approval_rule` approves the
+    existing skill tools, including script execution. Alternatively, for trusted skills,
     set ``disable_load_skill_approval``, ``disable_read_skill_resource_approval``,
     and/or ``disable_run_skill_script_approval`` to opt individual tools out of
     approval entirely (those tools are registered with
@@ -2230,6 +2234,7 @@ class SkillsProvider(ContextProvider):
         DEFAULT_SOURCE_ID: Default value for the ``source_id`` used by this provider.
         LOAD_SKILL_TOOL_NAME: Name of the tool that loads a skill.
         READ_SKILL_RESOURCE_TOOL_NAME: Name of the tool that reads a skill resource.
+        LIST_SKILL_DIRECTORY_TOOL_NAME: Name of the tool that lists a dynamic MCP skill directory.
         RUN_SKILL_SCRIPT_TOOL_NAME: Name of the tool that runs a skill script.
     """
 
@@ -2239,6 +2244,8 @@ class SkillsProvider(ContextProvider):
     LOAD_SKILL_TOOL_NAME: ClassVar[str] = "load_skill"
     #: Name of the tool that reads a resource associated with a skill.
     READ_SKILL_RESOURCE_TOOL_NAME: ClassVar[str] = "read_skill_resource"
+    #: Name of the tool that lists a directory in a dynamic MCP skill.
+    LIST_SKILL_DIRECTORY_TOOL_NAME: ClassVar[str] = "list_skill_directory"
     #: Name of the tool that runs a script associated with a skill.
     RUN_SKILL_SCRIPT_TOOL_NAME: ClassVar[str] = "run_skill_script"
 
@@ -2248,8 +2255,8 @@ class SkillsProvider(ContextProvider):
         READ_SKILL_RESOURCE_TOOL_NAME,
     })
 
-    #: Names of all tools exposed by this provider.
-    _ALL_TOOL_NAMES: ClassVar[frozenset[str]] = frozenset({
+    #: Names of skill tools covered by the built-in all-tools approval rule.
+    _AUTO_APPROVED_TOOL_NAMES: ClassVar[frozenset[str]] = frozenset({
         LOAD_SKILL_TOOL_NAME,
         READ_SKILL_RESOURCE_TOOL_NAME,
         RUN_SKILL_SCRIPT_TOOL_NAME,
@@ -2312,15 +2319,16 @@ class SkillsProvider(ContextProvider):
 
     @staticmethod
     def all_tools_auto_approval_rule(function_call: Content) -> bool:
-        """Auto-approval rule that approves every skill tool.
+        """Auto-approval rule that approves the existing skill tools.
 
         By default the tools exposed by :class:`SkillsProvider` require
         approval. This rule only applies to tools that still require approval;
         tools opted out via the ``disable_*_approval`` constructor arguments run
         without approval regardless.
         Pass this rule to :class:`~agent_framework.ToolApprovalMiddleware` (via
-        ``auto_approval_rules``) to automatically approve every skill tool,
-        including the script execution tool (``run_skill_script``).
+        ``auto_approval_rules``) to automatically approve the existing skill
+        tools, including the script execution tool (``run_skill_script``).
+        ``list_skill_directory`` always requires separate approval.
 
         Hosted-tool calls are never
         auto-approved, even when their name matches a skill tool, so the rule
@@ -2347,7 +2355,8 @@ class SkillsProvider(ContextProvider):
             rules continue to be evaluated.
         """
         return (
-            SkillsProvider._is_local_tool_call(function_call) and function_call.name in SkillsProvider._ALL_TOOL_NAMES
+            SkillsProvider._is_local_tool_call(function_call)
+            and function_call.name in SkillsProvider._AUTO_APPROVED_TOOL_NAMES
         )
 
     def __init__(
@@ -2722,7 +2731,8 @@ class SkillsProvider(ContextProvider):
         source is queried as its own pipeline dictates) and builds the
         instruction prompt and tool definitions.  When at least one skill is
         registered, appends the skill-list system prompt and the ``load_skill``
-        / ``read_skill_resource`` tools to *context*.
+        / ``read_skill_resource`` tools to *context*. A ``list_skill_directory``
+        tool is added only for dynamic MCP skills whose server advertises directory reads.
 
         When any registered skill defines one or more scripts (file-based or
         code-based), the system prompt also includes script-runner
@@ -2765,12 +2775,14 @@ class SkillsProvider(ContextProvider):
         """Create the tool definitions for skill interaction.
 
         Always includes ``load_skill``, ``read_skill_resource``, and
-        ``run_skill_script``.  By default every tool is registered with
+        ``run_skill_script``. Adds ``list_skill_directory`` only when at least
+        one dynamic MCP skill supports it. By default every tool is registered with
         ``approval_mode="always_require"`` so each skill operation needs
         approval; use :meth:`read_only_tools_auto_approval_rule` or
         :meth:`all_tools_auto_approval_rule` with
         :class:`~agent_framework.ToolApprovalMiddleware` to approve them
-        automatically.  For trusted skills, individual tools can be opted out of
+        automatically. Directory listing is not covered by those rules. For
+        trusted skills, individual tools can be opted out of
         approval entirely via the ``disable_load_skill_approval``,
         ``disable_read_skill_resource_approval``, and
         ``disable_run_skill_script_approval`` constructor arguments, in which
@@ -2822,6 +2834,13 @@ class SkillsProvider(ContextProvider):
                 context=ctx,
             )
 
+        async def _list_directory(
+            ctx: FunctionInvocationContext,
+            skill_name: str,
+            directory_path: str | None = None,
+        ) -> str:
+            return await self._list_skill_directory(skills, skill_name, directory_path, context=ctx)
+
         async def _run_script(
             ctx: FunctionInvocationContext,
             skill_name: str,
@@ -2836,7 +2855,7 @@ class SkillsProvider(ContextProvider):
                 context=ctx,
             )
 
-        return [
+        tools = [
             FunctionTool(
                 name=self.LOAD_SKILL_TOOL_NAME,
                 description="Loads the full instructions for a specific skill.",
@@ -2924,6 +2943,35 @@ class SkillsProvider(ContextProvider):
                 },
             ),
         ]
+        if any(isinstance(skill, _ListedMCPSkill) and skill.supports_directory_listing for skill in skills):
+            tools.append(
+                FunctionTool(
+                    name=self.LIST_SKILL_DIRECTORY_TOOL_NAME,
+                    description=(
+                        "Lists the direct files and folders in a dynamic MCP skill directory. "
+                        "Use the returned file paths with read_skill_resource. "
+                        "This operation always requires separate approval."
+                    ),
+                    func=_list_directory,
+                    approval_mode="always_require",
+                    input_model={
+                        "type": "object",
+                        "properties": {
+                            "skill_name": {"type": "string", "description": "The name of the skill."},
+                            "directory_path": {
+                                "type": "string",
+                                "description": (
+                                    "A skill-relative directory path. Omit it or use an empty string "
+                                    "to list the skill root."
+                                ),
+                            },
+                        },
+                        "required": ["skill_name"],
+                        "additionalProperties": False,
+                    },
+                )
+            )
+        return tools
 
     @staticmethod
     def _find_skill(skills: Sequence[Skill], name: str) -> Skill | None:
@@ -3120,6 +3168,28 @@ class SkillsProvider(ContextProvider):
 
         self._record_skill_context(context, skill, self._read_result_adapter(skill, resource))
         return result
+
+    async def _list_skill_directory(
+        self,
+        skills: Sequence[Skill],
+        skill_name: str,
+        directory_path: str | None = None,
+        *,
+        context: FunctionInvocationContext | None = None,
+    ) -> str:
+        """List one directory from a dynamic, capability-enabled MCP skill."""
+        if not skill_name or not skill_name.strip():
+            return "Error: Skill name cannot be empty."
+
+        skill = self._find_skill(skills, skill_name)
+        if skill is None:
+            return f"Error: Skill '{skill_name}' not found."
+        if not isinstance(skill, _ListedMCPSkill) or not skill.supports_directory_listing:
+            raise ValueError(f"Directory listing is not available for skill '{skill_name}'.")
+
+        listing = await skill.list_directory(directory_path)
+        self._record_skill_context(context, skill)
+        return listing
 
 
 # endregion
@@ -5044,6 +5114,8 @@ class MCPSkill(Skill):
 
 _DEFAULT_MCP_SKILL_MAX_RESOURCES: Final[int] = 512
 _DEFAULT_MCP_SKILL_MAX_TOTAL_BYTES: Final[int] = 16 * 1024 * 1024
+_DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS: Final[int] = 10
+_MAX_MCP_SKILL_DIRECTORY_LISTING_BYTES: Final[int] = 64 * 1024
 _MAX_MCP_SKILL_FRONTMATTER_DEPTH: Final[int] = 64
 _MCP_SKILL_DIGEST_RE: Final = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 _MCP_JSON_NUMBER_RE: Final = re.compile(r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z")
@@ -5267,6 +5339,7 @@ class _ListedMCPSkill(MCPSkill):
         client: Client,
         max_skill_resources: int = _DEFAULT_MCP_SKILL_MAX_RESOURCES,
         max_skill_size_bytes: int = _DEFAULT_MCP_SKILL_MAX_TOTAL_BYTES,
+        directory_read_timeout: int | None = _DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS,
         _result_adapter_factory: _SkillResultAdapterFactory | None = None,
         _operation_scope: _MCPSkillsOperationScope | None = None,
     ) -> None:
@@ -5283,9 +5356,12 @@ class _ListedMCPSkill(MCPSkill):
 
         self._max_skill_resources = max_skill_resources
         self._max_skill_size_bytes = max_skill_size_bytes
+        self._directory_read_timeout = directory_read_timeout
         self._resource_metadata: dict[str, _ListedMCPResource] = {}
         self._resource_sizes: dict[str, int] = {}
         self._accounted_uris: set[str] = {self._advertised_skill.uri}
+        self._directory_resource_uris: set[str] = set()
+        self._directory_resource_sizes: dict[str, int] = {}
         self._resource_uris: frozenset[str] | None = None
         if resources != "dynamic":
             self._load_static_manifest(resources)
@@ -5316,6 +5392,179 @@ class _ListedMCPSkill(MCPSkill):
     def skill_uri(self) -> str:
         """Return the advertised SKILL.md URI on the originating connection."""
         return self._skill_md_uri
+
+    @property
+    def supports_directory_listing(self) -> bool:
+        """Whether this dynamic skill's original Client advertises directory reads."""
+        if not self._dynamic_resources or self._result_adapter_factory is not None:
+            return False
+
+        from mcp.shared.skills import EXTENSION_ID
+
+        extensions = self._listing_client.server_capabilities.extensions
+        extension_settings = (extensions or {}).get(EXTENSION_ID)
+        return isinstance(extension_settings, Mapping) and extension_settings.get("directoryRead") is True
+
+    async def list_directory(self, directory_path: str | None = None) -> str:
+        """List and validate direct child paths without changing file-read verification state."""
+        if not self.supports_directory_listing:
+            raise ValueError("The originating MCP server does not support directory reads for this skill.")
+
+        if directory_path is None or directory_path == "":
+            relative_directory = ""
+        else:
+            validated_directory = self._validate_resource_name(directory_path)
+            if validated_directory is None or re.search(r"[?#]", validated_directory):
+                raise ValueError("MCP skill directory path contains unsafe path components.")
+            relative_directory = validated_directory.rstrip("/")
+            try:
+                directory_path_size = len(relative_directory.encode("utf-8"))
+            except UnicodeEncodeError as ex:
+                raise ValueError("MCP skill directory path contains invalid Unicode.") from ex
+            if directory_path_size > _MAX_MCP_SKILL_DIRECTORY_LISTING_BYTES:
+                raise ValueError("MCP skill directory path exceeds the directory listing metadata limit.")
+
+        root_uri = self._skill_root_uri.removesuffix("/")
+        uri = f"{root_uri}/{relative_directory}" if relative_directory else root_uri
+        directory_parts = urlsplit(uri)
+        skill_parts = urlsplit(self._skill_md_uri)
+        skill_root_path = skill_parts.path.removesuffix(f"/{self._SKILL_MD_SUFFIX}")
+        root_decoded = _fully_unquote(skill_root_path)
+        # Collapsing empty segments would widen the listing to a parent namespace, so fail closed.
+        if (
+            root_decoded is None
+            or root_uri.endswith("/")
+            or "//" in skill_root_path
+            or skill_root_path.endswith("/")
+            or "//" in root_decoded
+            or root_decoded.endswith("/")
+        ):
+            raise ValueError("MCP skill root cannot be represented safely for directory reads.")
+        parent_path = directory_parts.path.rstrip("/")
+        if (
+            not directory_parts.scheme
+            or directory_parts.query
+            or directory_parts.fragment
+            or directory_parts.scheme != skill_parts.scheme
+            or directory_parts.netloc != skill_parts.netloc
+            or (parent_path != skill_root_path and not parent_path.startswith(f"{skill_root_path}/"))
+        ):
+            raise ValueError("MCP skill directory URI is outside the skill root.")
+
+        from mcp.client.extensions.skills import Skills
+
+        timeout_scope = asyncio.timeout(self._directory_read_timeout)
+        try:
+            async with timeout_scope, self._operation_scope():
+                if not self.supports_directory_listing:
+                    raise ValueError("The originating MCP server no longer supports directory reads for this skill.")
+                resources = await self._listing_client.extension(Skills).read_directory(uri)
+        except TimeoutError as ex:
+            if not timeout_scope.expired():
+                raise
+            timeout = self._directory_read_timeout
+            raise TimeoutError(
+                f"MCP skill directory listing exceeded mcp_skill_discovery_timeout={timeout} seconds."
+            ) from ex
+
+        parent_decoded = _fully_unquote(parent_path)
+        if parent_decoded is None:
+            raise ValueError("MCP skill directory URI exceeds the maximum percent-decoding depth.")
+        parent_decoded = parent_decoded.rstrip("/")
+        if parent_decoded != root_decoded and not parent_decoded.startswith(f"{root_decoded}/"):
+            raise ValueError("MCP skill directory URI is outside the decoded skill root.")
+
+        if len(resources) > self._max_skill_resources:
+            raise ValueError(f"MCP skill directory listing exceeds max_skill_resources={self._max_skill_resources}.")
+
+        literal_prefix = f"{parent_path}/" if parent_path else "/"
+        root_prefix = f"{skill_root_path}/" if skill_root_path else "/"
+        decoded_prefix = f"{parent_decoded}/" if parent_decoded else "/"
+        entries: list[dict[str, str | int]] = []
+        seen_uris: set[str] = set()
+        directory_sizes = self._directory_resource_sizes.copy()
+        for resource in resources:
+            # Reject oversized URIs before parsing or percent-decoding server-controlled strings.
+            if len(resource.uri) > _MAX_MCP_SKILL_DIRECTORY_LISTING_BYTES:
+                raise ValueError(
+                    f"MCP skill directory listing metadata exceeds {_MAX_MCP_SKILL_DIRECTORY_LISTING_BYTES} bytes."
+                )
+            if _RESOURCE_CONTROL_CHARS.search(resource.uri):
+                raise ValueError("MCP directory listing contains an invalid child URI.")
+            try:
+                child = urlsplit(resource.uri)
+            except ValueError as ex:
+                raise ValueError("MCP directory listing contains an invalid child URI.") from ex
+            if (
+                not child.scheme
+                or child.query
+                or child.fragment
+                or child.scheme != directory_parts.scheme
+                or child.netloc != directory_parts.netloc
+                or not child.path.startswith(literal_prefix)
+                or resource.uri in seen_uris
+            ):
+                raise ValueError("MCP directory listing contains an invalid or duplicate child URI.")
+
+            relative_path = child.path[len(literal_prefix) :]
+            decoded_child_path = _fully_unquote(child.path)
+            if decoded_child_path is None or not decoded_child_path.startswith(decoded_prefix):
+                raise ValueError("MCP directory listing child escapes the requested directory.")
+            decoded_relative_path = decoded_child_path[len(decoded_prefix) :]
+            if (
+                not relative_path
+                or "/" in relative_path
+                or not decoded_relative_path
+                or "/" in decoded_relative_path
+                or decoded_relative_path in (".", "..")
+                or self._validate_resource_name(relative_path) is None
+            ):
+                raise ValueError("MCP directory listing contains an unsafe child path.")
+
+            if resource.mime_type != "inode/directory" and resource.size is not None:
+                if not isinstance(resource.size, int) or isinstance(resource.size, bool) or resource.size < 0:
+                    raise ValueError("MCP directory listing contains an invalid file size.")
+                directory_sizes[resource.uri] = max(directory_sizes.get(resource.uri, 0), resource.size)
+
+            seen_uris.add(resource.uri)
+            if self._is_instructions_resource(resource.uri):
+                continue
+            entry: dict[str, str | int] = {
+                "path": child.path[len(root_prefix) :],
+                "type": "directory" if resource.mime_type == "inode/directory" else "file",
+            }
+            if resource.mime_type != "inode/directory" and resource.size is not None:
+                entry["size"] = resource.size
+            entries.append(entry)
+
+        directory_uris = self._directory_resource_uris | seen_uris
+        if len(self._accounted_uris | directory_uris) > self._max_skill_resources:
+            raise ValueError(f"MCP skill directory listing exceeds max_skill_resources={self._max_skill_resources}.")
+        sizes = self._resource_sizes.copy()
+        for resource_uri, size in directory_sizes.items():
+            sizes[resource_uri] = max(sizes.get(resource_uri, 0), size)
+        if sum(sizes.values()) > self._max_skill_size_bytes:
+            raise ValueError(f"MCP skill directory listing exceeds max_skill_size_bytes={self._max_skill_size_bytes}.")
+
+        listing = {
+            "server": self._server_name,
+            "skill": self.frontmatter.name,
+            "skill_uri": self.skill_uri,
+            "directory": relative_directory or ".",
+            "entries": entries,
+        }
+        try:
+            result = json.dumps(listing, ensure_ascii=False, separators=(",", ":"))
+            result_size = len(result.encode("utf-8"))
+        except UnicodeEncodeError as ex:
+            raise ValueError("MCP directory listing contains invalid Unicode metadata.") from ex
+        if result_size > _MAX_MCP_SKILL_DIRECTORY_LISTING_BYTES:
+            raise ValueError(
+                f"MCP skill directory listing metadata exceeds {_MAX_MCP_SKILL_DIRECTORY_LISTING_BYTES} bytes."
+            )
+        self._directory_resource_uris = directory_uris
+        self._directory_resource_sizes = directory_sizes
+        return result
 
     async def get_content(self) -> str:
         """Fetch and verify SKILL.md on every call; response caching is left to the MCP SDK."""
@@ -5498,9 +5747,6 @@ _DEFAULT_ARCHIVE_MAX_SIZE_BYTES: Final[int] = 1 * 1024 * 1024
 
 _DEFAULT_ARCHIVE_MAX_UNCOMPRESSED_SIZE_BYTES: Final[int] = 1 * 1024 * 1024
 """Default maximum total uncompressed size, in bytes, of all files extracted from an archive skill."""
-
-_DEFAULT_MCP_SKILL_DISCOVERY_TIMEOUT_SECONDS: Final[int] = 10
-"""Default total time allowed for retrieving the MCP skills catalog."""
 
 _ARCHIVE_READ_BUFFER_SIZE: Final[int] = 81920
 
@@ -5998,15 +6244,16 @@ class MCPSkillsSourceOptions:
             every page before the limit applies, so it bounds what is published,
             not network traffic. Entries beyond the limit are dropped with a warning.
         mcp_skill_discovery_timeout: Maximum time in whole seconds for the SDK to
-            fetch the complete ``skills/list`` catalog, including all pages. Defaults
-            to 10 seconds; ``None`` disables the timeout and should be used only with
-            trusted servers. This bounds elapsed time, not the size or number of
-            entries fetched.
+            fetch the complete ``skills/list`` catalog or one ``read_directory``
+            result, including all pages. Defaults to 10 seconds; ``None`` disables
+            the timeout and should be used only with trusted servers. This bounds
+            elapsed time, not the size or number of entries fetched.
         max_skill_resources: Maximum number of resources per extension-listed skill,
             including SKILL.md. Defaults to 512.
         max_skill_size_bytes: Maximum combined declared or fetched resource size, in
-            bytes, per extension-listed skill. Defaults to 16 MiB. This does not limit
-            the encoded response received by the SDK.
+            bytes, per extension-listed skill. Defaults to 16 MiB. Directory listings
+            check any declared child-file sizes without adding them to file-read state.
+            This does not limit the encoded response received by the SDK.
         archive_resource_extensions: Allowed file extensions for resources discovered
             in ``archive``-type skills. When ``None`` (the default), the file-source
             default set (``.md``, ``.json``, ``.yaml``, ``.yml``, ``.csv``, ``.xml``,
@@ -6079,9 +6326,10 @@ class MCPSkillsSource(SkillsSource):
     When the Client registered the SDK ``Skills()`` extension and the server
     advertises it, discovery uses ``skills/list``. Listed skills with a static
     manifest read only its exact URIs. Skills with a ``dynamic`` manifest read
-    any safe relative path within their skill directory on demand, without
-    listing files in advance. Extension errors propagate without falling back
-    to the legacy index.
+    any safe relative path within their skill directory on demand. If the
+    server additionally advertises ``directoryRead: true``, the provider can
+    list directory children for dynamic skills. Extension errors propagate
+    without falling back to the legacy index.
 
     Each extension-listed skill defaults to at most 512 resources and 16 MiB
     of combined resource content, including SKILL.md. Static manifest sizes and
@@ -6356,6 +6604,7 @@ class MCPSkillsSource(SkillsSource):
                     client=client,
                     max_skill_resources=self._options.max_skill_resources,
                     max_skill_size_bytes=self._options.max_skill_size_bytes,
+                    directory_read_timeout=self._options.mcp_skill_discovery_timeout,
                     _result_adapter_factory=self._result_adapter_factory,
                     _operation_scope=self._operation_scope,
                 )

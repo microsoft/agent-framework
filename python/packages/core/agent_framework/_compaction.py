@@ -52,7 +52,11 @@ SUMMARY_OF_GROUP_IDS_KEY = "_summary_of_group_ids"
 SUMMARIZED_BY_SUMMARY_ID_KEY = "_summarized_by_summary_id"
 _AGENT_COMPACTION_TRIGGER_CONSUMED_KEY = "_agent_compaction_trigger_consumed"
 _SKILL_UNLOAD_SELECTION_KEY = "_skill_unload_selection"
-_SKILL_CONTEXT_TOOL_NAMES: Final[frozenset[str]] = frozenset({"load_skill", "read_skill_resource"})
+_SKILL_CONTEXT_TOOL_NAMES: Final[frozenset[str]] = frozenset({
+    "load_skill",
+    "read_skill_resource",
+    "list_skill_directory",
+})
 
 
 logger = logging.getLogger("agent_framework")
@@ -1597,9 +1601,9 @@ class AgentTriggeredCompactionStrategy:
 class UnloadSkillsCompactionStrategy:
     """Exclude loaded skill bodies and resources selected by an unload tool.
 
-    This strategy targets complete tool-call groups containing only
-    ``load_skill`` and ``read_skill_resource`` calls. The latest completed
-    ``unload_skill`` request selects one skill by name, or all skills when its
+    This strategy targets complete tool-call groups containing only skill
+    context tools. The latest completed ``unload_skill`` request selects one
+    skill by name, or all skills when its
     ``skill_name`` argument is omitted or blank. Skill identity comes from
     successful load/resource result provenance, not the original model arguments.
     Groups without that provenance are retained.

@@ -1420,6 +1420,26 @@ async def test_unload_skills_compaction_removes_named_skill_only() -> None:
     assert messages[6].additional_properties.get(EXCLUDED_KEY) is not True
 
 
+async def test_unload_skills_compaction_removes_directory_listing_results() -> None:
+    strategy = AgentTriggeredCompactionStrategy(UnloadSkillsCompactionStrategy())
+    messages = [
+        _assistant_named_function_call(
+            "list-pdf",
+            "list_skill_directory",
+            {"skill_name": "pdf"},
+        ),
+        _skill_context_result("list-pdf", "pdf", '{"entries":[]}'),
+        _assistant_named_function_call("unload-pdf", "unload_skill", {"skill_name": "pdf"}),
+        _skill_unload_result("unload-pdf", ["pdf"]),
+    ]
+
+    changed = await strategy(messages)
+
+    assert changed is True
+    assert messages[0].additional_properties.get(EXCLUDED_KEY) is True
+    assert messages[1].additional_properties.get(EXCLUDED_KEY) is True
+
+
 async def test_unload_skills_compaction_removes_multiple_named_skills() -> None:
     strategy = AgentTriggeredCompactionStrategy(UnloadSkillsCompactionStrategy())
     messages = [
