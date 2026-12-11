@@ -154,9 +154,11 @@ For Responses integrations, use a factory when a provider, tool cache, client or
 credential carries request identity or needs request-owned cleanup.
 `FoundryToolbox` resolves platform headers at each operation boundary and
 rebinds its MCP session when that identity changes, so a long-lived Toolbox does
-not retain the first request's call ID. The integration samples still construct
-it inside the factory because they also own request-scoped clients, credentials
-and providers.
+not retain the first request's call ID. Skills listed through the MCP Skills
+extension stay bound to the session that listed them, so they are valid only for
+the call ID they were listed under; construct the Toolbox inside the factory when
+requests use its skills concurrently. The integration samples do so and also own
+request-scoped clients, credentials and providers.
 
 Factory agents are entered/exited for each request, including failed entry and
 cancellation. `Agent` manages context-managed clients and MCP tools, but it does
