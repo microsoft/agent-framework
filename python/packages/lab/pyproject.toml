@@ -88,6 +88,8 @@ override-dependencies = [
     "mcp>=2.2.0,<3",
     "uvicorn[standard]>=0.34.0",
     "python-multipart>=0.0.31",
+    # orjson 3.12.0 and 3.13.0 have a serializer buffer overflow; overrides litellm[proxy] and GAIA.
+    "orjson==3.11.9",
 ]
 environments = [
     "sys_platform == 'darwin'",
