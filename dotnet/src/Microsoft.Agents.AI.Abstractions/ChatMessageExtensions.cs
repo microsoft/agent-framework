@@ -67,7 +67,9 @@ public static class ChatMessageExtensions
         }
 
         message = message.Clone();
-        message.AdditionalProperties ??= new();
+        // ChatMessage.Clone() is shallow on AdditionalProperties; clone the dictionary before writing
+        // _attribution so the caller's original ChatMessage instance is never mutated.
+        message.AdditionalProperties = message.AdditionalProperties?.Clone() ?? new();
         message.AdditionalProperties[AgentRequestMessageSourceAttribution.AdditionalPropertiesKey] =
             new AgentRequestMessageSourceAttribution(sourceType, sourceId);
         return message;

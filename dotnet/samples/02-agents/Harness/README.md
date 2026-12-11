@@ -10,6 +10,7 @@ Samples demonstrating the [Harness AIContextProviders](../../../src/Microsoft.Ag
 | [Harness_Step02_Research_WithBackgroundAgents](./Harness_Step02_Research_WithBackgroundAgents/README.md) | Using BackgroundAgentsProvider to delegate stock price lookups to a web-search background agent concurrently |
 | [Harness_Step03_DataProcessing](./Harness_Step03_DataProcessing/README.md) | Using FileAccessProvider to give an agent access to CSV data files for reading, analysis, and output generation |
 | [Harness_Step05_Loop](./Harness_Step05_Loop/README.md) | Wrapping a HarnessAgent with the LoopAgent decorator to re-invoke it until a configured LoopEvaluator (completion marker, predicate, AI judge, or approval-aware loop) decides to stop |
+| [Harness_Step06_ToolResultReduction](./Harness_Step06_ToolResultReduction/README.md) | Configuring HarnessAgentOptions.CompactionStrategy with ToolResultReductionCompactionStrategy to reduce large structured tool results in-loop while preserving call/result parity and full stored chat history |
 
 ## Choosing a chat client
 

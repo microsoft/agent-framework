@@ -2,6 +2,7 @@
 
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -41,6 +42,10 @@ public sealed class PipelineCompactionStrategy : CompactionStrategy
     /// Gets the ordered list of strategies in this pipeline.
     /// </summary>
     public IReadOnlyList<CompactionStrategy> Strategies { get; }
+
+    /// <inheritdoc/>
+    internal override bool SupportsSingleGroupCompaction =>
+        this.Strategies.Any(static strategy => strategy.SupportsSingleGroupCompaction);
 
     /// <inheritdoc/>
     protected override async ValueTask<bool> CompactCoreAsync(CompactionMessageIndex index, ILogger logger, CancellationToken cancellationToken)

@@ -94,35 +94,7 @@ public sealed class ToolResultCompactionStrategy : CompactionStrategy
     /// <inheritdoc/>
     protected override ValueTask<bool> CompactCoreAsync(CompactionMessageIndex index, ILogger logger, CancellationToken cancellationToken)
     {
-        // Identify protected groups: the N most-recent non-system, non-excluded groups
-        List<int> nonSystemIncludedIndices = [];
-        for (int i = 0; i < index.Groups.Count; i++)
-        {
-            CompactionMessageGroup group = index.Groups[i];
-            if (!group.IsExcluded && group.Kind != CompactionGroupKind.System)
-            {
-                nonSystemIncludedIndices.Add(i);
-            }
-        }
-
-        int protectedStart = EnsureNonNegative(nonSystemIncludedIndices.Count - this.MinimumPreservedGroups);
-        HashSet<int> protectedGroupIndices = [];
-        for (int i = protectedStart; i < nonSystemIncludedIndices.Count; i++)
-        {
-            protectedGroupIndices.Add(nonSystemIncludedIndices[i]);
-        }
-
-        // Collect eligible tool groups in order (oldest first)
-        List<int> eligibleIndices = [];
-        for (int i = 0; i < index.Groups.Count; i++)
-        {
-            CompactionMessageGroup group = index.Groups[i];
-            if (!group.IsExcluded && group.Kind == CompactionGroupKind.ToolCall && !protectedGroupIndices.Contains(i))
-            {
-                eligibleIndices.Add(i);
-            }
-        }
-
+        List<int> eligibleIndices = ToolCallGroupHelpers.GetEligibleToolCallGroupIndices(index, this.MinimumPreservedGroups);
         if (eligibleIndices.Count == 0)
         {
             return new ValueTask<bool>(false);
@@ -140,13 +112,10 @@ public sealed class ToolResultCompactionStrategy : CompactionStrategy
             string summary = (this.ToolCallFormatter ?? DefaultToolCallFormatter).Invoke(group);
 
             // Exclude the original group and insert a collapsed replacement
-            group.IsExcluded = true;
-            group.ExcludeReason = $"Collapsed by {nameof(ToolResultCompactionStrategy)}";
-
             ChatMessage summaryMessage = new(ChatRole.Assistant, summary);
             (summaryMessage.AdditionalProperties ??= [])[CompactionMessageGroup.SummaryPropertyKey] = true;
 
-            index.InsertGroup(idx + 1, CompactionGroupKind.Summary, [summaryMessage], group.TurnIndex);
+            index.ReplaceGroup(idx, CompactionGroupKind.Summary, [summaryMessage], $"Collapsed by {nameof(ToolResultCompactionStrategy)}");
             offset++; // Each insertion shifts subsequent indices by 1
 
             compacted = true;

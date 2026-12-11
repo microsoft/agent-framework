@@ -1555,4 +1555,362 @@ public class CompactionMessageIndexTests
         Assert.Single(index.Groups);
         Assert.Equal(expectedCompactionGroupKind, index.Groups[0].Kind);
     }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("msg-tool-1")]
+    public void UpdatePreservesStateAfterStructurePreservingToolCallReplacement(string? toolMessageId)
+    {
+        // Arrange — initial conversation ending in a ToolCall group (current-turn reduction scenario)
+        ChatMessage user1 = new(ChatRole.User, "Search docs");
+        ChatMessage assistantCall = new(ChatRole.Assistant, [new FunctionCallContent("c1", "search_docs")]);
+        ChatMessage originalToolResult = new(ChatRole.Tool, [new FunctionResultContent("c1", "VERY LARGE PAYLOAD WITH LOTS OF DETAILS")])
+        {
+            MessageId = toolMessageId,
+        };
+
+        List<ChatMessage> initialMessages = [user1, assistantCall, originalToolResult];
+        CompactionMessageIndex index = CompactionMessageIndex.Create(initialMessages);
+
+        // Simulate a structure-preserving strategy replacing the ToolCall group with a reduced ToolCall group
+        CompactionMessageGroup originalGroup = index.Groups[1];
+        originalGroup.IsExcluded = true;
+        originalGroup.ExcludeReason = "Reduced";
+
+        ChatMessage reducedToolResult = new(ChatRole.Tool, [new FunctionResultContent("c1", "SHORT")])
+        {
+            MessageId = toolMessageId,
+        };
+        index.InsertGroup(2, CompactionGroupKind.ToolCall, [assistantCall, reducedToolResult], originalGroup.TurnIndex);
+
+        // Assert — inserting a derived ToolCall replacement must not inflate RawMessageCount
+        Assert.Equal(3, index.RawMessageCount);
+
+        // Act — reconstruct from persisted groups (as CompactionProvider does) and append next turn
+        CompactionMessageIndex restored = new([.. index.Groups]);
+        List<ChatMessage> nextTurnMessages =
+        [
+            user1,
+            assistantCall,
+            originalToolResult,
+            new ChatMessage(ChatRole.Assistant, "Here is the answer."),
+            new ChatMessage(ChatRole.User, "Follow-up question"),
+        ];
+        restored.Update(nextTurnMessages);
+
+        // Assert — incremental update preserved prior compaction state instead of rebuilding from scratch
+        Assert.Equal(5, restored.RawMessageCount);
+        Assert.True(restored.Groups[1].IsExcluded);
+        Assert.False(restored.Groups[2].IsExcluded);
+        Assert.Equal(CompactionGroupKind.ToolCall, restored.Groups[2].Kind);
+        Assert.Equal("SHORT", ((FunctionResultContent)restored.Groups[2].Messages[1].Contents[0]).Result);
+        Assert.Equal(CompactionGroupKind.AssistantText, restored.Groups[3].Kind);
+        Assert.Equal(CompactionGroupKind.User, restored.Groups[4].Kind);
+    }
+
+    [Fact]
+    public void ReplaceGroupExcludesOriginalAndInsertsDerivedReplacement()
+    {
+        // Arrange
+        ChatMessage user = new(ChatRole.User, "Find docs");
+        ChatMessage call = new(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]);
+        ChatMessage bigResult = new(ChatRole.Tool, [new FunctionResultContent("c1", new string('x', 400))]);
+        CompactionMessageIndex index = CompactionMessageIndex.Create([user, call, bigResult]);
+        int tokensBefore = index.IncludedTokenCount;
+
+        // Act
+        ChatMessage smallResult = new(ChatRole.Tool, [new FunctionResultContent("c1", "ok")]);
+        CompactionMessageGroup replacement = index.ReplaceGroup(1, CompactionGroupKind.ToolCall, [call, smallResult], "Reduced");
+
+        // Assert
+        Assert.Equal(3, index.Groups.Count);
+        Assert.False(index.Groups[0].IsDerived);
+        Assert.False(index.Groups[1].IsDerived);
+        Assert.True(index.Groups[1].IsExcluded);
+        Assert.Equal("Reduced", index.Groups[1].ExcludeReason);
+        Assert.Same(replacement, index.Groups[2]);
+        Assert.True(replacement.IsDerived);
+        Assert.False(replacement.IsExcluded);
+        Assert.Equal(CompactionGroupKind.ToolCall, replacement.Kind);
+        Assert.Equal(index.Groups[1].TurnIndex, replacement.TurnIndex);
+        Assert.Equal(3, index.RawMessageCount);
+        Assert.True(index.IncludedTokenCount < tokensBefore);
+    }
+
+    [Fact]
+    public void ReplaceGroupThrowsOnInvalidArguments()
+    {
+        // Arrange
+        CompactionMessageIndex index = CompactionMessageIndex.Create([new ChatMessage(ChatRole.User, "Hello")]);
+
+        // Act & Assert
+        Assert.Throws<ArgumentOutOfRangeException>(() => index.ReplaceGroup(-1, CompactionGroupKind.User, []));
+        Assert.Throws<ArgumentOutOfRangeException>(() => index.ReplaceGroup(1, CompactionGroupKind.User, []));
+        Assert.Throws<ArgumentNullException>(() => index.ReplaceGroup(0, CompactionGroupKind.User, null!));
+    }
+
+    [Fact]
+    public void UpdatePreservesStateWithNullMessageIdAndIndependentlyDeserializedJsonElementResult()
+    {
+        // Arrange — null MessageId with JsonElement tool result (simulating independent JSON restore)
+        const string RawJson = "{\"chunks\":[{\"score\":0.9,\"text\":\"payload\"}]}";
+        using JsonDocument doc1 = JsonDocument.Parse(RawJson);
+        using JsonDocument doc2 = JsonDocument.Parse(RawJson);
+
+        ChatMessage user1 = new(ChatRole.User, "Search");
+        ChatMessage call1 = new(ChatRole.Assistant, [new FunctionCallContent("c1", "search", new Dictionary<string, object?> { ["q"] = JsonDocument.Parse("\"abc\"").RootElement.Clone() })]);
+        ChatMessage result1 = new(ChatRole.Tool, [new FunctionResultContent("c1", doc1.RootElement.Clone())]);
+
+        CompactionMessageIndex index = CompactionMessageIndex.Create([user1, call1, result1]);
+        index.ReplaceGroup(1, CompactionGroupKind.ToolCall, [call1.Clone(), new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", "short")])], "Reduced");
+
+        // Act — reconstruct and update with independently deserialized JsonElement values (still null MessageId)
+        CompactionMessageIndex restored = new([.. index.Groups]);
+        ChatMessage user1Copy = new(ChatRole.User, "Search");
+        ChatMessage call1Copy = new(ChatRole.Assistant, [new FunctionCallContent("c1", "search", new Dictionary<string, object?> { ["q"] = JsonDocument.Parse("\"abc\"").RootElement.Clone() })]);
+        ChatMessage result1Copy = new(ChatRole.Tool, [new FunctionResultContent("c1", doc2.RootElement.Clone())]);
+        ChatMessage answer = new(ChatRole.Assistant, "Done.");
+
+        restored.Update([user1Copy, call1Copy, result1Copy, answer]);
+
+        // Assert — cursor matched by JSON value equality; prior exclusion and derived replacement preserved
+        Assert.Equal(4, restored.RawMessageCount);
+        Assert.True(restored.Groups[1].IsExcluded);
+        Assert.True(restored.Groups[2].IsDerived);
+        Assert.Equal("short", ((FunctionResultContent)restored.Groups[2].Messages[1].Contents[0]).Result);
+        Assert.Equal(CompactionGroupKind.AssistantText, restored.Groups[3].Kind);
+    }
+
+    [Fact]
+    public void UpdateMergesTrailingToolResultDeltaIntoPrecedingToolCallGroup()
+    {
+        // Arrange — invocation paused after emitting an assistant tool call (before tool result arrives)
+        ChatMessage user = new(ChatRole.User, "Run search");
+        ChatMessage call = new(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]);
+        CompactionMessageIndex index = CompactionMessageIndex.Create([user, call]);
+        Assert.Equal(2, index.Groups.Count);
+        Assert.Equal(CompactionGroupKind.ToolCall, index.Groups[1].Kind);
+        Assert.Equal(1, index.Groups[1].MessageCount);
+
+        // Act — tool result arrives in the next Update() delta
+        ChatMessage toolResult = new(ChatRole.Tool, [new FunctionResultContent("c1", "BIG RESULT")]);
+        index.Update([user, call, toolResult]);
+
+        // Assert — tool result is merged into the preceding ToolCall group rather than orphaned as AssistantText
+        Assert.Equal(2, index.Groups.Count);
+        Assert.Equal(CompactionGroupKind.User, index.Groups[0].Kind);
+        Assert.Equal(CompactionGroupKind.ToolCall, index.Groups[1].Kind);
+        Assert.Equal(2, index.Groups[1].MessageCount);
+        Assert.Equal(3, index.RawMessageCount);
+        Assert.Same(toolResult, index.Groups[1].Messages[1]);
+        Assert.Equal(20, index.Groups[1].ByteCount); // "c1"(2) + "search"(6) + "c1"(2) + "BIG RESULT"(10)
+    }
+
+    [Fact]
+    public void CreateComputesStructuredDictionaryAndEnumerableFunctionResultByteCount()
+    {
+        // Arrange — structured Dictionary<string, object?> tool result carrying 4000 bytes of nested payload
+        Dictionary<string, object?> structuredPayload = new()
+        {
+            ["chunks"] = new List<object>
+            {
+                new Dictionary<string, object?> { ["text"] = new string('A', 2000) },
+                new Dictionary<string, object?> { ["text"] = new string('B', 2000) },
+            },
+        };
+
+        CompactionMessageIndex index = CompactionMessageIndex.Create(
+        [
+            new ChatMessage(ChatRole.User, "Search"),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", structuredPayload)]),
+        ]);
+
+        // Assert — byte and token counts reflect nested structured data rather than Dictionary.ToString()
+        Assert.True(index.IncludedByteCount >= 4000, $"Expected >= 4000 bytes, got {index.IncludedByteCount}");
+        Assert.True(index.IncludedTokenCount >= 1000, $"Expected >= 1000 tokens, got {index.IncludedTokenCount}");
+    }
+
+    [Fact]
+    public void UpdateMergesLateParallelToolResultIntoExcludedRawAndActiveDerivedToolCallGroups()
+    {
+        // Arrange — assistant issued two parallel calls (c1, c2); c1 arrived first and was reduced via ReplaceGroup
+        ChatMessage user = new(ChatRole.User, "Run both");
+        ChatMessage call = new(ChatRole.Assistant,
+        [
+            new FunctionCallContent("c1", "search"),
+            new FunctionCallContent("c2", "search"),
+        ]);
+        ChatMessage result1 = new(ChatRole.Tool, [new FunctionResultContent("c1", new string('A', 200))]);
+
+        CompactionMessageIndex index = CompactionMessageIndex.Create([user, call, result1]);
+        ChatMessage reducedResult1 = new(ChatRole.Tool, [new FunctionResultContent("c1", "short-1")]);
+        index.ReplaceGroup(1, CompactionGroupKind.ToolCall, [call.Clone(), reducedResult1], "Reduced");
+
+        // Act — c2 arrives in a subsequent Update() delta
+        ChatMessage result2 = new(ChatRole.Tool, [new FunctionResultContent("c2", "RESULT-2")]);
+        index.Update([user, call, result1, result2]);
+
+        // Assert — c2 is merged into both the excluded raw ToolCall group and the active derived ToolCall group
+        Assert.Equal(3, index.Groups.Count);
+        Assert.Equal(4, index.RawMessageCount);
+        Assert.True(index.Groups[1].IsExcluded);
+        Assert.Equal(3, index.Groups[1].MessageCount);
+        Assert.False(index.Groups[2].IsExcluded);
+        Assert.True(index.Groups[2].IsDerived);
+        Assert.Equal(CompactionGroupKind.ToolCall, index.Groups[2].Kind);
+        Assert.Equal(3, index.Groups[2].MessageCount);
+        Assert.Equal("short-1", ((FunctionResultContent)index.Groups[2].Messages[1].Contents[0]).Result);
+        Assert.Equal("RESULT-2", ((FunctionResultContent)index.Groups[2].Messages[2].Contents[0]).Result);
+    }
+
+    [Fact]
+    public void UpdateMatchesIdLessJsonElementDespiteFormattingAndPropertyOrderDifferences()
+    {
+        // Arrange — pretty-formatted JSON with different key order than compact serialized JSON
+        using JsonDocument prettyDoc = JsonDocument.Parse("{\n  \"b\": 2,\n  \"a\": [ 1.0, \"text\" ]\n}");
+        using JsonDocument compactDoc = JsonDocument.Parse("{\"a\":[1,\"text\"],\"b\":2}");
+
+        ChatMessage user1 = new(ChatRole.User, "Search");
+        ChatMessage call1 = new(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]);
+        ChatMessage result1 = new(ChatRole.Tool, [new FunctionResultContent("c1", prettyDoc.RootElement.Clone())]);
+
+        CompactionMessageIndex index = CompactionMessageIndex.Create([user1, call1, result1]);
+        index.ReplaceGroup(1, CompactionGroupKind.ToolCall, [call1.Clone(), new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", "short")])], "Reduced");
+
+        // Act — restore and update with compact reformatted JSON (still null MessageId)
+        CompactionMessageIndex restored = new([.. index.Groups]);
+        restored.Update(
+        [
+            new ChatMessage(ChatRole.User, "Search"),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", compactDoc.RootElement.Clone())]),
+            new ChatMessage(ChatRole.Assistant, "Answer."),
+        ]);
+
+        // Assert — structural JSON equality matched the cursor without rebuilding
+        Assert.Equal(4, restored.RawMessageCount);
+        Assert.True(restored.Groups[1].IsExcluded);
+        Assert.True(restored.Groups[2].IsDerived);
+        Assert.Equal("short", ((FunctionResultContent)restored.Groups[2].Messages[1].Contents[0]).Result);
+        Assert.Equal(CompactionGroupKind.AssistantText, restored.Groups[3].Kind);
+    }
+
+    [Fact]
+    public void CreateHandlesCyclicAIContentFunctionResultWithoutStackOverflow()
+    {
+        // Arrange — cyclic List<object> referencing the enclosing FunctionResultContent
+        List<object> cyclicList = [];
+        FunctionResultContent cyclicResult = new("c1", cyclicList);
+        cyclicList.Add(cyclicResult);
+
+        // Act — depth limit stops recursion cleanly without StackOverflowException
+        CompactionMessageIndex index = CompactionMessageIndex.Create(
+        [
+            new ChatMessage(ChatRole.User, "Run"),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "cyclic")]),
+            new ChatMessage(ChatRole.Tool, [cyclicResult]),
+        ]);
+
+        // Assert
+        Assert.Equal(2, index.Groups.Count);
+        Assert.True(index.IncludedByteCount > 0);
+    }
+
+    [Fact]
+    public void UpdateMergesDeltaStartingWithReasoningFollowedByToolResultIntoTrailingToolCallGroup()
+    {
+        // Arrange — invocation ended on assistant tool call; delta starts with reasoning followed by tool result
+        ChatMessage user = new(ChatRole.User, "Run search");
+        ChatMessage call1 = new(ChatRole.Assistant, [new FunctionCallContent("c1", "search")]);
+        CompactionMessageIndex index = CompactionMessageIndex.Create([user, call1]);
+
+        ChatMessage reasoningBeforeResult = new(ChatRole.Assistant, [new TextReasoningContent("Waiting for tool")]);
+        ChatMessage result1 = new(ChatRole.Tool, [new FunctionResultContent("c1", "RESULT-1")]);
+        ChatMessage reasoningBeforeCall2 = new(ChatRole.Assistant, [new TextReasoningContent("Next step")]);
+        ChatMessage call2 = new(ChatRole.Assistant, [new FunctionCallContent("c2", "search")]);
+        ChatMessage result2 = new(ChatRole.Tool, [new FunctionResultContent("c2", "RESULT-2")]);
+
+        // Act
+        index.Update([user, call1, reasoningBeforeResult, result1, reasoningBeforeCall2, call2, result2]);
+
+        // Assert — first reasoning + result1 merged into first ToolCall group; second reasoning + call2 + result2 formed second ToolCall group
+        Assert.Equal(3, index.Groups.Count);
+        Assert.Equal(CompactionGroupKind.ToolCall, index.Groups[1].Kind);
+        Assert.Equal(3, index.Groups[1].MessageCount);
+        Assert.Same(reasoningBeforeResult, index.Groups[1].Messages[1]);
+        Assert.Same(result1, index.Groups[1].Messages[2]);
+        Assert.Equal(CompactionGroupKind.ToolCall, index.Groups[2].Kind);
+        Assert.Equal(3, index.Groups[2].MessageCount);
+        Assert.Same(reasoningBeforeCall2, index.Groups[2].Messages[0]);
+    }
+
+    [Fact]
+    public void ValuesEqualHandlesLosslessLargeJsonNumbersFormattingAndClrPrimitives()
+    {
+        // Arrange — numbers exceeding Decimal.MaxValue that round to the same IEEE-754 double
+        using JsonDocument bigA = JsonDocument.Parse("79228162514264337593543950336");
+        using JsonDocument bigB = JsonDocument.Parse("79228162514264337593543950337");
+        using JsonDocument sciA = JsonDocument.Parse("1e30");
+        using JsonDocument sciB = JsonDocument.Parse("1000000000000000000000000000000");
+        using JsonDocument negZero = JsonDocument.Parse("-0.00e30");
+        using JsonDocument posZero = JsonDocument.Parse("0e40");
+        using JsonDocument fracBigA = JsonDocument.Parse("-1.25e35");
+        using JsonDocument fracBigB = JsonDocument.Parse("-125e33");
+        using JsonDocument boolTrue = JsonDocument.Parse("true");
+        using JsonDocument boolFalse = JsonDocument.Parse("false");
+        using JsonDocument jsonNull = JsonDocument.Parse("null");
+        using JsonDocument num42 = JsonDocument.Parse("42");
+        using JsonDocument strHello = JsonDocument.Parse("\"hello\"");
+        using JsonDocument arr1 = JsonDocument.Parse("[1, 2]");
+        using JsonDocument arr2 = JsonDocument.Parse("[1, 3]");
+        using JsonDocument arrShort = JsonDocument.Parse("[1]");
+        using JsonDocument obj1 = JsonDocument.Parse("{\"a\":1,\"b\":2}");
+        using JsonDocument objExtra = JsonDocument.Parse("{\"a\":1,\"b\":2,\"c\":3}");
+        using JsonDocument objDiffVal = JsonDocument.Parse("{\"a\":1,\"b\":9}");
+
+        // Act & Assert — lossless numeric equality beyond decimal range
+        Assert.False(ChatMessageContentEquality.ValuesEqual(bigA.RootElement, bigB.RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(bigA.RootElement, JsonDocument.Parse("79228162514264337593543950336").RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(sciA.RootElement, sciB.RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(negZero.RootElement, posZero.RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(fracBigA.RootElement, fracBigB.RootElement));
+
+        // Structural object, array, boolean, and null comparisons
+        Assert.False(ChatMessageContentEquality.ValuesEqual(arr1.RootElement, arr2.RootElement));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(arr1.RootElement, arrShort.RootElement));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(obj1.RootElement, objExtra.RootElement));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(obj1.RootElement, objDiffVal.RootElement));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(boolTrue.RootElement, boolFalse.RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(boolTrue.RootElement, JsonDocument.Parse("true").RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(jsonNull.RootElement, JsonDocument.Parse("null").RootElement));
+
+        // JsonElement to CLR primitive equality (including finite double/float precision & range)
+        Assert.True(ChatMessageContentEquality.ValuesEqual(strHello.RootElement, "hello"));
+        Assert.True(ChatMessageContentEquality.ValuesEqual("hello", strHello.RootElement));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(boolTrue.RootElement, true));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(boolFalse.RootElement, false));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(num42.RootElement, 42));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(JsonDocument.Parse("1.2345678901234567").RootElement, 1.2345678901234567d));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(sciA.RootElement, 1e30d));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(JsonDocument.Parse("1.5").RootElement, 1.5f));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(num42.RootElement, double.NaN));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(num42.RootElement, float.PositiveInfinity));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(obj1.RootElement, "not-an-object"));
+    }
+
+    [Fact]
+    public void CreateComputesByteArrayFunctionResultByteCount()
+    {
+        // Arrange
+        CompactionMessageIndex index = CompactionMessageIndex.Create(
+        [
+            new ChatMessage(ChatRole.User, "Binary"),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "fetch")]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", new byte[1024])]),
+        ]);
+
+        // Assert
+        Assert.True(index.IncludedByteCount >= 1024);
+    }
 }

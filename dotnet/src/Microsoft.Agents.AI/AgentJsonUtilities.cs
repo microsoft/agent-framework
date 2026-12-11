@@ -5,6 +5,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Agents.AI.Compaction;
 
 namespace Microsoft.Agents.AI;
 
@@ -110,6 +111,12 @@ internal static partial class AgentJsonUtilities
     [JsonSerializable(typeof(BackgroundTaskInfo))]
     [JsonSerializable(typeof(BackgroundTaskStatus))]
     [JsonSerializable(typeof(List<BackgroundTaskInfo>), TypeInfoPropertyName = "BackgroundTaskInfoList")]
+
+    // CompactionProvider types
+    [JsonSerializable(typeof(CompactionProvider.State), TypeInfoPropertyName = "CompactionProviderState")]
+    [JsonSerializable(typeof(CompactionMessageGroup))]
+    [JsonSerializable(typeof(CompactionGroupKind))]
+    [JsonSerializable(typeof(List<CompactionMessageGroup>), TypeInfoPropertyName = "CompactionMessageGroupList")]
 
     [ExcludeFromCodeCoverage]
     internal sealed partial class JsonContext : JsonSerializerContext;
