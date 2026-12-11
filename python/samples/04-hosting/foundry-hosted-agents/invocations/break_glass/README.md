@@ -14,6 +14,19 @@ See [main.py](main.py) for the full implementation.
 
 The agent is hosted using the [Azure AI AgentServer Invocations SDK](https://pypi.org/project/azure-ai-agentserver-invocations/) (`InvocationAgentServerHost`), which provisions a REST API endpoint compatible with the Azure AI Invocations protocol.
 
+This is the low-level escape hatch: the handler is written directly against the SDK instead of
+`InvocationsHostServer`, so it owns request parsing, session storage and the wire format itself. It
+deliberately emits the same shapes as the [Basic Invocations sample](../basic/):
+
+| Mode | Success | Error |
+|------|---------|-------|
+| JSON (`"stream": false` or omitted) | `200` `{"response": "..."}` | `400`/`500` `{"error": {"message": ..., "code": ..., "status": ...}}` |
+| SSE (`"stream": true`) | `event: delta` frames with `{"text": ...}`, then one `event: done` with `{"session_id": ...}` | Before the stream starts: the JSON error above. After it starts: one terminal `event: error` with `{"message", "code", "status"}` |
+
+Because it bypasses `InvocationsHostServer`, this sample does not get that host's durable history,
+trusted-scope checks or one-turn-at-a-time `conversation_locked` guard; its in-memory store is for local
+experiments only.
+
 ## Running the Agent Host
 
 Follow the instructions in the [Running the Agent Host Locally](../../README.md#running-the-agent-host-locally) section of the README in the parent directory to run the agent host.
@@ -32,15 +45,42 @@ The server will respond with a JSON object containing the response text. The `-i
 
 ```
 HTTP/1.1 200
-content-length: 34
 content-type: application/json
 x-agent-invocation-id: ec04d020-a0e7-441e-ae83-db75635a9f83
 x-agent-session-id: 9370b9d4-cd13-4436-a57f-03b843ac0e17
-x-platform-server: azure-ai-agentserver-core/2.0.0a20260410006 (python/3.12)
-date: Fri, 17 Apr 2026 23:46:44 GMT
-server: hypercorn-h11
 
-Hi! How can I help?
+{"response":"Hi! How can I help?"}
+```
+
+### Streaming
+
+Set `"stream": true` to receive Server-Sent Events:
+
+```bash
+curl -N -X POST http://localhost:8088/invocations -H "Content-Type: application/json" -d '{"message": "Hi", "stream": true}'
+```
+
+```
+event: delta
+data: {"text": "Hi!"}
+
+event: delta
+data: {"text": " How can I help?"}
+
+event: done
+data: {"session_id": "9370b9d4-cd13-4436-a57f-03b843ac0e17"}
+```
+
+### Invalid requests
+
+A body without a nonempty string `message` is rejected before the agent runs:
+
+```bash
+curl -X POST http://localhost:8088/invocations -H "Content-Type: application/json" -d '{}'
+```
+
+```json
+{"error":{"message":"Request body must be JSON with a nonempty string 'message'.","code":"invalid_request","status":400}}
 ```
 
 ### Multi-turn conversation

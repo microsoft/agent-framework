@@ -4,7 +4,7 @@ This directory contains samples that demonstrate how to use hosted [Agent Framew
 
 > [IMPORTANT] Migrating from Protocol version 1.0.0 to 2.0.0: Foundry Hosting Agents service has been updated to use Protocol version 2.0.0. Migrate your deployment configuration to `azure.yaml`, set its protocol version to 2.0.0, and upgrade to the latest `agent-framework-foundry-hosting` package. `agent-framework-foundry-hosting==1.0.0a260625` is the last version that supports Protocol version 1.0.0.
 >
-> The `agent-framework-foundry-hosting` Python API surface is intended to remain stable, but protocol 1.0.0 and 2.0.0 are incompatible.
+> The `agent-framework-foundry-hosting` Python API surface is intended to remain stable, but protocol 1.0.0 and 2.0.0 are incompatible. See the [Python migration guide](../../../packages/foundry_hosting/MIGRATION.md) for the code and configuration changes.
 ## Samples
 
 ### Responses API
@@ -26,9 +26,11 @@ This directory contains samples that demonstrate how to use hosted [Agent Framew
 | 13 | [Custom Storage](responses/custom_storage/) | Trusted user-and-sandbox session snapshots with create-only/ETag writes and managed-identity Cosmos authentication; local snapshots need no account. |
 | 14 | [Resilient Long-Running Workflow](responses/resilient_long_running_workflow/) | A model-free native background workflow that pairs each outer response snapshot with its exact scoped checkpoint for crash recovery. |
 | 15 | [Long-Running Agent (steering gated)](responses/steerable_long_running_agent/) | A working long-running Responses agent with ordinary background polling; steering currently fails at host construction until a patched AgentServer SDK is published and verified. |
-| 16 | [Using deployed agent](responses/using_deployed_agent.py) | Invoke an agent already deployed to Foundry using either a service-created or user-created hosted session, then delete the session after use. |
+| 16 | [Using deployed agent](responses/using_deployed_agent.py) | Invoke an agent already deployed to Foundry with streaming and non-streaming calls, using either a service-created or user-created hosted session, then delete the session after use. |
 | 17 | [Input parsing](responses/input_parsing/) | Focused `parse_input` callables: accept everything, accept `assistant` but not `system` messages, and reject file IDs and URLs. No deployment files. |
 | 18 | [Request hooks](responses/request_hooks/) | Read forwarded `x-client-*` headers and the recovery flag in a request-aware factory, and wrap each run with agent middleware and `ResponseStream` hooks. No deployment files. |
+| 19 | [Caller-run tools](responses/caller_run_tools/) | A declaration-only function tool that the caller runs: the host opts in to `function_call_output` with a narrow `parse_input`, and a client continues the turn with the tool result. No deployment files. |
+| 20 | [Conversation lock](conversation_lock/) | A model-free demo of HTTP 400 `conversation_locked` for overlapping turns on one named conversation, a safe resend, and how it differs from storage conflicts. Also covers Invocations. |
 
 The integration examples use **request-owned factories** and the current
 `history_source="host_managed"` API. Use the current workspace, or a hosting
@@ -91,16 +93,31 @@ An opaque call ID correlates one request; it is not a storage namespace.
 | 2 | [Break Glass](invocations/break_glass/) | An agent demonstrating a "break glass" scenario where customizations of the API behaviors are needed, allowing for more direct control over how requests and responses are handled by the hosting layer. |
 | 3 | [Telegram](invocations/telegram/) | A Telegram bot routed through API Management to a direct-code hosted agent, with streaming responses and durable Cosmos DB history. |
 | 4 | [Native Workflow](invocations/basic/README.md#native-workflow-with-typed-tickets) | An explicit JSON parser maps typed tickets and pending review replies to a freshly built native workflow, with scoped exact-checkpoint continuation and JSON/SSE output. |
+| 5 | [Conversation lock](conversation_lock/) | The same model-free demo, for overlapping turns in one Invocations sandbox session. |
 
 ## Running the Agent Host Locally
 
-The Responses integration entrypoints declare their additional imports in
-**PEP 723 inline script metadata**, not a project dependency group. With a hosting
-release that contains the current API, `uv run --script --prerelease=allow main.py`
-resolves those script dependencies. While developing this coordinated beta,
-use the current workspace's installed packages with
-`uv run --no-sync python <sample>/main.py`. Do not add sample-only dependencies
-to workspace, package or sample `pyproject.toml` files.
+Samples are run in one of three ways. Check the selected sample's files to see which applies:
+
+| Sample files | How to run locally | Examples |
+|--------------|--------------------|----------|
+| No `requirements.txt` and no PEP 723 header | **Workspace only.** Sync the repository's Python workspace once, then `uv run --no-sync python <script>.py`. | [Input parsing](responses/input_parsing/) (except `options_handling.py`), [Request hooks](responses/request_hooks/) |
+| A `# /// script` (PEP 723) header | The workspace, as above, or, with a published hosting release that contains the current API, `uv run --script --prerelease=allow <script>.py`, which resolves the header's dependencies. | [Native Workflows](responses/workflows/), [Tools](responses/tools/), [Invocations native workflow](invocations/basic/workflow.py) |
+| A `requirements.txt` (deployable samples) | The workspace, as above, or a separate virtual environment with `uv pip install --prerelease=allow -r requirements.txt` ([Using python](#using-python)). The container image also installs it. | [Basic](responses/basic/), [Invocations Basic](invocations/basic/), [Break Glass](invocations/break_glass/) |
+
+Until the coordinated hosting beta is published, use the workspace: published wheels may predate
+the API that these samples use. From a fresh checkout:
+
+```bash
+git clone https://github.com/microsoft/agent-framework.git
+cd agent-framework/python
+uv sync --all-extras --all-groups
+cd samples/04-hosting/foundry-hosted-agents/responses/basic
+uv run --no-sync python main.py
+```
+
+`uv run --no-sync` finds the workspace environment from any sample directory and does not modify it.
+Do not add sample-only dependencies to workspace, package or sample `pyproject.toml` files.
 
 ### Using `azd`
 
@@ -239,11 +256,15 @@ cd agent-framework/python/samples/04-hosting/foundry-hosted-agents/responses/bas
 
    > **Note:** `python -m venv .venv` also works, but can hang indefinitely on Windows with Microsoft Store Python due to a known `ensurepip` issue. Use `uv venv .venv` to avoid this.
 
-2. Install dependencies:
+2. Install dependencies. The `--prerelease=allow` flag is required while the hosting packages are in preview:
 
    ```bash
-   uv pip install -r requirements.txt
+   uv pip install --prerelease=allow -r requirements.txt
    ```
+
+   This path applies only to samples with a `requirements.txt`, and only with a published hosting release
+   that contains the sample's API. For other samples, or to run against the current source, use the
+   workspace instead; see [Running the Agent Host Locally](#running-the-agent-host-locally).
 
 3. Create a `.env` file with your Foundry configuration following the `.env.example` file in the sample.
 

@@ -18,11 +18,12 @@ from agent_framework import (
 )
 from agent_framework.foundry import (
     CheckpointStoreProvider,
+    InvalidHostedRequest,
     ResponsesRequest,
     ResponsesWorkflowHostServer,
     WorkflowTurn,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 
 class PublicationRequest(BaseModel):
@@ -63,7 +64,12 @@ def parse_input(request: ResponsesRequest) -> WorkflowTurn[PublicationRequest]:
     items = request.get_input_items()
     if any(item.get("type") == "mcp_approval_response" for item in items):
         return WorkflowTurn(responses=request.get_workflow_responses())
-    return WorkflowTurn(input=PublicationRequest.model_validate_json(request.get_input_text() or ""))
+    try:
+        publication_request = PublicationRequest.model_validate_json(request.get_input_text() or "")
+    except ValidationError as ex:
+        # InvalidHostedRequest becomes a caller-visible `invalid_prompt`; other exceptions are `server_error`.
+        raise InvalidHostedRequest('Input must be JSON text such as {"summary": "Q3 results"}.') from ex
+    return WorkflowTurn(input=publication_request)
 
 
 def main() -> None:

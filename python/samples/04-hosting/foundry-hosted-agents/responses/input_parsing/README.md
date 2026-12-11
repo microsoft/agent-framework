@@ -36,7 +36,7 @@ input helpers are synchronous, so the callable can also be synchronous unless it
 | --- | --- |
 | [passthrough.py](passthrough.py) | Accept everything, including arbitrary URI schemes. Only for callers you trust to write the whole transcript. |
 | [allow_assistant_messages.py](allow_assistant_messages.py) | Accept plain-text `user` and `assistant` messages for clients that resend the conversation; reject `system` and `developer` messages and all tool items. |
-| [filter_file_references.py](filter_file_references.py) | Accept `user` messages with text and inline data; reject `file_id` and URL content. |
+| [filter_file_references.py](filter_file_references.py) | Accept `user` messages with text and inline data. Drop (not reject) `file_id` and URL content and non-`user` messages, then run the turn with what remains; reject the request only if nothing remains. |
 | [options_handling.py](options_handling.py) | Select a supplied `temperature` and cap the normalized `max_tokens`; drop `model` and every other caller setting so the agent defaults apply. |
 
 `request.options` already uses `ChatOptions` names: for example, the caller's `max_output_tokens` becomes
@@ -60,8 +60,19 @@ original request items. Input from a turn your parser rejected is not replayed.
 
 ## Run
 
-Set `FOUNDRY_PROJECT_ENDPOINT` and `FOUNDRY_MODEL` in `.env`, then run one script, for example
-`python allow_assistant_messages.py`. The host listens on `http://localhost:8088`:
+These scripts use the current workspace packages and have no `requirements.txt`. From a fresh
+checkout, sync the workspace once, then run one script at a time:
+
+```bash
+cd agent-framework/python
+uv sync --all-extras --all-groups
+cd samples/04-hosting/foundry-hosted-agents/responses/input_parsing
+uv run --no-sync python allow_assistant_messages.py
+```
+
+Set `FOUNDRY_PROJECT_ENDPOINT` and `FOUNDRY_MODEL` in `.env` and sign in with `az login` first.
+[options_handling.py](options_handling.py) also declares PEP 723 metadata for use with a published
+hosting release. The host listens on `http://localhost:8088`:
 
 ```bash
 # Accepted by allow_assistant_messages.py
@@ -80,6 +91,44 @@ curl -X POST http://localhost:8088/responses -H "Content-Type: application/json"
     {"role": "user", "content": "Hello"}
   ]
 }'
+```
+
+### Dropping a reference versus rejecting the request
+
+`filter_file_references.py` uses `on_disallowed="warn"`, so a disallowed item is **dropped** and the
+turn continues with the remaining input. The default, `on_disallowed="raise"`, would instead
+**reject** the whole request. The sample raises `InvalidHostedRequest` itself only when nothing
+acceptable is left, so the agent never runs on an empty turn.
+
+| Input | What reaches the agent | Result |
+| --- | --- | --- |
+| Text plus an inline `data:` image | Text and image | Completed |
+| Text plus an `https://` or `http://` `image_url` | Text only; the image is dropped | Completed |
+| Text plus an `input_file` with a `file_id` | Text only; the file is dropped | Completed |
+| A `system` message plus a `user` message | The `user` message only | Completed |
+| Only an `input_file` with a `file_id` | Nothing; the agent does not run | Failed with `invalid_prompt` |
+
+Each drop is logged as `Responses input filtering removed messages=<n>, content_items=<n>.`
+
+```bash
+# Accepted: the URL image is dropped, the text is answered.
+curl -X POST http://localhost:8088/responses -H "Content-Type: application/json" -d '{
+  "input": [{"role": "user", "content": [
+    {"type": "input_text", "text": "Describe this."},
+    {"type": "input_image", "image_url": "https://example.com/cat.png"}
+  ]}]
+}'
+
+# Rejected: only a stored-file reference, nothing remains.
+curl -X POST http://localhost:8088/responses -H "Content-Type: application/json" -d '{
+  "input": [{"role": "user", "content": [{"type": "input_file", "file_id": "assistant-abc123"}]}]
+}'
+```
+
+The rejected request returns a failed response:
+
+```json
+{"status": "failed", "error": {"code": "invalid_prompt", "message": "Input must contain user text or inline data; file IDs and URLs are not accepted."}}
 ```
 
 Run these hosts locally for single-user development only. See the security model in the

@@ -21,13 +21,14 @@ from agent_framework import (
 from agent_framework.foundry import (
     CheckpointStoreProvider,
     FoundryChatClient,
+    InvalidHostedRequest,
     ResponsesRequest,
     ResponsesWorkflowHostServer,
     WorkflowTurn,
 )
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 
 class SloganRequest(BaseModel):
@@ -101,7 +102,14 @@ def build_workflow(request: ResponsesRequest) -> Workflow:
 
 def parse_input(request: ResponsesRequest) -> WorkflowTurn[SloganRequest]:
     """Parse only this turn's Responses text; history and checkpoint selection belong to the host."""
-    return WorkflowTurn(input=SloganRequest.model_validate_json(request.get_input_text() or ""))
+    try:
+        slogan_request = SloganRequest.model_validate_json(request.get_input_text() or "")
+    except ValidationError as ex:
+        # InvalidHostedRequest becomes a caller-visible `invalid_prompt`; other exceptions are `server_error`.
+        raise InvalidHostedRequest(
+            'Input must be JSON text such as {"topic": "an electric SUV", "style": "retro"}.'
+        ) from ex
+    return WorkflowTurn(input=slogan_request)
 
 
 def main() -> None:
