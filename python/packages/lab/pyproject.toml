@@ -3,7 +3,7 @@ name = "agent-framework-lab"
 description = "Experimental modules for Microsoft Agent Framework"
 authors = [{ name = "Microsoft", email = "af-support@microsoft.com"}]
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 version = "1.0.0b261022"
 license-files = ["LICENSE"]
 urls.homepage = "https://aka.ms/agent-framework"
@@ -32,14 +32,14 @@ gaia = [
   "opentelemetry-sdk>=1.39.0,<2",
   "tqdm>=4.60.0",
   "huggingface-hub>=0.20.0",
-  "orjson>=3.10.7,<4",
+  "orjson==3.11.9",
   "pyarrow>=18.0.0",  # For reading parquet files
 ]
 
 # Lightning RL training module dependencies
 lightning = [
   "agentlightning>=0.2.0,<0.4.0",
-  "litellm!=1.82.7,!=1.82.8,!=1.107.0",
+  "litellm[proxy]==1.108.30",
 ]
 
 # TAU2 benchmark module dependencies
@@ -88,12 +88,21 @@ override-dependencies = [
     "mcp>=2.2.0,<3",
     "uvicorn[standard]>=0.34.0",
     "python-multipart>=0.0.31",
+    "litellm[proxy]==1.108.30",
+    "meteorjson==3.13.0",
+    "orjson==3.11.9",
 ]
 environments = [
     "sys_platform == 'darwin'",
     "sys_platform == 'linux'",
     "sys_platform == 'win32'",
 ]
+
+[tool.uv.exclude-newer-package]
+litellm = "2026-12-11T01:40:00Z"
+meteorjson = "2026-12-09T17:07:00Z"
+litellm-enterprise = "2026-12-07T21:03:00Z"
+litellm-proxy-extras = "2026-12-07T21:03:00Z"
 
 [[tool.uv.index]]
 name = "pypi"
