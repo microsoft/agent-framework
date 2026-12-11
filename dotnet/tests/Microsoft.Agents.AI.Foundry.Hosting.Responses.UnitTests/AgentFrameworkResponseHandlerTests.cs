@@ -214,10 +214,8 @@ public class AgentFrameworkResponseHandlerTests
             .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
-        var events = new List<StreamingResponseUpdate>();
-        await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
+        await foreach (var _ in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
         {
-            events.Add(evt);
         }
 
         // Assert
@@ -251,10 +249,8 @@ public class AgentFrameworkResponseHandlerTests
             .ReturnsAsync(new ResponseItem[] { inputItem });
 
         // Act
-        var events = new List<StreamingResponseUpdate>();
-        await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
+        await foreach (var _ in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
         {
-            events.Add(evt);
         }
 
         // Assert
@@ -285,10 +281,8 @@ public class AgentFrameworkResponseHandlerTests
             .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
-        var events = new List<StreamingResponseUpdate>();
-        await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
+        await foreach (var _ in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
         {
-            events.Add(evt);
         }
 
         // Assert
@@ -323,10 +317,8 @@ public class AgentFrameworkResponseHandlerTests
             .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
-        var events = new List<StreamingResponseUpdate>();
-        await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
+        await foreach (var _ in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
         {
-            events.Add(evt);
         }
 
         // Assert
