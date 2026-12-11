@@ -20,6 +20,40 @@ namespace Microsoft.Agents.AI.Foundry.UnitTests;
 /// </summary>
 public sealed class FoundryEvalsTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EvaluateAsync_DefaultCriteria_MapToolDefinitionsOnlyWhenPresentAsync(bool hasTools)
+    {
+        // Arrange
+        using var service = new EvalService(
+            """{"id":"eval-1"}""", """{"id":"run-1"}""", """{"status":"completed"}""", """{"data":[]}""");
+        var evaluator = new FoundryEvals(service.Client, "judge");
+        var item = new EvalItem("Question", "Answer");
+        if (hasTools)
+        {
+            item.Tools = [AIFunctionFactory.Create((string city) => city, name: "lookup")];
+        }
+
+        // Act
+        await evaluator.EvaluateAsync([item]);
+
+        // Assert
+        using var definition = JsonDocument.Parse(service.Requests[0].Body!);
+        var criteria = definition.RootElement.GetProperty("testing_criteria").EnumerateArray().ToArray();
+        var taskAdherence = Assert.Single(criteria, criterion => criterion.GetProperty("name").GetString() == FoundryEvals.TaskAdherence);
+        var mapping = taskAdherence.GetProperty("data_mapping");
+        Assert.Equal(hasTools, mapping.TryGetProperty("tool_definitions", out var toolMapping));
+        if (hasTools)
+        {
+            Assert.Equal("{{item.tool_definitions}}", toolMapping.GetString());
+        }
+
+        var relevance = Assert.Single(criteria, criterion => criterion.GetProperty("name").GetString() == FoundryEvals.Relevance);
+        Assert.False(relevance.GetProperty("data_mapping").TryGetProperty("tool_definitions", out _));
+        Assert.Equal(hasTools, criteria.Any(criterion => criterion.GetProperty("name").GetString() == FoundryEvals.ToolCallAccuracy));
+    }
+
     /// <summary>Tool-aware evaluations supply tool definitions and add a default tool criterion only when needed.</summary>
     [Theory]
     [InlineData(false, FoundryEvals.ToolCallAccuracy)]
@@ -272,6 +306,7 @@ public sealed class FoundryEvalsTests
 
     [Theory]
     [InlineData("""{"status":"failed","error":{"message":"No evaluator results"}}""", "failed", "No evaluator results")]
+    [InlineData("""{"status":"failed","error":null}""", "failed", "no details available")]
     [InlineData("""{"status":"canceled"}""", "canceled", "no details available")]
     public async Task EvaluateAsync_UnsuccessfulRun_ReportsStatusAndSkipsOutputFetchAsync(string statusJson, string status, string error)
     {

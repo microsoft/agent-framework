@@ -820,7 +820,8 @@ public sealed class FoundryEvals : IAgentEvaluator
             if (status is "completed" or "failed" or "canceled")
             {
                 string? reportUrl = root.TryGetProperty("report_url", out var urlProp) ? urlProp.GetString() : null;
-                string? errorMessage = root.TryGetProperty("error", out var errProp) ? errProp.ToString() : null;
+                string? errorMessage = root.TryGetProperty("error", out var errProp)
+                    && errProp.ValueKind != JsonValueKind.Null ? errProp.ToString() : null;
 
                 // Extract per-evaluator breakdown
                 Dictionary<string, PerEvaluatorResult>? perEvaluator = null;
