@@ -4936,7 +4936,10 @@ class ResponseStream(AsyncIterable[UpdateT], Generic[UpdateT, FinalT]):
             iterator_failed = True
             raise
         finally:
-            self._consumed = True
+            # A rejected close (for example, during an active pull) must not skip
+            # the remaining iteration when the caller later requests the result.
+            if not iterator_failed:
+                self._consumed = True
             try:
                 if exc is None:
                     await self._run_cleanup_hooks()
