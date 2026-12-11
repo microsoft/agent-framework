@@ -5,10 +5,10 @@
 # /python and /dotnet; each language-specific rule replaces it for that tree.
 
 # Default owners for paths outside Python and .NET
-*        @eavanvalkenburg @SergeyMenshykh @rogerbarreto @westey-m @jpalvarezl @sophia-ramsey @baywet @dargilco
+*        @eavanvalkenburg @SergeyMenshykh @rogerbarreto @westey-m @jpalvarezl @sophia-ramsey @baywet @dargilco @rhurey
 
 # Python owners
 /python/ @eavanvalkenburg @SergeyMenshykh @rogerbarreto @westey-m @jpalvarezl @sophia-ramsey @dargilco
 
 # .NET owners
-/dotnet/ @eavanvalkenburg @SergeyMenshykh @rogerbarreto @westey-m @baywet
+/dotnet/ @eavanvalkenburg @SergeyMenshykh @rogerbarreto @westey-m @baywet @rhurey
