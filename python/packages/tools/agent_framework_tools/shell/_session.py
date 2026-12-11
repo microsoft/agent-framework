@@ -43,6 +43,7 @@ import asyncio
 import base64
 import os
 import secrets
+import shlex
 import signal
 import sys
 import time
@@ -403,13 +404,35 @@ class ShellSession:
                 " }"
                 " }\n"
             )
-        # POSIX shell. Run the user command in a brace-group so its exit
-        # status is captured even if the user previously enabled ``set -e``
+        # POSIX shell. Pass the command to ``eval`` as one quoted word so it is
+        # parsed as a unit: a malformed command (unbalanced braces or quotes)
+        # fails with a syntax error and a non-zero exit status, and the
+        # session stays ready for the next command. ``command`` keeps that
+        # error from exiting a POSIX ``sh`` (dash, ash), but native zsh
+        # resolves ``command eval`` through ``PATH``. A throwaway subshell
+        # therefore checks whether a syntax error in plain ``eval`` (a special
+        # builtin, unaffected by ``PATH``) is fatal in the running shell: if
+        # not (bash, zsh), plain ``eval`` is used; otherwise ``command eval``.
+        # The choice depends only on the running shell's behavior, not on
+        # inherited variables or executables on ``PATH``.
+        # ``eval`` runs in the current shell, so cd, variables and functions
+        # persist across commands.
+        # Tracing (``set -x``) is switched off around the dispatch so the
+        # ``eval`` line does not trace the command text. A prefix inside
+        # ``eval`` turns it back on before the command runs, so the command's
+        # own ``set +x`` still hides what follows it. If the command fails to
+        # parse before that prefix runs, the trailer restores tracing instead.
         # — we save and restore the prior errexit state around the trailer
         # so ``set -e`` (and other shell options) persist across commands
         # exactly as the user configured them.
+        quoted = shlex.quote(f"__af_xr=1; case $__af_e in *x*) set -x;; esac; {command}")
         return (
-            f"__af_e=$-; set +e; {{ {command}\n}}; __af_rc=$?;"
+            "__af_e=$-; set +ex; __af_xr=;"
+            " if (eval '}'; exit 0) >/dev/null 2>&1;"
+            f" then eval {quoted};"
+            f" else command eval {quoted};"
+            " fi; __af_rc=$?;"
+            ' case "${__af_xr:-n}$__af_e" in n*x*) set -x;; esac;'
             f' case "$__af_e" in *e*) set -e;; esac;'
             f" printf '\\n{sentinel}_%s\\n' \"$__af_rc\"\n"
         )
