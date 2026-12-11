@@ -6,24 +6,36 @@ param (
 $jsonContent = Get-Content $JsonReportPath -Raw | ConvertFrom-Json
 $coverageBelowThreshold = $false
 
-$nonExperimentalAssemblies = [System.Collections.Generic.HashSet[string]]::new()
+$assemblyCoverageThresholds = @{
+    'HostedHarnessResearch' = 0 # Sample referenced by unit tests.
 
-$assembliesCollection = @(
-    'Microsoft.Agents.AI.Abstractions'
-    'Microsoft.Agents.AI'
-)
-
-foreach ($assembly in $assembliesCollection) {
-    $nonExperimentalAssemblies.Add($assembly)
+    # Raise these floors as coverage improves, then remove them at the default threshold.
+    'Microsoft.Agents.AI.A2A' = 89.9
+    'Microsoft.Agents.AI.Copilot' = 87.4
+    'Microsoft.Agents.AI.DevUI' = 90.8
+    'Microsoft.Agents.AI.Foundry' = 84.4
+    'Microsoft.Agents.AI.Hosting.A2A' = 85.7
+    'Microsoft.Agents.AI.Hosting.AGUI.AspNetCore' = 65.6
+    'Microsoft.Agents.AI.Hosting.OpenAI' = 85.9
+    'Microsoft.Agents.AI.Hyperlight' = 87.2
+    'Microsoft.Agents.AI.LocalCodeAct' = 80
+    'Microsoft.Agents.AI.OpenAI' = 85.9
+    'Microsoft.Agents.AI.Purview' = 89
+    'Microsoft.Agents.AI.Tools.Shell' = 81.3
+    'Microsoft.Agents.AI.Workflows' = 89
+    'Microsoft.Agents.AI.Workflows.Declarative' = 91.6
+    'Microsoft.Agents.AI.Workflows.Declarative.Foundry' = 80.7
+    'Microsoft.Agents.AI.Workflows.Declarative.Mcp' = 88.7
+    'Microsoft.Agents.AI.Workflows.Generators' = 81.4
 }
 
 function Get-FormattedValue {
     param (
-        [float]$Coverage,
-        [bool]$UseIcon = $false
+        [double]$Coverage,
+        [Nullable[double]]$Threshold
     )
     $formattedNumber = "{0:N1}" -f $Coverage
-    $icon = if (-not $UseIcon) { "" } elseif ($Coverage -ge $CoverageThreshold) { '✅' } else { '❌' }
+    $icon = if ($null -eq $Threshold) { "" } elseif ($Coverage -ge $Threshold) { '✅' } else { '❌' }
     
     return "$formattedNumber% $icon"
 }
@@ -52,12 +64,15 @@ foreach ($assembly in $jsonContent.coverage.assemblies) {
     $assemblyLineCoverage = $assembly.coverage
     $assemblyBranchCoverage = $assembly.branchcoverage
     
-    $isNonExperimentalAssembly = $nonExperimentalAssemblies -contains $assemblyName
+    $assemblyThreshold = $CoverageThreshold
+    if ($assemblyCoverageThresholds.ContainsKey($assemblyName)) {
+        $assemblyThreshold = [Math]::Min($CoverageThreshold, [double]$assemblyCoverageThresholds[$assemblyName])
+    }
 
-    $lineCoverageFailed = $assemblyLineCoverage -lt $CoverageThreshold -and $assemblyTotallines -gt 0
-    $branchCoverageFailed = $assemblyBranchCoverage -lt $CoverageThreshold -and $assemblyTotalbranches -gt 0
+    $lineCoverageFailed = $assemblyLineCoverage -lt $assemblyThreshold -and $assemblyTotallines -gt 0
+    $branchCoverageFailed = $assemblyBranchCoverage -lt $assemblyThreshold -and $assemblyTotalbranches -gt 0
 
-    if ($isNonExperimentalAssembly -and ($lineCoverageFailed -or $branchCoverageFailed)) {
+    if ($lineCoverageFailed -or $branchCoverageFailed) {
         $coverageBelowThreshold = $true
     }
 
@@ -65,18 +80,17 @@ foreach ($assembly in $jsonContent.coverage.assemblies) {
         'Assembly Name' = $assemblyName
         'Total Lines'     = $assemblyTotallines
         'Total Branches'  = $assemblyTotalbranches
-        'Line Coverage'   = Get-FormattedValue -Coverage $assemblyLineCoverage -UseIcon $isNonExperimentalAssembly
-        'Branch Coverage' = Get-FormattedValue -Coverage $assemblyBranchCoverage -UseIcon $isNonExperimentalAssembly
+        'Threshold'      = $assemblyThreshold
+        'Line Coverage'   = Get-FormattedValue -Coverage $assemblyLineCoverage -Threshold $(if ($assemblyTotallines -gt 0) { $assemblyThreshold })
+        'Branch Coverage' = Get-FormattedValue -Coverage $assemblyBranchCoverage -Threshold $(if ($assemblyTotalbranches -gt 0) { $assemblyThreshold })
     }
 }
 
-$sortedTable = $assemblyTableData | Sort-Object {
-    $nonExperimentalAssemblies -contains $_.'Assembly Name'
-} -Descending
+$sortedTable = $assemblyTableData | Sort-Object Threshold -Descending
 
 $sortedTable | Format-Table -AutoSize
 
 if ($coverageBelowThreshold) {
-    Write-Host "Code coverage is lower than defined threshold: $CoverageThreshold. Stopping the task."
+    Write-Host "One or more assemblies are below their coverage threshold. Stopping the task."
     exit 1
 }
