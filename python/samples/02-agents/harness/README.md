@@ -26,7 +26,10 @@ Each feature can be disabled or customized via keyword arguments.
 
 File memory is enabled by default and uses `FileSystemAgentFileStore` rooted at
 `{cwd}/agent-file-memory`. Pass `file_memory_store` to provide a custom store, or
-set `disable_file_memory=True` to omit the file-memory provider.
+set `disable_file_memory=True` to omit the file-memory provider. To share memory
+across sessions, disable the built-in provider and pass your own
+`FileMemoryProvider(store, scope=..., instructions=...)` through
+`context_providers`; see `harness_shared_memory.py`.
 
 ## Samples
 
@@ -34,6 +37,7 @@ set `disable_file_memory=True` to omit the file-memory provider.
 |------|-------------|
 | `harness_research.py` | Interactive research assistant with web search, a plan/execute workflow, and an execute-mode loop that re-invokes the agent until every todo is complete |
 | `harness_data_processing.py` | Data-processing assistant over a folder of CSV files, demonstrating file-access tools and tool approval |
+| `harness_shared_memory.py` | File memory shared across sessions through an explicitly authorized scope, with instructions that describe the shared memory |
 | [`build_your_own_claw/`](./build_your_own_claw/README.md) | *Build your own claw* blog series — a personal finance assistant built step by step |
 
 ## Running
