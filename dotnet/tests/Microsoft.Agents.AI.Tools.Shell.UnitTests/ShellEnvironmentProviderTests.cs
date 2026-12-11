@@ -102,25 +102,61 @@ public sealed class ShellEnvironmentProviderTests
         Assert.Null(snapshot.ToolVersions["definitely-not-a-real-binary-xyz123"]);
     }
 
-    [Fact]
-    public async Task ProvideAIContext_CustomFormatter_OverridesDefaultAsync()
+    [Theory]
+    [InlineData(ShellFamily.PowerShell, "", "PowerShell")]
+    [InlineData(ShellFamily.Posix, "unknown", "POSIX shell")]
+    public async Task ProvideAIContext_WithIncompleteMetadata_OmitsUnavailableDetailsAsync(
+        ShellFamily family, string version, string shellName)
     {
-        var fake = new FakeShellExecutor(
-            new ShellResult("VERSION=1.0\nCWD=/tmp\n", "", 0, TimeSpan.Zero));
-        var options = new ShellEnvironmentProviderOptions
+        // Arrange
+        await using var fake = new ScriptedShellExecutor();
+        fake.Responses.Enqueue(new ShellResult($"Starting discovery\r\nVERSION={version}\r\n", "", 0, TimeSpan.Zero));
+        fake.Responses.Enqueue(new ShellResult(" \r\n", "", 0, TimeSpan.Zero));
+        var provider = new ShellEnvironmentProvider(fake, new()
+        {
+            OverrideFamily = family,
+            ProbeTools = ["example-cli"],
+        });
+
+        // Act
+        var context = await InvokeProvideAsync(provider);
+
+        // Assert
+        var snapshot = Assert.IsType<ShellEnvironmentSnapshot>(provider.CurrentSnapshot);
+        Assert.Null(snapshot.ShellVersion);
+        Assert.Empty(snapshot.WorkingDirectory);
+        Assert.Null(snapshot.ToolVersions["example-cli"]);
+        Assert.Contains($"{shellName} session on {snapshot.OSDescription}", context.Instructions, StringComparison.Ordinal);
+        Assert.Contains("Not installed: example-cli", context.Instructions, StringComparison.Ordinal);
+        Assert.DoesNotContain("Working directory:", context.Instructions, StringComparison.Ordinal);
+        Assert.DoesNotContain("Available CLIs:", context.Instructions, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ProvideAIContext_CustomFormatter_UsesCachedMetadataUntilRefreshAsync()
+    {
+        // Arrange
+        await using var fake = new FakeShellExecutor(
+            new ShellResult("VERSION=1.0\nCWD=/workspace/first\n", "", 0, TimeSpan.Zero));
+        var provider = new ShellEnvironmentProvider(fake, new()
         {
             OverrideFamily = ShellFamily.Posix,
             ProbeTools = [],
-            InstructionsFormatter = _ => "CUSTOM-INSTRUCTIONS",
-        };
-        var provider = new ShellEnvironmentProvider(fake, options);
-        var snapshot = await provider.RefreshAsync();
-        Assert.Equal("/tmp", snapshot.WorkingDirectory);
+            InstructionsFormatter = snapshot => $"Workspace: {snapshot.WorkingDirectory}",
+        });
 
-        // ProvideAIContextAsync is protected; assert the formatter contract directly
-        // against the options instance the test owns.
-        var custom = options.InstructionsFormatter!(snapshot);
-        Assert.Equal("CUSTOM-INSTRUCTIONS", custom);
+        // Act
+        var first = await InvokeProvideAsync(provider);
+        fake.NextResult = new ShellResult("VERSION=2.0\nCWD=/workspace/second\n", "", 0, TimeSpan.Zero);
+        var cached = await InvokeProvideAsync(provider);
+        await provider.RefreshAsync();
+        var refreshed = await InvokeProvideAsync(provider);
+
+        // Assert
+        Assert.Equal("Workspace: /workspace/first", first.Instructions);
+        Assert.Equal(first.Instructions, cached.Instructions);
+        Assert.Equal("Workspace: /workspace/second", refreshed.Instructions);
+        Assert.Equal(2, fake.RunCount);
     }
 
     [Fact]
@@ -224,7 +260,6 @@ public sealed class ShellEnvironmentProviderTests
     private sealed class ScriptedShellExecutor : ShellExecutor
     {
         public Queue<ShellResult> Responses { get; } = new();
-        public override Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public override Task<ShellResult> RunAsync(string command, CancellationToken cancellationToken = default) =>
             Task.FromResult(this.Responses.Dequeue());
         public override AIFunction AsAIFunction(string name = "run_shell", string? description = null, bool requireApproval = true) =>

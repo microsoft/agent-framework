@@ -19,6 +19,59 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI.UnitTests;
 
 public sealed class ResponseCitationTests : ConformanceTestBase
 {
+    /// <summary>Streaming messages remain separate when an author or role changes without a provider message ID.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ToStreamingResponse_SeparatesMessagesByAuthorOrRoleAsync(bool differentAuthor)
+    {
+        // Arrange
+        AgentResponseUpdate[] updates =
+        [
+            new() { AuthorName = "researcher", Role = ChatRole.Assistant, Contents = [new TextContent("Found the listing.")] },
+            new()
+            {
+                AuthorName = differentAuthor ? "editor" : "researcher",
+                Role = differentAuthor ? ChatRole.Assistant : ChatRole.Tool,
+                Contents = [new TextContent("Availability confirmed.")],
+            },
+        ];
+
+        // Act
+        var events = await CollectStreamingEventsAsync(updates);
+
+        // Assert
+        var completedMessages = events.OfType<StreamingOutputItemDone>().Select(item =>
+        {
+            var message = Assert.IsType<ResponsesAssistantMessageItemResource>(item.Item);
+            return Assert.IsType<ItemContentOutputText>(Assert.Single(message.Content)).Text;
+        });
+        Assert.Equal(["Found the listing.", "Availability confirmed."], completedMessages);
+    }
+
+    /// <summary>A text delta that omits provider metadata can still continue the same streaming message.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ToStreamingResponse_MergesSparseMessageDeltasAsync(bool metadataOnFirstDelta)
+    {
+        // Arrange
+        var first = new AgentResponseUpdate { Contents = [new TextContent("Found")] };
+        var second = new AgentResponseUpdate { Contents = [new TextContent(" it.")] };
+        var identified = metadataOnFirstDelta ? first : second;
+        identified.MessageId = "message-1";
+        identified.AuthorName = "researcher";
+        identified.Role = ChatRole.Assistant;
+
+        // Act
+        var events = await CollectStreamingEventsAsync([first, second]);
+
+        // Assert
+        var completed = Assert.Single(events.OfType<StreamingOutputItemDone>());
+        var message = Assert.IsType<ResponsesAssistantMessageItemResource>(completed.Item);
+        Assert.Equal("Found it.", Assert.IsType<ItemContentOutputText>(Assert.Single(message.Content)).Text);
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -201,17 +254,19 @@ public sealed class ResponseCitationTests : ConformanceTestBase
     public void ToItemContent_RawOutputTextWithNewCitation_PreservesRawMetadataWithoutMutation()
     {
         // Arrange
-        using JsonDocument existingAnnotation = JsonDocument.Parse("""{"type":"file_path","file_id":"file_1","index":2}""");
         using JsonDocument existingLogprob = JsonDocument.Parse("""{"token":"Hello","logprob":-0.1}""");
+        CitationAnnotation repeatedCitation = new() { RawRepresentation = new FilePathMessageAnnotation("file_1", 2) };
+        var existingAnnotation = Assert.Single(ItemContentConverter.ToAnnotations(new TextContent("Hello") { Annotations = [repeatedCitation] }));
         var original = new ItemContentOutputText
         {
             Text = "Hello",
-            Annotations = [existingAnnotation.RootElement.Clone()],
+            Annotations = [existingAnnotation],
             Logprobs = [existingLogprob.RootElement.Clone()]
         };
         var text = Assert.IsType<TextContent>(ItemContentConverter.ToAIContent(original));
         text.Annotations =
         [
+            repeatedCitation,
             new CitationAnnotation
             {
                 Url = new Uri("https://example.com/current"),
@@ -311,8 +366,15 @@ public sealed class ResponseCitationTests : ConformanceTestBase
             Assert.Single(completedItem.Content)).Annotations).GetProperty("url").GetString());
     }
 
-    [Fact]
-    public async Task ToStreamingResponse_AnnotationOnlyUpdateOnDifferentMessage_DoesNotAttachToPreviousMessageAsync()
+    /// <summary>An annotation-only update cannot attach to a prior message with a different identity.</summary>
+    [Theory]
+    [InlineData("message-2", "first-author", false)]
+    [InlineData("message-1", "second-author", false)]
+    [InlineData("message-1", "first-author", true)]
+    public async Task ToStreamingResponse_AnnotationOnlyUpdateOnDifferentMessage_DoesNotAttachToPreviousMessageAsync(
+        string secondId,
+        string secondAuthor,
+        bool differentRole)
     {
         // Arrange
         AgentResponseUpdate[] updates =
@@ -320,13 +382,15 @@ public sealed class ResponseCitationTests : ConformanceTestBase
             new()
             {
                 MessageId = "message-1",
+                AuthorName = "first-author",
                 Role = ChatRole.Assistant,
                 Contents = [new TextContent("Hello")]
             },
             new()
             {
-                MessageId = "message-2",
-                Role = ChatRole.Assistant,
+                MessageId = secondId,
+                AuthorName = secondAuthor,
+                Role = differentRole ? ChatRole.Tool : ChatRole.Assistant,
                 Contents = [new AIContent { Annotations = [CreateUrlCitation(0, 5)] }]
             }
         ];
@@ -341,6 +405,38 @@ public sealed class ResponseCitationTests : ConformanceTestBase
             Assert.Single(Assert.IsType<ResponsesAssistantMessageItemResource>(itemDone.Item).Content));
         Assert.Equal("Hello", itemContent.Text);
         Assert.Empty(itemContent.Annotations);
+    }
+
+    /// <summary>
+    /// Verifies that sparse text deltas do not start a new output item just because their identity fields are omitted.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ToStreamingResponse_SparseTextDeltasRemainInOneMessageAsync(bool firstDeltaHasIdentity)
+    {
+        // Arrange
+        AgentResponseUpdate identified = new()
+        {
+            MessageId = "message-1",
+            AuthorName = "assistant",
+            Role = ChatRole.Assistant,
+            Contents = [new TextContent(firstDeltaHasIdentity ? "Hello" : " world.")],
+        };
+        AgentResponseUpdate sparse = new()
+        {
+            Contents = [new TextContent(firstDeltaHasIdentity ? " world." : "Hello")],
+        };
+        AgentResponseUpdate[] updates = firstDeltaHasIdentity ? [identified, sparse] : [sparse, identified];
+
+        // Act
+        List<StreamingResponseEvent> events = await CollectStreamingEventsAsync(updates);
+
+        // Assert
+        Assert.Single(events.OfType<StreamingOutputItemAdded>());
+        var done = Assert.Single(events.OfType<StreamingOutputItemDone>());
+        var message = Assert.IsType<ResponsesAssistantMessageItemResource>(done.Item);
+        Assert.Equal("Hello world.", Assert.IsType<ItemContentOutputText>(Assert.Single(message.Content)).Text);
     }
 
     [Theory]

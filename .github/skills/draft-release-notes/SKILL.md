@@ -33,7 +33,8 @@ This skill prepares local notes; do not publish a release or create a commit unl
 ### 1. Filter the Generated Log
 
 - Treat the supplied log as a mixed Python and .NET source, not as the release scope.
-- Keep entries matching the user-selected language. Use language prefixes, package names,
+- Keep entries matching the user-selected language. Use the PR title scope (for example
+  `fix(python:core): ...` or `feat(dotnet:ai): ...`), legacy `Python:`/`.NET:` prefixes, package names,
   changed paths (`python/` or `dotnet/`), PR labels, and PR descriptions as evidence.
 - Exclude entries that apply only to the other language, even if they are breaking changes.
 - For a PR affecting both languages, describe only the selected language's changes.
@@ -94,8 +95,8 @@ Follow the structure and component-grouped style of the
 
 ### 4. Retrieve Breaking-Change Migration Details
 
-For every included change marked `[BREAKING]` in the log or identified by the associated
-PR's title or `breaking change` label:
+For every included change marked breaking in the log—`!` before the colon in a
+Conventional Commits title, a legacy `[BREAKING]` prefix, or the PR's `breaking change` label:
 
 - Read the associated PR description. Inspect the merged diff and changed migration
   documentation when the description lacks concrete instructions or exact API replacements.

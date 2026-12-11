@@ -10,13 +10,13 @@ namespace Microsoft.Agents.AI.Hosting.A2A;
 
 /// <summary>
 /// A delegating <see cref="ITaskStore"/> that scopes task keys by an isolation key
-/// provided by an <see cref="AgentIsolationKeyProvider"/>, ensuring that tasks are isolated
+/// provided by an <see cref="IsolationKeyProvider"/>, ensuring that tasks are isolated
 /// per logical partition (e.g., user, tenant, or composite key).
 /// </summary>
 /// <remarks>
 /// <para>
-/// This class mirrors the isolation pattern of <see cref="IsolationKeyScopedAgentSessionStore"/>
-/// but applies it to the A2A task store, preventing cross-tenant task access in multi-tenant deployments.
+/// This class applies caller isolation to the A2A task store, matching the isolation partition that hosting
+/// adds to agent session keys and preventing cross-tenant task access in multi-tenant deployments.
 /// </para>
 /// <para>
 /// Both the store key and the persisted <see cref="AgentTask.ContextId"/> are scoped with the isolation
@@ -28,7 +28,7 @@ namespace Microsoft.Agents.AI.Hosting.A2A;
 internal sealed class IsolationKeyScopedTaskStore : ITaskStore
 {
     private readonly ITaskStore _innerStore;
-    private readonly AgentIsolationKeyProvider? _keyProvider;
+    private readonly IsolationKeyProvider? _keyProvider;
     private readonly bool _strict;
 
     /// <summary>
@@ -36,7 +36,7 @@ internal sealed class IsolationKeyScopedTaskStore : ITaskStore
     /// </summary>
     /// <param name="innerStore">The underlying <see cref="ITaskStore"/> to delegate to.</param>
     /// <param name="keyProvider">
-    /// The <see cref="AgentIsolationKeyProvider"/> used to retrieve the isolation key for the current context.
+    /// The <see cref="IsolationKeyProvider"/> used to retrieve the isolation key for the current context.
     /// </param>
     /// <param name="strict">
     /// When <see langword="true"/>, an <see cref="InvalidOperationException"/> is thrown if the isolation key
@@ -45,7 +45,7 @@ internal sealed class IsolationKeyScopedTaskStore : ITaskStore
     /// <exception cref="ArgumentNullException"><paramref name="innerStore"/> is <see langword="null"/>.</exception>
     public IsolationKeyScopedTaskStore(
         ITaskStore innerStore,
-        AgentIsolationKeyProvider? keyProvider,
+        IsolationKeyProvider? keyProvider,
         bool strict)
     {
         ArgumentNullException.ThrowIfNull(innerStore);
@@ -133,9 +133,12 @@ internal sealed class IsolationKeyScopedTaskStore : ITaskStore
                     ? await this._keyProvider.GetIsolationKeyAsync(cancellationToken).ConfigureAwait(false)
                     : null;
 
+        // Match session storage: blank keys count as missing.
+        key = string.IsNullOrWhiteSpace(key) ? null : key;
+
         if (this._strict && key == null)
         {
-            throw new InvalidOperationException("Agent isolation key is required but was not provided by the configured AgentIsolationKeyProvider.");
+            throw new InvalidOperationException("Agent isolation key is required but was not provided by the configured IsolationKeyProvider.");
         }
 
         return key;

@@ -19,6 +19,17 @@ dotnet run
 ```
 Then navigate to: https://localhost:50516/devui
 
+### [DevUI_Step02_McpApprovals](./DevUI_Step02_McpApprovals)
+
+Shows how to use hosted Model Context Protocol (MCP) tools (`HostedMcpServerTool`) and tool approvals (`AlwaysRequire`, `NeverRequire`, and `ApprovalRequiredAIFunction`) in DevUI with the Azure OpenAI Responses API and an in-memory session store.
+
+**Run the sample:**
+```bash
+cd DevUI_Step02_McpApprovals
+dotnet run
+```
+Then navigate to: https://localhost:50526/devui
+
 ## Requirements
 
 - .NET 10.0 or later
@@ -36,7 +47,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddChatClient(chatClient);
 
 // Register your agents
-builder.AddAIAgent("my-agent", "You are a helpful assistant.");
+builder.AddChatClientAgent("my-agent", "You are a helpful assistant.");
 
 // Register services for OpenAI responses and conversations (also required for DevUI)
 builder.Services.AddOpenAIResponses();

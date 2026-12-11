@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Logging;
 using Moq;
 using Valkey.Glide;
 
@@ -175,6 +176,42 @@ public sealed class ValkeyChatHistoryProviderTests
 
         // Assert — only the valid message + request message
         Assert.True(messages.Count >= 1);
+    }
+
+    [Fact]
+    public async Task ProvideChatHistoryAsync_MalformedMessage_LogsWarningAndReturnsRemainingHistoryAsync()
+    {
+        // Arrange
+        var db = new Mock<IDatabase>();
+        db.Setup(d => d.ListRangeAsync(It.IsAny<ValkeyKey>(), 0, -1))
+            .ReturnsAsync(
+            [
+                "{",
+                JsonSerializer.Serialize(new ChatMessage(ChatRole.Assistant, "stored message")),
+            ]);
+        var logger = new Mock<ILogger>();
+        var loggerFactory = new Mock<ILoggerFactory>();
+        loggerFactory.Setup(f => f.CreateLogger(It.IsAny<string>())).Returns(logger.Object);
+        var provider = new ValkeyChatHistoryProvider(
+            CreateMockConnection(db).Object,
+            _ => new ValkeyChatHistoryProvider.State("conv-1"),
+            loggerFactory: loggerFactory.Object);
+        var context = TestHelpers.CreateChatHistoryInvokingContext([new ChatMessage(ChatRole.User, "new request")]);
+
+        // Act
+        var result = await provider.InvokingAsync(context);
+
+        // Assert
+        Assert.Collection(result,
+            message => Assert.Equal("stored message", message.Text),
+            message => Assert.Equal("new request", message.Text));
+        logger.Verify(l => l.Log(
+            LogLevel.Warning,
+            It.IsAny<EventId>(),
+            It.Is<It.IsAnyType>((state, _) => state.ToString()!.Contains("Skipping malformed message", StringComparison.Ordinal)),
+            It.IsAny<JsonException>(),
+            It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+            Times.Once());
     }
 
     [Fact]

@@ -5,10 +5,9 @@
     <TargetFrameworks>net10.0</TargetFrameworks>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
     <RootNamespace>UserIsolationAgentClient</RootNamespace>
     <AssemblyName>user-isolation-agent-client</AssemblyName>
-    <NoWarn>$(NoWarn);MEAI001;NU1605;OPENAI001</NoWarn>
+    <NoWarn>$(NoWarn);MEAI001;OPENAI001</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>

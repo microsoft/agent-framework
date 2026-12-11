@@ -13,6 +13,7 @@ using Microsoft.Agents.AI.Purview.Models.Requests;
 using Microsoft.Agents.AI.Purview.Models.Responses;
 using Microsoft.Agents.AI.Purview.Serialization;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 
 namespace Microsoft.Agents.AI.Purview.UnitTests;
 
@@ -36,6 +37,74 @@ public sealed class PurviewClientTests : IDisposable
         };
         var tokenCredential = new MockTokenCredential();
         this._client = new PurviewClient(tokenCredential, this._settings, this._httpClient, NullLogger.Instance);
+    }
+
+    [Theory]
+    [InlineData("""{"idtyp":"user","oid":"test-user","tid":"test-tenant","appid":"test-app"}""", "requested-tenant", "test-user", "test-tenant", "test-app")]
+    [InlineData("""{"idtyp":"app","oid":"service-principal","tid":"test-tenant","appid":"test-app"}""", null, null, "test-tenant", "test-app")]
+    [InlineData("{}", null, null, null, null)]
+    public async Task GetUserInfoFromTokenAsync_UsesRequestedTenantAndOnlyAttributesUserTokensAsync(
+        string claims, string? requestedTenant, string? expectedUser, string? expectedTenant, string? expectedApp)
+    {
+        // Arrange
+        string payload = Convert.ToBase64String(Encoding.UTF8.GetBytes(claims)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var credential = new Mock<TokenCredential>();
+        credential.Setup(x => x.GetTokenAsync(It.IsAny<TokenRequestContext>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new AccessToken($"header.{payload}.signature", DateTimeOffset.MaxValue));
+        var settings = new PurviewSettings("TestApp") { GraphBaseUri = new Uri("https://graph.example.invalid/v1.0/") };
+        var client = new PurviewClient(credential.Object, settings, this._httpClient, null!);
+
+        // Act
+        var identity = await client.GetUserInfoFromTokenAsync(CancellationToken.None, requestedTenant);
+
+        // Assert
+        Assert.Equal(expectedUser, identity.UserId);
+        Assert.Equal(expectedTenant, identity.TenantId);
+        Assert.Equal(expectedApp, identity.ClientId);
+        Assert.Equal(expectedUser is not null, identity.IsUserToken);
+        credential.Verify(x => x.GetTokenAsync(
+            It.Is<TokenRequestContext>(c => c.TenantId == requestedTenant && c.Scopes.Length == 1 && c.Scopes[0] == "https://graph.example.invalid/.default"),
+            It.IsAny<CancellationToken>()), Times.Once);
+        Assert.Null(this._handler.RequestUri);
+    }
+
+    [Fact]
+    public async Task GetUserInfoFromTokenAsync_WithOpaqueToken_RejectsMissingClaimsPayloadAsync()
+    {
+        // Arrange: the fixture credential returns an opaque token.
+
+        // Act
+        var error = await Assert.ThrowsAsync<PurviewRequestException>(() => this._client.GetUserInfoFromTokenAsync(CancellationToken.None));
+
+        // Assert
+        Assert.Contains("Invalid JWT access token format", error.Message, StringComparison.Ordinal);
+        Assert.Null(this._handler.RequestUri);
+    }
+
+    [Theory]
+    [InlineData("processContent", HttpStatusCode.OK, "ProcessContent")]
+    [InlineData("protectionScopes/compute", HttpStatusCode.OK, "ProtectionScopes")]
+    [InlineData("contentActivities", HttpStatusCode.Created, "ContentActivities")]
+    public async Task SuccessfulEndpointResponse_WithJsonNull_IsRejectedAsync(string endpoint, HttpStatusCode status, string responseType)
+    {
+        // Arrange
+        this._handler.StatusCodeToReturn = status;
+        this._handler.ResponseToReturn = "null";
+        const string User = "test-user-id";
+        const string Tenant = "test-tenant-id";
+
+        // Act
+        var error = await Assert.ThrowsAsync<PurviewRequestException>(() => endpoint switch
+        {
+            "processContent" => this._client.ProcessContentAsync(CreateValidProcessContentRequest(), CancellationToken.None),
+            "protectionScopes/compute" => this._client.GetProtectionScopesAsync(new ProtectionScopesRequest(User, Tenant), CancellationToken.None),
+            _ => this._client.SendContentActivitiesAsync(new ContentActivitiesRequest(User, Tenant, CreateValidContentToProcess(), Guid.NewGuid()), CancellationToken.None),
+        });
+
+        // Assert
+        Assert.Contains($"Failed to deserialize {responseType} response", error.Message, StringComparison.Ordinal);
+        Assert.Null(error.InnerException);
+        Assert.EndsWith(endpoint, this._handler.RequestUri!.AbsolutePath, StringComparison.Ordinal);
     }
 
     #region ProcessContentAsync Tests
@@ -484,6 +553,33 @@ public sealed class PurviewClientTests : IDisposable
     }
 
     #endregion
+
+    [Fact]
+    public void SerializeContentActivitiesRequest_EmitsFileMetadataAndOmitsRequestRoutingFields()
+    {
+        // Arrange
+        var content = CreateValidContentToProcess();
+        content.ContentEntries =
+        [
+            new ProcessFileMetadata(new PurviewTextContent("Test content"), "document-id", true, "notes.txt", "content-correlation")
+            {
+                OwnerId = "file-owner",
+            },
+        ];
+        var request = new ContentActivitiesRequest("test-user", "test-tenant", content, scopeIdentifier: "test-scope");
+
+        // Act
+        var json = JsonSerializer.SerializeToElement(request, PurviewSerializationUtils.SerializationSettings.GetTypeInfo(typeof(ContentActivitiesRequest)));
+
+        // Assert
+        Assert.False(json.TryGetProperty("tenantId", out _));
+        Assert.False(json.TryGetProperty("correlationId", out _));
+        Assert.Equal("test-scope", json.GetProperty("scopeIdentifier").GetString());
+        var entry = Assert.Single(json.GetProperty("contentMetadata").GetProperty("contentEntries").EnumerateArray());
+        Assert.Equal("microsoft.graph.processFileMetadata", entry.GetProperty("@odata.type").GetString());
+        Assert.Equal("file-owner", entry.GetProperty("ownerId").GetString());
+        Assert.True(entry.GetProperty("isTruncated").GetBoolean());
+    }
 
     #region Helper Methods
 

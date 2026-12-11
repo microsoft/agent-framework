@@ -15,12 +15,17 @@ This restriction concerns public consumer skills, not repository task skills und
 
 See `./.github/skills/build-and-test/SKILL.md` for detailed instructions on building, testing, and linting projects.
 
+Before submitting a pull request that changes .NET implementation code, use the
+[.NET change coverage skill](../.github/skills/dotnet-change-coverage/SKILL.md) to verify that changed-line
+coverage meets or exceeds global .NET line coverage.
+
 ## Project Structure
 
 See `./.github/skills/project-structure/SKILL.md` for an overview of the project structure.
 
 ## Pull Requests
 
+Use a Conventional Commits PR title such as `fix(dotnet:workflows-declarative): handle empty input`; see `../CONTRIBUTING.md#pull-request-titles`.
 See `./.github/skills/pull-requests/SKILL.md` for guidance on writing PR descriptions and handling/resolving PR review comments.
 
 ### Core types

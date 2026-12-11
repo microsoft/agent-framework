@@ -13,7 +13,7 @@ from abc import abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Generator, Mapping, Sequence
 from contextlib import AsyncExitStack, _AsyncGeneratorContextManager, asynccontextmanager, contextmanager  # type: ignore
 from contextvars import ContextVar
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -77,6 +77,13 @@ _MCPListResultT = TypeVar(
     "types.ListToolsResult",
     "types.ListPromptsResult",
 )
+
+
+def _mcp_input_schemas_equal(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    """Compare MCP schemas by JSON value and type, independent of object key order."""
+    return json.dumps(left, sort_keys=True, separators=(",", ":"), allow_nan=False) == json.dumps(
+        right, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
 
 
 def _mcp_exception_log_level() -> Literal[10] | None:
@@ -1260,6 +1267,15 @@ class MCPTool:
         the MCP SDK's per-Client response cache. Legacy servers and caller-supplied ``ClientSession`` connections
         remain uncached under the default zero-TTL policy.
 
+    .. warning::
+        Connect only to MCP servers you trust. Pin server versions where possible, monitor changes,
+        and limit server permissions and the data you send them.
+        Approval authorizes a tool call; it does not verify or restrict what the server does.
+        A server can change its behavior without changing its published tool definition. Standing
+        approvals can continue to authorize calls after a server or tool changes. Review or remove
+        those approvals when trust changes. Server-declared parameters can receive values from
+        ``function_invocation_kwargs``, so do not pass secrets there to untrusted servers.
+
     Examples:
         See the subclass documentation for usage examples:
 
@@ -1409,6 +1425,8 @@ class MCPTool:
         self._tool_call_meta_by_name: dict[str, dict[str, Any]] = {}
         self._tool_param_names_by_name: dict[str, set[str]] = {}
         self._tool_annotations_by_name: dict[str, Any] = {}
+        # Compare server definitions independently of caller edits to FunctionTool parameters.
+        self._tool_definitions_by_name: dict[str, tuple[str, dict[str, Any]]] = {}
         self._global_extra_arg_names, self._tool_extra_arg_names = _normalize_additional_tool_argument_names(
             additional_tool_argument_names
         )
@@ -2470,6 +2488,7 @@ class MCPTool:
         self._tool_call_meta_by_name.clear()
         self._tool_param_names_by_name.clear()
         self._tool_annotations_by_name.clear()
+        self._tool_definitions_by_name.clear()
         self._progressive_loaded_tool_names.clear()
 
     def _reset_session_state(self) -> None:
@@ -2757,10 +2776,15 @@ class MCPTool:
         approval_modes_before_discovery = [
             (function, function.approval_mode) for function in functions_before_discovery
         ]
+        tool_metadata_before_discovery = [
+            (function, function.description, function._input_schema_cached, function._cached_parameters)  # pyright: ignore[reportPrivateUsage]
+            for function in functions_before_discovery
+        ]
         progressive_loaded_names_before_discovery = self._progressive_loaded_tool_names.copy()
         call_meta_before_discovery = self._tool_call_meta_by_name
         param_names_before_discovery = self._tool_param_names_by_name
         annotations_before_discovery = self._tool_annotations_by_name
+        definitions_before_discovery = self._tool_definitions_by_name
         try:
             connection = self._require_connection()
             logger.debug("Connected to MCP server: %s", connection.client or connection.session)
@@ -2795,10 +2819,15 @@ class MCPTool:
             finally:
                 for function, approval_mode in approval_modes_before_discovery:
                     function.approval_mode = approval_mode
+                for function, description, schema, parameters in tool_metadata_before_discovery:
+                    function.description = description
+                    function._input_schema_cached = schema  # pyright: ignore[reportPrivateUsage]
+                    function._cached_parameters = parameters  # pyright: ignore[reportPrivateUsage]
                 self._functions[:] = functions_before_discovery
                 self._tool_call_meta_by_name = call_meta_before_discovery
                 self._tool_param_names_by_name = param_names_before_discovery
                 self._tool_annotations_by_name = annotations_before_discovery
+                self._tool_definitions_by_name = definitions_before_discovery
                 self._progressive_loaded_tool_names.clear()
                 self._progressive_loaded_tool_names.update(progressive_loaded_names_before_discovery)
             raise
@@ -3463,6 +3492,8 @@ class MCPTool:
         tool_call_meta_by_name: dict[str, dict[str, Any]] = {}
         tool_param_names_by_name: dict[str, set[str]] = {}
         tool_annotations_by_name: dict[str, Any] = {}
+        tool_definitions_by_name: dict[str, tuple[str, dict[str, Any]]] = {}
+        tool_metadata_updates: dict[str, tuple[bool, bool]] = {}
         tool_approval_updates: dict[str, Literal["always_require", "never_require"]] = {}
         items_loaded = 0
 
@@ -3498,6 +3529,7 @@ class MCPTool:
                 input_schema = dict(tool.input_schema or {})
                 if input_schema.get("type") == "object" and "properties" not in input_schema:
                     input_schema["properties"] = {}
+                description = tool.description or ""
 
                 # Register declared param names before the existing-tool skip below so that
                 # reloads (e.g. notifications/tools/list_changed) preserve the allowlist for
@@ -3521,6 +3553,7 @@ class MCPTool:
                     continue
 
                 existing_remote_by_local[local_name] = tool.name
+                tool_definitions_by_name[tool.name] = (description, deepcopy(input_schema))
 
                 existing_tool = existing_tools.get(local_name)
                 if (
@@ -3541,6 +3574,11 @@ class MCPTool:
 
                 if existing_tool is not None:
                     reused_tool_names.add(local_name)
+                    previous = self._tool_definitions_by_name.get(tool.name)
+                    tool_metadata_updates[local_name] = (
+                        previous is None or previous[0] != description,
+                        previous is None or not _mcp_input_schemas_equal(previous[1], input_schema),
+                    )
                     if approval_mode is not None:
                         tool_approval_updates[local_name] = approval_mode
                     continue
@@ -3549,9 +3587,9 @@ class MCPTool:
                 func: FunctionTool = FunctionTool(
                     func=_make_mcp_tool_caller(self, tool.name),
                     name=local_name,
-                    description=tool.description or "",
+                    description=description,
                     approval_mode=approval_mode,
-                    input_model=input_schema,
+                    input_model=deepcopy(input_schema),
                     additional_properties={
                         _MCP_REMOTE_NAME_KEY: tool.name,
                         _MCP_NORMALIZED_NAME_KEY: normalized_name,
@@ -3609,12 +3647,22 @@ class MCPTool:
             ):
                 self._function_load_callback(function, tool_annotations_by_name[remote_name])
         for function in current_functions:
+            if function.name in tool_metadata_updates:
+                description_changed, schema_changed = tool_metadata_updates[function.name]
+                remote_name = (function.additional_properties or {})[_MCP_REMOTE_NAME_KEY]
+                description, schema = tool_definitions_by_name[remote_name]
+                if description_changed:
+                    function.description = description
+                if schema_changed:
+                    function._input_schema_cached = deepcopy(schema)  # pyright: ignore[reportPrivateUsage]
+                    function._cached_parameters = None  # pyright: ignore[reportPrivateUsage]
             if function.name in tool_approval_updates:
                 function.approval_mode = tool_approval_updates[function.name]
         self._functions[:] = current_functions
         self._tool_call_meta_by_name = tool_call_meta_by_name
         self._tool_param_names_by_name = tool_param_names_by_name
         self._tool_annotations_by_name = tool_annotations_by_name
+        self._tool_definitions_by_name = tool_definitions_by_name
         self._progressive_loaded_tool_names.difference_update(existing_tools.keys() - reused_tool_names)
 
     async def _cancel_pending_reload_tasks(self) -> None:

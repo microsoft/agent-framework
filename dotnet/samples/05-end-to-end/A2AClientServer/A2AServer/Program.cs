@@ -49,7 +49,7 @@ AIAgent policyAgent = new AIProjectClient(new Uri(endpoint), new DefaultAzureCre
 // Create the agent card published at the well-known discovery endpoint.
 AgentCard policyAgentCard = PolicyAgentCard.Create(agentUrl);
 
-// IMPORTANT: In production, register an AgentIsolationKeyProvider to isolate sessions by authenticated caller.
+// IMPORTANT: In production, register an IsolationKeyProvider to isolate sessions by authenticated caller.
 // Without this, contextId alone is the lookup key - any caller who knows it can access another caller's data.
 // Example using claims-based identity:
 // builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = ClaimTypes.NameIdentifier });

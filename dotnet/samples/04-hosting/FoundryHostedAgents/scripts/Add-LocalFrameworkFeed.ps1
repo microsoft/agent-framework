@@ -156,6 +156,13 @@ $projectXml = [System.IO.File]::ReadAllText($projectFile.FullName)
 $projectXml = $projectXml -replace '<PackageReference Include="Microsoft\.Agents\.AI\.Foundry\.Hosting" ', '<PackageReference Include="Microsoft.Agents.AI.Foundry.Hosting.Responses" '
 $projectXml = $projectXml -replace '(?<open><AgentFrameworkVersion>)[^<]*(?<close></AgentFrameworkVersion>)', "`${open}$version`${close}"
 $projectXml = $projectXml -replace '(?<open><PackageReference Include="Microsoft\.Agents\.AI[^"]*" Version=")[^"]*(?<close>" />)', "`${open}$version`${close}"
+# Samples that guard unreleased API changes behind USE_LOCAL_AGENT_FRAMEWORK_SOURCE (for example
+# AddFoundryToolboxService vs AddFoundryToolboxes) need that symbol defined in the uploaded copy
+# without setting UseLocalAgentFramework=true (which would re-enable repository ProjectReferences).
+if ($projectXml -notmatch '<DefineConstants>\$\(DefineConstants\);USE_LOCAL_AGENT_FRAMEWORK_SOURCE</DefineConstants>') {
+    $newline = if ($projectXml.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $projectXml = $projectXml -replace '(?<indent>[ \t]*)(?<tag><AgentFrameworkVersion>[^<]*</AgentFrameworkVersion>)', "`${indent}`${tag}$newline`${indent}<DefineConstants>`$(DefineConstants);USE_LOCAL_AGENT_FRAMEWORK_SOURCE</DefineConstants>"
+}
 [System.IO.File]::WriteAllText($projectFile.FullName, $projectXml, [System.Text.UTF8Encoding]::new($true))
 
 Write-Host ''
