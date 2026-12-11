@@ -68,11 +68,15 @@ class WorkflowMCPTool(Generic[WorkflowT]):
         input_adapter = self._input_adapter(workflow)
         input_schema = input_adapter.json_schema()
         if input_schema.get("type") != "object":
+            # Keep $defs at the root, where the schema's "#/$defs/..." references point. A schema with
+            # its own $id is a separate resource whose references resolve inside it, so leave it alone.
+            defs = input_schema.pop("$defs", None) if input_schema.get("$id") in (None, "", "#") else None
             input_schema = {
                 "type": "object",
                 "properties": {self.argument_name: input_schema},
                 "required": [self.argument_name],
                 "additionalProperties": False,
+                **({"$defs": defs} if defs is not None else {}),
             }
 
         return types.Tool(
