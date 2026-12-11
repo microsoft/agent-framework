@@ -23,7 +23,7 @@ and validation commands from `python/packages/lab`.
 
 Lab code must use APIs available in published Agent Framework distributions. If a Lab change needs an unreleased
 Core, OpenAI adapter, or other provider change, merge and release that dependency first. After the release is
-available, raise the corresponding Lab dependency floor when needed, refresh this directory's lockfile, and then
+available, raise the corresponding Lab dependency floor when needed, refresh the affected environment lockfiles, and then
 implement the Lab change.
 
 For example, a Lab feature that depends on a new `agent-framework-openai` API must wait for an
@@ -39,9 +39,18 @@ pip install agent-framework-lab
 ## Development
 
 ```bash
-uv sync --all-extras --all-groups
-uv run poe test
-uv run poe pyright
+uv sync --project environments/default --locked
+uv run --project environments/default --locked pytest common/tests
+uv run --project environments/default --locked poe syntax-check
+
+# Select gaia, lightning, or tau2 for feature work.
+uv sync --project environments/gaia --locked
+uv run --project environments/gaia --locked pytest gaia/tests
+uv run --project environments/gaia --locked pyright common/agent_framework_lab_common gaia/agent_framework_lab_gaia
 ```
 
-Lab maintains its own `uv.lock`. Do not update the root `python/uv.lock` for Lab-only dependency changes.
+Each project under `environments/` maintains its own `uv.lock`, with Lab as an editable path dependency rather than a
+workspace member. Published extras remain defined in the Lab publishing project. Do not generate a shared lock there
+or update the root `python/uv.lock` for Lab-only changes. Lightning's environment also covers the math extra.
+Resolver security constraints and overrides must be set on the consuming environment roots; uv does not inherit them
+from the Lab path dependency. CI validates each feature in isolation, not every combination of extras.

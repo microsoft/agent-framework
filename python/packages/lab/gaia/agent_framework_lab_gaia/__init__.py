@@ -2,10 +2,20 @@
 
 """GAIA benchmark module for Agent Framework."""
 
+from __future__ import annotations
+
 import importlib.metadata
 
 from ._types import Evaluation, Evaluator, Prediction, Task, TaskResult, TaskRunner
-from .gaia import GAIA, GAIATelemetryConfig, gaia_scorer, viewer_main
+
+try:
+    from .gaia import GAIA, GAIATelemetryConfig, gaia_scorer, viewer_main
+except ModuleNotFoundError as exc:
+    if exc.name != "tqdm":
+        raise
+    raise ImportError(
+        "GAIA requires the optional dependency 'tqdm'. Install it with: uv pip install 'agent-framework-lab[gaia]'"
+    ) from exc
 
 try:
     __version__ = importlib.metadata.version(__name__)

@@ -148,5 +148,5 @@ Durable Task and Azure Functions integrations are maintained in the [Durable Age
 - [purview](packages/purview/AGENTS.md) - Data governance
 
 ### Experimental
-- [lab](packages/lab/AGENTS.md) - Experimental features; standalone uv project with its own lockfile
+- [lab](packages/lab/AGENTS.md) - Experimental features; independent uv environments and locks for each feature
 - [monty](packages/monty/AGENTS.md) - Monty-backed CodeAct integrations (alpha)

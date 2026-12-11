@@ -93,13 +93,16 @@ uv run poe setup -p 3.13
 
 You can then run different commands through Poe the Poet, use `uv run poe` to discover which ones.
 
-The root setup excludes the experimental Lab package. Lab has a separate environment and lockfile:
+The root setup excludes the experimental Lab package. Lab has independent environments and lockfiles:
 
 ```bash
 cd packages/lab
-uv sync --all-extras --all-groups
-uv run poe test
+uv sync --project environments/default --locked
+uv run --project environments/default --locked pytest common/tests
 ```
+
+For feature work, select `environments/gaia`, `environments/lightning`, or `environments/tau2` and run that feature's tests.
+See [Lab development](packages/lab/README.md#running-tests-locally).
 
 ## Dependencies and lockfiles
 
@@ -120,7 +123,7 @@ So:
 
 ### Package index and version holdoff
 
-The root workspace and standalone Lab project configure a seven-day `exclude-newer` cutoff on the public PyPI index.
+The root workspace and standalone Lab environments configure a seven-day `exclude-newer` cutoff on the public PyPI index.
 This setting uses uv's `index-exclude-newer` preview feature. It applies only when resolving packages from PyPI. If a
 command overrides the default index with the Microsoft package proxy, this PyPI cutoff does not apply; the proxy
 applies its own availability delay. The cutoff affects dependency resolution only. It does not change packages
@@ -316,8 +319,8 @@ The test framework and Poe remain in the root `dev` group across Python
 versions. Script-only libraries live in `tool-runtime`, while other
 single-version tools are pinned under `tooling/` or their own `tool-*` group
 and added only to commands that need them. Package-specific test fixtures use
-`test` groups. The standalone Lab project keeps its own development and
-feature groups, including `tau2`, under `packages/lab/pyproject.toml`.
+`test` groups. Lab keeps published extras under `packages/lab/pyproject.toml`, with independently locked development
+projects under `packages/lab/environments/`.
 For intentional dependency upgrades, run `uv lock --upgrade-package <dependency-name>` and then run `uv run poe install`.
 See [Dependencies and lockfiles](#dependencies-and-lockfiles) before you raise a lower bound or pin a new release.
 
@@ -326,7 +329,8 @@ dependencies in development groups and `tooling/`, refresh
 `uv.lock`, and rerun validation and typing.
 The pin updater uses the configured uv indexes and validates proposed pins before changing the workspace files.
 Universal resolution checks lockability, not installation on every Python version and platform.
-This root task does not update Lab; use `uv lock --upgrade` from `packages/lab` or its dedicated Dependabot updates.
+This root task does not update Lab; use `uv lock --project environments/<feature> --upgrade` from `packages/lab`
+or its dedicated Dependabot updates.
 
 #### `venv`
 Create a virtual environment with specified Python version or switch python version:
