@@ -40,7 +40,9 @@ agent declares such a tool without an implementation; the caller runs it and ret
 
 The default input policy rejects `function_call_output` with HTTP 400 `invalid_value`. This host opts
 in narrowly: `request.get_input_messages(allowed_roles={"user", "tool"}, allowed_content_types={"text", "function_result"})`.
-Other input, such as a `system` message, fails the response with `invalid_prompt`.
+Other input, such as a `system` message, fails the response with `invalid_prompt`. Without `parse_input`,
+the host fails the turn with `server_error` as soon as the model calls a declaration-only tool, because
+the caller could not send the result back.
 
 The host does not check that a tool result answers a call it handed to the caller. A caller could also
 supply the result of a call that the host runs itself and that an earlier turn left open. This sample is
@@ -60,9 +62,10 @@ cd samples/04-hosting/foundry-hosted-agents/responses/caller_run_tools
 uv run --no-sync python main.py
 ```
 
-In a second terminal, run the caller:
+In a second terminal, run the caller from the same directory:
 
 ```bash
+cd agent-framework/python/samples/04-hosting/foundry-hosted-agents/responses/caller_run_tools
 uv run --no-sync python client.py
 ```
 
