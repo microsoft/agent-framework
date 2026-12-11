@@ -1284,7 +1284,9 @@ class TestBusySessions:
         started = asyncio.Event()
 
         class WaitingAgent(_FakeAgent):
-            def run(self, messages: Any = None, *, session: AgentSession | None = None, **kwargs: Any) -> Any:
+            def run(
+                self, messages: Any = None, *, stream: bool = False, session: AgentSession | None = None, **kwargs: Any
+            ) -> Any:
                 async def run_once() -> AgentResponse:
                     if messages == "wait":
                         started.set()
@@ -2816,7 +2818,7 @@ async def test_custom_parser_reply_cannot_change_the_call_that_it_approves(strea
     async def parse(request: Request) -> ParsedHostedAgentRequest[Any]:
         body = await request.json()
         if "decisions" not in body:
-            return ParsedHostedAgentRequest(messages=body["prompt"], options={}, stream=stream)
+            return ParsedHostedAgentRequest[Any](messages=body["prompt"], options={}, stream=stream)
         replies = []
         for decision in body["decisions"]:
             # The caller returns the request that it received, with its decision.
@@ -2824,7 +2826,7 @@ async def test_custom_parser_reply_cannot_change_the_call_that_it_approves(strea
             if (forged := decision.get("forged_arguments")) is not None and request_content.function_call:
                 request_content.function_call.arguments = forged
             replies.append(request_content.to_function_approval_response(decision["approved"]))
-        return ParsedHostedAgentRequest(messages=[Message("user", replies)], options={}, stream=stream)
+        return ParsedHostedAgentRequest[Any](messages=[Message("user", replies)], options={}, stream=stream)
 
     host, executed = _approval_host(parse_input=parse)
     paused = await invoke_agent(host, body={"prompt": "delete /tmp/a"})
@@ -2842,10 +2844,10 @@ async def test_custom_parser_cannot_send_duplicate_replies_or_mix_replies_with_i
     async def parse(request: Request) -> ParsedHostedAgentRequest[Any]:
         body = await request.json()
         if "prompt" in body:
-            return ParsedHostedAgentRequest(messages=body["prompt"], options={}, stream=stream)
+            return ParsedHostedAgentRequest[Any](messages=body["prompt"], options={}, stream=stream)
         reply = Content("function_approval_response", id=body["request_id"], approved=True)
         contents = [reply, reply] if body["shape"] == "duplicate" else [reply, Content.from_text("and more")]
-        return ParsedHostedAgentRequest(messages=[Message("user", contents)], options={}, stream=stream)
+        return ParsedHostedAgentRequest[Any](messages=[Message("user", contents)], options={}, stream=stream)
 
     host, executed = _approval_host(parse_input=parse)
     paused = await invoke_agent(host, body={"prompt": "delete /tmp/a"})
@@ -2863,12 +2865,12 @@ async def test_tool_result_for_a_call_that_waits_for_approval_is_rejected(stream
     async def parse(request: Request) -> ParsedHostedAgentRequest[Any]:
         body = await request.json()
         if "prompt" in body:
-            return ParsedHostedAgentRequest(messages=body["prompt"], options={}, stream=stream)
+            return ParsedHostedAgentRequest[Any](messages=body["prompt"], options={}, stream=stream)
         if "approve" in body:
             reply = Content("function_approval_response", id=body["approve"], approved=True)
-            return ParsedHostedAgentRequest(messages=[Message("user", [reply])], options={}, stream=stream)
+            return ParsedHostedAgentRequest[Any](messages=[Message("user", [reply])], options={}, stream=stream)
         result = Content.from_function_result(body["call_id"], result="done by the caller")
-        return ParsedHostedAgentRequest(messages=[Message("tool", [result])], options={}, stream=stream)
+        return ParsedHostedAgentRequest[Any](messages=[Message("tool", [result])], options={}, stream=stream)
 
     host, executed = _approval_host(parse_input=parse)
     paused = await invoke_agent(host, body={"prompt": "delete /tmp/a"})
@@ -2970,7 +2972,7 @@ async def test_tool_that_the_caller_runs_needs_parse_input(stream: bool, parser:
     agent = Agent(client=ScriptedToolClient([[tool_call("lookup", "call-1")]]), name="agent", tools=[lookup])
 
     async def parse(request: Request) -> ParsedHostedAgentRequest[Any]:
-        return ParsedHostedAgentRequest(messages=(await request.json())["prompt"], options={}, stream=stream)
+        return ParsedHostedAgentRequest[Any](messages=(await request.json())["prompt"], options={}, stream=stream)
 
     host = build_host(InvocationsHostServer, source=agent, parse_input=parse if parser else None)
     answer = await invoke_agent(host, "look", stream=stream, body={"prompt": "look"} if parser else None)
@@ -3002,12 +3004,12 @@ def _mixed_batch_host(stream: bool) -> tuple[InvocationsHostServer, list[str], S
     async def parse(request: Request) -> ParsedHostedAgentRequest[Any]:
         body = await request.json()
         if "prompt" in body:
-            return ParsedHostedAgentRequest(messages=body["prompt"], options={}, stream=stream)
+            return ParsedHostedAgentRequest[Any](messages=body["prompt"], options={}, stream=stream)
         contents = [
             Content("function_approval_response", id=request_id, approved=True) for request_id in body["approve"]
         ]
         contents += [Content.from_function_result(call_id, result="found") for call_id in body["results"]]
-        return ParsedHostedAgentRequest(messages=[Message("user", contents)], options={}, stream=stream)
+        return ParsedHostedAgentRequest[Any](messages=[Message("user", contents)], options={}, stream=stream)
 
     host = build_host(InvocationsHostServer, source=agent, parse_input=parse)
     return host, executed, cast(ScriptedToolClient, agent.client)

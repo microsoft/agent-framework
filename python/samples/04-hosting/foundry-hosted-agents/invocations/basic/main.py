@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Any
 
@@ -27,7 +28,10 @@ ALLOWED_OPTIONS = {"temperature", "max_tokens"}
 # 1. Map the application's JSON payload to typed MAF inputs and explicit run options.
 async def parse_input(request: Request) -> ParsedHostedAgentRequest[FoundryChatOptions]:
     """Map application-specific JSON to a validated agent turn."""
-    payload: Any = await request.json()
+    try:
+        payload: Any = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise InvalidHostedRequest("Request body must be valid JSON.") from exc
     if not isinstance(payload, dict) or not isinstance(payload.get("prompt"), str):
         raise InvalidHostedRequest("prompt must be a string.")
     raw_options = payload.get("options", {})

@@ -11,7 +11,7 @@ import pytest
 from agent_framework import ChatOptions, Content, Message
 from agent_framework.openai import OpenAIChatOptions
 from azure.ai.agentserver.responses import ResponseContext
-from azure.ai.agentserver.responses.models import CreateResponse
+from azure.ai.agentserver.responses.models import CreateResponse, Item
 
 from agent_framework_foundry_hosting import (
     DEFAULT_ALLOWED_URI_SCHEMES,
@@ -203,13 +203,16 @@ def test_input_messages_allow_default_uri_schemes(uri: str) -> None:
         cast(CreateResponse, {"input": "current"}),
         context,
         FoundryRequestScope("sandbox", "user", "call", True),
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_image", "image_url": uri}],
-            }
-        ],
+        input_items=cast(
+            list[Item],
+            [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_image", "image_url": uri}],
+                }
+            ],
+        ),
     )
 
     messages = request.get_input_messages()
@@ -231,13 +234,16 @@ def test_input_messages_reject_whitespace_and_control_characters(
         cast(CreateResponse, {"input": "current"}),
         response_request_context,
         FoundryRequestScope("sandbox", "user", "call", True),
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_image", "image_url": f"{prefix}cG{character}5n"}],
-            }
-        ],
+        input_items=cast(
+            list[Item],
+            [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_image", "image_url": f"{prefix}cG{character}5n"}],
+                }
+            ],
+        ),
     )
 
     with pytest.raises(InvalidHostedRequest, match="image_url"):
@@ -253,16 +259,19 @@ def test_inline_data_uris_are_not_passed_to_cached_url_parser(response_request_c
         cast(CreateResponse, {"input": "current"}),
         response_request_context,
         FoundryRequestScope("sandbox", "user", "call", True),
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [
-                    {"type": part_type, field: "data:application/pdf;base64,JVBERg=="},
-                    {"type": "input_image", "image_url": "https://example.com/image.png"},
-                ],
-            }
-        ],
+        input_items=cast(
+            list[Item],
+            [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": part_type, field: "data:application/pdf;base64,JVBERg=="},
+                        {"type": "input_image", "image_url": "https://example.com/image.png"},
+                    ],
+                }
+            ],
+        ),
     )
 
     with patch.object(_shared, "urlsplit", wraps=_shared.urlsplit) as urlsplit:
@@ -332,13 +341,16 @@ def test_input_messages_can_override_allowed_uri_schemes() -> None:
         cast(CreateResponse, {"input": "current"}),
         context,
         FoundryRequestScope("sandbox", "user", "call", True),
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_image", "image_url": "gs://bucket/image.png"}],
-            }
-        ],
+        input_items=cast(
+            list[Item],
+            [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_image", "image_url": "gs://bucket/image.png"}],
+                }
+            ],
+        ),
     )
 
     with pytest.raises(InvalidHostedRequest, match="image_url"):
@@ -382,16 +394,19 @@ def test_input_messages_warn_and_remove_disallowed_uri_parts(caplog: pytest.LogC
         cast(CreateResponse, {"input": "current"}),
         context,
         FoundryRequestScope("sandbox", "user", "call", True),
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": "keep"},
-                    {"type": "input_image", "image_url": "gs://bucket/image.png"},
-                ],
-            }
-        ],
+        input_items=cast(
+            list[Item],
+            [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "keep"},
+                        {"type": "input_image", "image_url": "gs://bucket/image.png"},
+                    ],
+                }
+            ],
+        ),
     )
 
     with caplog.at_level("WARNING"):
@@ -405,13 +420,16 @@ def test_input_messages_warn_and_remove_disallowed_uri_parts(caplog: pytest.LogC
         cast(CreateResponse, {"input": "current"}),
         context,
         FoundryRequestScope("sandbox", "user", "call", True),
-        input_items=[
-            {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_image", "image_url": "gs://bucket/image.png"}],
-            }
-        ],
+        input_items=cast(
+            list[Item],
+            [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_image", "image_url": "gs://bucket/image.png"}],
+                }
+            ],
+        ),
     )
     assert request.get_input_messages(on_disallowed="warn") == []
 
@@ -438,7 +456,8 @@ def test_file_data_requires_data_in_the_allowed_uri_schemes(
             request.get_input_messages(allowed_uri_schemes=allowed_uri_schemes)
     else:
         assert request.get_input_messages(allowed_uri_schemes=allowed_uri_schemes, on_disallowed="warn") == []
-    assert request.get_input_messages(allowed_uri_schemes={"data"})[0].contents[0].uri.startswith("data:")
+    uri = request.get_input_messages(allowed_uri_schemes={"data"})[0].contents[0].uri
+    assert uri is not None and uri.startswith("data:")
 
 
 def test_response_options_normalize_names_and_keep_unconsumed_settings(response_request_context: MagicMock) -> None:

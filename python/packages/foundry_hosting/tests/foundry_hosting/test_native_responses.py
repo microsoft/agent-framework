@@ -1210,7 +1210,7 @@ async def test_workflow_reply_uri_policy_rejects_coerced_attachments_before_clai
     [
         lambda content: SlotsAttachmentReply(attachments=(content,)),
         lambda content: ModelAttachmentReply(attachment=content),
-        lambda content: ModelAttachmentReply(extra=[content]),
+        lambda content: ModelAttachmentReply.model_validate({"extra": [content]}),
         lambda content: {"nested": frozenset({CyclicReply(content)})},
     ],
     ids=["slots-dataclass", "model-field", "model-extra", "set-and-cycle"],
@@ -2674,7 +2674,7 @@ async def test_workflow_recovery_calls_the_factory_again_and_not_the_parser(
 
 @pytest.mark.parametrize("limit", [None, 64])
 async def test_response_over_the_stored_output_limit_completes_and_the_workflow_continues(limit: int | None) -> None:
-    server = _server(**({} if limit is None else {"max_stored_output_bytes": limit}))
+    server = _server() if limit is None else _server(max_stored_output_bytes=limit)
 
     first = await _post(server, '{"text":"one"}')
 

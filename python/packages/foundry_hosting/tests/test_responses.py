@@ -85,6 +85,7 @@ from azure.ai.agentserver.responses.models import (
     OutputItem,
     ResponseIncompleteReason,
     ResponseObject,
+    ResponseStreamEvent,
 )
 from azure.ai.agentserver.responses.streaming._checkpoint import ResponseCheckpointEvent
 from mcp import MCPError
@@ -4091,7 +4092,7 @@ class TestAgentSessionPersistence:
 
         def parse(request: ResponsesRequest) -> ParsedHostedAgentRequest[Any]:
             parsed.append(request.is_recovery)
-            return ParsedHostedAgentRequest(
+            return ParsedHostedAgentRequest[Any](
                 messages=[Message("user", ["long job"])], options={"temperature": 0.3, "background": True}
             )
 
@@ -5352,7 +5353,13 @@ class TestAgentSessionPersistence:
             ]
 
         assert _failure_message(events) == "An internal server error occurred."
-        assert events[-1]["response"]["error"]["code"] == "server_error"
+        last_event = cast(ResponseStreamEvent, events[-1])
+        assert last_event["type"] == "response.failed"
+        response = last_event["response"]
+        assert response is not None
+        error = response["error"]
+        assert error is not None
+        assert error["code"] == "server_error"
 
     async def test_conversation_write_conflict_keeps_response_snapshot(self) -> None:
         store = _ConflictingConversationStore()
@@ -5380,7 +5387,13 @@ class TestAgentSessionPersistence:
         # The caller gets the host's text, not the custom store's message.
         assert _failure_message(events) == "Another request advanced this agent session; reload before writing."
         # The turn lost to another request; the caller can retry on the current state.
-        assert events[-1]["response"]["error"]["code"] == "conversation_locked"
+        last_event = cast(ResponseStreamEvent, events[-1])
+        assert last_event["type"] == "response.failed"
+        response = last_event["response"]
+        assert response is not None
+        error = response["error"]
+        assert error is not None
+        assert error["code"] == "conversation_locked"
         snapshot = await store.get("conflicting-response")
         conversation_head = await store.get("conversation-head")
         assert snapshot is not None and snapshot.state["turn"] == 1

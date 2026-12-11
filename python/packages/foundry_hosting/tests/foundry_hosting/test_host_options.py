@@ -6,10 +6,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from functools import partial
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -21,7 +21,8 @@ from azure.ai.agentserver.core import (
     reset_request_context,
     set_request_context,
 )
-from azure.ai.agentserver.responses import CreateResponse, ResponseContext, ResponsesServerOptions
+from azure.ai.agentserver.responses import ResponseContext, ResponsesServerOptions
+from azure.ai.agentserver.responses.models import CreateResponse, ResponseStreamEvent
 from starlette.responses import JSONResponse
 
 from agent_framework_foundry_hosting import (
@@ -399,7 +400,7 @@ async def test_every_host_rejects_a_second_request_for_a_busy_key_at_once(host_t
     gate = asyncio.Event()
     host, started, runs = gated_host(host_type, gate)
     # A Responses request is checked when it names a conversation. An Invocations request always has a session.
-    continuation = {"conversation": "conv_busy"} if is_responses_host(host_type) else {}
+    continuation: dict[str, Any] = {"conversation": "conv_busy"} if is_responses_host(host_type) else {}
     first = asyncio.create_task(post_turn(host, "first", session="busy", **continuation))
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
@@ -427,7 +428,7 @@ async def test_every_host_rejects_a_second_request_for_a_busy_key_at_once(host_t
 
 async def test_every_host_frees_the_key_after_a_failed_turn(host_type: type[Any]) -> None:
     host, _, runs = gated_host(host_type, asyncio.Event())
-    continuation = {"conversation": "conv_failed"} if is_responses_host(host_type) else {}
+    continuation: dict[str, Any] = {"conversation": "conv_failed"} if is_responses_host(host_type) else {}
 
     failed = await post_turn(host, FAILING_TEXT, session="failed", **continuation)
 
@@ -445,7 +446,7 @@ async def test_every_host_frees_the_key_after_a_failed_turn(host_type: type[Any]
 async def test_every_host_frees_the_key_when_a_streaming_caller_disconnects(host_type: type[Any], moment: str) -> None:
     gate = asyncio.Event()
     host, started, _ = gated_host(host_type, gate)
-    continuation = {"conversation": "conv_gone"} if is_responses_host(host_type) else {}
+    continuation: dict[str, Any] = {"conversation": "conv_gone"} if is_responses_host(host_type) else {}
     disconnect = started
     if moment == "before the turn runs":
         disconnect = asyncio.Event()
@@ -663,6 +664,7 @@ async def test_responses_agent_background_turn_owns_reservation_until_turn_finis
 
 async def test_recovered_workflow_response_is_not_rejected_for_a_busy_conversation() -> None:
     gate = asyncio.Event()
+    host: ResponsesWorkflowHostServer
     host, _, _ = gated_host(ResponsesWorkflowHostServer, gate)
     slot = host._running_turns.start(("user", "conv_recovered"))  # pyright: ignore[reportPrivateUsage]
     assert slot is not None
@@ -670,18 +672,26 @@ async def test_recovered_workflow_response_is_not_rejected_for_a_busy_conversati
     context.is_recovery = True
     token = set_request_context(FoundryAgentRequestContext(session_id="session", user_id="user", call_id="call"))
     try:
+        handle_response = cast(Callable[..., AsyncIterator[Any]], host._handle_response)
         events = [
             event
-            async for event in host._handle_response(  # pyright: ignore[reportPrivateUsage]
-                CreateResponse(input="first", store=True, background=True), context, asyncio.Event()
+            async for event in handle_response(
+                cast(CreateResponse, {"input": "first", "store": True, "background": True}),
+                context,
+                asyncio.Event(),
             )
         ]
     finally:
         reset_request_context(token)
 
     # A recovered response is the turn that was running. It reaches the workflow's own recovery checks.
-    assert events[-1]["type"] == "response.failed"
-    assert events[-1]["response"]["error"]["code"] != "conversation_locked"
+    last_event = cast(ResponseStreamEvent, events[-1])
+    assert last_event["type"] == "response.failed"
+    response = last_event["response"]
+    assert response is not None
+    error = response["error"]
+    assert error is not None
+    assert error["code"] != "conversation_locked"
     # The slot of the turn that holds the key is not released by the recovered turn.
     assert host._running_turns.is_busy(("user", "conv_recovered"))  # pyright: ignore[reportPrivateUsage]
 

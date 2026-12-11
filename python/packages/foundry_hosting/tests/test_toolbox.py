@@ -220,8 +220,10 @@ class _ToolboxLoopbackServer:
 async def _attach_loopback_transport(toolbox: FoundryToolbox, server: _ToolboxLoopbackServer) -> None:
     client = toolbox._httpx_client
     assert client is not None
-    toolbox._create_http_client = lambda: httpx.AsyncClient(
-        auth=client.auth, transport=httpx.MockTransport(server.handle), timeout=30
+    object.__setattr__(
+        toolbox,
+        "_create_http_client",
+        lambda: httpx.AsyncClient(auth=client.auth, transport=httpx.MockTransport(server.handle), timeout=30),
     )
     toolbox._httpx_client = toolbox._create_http_client()
     await client.aclose()

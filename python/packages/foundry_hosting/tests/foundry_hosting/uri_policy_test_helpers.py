@@ -55,14 +55,14 @@ class ModelAttachmentReply(BaseModel):
 @dataclass(eq=False)
 class CyclicReply:
     attachment: Content
-    parent: "CyclicReply | None" = None
+    parent: CyclicReply | None = None
 
     def __post_init__(self) -> None:
         self.parent = self
 
 
 def parse_input_allowing_gs(request: ResponsesRequest) -> ParsedHostedAgentRequest[Any]:
-    return ParsedHostedAgentRequest(
+    return ParsedHostedAgentRequest[Any](
         messages=request.get_input_messages(allowed_uri_schemes={"gs"}),
         options={},
     )

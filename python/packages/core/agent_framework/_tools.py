@@ -3804,8 +3804,6 @@ def _store_already_approved_approval_requests(
 
 def _as_exemption_only_approval_response(request: Content) -> Content:
     response = request.to_function_approval_response(approved=True)
-    if response.additional_properties is None:
-        response.additional_properties = {}
     response.additional_properties["_approval_exemption_only"] = True
     return response
 
