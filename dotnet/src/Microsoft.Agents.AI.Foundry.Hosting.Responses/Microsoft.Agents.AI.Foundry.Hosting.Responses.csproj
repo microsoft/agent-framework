@@ -19,7 +19,6 @@
       injects them and grants this assembly access to its internals, so a second copy would conflict (CS0436).
     -->
     <NoWarn>$(NoWarn);OPENAI001;MEAI001;MAAI001</NoWarn>
-    <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
   </PropertyGroup>
 
   <Import Project="$(RepoRoot)/dotnet/nuget/nuget-package.props" />
@@ -37,6 +36,7 @@
   <ItemGroup>
     <PackageReference Include="Azure.AI.AgentServer.Responses" />
     <PackageReference Include="Microsoft.Extensions.AI.OpenAI" />
+    <PackageReference Include="System.ClientModel" />
   </ItemGroup>
 
   <ItemGroup>

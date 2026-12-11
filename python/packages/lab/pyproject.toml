@@ -32,7 +32,7 @@ gaia = [
   "opentelemetry-sdk>=1.39.0,<2",
   "tqdm>=4.60.0",
   "huggingface-hub>=0.20.0",
-  "orjson>=3.10.7,<4",
+  "orjson>=3.10.7,<4,!=3.12.0,!=3.13.0",
   "pyarrow>=18.0.0",  # For reading parquet files
 ]
 
@@ -58,7 +58,7 @@ math = [
 [dependency-groups]
 dev = [
     "agent-framework-openai>=1.14.2,<2",
-    "uv==0.13.10",
+    "uv==0.13.12",
     "ruff==0.17.6",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
@@ -69,7 +69,7 @@ dev = [
     "poethepoet==0.49.0",
     "rich>=13.7.1,<16.0.0",
     "tomli-w==1.2.0",
-    "prek==0.5.12",
+    "prek==0.6.0",
 ]
 # tau2 is an executable optional feature fetched from source because it is not available on PyPI.
 tau2 = [
@@ -88,6 +88,8 @@ override-dependencies = [
     "mcp>=2.2.0,<3",
     "uvicorn[standard]>=0.34.0",
     "python-multipart>=0.0.31",
+    # orjson 3.12.0 and 3.13.0 have a serializer buffer overflow; overrides litellm[proxy] and GAIA.
+    "orjson==3.11.9",
 ]
 environments = [
     "sys_platform == 'darwin'",
