@@ -264,6 +264,88 @@ def _read_jsonl(path: Path) -> Iterable[dict[str, Any]]:
                 yield record
 
 
+_SHARDED_PARQUET_RE = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.parquet")
+
+
+def _shard_is_readable(path: Path) -> bool:
+    """Whether the shard's parquet footer can actually be opened.
+
+    A truncated or corrupt file can still carry a complete looking name, and the
+    loader would skip the failing read and quietly run the benchmark over the
+    rest of the family, so a shard that cannot be read makes its family
+    incomplete. Without pyarrow there is nothing to validate and nothing the
+    loader could read either, so the name alone has to speak for the file.
+    """
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        return True
+    try:
+        pq.ParquetFile(path)
+    except Exception:
+        return False
+    return True
+
+
+def _has_complete_parquet_snapshot(data_dir: Path) -> bool:
+    """Whether every sharded metadata parquet group holds all of its declared shards.
+
+    An interrupted copy can leave only part of a sharded family in the directory.
+    Treating any matching filename as ready would run the benchmark over a
+    silently truncated task set, so an incomplete family forces the normal
+    download path instead. Plain unsharded metadata parquet files count as
+    complete on their own.
+    """
+    sharded: dict[tuple[Path, str], list[tuple[Path, int, int]]] = {}
+    unsharded_seen = False
+    # The shard suffix decides the family, whatever the prefix before it is: the
+    # loader globs every metadata*.parquet file, so a family named
+    # metadata-2023-validation-00000-of-00002.parquet must be counted as sharded
+    # too, not slip through as an unsharded file.
+    for path in data_dir.rglob("metadata*.parquet"):
+        match = _SHARDED_PARQUET_RE.fullmatch(path.name)
+        if match is None:
+            unsharded_seen = True
+            continue
+        key = (path.parent, match.group(1))
+        sharded.setdefault(key, []).append((path, int(match.group(2)), int(match.group(3))))
+    if not sharded:
+        return unsharded_seen
+    # The loader reads every matching parquet file, so a single incomplete sharded
+    # family disqualifies the directory even when unsharded files also exist.
+    # A family is complete only when every file declares the same total, the
+    # indexes are exactly zero through that total minus one, and every declared
+    # shard can actually be opened: counting files alone passes a family missing
+    # shard 0, a family with mixed totals, a family holding an index at or beyond
+    # the declared total, or a family whose corrupt shard the loader would skip.
+    for shards in sharded.values():
+        totals = {total for _, _, total in shards}
+        if len(totals) != 1:
+            return False
+        indexes = {index for _, index, _ in shards}
+        if indexes != set(range(totals.pop())):
+            return False
+        if not all(_shard_is_readable(path) for path, _, _ in shards):
+            return False
+    return True
+
+
+def _has_usable_local_data(data_dir: Path) -> bool:
+    """Whether the directory holds data that is safe to load without a download.
+
+    A JSONL-only layout is usable when ``metadata.jsonl`` is present, and a parquet
+    layout is usable when every sharded family is complete. A mixed layout must
+    not pass merely because JSONL exists: ``_load_gaia_local`` reads parquet files
+    first and only falls back to JSONL when no parquet file is present, so an
+    incomplete parquet family would silently truncate the task set even though a
+    complete ``metadata.jsonl`` sits beside it. When any metadata parquet file is
+    present, the parquet snapshot must therefore be complete.
+    """
+    if any(data_dir.rglob("metadata*.parquet")):
+        return _has_complete_parquet_snapshot(data_dir)
+    return any(data_dir.rglob("metadata.jsonl"))
+
+
 def _load_gaia_local(repo_dir: Path, wanted_levels: list[int] | None = None, max_n: int | None = None) -> list[Task]:
     """Load GAIA tasks from local repository directory."""
     tasks: list[Task] = []
@@ -405,7 +487,7 @@ class GAIA:
 
     def _ensure_data(self) -> Path:
         """Ensure GAIA data is available locally."""
-        if self.data_dir.exists() and any(self.data_dir.rglob("metadata.jsonl")):
+        if self.data_dir.exists() and _has_usable_local_data(self.data_dir):
             return self.data_dir
 
         # Download data if not available
