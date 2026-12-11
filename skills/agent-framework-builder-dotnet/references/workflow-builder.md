@@ -62,7 +62,7 @@ streaming, suspension/resume, participant sessions, approvals, and error propaga
 ## Learn more
 
 - [Workflow concepts](https://learn.microsoft.com/agent-framework/concepts/workflows/)
-- [First workflow sample](https://github.com/microsoft/agent-framework/tree/main/dotnet/samples/01-get-started/05_first_workflow)
+- [First workflow sample](https://github.com/microsoft/agent-framework/blob/main/dotnet/samples/01-get-started/05_first_workflow.cs)
 - [Workflow samples](https://github.com/microsoft/agent-framework/tree/main/dotnet/samples/03-workflows)
 - [Agent orchestration patterns](https://github.com/microsoft/agent-framework/tree/main/dotnet/samples/03-workflows/_StartHere/03_AgentWorkflowPatterns)
 - [Checkpoint samples](https://github.com/microsoft/agent-framework/tree/main/dotnet/samples/03-workflows/Checkpoint)

@@ -1,5 +1,8 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+#:project ../../src/Microsoft.Agents.AI.Foundry
+#:package Azure.Identity
+
 // This sample demonstrates how to use an AIProjectClient agent with function tools.
 // It shows both non-streaming and streaming agent interactions using weather tools.
 
