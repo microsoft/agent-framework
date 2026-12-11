@@ -17,6 +17,7 @@ from agent_framework import (
     CachingSkillsSource,
     DeduplicatingSkillsSource,
     MCPSkillsSource,
+    MCPSkillsSourceOptions,
     MCPStreamableHTTPTool,
     SkillsProvider,
     SkillsSource,
@@ -532,8 +533,8 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         Skills served as ``archive`` entries (a packaged ZIP) are downloaded and
         unpacked **in memory** and served like file-based skills; nothing is written to
         disk. The ``archive_*`` keyword arguments configure that behavior; see
-        :class:`~agent_framework.MCPSkillsSource` for their full semantics. Any left
-        as ``None`` fall back to the ``MCPSkillsSource`` defaults.
+        :class:`~agent_framework.MCPSkillsSourceOptions` for their full semantics. Any
+        left as ``None`` fall back to the ``MCPSkillsSourceOptions`` defaults.
 
         Keyword Args:
             source_id: Unique identifier for the provider instance.
@@ -580,6 +581,10 @@ class FoundryToolbox(MCPStreamableHTTPTool):
             A :class:`~agent_framework.SkillsProvider` that advertises and loads the
             toolbox's skills.
 
+        Raises:
+            ValueError: If an ``archive_*`` limit is invalid; see
+                :class:`~agent_framework.MCPSkillsSourceOptions`.
+
         Examples:
             .. code-block:: python
 
@@ -597,7 +602,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
                 await ResponsesHostServer(agent).run_async()
         """
         # Forward only explicitly-set archive options so unset ones fall back to the
-        # MCPSkillsSource defaults (avoids duplicating those defaults here).
+        # MCPSkillsSourceOptions defaults (avoids duplicating those defaults here).
         archive_options: dict[str, Any] = {}
         if archive_resource_extensions is not None:
             archive_options["archive_resource_extensions"] = archive_resource_extensions
@@ -613,7 +618,7 @@ class FoundryToolbox(MCPStreamableHTTPTool):
         # SkillsProvider won't auto-cache a caller source, so compose a bounded
         # single-identity cache here. Replacing (rather than keying) the cache on
         # identity changes avoids retaining one bucket per high-cardinality call ID.
-        source: SkillsSource = _FoundryToolboxSkillsSource(self, archive_options=archive_options)
+        source: SkillsSource = _FoundryToolboxSkillsSource(self, options=MCPSkillsSourceOptions(**archive_options))
         if not disable_caching:
             source = DeduplicatingSkillsSource(
                 _FoundryToolboxCachingSkillsSource(
@@ -681,11 +686,10 @@ class _FoundryToolboxSkillsSource(SkillsSource):
     session instead of a closed one.
     """
 
-    def __init__(self, toolbox: FoundryToolbox, *, archive_options: dict[str, Any] | None = None) -> None:
+    def __init__(self, toolbox: FoundryToolbox, *, options: MCPSkillsSourceOptions | None = None) -> None:
         self._toolbox = toolbox
         self._resource_session = _FoundryToolboxResourceSession(toolbox)
-        # Explicitly-set MCPSkillsSource archive kwargs; empty means use its defaults.
-        self._archive_options: dict[str, Any] = archive_options or {}
+        self._options = options
 
     def _resource_session_provider(self) -> ClientSession:
         """Return a session-compatible adapter that scopes each resource read."""
@@ -697,5 +701,5 @@ class _FoundryToolboxSkillsSource(SkillsSource):
         # the underlying session.
         return await MCPSkillsSource(
             session_provider=self._resource_session_provider,
-            **self._archive_options,
+            options=self._options,
         ).get_skills(context)

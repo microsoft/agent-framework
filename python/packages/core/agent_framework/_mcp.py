@@ -70,6 +70,11 @@ if TYPE_CHECKING:
 
     from ._clients import SupportsChatGetResponse
     from ._middleware import FunctionInvocationContext
+    from ._skills import (
+        MCPSkillsSource,
+        MCPSkillsSourceOptions,
+        _SkillResultAdapterFactory,  # pyright: ignore[reportPrivateUsage]
+    )
 
 
 logger = logging.getLogger(__name__)
@@ -1521,6 +1526,65 @@ class MCPTool:
             )
         warnings.warn(_MCP_SESSION_DEPRECATION_MESSAGE, DeprecationWarning, stacklevel=2)
         self._connection = _SessionMCPConnection(value) if value is not None else None
+
+    @experimental(feature_id=ExperimentalFeature.MCP_SKILLS)
+    def skills_source(self, options: MCPSkillsSourceOptions | None = None) -> MCPSkillsSource:
+        """Create an MCP Skills source that reads through this tool's connection.
+
+        The source resolves the tool's current connection on every discovery, so
+        a new discovery after a reconnect uses the new connection. Skills it lists
+        carry this tool's ``name`` as their server identity and stay bound to the
+        Client they were listed on.
+
+        Discovery uses ``skills/list`` only when the Client registered the SDK
+        ``Skills()`` extension and the server advertises it. Framework-created
+        Clients register it when the tool is created with
+        ``extensions=[MCPSkillsExtension()]``; a caller-supplied ``mcp_client`` must
+        already include it. A deprecated caller-owned ``ClientSession`` uses only the
+        legacy ``skill://index.json`` index.
+
+        Args:
+            options: Discovery, resource, and archive limits for the source. Defaults
+                to ``MCPSkillsSourceOptions()``. The tool owns the connection and
+                server label.
+
+        Returns:
+            An :class:`MCPSkillsSource` for use with :class:`SkillsProvider`.
+
+        Raises:
+            RuntimeError: When the source is read while this tool is disconnected.
+
+        Examples:
+            .. code-block:: python
+
+                from agent_framework import MCPSkillsExtension, MCPStreamableHTTPTool, SkillsProvider
+
+                tool = MCPStreamableHTTPTool("docs", url="https://example.com/mcp", extensions=[MCPSkillsExtension()])
+                async with tool:
+                    skills_provider = SkillsProvider(tool.skills_source())
+        """
+        return self._create_skills_source(options, result_adapter_factory=None)
+
+    def _create_skills_source(
+        self,
+        options: MCPSkillsSourceOptions | None,
+        *,
+        result_adapter_factory: _SkillResultAdapterFactory | None,
+    ) -> MCPSkillsSource:
+        from ._skills import MCPSkillsSource
+
+        return MCPSkillsSource(
+            server_label=self.name,
+            options=options,
+            _result_adapter_factory=result_adapter_factory,
+            _connection_provider=self._current_skills_connection,
+        )
+
+    def _current_skills_connection(self) -> _MCPConnection:
+        connection = self._connection
+        if connection is None:
+            raise RuntimeError(f"MCP tool '{self.name}' must be connected before reading MCP Skills.")
+        return connection
 
     def _mcp_base_span_attributes(self) -> dict[str, Any]:
         """Return base MCP span attributes shared across all operations.

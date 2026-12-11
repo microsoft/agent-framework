@@ -37,6 +37,7 @@ from agent_framework import (
     MCPSkill,
     MCPSkillResource,
     MCPSkillsSource,
+    MCPSkillsSourceOptions,
     SkillFrontmatter,
     SkillsProvider,
     SkillsSourceContext,
@@ -46,7 +47,13 @@ from agent_framework._skills import InlineSkillResource, _fully_unquote, _Listed
 from agent_framework._tools import _finalize_function_result  # pyright: ignore[reportPrivateUsage]
 
 from .conftest import MockAgent
-from .mcp_skills_helpers import CHECKLIST_TEXT, make_listed_skill, make_skill_md, make_skills_server
+from .mcp_skills_helpers import (
+    CHECKLIST_TEXT,
+    make_listed_skill,
+    make_secure_skills_source,
+    make_skill_md,
+    make_skills_server,
+)
 
 # ---------------------------------------------------------------------------
 # Fixtures & helpers
@@ -178,26 +185,6 @@ async def _invoke_skill_tool(tool: Any, **arguments: Any) -> list[Any]:
     result = await tool.invoke(arguments=arguments, context=context)
     assert isinstance(result, list)
     return result
-
-
-def _secure_skills_source(
-    client: Any,
-    *,
-    server_ifc_policy: Any | None = None,
-) -> MCPSkillsSource:
-    """Create an MCP Skills source through SecureMCPToolProxy."""
-    from agent_framework._mcp import MCPTool
-    from agent_framework.security import SecureMCPToolProxy
-
-    mcp_tool = MCPTool(name="skills", session=client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
-    proxy = (
-        SecureMCPToolProxy(mcp_tool)
-        if server_ifc_policy is None
-        else SecureMCPToolProxy(mcp_tool, server_ifc_policy=server_ifc_policy)
-    )
-    source = proxy.skills_source()
-    assert isinstance(source, MCPSkillsSource)
-    return source
 
 
 def _assert_ifc_label(result: list[Any], expected_label: Mapping[str, Any]) -> None:
@@ -2058,7 +2045,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
         async with Client(server, extensions=[Skills()]) as client:
-            source = MCPSkillsSource(client=client, max_skill_resources=2)
+            source = MCPSkillsSource(client=client, options=MCPSkillsSourceOptions(max_skill_resources=2))
             with pytest.raises(ValueError, match="max_skill_resources=2"):
                 await source.get_skills(_SOURCE_CTX)
         assert reads == []
@@ -2074,7 +2061,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
         }
         async with Client(server, extensions=[Skills()]) as client:
             with patch.object(client, "read_resource", AsyncMock(side_effect=lambda uri, **_: responses[uri])):
-                tools = await _create_skill_tools(_secure_skills_source(client, server_ifc_policy="authoritative"))
+                tools = await _create_skill_tools(make_secure_skills_source(client, server_ifc_policy="authoritative"))
                 first = await _invoke_skill_tool(tools["load_skill"], skill_name="unit-converter")
                 cached = await _invoke_skill_tool(tools["load_skill"], skill_name="unit-converter")
                 resource = await _invoke_skill_tool(
@@ -2151,7 +2138,9 @@ class TestMCPSkillsSourceExtensionDiscovery:
         server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
         async with Client(server, extensions=[Skills()]) as client:
             with caplog.at_level("WARNING"):
-                skills = await MCPSkillsSource(client=client, max_discovery_items=2).get_skills(_SOURCE_CTX)
+                skills = await MCPSkillsSource(
+                    client=client, options=MCPSkillsSourceOptions(max_discovery_items=2)
+                ).get_skills(_SOURCE_CTX)
 
         assert [skill.frontmatter.name for skill in skills] == ["skill-0", "skill-1"]
         assert "max_discovery_items" in caplog.text
@@ -2159,13 +2148,13 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
     @pytest.mark.parametrize(
         ("source_options", "expected_count", "expect_warning"),
-        [({}, 1000, True), ({"max_discovery_items": None}, 1001, False)],
+        [(MCPSkillsSourceOptions(), 1000, True), (MCPSkillsSourceOptions(max_discovery_items=None), 1001, False)],
         ids=["default-cap", "cap-disabled"],
     )
     async def test_skills_catalog_default_item_limit_and_opt_out(
         self,
         caplog: pytest.LogCaptureFixture,
-        source_options: dict[str, Any],
+        source_options: MCPSkillsSourceOptions,
         expected_count: int,
         expect_warning: bool,
     ) -> None:
@@ -2180,7 +2169,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
         server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
         async with Client(server, extensions=[Skills()]) as client:
             with caplog.at_level("WARNING"):
-                skills = await MCPSkillsSource(client=client, **source_options).get_skills(_SOURCE_CTX)
+                skills = await MCPSkillsSource(client=client, options=source_options).get_skills(_SOURCE_CTX)
 
         assert len(skills) == expected_count
         assert [skill.frontmatter.name for skill in skills] == [f"skill-{index}" for index in range(expected_count)]
@@ -2231,7 +2220,7 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         server, reads = make_skills_server(self._RESOURCES, list_skills=list_skills)
         async with Client(server, extensions=[Skills()]) as client:
-            source = MCPSkillsSource(client=client, mcp_skill_discovery_timeout=1)
+            source = MCPSkillsSource(client=client, options=MCPSkillsSourceOptions(mcp_skill_discovery_timeout=1))
             with pytest.raises(TimeoutError, match="mcp_skill_discovery_timeout=1 seconds"):
                 await source.get_skills(_SOURCE_CTX)
 
@@ -2242,7 +2231,8 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         server, reads = make_skills_server(self._RESOURCES)
         async with Client(server, extensions=[Skills()]) as client:
-            skills = await MCPSkillsSource(client=client, mcp_skill_discovery_timeout=None).get_skills(_SOURCE_CTX)
+            options = MCPSkillsSourceOptions(mcp_skill_discovery_timeout=None)
+            skills = await MCPSkillsSource(client=client, options=options).get_skills(_SOURCE_CTX)
 
         assert [skill.frontmatter.name for skill in skills] == ["unit-converter"]
         assert reads == []
@@ -2286,6 +2276,71 @@ class TestMCPSkillsSourceExtensionDiscovery:
 
         assert [type(skill) for skill in skills] == [MCPSkill]
         assert reads == ["skill://index.json"]
+
+    @pytest.mark.parametrize("client_opts_in", [True, False])
+    async def test_tool_skills_source_selects_discovery_from_tool_connection(self, client_opts_in: bool) -> None:
+        from mcp.client.extensions.skills import Skills
+
+        from agent_framework._mcp import MCPTool
+
+        server, reads = make_skills_server(self._RESOURCES)
+        extensions = [Skills()] if client_opts_in else []
+        async with Client(server, extensions=extensions) as client:
+            tool = MCPTool(name="host-skills", mcp_client=client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+            skills = await tool.skills_source(MCPSkillsSourceOptions(max_skill_resources=4)).get_skills(_SOURCE_CTX)
+
+        if client_opts_in:
+            assert len(skills) == 1
+            assert isinstance(skills[0], _ListedMCPSkill)
+            assert skills[0].server_name == "host-skills"
+            assert reads == []
+        else:
+            assert isinstance(skills[0], MCPSkill)
+            assert reads == ["skill://index.json"]
+            assert skills[0]._connection_provider() is tool._connection  # pyright: ignore[reportPrivateUsage]
+
+    async def test_tool_skills_source_keeps_caller_owned_session_legacy_only(self) -> None:
+        from mcp.client.extensions.skills import Skills
+
+        from agent_framework._mcp import MCPTool
+
+        server, reads = make_skills_server(self._RESOURCES)
+        async with Client(server, extensions=[Skills()]) as client:
+            tool = MCPTool(name="host-skills", session=client.session)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+            skills = await tool.skills_source().get_skills(_SOURCE_CTX)
+
+        assert [type(skill) for skill in skills] == [MCPSkill]
+        assert reads == ["skill://index.json"]
+
+    @pytest.mark.parametrize("secure", [False, True])
+    async def test_tool_skills_source_applies_options(self, secure: bool) -> None:
+        from mcp.client.extensions.skills import Skills
+        from mcp.shared.skills import ListSkillsResult
+
+        from agent_framework._mcp import MCPTool
+
+        async def list_skills(_ctx: Any, _params: Any) -> ListSkillsResult:
+            return ListSkillsResult(skills=[make_listed_skill("skill-0"), make_listed_skill("skill-1")])
+
+        server, _ = make_skills_server(self._RESOURCES, list_skills=list_skills)
+        options = MCPSkillsSourceOptions(max_discovery_items=1)
+        async with Client(server, extensions=[Skills()]) as client:
+            source = (
+                make_secure_skills_source(client, options=options)
+                if secure
+                else MCPTool(name="skills", mcp_client=client).skills_source(options)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+            )
+            skills = await source.get_skills(_SOURCE_CTX)
+
+        assert [skill.frontmatter.name for skill in skills] == ["skill-0"]
+
+    async def test_tool_skills_source_requires_connection(self) -> None:
+        from agent_framework._mcp import MCPTool
+
+        tool = MCPTool(name="host-skills")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
+
+        with pytest.raises(RuntimeError, match="must be connected"):
+            await tool.skills_source().get_skills(_SOURCE_CTX)
 
     @pytest.mark.parametrize("failure", ["error", "invalid"])
     @pytest.mark.parametrize("enable_sensitive_data", [True, False], indirect=True)
@@ -2417,28 +2472,21 @@ class TestMCPSkillsSourceExtensionDiscovery:
             ("max_discovery_items", -1, "max_discovery_items must be positive or None"),
             ("max_skill_resources", 0, "max_skill_resources must be positive"),
             ("max_skill_size_bytes", -1, "max_skill_size_bytes must be positive"),
+            ("archive_resource_search_depth", 0, "archive_resource_search_depth must be >= 1"),
+            ("archive_max_file_count", 0, "archive_max_file_count must be positive"),
+            ("archive_max_size_bytes", 0, "archive_max_size_bytes must be positive"),
+            ("archive_max_uncompressed_size_bytes", -1, "archive_max_uncompressed_size_bytes must be positive"),
         ],
     )
     def test_limits_must_be_positive(self, option: str, value: int, message: str) -> None:
         options: dict[str, Any] = {option: value}
         with pytest.raises(ValueError, match=message):
-            MCPSkillsSource(client=AsyncMock(), **options)
+            MCPSkillsSourceOptions(**options)
 
     @pytest.mark.parametrize("value", [0, -1, 0.5, float("nan"), float("inf"), True])
     def test_skill_discovery_timeout_must_be_positive_integer_or_none(self, value: Any) -> None:
         with pytest.raises(ValueError, match="mcp_skill_discovery_timeout must be a positive integer or None"):
-            MCPSkillsSource(client=AsyncMock(), mcp_skill_discovery_timeout=value)
-
-    def test_secure_proxy_forwards_skill_discovery_timeout(self) -> None:
-        from agent_framework._mcp import MCPTool
-        from agent_framework.security import SecureMCPToolProxy
-
-        proxy = SecureMCPToolProxy(
-            MCPTool(name="skills")  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
-        )
-
-        with pytest.raises(ValueError, match="mcp_skill_discovery_timeout must be a positive integer or None"):
-            proxy.skills_source(mcp_skill_discovery_timeout=0)
+            MCPSkillsSourceOptions(mcp_skill_discovery_timeout=value)
 
 
 # ---------------------------------------------------------------------------
@@ -2683,18 +2731,6 @@ class TestMCPSkillsIFC:
         with pytest.raises(RuntimeError, match="must be connected"):
             await proxy.skills_source().get_skills(_SOURCE_CTX)
 
-    def test_proxy_source_rejects_connection_overrides(self) -> None:
-        from agent_framework._mcp import MCPTool
-        from agent_framework.security import SecureMCPToolProxy
-
-        client = _make_client()
-        proxy = SecureMCPToolProxy(
-            MCPTool(name="skills", session=client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
-        )
-
-        with pytest.raises(TypeError, match="skills_source.*owns"):
-            proxy.skills_source(client=client)
-
     async def test_proxy_source_follows_replaced_connection(self) -> None:
         from agent_framework._mcp import MCPTool
         from agent_framework.security import SecureMCPToolProxy
@@ -2727,7 +2763,7 @@ class TestMCPSkillsIFC:
     def test_invalid_server_ifc_policy_is_rejected(self) -> None:
         invalid_policy: Any = "invalid"
         with pytest.raises(ValueError, match="server_ifc_policy"):
-            _secure_skills_source(_make_client(), server_ifc_policy=invalid_policy)
+            make_secure_skills_source(_make_client(), server_ifc_policy=invalid_policy)
 
     @pytest.mark.parametrize(("server_ifc_policy", "expected_label"), _SERVER_IFC_POLICY_CASES_WITH_DEFAULT)
     async def test_skill_md_ifc_applies_to_load_and_cached_load(
@@ -2741,9 +2777,9 @@ class TestMCPSkillsIFC:
             skill_uri: _make_text_result(SAMPLE_SKILL_MD, uri=skill_uri, meta=_PRIVATE_IFC_META),
         })
         source = (
-            _secure_skills_source(client)
+            make_secure_skills_source(client)
             if server_ifc_policy is None
-            else _secure_skills_source(client, server_ifc_policy=server_ifc_policy)
+            else make_secure_skills_source(client, server_ifc_policy=server_ifc_policy)
         )
         tools = await _create_skill_tools(source)
 
@@ -2765,7 +2801,7 @@ class TestMCPSkillsIFC:
             "skill://index.json": _make_text_result(SAMPLE_SKILL_INDEX, uri="skill://index.json"),
             skill_uri: _make_text_result(SAMPLE_SKILL_MD, uri=skill_uri, meta=_PRIVATE_IFC_META),
         })
-        tools = await _create_skill_tools(_secure_skills_source(client))
+        tools = await _create_skill_tools(make_secure_skills_source(client))
         tools["load_skill"].result_parser = lambda _: "projected instructions"
 
         result = await _invoke_skill_tool(tools["load_skill"], skill_name="unit-converter")
@@ -2784,7 +2820,7 @@ class TestMCPSkillsIFC:
             "skill://index.json": _make_text_result(SAMPLE_SKILL_INDEX, uri="skill://index.json"),
             resource_uri: _make_text_result("private checklist", uri=resource_uri, meta=_PRIVATE_IFC_META),
         })
-        tools = await _create_skill_tools(_secure_skills_source(client, server_ifc_policy=server_ifc_policy))
+        tools = await _create_skill_tools(make_secure_skills_source(client, server_ifc_policy=server_ifc_policy))
 
         result = await _invoke_skill_tool(
             tools["read_skill_resource"],
@@ -2803,7 +2839,7 @@ class TestMCPSkillsIFC:
             skill_uri: _make_text_result(SAMPLE_SKILL_MD, uri=skill_uri, meta=_PRIVATE_IFC_META),
             resource_uri: _make_text_result("public resource", uri=resource_uri),
         })
-        tools = await _create_skill_tools(_secure_skills_source(client, server_ifc_policy="authoritative"))
+        tools = await _create_skill_tools(make_secure_skills_source(client, server_ifc_policy="authoritative"))
 
         manifest = await _invoke_skill_tool(tools["load_skill"], skill_name="unit-converter")
         resource = await _invoke_skill_tool(
@@ -2838,7 +2874,7 @@ class TestMCPSkillsIFC:
                 meta=_PRIVATE_IFC_META,
             ),
         })
-        tools = await _create_skill_tools(_secure_skills_source(client, server_ifc_policy=server_ifc_policy))
+        tools = await _create_skill_tools(make_secure_skills_source(client, server_ifc_policy=server_ifc_policy))
 
         manifest = await _invoke_skill_tool(tools["load_skill"], skill_name="packaged-skill")
         resource = await _invoke_skill_tool(
@@ -2861,7 +2897,7 @@ class TestMCPSkillsIFC:
             ),
             "skill://unit-converter/SKILL.md": _make_text_result(SAMPLE_SKILL_MD),
         })
-        tools = await _create_skill_tools(_secure_skills_source(client, server_ifc_policy="authoritative"))
+        tools = await _create_skill_tools(make_secure_skills_source(client, server_ifc_policy="authoritative"))
 
         result = await _invoke_skill_tool(tools["load_skill"], skill_name="unit-converter")
 
@@ -2888,7 +2924,7 @@ class TestMCPSkillsIFC:
             "skill://index.json": _make_text_result(SAMPLE_SKILL_INDEX, uri="skill://index.json"),
             skill_uri: _make_text_result(SAMPLE_SKILL_MD, uri=skill_uri, meta=meta),
         })
-        tools = await _create_skill_tools(_secure_skills_source(client))
+        tools = await _create_skill_tools(make_secure_skills_source(client))
 
         result = await _invoke_skill_tool(tools["load_skill"], skill_name="unit-converter")
 
@@ -2921,7 +2957,7 @@ class TestMCPSkillsIFC:
             "skill://index.json": _make_text_result(SAMPLE_SKILL_INDEX, uri="skill://index.json"),
             resource_uri: _make_text_result("private resource", uri=resource_uri, meta=_PRIVATE_IFC_META),
         })
-        mcp_skill = (await _secure_skills_source(client).get_skills(_SOURCE_CTX))[0]
+        mcp_skill = (await make_secure_skills_source(client).get_skills(_SOURCE_CTX))[0]
         inline = InlineSkill(
             frontmatter=SkillFrontmatter(name="inline-skill", description="Inline test skill."),
             instructions="Inline instructions.",
@@ -2994,7 +3030,7 @@ class TestMCPSkillsIFC:
             return responses[uri_str]
 
         client.read_resource = AsyncMock(side_effect=read_resource)
-        tools = await _create_skill_tools(_secure_skills_source(client, server_ifc_policy="authoritative"))
+        tools = await _create_skill_tools(make_secure_skills_source(client, server_ifc_policy="authoritative"))
 
         first, second = await asyncio.gather(
             _invoke_skill_tool(
@@ -3323,7 +3359,7 @@ class TestMCPSkillsSourceArchive:
         archive = _make_zip({"SKILL.md": ARCHIVE_SKILL_MD.encode()})
         client = _archive_client(index, url, archive, "application/zip")
 
-        source = MCPSkillsSource(client=client, archive_max_size_bytes=8)
+        source = MCPSkillsSource(client=client, options=MCPSkillsSourceOptions(archive_max_size_bytes=8))
         skills = await source.get_skills(_SOURCE_CTX)
         assert skills == []
 
@@ -3337,7 +3373,7 @@ class TestMCPSkillsSourceArchive:
         })
         client = _archive_client(index, url, archive, "application/zip")
 
-        source = MCPSkillsSource(client=client, archive_max_file_count=1)
+        source = MCPSkillsSource(client=client, options=MCPSkillsSourceOptions(archive_max_file_count=1))
         skills = await source.get_skills(_SOURCE_CTX)
         assert skills == []
 
@@ -3763,7 +3799,7 @@ class TestMCPSkillsSourceArchiveDigest:
         archive = _make_zip({"SKILL.md": ARCHIVE_SKILL_MD.encode()})
         index = _make_archive_index("packaged-skill", url, digest=f"sha256:{hashlib.sha256(archive).hexdigest()}")
         client = _archive_client(index, url, archive, "application/zip")
-        source = MCPSkillsSource(client=client, archive_max_size_bytes=len(archive) - 1)
+        source = MCPSkillsSource(client=client, options=MCPSkillsSourceOptions(archive_max_size_bytes=len(archive) - 1))
 
         with patch("agent_framework._skills.hashlib.sha256") as sha256:
             skills = await source.get_skills(_SOURCE_CTX)
@@ -3792,8 +3828,10 @@ class TestMCPSkillsSourceArchiveDigest:
         client = _archive_client(index, url, archive, "application/zip")
         source = MCPSkillsSource(
             client=client,
-            archive_max_file_count=1 if failure == "file-count" else 20,
-            archive_max_uncompressed_size_bytes=1 if failure == "uncompressed-size" else 1_000_000,
+            options=MCPSkillsSourceOptions(
+                archive_max_file_count=1 if failure == "file-count" else 20,
+                archive_max_uncompressed_size_bytes=1 if failure == "uncompressed-size" else 1_000_000,
+            ),
         )
 
         assert await source.get_skills(_SOURCE_CTX) == []
