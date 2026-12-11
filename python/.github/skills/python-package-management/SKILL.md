@@ -28,8 +28,8 @@ python/
 - Entries in `agent-framework-core[all]` carry lower and upper bounds. Workspace integrations use the version
   released with the current Core cohort as their lower bound so pip does not backtrack across old cyclic
   `core[all] -> integration -> core` combinations.
-- `packages/lab` is intentionally excluded from the root uv workspace. Its independent consumer projects under
-  `environments/` have their own lockfiles, CI matrix, and dependency updates so experimental
+- `packages/lab` is intentionally excluded from the root uv workspace. It has its own
+  `pyproject.toml`, `uv.lock`, environment, CI matrix, and dependency updates so experimental
   dependencies cannot constrain released provider packages. Lab resolves released Core and provider
   distributions rather than local root-workspace packages.
 
@@ -74,9 +74,8 @@ uv run poe add-dependency-and-validate-bounds --package core --dependency "<depe
 
 # Work on the standalone Lab project
 cd packages/lab
-uv sync --project environments/default --locked
-uv run --project environments/default --locked pytest common/tests
-# Select environments/gaia, environments/lightning, or environments/tau2 for feature work.
+uv sync --all-extras --all-groups
+uv run poe test
 ```
 
 ### Dependency Bound Notes
@@ -96,7 +95,7 @@ uv run --project environments/default --locked pytest common/tests
   packages during local iteration; reserve the workspace-wide form for CI or an intentional full audit. The same
   project task can drive repo-wide upper-bound automation by using `--package "*"` and omitting `--dependency`.
 - Prefer targeted lock updates with `uv lock --upgrade-package <dependency-name>` to reduce `uv.lock` merge conflicts.
-- The root workspace and standalone Lab environments apply a seven-day `exclude-newer` cutoff to the public PyPI index.
+- The root workspace and standalone Lab project apply a seven-day `exclude-newer` cutoff to the public PyPI index.
   This uses uv's `index-exclude-newer` preview feature. A proxy selected with `UV_DEFAULT_INDEX` does not inherit the
   PyPI cutoff. Keep proxy registry and artifact URLs out of committed lockfiles.
 - Use `add-dependency-and-validate-bounds` for package-scoped dependency additions plus bound validation in one command.
@@ -116,9 +115,7 @@ uv run --project environments/default --locked pytest common/tests
   uv pre-commit revision. Automated dependency updates intentionally ignore
   the root uv pin.
 - Run Lab dependency and validation commands from `packages/lab`; root workspace tasks deliberately do not
-  discover or update the Lab project. Select `--project environments/<feature>` explicitly rather than generating a
-  shared publishing-project lock. Keep resolver constraints on the consuming environment roots; uv does not inherit
-  them from the Lab path dependency.
+  discover or update the Lab project.
 
 ## Meta-package Membership
 

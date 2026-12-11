@@ -42,7 +42,7 @@ jobs:
               - '.github/workflows/python-lab-tests.yml'
 
   python-lab-tests:
-    name: Python Lab Tests (${{ matrix.environment }}, ${{ matrix.python-version }}, ${{ matrix.os }})
+    name: Python Lab Tests
     needs: paths-filter
     if: >
       github.event_name == 'workflow_dispatch' ||
@@ -55,20 +55,6 @@ jobs:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
         # TODO(ekzhu): re-enable macos-latest when this is fixed: https://github.com/actions/runner-images/issues/11881
         os: [ubuntu-latest, windows-latest]
-        environment: [default, gaia, lightning, tau2]
-        include:
-          - environment: default
-            test-path: common/tests
-            source-path: common/tests
-          - environment: gaia
-            test-path: gaia/tests
-            source-path: gaia/agent_framework_lab_gaia
-          - environment: lightning
-            test-path: lightning/tests
-            source-path: lightning/agent_framework_lab_lightning
-          - environment: tau2
-            test-path: tau2/tests
-            source-path: tau2/agent_framework_lab_tau2
     env:
       UV_PYTHON: ${{ matrix.python-version }}
     permissions:
@@ -87,44 +73,27 @@ jobs:
           version-file: "python/packages/lab/pyproject.toml"
           python-version: ${{ matrix.python-version }}
           enable-cache: true
-          cache-suffix: ${{ runner.os }}-${{ matrix.python-version }}-${{ matrix.environment }}
-          cache-dependency-glob: "python/packages/lab/environments/${{ matrix.environment }}/uv.lock"
+          cache-suffix: ${{ runner.os }}-${{ matrix.python-version }}
+          cache-dependency-glob: "python/packages/lab/uv.lock"
 
       - name: Install the Lab project
-        run: uv sync --project environments/${{ matrix.environment }} --locked
-
-      - name: Verify feature imports
-        if: matrix.environment != 'default'
-        run: >-
-          uv run --project environments/${{ matrix.environment }} --locked python -c
-          "import importlib;
-          importlib.import_module('agent_framework_lab_${{ matrix.environment }}');
-          importlib.import_module('agent_framework.lab.${{ matrix.environment }}')"
+        run: uv sync --all-extras --all-groups --frozen --prerelease=if-necessary
 
       # Lab specific tests
       - name: Run lab tests
-        run: >-
-          uv run --project environments/${{ matrix.environment }} --locked pytest ${{ matrix.test-path }}
-          -m "not integration and not resource_intensive" --junitxml=test-results.xml
+        run: uv run poe test
 
       - name: Run resource-intensive lab tests
-        if: matrix.environment == 'lightning'
-        run: >-
-          uv run --project environments/lightning --locked pytest lightning/tests
-          -m "resource_intensive and not integration" --junitxml=test-results-resource-intensive.xml
+        run: uv run pytest -m "resource_intensive and not integration" --junitxml=test-results-resource-intensive.xml
 
       - name: Run lab lint
-        if: matrix.environment == 'default'
-        run: uv run --project environments/default --locked poe syntax-check
+        run: uv run poe syntax-check
 
       - name: Run lab format check
-        if: matrix.environment == 'default'
-        run: uv run --project environments/default --locked poe syntax-format --check
+        run: uv run poe syntax-format --check
 
       - name: Run lab type checking
-        run: >-
-          uv run --project environments/${{ matrix.environment }} --locked pyright
-          common/agent_framework_lab_common ${{ matrix.source-path }}
+        run: uv run poe pyright
 
       # Surface failing tests
       - name: Surface failing tests

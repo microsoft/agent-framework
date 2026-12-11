@@ -2,8 +2,6 @@
 
 """GAIA benchmark implementation for Agent Framework."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 import os
@@ -12,10 +10,11 @@ import re
 import string
 import tempfile
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from agent_framework._telemetry import mark_feature_used
 from agent_framework_lab_common._feature_usage import FeatureIndex
@@ -27,11 +26,30 @@ from ._types import Evaluation, Evaluator, Prediction, Task, TaskResult, TaskRun
 __all__ = ["GAIA", "GAIATelemetryConfig", "gaia_scorer"]
 
 
+class _OrjsonModule(Protocol):
+    def dumps(self, obj: object, /, default: Callable[[Any], object] | None = None) -> bytes: ...
+
+    def loads(self, obj: str | bytes | bytearray, /) -> object: ...
+
+
+@lru_cache(maxsize=1)
+def _get_orjson() -> _OrjsonModule | None:
+    try:
+        import orjson as runtime_orjson
+    except ImportError:
+        return None
+    return cast(_OrjsonModule, runtime_orjson)
+
+
 def _dump_json_line(value: object) -> str:
+    if (runtime_orjson := _get_orjson()) is not None:
+        return runtime_orjson.dumps(value, default=str).decode("utf-8")
     return json.dumps(value, default=str)
 
 
 def _load_json_value(value: str | bytes) -> object:
+    if (runtime_orjson := _get_orjson()) is not None:
+        return runtime_orjson.loads(value)
     return json.loads(value)
 
 
@@ -259,14 +277,7 @@ def _load_gaia_local(repo_dir: Path, wanted_levels: list[int] | None = None, max
     for p in parquet_files:
         try:
             import pyarrow.parquet as pq
-        except ModuleNotFoundError as exc:
-            if exc.name not in {"pyarrow", "pyarrow.parquet"}:
-                raise
-            raise ImportError(
-                "Reading GAIA Parquet datasets requires 'pyarrow'. Install it with: "
-                "uv pip install 'agent-framework-lab[gaia]'"
-            ) from exc
-        try:
+
             pq_any = cast(Any, pq)
             table: Any = pq_any.read_table(p)
             rows = cast(list[object], table.to_pylist())
@@ -304,6 +315,9 @@ def _load_gaia_local(repo_dir: Path, wanted_levels: list[int] | None = None, max
                 tasks.append(
                     Task(task_id=qid, question=q, answer=str(ans), level=lvl, file_name=fname, metadata=record)
                 )
+        except ImportError:
+            print("Warning: pyarrow not installed. Install with: pip install pyarrow")
+            continue
         except Exception as e:
             print(f"Warning: Could not load parquet file {p}: {e}")
             continue
@@ -403,15 +417,7 @@ class GAIA:
                 "with access to gaia-benchmark/GAIA."
             )
 
-        try:
-            import huggingface_hub
-        except ModuleNotFoundError as exc:
-            if exc.name != "huggingface_hub":
-                raise
-            raise ImportError(
-                "Downloading GAIA datasets requires 'huggingface-hub'. Install it with: "
-                "uv pip install 'agent-framework-lab[gaia]'"
-            ) from exc
+        import huggingface_hub
 
         hf_hub = cast(Any, huggingface_hub)
         local_dir = hf_hub.snapshot_download(

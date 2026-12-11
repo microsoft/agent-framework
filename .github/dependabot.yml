@@ -144,11 +144,7 @@ updates:
       default-days: 7
 
   - package-ecosystem: "uv"
-    directories:
-      - "python/packages/lab/environments/default/"
-      - "python/packages/lab/environments/gaia/"
-      - "python/packages/lab/environments/lightning/"
-      - "python/packages/lab/environments/tau2/"
+    directory: "python/packages/lab/"
     schedule:
       interval: "weekly"
       day: "thursday"

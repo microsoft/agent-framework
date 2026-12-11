@@ -9,16 +9,9 @@ import importlib.metadata
 from agent_framework._telemetry import mark_feature_used
 from agent_framework.observability import enable_instrumentation
 from agent_framework_lab_common._feature_usage import FeatureIndex
-
-try:
-    from agentlightning.tracer import AgentOpsTracer
-except ModuleNotFoundError as exc:
-    if exc.name != "agentlightning":
-        raise
-    raise ImportError(
-        "Lightning requires the optional dependency 'agentlightning'. Install it with: "
-        "uv pip install 'agent-framework-lab[lightning]'"
-    ) from exc
+from agentlightning.tracer import (
+    AgentOpsTracer,
+)
 
 try:
     __version__ = importlib.metadata.version(__name__)
