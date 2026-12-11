@@ -8,13 +8,15 @@
     <File Path="samples/AGENTS.md" />
     <File Path="samples/README.md" />
     <Project Path="eng/verify-samples/verify-samples.csproj" />
+    <Project Path="samples/_FileBasedSamples/FileBasedSamples.csproj" />
   </Folder>
   <Folder Name="/Samples/01-get-started/">
-    <Project Path="samples/01-get-started/01_hello_agent/01_hello_agent.csproj" />
-    <Project Path="samples/01-get-started/02_add_tools/02_add_tools.csproj" />
-    <Project Path="samples/01-get-started/03_multi_turn/03_multi_turn.csproj" />
-    <Project Path="samples/01-get-started/04_memory/04_memory.csproj" />
-    <Project Path="samples/01-get-started/05_first_workflow/05_first_workflow.csproj" />
+    <File Path="samples/01-get-started/01_hello_agent.cs" />
+    <File Path="samples/01-get-started/02_add_tools.cs" />
+    <File Path="samples/01-get-started/03_multi_turn.cs" />
+    <File Path="samples/01-get-started/04_memory.cs" />
+    <File Path="samples/01-get-started/05_first_workflow.cs" />
+    <File Path="samples/01-get-started/README.md" />
   </Folder>
   <Folder Name="/Samples/02-agents/">
     <File Path="samples/02-agents/README.md" />
@@ -125,6 +127,7 @@
     <Project Path="samples/02-agents/Harness/Harness_Step03_DataProcessing/Harness_Step03_DataProcessing.csproj" />
     <Project Path="samples/02-agents/Harness/Harness_Step04_CodeExecution/Harness_Step04_CodeExecution.csproj" />
     <Project Path="samples/02-agents/Harness/Harness_Step05_Loop/Harness_Step05_Loop.csproj" />
+    <Project Path="samples/02-agents/Harness/Harness_Step06_Freehand/Harness_Step06_Freehand.csproj" />
   </Folder>
   <Folder Name="/Samples/02-agents/AGUI/Step05_StateManagement/">
     <Project Path="samples/02-agents/AGUI/Step05_StateManagement/Client/Client.csproj" />
@@ -374,6 +377,9 @@
   </Folder>
   <Folder Name="/Samples/04-hosting/FoundryHostedAgents/responses/Hosted-ToolboxMcpSkills/">
     <Project Path="samples/04-hosting/FoundryHostedAgents/responses/Hosted-ToolboxMcpSkills/HostedToolboxMcpSkills.csproj" />
+  </Folder>
+  <Folder Name="/Samples/04-hosting/FoundryHostedAgents/responses/Hosted-WorkIQ/">
+    <Project Path="samples/04-hosting/FoundryHostedAgents/responses/Hosted-WorkIQ/HostedWorkIQ.csproj" />
   </Folder>
   <Folder Name="/Samples/04-hosting/FoundryHostedAgents/responses/Hosted-AzureSearchRag/">
     <Project Path="samples/04-hosting/FoundryHostedAgents/responses/Hosted-AzureSearchRag/HostedAzureSearchRag.csproj" />

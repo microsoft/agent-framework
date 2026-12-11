@@ -1,5 +1,8 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+#:project ../../src/Microsoft.Agents.AI.Foundry
+#:package Azure.Identity
+
 // This sample shows how to create and use a simple AI agent with AIProjectClient as the backend.
 
 using Azure.AI.Projects;

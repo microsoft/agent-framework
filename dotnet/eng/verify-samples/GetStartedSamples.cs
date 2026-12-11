@@ -12,7 +12,7 @@ internal static class GetStartedSamples
         new SampleDefinition
         {
             Name = "05_first_workflow",
-            ProjectPath = "samples/01-get-started/05_first_workflow",
+            ProjectPath = "samples/01-get-started/05_first_workflow.cs",
             RequiredEnvironmentVariables = [],
             IsDeterministic = true,
             MustContain =
@@ -25,7 +25,7 @@ internal static class GetStartedSamples
         new SampleDefinition
         {
             Name = "01_hello_agent",
-            ProjectPath = "samples/01-get-started/01_hello_agent",
+            ProjectPath = "samples/01-get-started/01_hello_agent.cs",
             RequiredEnvironmentVariables = ["FOUNDRY_PROJECT_ENDPOINT"],
             OptionalEnvironmentVariables = ["FOUNDRY_MODEL"],
             ExpectedOutputDescription =
@@ -39,7 +39,7 @@ internal static class GetStartedSamples
         new SampleDefinition
         {
             Name = "02_add_tools",
-            ProjectPath = "samples/01-get-started/02_add_tools",
+            ProjectPath = "samples/01-get-started/02_add_tools.cs",
             RequiredEnvironmentVariables = ["FOUNDRY_PROJECT_ENDPOINT"],
             OptionalEnvironmentVariables = ["FOUNDRY_MODEL"],
             MustContain = [],
@@ -55,7 +55,7 @@ internal static class GetStartedSamples
         new SampleDefinition
         {
             Name = "03_multi_turn",
-            ProjectPath = "samples/01-get-started/03_multi_turn",
+            ProjectPath = "samples/01-get-started/03_multi_turn.cs",
             RequiredEnvironmentVariables = ["FOUNDRY_PROJECT_ENDPOINT"],
             OptionalEnvironmentVariables = ["FOUNDRY_MODEL"],
             ExpectedOutputDescription =
@@ -70,7 +70,7 @@ internal static class GetStartedSamples
         new SampleDefinition
         {
             Name = "04_memory",
-            ProjectPath = "samples/01-get-started/04_memory",
+            ProjectPath = "samples/01-get-started/04_memory.cs",
             RequiredEnvironmentVariables = ["FOUNDRY_PROJECT_ENDPOINT"],
             OptionalEnvironmentVariables = ["FOUNDRY_MODEL"],
             MustContain =

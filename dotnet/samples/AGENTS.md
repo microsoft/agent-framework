@@ -7,12 +7,12 @@
 
 ```
 dotnet/samples/
-├── 01-get-started/                    # Progressive tutorial (steps 01–05)
-│   ├── 01_hello_agent/                # Create and run your first agent
-│   ├── 02_add_tools/                  # Add function tools
-│   ├── 03_multi_turn/                 # Multi-turn conversations with AgentSession
-│   ├── 04_memory/                     # Agent memory with AIContextProvider
-│   └── 05_first_workflow/             # Build a workflow with executors and edges
+├── 01-get-started/                    # Progressive tutorial (steps 01–05, .NET 11 file-based apps)
+│   ├── 01_hello_agent.cs              # Create and run your first agent
+│   ├── 02_add_tools.cs                # Add function tools
+│   ├── 03_multi_turn.cs               # Multi-turn conversations with AgentSession
+│   ├── 04_memory.cs                   # Agent memory with AIContextProvider
+│   └── 05_first_workflow.cs           # Build a workflow with executors and edges
 ├── 02-agents/                         # Deep-dive concept samples
 │   ├── Agents/                        # Core agent patterns (tools, structured output,
 │   │                                  #   conversations, middleware, plugins, MCP, etc.)
@@ -64,17 +64,21 @@ dotnet/samples/
 ## Design principles
 
 1. **Progressive complexity**: Sections 01→05 build from "hello world" to
-   production. Within 01-get-started, projects are numbered 01–05 and each step
+   production. Within 01-get-started, files are numbered 01–05 and each step
    adds exactly one concept.
 
-2. **One concept per project** in 01-get-started. Each step is a standalone
-   C# project with a single `Program.cs` file.
+2. **One concept per file** in 01-get-started. Each step is a .NET 11
+   file-based app (`.cs`) using `#:project` for repository source references
+   and versionless `#:package` for external dependencies managed by CPM.
+   `samples/_FileBasedSamples/FileBasedSamples.csproj` automatically discovers
+   and compiles file-based samples as part of `agent-framework-dotnet.slnx`.
 
 3. **Workflows preserved**: 03-workflows/ keeps the upstream folder names
    intact. Do not rename or restructure workflow samples.
 
-4. **Per-project structure**: Each sample is a separate .csproj. Shared build
-   configuration is inherited from `Directory.Build.props`.
+4. **Per-project structure (02–05)**: Samples outside `01-get-started/` use a
+   separate `.csproj`. Shared build configuration is inherited from
+   `Directory.Build.props`.
 
 ## Default provider
 
@@ -118,10 +122,17 @@ code here
 
 ## Building and running
 
-Most samples use project references to the framework source. To build and run:
+Most samples use project references to the framework source. To run a file-based sample in `01-get-started/`:
 
 ```bash
-cd dotnet/samples/01-get-started/01_hello_agent
+cd dotnet/samples/01-get-started
+dotnet 01_hello_agent.cs
+```
+
+To build and run a project-based sample:
+
+```bash
+cd dotnet/samples/02-agents/Agents/Agent_Step01_UsingFunctionToolsWithApprovals
 dotnet run
 ```
 
