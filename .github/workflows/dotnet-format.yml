@@ -68,7 +68,7 @@ jobs:
         if: github.event_name == 'pull_request' && steps.changed-files.outputs.added_modified == ''
         run: echo "No C# files changed"
 
-      # This step will loop over the changed files and find the nearest .csproj file for each one, then store the unique csproj files in a variable
+      # This step will loop over the changed files and find the nearest .csproj file for each one (or a file-based .cs app), then store the unique targets in a variable
       - name: Find csproj files
         id: find-csproj
         if: github.event_name != 'pull_request' || steps.changed-files.outputs.added_modified != '' || steps.changed-files.outcome == 'failure'
@@ -76,30 +76,45 @@ jobs:
           ADDED_MODIFIED: ${{ steps.changed-files.outputs.added_modified }}
         run: |
           csproj_files=()
-          exclude_files=("Experimental.Orchestration.Flow.csproj" "Experimental.Orchestration.Flow.UnitTests.csproj" "Experimental.Orchestration.Flow.IntegrationTests.csproj")
+          # FileBasedSamples.csproj has no C# source files (it only orchestrates ephemeral shims);
+          # file-based .cs samples themselves are discovered and formatted directly below.
+          exclude_files=("Experimental.Orchestration.Flow.csproj" "Experimental.Orchestration.Flow.UnitTests.csproj" "Experimental.Orchestration.Flow.IntegrationTests.csproj" "FileBasedSamples.csproj")
+          bom=$'\xef\xbb\xbf'
           set -f
           if [[ ${{ steps.changed-files.outcome }} == 'success' ]]; then
             for file in $ADDED_MODIFIED; do
               echo "$file was changed"
               dir="./$file"
+              found_csproj=false
               while [[ $dir != "." && $dir != "/" && $dir != $GITHUB_WORKSPACE ]]; do
                 if find "$dir" -maxdepth 1 -name "*.csproj" -print -quit | grep -q .; then
                   csproj_path="$(find "$dir" -maxdepth 1 -name "*.csproj" -print -quit)"
                   if [[ ! "${exclude_files[@]}" =~ "${csproj_path##*/}" ]]; then
                     csproj_files+=("$csproj_path")
                   fi
+                  found_csproj=true
                   break
                 fi
 
                 dir=$(echo ${dir%/*})
               done
+              if [[ "$found_csproj" == "false" && "$file" == dotnet/*.cs && -f "./$file" ]] && LC_ALL=C grep -Eq "^(${bom})?#:" "./$file"; then
+                csproj_files+=("./$file")
+              fi
             done
           else
-            # if the changed-files step failed, run dotnet on the whole slnx instead of specific projects
-            csproj_files=$(find ./ -type f -name "*.slnx" | tr '\n' ' ');
+            # if the changed-files step failed or was skipped, run dotnet format on the whole slnx and any file-based apps
+            while IFS= read -r slnx_file; do
+              csproj_files+=("$slnx_file")
+            done < <(find ./ -type f -name "*.slnx")
+            while IFS= read -r file_app; do
+              csproj_files+=("$file_app")
+            done < <(LC_ALL=C grep -Erl "^(${bom})?#:" ./dotnet/samples --include="*.cs" 2>/dev/null || true)
           fi
-          csproj_files=($(printf "%s\n" "${csproj_files[@]}" | sort -u))
-          echo "Found ${#csproj_files[@]} unique csproj/slnx files: ${csproj_files[*]}"
+          if [[ ${#csproj_files[@]} -gt 0 ]]; then
+            csproj_files=($(printf "%s\n" "${csproj_files[@]}" | sort -u))
+          fi
+          echo "Found ${#csproj_files[@]} unique csproj/slnx/file-based targets: ${csproj_files[*]}"
           echo "csproj_files=${csproj_files[*]}" >> $GITHUB_OUTPUT
           set +f
 
