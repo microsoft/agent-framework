@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -266,6 +268,16 @@ class TestReturnTypeCoercion:
         result = await explicit_pass(_make_item())  # type: ignore[misc]  # pyrefly: ignore[not-async]  # ty: ignore[invalid-await]
         assert result.passed is True
         assert result.reason == "all good"
+
+    @pytest.mark.asyncio
+    async def test_dict_with_passed_and_score_keeps_score(self):
+        @evaluator
+        def passed_with_score(response: str) -> dict:
+            return {"passed": True, "score": 0.3}
+
+        result = await passed_with_score(_make_item())  # type: ignore[misc]  # pyrefly: ignore[not-async]  # ty: ignore[invalid-await]
+        assert result.passed is True
+        assert result.score == 0.3
 
     @pytest.mark.asyncio
     async def test_dict_with_score_and_string_passed_raises(self):
@@ -828,6 +840,42 @@ class TestPerItemResults:
         assert results.items[1].input_text == "Q2"
         assert results.items[1].output_text == "R2"
 
+    @pytest.mark.asyncio
+    async def test_numeric_evaluator_scores_are_preserved(self):
+        @evaluator
+        def float_judge(response: str) -> float:
+            return 0.6
+
+        @evaluator
+        def dict_judge(response: str) -> dict:
+            return {"score": 0.3, "threshold": 0.2}
+
+        @evaluator
+        def bool_check(response: str) -> bool:
+            return True
+
+        results = await LocalEvaluator(float_judge, dict_judge, bool_check).evaluate([_make_item()])
+
+        scores = {s.name: s for s in results.items[0].scores}
+        assert scores["float_judge"].score == pytest.approx(0.6)
+        assert scores["float_judge"].passed is True
+        assert scores["dict_judge"].score == pytest.approx(0.3)
+        assert scores["dict_judge"].passed is True
+        # Boolean checks keep mapping to 1.0 / 0.0.
+        assert scores["bool_check"].score == 1.0
+
+    @pytest.mark.asyncio
+    async def test_numeric_evaluator_score_below_gate_raises(self):
+        @evaluator
+        def judge(response: str) -> float:
+            return 0.6
+
+        results = await LocalEvaluator(judge).evaluate([_make_item()])
+
+        results.assert_score_at_least(0.5)
+        with pytest.raises(EvalNotPassedError, match="judge=0.600"):
+            results.assert_score_at_least(0.8)
+
 
 # ---------------------------------------------------------------------------
 # num_repetitions validation
@@ -1333,6 +1381,21 @@ class TestAssertScoreAtLeast:
         )
         # Should match "sub_eval" in sub-results and pass without error
         parent.assert_score_at_least(0.8, evaluator="sub_eval")
+
+    def test_check_result_subclass_can_add_required_fields(self) -> None:
+        @dataclass
+        class LabelledCheckResult(CheckResult):
+            label: str
+
+        result = LabelledCheckResult(True, "ok", "check", "positive", score=0.7)
+        assert result.label == "positive"
+        assert result.score == 0.7
+
+    def test_nan_score_raises(self) -> None:
+        results = _score_results([EvalScoreResult(name="relevance", score=math.nan)])
+        with pytest.raises(EvalNotPassedError) as exc:
+            results.assert_score_at_least(0.5)
+        assert "relevance=nan" in str(exc.value)
 
 
 class TestAssertNoFailedItems:
