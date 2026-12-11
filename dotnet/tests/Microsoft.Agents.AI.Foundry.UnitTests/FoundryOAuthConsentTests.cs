@@ -516,6 +516,245 @@ public sealed class FoundryOAuthConsentTests
         Assert.IsType<OAuthConsentRequestResponseItem>(consent.RawRepresentation);
     }
 
+    [Fact]
+    public async Task RunStreamingAsync_TopLevelOAuthConsentRequestedEventWithNestedItem_SurfacesNormalizedConsentAndResponseIdAsync()
+    {
+        // Arrange: no response.created event precedes the top-level event, so response_id on the event
+        // must populate both the consent content and chunk metadata.
+        const string EventResponseId = "resp_top_level_nested";
+        string topLevelNestedEventJson = $$"""
+            {
+              "type": "response.oauth_consent_requested",
+              "sequence_number": 0,
+              "response_id": "{{EventResponseId}}",
+              "item": {
+                "id": "oauthcr_nested_1",
+                "type": "oauth_consent_request",
+                "consent_link": "{{ValidConsentUrl}}",
+                "server_label": "nested-mcp"
+              }
+            }
+            """;
+
+        string ssePayload = BuildSsePayload(
+            ("response.oauth_consent_requested", topLevelNestedEventJson),
+            ("response.incomplete", CreateResponseLifecycleEventJson("response.incomplete", 1, EventResponseId, "incomplete")));
+
+        using var httpHandler = CreateResponsesHandler(ssePayload, mediaType: "text/event-stream");
+        var agent = CreatePromptAgent(httpHandler);
+
+        // Act
+        List<AgentResponseUpdate> updates = [];
+        await foreach (AgentResponseUpdate update in agent.RunStreamingAsync("Run nested event."))
+        {
+            updates.Add(update);
+        }
+
+        // Assert
+        AgentResponseUpdate consentUpdate = Assert.Single(updates, u => u.Contents.OfType<FoundryOAuthConsentRequestContent>().Any());
+        Assert.Equal(ChatRole.Assistant, consentUpdate.Role);
+        Assert.Equal(EventResponseId, consentUpdate.ResponseId);
+
+        FoundryOAuthConsentRequestContent consent = Assert.Single(consentUpdate.Contents.OfType<FoundryOAuthConsentRequestContent>());
+        Assert.Equal("oauthcr_nested_1", consent.RequestId);
+        Assert.Equal(new Uri(ValidConsentUrl), consent.ConsentLink);
+        Assert.Equal("nested-mcp", consent.ServerLabel);
+        Assert.Equal(EventResponseId, consent.ResponseId);
+        Assert.IsType<OAuthConsentRequestResponseItem>(consent.RawRepresentation);
+    }
+
+    [Fact]
+    public async Task RunStreamingAsync_OutputItemAddedBeforeResponseId_BackfillsResponseIdFromTerminalEventAsync()
+    {
+        // Arrange: output_item.added arrives without a prior response.created, so ResponseId is only
+        // known once response.incomplete arrives and flushes the pending added consent.
+        const string TerminalResponseId = "resp_terminal_backfill";
+        string ssePayload = BuildSsePayload(
+            ("response.output_item.added", CreateOutputItemEventJson("response.output_item.added", 0, 0, "oauthcr_backfill", ValidConsentUrl, "calendar-mcp")),
+            ("response.incomplete", CreateResponseLifecycleEventJson("response.incomplete", 1, TerminalResponseId, "incomplete")));
+
+        using var httpHandler = CreateResponsesHandler(ssePayload, mediaType: "text/event-stream");
+        var agent = CreatePromptAgent(httpHandler);
+
+        // Act
+        List<AgentResponseUpdate> updates = [];
+        await foreach (AgentResponseUpdate update in agent.RunStreamingAsync("Backfill response id."))
+        {
+            updates.Add(update);
+        }
+
+        // Assert
+        AgentResponseUpdate consentUpdate = Assert.Single(updates, u => u.Contents.OfType<FoundryOAuthConsentRequestContent>().Any());
+        Assert.Equal(TerminalResponseId, consentUpdate.ResponseId);
+
+        FoundryOAuthConsentRequestContent consent = Assert.Single(consentUpdate.Contents.OfType<FoundryOAuthConsentRequestContent>());
+        Assert.Equal("oauthcr_backfill", consent.RequestId);
+        Assert.Equal(new Uri(ValidConsentUrl), consent.ConsentLink);
+        Assert.Equal("calendar-mcp", consent.ServerLabel);
+        Assert.Equal(TerminalResponseId, consent.ResponseId);
+    }
+
+    [Fact]
+    public void StreamAdapter_OutputItemDoneWithoutPlaceholderContent_FallsBackToDoneItem()
+    {
+        // Arrange: custom/mocked inner client surfaces StreamingResponseOutputItemDoneUpdate with empty Contents.
+        const string ResponseId = "resp_done_fallback";
+        string doneEventJson = CreateOutputItemEventJson(
+            "response.output_item.done",
+            sequenceNumber: 1,
+            outputIndex: 0,
+            itemId: "oauthcr_done_fallback",
+            consentLink: ValidConsentUrl,
+            serverLabel: "custom-mcp");
+
+        StreamingResponseUpdate? parsed = ModelReaderWriter.Read<StreamingResponseUpdate>(
+            BinaryData.FromString(doneEventJson),
+            ModelReaderWriterOptions.Json);
+        StreamingResponseOutputItemDoneUpdate doneUpdate = Assert.IsType<StreamingResponseOutputItemDoneUpdate>(parsed);
+
+        var adapter = new FoundryOAuthConsentStreamAdapter();
+        var chunk = new ChatResponseUpdate
+        {
+            ResponseId = ResponseId,
+            RawRepresentation = doneUpdate,
+        };
+
+        // Act
+        adapter.AdaptChunk(chunk);
+
+        // Assert
+        Assert.Equal(ChatRole.Assistant, chunk.Role);
+        FoundryOAuthConsentRequestContent consent = Assert.Single(chunk.Contents.OfType<FoundryOAuthConsentRequestContent>());
+        Assert.Equal("oauthcr_done_fallback", consent.RequestId);
+        Assert.Equal(new Uri(ValidConsentUrl), consent.ConsentLink);
+        Assert.Equal("custom-mcp", consent.ServerLabel);
+        Assert.Equal(ResponseId, consent.ResponseId);
+        Assert.IsType<OAuthConsentRequestResponseItem>(consent.RawRepresentation);
+    }
+
+    [Fact]
+    public void StreamAdapter_PlaceholderContentWithoutDoneUpdate_AdaptsAndDeduplicatesPendingAdded()
+    {
+        // Arrange: an output_item.added queues a pending item, then a synthetic chunk delivers a plain
+        // AIContent placeholder backed by the consent ResponseItem without StreamingResponseOutputItemDoneUpdate.
+        string addedEventJson = CreateOutputItemEventJson(
+            "response.output_item.added",
+            sequenceNumber: 1,
+            outputIndex: 0,
+            itemId: "oauthcr_synthetic",
+            consentLink: ValidConsentUrl,
+            serverLabel: "wrapped-mcp");
+
+        StreamingResponseUpdate? addedUpdate = ModelReaderWriter.Read<StreamingResponseUpdate>(
+            BinaryData.FromString(addedEventJson),
+            ModelReaderWriterOptions.Json);
+        Assert.IsType<StreamingResponseOutputItemAddedUpdate>(addedUpdate);
+
+        OAuthConsentRequestResponseItem typedItem = ModelReaderWriter.Read<OAuthConsentRequestResponseItem>(
+            BinaryData.FromString($$"""
+                {
+                  "id": "oauthcr_synthetic",
+                  "type": "oauth_consent_request",
+                  "consent_link": "{{ValidConsentUrl}}",
+                  "server_label": "wrapped-mcp",
+                  "response_id": "resp_synthetic"
+                }
+                """),
+            ModelReaderWriterOptions.Json,
+            AzureAIExtensionsOpenAIContext.Default)!;
+
+        var adapter = new FoundryOAuthConsentStreamAdapter();
+        adapter.AdaptChunk(new ChatResponseUpdate { RawRepresentation = addedUpdate });
+
+        var placeholderChunk = new ChatResponseUpdate(null, [new AIContent { RawRepresentation = typedItem }]);
+
+        // Act
+        adapter.AdaptChunk(placeholderChunk);
+        bool hasRemainingPending = adapter.TryTakeRemainingPending(out _);
+
+        // Assert
+        Assert.False(hasRemainingPending);
+        Assert.Equal(ChatRole.Assistant, placeholderChunk.Role);
+        Assert.Equal("resp_synthetic", placeholderChunk.ResponseId);
+        FoundryOAuthConsentRequestContent consent = Assert.Single(placeholderChunk.Contents.OfType<FoundryOAuthConsentRequestContent>());
+        Assert.Equal("oauthcr_synthetic", consent.RequestId);
+        Assert.Same(typedItem, consent.RawRepresentation);
+    }
+
+    [Fact]
+    public void Adapter_StreamEventAndTypedItemEdgeCases_HandledSafely()
+    {
+        // Arrange: unknown output_item.done with oauth_consent_request, non-consent output_item.done,
+        // and null ResponseItem.
+        string consentDoneJson = CreateOutputItemEventJson(
+            "response.output_item.done",
+            sequenceNumber: 1,
+            outputIndex: 0,
+            itemId: "oauthcr_evt_done",
+            consentLink: ValidConsentUrl,
+            serverLabel: "done-evt-mcp");
+
+        StreamingResponseUpdate consentDoneUpdate = ModelReaderWriter.Read<StreamingResponseUpdate>(
+            BinaryData.FromString(consentDoneJson),
+            ModelReaderWriterOptions.Json)!;
+
+        const string MessageDoneJson = """
+            {
+              "type": "response.output_item.done",
+              "sequence_number": 2,
+              "output_index": 0,
+              "item": {
+                "id": "msg_1",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": []
+              }
+            }
+            """;
+
+        StreamingResponseUpdate messageDoneUpdate = ModelReaderWriter.Read<StreamingResponseUpdate>(
+            BinaryData.FromString(MessageDoneJson),
+            ModelReaderWriterOptions.Json)!;
+
+        OAuthConsentRequestResponseItem invalidTypedItem = ModelReaderWriter.Read<OAuthConsentRequestResponseItem>(
+            BinaryData.FromString("""
+                {
+                  "id": "oauthcr_http_typed",
+                  "type": "oauth_consent_request",
+                  "consent_link": "http://insecure.example.com/auth",
+                  "server_label": "bad-mcp"
+                }
+                """),
+            ModelReaderWriterOptions.Json,
+            AzureAIExtensionsOpenAIContext.Default)!;
+
+        var invalidTypedResponse = new ChatResponse(new ChatMessage(ChatRole.Assistant, [new AIContent { RawRepresentation = invalidTypedItem }]));
+
+        // Act
+        bool nullIsConsent = FoundryOAuthConsentAdapter.IsOAuthConsentRequestItem(null);
+        bool createdFromConsentDone = FoundryOAuthConsentAdapter.TryCreateContentFromStreamEvent(
+            consentDoneUpdate,
+            "resp_evt_done",
+            out FoundryOAuthConsentRequestContent? consentFromDone);
+        bool createdFromMessageDone = FoundryOAuthConsentAdapter.TryCreateContentFromStreamEvent(
+            messageDoneUpdate,
+            "resp_evt_done",
+            out _);
+        FoundryOAuthConsentAdapter.AdaptResponse(invalidTypedResponse);
+
+        // Assert
+        Assert.False(nullIsConsent);
+        Assert.True(createdFromConsentDone);
+        Assert.NotNull(consentFromDone);
+        Assert.Equal("oauthcr_evt_done", consentFromDone!.RequestId);
+        Assert.Equal("done-evt-mcp", consentFromDone.ServerLabel);
+        Assert.Equal("resp_evt_done", consentFromDone.ResponseId);
+        Assert.IsType<OAuthConsentRequestResponseItem>(consentFromDone.RawRepresentation);
+        Assert.False(createdFromMessageDone);
+        Assert.Empty(invalidTypedResponse.Messages.SelectMany(m => m.Contents));
+    }
+
     #endregion
 
     #region Content type contract & serialization

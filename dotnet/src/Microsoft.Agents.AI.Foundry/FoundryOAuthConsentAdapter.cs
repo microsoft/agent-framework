@@ -528,6 +528,7 @@ internal sealed class FoundryOAuthConsentStreamAdapter
         {
             if (createdFromContent is not null)
             {
+                this.RemoveMatchingPending(outputIndex: null, createdFromContent.RequestId);
                 this.ApplyConsentChunkMetadata(chunk, createdFromContent);
             }
 
@@ -542,6 +543,7 @@ internal sealed class FoundryOAuthConsentStreamAdapter
                 effectiveResponseId,
                 out FoundryOAuthConsentRequestContent? createdFromEvent))
         {
+            this.RemoveMatchingPending(outputIndex: null, createdFromEvent.RequestId);
             chunk.Contents.Add(createdFromEvent);
             this.ApplyConsentChunkMetadata(chunk, createdFromEvent);
         }
@@ -586,7 +588,7 @@ internal sealed class FoundryOAuthConsentStreamAdapter
         }
     }
 
-    private void RemoveMatchingPending(int outputIndex, string? itemId)
+    private void RemoveMatchingPending(int? outputIndex, string? itemId)
     {
         if (this._pendingAdded is null)
         {
@@ -596,7 +598,7 @@ internal sealed class FoundryOAuthConsentStreamAdapter
         for (int i = this._pendingAdded.Count - 1; i >= 0; i--)
         {
             PendingAddedConsent pending = this._pendingAdded[i];
-            bool sameOutputIndex = pending.OutputIndex == outputIndex;
+            bool sameOutputIndex = outputIndex.HasValue && pending.OutputIndex == outputIndex.Value;
             bool sameRequestId = !string.IsNullOrWhiteSpace(itemId)
                 && string.Equals(pending.RequestId, itemId, StringComparison.Ordinal);
 
