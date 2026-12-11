@@ -47,14 +47,9 @@ storage providers, and protocol details.
 
 ### Foundry agent and native workflow hosts
 
-Choose an agent host for session-backed agent execution and a native workflow host for checkpoint-owned
-execution and pending replies. Do not mix their storage or history policies, or treat a workflow wrapper
-as an agent-host substitute.
-
-Use request-aware factories for identity-dependent resources. Build fresh workflows, executors, agents,
-clients, providers, and mutable tools for each workflow request; a new graph around shared executors
-does not isolate execution state. Keep graph and executor IDs stable for checkpoint restoration.
-Make cleanup ownership explicit and keep persistent state in the appropriate stores.
+Choose an agent host for session-backed agent execution or a native workflow host for checkpoint-owned
+execution and pending replies. For workflow resource lifetimes, stable checkpoint identities, and ownership,
+follow the [Stable hosting rules](#stable-hosting-rules) above.
 
 Use the maintained [Foundry Hosting package guide](https://github.com/microsoft/agent-framework/blob/main/python/packages/foundry_hosting/README.md)
 and [hosting samples](https://github.com/microsoft/agent-framework/tree/main/python/samples/04-hosting/foundry-hosted-agents)
