@@ -126,7 +126,7 @@ requires-dist = [
     { name = "numpy", marker = "extra == 'tau2'" },
     { name = "opentelemetry-api", marker = "extra == 'gaia'", specifier = ">=1.39.0" },
     { name = "opentelemetry-sdk", marker = "extra == 'gaia'", specifier = ">=1.39.0,<2" },
-    { name = "orjson", marker = "extra == 'gaia'", specifier = ">=3.10.7,<4" },
+    { name = "orjson", marker = "extra == 'gaia'", specifier = ">=3.10.7,!=3.12.0,!=3.13.0,<4" },
     { name = "pyarrow", marker = "extra == 'gaia'", specifier = ">=18.0.0" },
     { name = "pydantic", marker = "extra == 'gaia'", specifier = ">=2.0.0" },
     { name = "pydantic", marker = "extra == 'tau2'", specifier = ">=2.0.0" },

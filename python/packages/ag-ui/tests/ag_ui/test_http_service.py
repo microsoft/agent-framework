@@ -388,7 +388,8 @@ async def test_post_run_sends_required_run_input_defaults(state, tools):
         assert validated.thread_id == "thread-1" and validated.run_id == "run-1"
         assert validated.messages == []
         assert validated.state == expected_state
-        assert [tool.model_dump() for tool in validated.tools or []] == (expected_tools if expected_tools is not None else [])
+        assert validated.tools is not None
+        assert [tool.model_dump() for tool in validated.tools] == (expected_tools if expected_tools is not None else [])
         assert validated.context == [] and validated.forwarded_props is None
         return httpx.Response(
             200,
