@@ -1,5 +1,9 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 namespace Aspire.Hosting.AgentFramework.DevUI.UnitTests;
 
 /// <summary>
@@ -7,6 +11,13 @@ namespace Aspire.Hosting.AgentFramework.DevUI.UnitTests;
 /// </summary>
 public class AgentEntityInfoTests
 {
+    private static readonly JsonSerializerOptions s_atsJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PreferredObjectCreationHandling = JsonObjectCreationHandling.Replace,
+    };
+
     #region Constructor Tests
 
     /// <summary>
@@ -128,6 +139,67 @@ public class AgentEntityInfoTests
 
         // Assert
         Assert.Equal("custom_framework", info.Framework);
+    }
+
+    #endregion
+
+    #region ATS Export Tests
+
+    /// <summary>
+    /// Verifies that AgentEntityInfo is marked as an ATS DTO.
+    /// </summary>
+    [Fact]
+    public void AgentEntityInfo_HasAspireDtoAttribute()
+    {
+        // Arrange & Act
+        var dtoAttribute = typeof(AgentEntityInfo).GetCustomAttribute<AspireDtoAttribute>();
+
+        // Assert
+        Assert.NotNull(dtoAttribute);
+    }
+
+    /// <summary>
+    /// Verifies that AgentEntityInfo deserializes from camelCase JSON payloads (as sent by polyglot AppHosts)
+    /// while preserving default property values when optional fields are omitted.
+    /// </summary>
+    [Fact]
+    public void AgentEntityInfo_DeserializeCamelCaseJson_PopulatesDefaults()
+    {
+        // Arrange
+        const string Json = """{"id":"writer","description":"Writes short stories"}""";
+
+        // Act
+        var info = JsonSerializer.Deserialize<AgentEntityInfo>(Json, s_atsJsonOptions);
+
+        // Assert
+        Assert.NotNull(info);
+        Assert.Equal("writer", info.Id);
+        Assert.Equal("Writes short stories", info.Description);
+        Assert.Equal("writer", info.Name);
+        Assert.Equal("agent", info.Type);
+        Assert.Equal("agent_framework", info.Framework);
+    }
+
+    /// <summary>
+    /// Verifies that AgentEntityInfo deserializes from camelCase JSON payloads with explicit overrides
+    /// for all optional properties.
+    /// </summary>
+    [Fact]
+    public void AgentEntityInfo_DeserializeCamelCaseJson_AppliesExplicitOverrides()
+    {
+        // Arrange
+        const string Json = """{"id":"writer","description":"Writes stories","name":"Story Writer","type":"workflow","framework":"custom"}""";
+
+        // Act
+        var info = JsonSerializer.Deserialize<AgentEntityInfo>(Json, s_atsJsonOptions);
+
+        // Assert
+        Assert.NotNull(info);
+        Assert.Equal("writer", info.Id);
+        Assert.Equal("Writes stories", info.Description);
+        Assert.Equal("Story Writer", info.Name);
+        Assert.Equal("workflow", info.Type);
+        Assert.Equal("custom", info.Framework);
     }
 
     #endregion
