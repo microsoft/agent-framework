@@ -145,9 +145,12 @@ class GroupChatOrchestrator(BaseGroupChatOrchestrator):
         will continue indefinitely. It is recommended to always set one of these to ensure proper termination.
 
         Example:
+            Set ``OPENAI_API_KEY`` and ``OPENAI_MODEL`` before running this example.
+
         .. code-block:: python
 
             from agent_framework import Agent
+            from agent_framework.openai import OpenAIChatClient
             from agent_framework_orchestrations import GroupChatBuilder, GroupChatState
 
 
@@ -156,6 +159,8 @@ class GroupChatOrchestrator(BaseGroupChatOrchestrator):
                 names = list(state.participants)
                 return names[state.current_round % len(names)]
 
+
+            client = OpenAIChatClient()
 
             # GroupChatBuilder creates a GroupChatOrchestrator when given a selection_func.
             workflow = GroupChatBuilder(
@@ -897,6 +902,7 @@ class GroupChatBuilder:
             Self for fluent chaining
 
         Example:
+            Supply two agents, ``agent1`` and ``agent2``, and a speaker selector, ``my_selection_function``.
 
         .. code-block:: python
 
@@ -908,6 +914,7 @@ class GroupChatBuilder:
                 GroupChatBuilder(
                     participants=[agent1, agent2],
                     selection_func=my_selection_function,
+                    max_rounds=10,
                 )
                 .with_checkpointing(storage)
                 .build()
