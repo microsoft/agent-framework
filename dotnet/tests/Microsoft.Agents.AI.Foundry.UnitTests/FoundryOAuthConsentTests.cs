@@ -684,8 +684,8 @@ public sealed class FoundryOAuthConsentTests
     [Fact]
     public void Adapter_StreamEventAndTypedItemEdgeCases_HandledSafely()
     {
-        // Arrange: unknown output_item.done with oauth_consent_request, non-consent output_item.done,
-        // and null ResponseItem.
+        // Arrange: typed and unknown output_item.done updates (consent and non-consent),
+        // write-failing update, and null ResponseItem.
         string consentDoneJson = CreateOutputItemEventJson(
             "response.output_item.done",
             sequenceNumber: 1,
@@ -694,7 +694,7 @@ public sealed class FoundryOAuthConsentTests
             consentLink: ValidConsentUrl,
             serverLabel: "done-evt-mcp");
 
-        StreamingResponseUpdate consentDoneUpdate = ModelReaderWriter.Read<StreamingResponseUpdate>(
+        StreamingResponseUpdate typedConsentDoneUpdate = ModelReaderWriter.Read<StreamingResponseUpdate>(
             BinaryData.FromString(consentDoneJson),
             ModelReaderWriterOptions.Json)!;
 
@@ -713,9 +713,22 @@ public sealed class FoundryOAuthConsentTests
             }
             """;
 
-        StreamingResponseUpdate messageDoneUpdate = ModelReaderWriter.Read<StreamingResponseUpdate>(
+        StreamingResponseUpdate typedMessageDoneUpdate = ModelReaderWriter.Read<StreamingResponseUpdate>(
             BinaryData.FromString(MessageDoneJson),
             ModelReaderWriterOptions.Json)!;
+
+        StreamingResponseUpdate unknownConsentDoneUpdate = new RawStreamingResponseUpdate(
+            typedConsentDoneUpdate.Kind,
+            BinaryData.FromString(consentDoneJson));
+
+        StreamingResponseUpdate unknownMessageDoneUpdate = new RawStreamingResponseUpdate(
+            typedConsentDoneUpdate.Kind,
+            BinaryData.FromString(MessageDoneJson));
+
+        StreamingResponseUpdate throwingDoneUpdate = new RawStreamingResponseUpdate(
+            typedConsentDoneUpdate.Kind,
+            payload: null,
+            throwOnWrite: true);
 
         OAuthConsentRequestResponseItem invalidTypedItem = ModelReaderWriter.Read<OAuthConsentRequestResponseItem>(
             BinaryData.FromString("""
@@ -730,28 +743,51 @@ public sealed class FoundryOAuthConsentTests
             AzureAIExtensionsOpenAIContext.Default)!;
 
         var invalidTypedResponse = new ChatResponse(new ChatMessage(ChatRole.Assistant, [new AIContent { RawRepresentation = invalidTypedItem }]));
+        var streamAdapter = new FoundryOAuthConsentStreamAdapter();
+        var nonConsentChunk = new ChatResponseUpdate { RawRepresentation = typedMessageDoneUpdate };
 
         // Act
         bool nullIsConsent = FoundryOAuthConsentAdapter.IsOAuthConsentRequestItem(null);
-        bool createdFromConsentDone = FoundryOAuthConsentAdapter.TryCreateContentFromStreamEvent(
-            consentDoneUpdate,
+        bool createdFromTypedConsentDone = FoundryOAuthConsentAdapter.TryCreateContentFromStreamEvent(
+            typedConsentDoneUpdate,
             "resp_evt_done",
-            out FoundryOAuthConsentRequestContent? consentFromDone);
-        bool createdFromMessageDone = FoundryOAuthConsentAdapter.TryCreateContentFromStreamEvent(
-            messageDoneUpdate,
+            out FoundryOAuthConsentRequestContent? consentFromTypedDone);
+        bool createdFromTypedMessageDone = FoundryOAuthConsentAdapter.TryCreateContentFromStreamEvent(
+            typedMessageDoneUpdate,
             "resp_evt_done",
             out _);
+        bool createdFromUnknownConsentDone = FoundryOAuthConsentAdapter.TryCreateContentFromStreamEvent(
+            unknownConsentDoneUpdate,
+            "resp_evt_unknown",
+            out FoundryOAuthConsentRequestContent? consentFromUnknownDone);
+        bool createdFromUnknownMessageDone = FoundryOAuthConsentAdapter.TryCreateContentFromStreamEvent(
+            unknownMessageDoneUpdate,
+            "resp_evt_unknown",
+            out _);
+        bool createdFromThrowingDone = FoundryOAuthConsentAdapter.TryCreateContentFromStreamEvent(
+            throwingDoneUpdate,
+            "resp_evt_throw",
+            out _);
+        streamAdapter.AdaptChunk(nonConsentChunk);
         FoundryOAuthConsentAdapter.AdaptResponse(invalidTypedResponse);
 
         // Assert
         Assert.False(nullIsConsent);
-        Assert.True(createdFromConsentDone);
-        Assert.NotNull(consentFromDone);
-        Assert.Equal("oauthcr_evt_done", consentFromDone!.RequestId);
-        Assert.Equal("done-evt-mcp", consentFromDone.ServerLabel);
-        Assert.Equal("resp_evt_done", consentFromDone.ResponseId);
-        Assert.IsType<OAuthConsentRequestResponseItem>(consentFromDone.RawRepresentation);
-        Assert.False(createdFromMessageDone);
+        Assert.True(createdFromTypedConsentDone);
+        Assert.NotNull(consentFromTypedDone);
+        Assert.Equal("oauthcr_evt_done", consentFromTypedDone!.RequestId);
+        Assert.Equal("done-evt-mcp", consentFromTypedDone.ServerLabel);
+        Assert.Equal("resp_evt_done", consentFromTypedDone.ResponseId);
+        Assert.IsType<OAuthConsentRequestResponseItem>(consentFromTypedDone.RawRepresentation);
+        Assert.False(createdFromTypedMessageDone);
+        Assert.True(createdFromUnknownConsentDone);
+        Assert.NotNull(consentFromUnknownDone);
+        Assert.Equal("oauthcr_evt_done", consentFromUnknownDone!.RequestId);
+        Assert.Equal("resp_evt_unknown", consentFromUnknownDone.ResponseId);
+        Assert.IsType<OAuthConsentRequestResponseItem>(consentFromUnknownDone.RawRepresentation);
+        Assert.False(createdFromUnknownMessageDone);
+        Assert.False(createdFromThrowingDone);
+        Assert.Empty(nonConsentChunk.Contents);
         Assert.Empty(invalidTypedResponse.Messages.SelectMany(m => m.Contents));
     }
 
@@ -1015,6 +1051,16 @@ public sealed class FoundryOAuthConsentTests
         }
 
         return sb.ToString();
+    }
+
+    private sealed class RawStreamingResponseUpdate(
+        StreamingResponseUpdateKind kind,
+        BinaryData? payload,
+        bool throwOnWrite = false)
+        : StreamingResponseUpdate(kind, sequenceNumber: 0)
+    {
+        protected override BinaryData PersistableModelWriteCore(ModelReaderWriterOptions options) =>
+            throwOnWrite ? throw new NotSupportedException("Simulated write failure.") : payload!;
     }
 
     #endregion

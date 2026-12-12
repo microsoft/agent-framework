@@ -139,7 +139,7 @@ internal static class FoundryOAuthConsentAdapter
         return foundConsentItem;
     }
 
-    internal static bool IsOAuthConsentRequestItem(ResponseItem? item)
+    internal static bool IsOAuthConsentRequestItem([NotNullWhen(true)] ResponseItem? item)
     {
         if (item is null)
         {
@@ -196,6 +196,15 @@ internal static class FoundryOAuthConsentAdapter
         [NotNullWhen(true)] out FoundryOAuthConsentRequestContent? consentContent)
     {
         consentContent = null;
+
+        // Typed StreamingResponseOutputItemDoneUpdate instances expose their Item directly; check it
+        // up front so ordinary completed messages and tool calls never pay for JSON serialization or
+        // DOM parsing.
+        if (update is StreamingResponseOutputItemDoneUpdate typedDoneUpdate)
+        {
+            return IsOAuthConsentRequestItem(typedDoneUpdate.Item)
+                && TryCreateContentFromResponseItem(typedDoneUpdate.Item, fallbackResponseId, out consentContent);
+        }
 
         string kind = update.Kind.ToString();
         bool isTopLevelConsentEvent = string.Equals(kind, OAuthConsentRequestedEventType, StringComparison.Ordinal);
@@ -494,9 +503,15 @@ internal sealed class FoundryOAuthConsentStreamAdapter
             return;
         }
 
-        if (chunk.RawRepresentation is StreamingResponseOutputItemDoneUpdate doneUpdate
-            && FoundryOAuthConsentAdapter.IsOAuthConsentRequestItem(doneUpdate.Item))
+        if (chunk.RawRepresentation is StreamingResponseOutputItemDoneUpdate doneUpdate)
         {
+            // Ordinary completed non-consent items (messages, tool calls, etc.) do not carry OAuth
+            // consent requests; exit immediately so they never fall through to the JSON fallback.
+            if (!FoundryOAuthConsentAdapter.IsOAuthConsentRequestItem(doneUpdate.Item))
+            {
+                return;
+            }
+
             this.RemoveMatchingPending(doneUpdate.OutputIndex, doneUpdate.Item.Id);
 
             FoundryOAuthConsentRequestContent? createdFromPlaceholder = null;
