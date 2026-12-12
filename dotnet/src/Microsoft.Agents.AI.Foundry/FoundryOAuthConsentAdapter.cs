@@ -206,20 +206,15 @@ internal static class FoundryOAuthConsentAdapter
             return false;
         }
 
-        if (!TryWriteModelJson(update, out BinaryData? eventJson))
+        if (!TryWriteModelJson(update, out BinaryData? eventJson)
+            || !TryParseJsonObject(eventJson, out JsonDocument? document))
         {
             return false;
         }
 
-        try
+        using (document)
         {
-            using JsonDocument document = JsonDocument.Parse(eventJson);
             JsonElement root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
-            {
-                return false;
-            }
-
             string? outerResponseId = TryGetStringProperty(root, "response_id") ?? NormalizeOptionalString(fallbackResponseId);
 
             if (isUnknownOutputItemDone)
@@ -268,10 +263,28 @@ internal static class FoundryOAuthConsentAdapter
                 normalizeAsResponseItem: false,
                 out consentContent);
         }
+    }
+
+    internal static bool TryParseJsonObject(BinaryData json, [NotNullWhen(true)] out JsonDocument? document)
+    {
+        try
+        {
+            JsonDocument parsed = JsonDocument.Parse(json);
+            if (parsed.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                document = parsed;
+                return true;
+            }
+
+            parsed.Dispose();
+        }
         catch (JsonException)
         {
-            return false;
+            // Ignore malformed JSON payloads and treat them as non-matching.
         }
+
+        document = null;
+        return false;
     }
 
     private static bool TryParseConsentItemJson(
@@ -282,12 +295,15 @@ internal static class FoundryOAuthConsentAdapter
     {
         consentContent = null;
 
-        try
+        if (!TryParseJsonObject(itemJson, out JsonDocument? document))
         {
-            using JsonDocument document = JsonDocument.Parse(itemJson);
+            return false;
+        }
+
+        using (document)
+        {
             JsonElement root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object
-                || !string.Equals(TryGetStringProperty(root, "type"), OAuthConsentRequestItemType, StringComparison.Ordinal))
+            if (!string.Equals(TryGetStringProperty(root, "type"), OAuthConsentRequestItemType, StringComparison.Ordinal))
             {
                 return false;
             }
@@ -299,10 +315,6 @@ internal static class FoundryOAuthConsentAdapter
                 fallbackResponseId,
                 normalizeAsResponseItem: true,
                 out consentContent);
-        }
-        catch (JsonException)
-        {
-            return false;
         }
     }
 

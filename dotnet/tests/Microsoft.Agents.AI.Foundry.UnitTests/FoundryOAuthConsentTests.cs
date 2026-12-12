@@ -755,6 +755,51 @@ public sealed class FoundryOAuthConsentTests
         Assert.Empty(invalidTypedResponse.Messages.SelectMany(m => m.Contents));
     }
 
+    [Fact]
+    public void Adapter_MalformedPayloadsAndNormalizationFallback_HandledSafely()
+    {
+        // Arrange: a non-consent ResponseItem, an oauth_consent_request item whose non-string server_label
+        // causes OAuthConsentRequestResponseItem normalization to fall back to the raw item, and malformed JSON.
+        ResponseItem messageItem = ResponseItem.CreateAssistantMessageItem("hello");
+
+        ResponseItem nonStringServerLabelItem = ModelReaderWriter.Read<ResponseItem>(
+            BinaryData.FromString($$"""
+                {
+                  "id": "oauthcr_fallback_raw",
+                  "type": "oauth_consent_request",
+                  "consent_link": "{{ValidConsentUrl}}",
+                  "server_label": 123
+                }
+                """),
+            ModelReaderWriterOptions.Json)!;
+
+        // Act
+        bool createdFromMessage = FoundryOAuthConsentAdapter.TryCreateContentFromResponseItem(
+            messageItem,
+            "resp_msg",
+            out _);
+        bool createdFromFallbackItem = FoundryOAuthConsentAdapter.TryCreateContentFromResponseItem(
+            nonStringServerLabelItem,
+            "resp_fallback",
+            out FoundryOAuthConsentRequestContent? fallbackConsent);
+        bool parsedArray = FoundryOAuthConsentAdapter.TryParseJsonObject(BinaryData.FromString("[]"), out JsonDocument? arrayDoc);
+        bool parsedInvalid = FoundryOAuthConsentAdapter.TryParseJsonObject(BinaryData.FromString("{"), out JsonDocument? invalidDoc);
+
+        // Assert
+        Assert.False(createdFromMessage);
+        Assert.True(createdFromFallbackItem);
+        Assert.NotNull(fallbackConsent);
+        Assert.Equal("oauthcr_fallback_raw", fallbackConsent!.RequestId);
+        Assert.Equal(new Uri(ValidConsentUrl), fallbackConsent.ConsentLink);
+        Assert.Null(fallbackConsent.ServerLabel);
+        Assert.Equal("resp_fallback", fallbackConsent.ResponseId);
+        Assert.Same(nonStringServerLabelItem, fallbackConsent.RawRepresentation);
+        Assert.False(parsedArray);
+        Assert.Null(arrayDoc);
+        Assert.False(parsedInvalid);
+        Assert.Null(invalidDoc);
+    }
+
     #endregion
 
     #region Content type contract & serialization
