@@ -2,6 +2,7 @@
 
 using Azure.AI.AgentServer.Responses;
 using Azure.AI.AgentServer.Responses.Models;
+using OpenAI.Responses;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting;
 
@@ -40,8 +41,8 @@ internal static class HostedStoredOutputCompatibility
     /// </summary>
     internal static ResponsesApiException CreateMisconfiguredAgentError() =>
         new(
-            new Error(
-                MisconfiguredAgentErrorCode,
+            ResponsesModelFactory.ResponseErrorInfo(
+                new ResponseErrorCode(MisconfiguredAgentErrorCode),
                 "The agent should not have server side storage enabled. This produced a new untracked conversation/response in the server while the hosted agent also generated a conversation for the request of the agent. This setting is only allowed when enabling the FoundryResponsesServerOptions.InferenceStoredOutputAllowed flag, which leaves the agent's own storage setting untouched and keeps that second recording on purpose."),
             MisconfiguredAgentStatusCode);
 }

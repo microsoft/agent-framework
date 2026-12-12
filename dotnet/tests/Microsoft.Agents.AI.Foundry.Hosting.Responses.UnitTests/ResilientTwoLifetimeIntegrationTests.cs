@@ -22,8 +22,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
-using CreateResponse = Azure.AI.AgentServer.Responses.Models.CreateResponse;
-using ResponseStreamEvent = Azure.AI.AgentServer.Responses.Models.ResponseStreamEvent;
+using OpenAI.Responses;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
 
@@ -735,12 +734,12 @@ public sealed class ResilientTwoLifetimeIntegrationTests
         ResponseHandler inner,
         CountdownRecoveryCoordinator coordinator) : ResponseHandler
     {
-        public override async IAsyncEnumerable<ResponseStreamEvent> CreateAsync(
-            CreateResponse request,
+        public override async IAsyncEnumerable<StreamingResponseUpdate> CreateAsync(
+            CreateResponseOptions request,
             ResponseContext context,
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
-            await foreach (ResponseStreamEvent responseEvent in inner
+            await foreach (StreamingResponseUpdate responseEvent in inner
                 .CreateAsync(request, context, cancellationToken)
                 .WithCancellation(cancellationToken)
                 .ConfigureAwait(false))

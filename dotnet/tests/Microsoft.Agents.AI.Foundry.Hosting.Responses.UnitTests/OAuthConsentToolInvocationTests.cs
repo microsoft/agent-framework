@@ -10,13 +10,14 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
-using Azure.AI.AgentServer.Responses.Models;
+using Azure.AI.Extensions.OpenAI;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using ModelContextProtocol.Client;
 using Moq;
+using OpenAI.Responses;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
 
@@ -67,8 +68,8 @@ public sealed class OAuthConsentToolInvocationTests
         });
         using var provider = CreateProvider(agent);
         var handler = new AgentFrameworkResponseHandler(provider, provider.GetRequiredService<FoundryHostedAgentSource>(), NullLogger<AgentFrameworkResponseHandler>.Instance, provider.GetRequiredService<IOptions<FoundryResponsesServerOptions>>().Value);
-        var history = new List<OutputItem>();
-        var consentTurns = new List<List<ResponseStreamEvent>>();
+        var history = new List<ResponseItem>();
+        var consentTurns = new List<List<StreamingResponseUpdate>>();
 
         // Act
         for (int turn = 0; turn < (repeatConsent ? 2 : 1); turn++)
@@ -76,17 +77,15 @@ public sealed class OAuthConsentToolInvocationTests
             var events = await RunTurnAsync(handler, history, turn, timeout.Token);
             AssertNoFailure(events);
             consentTurns.Add(events);
-            var incomplete = Assert.IsType<ResponseIncompleteEvent>(events[^1]);
+            var incomplete = Assert.IsType<StreamingResponseIncompleteUpdate>(events[^1]);
             if (turn == 0)
             {
-                history.Add(new OutputItemMessage(
-                    id: "msg_initial",
-                    role: MessageRole.User,
-                    content: [new MessageContentInputTextContent(InitialPrompt)],
-                    status: MessageStatus.Completed));
+                var initialMsg = ResponseItem.CreateUserMessageItem(InitialPrompt);
+                initialMsg.Id = "msg_initial";
+                history.Add(initialMsg);
             }
 
-            history.AddRange(incomplete.Response.Output);
+            history.AddRange(incomplete.Response.OutputItems);
         }
 
         peer.Authorized = true;
@@ -94,39 +93,39 @@ public sealed class OAuthConsentToolInvocationTests
 
         // Assert
         AssertNoFailure(continuation);
-        var completed = Assert.IsType<ResponseCompletedEvent>(continuation[^1]);
+        var completed = Assert.IsType<StreamingResponseCompletedUpdate>(continuation[^1]);
         Assert.Equal(consentTurns.Count + 1, peer.ProtectedToolCalls);
         Assert.Equal(1, peer.SuccessfulProtectedToolCalls);
         Assert.Equal(consentTurns.Count + 3, modelInputs.Count);
         foreach (var events in consentTurns)
         {
             Assert.Equal(ConsentLink, GetConsentLink(events));
-            var output = Assert.IsType<ResponseIncompleteEvent>(events[^1]).Response.Output;
+            var output = Assert.IsType<StreamingResponseIncompleteUpdate>(events[^1]).Response.OutputItems;
             AssertPairedCalls(output);
-            var interrupted = Assert.Single(output.OfType<OutputItemFunctionToolCallOutput>(), o => o.CallId.StartsWith("call_protected_", StringComparison.Ordinal));
-            Assert.Contains("OAuth consent", interrupted.Output.ToString(), StringComparison.Ordinal);
-            Assert.DoesNotContain(ConsentLink, interrupted.Output.ToString(), StringComparison.Ordinal);
-            Assert.DoesNotContain("protected result", interrupted.Output.ToString(), StringComparison.Ordinal);
+            var interrupted = Assert.Single(output.OfType<FunctionCallOutputResponseItem>(), o => o.CallId.StartsWith("call_protected_", StringComparison.Ordinal));
+            Assert.Contains("OAuth consent", interrupted.FunctionOutput, StringComparison.Ordinal);
+            Assert.DoesNotContain(ConsentLink, interrupted.FunctionOutput, StringComparison.Ordinal);
+            Assert.DoesNotContain("protected result", interrupted.FunctionOutput, StringComparison.Ordinal);
         }
 
-        var firstOutput = Assert.IsType<ResponseIncompleteEvent>(consentTurns[0][^1]).Response.Output;
-        var discovered = Assert.Single(firstOutput.OfType<OutputItemMcpToolCall>(), o => o.Name == "tool_search");
+        var firstOutput = Assert.IsType<StreamingResponseIncompleteUpdate>(consentTurns[0][^1]).Response.OutputItems;
+        var discovered = Assert.Single(firstOutput.OfType<McpToolCallItem>(), o => o.ToolName == "tool_search");
         Assert.Equal("test-toolbox", discovered.ServerLabel);
-        Assert.Contains("discovered", discovered.Output, StringComparison.Ordinal);
-        AssertPairedCalls(completed.Response.Output);
-        var actualResult = Assert.Single(completed.Response.Output.OfType<OutputItemMcpToolCall>(), o => o.Name == "call_tool");
+        Assert.Contains("discovered", discovered.ToolOutput, StringComparison.Ordinal);
+        AssertPairedCalls(completed.Response.OutputItems);
+        var actualResult = Assert.Single(completed.Response.OutputItems.OfType<McpToolCallItem>(), o => o.ToolName == "call_tool");
         Assert.Equal("test-toolbox", actualResult.ServerLabel);
-        Assert.Contains("protected result", actualResult.Output, StringComparison.Ordinal);
-        Assert.DoesNotContain(continuation, e => e is ResponseOutputItemAddedEvent { Item: OAuthConsentRequestOutputItem });
+        Assert.Contains("protected result", actualResult.ToolOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain(continuation, e => e is StreamingResponseOutputItemAddedUpdate { Item: OAuthConsentRequestResponseItem });
         Assert.All(consentTurns.Append(continuation), events =>
         {
             var terminal = events[^1] switch
             {
-                ResponseIncompleteEvent e => e.Response.Output,
-                ResponseCompletedEvent e => e.Response.Output,
+                StreamingResponseIncompleteUpdate e => e.Response.OutputItems,
+                StreamingResponseCompletedUpdate e => e.Response.OutputItems,
                 _ => throw new InvalidOperationException("Unexpected terminal event."),
             };
-            Assert.Equal(terminal.Select(GetItemId), events.OfType<ResponseOutputItemDoneEvent>().Select(e => GetItemId(e.Item)));
+            Assert.Equal(terminal.Select(GetItemId), events.OfType<StreamingResponseOutputItemDoneUpdate>().Select(e => GetItemId(e.Item)));
             Assert.All(terminal, item => Assert.False(string.IsNullOrEmpty(GetItemId(item))));
         });
         Assert.Contains(modelInputs[^1].SelectMany(m => m.Contents).OfType<FunctionResultContent>(),
@@ -199,19 +198,19 @@ public sealed class OAuthConsentToolInvocationTests
         // Act
         var first = await RunTurnAsync(handler, [], 0, timeout.Token);
         AssertNoFailure(first);
-        var incomplete = Assert.IsType<ResponseIncompleteEvent>(first[^1]);
+        var incomplete = Assert.IsType<StreamingResponseIncompleteUpdate>(first[^1]);
         peer.Authorized = true;
-        var second = await RunTurnAsync(handler, incomplete.Response.Output.ToArray(), 1, timeout.Token);
+        var second = await RunTurnAsync(handler, incomplete.Response.OutputItems.ToArray(), 1, timeout.Token);
 
         // Assert
         Assert.Equal(ConsentLink, GetConsentLink(first));
-        AssertPairedCalls(incomplete.Response.Output);
-        var siblingOutput = Assert.Single(incomplete.Response.Output.OfType<OutputItemFunctionToolCallOutput>(), r => r.CallId == "call_sibling");
+        AssertPairedCalls(incomplete.Response.OutputItems);
+        var siblingOutput = Assert.Single(incomplete.Response.OutputItems.OfType<FunctionCallOutputResponseItem>(), r => r.CallId == "call_sibling");
         bool siblingExecuted = concurrent || !consentFirst;
         Assert.Equal(siblingExecuted ? 1 : 0, siblingCalls);
-        Assert.Equal(siblingExecuted, siblingOutput.Output.ToString().Contains("completed sibling result", StringComparison.Ordinal));
+        Assert.Equal(siblingExecuted, siblingOutput.FunctionOutput.Contains("completed sibling result", StringComparison.Ordinal));
         AssertNoFailure(second);
-        AssertPairedCalls(Assert.IsType<ResponseCompletedEvent>(second[^1]).Response.Output);
+        AssertPairedCalls(Assert.IsType<StreamingResponseCompletedUpdate>(second[^1]).Response.OutputItems);
         Assert.Equal(3, modelCalls);
         Assert.Equal(2, peer.ProtectedToolCalls);
         Assert.Equal(1, peer.SuccessfulProtectedToolCalls);
@@ -312,12 +311,13 @@ public sealed class OAuthConsentToolInvocationTests
         // Assert
         AssertNoFailure(events);
         Assert.Equal(ConsentLink, GetConsentLink(events));
-        var output = Assert.IsType<ResponseIncompleteEvent>(events[^1]).Response.Output;
+        var output = Assert.IsType<StreamingResponseIncompleteUpdate>(events[^1]).Response.OutputItems;
         AssertPairedCalls(output);
         Assert.Contains(
-            output.OfType<OutputItemMessage>(),
-            message => message.Content.OfType<MessageContentOutputTextContent>()
-                .Any(content => string.Equals(content.Text, "Authorization is required.", StringComparison.Ordinal)));
+            output.OfType<MessageResponseItem>(),
+            message => message.Content.Any(content =>
+                content.Kind == ResponseContentPartKind.OutputText
+                && string.Equals(content.Text, "Authorization is required.", StringComparison.Ordinal)));
         Assert.Equal(0, trailingCalls);
         Assert.Equal(1, customInvokerCalls);
         Assert.Equal(2, modelCalls);
@@ -406,17 +406,17 @@ public sealed class OAuthConsentToolInvocationTests
         // Assert
         AssertNoFailure(first);
         Assert.Equal(ConsentLink, GetConsentLink(first));
-        var incomplete = Assert.IsType<ResponseIncompleteEvent>(first[^1]);
-        AssertPairedCalls(incomplete.Response.Output);
+        var incomplete = Assert.IsType<StreamingResponseIncompleteUpdate>(first[^1]);
+        AssertPairedCalls(incomplete.Response.OutputItems);
         var trailingResult = Assert.Single(
-            incomplete.Response.Output.OfType<OutputItemFunctionToolCallOutput>(),
+            incomplete.Response.OutputItems.OfType<FunctionCallOutputResponseItem>(),
             result => string.Equals(result.CallId, "call_store_false_trailing", StringComparison.Ordinal));
-        Assert.Equal($"\"{CustomInterruptedResult}\"", trailingResult.Output.ToString());
+        Assert.Equal(CustomInterruptedResult, trailingResult.FunctionOutput);
         Assert.Equal(0, trailingCalls);
 
         AssertNoFailure(second);
-        var completed = Assert.IsType<ResponseCompletedEvent>(second[^1]);
-        AssertPairedCalls(completed.Response.Output);
+        var completed = Assert.IsType<StreamingResponseCompletedUpdate>(second[^1]);
+        AssertPairedCalls(completed.Response.OutputItems);
         Assert.Equal(2, peer.ProtectedToolCalls);
         Assert.Equal(1, peer.SuccessfulProtectedToolCalls);
         Assert.DoesNotContain(
@@ -479,12 +479,12 @@ public sealed class OAuthConsentToolInvocationTests
         // Assert
         AssertNoFailure(events);
         Assert.Equal(ConsentLink, GetConsentLink(events));
-        var output = Assert.IsType<ResponseIncompleteEvent>(events[^1]).Response.Output;
+        var output = Assert.IsType<StreamingResponseIncompleteUpdate>(events[^1]).Response.OutputItems;
         AssertPairedCalls(output);
         var trailingResult = Assert.Single(
-            output.OfType<OutputItemFunctionToolCallOutput>(),
+            output.OfType<FunctionCallOutputResponseItem>(),
             result => result.CallId == "call_trailing");
-        Assert.Contains("not executed because another tool requires OAuth consent", trailingResult.Output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("not executed because another tool requires OAuth consent", trailingResult.FunctionOutput, StringComparison.Ordinal);
         Assert.Equal(0, trailingCalls);
         Assert.Equal(1, modelCalls);
     }
@@ -544,16 +544,16 @@ public sealed class OAuthConsentToolInvocationTests
 
         // Assert
         AssertNoFailure(events);
-        var output = Assert.IsType<ResponseIncompleteEvent>(events[^1]).Response.Output;
+        var output = Assert.IsType<StreamingResponseIncompleteUpdate>(events[^1]).Response.OutputItems;
         AssertPairedCalls(output);
         var consents = events
-            .OfType<ResponseOutputItemAddedEvent>()
+            .OfType<StreamingResponseOutputItemAddedUpdate>()
             .Select(e => e.Item)
-            .OfType<OAuthConsentRequestOutputItem>()
+            .OfType<OAuthConsentRequestResponseItem>()
             .ToArray();
         Assert.Equal(2, consents.Length);
-        Assert.Contains(consents, consent => string.Equals(consent.ConsentLink, ConsentLink, StringComparison.Ordinal));
-        Assert.Contains(consents, consent => string.Equals(consent.ConsentLink, OtherConsentLink, StringComparison.Ordinal));
+        Assert.Contains(consents, consent => consent.ConsentLink == new Uri(ConsentLink));
+        Assert.Contains(consents, consent => consent.ConsentLink == new Uri(OtherConsentLink));
         Assert.Equal(1, firstPeer.ToolCalls);
         Assert.Equal(1, secondPeer.ToolCalls);
         Assert.Equal(1, modelCalls);
@@ -607,40 +607,40 @@ public sealed class OAuthConsentToolInvocationTests
         // Act
         var first = await RunTurnAsync(handler, [], 0, timeout.Token);
         AssertNoFailure(first);
-        var firstOutput = Assert.IsType<ResponseCompletedEvent>(first[^1]).Response.Output;
-        var approval = Assert.Single(firstOutput.OfType<OutputItemMcpApprovalRequest>());
+        var firstOutput = Assert.IsType<StreamingResponseCompletedUpdate>(first[^1]).Response.OutputItems;
+        var approval = Assert.Single(firstOutput.OfType<McpToolCallApprovalRequestItem>());
         Assert.Equal(0, peer.ToolCalls);
-        var decision = BinaryData.FromObjectAsJson(new[]
+        var decision = new ResponseItem[]
         {
-            new { type = "mcp_approval_response", approval_request_id = approval.Id, approve = approved },
-        });
+            new McpToolCallApprovalResponseItem(approval.Id, approved),
+        };
         var second = await RunTurnAsync(handler, firstOutput.ToArray(), 1, timeout.Token, decision);
 
         // Assert
         AssertNoFailure(second);
         if (!approved)
         {
-            Assert.IsType<ResponseCompletedEvent>(second[^1]);
-            Assert.DoesNotContain(second, e => e is ResponseOutputItemAddedEvent { Item: OAuthConsentRequestOutputItem });
+            Assert.IsType<StreamingResponseCompletedUpdate>(second[^1]);
+            Assert.DoesNotContain(second, e => e is StreamingResponseOutputItemAddedUpdate { Item: OAuthConsentRequestResponseItem });
             Assert.Equal(0, peer.ToolCalls);
             return;
         }
 
         Assert.Equal(ConsentLink, GetConsentLink(second));
-        var interrupted = Assert.IsType<ResponseIncompleteEvent>(second[^1]).Response.Output;
+        var interrupted = Assert.IsType<StreamingResponseIncompleteUpdate>(second[^1]).Response.OutputItems;
         AssertPairedCalls(interrupted);
         Assert.Equal(1, peer.ToolCalls);
         Assert.Equal(1, modelCalls);
 
         peer.Authorized = true;
-        var historyDecision = new OutputItemMcpApprovalResponseResource(
-            id: "approval_decision",
-            approvalRequestId: approval.Id,
-            approve: true);
+        var historyDecision = new McpToolCallApprovalResponseItem(approval.Id, approved: true)
+        {
+            Id = "approval_decision",
+        };
         var third = await RunTurnAsync(handler, [.. firstOutput, historyDecision, .. interrupted], 2, timeout.Token);
         AssertNoFailure(third);
-        var thirdOutput = Assert.IsType<ResponseCompletedEvent>(third[^1]).Response.Output;
-        var nextApproval = Assert.Single(thirdOutput.OfType<OutputItemMcpApprovalRequest>());
+        var thirdOutput = Assert.IsType<StreamingResponseCompletedUpdate>(third[^1]).Response.OutputItems;
+        var nextApproval = Assert.Single(thirdOutput.OfType<McpToolCallApprovalRequestItem>());
         Assert.NotEqual(approval.Id, nextApproval.Id);
         Assert.Equal(1, peer.ToolCalls);
         Assert.Equal(0, peer.SuccessfulProtectedToolCalls);
@@ -663,13 +663,13 @@ public sealed class OAuthConsentToolInvocationTests
 
         // Assert
         Assert.Equal(1, peer.ToolCalls);
-        var added = Assert.Single(events.OfType<ResponseOutputItemAddedEvent>(), e => e.Item is OAuthConsentRequestOutputItem);
-        var consent = Assert.IsType<OAuthConsentRequestOutputItem>(added.Item);
-        Assert.Equal(ConsentLink, consent.ConsentLink);
+        var added = Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>(), e => e.Item is OAuthConsentRequestResponseItem);
+        var consent = Assert.IsType<OAuthConsentRequestResponseItem>(added.Item);
+        Assert.Equal(new Uri(ConsentLink), consent.ConsentLink);
         Assert.Equal(toolName, consent.ServerLabel);
-        var done = Assert.Single(events.OfType<ResponseOutputItemDoneEvent>(), e => e.Item is OAuthConsentRequestOutputItem);
-        Assert.Equal(consent.Id, Assert.IsType<OAuthConsentRequestOutputItem>(done.Item).Id);
-        Assert.IsType<ResponseIncompleteEvent>(events[^1]);
+        var done = Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>(), e => e.Item is OAuthConsentRequestResponseItem);
+        Assert.Equal(consent.Id, Assert.IsType<OAuthConsentRequestResponseItem>(done.Item).Id);
+        Assert.IsType<StreamingResponseIncompleteUpdate>(events[^1]);
         Assert.Equal(1, modelCalls);
     }
 
@@ -687,8 +687,8 @@ public sealed class OAuthConsentToolInvocationTests
         var (events, _) = await RunAsync(client, "call_tool", timeout.Token);
 
         // Assert
-        var added = Assert.Single(events.OfType<ResponseOutputItemAddedEvent>(), e => e.Item is OAuthConsentRequestOutputItem);
-        Assert.Equal(ConsentLink, Assert.IsType<OAuthConsentRequestOutputItem>(added.Item).ConsentLink);
+        var added = Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>(), e => e.Item is OAuthConsentRequestResponseItem);
+        Assert.Equal(new Uri(ConsentLink), Assert.IsType<OAuthConsentRequestResponseItem>(added.Item).ConsentLink);
     }
 
     [Theory]
@@ -708,8 +708,8 @@ public sealed class OAuthConsentToolInvocationTests
         var (events, modelCalls) = await RunAsync(client, "call_tool", timeout.Token);
 
         // Assert
-        Assert.DoesNotContain(events, e => e is ResponseOutputItemAddedEvent { Item: OAuthConsentRequestOutputItem });
-        var failed = Assert.IsType<ResponseFailedEvent>(events[^1]);
+        Assert.DoesNotContain(events, e => e is StreamingResponseOutputItemAddedUpdate { Item: OAuthConsentRequestResponseItem });
+        var failed = Assert.IsType<StreamingResponseFailedUpdate>(events[^1]);
         Assert.Contains("consent link policy", failed.Response.Error.Message);
         Assert.DoesNotContain(ConsentLink, failed.Response.Error.Message);
         Assert.Equal(1, modelCalls);
@@ -747,7 +747,7 @@ public sealed class OAuthConsentToolInvocationTests
             Assert.Equal(OtherConsentLink, GetConsentLink(results[1].Events));
             Assert.All(results, result =>
             {
-                Assert.IsType<ResponseIncompleteEvent>(result.Events[^1]);
+                Assert.IsType<StreamingResponseIncompleteUpdate>(result.Events[^1]);
                 Assert.Equal(1, result.ModelCalls);
             });
             Assert.Same(callerState, McpConsentContext.Current.Value);
@@ -770,9 +770,9 @@ public sealed class OAuthConsentToolInvocationTests
         }
     }
 
-    private static string GetConsentLink(List<ResponseStreamEvent> events) =>
-        Assert.IsType<OAuthConsentRequestOutputItem>(
-            Assert.Single(events.OfType<ResponseOutputItemAddedEvent>(), e => e.Item is OAuthConsentRequestOutputItem).Item).ConsentLink;
+    private static string GetConsentLink(List<StreamingResponseUpdate> events) =>
+        Assert.IsType<OAuthConsentRequestResponseItem>(
+            Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>(), e => e.Item is OAuthConsentRequestResponseItem).Item).ConsentLink.AbsoluteUri;
 
     private static HttpClientTransport CreateTransport(HttpClient httpClient) => new(
         new HttpClientTransportOptions
@@ -813,30 +813,41 @@ public sealed class OAuthConsentToolInvocationTests
         return services.BuildServiceProvider();
     }
 
-    private static async Task<List<ResponseStreamEvent>> RunTurnAsync(
+    private static async Task<List<StreamingResponseUpdate>> RunTurnAsync(
         AgentFrameworkResponseHandler handler,
-        IReadOnlyList<OutputItem> history,
+        IReadOnlyList<ResponseItem> history,
         int turn,
         CancellationToken cancellationToken,
-        BinaryData? input = null,
+        IReadOnlyList<ResponseItem>? input = null,
         bool store = true,
         string? conversationId = "conv-oauth-continuation")
     {
-        var request = new CreateResponse
+        var request = new CreateResponseOptions
         {
             Model = "test",
-            Background = false,
-            Store = store,
-            Stream = true,
-            Conversation = conversationId is null
+            BackgroundModeEnabled = false,
+            StoredOutputEnabled = store,
+            StreamingEnabled = true,
+            ConversationOptions = conversationId is null
                 ? null
-                : BinaryData.FromString($"\"{conversationId}\""),
-            Input = input ?? BinaryData.FromObjectAsJson(turn == 0 ? InitialPrompt : "Continue after authorization."),
+                : new ResponseConversationOptions(conversationId),
         };
+        if (input is not null)
+        {
+            foreach (ResponseItem item in input)
+            {
+                request.InputItems.Add(item);
+            }
+        }
+        else
+        {
+            request.InputItems.Add(ResponseItem.CreateUserMessageItem(turn == 0 ? InitialPrompt : "Continue after authorization."));
+        }
+
         var context = new Mock<ResponseContext>("resp_" + new string((char)('0' + turn), 46)) { CallBase = true };
         context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(history);
-        context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<Item>());
-        var events = new List<ResponseStreamEvent>();
+        context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<ResponseItem>());
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in handler.CreateAsync(request, context.Object, cancellationToken))
         {
             events.Add(evt);
@@ -845,17 +856,17 @@ public sealed class OAuthConsentToolInvocationTests
         return events;
     }
 
-    private static void AssertNoFailure(IEnumerable<ResponseStreamEvent> events)
+    private static void AssertNoFailure(IEnumerable<StreamingResponseUpdate> events)
     {
-        var failure = events.OfType<ResponseFailedEvent>().FirstOrDefault();
+        var failure = events.OfType<StreamingResponseFailedUpdate>().FirstOrDefault();
         Assert.True(failure is null, failure?.Response.Error.Message);
     }
 
-    private static void AssertPairedCalls(IEnumerable<OutputItem> output)
+    private static void AssertPairedCalls(IEnumerable<ResponseItem> output)
     {
         Assert.Equal(
-            output.OfType<OutputItemFunctionToolCall>().Select(c => c.CallId).Order(StringComparer.Ordinal),
-            output.OfType<OutputItemFunctionToolCallOutput>().Select(r => r.CallId).Order(StringComparer.Ordinal));
+            output.OfType<FunctionCallResponseItem>().Select(c => c.CallId).Order(StringComparer.Ordinal),
+            output.OfType<FunctionCallOutputResponseItem>().Select(r => r.CallId).Order(StringComparer.Ordinal));
     }
 
     private static string GetFunctionResultText(FunctionResultContent result) => result.Result switch
@@ -875,18 +886,9 @@ public sealed class OAuthConsentToolInvocationTests
         }
     }
 
-    private static string GetItemId(OutputItem item) => item switch
-    {
-        OutputItemFunctionToolCall call => call.Id,
-        OutputItemFunctionToolCallOutput result => result.Id,
-        OutputItemMessage message => message.Id,
-        OAuthConsentRequestOutputItem consent => consent.Id,
-        OutputItemMcpApprovalRequest approval => approval.Id,
-        OutputItemMcpToolCall mcpCall => mcpCall.Id,
-        _ => throw new InvalidOperationException("Unexpected output item."),
-    };
+    private static string GetItemId(ResponseItem item) => item.Id;
 
-    private static async Task<(List<ResponseStreamEvent> Events, int ModelCalls)> RunAsync(
+    private static async Task<(List<StreamingResponseUpdate> Events, int ModelCalls)> RunAsync(
         McpClient client,
         string toolName,
         CancellationToken cancellationToken)
@@ -919,10 +921,10 @@ public sealed class OAuthConsentToolInvocationTests
         using var provider = CreateProvider(agent);
         var handler = new AgentFrameworkResponseHandler(provider, provider.GetRequiredService<FoundryHostedAgentSource>(), NullLogger<AgentFrameworkResponseHandler>.Instance, provider.GetRequiredService<IOptions<FoundryResponsesServerOptions>>().Value);
         var context = new Mock<ResponseContext>(MockBehavior.Loose, "resp_" + new string('0', 46)) { CallBase = true };
-        context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<OutputItem>());
-        context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<Item>());
-        var events = new List<ResponseStreamEvent>();
-        await foreach (var evt in handler.CreateAsync(new CreateResponse { Model = "test" }, context.Object, cancellationToken))
+        context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<ResponseItem>());
+        context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<ResponseItem>());
+        var events = new List<StreamingResponseUpdate>();
+        await foreach (var evt in handler.CreateAsync(new CreateResponseOptions { Model = "test" }, context.Object, cancellationToken))
         {
             events.Add(evt);
         }

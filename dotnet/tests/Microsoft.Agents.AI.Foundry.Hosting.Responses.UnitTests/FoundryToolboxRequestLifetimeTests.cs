@@ -11,13 +11,14 @@ using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
-using Azure.AI.AgentServer.Responses.Models;
+using Azure.AI.Extensions.OpenAI;
 using Azure.Core;
 using Microsoft.Agents.AI.Foundry.Hosting.TestUtilities;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using OpenAI.Responses;
 using MeaiTextContent = Microsoft.Extensions.AI.TextContent;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
@@ -126,9 +127,9 @@ public sealed class FoundryToolboxRequestLifetimeTests
 
         // Assert: the turn stops on the caller's consent prompt before the agent runs.
         var consent = Assert.Single(
-            events.OfType<ResponseOutputItemAddedEvent>().Select(static added => added.Item).OfType<OAuthConsentRequestOutputItem>());
-        Assert.Equal(ConsentLink, consent.ConsentLink);
-        Assert.IsType<ResponseIncompleteEvent>(events[^1]);
+            events.OfType<StreamingResponseOutputItemAddedUpdate>().Select(static added => added.Item).OfType<OAuthConsentRequestResponseItem>());
+        Assert.Equal(new Uri(ConsentLink), consent.ConsentLink);
+        Assert.IsType<StreamingResponseIncompleteUpdate>(events[^1]);
         Assert.Empty(agent.ObservedToolNames);
     }
 
@@ -263,17 +264,17 @@ public sealed class FoundryToolboxRequestLifetimeTests
 
         // Act
         var first = await RunAsync(handler, callId: "call-a", responseId: "resp_" + new string('5', 46), conversationId: "conv-approval");
-        var firstOutput = Assert.IsType<ResponseCompletedEvent>(first[^1]).Response.Output;
-        var approval = Assert.Single(firstOutput.OfType<OutputItemMcpApprovalRequest>());
+        var firstOutput = Assert.IsType<StreamingResponseCompletedUpdate>(first[^1]).Response.OutputItems;
+        var approval = Assert.Single(firstOutput.OfType<McpToolCallApprovalRequestItem>());
         var firstSessions = server.IssuedSessionIds.ToArray();
         Assert.NotEmpty(firstSessions);
         Assert.All(firstSessions, sessionId => Assert.Contains(sessionId, server.EndedSessionIds));
         Assert.Empty(server.RequestsFor("tools/call"));
 
-        var decision = BinaryData.FromObjectAsJson(new[]
+        var decision = new ResponseItem[]
         {
-            new { type = "mcp_approval_response", approval_request_id = approval.Id, approve = approved },
-        });
+            new McpToolCallApprovalResponseItem(approval.Id, approved),
+        };
         var second = await RunAsync(
             handler,
             callId: "call-b",
@@ -283,7 +284,7 @@ public sealed class FoundryToolboxRequestLifetimeTests
             input: decision);
 
         // Assert: the decision reached the model as the proposed call's result.
-        Assert.IsType<ResponseCompletedEvent>(second[^1]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(second[^1]);
         Assert.Equal(2, modelCalls);
         var result = Assert.Single(
             lastModelInput.SelectMany(static message => message.Contents).OfType<FunctionResultContent>(),
@@ -362,12 +363,12 @@ public sealed class FoundryToolboxRequestLifetimeTests
         {
             // The response stays in progress for a later process to recover.
             Assert.Equal(1, recoveryExits);
-            Assert.DoesNotContain(events, static e => e is ResponseCompletedEvent or ResponseIncompleteEvent or ResponseFailedEvent);
+            Assert.DoesNotContain(events, static e => e is StreamingResponseCompletedUpdate or StreamingResponseIncompleteUpdate or StreamingResponseFailedUpdate);
         }
         else
         {
             Assert.Equal(0, recoveryExits);
-            Assert.IsType<ResponseIncompleteEvent>(events[^1]);
+            Assert.IsType<StreamingResponseIncompleteUpdate>(events[^1]);
         }
     }
 
@@ -415,42 +416,42 @@ public sealed class FoundryToolboxRequestLifetimeTests
             service);
     }
 
-    private static async Task<List<ResponseStreamEvent>> RunAsync(
+    private static async Task<List<StreamingResponseUpdate>> RunAsync(
         AgentFrameworkResponseHandler handler,
         string callId,
         string? responseId = null,
         string? conversationId = null,
-        IReadOnlyList<OutputItem>? history = null,
-        BinaryData? input = null,
+        IReadOnlyList<ResponseItem>? history = null,
+        IReadOnlyList<ResponseItem>? input = null,
         bool background = false,
         Action<Mock<ResponseContext>>? configureContext = null)
     {
-        var request = new CreateResponse
+        var request = new CreateResponseOptions
         {
             Model = "test",
-            Background = background ? true : null,
-            Conversation = conversationId is null ? null : BinaryData.FromString($"\"{conversationId}\""),
+            BackgroundModeEnabled = background ? true : null,
+            ConversationOptions = conversationId is null ? null : new ResponseConversationOptions(conversationId),
         };
-        request.Input = input ?? BinaryData.FromObjectAsJson(new[]
+        if (input is not null)
         {
-            new
+            foreach (ResponseItem item in input)
             {
-                type = "message",
-                id = "msg_1",
-                status = "completed",
-                role = "user",
-                content = new[] { new { type = "input_text", text = "What is the weather?" } },
-            },
-        });
+                request.InputItems.Add(item);
+            }
+        }
+        else
+        {
+            request.InputItems.Add(ResponseItem.CreateUserMessageItem("What is the weather?"));
+        }
 
         var context = new Mock<ResponseContext>(responseId ?? s_responseId) { CallBase = true };
         context.Setup(x => x.PlatformContext).Returns(new PlatformContext("user", callId));
-        context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(history ?? Array.Empty<OutputItem>());
-        context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<Item>());
+        context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(history ?? Array.Empty<ResponseItem>());
+        context.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<ResponseItem>());
         configureContext?.Invoke(context);
 
         using var timeout = new CancellationTokenSource(s_runTimeout);
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var responseEvent in handler.CreateAsync(request, context.Object, timeout.Token))
         {
             events.Add(responseEvent);

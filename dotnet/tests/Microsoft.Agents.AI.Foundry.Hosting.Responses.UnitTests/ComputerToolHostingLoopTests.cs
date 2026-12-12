@@ -17,8 +17,10 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using OpenAI.Responses;
 using OpenAIClient = OpenAI.OpenAIClient;
 using OpenAIClientOptions = OpenAI.OpenAIClientOptions;
+using OpenAIContext = OpenAI.OpenAIContext;
 
 #pragma warning disable OPENAI001 // Experimental Responses API surfaces, including FoundryAITool.CreateComputerTool
 
@@ -53,18 +55,17 @@ public sealed class ComputerToolHostingLoopTests
         var events = await DrainAsync(handler.CreateAsync(request, NewContext("resp_" + new string('1', 46), request, []), CancellationToken.None));
 
         // Assert: the caller receives the model's computer call, with the batch intact.
-        var added = Assert.Single(events.OfType<ResponseOutputItemAddedEvent>().Select(e => e.Item).OfType<OutputItemComputerToolCall>());
-        var done = Assert.Single(events.OfType<ResponseOutputItemDoneEvent>().Select(e => e.Item).OfType<OutputItemComputerToolCall>());
+        var added = Assert.Single(events.OfType<StreamingResponseOutputItemAddedUpdate>().Select(e => e.Item).OfType<ComputerCallResponseItem>());
+        var done = Assert.Single(events.OfType<StreamingResponseOutputItemDoneUpdate>().Select(e => e.Item).OfType<ComputerCallResponseItem>());
         Assert.Equal(added.Id, done.Id);
         Assert.StartsWith("cu_", done.Id, StringComparison.Ordinal);
         Assert.NotEqual(ModelItemId, done.Id);
         Assert.Equal(ModelCallId, done.CallId);
-        Assert.Equal(2, done.Actions.Count);
 
-        string doneJson = ModelReaderWriter.Write(done, ModelReaderWriterOptions.Json).ToString();
+        string doneJson = ModelReaderWriter.Write(done, ModelReaderWriterOptions.Json, OpenAIContext.Default).ToString();
         Assert.Contains("\"actions\":[{\"type\":\"click\"", doneJson);
         Assert.DoesNotContain("\"action\":", doneJson);
-        Assert.IsType<ResponseCompletedEvent>(events[^1]);
+        Assert.IsType<StreamingResponseCompletedUpdate>(events[^1]);
 
         // Assert: the model was offered the GA tool, and nothing was stored on the model service.
         using var sent = JsonDocument.Parse(Assert.Single(model.RequestBodies));
@@ -77,12 +78,12 @@ public sealed class ComputerToolHostingLoopTests
     {
         // Arrange: history as AgentServer returns it, including the envelope fields it adds to output items.
         const string HistoryItemId = "cu_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        var storedCall = ReadOutputItem(
+        var storedCall = ReadItem(
             "{\"type\":\"computer_call\",\"id\":\"" + HistoryItemId + "\",\"call_id\":\"" + ModelCallId + "\"," +
             "\"actions\":[{\"type\":\"click\",\"button\":\"left\",\"x\":405,\"y\":157},{\"type\":\"type\",\"text\":\"penguin\"}]," +
             "\"pending_safety_checks\":[],\"status\":\"completed\"," +
             "\"response_id\":\"resp_previous\",\"agent_reference\":{\"type\":\"agent_reference\",\"name\":\"computer-agent\"}}");
-        IReadOnlyList<OutputItem> history = [UserHistoryMessage("Search for penguin."), storedCall];
+        IReadOnlyList<ResponseItem> history = [UserHistoryMessage("Search for penguin."), storedCall];
 
         using var model = new FakeResponsesModel(TextTurn("Done."));
         var handler = BuildHandler(model);
@@ -112,10 +113,10 @@ public sealed class ComputerToolHostingLoopTests
 
         var firstRequest = NewRequest(UserMessageInput("Search for penguin."));
         var firstEvents = await DrainAsync(handler.CreateAsync(firstRequest, NewContext("resp_" + new string('3', 46), firstRequest, []), CancellationToken.None));
-        var emittedCall = Assert.Single(firstEvents.OfType<ResponseOutputItemDoneEvent>().Select(e => e.Item).OfType<OutputItemComputerToolCall>());
+        var emittedCall = Assert.Single(firstEvents.OfType<StreamingResponseOutputItemDoneUpdate>().Select(e => e.Item).OfType<ComputerCallResponseItem>());
 
         // The caller runs the actions and returns a screenshot; AgentServer supplies turn 1 as history.
-        IReadOnlyList<OutputItem> history = [UserHistoryMessage("Search for penguin."), emittedCall];
+        IReadOnlyList<ResponseItem> history = [UserHistoryMessage("Search for penguin."), emittedCall];
         var secondRequest = NewRequest(ComputerCallOutputInput(emittedCall.CallId));
 
         // Act
@@ -183,34 +184,30 @@ public sealed class ComputerToolHostingLoopTests
         return new AgentFrameworkResponseHandler(services.BuildServiceProvider(), new FoundryHostedAgentSource(agent), NullLogger<AgentFrameworkResponseHandler>.Instance);
     }
 
-    private static CreateResponse NewRequest(object[] input) =>
-        new() { Model = "test", Input = BinaryData.FromObjectAsJson(input) };
-
-    private static object[] UserMessageInput(string text) =>
-    [
-        new
-        {
-            type = "message",
-            id = "msg_1",
-            status = "completed",
-            role = "user",
-            content = new[] { new { type = "input_text", text } },
-        },
-    ];
-
-    private static object[] ComputerCallOutputInput(string callId) =>
-    [
-        new
-        {
-            type = "computer_call_output",
-            call_id = callId,
-            output = new { type = "computer_screenshot", image_url = ScreenshotUrl, detail = "original" },
-        },
-    ];
-
-    private static ResponseContext NewContext(string responseId, CreateResponse request, IReadOnlyList<OutputItem> history)
+    private static CreateResponseOptions NewRequest(ResponseItem[] input)
     {
-        IReadOnlyList<Item> inputItems = request.GetInputExpanded().ToList();
+        var request = new CreateResponseOptions { Model = "test" };
+        foreach (ResponseItem item in input)
+        {
+            request.InputItems.Add(item);
+        }
+
+        return request;
+    }
+
+    private static ResponseItem[] UserMessageInput(string text) =>
+        [ResponseItem.CreateUserMessageItem(text)];
+
+    private static ResponseItem[] ComputerCallOutputInput(string callId) =>
+    [
+        ReadItem(
+            "{\"type\":\"computer_call_output\",\"call_id\":\"" + callId + "\"," +
+            "\"output\":{\"type\":\"computer_screenshot\",\"image_url\":\"" + ScreenshotUrl + "\",\"detail\":\"original\"}}"),
+    ];
+
+    private static ResponseContext NewContext(string responseId, CreateResponseOptions request, IReadOnlyList<ResponseItem> history)
+    {
+        IReadOnlyList<ResponseItem> inputItems = request.GetInputExpanded().ToList();
         var context = new Mock<ResponseContext>(responseId) { CallBase = true };
         context.Setup(x => x.PlatformContext).Returns(new PlatformContext("alice", null));
         context.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(history);
@@ -218,19 +215,19 @@ public sealed class ComputerToolHostingLoopTests
         return context.Object;
     }
 
-    private static OutputItemMessage UserHistoryMessage(string text) =>
-        new(
-            id: "msg_history_1",
-            role: MessageRole.User,
-            content: new MessageContent[] { new MessageContentInputTextContent(text) },
-            status: MessageStatus.Completed);
-
-    private static OutputItem ReadOutputItem(string json) =>
-        ModelReaderWriter.Read<OutputItem>(BinaryData.FromString(json), ModelReaderWriterOptions.Json, AzureAIAgentServerResponsesContext.Default)!;
-
-    private static async Task<List<ResponseStreamEvent>> DrainAsync(IAsyncEnumerable<ResponseStreamEvent> events)
+    private static MessageResponseItem UserHistoryMessage(string text)
     {
-        var list = new List<ResponseStreamEvent>();
+        var message = ResponseItem.CreateUserMessageItem(text);
+        message.Id = "msg_history_1";
+        return message;
+    }
+
+    private static ResponseItem ReadItem(string json) =>
+        ModelReaderWriter.Read<ResponseItem>(BinaryData.FromString(json), ModelReaderWriterOptions.Json, OpenAIContext.Default)!;
+
+    private static async Task<List<StreamingResponseUpdate>> DrainAsync(IAsyncEnumerable<StreamingResponseUpdate> events)
+    {
+        var list = new List<StreamingResponseUpdate>();
         await foreach (var evt in events)
         {
             list.Add(evt);

@@ -6,12 +6,12 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
-using Azure.AI.AgentServer.Responses.Models;
 using Microsoft.Agents.AI.Workflows;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using OpenAI.Responses;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
 
@@ -43,13 +43,13 @@ public class AgentFrameworkResponseHandlerWorkflowTests
         var events = await CollectEventsAsync(handler, request, context);
 
         // Assert: should have lifecycle events + at least one text output + terminal
-        Assert.IsType<ResponseCreatedEvent>(events[0]);
-        Assert.IsType<ResponseInProgressEvent>(events[1]);
+        Assert.IsType<StreamingResponseCreatedUpdate>(events[0]);
+        Assert.IsType<StreamingResponseInProgressUpdate>(events[1]);
         Assert.True(events.Count >= 4, $"Expected at least 4 events, got {events.Count}");
 
         var lastEvent = events[^1];
         Assert.True(
-            lastEvent is ResponseCompletedEvent || lastEvent is ResponseFailedEvent,
+            lastEvent is StreamingResponseCompletedUpdate || lastEvent is StreamingResponseFailedUpdate,
             $"Expected terminal event, got {lastEvent.GetType().Name}");
     }
 
@@ -74,11 +74,11 @@ public class AgentFrameworkResponseHandlerWorkflowTests
         // Assert: should have workflow action events for executor lifecycle
         var lastEvent = events[^1];
         Assert.True(
-            lastEvent is ResponseCompletedEvent || lastEvent is ResponseFailedEvent,
+            lastEvent is StreamingResponseCompletedUpdate || lastEvent is StreamingResponseFailedUpdate,
             $"Expected terminal event, got {lastEvent.GetType().Name}");
 
         // Should have output item events (either text messages or workflow actions)
-        Assert.True(events.OfType<ResponseOutputItemAddedEvent>().Any(),
+        Assert.True(events.OfType<StreamingResponseOutputItemAddedUpdate>().Any(),
             "Expected at least one output item from the workflow");
     }
 
@@ -100,13 +100,13 @@ public class AgentFrameworkResponseHandlerWorkflowTests
         var events = await CollectEventsAsync(handler, request, context);
 
         // Assert: should have lifecycle events + error/failure indicator
-        Assert.IsType<ResponseCreatedEvent>(events[0]);
-        Assert.IsType<ResponseInProgressEvent>(events[1]);
+        Assert.IsType<StreamingResponseCreatedUpdate>(events[0]);
+        Assert.IsType<StreamingResponseInProgressUpdate>(events[1]);
 
         var lastEvent = events[^1];
         // Workflow errors surface as either Failed or Completed (depending on error handling)
         Assert.True(
-            lastEvent is ResponseCompletedEvent || lastEvent is ResponseFailedEvent,
+            lastEvent is StreamingResponseCompletedUpdate || lastEvent is StreamingResponseFailedUpdate,
             $"Expected terminal event, got {lastEvent.GetType().Name}");
     }
 
@@ -127,7 +127,7 @@ public class AgentFrameworkResponseHandlerWorkflowTests
         var events = await CollectEventsAsync(handler, request, context);
 
         // Assert: workflow should produce OutputItemAdded events for executor lifecycle
-        var addedEvents = events.OfType<ResponseOutputItemAddedEvent>().ToList();
+        var addedEvents = events.OfType<StreamingResponseOutputItemAddedUpdate>().ToList();
         Assert.True(addedEvents.Count >= 1,
             $"Expected at least 1 output item added event, got {addedEvents.Count}");
     }
@@ -144,7 +144,7 @@ public class AgentFrameworkResponseHandlerWorkflowTests
         var events = await CollectEventsAsync(handler, CreateRequest("Test factory workflow"), CreateMockContext().Object);
 
         // Assert: the response ran with an agent that stores its checkpoints in Foundry.
-        Assert.IsType<ResponseCreatedEvent>(events[0]);
+        Assert.IsType<StreamingResponseCreatedUpdate>(events[0]);
         Assert.True(events.Count >= 3, $"Expected at least 3 events, got {events.Count}");
         Assert.NotEmpty(store.Agents);
         Assert.All(store.Agents, agent =>
@@ -183,7 +183,7 @@ public class AgentFrameworkResponseHandlerWorkflowTests
         var events = await CollectEventsAsync(handler, CreateRequest("Test factory workflow"), CreateMockContext().Object);
 
         // Assert
-        Assert.IsType<ResponseCreatedEvent>(events[0]);
+        Assert.IsType<StreamingResponseCreatedUpdate>(events[0]);
         Assert.NotEmpty(store.Agents);
         Assert.All(store.Agents, agent => Assert.True(WorkflowAgentExtensions.UsesFoundryCheckpointing(agent)));
     }
@@ -221,7 +221,7 @@ public class AgentFrameworkResponseHandlerWorkflowTests
             executionEnvironment: InProcessExecution.OffThread);
         var (handler, request, context) = CreateHandlerWithAgent(workflowAgent, "Hello");
         using var cts = new CancellationTokenSource();
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
 
         async Task ExecuteAsync()
         {
@@ -240,10 +240,10 @@ public class AgentFrameworkResponseHandlerWorkflowTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             async () => await execution.WaitAsync(TimeSpan.FromSeconds(5)));
         await innerAgent.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.DoesNotContain(events, evt => evt is ResponseCompletedEvent);
+        Assert.DoesNotContain(events, evt => evt is StreamingResponseCompletedUpdate);
     }
 
-    private static (AgentFrameworkResponseHandler handler, CreateResponse request, ResponseContext context)
+    private static (AgentFrameworkResponseHandler handler, CreateResponseOptions request, ResponseContext context)
         CreateHandlerWithAgent(
             AIAgent agent,
             string userMessage,
@@ -262,13 +262,13 @@ public class AgentFrameworkResponseHandlerWorkflowTests
             {
                 ResilientBackground = resilient,
             });
-        var request = new CreateResponse
+        var request = new CreateResponseOptions
         {
             Model = "test",
-            Background = resilient,
-            Store = resilient,
+            BackgroundModeEnabled = resilient,
+            StoredOutputEnabled = resilient,
         };
-        request.Input = CreateUserInput(userMessage);
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem(userMessage));
         var mockContext = CreateMockContext();
 
         return (handler, request, mockContext.Object);
@@ -301,35 +301,29 @@ public class AgentFrameworkResponseHandlerWorkflowTests
             executionEnvironment: InProcessExecution.OffThread);
     }
 
-    private static CreateResponse CreateRequest(string userMessage) =>
-        new() { Model = "test", Input = CreateUserInput(userMessage) };
-
-    private static BinaryData CreateUserInput(string text)
+    private static CreateResponseOptions CreateRequest(string userMessage)
     {
-        return BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_in_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text } }
-            }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem(userMessage));
+        return request;
     }
 
     private static Mock<ResponseContext> CreateMockContext()
     {
         var mock = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         mock.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         mock.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         return mock;
     }
 
-    private static async Task<List<ResponseStreamEvent>> CollectEventsAsync(
+    private static async Task<List<StreamingResponseUpdate>> CollectEventsAsync(
         AgentFrameworkResponseHandler handler,
-        CreateResponse request,
+        CreateResponseOptions request,
         ResponseContext context)
     {
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in handler.CreateAsync(request, context, CancellationToken.None))
         {
             events.Add(evt);

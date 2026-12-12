@@ -8,15 +8,14 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
-using Azure.AI.AgentServer.Responses.Models;
+using Azure.AI.Extensions.OpenAI;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using OpenAI.Responses;
 using ChatCompletionOptions = OpenAI.Chat.ChatCompletionOptions;
-using CreateResponseOptions = OpenAI.Responses.CreateResponseOptions;
-using IncludedResponseProperty = OpenAI.Responses.IncludedResponseProperty;
 using MeaiTextContent = Microsoft.Extensions.AI.TextContent;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
@@ -35,21 +34,17 @@ public class AgentFrameworkResponseHandlerTests
 
         var handler = new AgentFrameworkResponseHandler(sp, new FoundryHostedAgentSource(agent), NullLogger<AgentFrameworkResponseHandler>.Instance);
 
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Hello" } } }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
 
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         mockContext.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         mockContext.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
         {
             events.Add(evt);
@@ -57,8 +52,8 @@ public class AgentFrameworkResponseHandlerTests
 
         // Assert
         Assert.True(events.Count >= 4, $"Expected at least 4 events, got {events.Count}");
-        Assert.IsType<ResponseCreatedEvent>(events[0]);
-        Assert.IsType<ResponseInProgressEvent>(events[1]);
+        Assert.IsType<StreamingResponseCreatedUpdate>(events[0]);
+        Assert.IsType<StreamingResponseInProgressUpdate>(events[1]);
     }
 
     [Theory]
@@ -79,7 +74,7 @@ public class AgentFrameworkResponseHandlerTests
 
         var handler = new AgentFrameworkResponseHandler(sp, new FoundryHostedAgentSource(agent), NullLogger<AgentFrameworkResponseHandler>.Instance);
 
-        var request = new CreateResponse { Model = string.Equals(selector, "model", StringComparison.Ordinal) ? "other-agent" : "test" };
+        var request = new CreateResponseOptions { Model = string.Equals(selector, "model", StringComparison.Ordinal) ? "other-agent" : "test" };
         if (string.Equals(selector, "agent_reference", StringComparison.Ordinal))
         {
             request.AgentReference = new AgentReference("other-agent");
@@ -87,32 +82,26 @@ public class AgentFrameworkResponseHandlerTests
 
         if (string.Equals(selector, "entity_id", StringComparison.Ordinal))
         {
-            var metadata = new Metadata();
-            metadata.AdditionalProperties["entity_id"] = "other-agent";
-            request.Metadata = metadata;
+            request.Metadata["entity_id"] = "other-agent";
         }
 
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Hello" } } }
-        });
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
 
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         mockContext.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         mockContext.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
         {
             events.Add(evt);
         }
 
         // Assert
-        Assert.IsType<ResponseCreatedEvent>(events[0]);
+        Assert.IsType<StreamingResponseCreatedUpdate>(events[0]);
         Assert.NotNull(agent.CapturedMessages);
         Assert.Null(registeredAgent.CapturedMessages);
     }
@@ -146,11 +135,11 @@ public class AgentFrameworkResponseHandlerTests
         // Arrange: AddFoundryResponses always registers a store, so only a handler built without it lacks one.
         var sp = new ServiceCollection().BuildServiceProvider();
         var handler = new AgentFrameworkResponseHandler(sp, new FoundryHostedAgentSource(CreateTestAgent("unused")), NullLogger<AgentFrameworkResponseHandler>.Instance);
-        var request = new CreateResponse { Model = "test" };
+        var request = new CreateResponseOptions { Model = "test" };
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
         {
             await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
@@ -178,21 +167,17 @@ public class AgentFrameworkResponseHandlerTests
 
         var handler = new AgentFrameworkResponseHandler(sp, agentSource, NullLogger<AgentFrameworkResponseHandler>.Instance);
 
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Hello" } } }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
 
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         mockContext.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         mockContext.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
         {
             await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
@@ -217,33 +202,20 @@ public class AgentFrameworkResponseHandlerTests
 
         var handler = new AgentFrameworkResponseHandler(sp, new FoundryHostedAgentSource(agent), NullLogger<AgentFrameworkResponseHandler>.Instance);
 
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Hello" } } }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
 
-        var historyItem = new OutputItemMessage(
-            id: "hist_1",
-            role: MessageRole.Assistant,
-            content: [new MessageContentOutputTextContent(
-                "Previous response",
-                Array.Empty<Annotation>(),
-                Array.Empty<LogProb>())],
-            status: MessageStatus.Completed);
+        var historyItem = NewHistoryMessageItem("hist_1", "Previous response");
 
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         mockContext.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new OutputItem[] { historyItem });
+            .ReturnsAsync(new ResponseItem[] { historyItem });
         mockContext.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
-        var events = new List<ResponseStreamEvent>();
-        await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
+        await foreach (var _ in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
         {
-            events.Add(evt);
         }
 
         // Assert
@@ -265,28 +237,20 @@ public class AgentFrameworkResponseHandlerTests
 
         var handler = new AgentFrameworkResponseHandler(sp, new FoundryHostedAgentSource(agent), NullLogger<AgentFrameworkResponseHandler>.Instance);
 
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Raw input" } } }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Raw input"));
 
-        var inputItem = new ItemMessage(
-            MessageRole.Assistant,
-            [new MessageContentInputTextContent("Resolved input")]);
+        var inputItem = ResponseItem.CreateAssistantMessageItem("Resolved input");
 
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         mockContext.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         mockContext.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new Item[] { inputItem });
+            .ReturnsAsync(new ResponseItem[] { inputItem });
 
         // Act
-        var events = new List<ResponseStreamEvent>();
-        await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
+        await foreach (var _ in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
         {
-            events.Add(evt);
         }
 
         // Assert
@@ -307,24 +271,18 @@ public class AgentFrameworkResponseHandlerTests
 
         var handler = new AgentFrameworkResponseHandler(sp, new FoundryHostedAgentSource(agent), NullLogger<AgentFrameworkResponseHandler>.Instance);
 
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Raw input" } } }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Raw input"));
 
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         mockContext.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         mockContext.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
-        var events = new List<ResponseStreamEvent>();
-        await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
+        await foreach (var _ in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
         {
-            events.Add(evt);
         }
 
         // Assert
@@ -345,28 +303,22 @@ public class AgentFrameworkResponseHandlerTests
 
         var handler = new AgentFrameworkResponseHandler(sp, new FoundryHostedAgentSource(agent), NullLogger<AgentFrameworkResponseHandler>.Instance);
 
-        var request = new CreateResponse
+        var request = new CreateResponseOptions
         {
             Model = "test",
             Instructions = "You are a helpful assistant.",
         };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Hello" } } }
-        });
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
 
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         mockContext.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         mockContext.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
-        var events = new List<ResponseStreamEvent>();
-        await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
+        await foreach (var _ in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
         {
-            events.Add(evt);
         }
 
         // Assert
@@ -386,30 +338,26 @@ public class AgentFrameworkResponseHandlerTests
 
         var handler = new AgentFrameworkResponseHandler(sp, new FoundryHostedAgentSource(agent), NullLogger<AgentFrameworkResponseHandler>.Instance);
 
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Hello" } } }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
 
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         mockContext.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         mockContext.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act — collect all events
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
         {
             events.Add(evt);
         }
 
         // Assert — should contain created, in_progress, and failed (with real error message)
-        Assert.Contains(events, e => e is ResponseCreatedEvent);
-        Assert.Contains(events, e => e is ResponseInProgressEvent);
-        var failedEvent = Assert.Single(events.OfType<ResponseFailedEvent>());
+        Assert.Contains(events, e => e is StreamingResponseCreatedUpdate);
+        Assert.Contains(events, e => e is StreamingResponseInProgressUpdate);
+        var failedEvent = Assert.Single(events.OfType<StreamingResponseFailedUpdate>());
         Assert.Contains("Agent crashed", failedEvent.Response.Error.Message);
     }
 
@@ -424,21 +372,17 @@ public class AgentFrameworkResponseHandlerTests
 
         var handler = new AgentFrameworkResponseHandler(sp, new FoundryHostedAgentSource(agent), NullLogger<AgentFrameworkResponseHandler>.Instance);
 
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Hello" } } }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
 
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         mockContext.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         mockContext.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
 
         using var cts = new CancellationTokenSource();
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
 
         async Task ExecuteAsync()
         {
@@ -457,7 +401,7 @@ public class AgentFrameworkResponseHandlerTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             async () => await execution.WaitAsync(TimeSpan.FromSeconds(5)));
         await agent.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.DoesNotContain(events, evt => evt is ResponseCompletedEvent);
+        Assert.DoesNotContain(events, evt => evt is StreamingResponseCompletedUpdate);
     }
 
     [Fact]
@@ -471,21 +415,17 @@ public class AgentFrameworkResponseHandlerTests
 
         var handler = new AgentFrameworkResponseHandler(sp, new FoundryHostedAgentSource(agent), NullLogger<AgentFrameworkResponseHandler>.Instance);
 
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Hello" } } }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
 
         var mockContext = new Mock<ResponseContext>("resp_" + new string('0', 46)) { CallBase = true };
         mockContext.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<OutputItem>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
         mockContext.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<Item>());
+            .ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act — OTel wrapping must not break the stream
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in handler.CreateAsync(request, mockContext.Object, CancellationToken.None))
         {
             events.Add(evt);
@@ -493,8 +433,8 @@ public class AgentFrameworkResponseHandlerTests
 
         // Assert — stream events are still produced correctly through the wrapper
         Assert.True(events.Count >= 4, $"Expected at least 4 events, got {events.Count}");
-        Assert.IsType<ResponseCreatedEvent>(events[0]);
-        Assert.IsType<ResponseInProgressEvent>(events[1]);
+        Assert.IsType<StreamingResponseCreatedUpdate>(events[0]);
+        Assert.IsType<StreamingResponseInProgressUpdate>(events[1]);
     }
 
     #region Resume detection
@@ -508,18 +448,17 @@ public class AgentFrameworkResponseHandlerTests
         var captured = new List<ChatMessage>();
         var agent = new ChatClientAgent(CreateCapturingChatClient(captured), new ChatClientAgentOptions { Name = "keeps-nothing" });
         var handler = BuildHandlerWith(agent, new TestAgentSessionStore());
-        var request = new CreateResponse { Model = "test" };
-        request.Conversation = BinaryData.FromString("\"conv-known\"");
-        request.Input = BinaryData.FromObjectAsJson(new[]
+        var request = new CreateResponseOptions
         {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "new question" } } }
-        });
+            Model = "test",
+            ConversationOptions = new ResponseConversationOptions("conv-known"),
+        };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("new question"));
         var ctx = new Mock<ResponseContext>("resp_" + new string('4', 46)) { CallBase = true };
         ctx.Setup(x => x.PlatformContext).Returns(new PlatformContext("alice", null));
         ctx.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>()))
            .ReturnsAsync([NewHistoryMessageItem("msg_hist_1", "earlier turn")]);
-        ctx.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<Item>());
+        ctx.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<ResponseItem>());
 
         // Act
         await DrainEventsAsync(handler.CreateAsync(request, ctx.Object, CancellationToken.None));
@@ -605,10 +544,10 @@ public class AgentFrameworkResponseHandlerTests
         // Assert: both turns run to completion. The host owns history for this agent, so the agent's
         // policy of refusing a second history manager must not be left to fire on the host's own
         // registration.
-        Assert.Contains("ResponseCompletedEvent", first);
-        Assert.DoesNotContain("ResponseFailedEvent", first);
-        Assert.Contains("ResponseCompletedEvent", second);
-        Assert.DoesNotContain("ResponseFailedEvent", second);
+        Assert.Contains(nameof(StreamingResponseCompletedUpdate), first);
+        Assert.DoesNotContain(nameof(StreamingResponseFailedUpdate), first);
+        Assert.Contains(nameof(StreamingResponseCompletedUpdate), second);
+        Assert.DoesNotContain(nameof(StreamingResponseFailedUpdate), second);
     }
 
     private static async Task<List<string>> CollectEventNamesAsync(
@@ -624,24 +563,23 @@ public class AgentFrameworkResponseHandlerTests
         return names;
     }
 
-    private static CreateResponse NewConversationTurn(string conversationId, string text)
+    private static CreateResponseOptions NewConversationTurn(string conversationId, string text)
     {
-        var request = new CreateResponse { Model = "test" };
-        request.Conversation = BinaryData.FromString($"\"{conversationId}\"");
-        request.Input = BinaryData.FromObjectAsJson(new[]
+        var request = new CreateResponseOptions
         {
-            new { type = "message", id = "msg_" + Guid.NewGuid().ToString("N")[..8], status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text } } }
-        });
+            Model = "test",
+            ConversationOptions = new ResponseConversationOptions(conversationId),
+        };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem(text));
         return request;
     }
 
-    private static ResponseContext NewServingContext(string responseId, IReadOnlyList<OutputItem> history)
+    private static ResponseContext NewServingContext(string responseId, IReadOnlyList<ResponseItem> history)
     {
         var ctx = new Mock<ResponseContext>(responseId) { CallBase = true };
         ctx.Setup(x => x.PlatformContext).Returns(new PlatformContext("alice", null));
         ctx.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(history);
-        ctx.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<Item>());
+        ctx.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<ResponseItem>());
         return ctx.Object;
     }
 
@@ -852,7 +790,7 @@ public class AgentFrameworkResponseHandlerTests
             NewContextServing("resp_" + new string('3', 45) + "0", []),
             CancellationToken.None)));
 
-        Assert.Equal("agent_stored_output_not_disabled", failure.Error.Code);
+        Assert.Equal(new ResponseErrorCode("agent_stored_output_not_disabled"), failure.Error.Code);
         Assert.Equal(501, failure.StatusCode);
     }
 
@@ -878,7 +816,7 @@ public class AgentFrameworkResponseHandlerTests
         var handler = BuildHandlerWith(agent, store);
 
         // Act
-        var firstEvents = new List<ResponseStreamEvent>();
+        var firstEvents = new List<StreamingResponseUpdate>();
         await foreach (var evt in handler.CreateAsync(
             NewConversationRequest("conv-harness-local", "first question", store: true),
             NewContextServing("resp_" + new string('a', 46), []),
@@ -893,7 +831,7 @@ public class AgentFrameworkResponseHandlerTests
         var savedSession = Assert.IsType<ChatClientAgentSession>(
             await store.GetSessionAsync(agent, storageKey, CancellationToken.None));
 
-        var secondEvents = new List<ResponseStreamEvent>();
+        var secondEvents = new List<StreamingResponseUpdate>();
         await foreach (var evt in handler.CreateAsync(
             NewConversationRequest("conv-harness-local", "second question", store: true),
             NewContextServing("resp_" + new string('b', 46), []),
@@ -903,8 +841,8 @@ public class AgentFrameworkResponseHandlerTests
         }
 
         // Assert: the local marker survives the session round-trip, but is never sent to the model.
-        Assert.Contains(firstEvents, evt => evt is ResponseCompletedEvent);
-        Assert.Contains(secondEvents, evt => evt is ResponseCompletedEvent);
+        Assert.Contains(firstEvents, evt => evt is StreamingResponseCompletedUpdate);
+        Assert.Contains(secondEvents, evt => evt is StreamingResponseCompletedUpdate);
         Assert.Equal("_agent_local_chat_history", savedSession.ConversationId);
         Assert.Equal(2, requests.Count);
         Assert.Single(requests[1].Messages, message => message.Text.Contains("first question", StringComparison.Ordinal));
@@ -944,7 +882,7 @@ public class AgentFrameworkResponseHandlerTests
             CancellationToken.None)));
 
         // Assert: a real service conversation ID remains a hosting misconfiguration.
-        Assert.Equal(HostedStoredOutputCompatibility.MisconfiguredAgentErrorCode, failure.Error.Code);
+        Assert.Equal(new ResponseErrorCode(HostedStoredOutputCompatibility.MisconfiguredAgentErrorCode), failure.Error.Code);
         Assert.Equal(HostedStoredOutputCompatibility.MisconfiguredAgentStatusCode, failure.StatusCode);
     }
 
@@ -984,7 +922,7 @@ public class AgentFrameworkResponseHandlerTests
         // Assert: a turn this container will not stand behind is never announced as completed first.
         // Telling the caller it finished and then dropping the connection leaves two different answers
         // for the same turn.
-        Assert.DoesNotContain("ResponseCompletedEvent", seen);
+        Assert.DoesNotContain(nameof(StreamingResponseCompletedUpdate), seen);
     }
 
     [Fact]
@@ -1015,7 +953,7 @@ public class AgentFrameworkResponseHandlerTests
 
         // Assert: nothing is checked and nothing is refused. The agent is left to run against its own
         // service exactly as the container built it.
-        Assert.DoesNotContain("ResponseFailedEvent", names);
+        Assert.DoesNotContain(nameof(StreamingResponseFailedUpdate), names);
     }
 
     [Fact]
@@ -1252,7 +1190,7 @@ public class AgentFrameworkResponseHandlerTests
         var handler = BuildHandlerWith(agent, new TestAgentSessionStore());
 
         // Act
-        var events = new List<ResponseStreamEvent>();
+        var events = new List<StreamingResponseUpdate>();
         await foreach (var evt in handler.CreateAsync(
             NewConversationRequest("conv-citation", "a question", store: true),
             NewContextServing("resp_" + new string('c', 46), []),
@@ -1262,30 +1200,30 @@ public class AgentFrameworkResponseHandlerTests
         }
 
         // Assert
-        var annotationEvent = Assert.Single(events.OfType<ResponseOutputTextAnnotationAddedEvent>());
-        var citation = Assert.IsType<UrlCitationBody>(annotationEvent.Annotation);
-        Assert.Equal(new Uri("https://example.com/doc"), citation.Url);
+        var annotationEvent = Assert.Single(events.OfType<StreamingResponseOutputTextAnnotationAddedUpdate>());
+        var citation = Assert.IsType<UriCitationMessageAnnotation>(annotationEvent.Annotation);
+        Assert.Equal(new Uri("https://example.com/doc"), citation.Uri);
         Assert.Equal("Example Document", citation.Title);
     }
 
-    private static CreateResponse NewConversationRequest(string conversationId, string text, bool store)
+    private static CreateResponseOptions NewConversationRequest(string conversationId, string text, bool store)
     {
-        var request = new CreateResponse { Model = "test", Store = store };
-        request.Conversation = BinaryData.FromString($"\"{conversationId}\"");
-        request.Input = BinaryData.FromObjectAsJson(new[]
+        var request = new CreateResponseOptions
         {
-            new { type = "message", id = "msg_" + Guid.NewGuid().ToString("N")[..8], status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text } } }
-        });
+            Model = "test",
+            StoredOutputEnabled = store,
+            ConversationOptions = new ResponseConversationOptions(conversationId),
+        };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem(text));
         return request;
     }
 
-    private static ResponseContext NewContextServing(string responseId, IReadOnlyList<OutputItem> history)
+    private static ResponseContext NewContextServing(string responseId, IReadOnlyList<ResponseItem> history)
     {
         var ctx = new Mock<ResponseContext>(responseId) { CallBase = true };
         ctx.Setup(x => x.PlatformContext).Returns(new PlatformContext("alice", null));
         ctx.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(history);
-        ctx.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<Item>());
+        ctx.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<ResponseItem>());
         return ctx.Object;
     }
 
@@ -1306,12 +1244,12 @@ public class AgentFrameworkResponseHandlerTests
         return serialized.GetRawText();
     }
 
-    private static OutputItemMessage NewHistoryMessageItem(string id, string text) =>
-        new(
-            id: id,
-            role: MessageRole.Assistant,
-            content: [new MessageContentOutputTextContent(text, Array.Empty<Annotation>(), Array.Empty<LogProb>())],
-            status: MessageStatus.Completed);
+    private static MessageResponseItem NewHistoryMessageItem(string id, string text)
+    {
+        var msg = ResponseItem.CreateAssistantMessageItem(text);
+        msg.Id = id;
+        return msg;
+    }
 
     private static IChatClient CreateCapturingChatClient(List<ChatMessage> captured, string? conversationId = null)
     {
@@ -1664,22 +1602,18 @@ public class AgentFrameworkResponseHandlerTests
             hostingOptions ?? new FoundryResponsesServerOptions());
     }
 
-    private static (CreateResponse Request, Mock<ResponseContext> Context) BuildChainRequest(string responseId, string? callId)
+    private static (CreateResponseOptions Request, Mock<ResponseContext> Context) BuildChainRequest(string responseId, string? callId)
     {
-        var request = new CreateResponse { Model = "test" };
-        request.Input = BinaryData.FromObjectAsJson(new[]
-        {
-            new { type = "message", id = "msg_1", status = "completed", role = "user",
-                  content = new[] { new { type = "input_text", text = "Hello" } } }
-        });
+        var request = new CreateResponseOptions { Model = "test" };
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem("Hello"));
         var ctx = new Mock<ResponseContext>(responseId) { CallBase = true };
         ctx.Setup(x => x.PlatformContext).Returns(new PlatformContext("alice", callId));
-        ctx.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<OutputItem>());
-        ctx.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<Item>());
+        ctx.Setup(x => x.GetHistoryAsync(It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<ResponseItem>());
+        ctx.Setup(x => x.GetInputItemsAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<ResponseItem>());
         return (request, ctx);
     }
 
-    private static async Task DrainEventsAsync(IAsyncEnumerable<ResponseStreamEvent> stream)
+    private static async Task DrainEventsAsync(IAsyncEnumerable<StreamingResponseUpdate> stream)
     {
         await foreach (var _ in stream)
         {

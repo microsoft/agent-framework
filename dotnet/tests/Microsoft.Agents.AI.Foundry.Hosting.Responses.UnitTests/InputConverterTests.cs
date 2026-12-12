@@ -7,11 +7,9 @@ using System.Text.Json;
 using Azure.AI.AgentServer.Responses;
 using Azure.AI.AgentServer.Responses.Models;
 using Microsoft.Extensions.AI;
+using OpenAI.Responses;
 using MeaiTextContent = Microsoft.Extensions.AI.TextContent;
-using OpenAIComputerCallActionKind = OpenAI.Responses.ComputerCallActionKind;
-using OpenAIComputerCallOutputResponseItem = OpenAI.Responses.ComputerCallOutputResponseItem;
-using OpenAIComputerCallResponseItem = OpenAI.Responses.ComputerCallResponseItem;
-using OpenAIComputerCallStatus = OpenAI.Responses.ComputerCallStatus;
+using OpenAIContext = OpenAI.OpenAIContext;
 
 #pragma warning disable OPENAI001 // Experimental Responses API surfaces
 
@@ -22,8 +20,7 @@ public class InputConverterTests
     [Fact]
     public void ConvertInputToMessages_EmptyRequest_ReturnsEmptyList()
     {
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(Array.Empty<object>());
+        var request = CreateRequestWithInput(Array.Empty<object>());
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -45,8 +42,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -69,8 +65,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -96,8 +91,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -139,8 +133,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -153,7 +146,7 @@ public class InputConverterTests
     [Fact]
     public void ConvertToChatOptions_SetsTemperatureAndTopP()
     {
-        var request = new CreateResponse { Temperature = 0.7, TopP = 0.9, MaxOutputTokens = 1000, Model = "gpt-4o" };
+        var request = new CreateResponseOptions { Temperature = 0.7f, TopP = 0.9f, MaxOutputTokenCount = 1000, Model = "gpt-4o" };
 
         var options = InputConverter.ConvertToChatOptions(request);
 
@@ -166,7 +159,7 @@ public class InputConverterTests
     [Fact]
     public void ConvertToChatOptions_NullValues_SetsNulls()
     {
-        var request = new CreateResponse();
+        var request = new CreateResponseOptions();
 
         var options = InputConverter.ConvertToChatOptions(request);
 
@@ -178,15 +171,8 @@ public class InputConverterTests
     [Fact]
     public void ConvertOutputItemsToMessages_OutputMessage_ReturnsAssistantMessage()
     {
-        var textContent = new MessageContentOutputTextContent(
-            "Hello from assistant",
-            Array.Empty<Annotation>(),
-            Array.Empty<LogProb>());
-        var outputMsg = new OutputItemMessage(
-            id: "out_001",
-            role: MessageRole.Assistant,
-            content: [textContent],
-            status: MessageStatus.Completed);
+        var outputMsg = ResponseItem.CreateAssistantMessageItem("Hello from assistant");
+        outputMsg.Id = "out_001";
 
         var messages = InputConverter.ConvertOutputItemsToMessages([outputMsg]);
 
@@ -203,17 +189,16 @@ public class InputConverterTests
     {
         // Arrange
         var imageUri = new Uri("https://example.com/chart.png");
-        const string FileData = "data:application/pdf;base64,JVBERg==";
-        var outputMessage = new OutputItemMessage(
-            id: "out_attachments",
-            role: role,
-            content:
-            [
-                new MessageContentInputTextContent("Review these attachments."),
-                new MessageContentInputImageContent(ImageDetail.Auto) { ImageUrl = imageUri },
-                new MessageContentInputFileContent { FileData = FileData, Filename = "report.pdf" },
-            ],
-            status: MessageStatus.Completed);
+        ResponseContentPart[] parts =
+        [
+            ResponseContentPart.CreateInputTextPart("Review these attachments."),
+            ResponseContentPart.CreateInputImagePart(imageUri, ResponseImageDetailLevel.Auto),
+            ResponseContentPart.CreateInputFilePart(BinaryData.FromBytes("%PDF"u8.ToArray()), "application/pdf", "report.pdf"),
+        ];
+        var outputMessage = role == MessageRole.Developer
+            ? ResponseItem.CreateDeveloperMessageItem(parts)
+            : ResponseItem.CreateSystemMessageItem(parts);
+        outputMessage.Id = "out_attachments";
 
         // Act
         var message = Assert.Single(InputConverter.ConvertOutputItemsToMessages([outputMessage]));
@@ -236,10 +221,10 @@ public class InputConverterTests
     [Fact]
     public void ConvertOutputItemsToMessages_FunctionToolCall_ReturnsAssistantMessage()
     {
-        var funcCall = new OutputItemFunctionToolCall(
+        var funcCall = new FunctionCallResponseItem(
             callId: "call_abc",
-            name: "search",
-            arguments: "{\"query\": \"test\"}");
+            functionName: "search",
+            functionArguments: BinaryData.FromString("{\"query\": \"test\"}"));
 
         var messages = InputConverter.ConvertOutputItemsToMessages([funcCall]);
 
@@ -254,10 +239,9 @@ public class InputConverterTests
     [Fact]
     public void ConvertOutputItemsToMessages_FunctionToolCallOutput_ReturnsToolMessage()
     {
-        // Spec-compliant payload: a JSON string literal.
-        var funcOutput = new OutputItemFunctionToolCallOutput(
+        var funcOutput = new FunctionCallOutputResponseItem(
             callId: "call_def",
-            output: BinaryData.FromString("\"result data\""));
+            functionOutput: "result data");
 
         var messages = InputConverter.ConvertOutputItemsToMessages([funcOutput]);
 
@@ -266,19 +250,15 @@ public class InputConverterTests
         var result = messages[0].Contents.OfType<FunctionResultContent>().FirstOrDefault();
         Assert.NotNull(result);
         Assert.Equal("call_def", result.CallId);
-        // Round-trip: the JSON-string wire payload is unwrapped to the original tool result text.
         Assert.Equal("result data", result.Result as string);
     }
 
     [Fact]
     public void ConvertOutputItemsToMessages_FunctionToolCallOutput_LegacyRawJsonArray_PassesThrough()
     {
-        // Legacy/non-conforming producers that emitted a raw JSON value (array/object) in
-        // `output` are tolerated: the raw text is forwarded as the FunctionResultContent.Result
-        // so the model still sees the original tool-output shape on replay.
-        var funcOutput = new OutputItemFunctionToolCallOutput(
+        var funcOutput = new FunctionCallOutputResponseItem(
             callId: "call_legacy",
-            output: BinaryData.FromString("[{\"id\":1}]"));
+            functionOutput: "[{\"id\":1}]");
 
         var messages = InputConverter.ConvertOutputItemsToMessages([funcOutput]);
 
@@ -293,9 +273,9 @@ public class InputConverterTests
     public void ConvertOutputItemsToMessages_FunctionToolCallOutput_PreservesLegacyLiteralText(string payload)
     {
         // Arrange
-        var output = new OutputItemFunctionToolCallOutput(
+        var output = new FunctionCallOutputResponseItem(
             callId: "call_legacy",
-            output: BinaryData.FromString(payload));
+            functionOutput: payload);
 
         // Act
         var message = Assert.Single(InputConverter.ConvertOutputItemsToMessages([output]));
@@ -336,15 +316,13 @@ public class InputConverterTests
             "search",
             "search",
             "agent-tools");
-        var mcpCall = new OutputItemMcpToolCall(
+        var mcpCall = NewMcpCall(
             "mcp_wire_1",
             "agent-tools",
             "search",
-            "{\"q\":\"weather\"}")
-        {
-            Output = "sunny",
-            Status = MCPToolCallStatus.Completed,
-        };
+            "{\"q\":\"weather\"}",
+            "sunny",
+            McpToolCallStatus.Completed);
 
         // Act
         var messages = InputConverter.ConvertOutputItemsToMessages([mcpCall], stateBag);
@@ -373,15 +351,13 @@ public class InputConverterTests
             NativeMcpCallIdMap.Record(stateBag, "mcp_wire_other", "other_call", "lookup", "remote-server");
         }
 
-        var mcpCall = new OutputItemMcpToolCall(
+        var mcpCall = NewMcpCall(
             "mcp_wire_2",
             "remote-server",
             "search",
-            "{\"q\":\"weather\"}")
-        {
-            Output = completed ? "sunny" : string.Empty,
-            Status = completed ? MCPToolCallStatus.Completed : MCPToolCallStatus.InProgress,
-        };
+            "{\"q\":\"weather\"}",
+            completed ? "sunny" : string.Empty,
+            completed ? McpToolCallStatus.Completed : McpToolCallStatus.InProgress);
 
         // Act
         var messages = InputConverter.ConvertOutputItemsToMessages([mcpCall], stateBag);
@@ -403,10 +379,10 @@ public class InputConverterTests
     }
 
     [Theory]
-    [InlineData(MCPToolCallStatus.Failed)]
-    [InlineData(MCPToolCallStatus.Incomplete)]
+    [InlineData(McpToolCallStatus.Failed)]
+    [InlineData(McpToolCallStatus.Incomplete)]
     public void ConvertOutputItemsToMessages_LocalMcpNonSuccess_PreservesFailure(
-        MCPToolCallStatus status)
+        McpToolCallStatus status)
     {
         // Arrange
         var stateBag = new AgentSessionStateBag();
@@ -417,16 +393,14 @@ public class InputConverterTests
             "local_search",
             "search",
             "local-mcp");
-        var mcpCall = new OutputItemMcpToolCall(
+        var mcpCall = NewMcpCall(
             "mcp_wire_failure",
             "local-mcp",
             "search",
-            "{}")
-        {
-            Output = "partial output",
-            Status = status,
-        };
-        mcpCall.Error["message"] = BinaryData.FromObjectAsJson("tool failed");
+            "{}",
+            "partial output",
+            status,
+            BinaryData.FromString("""{"message":"tool failed"}"""));
 
         // Act
         var messages = InputConverter.ConvertOutputItemsToMessages([mcpCall], stateBag);
@@ -439,22 +413,20 @@ public class InputConverterTests
     }
 
     [Theory]
-    [InlineData(MCPToolCallStatus.Failed)]
-    [InlineData(MCPToolCallStatus.Incomplete)]
+    [InlineData(McpToolCallStatus.Failed)]
+    [InlineData(McpToolCallStatus.Incomplete)]
     public void ConvertOutputItemsToMessages_NativeMcpNonSuccess_PreservesFailure(
-        MCPToolCallStatus status)
+        McpToolCallStatus status)
     {
         // Arrange
-        var mcpCall = new OutputItemMcpToolCall(
+        var mcpCall = NewMcpCall(
             "mcp_native_failure",
             "remote-server",
             "search",
-            "{}")
-        {
-            Output = "partial output",
-            Status = status,
-        };
-        mcpCall.Error["message"] = BinaryData.FromObjectAsJson("tool failed");
+            "{}",
+            "partial output",
+            status,
+            BinaryData.FromString("""{"message":"tool failed"}"""));
 
         // Act
         var messages = InputConverter.ConvertOutputItemsToMessages([mcpCall]);
@@ -469,21 +441,20 @@ public class InputConverterTests
     /// <summary>Incomplete provider error details still produce a correlated error on transcript replay.</summary>
     [Theory]
     [InlineData(null)]
-    [InlineData("\"\"")]
+    [InlineData("""{"message":""}""")]
     [InlineData("""{"code":"timeout"}""")]
     [InlineData("incomplete provider message")]
-    public void ConvertOutputItemsToMessages_NativeMcpNonSuccess_FallsBackToStatus(string? providerMessage)
+    public void ConvertOutputItemsToMessages_NativeMcpNonSuccess_FallsBackToStatus(string? providerError)
     {
         // Arrange
-        var mcpCall = new OutputItemMcpToolCall("mcp_timeout", "remote-server", "lookup", "{}")
-        {
-            Output = "partial output",
-            Status = MCPToolCallStatus.Incomplete,
-        };
-        if (providerMessage is not null)
-        {
-            mcpCall.Error["message"] = BinaryData.FromString(providerMessage);
-        }
+        var mcpCall = NewMcpCall(
+            "mcp_timeout",
+            "remote-server",
+            "lookup",
+            "{}",
+            "partial output",
+            McpToolCallStatus.Incomplete,
+            providerError is null ? null : BinaryData.FromString(providerError));
 
         // Act
         var messages = InputConverter.ConvertOutputItemsToMessages([mcpCall]);
@@ -518,15 +489,13 @@ public class InputConverterTests
             "search",
             "search",
             "agent-tools");
-        var mcpCall = new OutputItemMcpToolCall(
+        var mcpCall = NewMcpCall(
             "mcp_wire_3",
             "different-server",
             "search",
-            "{}")
-        {
-            Output = "sunny",
-            Status = MCPToolCallStatus.Completed,
-        };
+            "{}",
+            "sunny",
+            McpToolCallStatus.Completed);
 
         // Act
         var exception = Assert.Throws<InvalidOperationException>(
@@ -552,8 +521,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -563,19 +531,16 @@ public class InputConverterTests
         Assert.Equal("sunny", funcResult.Result as string);
     }
 
-    /// <summary>Legacy structured output and tool calls without output retain their meaning on replay.</summary>
+    /// <summary>Structured JSON-shaped payloads stored in function_call_output retain their text on replay.</summary>
     [Theory]
     [InlineData("""{"stock":3}""", """{"stock":3}""")]
     [InlineData("""["notebook","pencil"]""", """["notebook","pencil"]""")]
-    [InlineData("""null""", "null")]
-    public void ConvertInputToMessages_FunctionCallOutput_ReplaysLegacyPayload(string outputJson, string expected)
+    [InlineData("null", "null")]
+    public void ConvertInputToMessages_FunctionCallOutput_ReplaysLegacyPayload(string outputText, string expected)
     {
         // Arrange
-        var request = new CreateResponse
-        {
-            Input = BinaryData.FromString(
-                $$"""[{"type":"function_call_output","id":"fc_out","call_id":"inventory","output":{{outputJson}}}]""")
-        };
+        var request = new CreateResponseOptions();
+        request.InputItems.Add(new FunctionCallOutputResponseItem("inventory", outputText) { Id = "fc_out" });
 
         // Act
         var messages = InputConverter.ConvertInputToMessages(request);
@@ -591,7 +556,7 @@ public class InputConverterTests
     [Fact]
     public void ConvertOutputItemsToMessages_ReasoningItem_ReturnsNull()
     {
-        var reasoning = new OutputItemReasoningItem("reason_001", []);
+        var reasoning = ReadOutputItem("""{"type":"reasoning","id":"reason_001","summary":[]}""");
 
         var messages = InputConverter.ConvertOutputItemsToMessages([reasoning]);
 
@@ -615,8 +580,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -639,8 +603,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -663,8 +626,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -687,8 +649,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -713,8 +674,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -737,8 +697,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -761,8 +720,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -785,8 +743,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -809,8 +766,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -839,8 +795,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -863,8 +818,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -876,12 +830,8 @@ public class InputConverterTests
     [Fact]
     public void ConvertOutputItemsToMessages_OutputMessageRefusal_ReturnsRefusalText()
     {
-        var refusal = new MessageContentRefusalContent("I cannot help with that");
-        var outputMsg = new OutputItemMessage(
-            id: "out_1",
-            role: MessageRole.Assistant,
-            content: [refusal],
-            status: MessageStatus.Completed);
+        var outputMsg = ResponseItem.CreateAssistantMessageItem([ResponseContentPart.CreateRefusalPart("I cannot help with that")]);
+        outputMsg.Id = "out_1";
 
         var messages = InputConverter.ConvertOutputItemsToMessages([outputMsg]);
 
@@ -906,8 +856,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -931,8 +880,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -943,14 +891,8 @@ public class InputConverterTests
     [Fact]
     public void ConvertOutputItemsToMessages_AssistantRole_ReturnsChatRoleAssistant()
     {
-        // OutputItemMessage always maps to assistant role
-        var textContent = new MessageContentOutputTextContent(
-            "Hi", Array.Empty<Annotation>(), Array.Empty<LogProb>());
-        var outputMsg = new OutputItemMessage(
-            id: "msg_1",
-            role: MessageRole.Assistant,
-            content: [textContent],
-            status: MessageStatus.Completed);
+        var outputMsg = ResponseItem.CreateAssistantMessageItem("Hi");
+        outputMsg.Id = "msg_1";
 
         var messages = InputConverter.ConvertOutputItemsToMessages([outputMsg]);
 
@@ -963,12 +905,8 @@ public class InputConverterTests
     [Fact]
     public void ConvertOutputItemsToMessages_OutputMessageWithRefusal_ReturnsRefusalText()
     {
-        var refusal = new MessageContentRefusalContent("Not allowed");
-        var outputMsg = new OutputItemMessage(
-            id: "out_1",
-            role: MessageRole.Assistant,
-            content: [refusal],
-            status: MessageStatus.Completed);
+        var outputMsg = ResponseItem.CreateAssistantMessageItem([ResponseContentPart.CreateRefusalPart("Not allowed")]);
+        outputMsg.Id = "out_1";
 
         var messages = InputConverter.ConvertOutputItemsToMessages([outputMsg]);
 
@@ -981,11 +919,8 @@ public class InputConverterTests
     [Fact]
     public void ConvertOutputItemsToMessages_OutputMessageWithEmptyContent_ReturnsFallbackText()
     {
-        var outputMsg = new OutputItemMessage(
-            id: "out_1",
-            role: MessageRole.Assistant,
-            content: [],
-            status: MessageStatus.Completed);
+        var outputMsg = ResponseItem.CreateAssistantMessageItem(Array.Empty<ResponseContentPart>());
+        outputMsg.Id = "out_1";
 
         var messages = InputConverter.ConvertOutputItemsToMessages([outputMsg]);
 
@@ -997,10 +932,10 @@ public class InputConverterTests
     [Fact]
     public void ConvertOutputItemsToMessages_FunctionToolCallWithMalformedArgs_UsesRawFallback()
     {
-        var funcCall = new OutputItemFunctionToolCall(
+        var funcCall = new FunctionCallResponseItem(
             callId: "call_1",
-            name: "test",
-            arguments: "not-json{{{");
+            functionName: "test",
+            functionArguments: BinaryData.FromString("not-json{{{"));
 
         var messages = InputConverter.ConvertOutputItemsToMessages([funcCall]);
 
@@ -1022,7 +957,7 @@ public class InputConverterTests
     [Fact]
     public void ConvertToChatOptions_ModelId_NotSetFromRequest()
     {
-        var request = new CreateResponse { Model = "my-model" };
+        var request = new CreateResponseOptions { Model = "my-model" };
 
         var options = InputConverter.ConvertToChatOptions(request);
 
@@ -1046,11 +981,11 @@ public class InputConverterTests
             "call_weather",
             "get_weather",
             "{\"city\":\"Seattle\"}");
-        var item = new ItemMcpApprovalRequest(
+        var item = new McpToolCallApprovalRequestItem(
             id: wireId,
             serverLabel: "agent_framework",
-            name: "get_weather",
-            arguments: "{\"city\":\"Seattle\"}");
+            toolName: "get_weather",
+            toolArguments: BinaryData.FromString("{\"city\":\"Seattle\"}"));
 
         // Act
         var messages = InputConverter.ConvertItemsToMessages([item], stateBag);
@@ -1073,7 +1008,7 @@ public class InputConverterTests
     {
         // Arrange
         var wireId = "mcpr_" + new string('a', 50);
-        var item = new MCPApprovalResponse(approvalRequestId: wireId, approve: true);
+        var item = new McpToolCallApprovalResponseItem(approvalRequestId: wireId, approved: true);
         var stateBag = hasSession ? new AgentSessionStateBag() : null;
 
         // Act
@@ -1098,7 +1033,7 @@ public class InputConverterTests
             "issue_refund",
             "{\"order_id\":123}");
 
-        var item = new MCPApprovalResponse(approvalRequestId: wireId, approve: false);
+        var item = new McpToolCallApprovalResponseItem(approvalRequestId: wireId, approved: false);
 
         var messages = InputConverter.ConvertItemsToMessages([item], stateBag);
 
@@ -1141,13 +1076,13 @@ public class InputConverterTests
             "agent-tools",
             "delete_resource");
         _ = InputConverter.ConvertItemsToMessages(
-            [new MCPApprovalResponse(approvalRequestId: wireId, approve: firstDecision)],
+            [new McpToolCallApprovalResponseItem(approvalRequestId: wireId, approved: firstDecision)],
             stateBag);
 
         // Act
         var exception = Assert.Throws<InvalidOperationException>(() =>
             InputConverter.ConvertItemsToMessages(
-                [new MCPApprovalResponse(approvalRequestId: wireId, approve: replayedDecision)],
+                [new McpToolCallApprovalResponseItem(approvalRequestId: wireId, approved: replayedDecision)],
                 stateBag));
 
         // Assert
@@ -1168,11 +1103,11 @@ public class InputConverterTests
             "call_delete",
             "delete_file",
             "{}");
-        var item = new OutputItemMcpApprovalRequest(
+        var item = new McpToolCallApprovalRequestItem(
             id: wireId,
             serverLabel: "agent_framework",
-            name: "delete_file",
-            arguments: "{}");
+            toolName: "delete_file",
+            toolArguments: BinaryData.FromString("{}"));
 
         // Act
         var messages = InputConverter.ConvertOutputItemsToMessages([item], stateBag);
@@ -1201,11 +1136,11 @@ public class InputConverterTests
             """{"query":"weather"}""",
             "local-mcp",
             "remote_search");
-        var item = new OutputItemMcpApprovalRequest(
+        var item = new McpToolCallApprovalRequestItem(
             id: wireId,
             serverLabel: "local-mcp",
-            name: "remote_search",
-            arguments: """{"query":"weather"}""");
+            toolName: "remote_search",
+            toolArguments: BinaryData.FromString("""{"query":"weather"}"""));
 
         // Act
         var messages = InputConverter.ConvertOutputItemsToMessages([item], stateBag);
@@ -1231,11 +1166,11 @@ public class InputConverterTests
             "delete_file",
             "{\"path\":\"/tmp/x\"}");
 
-        var item = new OutputItemMcpApprovalRequest(
+        var item = new McpToolCallApprovalRequestItem(
             id: wireId,
             serverLabel: "agent_framework",
-            name: "delete_file",
-            arguments: "{\"path\":\"/tmp/x\"}");
+            toolName: "delete_file",
+            toolArguments: BinaryData.FromString("{\"path\":\"/tmp/x\"}"));
 
         var messages = InputConverter.ConvertOutputItemsToMessages([item], stateBag);
 
@@ -1263,11 +1198,11 @@ public class InputConverterTests
             "new_tool",
             "{\"value\":2}");
 
-        var replayedItem = new OutputItemMcpApprovalRequest(
+        var replayedItem = new McpToolCallApprovalRequestItem(
             id: wireId,
             serverLabel: "agent_framework",
-            name: "old_tool",
-            arguments: "{\"value\":1}");
+            toolName: "old_tool",
+            toolArguments: BinaryData.FromString("{\"value\":1}"));
 
         var ex = Assert.Throws<InvalidOperationException>(() => InputConverter.ConvertOutputItemsToMessages([replayedItem], stateBag));
         Assert.Contains(wireId, ex.Message);
@@ -1288,12 +1223,12 @@ public class InputConverterTests
             "get_monster",
             "{\"slug\":\"goblin\"}");
 
-        var historyItem = new OutputItemMcpApprovalRequest(
+        var historyItem = new McpToolCallApprovalRequestItem(
             id: wireId,
             serverLabel: "agent_framework",
-            name: "get_monster",
-            arguments: "{\"slug\":\"goblin\"}");
-        var approvalResponse = new MCPApprovalResponse(approvalRequestId: wireId, approve: true);
+            toolName: "get_monster",
+            toolArguments: BinaryData.FromString("{\"slug\":\"goblin\"}"));
+        var approvalResponse = new McpToolCallApprovalResponseItem(approvalRequestId: wireId, approved: true);
 
         var historyMessages = InputConverter.ConvertOutputItemsToMessages([historyItem], stateBag);
         var inputMessages = InputConverter.ConvertItemsToMessages([approvalResponse], stateBag);
@@ -1321,10 +1256,12 @@ public class InputConverterTests
             "delete_file",
             "{\"path\":\"/tmp/x\"}");
 
-        var item = new OutputItemMcpApprovalResponseResource(
-            id: "ar_history_id",
+        var item = new McpToolCallApprovalResponseItem(
             approvalRequestId: wireId,
-            approve: true);
+            approved: true)
+        {
+            Id = "ar_history_id",
+        };
 
         var messages = InputConverter.ConvertOutputItemsToMessages([item], stateBag);
 
@@ -1347,7 +1284,7 @@ public class InputConverterTests
         var stateBag = new AgentSessionStateBag();
         ToolApprovalIdMap.Record(stateBag, wireId, RequestId, "call_catalog", "search_catalog", "{}");
         ToolApprovalIdMap.RecordDecision(stateBag, wireId, approved: false);
-        var response = new OutputItemMcpApprovalResponseResource("ar_history", wireId, approve: false);
+        var response = new McpToolCallApprovalResponseItem(wireId, approved: false) { Id = "ar_history" };
 
         // Act
         var message = Assert.Single(InputConverter.ConvertOutputItemsToMessages([response], stateBag));
@@ -1375,10 +1312,10 @@ public class InputConverterTests
         var stateBag = new AgentSessionStateBag();
         ToolApprovalIdMap.Record(stateBag, wireId, RequestId, CallId, ToolName, string.Empty, Server, isMcpToolCall: true);
         ToolApprovalIdMap.RecordDecision(stateBag, wireId, approved: true);
-        OutputItem[] history =
+        ResponseItem[] history =
         [
-            new OutputItemMcpApprovalRequest(wireId, Server, ToolName, string.Empty),
-            new OutputItemMcpApprovalResponseResource("ar_history", wireId, approve: true),
+            new McpToolCallApprovalRequestItem(wireId, Server, ToolName, BinaryData.FromString(string.Empty)),
+            new McpToolCallApprovalResponseItem(wireId, approved: true) { Id = "ar_history" },
         ];
 
         // Act
@@ -1439,17 +1376,19 @@ public class InputConverterTests
             ToolName,
             isMcpToolCall: nativeMcp);
         ToolApprovalIdMap.RecordDecision(stateBag, wireId, approved: false);
-        OutputItem[] items =
+        ResponseItem[] items =
         [
-            new OutputItemMcpApprovalRequest(
+            new McpToolCallApprovalRequestItem(
                 id: wireId,
                 serverLabel: serverLabel,
-                name: ToolName,
-                arguments: Arguments),
-            new OutputItemMcpApprovalResponseResource(
-                id: "ar_rejected",
+                toolName: ToolName,
+                toolArguments: BinaryData.FromString(Arguments)),
+            new McpToolCallApprovalResponseItem(
                 approvalRequestId: wireId,
-                approve: false),
+                approved: false)
+            {
+                Id = "ar_rejected",
+            },
         ];
 
         // Act
@@ -1487,11 +1426,11 @@ public class InputConverterTests
             "call_noisy",
             "noisy",
             Arguments);
-        var item = new ItemMcpApprovalRequest(
+        var item = new McpToolCallApprovalRequestItem(
             id: wireId,
             serverLabel: "agent_framework",
-            name: "noisy",
-            arguments: Arguments);
+            toolName: "noisy",
+            toolArguments: BinaryData.FromString(Arguments));
 
         // Act
         var messages = InputConverter.ConvertItemsToMessages([item], stateBag);
@@ -1545,8 +1484,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -1578,8 +1516,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -1607,72 +1544,32 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
         Assert.IsType<DataContent>(Assert.Single(messages[0].Contents));
     }
 
-    /// <summary>A non-base64 inline attachment is preserved as data with its filename.</summary>
+    /// <summary>An inline text attachment with invalid UTF-8 bytes falls back to DataContent.</summary>
     [Fact]
-    public void ConvertInputToMessages_FileContentWithPlainDataUri_PreservesAttachment()
+    public void ConvertItemsToMessages_InvalidUtf8TextFileBytes_FallsBackToDataContent()
     {
         // Arrange
-        var input = new[]
-        {
-            new
-            {
-                type = "message",
-                id = "msg_plain_uri",
-                status = "completed",
-                role = "user",
-                content = new[]
-                {
-                    new { type = "input_file", file_data = "data:text/plain,plain-text", filename = "notes.txt" }
-                }
-            }
-        };
-
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var attachment = ResponseContentPart.CreateInputFilePart(
+            BinaryData.FromBytes([0xFF, 0xFE, 0x80]),
+            "text/plain",
+            "bad-utf8.txt");
+        var message = ResponseItem.CreateUserMessageItem([attachment]);
 
         // Act
-        var message = Assert.Single(InputConverter.ConvertInputToMessages(request));
+        var messages = InputConverter.ConvertItemsToMessages([message]);
 
         // Assert
-        var content = Assert.IsType<DataContent>(Assert.Single(message.Contents));
-        Assert.Equal("plain-text", System.Text.Encoding.UTF8.GetString(content.Data.ToArray()));
-        Assert.NotNull(content.AdditionalProperties);
-        Assert.Equal("notes.txt", content.AdditionalProperties["filename"]);
-    }
-
-    /// <summary>An inline attachment with invalid base64 fails conversion.</summary>
-    [Fact]
-    public void ConvertItemsToMessages_InvalidBase64FileData_Throws()
-    {
-        // Arrange
-        var attachment = new MessageContentInputFileContent { FileData = "data:text/plain;base64,not-valid-base64" };
-        var message = new ItemMessage(MessageRole.User, [attachment]);
-
-        // Act & Assert
-        Assert.Throws<UriFormatException>(() => InputConverter.ConvertItemsToMessages([message]));
-    }
-
-    /// <summary>A URL sent as inline file data is not treated as either inline text or a file URL.</summary>
-    [Fact]
-    public void ConvertItemsToMessages_UrlInInlineFileData_IsRejected()
-    {
-        // Arrange
-        var attachment = new MessageContentInputFileContent { FileData = "https://example.com/notes.txt" };
-        var message = new ItemMessage(MessageRole.User, [attachment]);
-
-        // Act
-        var exception = Assert.Throws<ArgumentException>(() => InputConverter.ConvertItemsToMessages([message]));
-
-        // Assert
-        Assert.Equal("uri", exception.ParamName);
+        var data = Assert.IsType<DataContent>(Assert.Single(messages[0].Contents));
+        Assert.Equal([0xFF, 0xFE, 0x80], data.Data.ToArray());
+        Assert.NotNull(data.AdditionalProperties);
+        Assert.Equal("bad-utf8.txt", data.AdditionalProperties["filename"]);
     }
 
     [Fact]
@@ -1698,8 +1595,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -1731,8 +1627,7 @@ public class InputConverterTests
             }
         };
 
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        var request = CreateRequestWithInput(input);
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -1741,14 +1636,12 @@ public class InputConverterTests
         Assert.Equal("doc.pdf", hosted.AdditionalProperties!["filename"]);
     }
 
-    // ── C2: SDK content types passing through ItemMessage / OutputItemMessage ──
+    // ── C2: Legacy/extended wire content parts passing through MessageResponseItem ──
 
     [Fact]
     public void ConvertItemsToMessages_SdkTextContent_ProducesTextContent()
     {
-        var msg = new ItemMessage(
-            MessageRole.User,
-            new MessageContent[] { new Azure.AI.AgentServer.Responses.Models.TextContent("plain text") });
+        var msg = ReadOutputItem("""{"type":"message","role":"user","content":[{"type":"text","text":"plain text"}]}""");
 
         var messages = InputConverter.ConvertItemsToMessages([msg]);
 
@@ -1759,9 +1652,7 @@ public class InputConverterTests
     [Fact]
     public void ConvertItemsToMessages_SummaryTextContent_ProducesTextContent()
     {
-        var msg = new ItemMessage(
-            MessageRole.Assistant,
-            new MessageContent[] { new SummaryTextContent("a summary") });
+        var msg = ReadOutputItem("""{"type":"message","role":"assistant","content":[{"type":"summary_text","text":"a summary"}]}""");
 
         var messages = InputConverter.ConvertItemsToMessages([msg]);
 
@@ -1772,9 +1663,7 @@ public class InputConverterTests
     [Fact]
     public void ConvertItemsToMessages_ReasoningTextContent_ProducesTextReasoningContent()
     {
-        var msg = new ItemMessage(
-            MessageRole.Assistant,
-            new MessageContent[] { new MessageContentReasoningTextContent("internal reasoning") });
+        var msg = ReadOutputItem("""{"type":"message","role":"assistant","content":[{"type":"reasoning_text","text":"internal reasoning"}]}""");
 
         var messages = InputConverter.ConvertItemsToMessages([msg]);
 
@@ -1785,11 +1674,7 @@ public class InputConverterTests
     [Fact]
     public void ConvertItemsToMessages_ComputerScreenshotContent_HttpUrl_ProducesUriContent()
     {
-        var screenshot = new ComputerScreenshotContent(
-            imageUrl: new Uri("https://example.com/screen.png"),
-            fileId: null!,
-            detail: default);
-        var msg = new ItemMessage(MessageRole.User, new MessageContent[] { screenshot });
+        var msg = ReadOutputItem("""{"type":"message","role":"user","content":[{"type":"computer_screenshot","image_url":"https://example.com/screen.png"}]}""");
 
         var messages = InputConverter.ConvertItemsToMessages([msg]);
 
@@ -1800,11 +1685,7 @@ public class InputConverterTests
     [Fact]
     public void ConvertItemsToMessages_ComputerScreenshotContent_DataUri_ProducesDataContent()
     {
-        var screenshot = new ComputerScreenshotContent(
-            imageUrl: new Uri("data:image/png;base64,iVBORw0KGgo="),
-            fileId: null!,
-            detail: default);
-        var msg = new ItemMessage(MessageRole.User, new MessageContent[] { screenshot });
+        var msg = ReadOutputItem("""{"type":"message","role":"user","content":[{"type":"computer_screenshot","image_url":"data:image/png;base64,iVBORw0KGgo="}]}""");
 
         var messages = InputConverter.ConvertItemsToMessages([msg]);
 
@@ -1815,11 +1696,7 @@ public class InputConverterTests
     [Fact]
     public void ConvertOutputItemsToMessages_SummaryTextContent_ProducesTextContent()
     {
-        var outputMsg = new OutputItemMessage(
-            id: "out_summary",
-            role: MessageRole.Assistant,
-            content: new MessageContent[] { new SummaryTextContent("output summary") },
-            status: MessageStatus.Completed);
+        var outputMsg = ReadOutputItem("""{"type":"message","id":"out_summary","role":"assistant","status":"completed","content":[{"type":"summary_text","text":"output summary"}]}""");
 
         var messages = InputConverter.ConvertOutputItemsToMessages([outputMsg]);
 
@@ -1830,11 +1707,7 @@ public class InputConverterTests
     [Fact]
     public void ConvertOutputItemsToMessages_ReasoningTextContent_ProducesTextReasoningContent()
     {
-        var outputMsg = new OutputItemMessage(
-            id: "out_reasoning",
-            role: MessageRole.Assistant,
-            content: new MessageContent[] { new MessageContentReasoningTextContent("output reasoning") },
-            status: MessageStatus.Completed);
+        var outputMsg = ReadOutputItem("""{"type":"message","id":"out_reasoning","role":"assistant","status":"completed","content":[{"type":"reasoning_text","text":"output reasoning"}]}""");
 
         var messages = InputConverter.ConvertOutputItemsToMessages([outputMsg]);
 
@@ -1845,15 +1718,7 @@ public class InputConverterTests
     [Fact]
     public void ConvertOutputItemsToMessages_ComputerScreenshotContent_ProducesUriContent()
     {
-        var screenshot = new ComputerScreenshotContent(
-            imageUrl: new Uri("https://example.com/output-screen.png"),
-            fileId: null!,
-            detail: default);
-        var outputMsg = new OutputItemMessage(
-            id: "out_screenshot",
-            role: MessageRole.Assistant,
-            content: new MessageContent[] { screenshot },
-            status: MessageStatus.Completed);
+        var outputMsg = ReadOutputItem("""{"type":"message","id":"out_screenshot","role":"assistant","status":"completed","content":[{"type":"computer_screenshot","image_url":"https://example.com/output-screen.png"}]}""");
 
         var messages = InputConverter.ConvertOutputItemsToMessages([outputMsg]);
 
@@ -1864,11 +1729,7 @@ public class InputConverterTests
     [Fact]
     public void ConvertOutputItemsToMessages_SdkTextContent_ProducesTextContent()
     {
-        var outputMsg = new OutputItemMessage(
-            id: "out_text",
-            role: MessageRole.Assistant,
-            content: new MessageContent[] { new Azure.AI.AgentServer.Responses.Models.TextContent("sdk text") },
-            status: MessageStatus.Completed);
+        var outputMsg = ReadOutputItem("""{"type":"message","id":"out_text","role":"assistant","status":"completed","content":[{"type":"text","text":"sdk text"}]}""");
 
         var messages = InputConverter.ConvertOutputItemsToMessages([outputMsg]);
 
@@ -1879,36 +1740,14 @@ public class InputConverterTests
     [Fact]
     public void ConvertInputToMessages_OversizedTextDataUri_FallsBackToDataContent()
     {
-        // The decoder must reject oversized base64 payloads so a malicious or
-        // misconfigured client cannot trigger a multi-megabyte allocation.
-        // We construct a base64 payload whose encoded length exceeds the 16 MiB cap
-        // (using a tiny but valid base64 unit repeated to keep the test fast).
-        const int OverLimit = (16 * 1024 * 1024) + 4;
-        var encoded = new string('A', OverLimit);
-        var dataUri = "data:text/plain;base64," + encoded;
-
-        var input = new[]
-        {
-            new
-            {
-                type = "message",
-                id = "msg_oversize",
-                status = "completed",
-                role = "user",
-                content = new[]
-                {
-                    new
-                    {
-                        type = "input_file",
-                        file_data = dataUri,
-                        filename = "huge.txt",
-                    }
-                }
-            }
-        };
-
-        var request = new CreateResponse();
-        request.Input = BinaryData.FromObjectAsJson(input);
+        // The decoder must reject oversized inline text payloads so a malicious or
+        // misconfigured client cannot trigger an unbounded UTF-8 string allocation.
+        const int OverLimit = (12 * 1024 * 1024) + 4;
+        var bytes = new byte[OverLimit];
+        Array.Fill(bytes, (byte)'A');
+        var request = new CreateResponseOptions();
+        request.InputItems.Add(ResponseItem.CreateUserMessageItem(
+            [ResponseContentPart.CreateInputFilePart(BinaryData.FromBytes(bytes), "text/plain", "huge.txt")]));
 
         var messages = InputConverter.ConvertInputToMessages(request);
 
@@ -1934,7 +1773,7 @@ public class InputConverterTests
     public void ConvertInputToMessages_GaComputerCall_ProducesAssistantToolCallCarryingOpenAIItem()
     {
         // Arrange
-        var request = new CreateResponse { Input = BinaryData.FromString("[" + GaComputerCallJson + "]") };
+        var request = CreateRequestWithRawInputJson("[" + GaComputerCallJson + "]");
 
         // Act
         var messages = InputConverter.ConvertInputToMessages(request);
@@ -1946,7 +1785,7 @@ public class InputConverterTests
         Assert.Equal(typeof(ToolCallContent), toolCall.GetType());
         Assert.Equal("call_cu_1", ((ToolCallContent)toolCall).CallId);
 
-        var item = Assert.IsAssignableFrom<OpenAIComputerCallResponseItem>(toolCall.RawRepresentation);
+        var item = Assert.IsAssignableFrom<ComputerCallResponseItem>(toolCall.RawRepresentation);
         Assert.Equal("cu_input_1", item.Id);
         Assert.Equal("call_cu_1", item.CallId);
 
@@ -1961,7 +1800,7 @@ public class InputConverterTests
     public void ConvertInputToMessages_ComputerCallOutput_ProducesToolResultCarryingOpenAIItem()
     {
         // Arrange
-        var request = new CreateResponse { Input = BinaryData.FromString("[" + ComputerCallOutputJson + "]") };
+        var request = CreateRequestWithRawInputJson("[" + ComputerCallOutputJson + "]");
 
         // Act
         var messages = InputConverter.ConvertInputToMessages(request);
@@ -1973,7 +1812,7 @@ public class InputConverterTests
         Assert.Equal(typeof(ToolResultContent), toolResult.GetType());
         Assert.Equal("call_cu_1", ((ToolResultContent)toolResult).CallId);
 
-        var item = Assert.IsType<OpenAIComputerCallOutputResponseItem>(toolResult.RawRepresentation);
+        var item = Assert.IsType<ComputerCallOutputResponseItem>(toolResult.RawRepresentation);
         Assert.Equal("call_cu_1", item.CallId);
 
         using var json = JsonDocument.Parse(ModelReaderWriter.Write(item, ModelReaderWriterOptions.Json).ToString());
@@ -1989,22 +1828,19 @@ public class InputConverterTests
     public void ConvertInputToMessages_PreviewComputerCall_KeepsSingleAction()
     {
         // Arrange
-        var request = new CreateResponse
-        {
-            Input = BinaryData.FromString(
-                "[{\"type\":\"computer_call\",\"id\":\"cu_preview_1\",\"call_id\":\"call_preview_1\"," +
-                "\"action\":{\"type\":\"click\",\"button\":\"left\",\"x\":10,\"y\":20}," +
-                "\"pending_safety_checks\":[],\"status\":\"completed\"}]"),
-        };
+        var request = CreateRequestWithRawInputJson(
+            "[{\"type\":\"computer_call\",\"id\":\"cu_preview_1\",\"call_id\":\"call_preview_1\"," +
+            "\"action\":{\"type\":\"click\",\"button\":\"left\",\"x\":10,\"y\":20}," +
+            "\"pending_safety_checks\":[],\"status\":\"completed\"}]");
 
         // Act
         var messages = InputConverter.ConvertInputToMessages(request);
 
         // Assert
         var toolCall = Assert.Single(Assert.Single(messages).Contents);
-        var item = Assert.IsAssignableFrom<OpenAIComputerCallResponseItem>(toolCall.RawRepresentation);
+        var item = Assert.IsAssignableFrom<ComputerCallResponseItem>(toolCall.RawRepresentation);
         Assert.Equal("call_preview_1", item.CallId);
-        Assert.Equal(OpenAIComputerCallActionKind.Click, item.Action.Kind);
+        Assert.Equal(ComputerCallActionKind.Click, item.Action.Kind);
 
         // A preview call is resent with its single action, not rewritten to the GA shape.
         string json = ModelReaderWriter.Write(item, ModelReaderWriterOptions.Json).ToString();
@@ -2032,8 +1868,8 @@ public class InputConverterTests
         Assert.Equal(ChatRole.Assistant, message.Role);
         var toolCall = Assert.IsType<ToolCallContent>(Assert.Single(message.Contents));
         Assert.Equal("call_preview_1", toolCall.CallId);
-        var item = Assert.IsAssignableFrom<OpenAIComputerCallResponseItem>(toolCall.RawRepresentation);
-        Assert.Equal(OpenAIComputerCallActionKind.Click, item.Action.Kind);
+        var item = Assert.IsAssignableFrom<ComputerCallResponseItem>(toolCall.RawRepresentation);
+        Assert.Equal(ComputerCallActionKind.Click, item.Action.Kind);
         using var wire = JsonDocument.Parse(ModelReaderWriter.Write(item, ModelReaderWriterOptions.Json).ToString());
         var check = Assert.Single(wire.RootElement.GetProperty("pending_safety_checks").EnumerateArray());
         Assert.Equal("check_1", check.GetProperty("id").GetString());
@@ -2049,7 +1885,7 @@ public class InputConverterTests
             GaComputerCallJson.Replace(
                 "\"status\":\"completed\"",
                 "\"status\":\"completed\",\"response_id\":\"resp_previous\",\"agent_reference\":{\"type\":\"agent_reference\",\"name\":\"computer-agent\"}"));
-        Assert.IsType<OutputItemComputerToolCall>(history);
+        Assert.IsType<ComputerCallResponseItem>(history);
 
         // Act
         var messages = InputConverter.ConvertOutputItemsToMessages([history]);
@@ -2057,7 +1893,7 @@ public class InputConverterTests
         // Assert
         var message = Assert.Single(messages);
         Assert.Equal(ChatRole.Assistant, message.Role);
-        var item = Assert.IsAssignableFrom<OpenAIComputerCallResponseItem>(Assert.Single(message.Contents).RawRepresentation);
+        var item = Assert.IsAssignableFrom<ComputerCallResponseItem>(Assert.Single(message.Contents).RawRepresentation);
         Assert.Equal("cu_input_1", item.Id);
 
         string json = ModelReaderWriter.Write(item, ModelReaderWriterOptions.Json).ToString();
@@ -2074,7 +1910,7 @@ public class InputConverterTests
             ComputerCallOutputJson.Replace(
                 "\"type\":\"computer_call_output\",",
                 "\"type\":\"computer_call_output\",\"id\":\"cuo_history_1\",\"response_id\":\"resp_previous\","));
-        Assert.IsType<OutputItemComputerToolCallOutput>(history);
+        Assert.IsType<ComputerCallOutputResponseItem>(history);
 
         // Act
         var messages = InputConverter.ConvertOutputItemsToMessages([history]);
@@ -2084,7 +1920,7 @@ public class InputConverterTests
         Assert.Equal(ChatRole.Tool, message.Role);
         var toolResult = Assert.Single(message.Contents);
         Assert.Equal("call_cu_1", Assert.IsType<ToolResultContent>(toolResult).CallId);
-        var item = Assert.IsType<OpenAIComputerCallOutputResponseItem>(toolResult.RawRepresentation);
+        var item = Assert.IsType<ComputerCallOutputResponseItem>(toolResult.RawRepresentation);
 
         string json = ModelReaderWriter.Write(item, ModelReaderWriterOptions.Json).ToString();
         Assert.DoesNotContain("response_id", json);
@@ -2103,10 +1939,10 @@ public class InputConverterTests
         // Assert: OpenAI .NET 2.13.0 models only the preview item and would write "action": null next to "actions",
         // which the Responses API rejects ("Computer call input must include exactly one of `action` or `actions`.").
         // The resent item keeps the typed surface of the SDK item but writes the GA shape.
-        var item = Assert.IsAssignableFrom<OpenAIComputerCallResponseItem>(Assert.Single(Assert.Single(messages).Contents).RawRepresentation);
+        var item = Assert.IsAssignableFrom<ComputerCallResponseItem>(Assert.Single(Assert.Single(messages).Contents).RawRepresentation);
         Assert.Equal("cu_input_1", item.Id);
         Assert.Equal("call_cu_1", item.CallId);
-        Assert.Equal(OpenAIComputerCallStatus.Completed, item.Status);
+        Assert.Equal(ComputerCallStatus.Completed, item.Status);
         Assert.Null(item.Action);
 
         string json = ModelReaderWriter.Write(item, ModelReaderWriterOptions.Json).ToString();
@@ -2114,6 +1950,37 @@ public class InputConverterTests
         Assert.Contains("\"actions\":[{\"type\":\"click\"", json);
     }
 
-    private static OutputItem ReadOutputItem(string json) =>
-        ModelReaderWriter.Read<OutputItem>(BinaryData.FromString(json), ModelReaderWriterOptions.Json, AzureAIAgentServerResponsesContext.Default)!;
+    private static CreateResponseOptions CreateRequestWithInput(object input) =>
+        ModelReaderWriter.Read<CreateResponseOptions>(
+            BinaryData.FromObjectAsJson(new { input }),
+            ModelReaderWriterOptions.Json,
+            OpenAIContext.Default)!;
+
+    private static CreateResponseOptions CreateRequestWithRawInputJson(string inputJson) =>
+        ModelReaderWriter.Read<CreateResponseOptions>(
+            BinaryData.FromString($$"""{"input":{{inputJson}}}"""),
+            ModelReaderWriterOptions.Json,
+            OpenAIContext.Default)!;
+
+    private static McpToolCallItem NewMcpCall(
+        string id,
+        string serverLabel,
+        string toolName,
+        string arguments,
+        string output,
+        McpToolCallStatus status,
+        BinaryData? error = null)
+    {
+        var item = new McpToolCallItem(serverLabel, toolName, BinaryData.FromString(arguments))
+        {
+            Id = id,
+            ToolOutput = output,
+            Error = error,
+        };
+        item.Status = status;
+        return item;
+    }
+
+    private static ResponseItem ReadOutputItem(string json) =>
+        ModelReaderWriter.Read<ResponseItem>(BinaryData.FromString(json), ModelReaderWriterOptions.Json, OpenAIContext.Default)!;
 }

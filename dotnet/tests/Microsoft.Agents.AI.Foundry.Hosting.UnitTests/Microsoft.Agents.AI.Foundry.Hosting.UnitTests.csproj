@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <TargetFrameworks>$(TestTargetFrameworksCore)</TargetFrameworks>
+    <NoWarn>$(NoWarn);AAAS004</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>

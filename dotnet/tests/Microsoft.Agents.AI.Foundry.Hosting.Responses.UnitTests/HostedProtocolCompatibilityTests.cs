@@ -1,6 +1,9 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using Azure.AI.AgentServer.Responses;
+using OpenAI.Responses;
+
+#pragma warning disable OPENAI001 // Experimental Responses API surfaces
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
 
@@ -20,7 +23,7 @@ public sealed class HostedProtocolCompatibilityTests
         Assert.NotNull(error);
         Assert.Equal(HostedProtocolCompatibility.UnsupportedProtocolStatusCode, error!.StatusCode);
         Assert.Equal(501, error.StatusCode);
-        Assert.Equal(HostedProtocolCompatibility.UnsupportedProtocolErrorCode, error.Error.Code);
+        Assert.Equal(new ResponseErrorCode(HostedProtocolCompatibility.UnsupportedProtocolErrorCode), error.Error.Code);
         Assert.Equal("Unsupported responses protocol version. This agent requires responses protocol v2.0.0", error.Error.Message);
     }
 
@@ -35,7 +38,7 @@ public sealed class HostedProtocolCompatibilityTests
 
             Assert.NotNull(error);
             Assert.Equal(501, error!.StatusCode);
-            Assert.Equal(HostedProtocolCompatibility.UnsupportedProtocolErrorCode, error.Error.Code);
+            Assert.Equal(new ResponseErrorCode(HostedProtocolCompatibility.UnsupportedProtocolErrorCode), error.Error.Code);
         }
     }
 
