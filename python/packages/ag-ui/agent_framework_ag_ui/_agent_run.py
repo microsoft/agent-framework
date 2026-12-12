@@ -4075,8 +4075,10 @@ async def _run_agent_stream(
         )
         return
     finally:
-        if in_run_execution is not None and stream_completed:
-            in_run_execution.retain_collected_decisions()
+        if in_run_execution is not None:
+            in_run_execution.defer_unsettled_pauses()
+            if stream_completed:
+                in_run_execution.retain_collected_decisions()
         if approval_state_store is not None:
             for queued_executions in forwarded_executions.values():
                 for owner, intent, forwarded_approval in queued_executions:

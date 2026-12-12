@@ -30,6 +30,7 @@ from agent_framework import (
     ResponseStream,
     TodoItem,
     TodoProvider,
+    UsageDetails,
     background_tasks_running,
     background_tasks_running_message,
     set_agent_mode,
@@ -54,6 +55,9 @@ class RecordingChatClient(BaseChatClient[ChatOptions[None]]):
     ``STORES_BY_DEFAULT=True``, records the ``conversation_id`` threaded into each call
     (``received_conversation_ids``) and stamps every response with a fresh ``conversation_id``
     (``conv-<n>``) so the agent propagates it onto the session.
+
+    When ``replace_usage=True`` each streamed call ends with one native ``replace`` usage
+    snapshot, as Bedrock, Gemini or Ollama do.
     """
 
     def __init__(
@@ -62,6 +66,7 @@ class RecordingChatClient(BaseChatClient[ChatOptions[None]]):
         texts: list[str] | None = None,
         honor_response_format: bool = False,
         service_mode: bool = False,
+        replace_usage: bool = False,
     ) -> None:
         super().__init__()
         self.call_count: int = 0
@@ -71,6 +76,7 @@ class RecordingChatClient(BaseChatClient[ChatOptions[None]]):
         self._texts = list(texts) if texts is not None else []
         self._honor_response_format = honor_response_format
         self.service_mode = service_mode
+        self._replace_usage = replace_usage
         if service_mode:
             object.__setattr__(self, "STORES_BY_DEFAULT", True)
         self._conv_counter = 0
@@ -122,9 +128,17 @@ class RecordingChatClient(BaseChatClient[ChatOptions[None]]):
             yield ChatResponseUpdate(
                 contents=[Content.from_text(text)],
                 role="assistant",
-                finish_reason="stop",
+                finish_reason=None if self._replace_usage else "stop",
                 conversation_id=conversation_id,
             )
+            if self._replace_usage:
+                usage: UsageDetails = {
+                    "input_token_count": 10 * self.call_count,
+                    "output_token_count": self.call_count,
+                }
+                yield ChatResponseUpdate(
+                    contents=[Content.from_usage(usage, merge_mode="replace")], finish_reason="stop"
+                )
 
         def _finalize(updates: Sequence[ChatResponseUpdate]) -> ChatResponse:
             return ChatResponse.from_updates(updates)
@@ -1317,6 +1331,24 @@ async def test_streaming_reyields_updates_and_final_is_last_iteration() -> None:
     assert "second" in final.text
     assert "first" not in final.text
     assert client.call_count == 2
+
+
+async def test_streaming_keeps_earlier_iteration_usage_when_snapshots_replace() -> None:
+    client = RecordingChatClient(texts=["first", "second"], replace_usage=True)
+    agent = Agent(client=client, middleware=[AgentLoopMiddleware(always_continue, max_iterations=2)])
+
+    stream = agent.run("go", stream=True)
+    updates = [update async for update in stream]
+    final = await stream.get_final_response()
+
+    usage = [(c.merge_mode, c.usage_details) for u in updates for c in u.contents if c.type == "usage"]
+    assert usage == [
+        ("replace", {"input_token_count": 10, "output_token_count": 1}),
+        ("replace", {"input_token_count": 30, "output_token_count": 3}),
+    ]
+    assert AgentResponse.from_updates(updates).usage_details == {"input_token_count": 30, "output_token_count": 3}
+    # The finalized response is still the last iteration's own response.
+    assert final.usage_details == {"input_token_count": 20, "output_token_count": 2}
 
 
 async def test_streaming_injects_nudge_messages_as_user_updates() -> None:

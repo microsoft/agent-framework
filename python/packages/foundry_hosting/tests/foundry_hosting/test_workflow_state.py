@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, cast
@@ -25,23 +26,24 @@ from agent_framework import (
     Workflow,
     WorkflowBuilder,
     WorkflowContext,
+    WorkflowExecutor,
     WorkflowInvocationKwargs,
     handler,
     response_handler,
     tool,
 )
-from agent_framework._workflows._const import RESOLVED_WORKFLOW_RUN_KWARGS_KEY
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext
 from azure.ai.agentserver.core.storage import FoundryStorageConflictError, FoundryStoragePreconditionError
 
 from agent_framework_foundry_hosting import CheckpointStoreProvider, FoundryRequestScope, WorkflowTurn
-from agent_framework_foundry_hosting._workflow_source import WorkflowResolver, prepare_workflow_kwargs
-from agent_framework_foundry_hosting._workflow_state import (
+from agent_framework_foundry_hosting._workflows_shared import (
     FoundryWorkflowBindingStore,
     HostedWorkflowRun,
     WorkflowBlockedError,
     WorkflowConflictError,
     WorkflowHead,
+    WorkflowResolver,
+    prepare_workflow_kwargs,
 )
 
 
@@ -107,15 +109,11 @@ class _Approval(Executor):
 
 
 class _Loop(Executor):
-    def __init__(self, calls: list[str] | None = None) -> None:
+    def __init__(self) -> None:
         super().__init__("loop")
-        self.calls = calls
 
     @handler
     async def step(self, message: int, ctx: WorkflowContext[int, int]) -> None:
-        if self.calls is not None:
-            kwargs = ctx.get_state(RESOLVED_WORKFLOW_RUN_KWARGS_KEY)
-            self.calls.append(kwargs["client_kwargs"]["global_kwargs"]["additional_function_arguments"]["call_id"])
         await ctx.yield_output(message)
         if message:
             await ctx.send_message(message - 1)
@@ -203,7 +201,7 @@ async def test_resolver_requires_fresh_built_graphs_and_resources() -> None:
     def zero_argument_factory() -> Workflow:
         return _workflow()
 
-    with pytest.raises(TypeError, match="one request"):
+    with pytest.raises(TypeError, match="workflow factory must accept the request"):
         WorkflowResolver(cast(Any, zero_argument_factory))
 
     def builder_factory(request: object) -> Any:
@@ -213,10 +211,59 @@ async def test_resolver_requires_fresh_built_graphs_and_resources() -> None:
     with pytest.raises(TypeError, match="built Workflow"):
         await builder_resolver.resolve(object())
     stored_resolver: WorkflowResolver[object] = WorkflowResolver(
-        WorkflowBuilder(start_executor=_Counter(), checkpoint_storage=InMemoryCheckpointStorage()).build()
+        lambda _: WorkflowBuilder(start_executor=_Counter(), checkpoint_storage=InMemoryCheckpointStorage()).build()
     )
     with pytest.raises(RuntimeError, match="without a store"):
         await stored_resolver.resolve(object())
+
+
+async def test_resolver_rejects_executors_shared_through_fresh_subworkflow_wrappers() -> None:
+    shared_inner = _Counter("inner")
+
+    def create(request: object) -> Workflow:
+        return _workflow(WorkflowExecutor(_workflow(shared_inner, name="inner"), id="sub"))
+
+    resolver: WorkflowResolver[object] = WorkflowResolver(create)
+    await resolver.resolve(object())
+    with pytest.raises(RuntimeError, match="cannot share"):
+        await resolver.resolve(object())
+
+
+async def test_resolver_accepts_fresh_graphs_after_previous_graphs_are_released() -> None:
+    resolver: WorkflowResolver[object] = WorkflowResolver(lambda request: _workflow())
+    for _ in range(5):
+        await resolver.resolve(object())
+        gc.collect()
+    assert not resolver._owned  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("wrapped_workflow", [False, True])
+@pytest.mark.parametrize("async_factory", [False, True])
+async def test_workflow_sources_reject_agents_before_dispatch(wrapped_workflow: bool, async_factory: bool) -> None:
+    regular_agent = Agent(client=MagicMock(spec=BaseChatClient))
+    agent = (
+        WorkflowBuilder(start_executor=AgentExecutor(regular_agent)).build().as_agent()
+        if wrapped_workflow
+        else regular_agent
+    )
+    requests: list[object] = []
+
+    def create(request: object) -> Any:
+        requests.append(request)
+        return agent
+
+    async def create_async(request: object) -> Any:
+        return create(request)
+
+    with patch.object(agent, "run") as run:
+        with pytest.raises(TypeError, match="request-aware factory"):
+            WorkflowResolver(cast(Any, agent))
+        resolver: WorkflowResolver[object] = WorkflowResolver(create_async if async_factory else create)
+        request = object()
+        with pytest.raises(TypeError, match="must return a built Workflow"):
+            await resolver.resolve(request)
+        assert requests == [request]
+        run.assert_not_called()
 
 
 async def test_request_aware_async_factory() -> None:
@@ -341,15 +388,11 @@ async def test_shared_real_agent_options_use_the_correct_existing_boundary(raw: 
 
     resolver = WorkflowResolver(create)
     workflow = await resolver.resolve(object())
-    run = await _prepare("model-turn", workflow=workflow, fresh_factory=resolver.is_factory)
-    turn = run.validate_turn(WorkflowTurn(input=[Message("user", "hello")]))
-    clients, functions = prepare_workflow_kwargs(
-        workflow,
-        turn,
-        run.scope,
-        options={"temperature": 0.6},
-        fresh_factory=resolver.is_factory,
+    run = await _prepare("model-turn", workflow=workflow, fresh_factory=True)
+    turn = run.validate_turn(
+        WorkflowTurn(input=[Message("user", "hello")], client_kwargs={"options": {"temperature": 0.6}})
     )
+    clients, functions = prepare_workflow_kwargs(workflow, turn, run.scope, fresh_factory=True)
     await run.claim()
     events = [event async for event in run.events(turn, client_kwargs=clients, function_invocation_kwargs=functions)]
     assert any(event.type == "output" for event in events)
@@ -372,9 +415,8 @@ async def test_shared_real_agent_options_use_the_correct_existing_boundary(raw: 
                         id="model",
                     )
                 ),
-                WorkflowTurn(input=[Message("user", "hello")]),
+                WorkflowTurn(input=[Message("user", "hello")], client_kwargs={"options": {"temperature": 0.6}}),
                 run.scope,
-                options={"temperature": 0.6},
                 fresh_factory=True,
             )
 
@@ -422,7 +464,7 @@ async def test_completed_response_replay_is_explicit_and_does_not_advance_the_he
 async def test_default_store_integrity_hashes_the_persisted_encoding_without_repickling() -> None:
     first = await _prepare("one", workflow=_workflow(_Approval()))
     with patch(
-        "agent_framework_foundry_hosting._workflow_state._checkpoint_hash",
+        "agent_framework_foundry_hosting._workflows_shared._checkpoint_hash",
         side_effect=AssertionError("default storage must not re-pickle checkpoints for integrity"),
     ):
         await _finish(first, WorkflowTurn(input="/safe"))
@@ -430,30 +472,76 @@ async def test_default_store_integrity_hashes_the_persisted_encoding_without_rep
     assert set(second.pending_requests) == {"approval-1"}
 
 
-async def test_superseded_cleanup_failure_is_retried_after_later_commit(
+async def test_superseded_cleanup_lags_one_turn_and_retries_a_failed_delete(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     first = await _prepare("one", reclaim_superseded=True)
     assert await _finish(first, WorkflowTurn(input=1)) == [1]
     second = await _prepare("two", previous_response_id="one", reclaim_superseded=True)
+    assert await _finish(second, WorkflowTurn(input=1)) == [2]
+    store = FoundryWorkflowBindingStore(_scope())
+    # The turn that "two" continues from stays until the next claim.
+    assert (await store.get_response("one"))[0] is not None
+
+    third = await _prepare("three", previous_response_id="two", reclaim_superseded=True)
     with patch.object(
         FoundryWorkflowBindingStore,
         "delete_response",
         AsyncMock(side_effect=RuntimeError("private cleanup detail")),
     ):
-        assert await _finish(second, WorkflowTurn(input=1)) == [2]
-    store = FoundryWorkflowBindingStore(_scope())
+        assert await _finish(third, WorkflowTurn(input=1)) == [3]
     old, _ = await store.get_response("one")
-    current, _ = await store.get_response("two")
+    current, _ = await store.get_response("three")
     assert old is not None and current is not None and current.status == "completed"
     assert "Failed to reclaim superseded native workflow state" in caplog.text
 
-    third = await _prepare("three", previous_response_id="two", reclaim_superseded=True)
-    assert await _finish(third, WorkflowTurn(input=1)) == [3]
+    fourth = await _prepare("four", previous_response_id="three", reclaim_superseded=True)
+    assert await _finish(fourth, WorkflowTurn(input=1)) == [4]
     assert await store.get_response("one") == (None, None)
     assert await store.get_response("two") == (None, None)
-    final, _ = await store.get_response("three")
+    assert (await store.get_response("three"))[0] is not None
+    final, _ = await store.get_response("four")
     assert final is not None and final.status == "completed"
+
+
+async def test_reclaim_leaves_a_request_that_read_the_head_before_the_claim_with_a_conflict() -> None:
+    assert await _finish(await _prepare("one", reclaim_superseded=True), WorkflowTurn(input=1)) == [1]
+    assert await _finish(
+        await _prepare("two", previous_response_id="one", reclaim_superseded=True), WorkflowTurn(input=1)
+    ) == [2]
+    winner = await _prepare("three", previous_response_id="two", reclaim_superseded=True)
+    winner.validate_turn(WorkflowTurn(input=1))
+    read_head = FoundryWorkflowBindingStore.get_head
+    claimed: list[bool] = []
+
+    async def read_head_then_lose(self: FoundryWorkflowBindingStore, lineage_id: str, conversation_id: Any) -> Any:
+        head = await read_head(self, lineage_id, conversation_id)
+        if not claimed:
+            # Another process claims the workflow between this request's read of the head and its next read.
+            claimed.append(True)
+            await winner.claim()
+        return head
+
+    with patch.object(FoundryWorkflowBindingStore, "get_head", read_head_then_lose):
+        loser = await _prepare("late", previous_response_id="two", reclaim_superseded=True)
+    loser.validate_turn(WorkflowTurn(input=1))
+
+    # The loser still found the turn that it continues from, so it loses on the conditional write.
+    with pytest.raises(WorkflowConflictError):
+        await loser.claim()
+    store = FoundryWorkflowBindingStore(_scope())
+    assert await store.get_response("one") == (None, None)
+    assert (await store.get_response("two"))[0] is not None
+
+
+async def test_state_is_kept_without_reclaim() -> None:
+    for number, (response_id, previous) in enumerate([("one", None), ("two", "one"), ("three", "two")], start=1):
+        run = await _prepare(response_id, previous_response_id=previous)
+        assert await _finish(run, WorkflowTurn(input=1)) == [number]
+    store = FoundryWorkflowBindingStore(_scope())
+    for response_id in ("one", "two", "three"):
+        record, _ = await store.get_response(response_id)
+        assert record is not None and record.status == "completed"
 
 
 @pytest.mark.parametrize("scope", [_scope(user="other"), _scope(sandbox="other")])
@@ -542,13 +630,13 @@ async def test_both_sdk_cas_errors_are_visible_and_private(error: type[Exception
 
 
 async def test_store_false_writes_nothing_and_rejects_resumption() -> None:
-    with patch("agent_framework_foundry_hosting._workflow_state.FoundryStateStore.get_or_create") as get_store:
+    with patch("azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create") as get_store:
         run = await _prepare("one", stored=False)
         assert await _finish(run, WorkflowTurn(input=3)) == [3]
         get_store.assert_not_called()
     with pytest.raises(ValueError, match="one-shot"):
         await _prepare("two", stored=False, previous_response_id="one")
-    with patch("agent_framework_foundry_hosting._workflow_state.FoundryStateStore.get_or_create") as get_store:
+    with patch("azure.ai.agentserver.core.storage.FoundryStateStore.get_or_create") as get_store:
         run = await _prepare("pause", workflow=_workflow(_Review()), stored=False)
         turn = run.validate_turn(WorkflowTurn(input="review"))
         await run.claim()
@@ -601,22 +689,6 @@ async def test_recovery_uses_exact_output_pair_not_newer_core_checkpoint() -> No
     await recovered.commit()
 
 
-async def test_recovery_refreshes_private_current_call_kwargs() -> None:
-    calls: list[str] = []
-    run = await _prepare("one", workflow=_workflow(_Loop(calls)), scope=_scope(call="old-call"))
-    turn = run.validate_turn(WorkflowTurn(input=1))
-    await run.claim()
-    events = run.events(turn)
-    async for event in events:
-        if event.type == "superstep_completed":
-            await run.stage({"output": [1]})
-            break
-    await events.aclose()
-    recovered = await _prepare("one", workflow=_workflow(_Loop(calls)), scope=_scope(call="new-call"), recovery=True)
-    await _finish(recovered, recovered.recovery_turn())
-    assert calls == ["old-call", "new-call"]
-
-
 async def test_checkpoint_mutation_and_foreign_pairing_fail() -> None:
     run = await _prepare("one")
     await _finish(run, WorkflowTurn(input=1))
@@ -638,8 +710,8 @@ async def test_checkpoint_mutation_and_foreign_pairing_fail() -> None:
     [
         {"session": "forged"},
         {"additional_function_arguments": {"call_id": "forged"}},
-        {"options": {"extra_body": {"store": True}}},
-        WorkflowInvocationKwargs(executor_kwargs={"counter": {"options": {"instructions": "forged"}}}),
+        {"options": {"previous_response_id": "forged"}},
+        WorkflowInvocationKwargs(executor_kwargs={"counter": {"options": {"conversation_id": "forged"}}}),
     ],
 )
 def test_client_kwargs_reject_controls_in_all_namespaces(kwargs: Any) -> None:
@@ -650,16 +722,27 @@ def test_client_kwargs_reject_controls_in_all_namespaces(kwargs: Any) -> None:
 def test_tool_context_stays_separate_from_model_options() -> None:
     clients, functions = prepare_workflow_kwargs(
         _workflow(),
-        WorkflowTurn(input=1, function_invocation_kwargs={"ticket": "application"}),
+        WorkflowTurn(
+            input=1,
+            client_kwargs={"options": {"temperature": 0.5}},
+            function_invocation_kwargs={"ticket": "application"},
+        ),
         _scope(),
-        options={"temperature": 0.5},
     )
     assert functions.global_kwargs == {"ticket": "application"}
-    assert clients.global_kwargs["additional_function_arguments"] == {
-        "session_id": "sandbox",
-        "user_id": "user",
-        "call_id": "call",
-    }
+
+
+def test_workflow_parser_can_supply_agent_options() -> None:
+    clients, _ = prepare_workflow_kwargs(
+        _workflow(),
+        WorkflowTurn(input=1, client_kwargs={"instructions": "developer", "tools": []}),
+        _scope(),
+    )
+    assert clients.global_kwargs["instructions"] == "developer"
+    assert clients.global_kwargs["tools"] == []
+    # Platform identity must not become a runtime kwarg: MCP servers receive any kwarg name they declare.
+    assert "additional_function_arguments" not in clients.global_kwargs
+    assert all("additional_function_arguments" not in values for values in clients.executor_kwargs.values())
 
 
 async def test_missing_pair_cannot_replay_original_input() -> None:
