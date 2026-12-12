@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using Microsoft.Extensions.AI;
 
 namespace Microsoft.Agents.AI.Foundry;
@@ -50,7 +51,9 @@ internal static class FoundryEvalConverter
                     {
                         ToolCallId = fc.CallId ?? string.Empty,
                         Name = fc.Name ?? string.Empty,
-                        Arguments = fc.Arguments is { Count: > 0 } ? fc.Arguments : null,
+                        Arguments = fc.Arguments is { Count: > 0 }
+                            ? FoundryEvalJsonUtilities.SerializeArgumentsToElement(fc.Arguments)
+                            : null,
                     });
                     break;
 
@@ -73,7 +76,7 @@ internal static class FoundryEvalConverter
                 {
                     Role = "tool",
                     ToolCallId = callId,
-                    Content = [new WireToolResultContent { ToolResult = result }],
+                    Content = [new WireToolResultContent { ToolResult = FoundryEvalJsonUtilities.SerializeToolResultToElement(result) }],
                 });
             }
         }
@@ -138,7 +141,7 @@ internal static class FoundryEvalConverter
                     {
                         Name = t.Name,
                         Description = t.Description,
-                        Parameters = t.JsonSchema,
+                        Parameters = t.JsonSchema.ValueKind != JsonValueKind.Undefined ? t.JsonSchema : null,
                     })
                     .ToList()
                 : null,

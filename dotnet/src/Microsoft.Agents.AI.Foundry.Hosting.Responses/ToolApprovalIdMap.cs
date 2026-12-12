@@ -110,7 +110,7 @@ internal static class ToolApprovalIdMap
             McpToolName = mcpToolName,
             IsMcpToolCall = isMcpToolCall,
         };
-        stateBag.SetValue(StateBagKey, map);
+        stateBag.SetValue(StateBagKey, map, FoundryResponsesJsonUtilities.StateBagOptions);
     }
 
     /// <summary>
@@ -142,13 +142,13 @@ internal static class ToolApprovalIdMap
         }
 
         entry.Approved = approved;
-        stateBag.SetValue(StateBagKey, map);
+        stateBag.SetValue(StateBagKey, map, FoundryResponsesJsonUtilities.StateBagOptions);
         if (entry.McpServerLabel is not null)
         {
-            var decisionIndex = stateBag.GetValue<Dictionary<string, string>>(DecisionIndexStateBagKey)
+            var decisionIndex = stateBag.GetValue<Dictionary<string, string>>(DecisionIndexStateBagKey, FoundryResponsesJsonUtilities.StateBagOptions)
                 ?? new Dictionary<string, string>(StringComparer.Ordinal);
             decisionIndex[DecisionIndexKey(entry.CallId, entry.IsMcpToolCall)] = wireId;
-            stateBag.SetValue(DecisionIndexStateBagKey, decisionIndex);
+            stateBag.SetValue(DecisionIndexStateBagKey, decisionIndex, FoundryResponsesJsonUtilities.StateBagOptions);
         }
 
         return entry;
@@ -202,7 +202,7 @@ internal static class ToolApprovalIdMap
         }
 
         string indexKey = DecisionIndexKey(callId, isMcpToolCall);
-        if (stateBag.GetValue<Dictionary<string, string>>(DecisionIndexStateBagKey)
+        if (stateBag.GetValue<Dictionary<string, string>>(DecisionIndexStateBagKey, FoundryResponsesJsonUtilities.StateBagOptions)
                 ?.TryGetValue(indexKey, out string? wireId) is true
             && map.TryGetValue(wireId, out ApprovalEntry? indexedEntry)
             && IsMatchingMcpEntry(indexedEntry, callId, isMcpToolCall))
@@ -274,7 +274,7 @@ internal static class ToolApprovalIdMap
         }
 
         entry.Consumed = true;
-        stateBag.SetValue(StateBagKey, map);
+        stateBag.SetValue(StateBagKey, map, FoundryResponsesJsonUtilities.StateBagOptions);
         return entry;
     }
 
@@ -293,7 +293,7 @@ internal static class ToolApprovalIdMap
 
         // Don't swallow JsonException: ConvertMcpApprovalResponse fails fast on a missing entry,
         // so an empty map here would just turn a clear deserialization error into a confusing one.
-        map = stateBag.GetValue<Dictionary<string, ApprovalEntry>>(StateBagKey)
+        map = stateBag.GetValue<Dictionary<string, ApprovalEntry>>(StateBagKey, FoundryResponsesJsonUtilities.StateBagOptions)
             ?? new Dictionary<string, ApprovalEntry>(StringComparer.Ordinal);
         return true;
     }
@@ -336,12 +336,12 @@ internal static class LocalMcpCallIdMap
             ToolName = toolName,
             ServerLabel = serverLabel,
         };
-        stateBag.SetValue(StateBagKey, map);
+        stateBag.SetValue(StateBagKey, map, FoundryResponsesJsonUtilities.StateBagOptions);
     }
 
     public static CallEntry? ResolveEntry(AgentSessionStateBag? stateBag, string wireId)
     {
-        if (stateBag?.GetValue<Dictionary<string, CallEntry>>(StateBagKey)?.TryGetValue(wireId, out var entry) is true)
+        if (stateBag?.GetValue<Dictionary<string, CallEntry>>(StateBagKey, FoundryResponsesJsonUtilities.StateBagOptions)?.TryGetValue(wireId, out var entry) is true)
         {
             return entry;
         }
@@ -350,7 +350,7 @@ internal static class LocalMcpCallIdMap
     }
 
     private static Dictionary<string, CallEntry> LoadMap(AgentSessionStateBag stateBag) =>
-        stateBag.GetValue<Dictionary<string, CallEntry>>(StateBagKey)
+        stateBag.GetValue<Dictionary<string, CallEntry>>(StateBagKey, FoundryResponsesJsonUtilities.StateBagOptions)
             ?? new Dictionary<string, CallEntry>(StringComparer.Ordinal);
 }
 
@@ -381,7 +381,7 @@ internal static class NativeMcpCallIdMap
             return;
         }
 
-        var map = stateBag.GetValue<Dictionary<string, CallEntry>>(StateBagKey)
+        var map = stateBag.GetValue<Dictionary<string, CallEntry>>(StateBagKey, FoundryResponsesJsonUtilities.StateBagOptions)
             ?? new Dictionary<string, CallEntry>(StringComparer.Ordinal);
         map[wireId] = new CallEntry
         {
@@ -389,12 +389,12 @@ internal static class NativeMcpCallIdMap
             ToolName = toolName,
             ServerLabel = serverLabel,
         };
-        stateBag.SetValue(StateBagKey, map);
+        stateBag.SetValue(StateBagKey, map, FoundryResponsesJsonUtilities.StateBagOptions);
     }
 
     public static CallEntry? ResolveEntry(AgentSessionStateBag? stateBag, string wireId)
     {
-        if (stateBag?.GetValue<Dictionary<string, CallEntry>>(StateBagKey)?.TryGetValue(wireId, out var entry) is true)
+        if (stateBag?.GetValue<Dictionary<string, CallEntry>>(StateBagKey, FoundryResponsesJsonUtilities.StateBagOptions)?.TryGetValue(wireId, out var entry) is true)
         {
             return entry;
         }
