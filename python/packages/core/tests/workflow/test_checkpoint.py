@@ -11,7 +11,7 @@ import time
 from concurrent.futures import Future as ConcurrentFuture
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from unittest.mock import patch
 
@@ -349,9 +349,49 @@ async def test_get_latest_breaks_ties_between_unsuperseded_checkpoints_by_id(
     assert latest.checkpoint_id == "leaf-b"
 
 
+@pytest.mark.parametrize("storage_kind", ["memory", "file"])
+async def test_get_latest_with_mixed_naive_and_aware_timestamps(tmp_path: Path, storage_kind: str) -> None:
+    storage = InMemoryCheckpointStorage() if storage_kind == "memory" else FileCheckpointStorage(tmp_path)
+    # Checkpoints with naive and timezone-aware timestamps
+    await storage.save(
+        WorkflowCheckpoint(
+            workflow_name="w",
+            graph_signature_hash="h",
+            checkpoint_id="older-naive",
+            timestamp="2026-01-01T00:00:00",
+        )
+    )
+    await storage.save(
+        WorkflowCheckpoint(
+            workflow_name="w",
+            graph_signature_hash="h",
+            checkpoint_id="newer-aware",
+            timestamp="2026-01-02T00:00:00+00:00",
+        )
+    )
+
+    latest = await storage.get_latest(workflow_name="w")
+    assert latest is not None
+    assert latest.checkpoint_id == "newer-aware"
+
+    # Save a newer naive checkpoint to verify naive-as-UTC selection
+    await storage.save(
+        WorkflowCheckpoint(
+            workflow_name="w",
+            graph_signature_hash="h",
+            checkpoint_id="newest-naive",
+            timestamp="2026-01-03T00:00:00",
+        )
+    )
+
+    latest = await storage.get_latest(workflow_name="w")
+    assert latest is not None
+    assert latest.checkpoint_id == "newest-naive"
+
+
 async def test_workflow_checkpoint_chaining_via_previous_checkpoint_id():
     """Test that consecutive checkpoints created by a workflow are properly chained via previous_checkpoint_id."""
-    from typing_extensions import Never
+    from typing import Never
 
     from agent_framework import WorkflowBuilder, WorkflowContext, handler
     from agent_framework._workflows._executor import Executor
@@ -405,7 +445,7 @@ async def test_workflow_checkpoint_chaining_via_previous_checkpoint_id():
 
 async def test_workflow_checkpoint_ancestry_preserved_after_resume():
     """Resuming from a checkpoint must preserve ancestry: future checkpoints chain back to the resumed one."""
-    from typing_extensions import Never
+    from typing import Never
 
     from agent_framework import WorkflowBuilder, WorkflowContext, handler
     from agent_framework._workflows._executor import Executor
@@ -502,7 +542,7 @@ async def test_workflow_entry_checkpoint_records_input_and_replays():
     re-delivers that input to the start executor, so the entire run - including the start executor -
     replays and produces the same output.
     """
-    from typing_extensions import Never
+    from typing import Never
 
     from agent_framework import WorkflowBuilder, WorkflowContext, handler
     from agent_framework._workflows._const import INTERNAL_SOURCE_ID
@@ -568,7 +608,7 @@ async def test_workflow_one_checkpoint_per_superstep_lineage_and_replay():
     - Lineage: the entry checkpoint has no parent and every later checkpoint chains to its predecessor.
     - Replay: restoring any non-terminal checkpoint on a fresh instance reproduces the final output.
     """
-    from typing_extensions import Never
+    from typing import Never
 
     from agent_framework import WorkflowBuilder, WorkflowContext, handler
     from agent_framework._workflows._executor import Executor
@@ -650,7 +690,7 @@ async def test_workflow_response_entry_checkpoint_records_response_and_replays()
     chains from it and carries the delivered response as an in-flight message (with no pending
     requests). Resuming from it on a fresh instance re-delivers the response and reproduces the output.
     """
-    from typing_extensions import Never
+    from typing import Never
 
     from agent_framework import WorkflowBuilder, WorkflowContext, WorkflowRunState, handler, response_handler
     from agent_framework._workflows._executor import Executor
@@ -1154,7 +1194,7 @@ async def test_workflow_resume_restores_partially_filled_fan_in_buffer():
     lives only in the fan-in buffer - the runner context drained it on delivery - so a
     checkpoint that omits the buffer strands the workflow with a fan-in that never fires.
     """
-    from typing_extensions import Never
+    from typing import Never
 
     from agent_framework import WorkflowBuilder, WorkflowContext, handler
     from agent_framework._workflows._const import EDGE_STATE_KEY
@@ -1258,6 +1298,102 @@ async def test_file_checkpoint_storage_save_and_load():
         assert loaded_checkpoint.messages == checkpoint.messages
         assert loaded_checkpoint.state == checkpoint.state
         assert loaded_checkpoint.pending_request_info_events == checkpoint.pending_request_info_events
+
+
+@pytest.mark.parametrize("operation", ["save", "load", "delete"])
+@pytest.mark.parametrize(
+    "checkpoint_id",
+    [
+        r"\\example.invalid\share",
+        "\\\\example.invalid\\share\\",
+        r"\\example.invalid\share\checkpoint",
+        r"\\example.invalid@SSL\DavWWWRoot\checkpoint",
+        r"\\?\UNC\example.invalid\share\checkpoint",
+        r"C:\checkpoints\checkpoint",
+        r"C:checkpoint",
+        r"\checkpoints\checkpoint",
+        "/checkpoints/checkpoint",
+    ],
+)
+async def test_file_checkpoint_storage_rejects_anchored_windows_ids_before_resolving(
+    tmp_path: Path, operation: str, checkpoint_id: str
+) -> None:
+    from agent_framework._workflows import _checkpoint as checkpoint_module
+
+    storage = FileCheckpointStorage(tmp_path)
+    checkpoint = WorkflowCheckpoint(
+        workflow_name="test-workflow", graph_signature_hash="test-hash", checkpoint_id=checkpoint_id
+    )
+
+    with (
+        patch.object(checkpoint_module, "PurePath", PureWindowsPath),
+        patch.object(Path, "resolve", side_effect=AssertionError("An anchored checkpoint ID must not be resolved")),
+        pytest.raises(WorkflowCheckpointException, match="Invalid checkpoint ID"),
+    ):
+        if operation == "save":
+            await storage.save(checkpoint)
+        elif operation == "load":
+            await storage.load(checkpoint_id)
+        else:
+            await storage.delete(checkpoint_id)
+
+
+async def test_file_checkpoint_storage_rejects_absolute_id_inside_storage_before_resolving(tmp_path: Path) -> None:
+    storage = FileCheckpointStorage(tmp_path)
+    checkpoint_id = str(tmp_path / "checkpoint")
+
+    with (
+        patch.object(Path, "resolve", side_effect=AssertionError("An anchored checkpoint ID must not be resolved")),
+        pytest.raises(WorkflowCheckpointException, match="Invalid checkpoint ID"),
+    ):
+        await storage.load(checkpoint_id)
+
+
+@pytest.mark.parametrize("checkpoint_id", ["checkpoint-123", "./Round-A"])
+async def test_file_checkpoint_storage_preserves_relative_ids(tmp_path: Path, checkpoint_id: str) -> None:
+    storage = FileCheckpointStorage(tmp_path)
+    checkpoint = WorkflowCheckpoint(
+        workflow_name="test-workflow", graph_signature_hash="test-hash", checkpoint_id=checkpoint_id
+    )
+
+    assert await storage.save(checkpoint) == checkpoint_id
+    assert (await storage.load(checkpoint_id)).checkpoint_id == checkpoint_id
+    deleted = await storage.delete(checkpoint_id)
+    assert deleted
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="These are only relative file names on POSIX")
+@pytest.mark.parametrize("checkpoint_id", [r"part\name", "C:checkpoint"])
+async def test_file_checkpoint_storage_preserves_posix_literal_ids(tmp_path: Path, checkpoint_id: str) -> None:
+    storage = FileCheckpointStorage(tmp_path)
+    checkpoint = WorkflowCheckpoint(
+        workflow_name="test-workflow", graph_signature_hash="test-hash", checkpoint_id=checkpoint_id
+    )
+
+    assert await storage.save(checkpoint) == checkpoint_id
+    assert (await storage.load(checkpoint_id)).checkpoint_id == checkpoint_id
+    deleted = await storage.delete(checkpoint_id)
+    assert deleted
+
+
+async def test_file_checkpoint_storage_rejects_relative_path_outside_storage(tmp_path: Path) -> None:
+    storage = FileCheckpointStorage(tmp_path / "checkpoints")
+
+    with pytest.raises(WorkflowCheckpointException, match="Invalid checkpoint ID"):
+        await storage.load("../outside")
+
+
+async def test_file_checkpoint_storage_rejects_symlink_outside_storage(tmp_path: Path) -> None:
+    storage = FileCheckpointStorage(tmp_path / "checkpoints")
+    target = tmp_path / "outside.json"
+    target.touch()
+    try:
+        (storage.storage_path / "link.json").symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("File symlinks are unavailable")
+
+    with pytest.raises(WorkflowCheckpointException, match="Invalid checkpoint ID"):
+        await storage.load("link")
 
 
 async def test_file_checkpoint_storage_concurrent_saves_same_id():
@@ -2635,7 +2771,7 @@ def test_file_checkpoint_storage_abandoned_loop_does_not_own_destination_forever
             try:
                 await asyncio.wait_for(later_storage.save(make("later")), timeout=10)
                 outcome["saved"] = True
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 outcome["saved"] = False
 
         asyncio.run(main())
@@ -3189,7 +3325,7 @@ def test_file_checkpoint_storage_abandoned_loop_while_queued_releases_the_destin
             try:
                 await asyncio.wait_for(storage.save(make("later")), timeout=10)
                 outcome["saved"] = True
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 outcome["saved"] = False
 
         asyncio.run(main())
@@ -3369,7 +3505,7 @@ def test_file_checkpoint_storage_abandonment_mid_chain_keeps_the_queue_ordered(t
                 try:
                     await asyncio.wait_for(storage.save(make("successor")), timeout=25)
                     successor["saved"] = True
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     successor["saved"] = False
 
             asyncio.run(main())

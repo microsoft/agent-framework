@@ -75,6 +75,55 @@ public sealed partial class DeclarativeWorkflowJsonOptionsTests(ITestOutputHelpe
         Assert.Equal("request-1", copy.RequestId);
     }
 
+    /// <summary>
+    /// Rehydrated approval envelopes carry context from the selected message only.
+    /// </summary>
+    [Fact]
+    public void ExternalInputRequest_RoundTrip_UsesContextAndIdFromApprovalMessage()
+    {
+        // Arrange
+        ChatMessage earlier = new(ChatRole.Assistant, [new TextContent("Earlier tool"), new FunctionCallContent("call-1", "lookup")]);
+        ChatMessage approval = new(ChatRole.Assistant,
+            [new TextContent("Review inventory"), new ToolApprovalRequestContent("approval-2", new FunctionCallContent("call-2", "reserve")), new TextContent("Quantity: 3")]);
+        string json = JsonSerializer.Serialize(new ExternalInputRequest(new AgentResponse([earlier, approval])), DeclarativeWorkflowJsonOptions.Default);
+
+        // Act
+        var envelope = JsonSerializer.Deserialize<ExternalInputRequest>(json, DeclarativeWorkflowJsonOptions.Default);
+        Assert.NotNull(envelope);
+        IExternalRequestEnvelopeWithContext request = envelope;
+        var context = request.GetRequestContext();
+        var reply = request.CreateResponse([new ChatMessage(ChatRole.User, "Approved")]);
+
+        // Assert
+        Assert.Collection(context,
+            text => Assert.Equal("Review inventory", text.Text),
+            text => Assert.Equal("Quantity: 3", text.Text));
+        var response = Assert.IsType<ExternalInputResponse>(reply);
+        Assert.Equal("approval-2", response.RequestId);
+        Assert.Equal("Approved", Assert.Single(response.Messages).Text);
+    }
+
+    /// <summary>
+    /// Plain input requests do not acquire a tool request ID or tool context.
+    /// </summary>
+    [Fact]
+    public void ExternalInputRequest_RoundTrip_PlainPromptHasNoToolContext()
+    {
+        // Arrange
+        IExternalRequestEnvelopeWithContext request = RoundTrip(new ExternalInputRequest("Enter a quantity"));
+
+        // Act
+        var context = request.GetRequestContext();
+        var reply = request.CreateResponse([new ChatMessage(ChatRole.User, "3")]);
+
+        // Assert
+        Assert.Null(request.GetInnerRequestContent());
+        Assert.Empty(context);
+        var response = Assert.IsType<ExternalInputResponse>(reply);
+        Assert.Null(response.RequestId);
+        Assert.Equal("3", Assert.Single(response.Messages).Text);
+    }
+
     [Fact]
     public void UnassignedValue_RoundTrip()
     {

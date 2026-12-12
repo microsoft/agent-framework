@@ -380,6 +380,36 @@ public sealed class Mem0ProviderTests : IDisposable
     }
 
     [Fact]
+    public async Task SearchAndClear_UseSeparateScopesWhenSearchScopeIsClonedAsync()
+    {
+        // Arrange
+        this._handler.EnqueueJsonResponse("[]");
+        this._handler.EnqueueEmptyOk();
+        var storageScope = new Mem0ProviderScope { ApplicationId = "app", AgentId = "agent", ThreadId = "current-thread", UserId = "user" };
+        var searchScope = new Mem0ProviderScope(storageScope) { ThreadId = "other-thread" };
+        var session = new TestAgentSession();
+        var provider = new Mem0Provider(this._httpClient, _ => new Mem0Provider.State(storageScope, searchScope));
+        var context = new AIContextProvider.InvokingContext(s_mockAgent, session, new AIContext { Messages = [new(ChatRole.User, "Find earlier notes")] });
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        // Act
+        await provider.InvokingAsync(context, cancellationToken);
+        await provider.ClearStoredMemoriesAsync(session, cancellationToken);
+
+        // Assert
+        var search = Assert.Single(this._handler.Requests, request => request.RequestMessage.Method == HttpMethod.Post);
+        using var searchBody = JsonDocument.Parse(search.RequestBody);
+        Assert.Equal("app", searchBody.RootElement.GetProperty("app_id").GetString());
+        Assert.Equal("agent", searchBody.RootElement.GetProperty("agent_id").GetString());
+        Assert.Equal("other-thread", searchBody.RootElement.GetProperty("run_id").GetString());
+        Assert.Equal("user", searchBody.RootElement.GetProperty("user_id").GetString());
+
+        var delete = Assert.Single(this._handler.Requests, request => request.RequestMessage.Method == HttpMethod.Delete);
+        Assert.NotNull(delete.RequestMessage.RequestUri);
+        Assert.Equal("?app_id=app&agent_id=agent&run_id=current-thread&user_id=user", delete.RequestMessage.RequestUri.Query);
+    }
+
+    [Fact]
     public async Task InvokingAsync_ShouldNotThrow_WhenSearchFailsAsync()
     {
         // Arrange
@@ -501,6 +531,82 @@ public sealed class Mem0ProviderTests : IDisposable
 
         // Assert
         Assert.Equal(1, initializerCallCount);
+    }
+
+    [Fact]
+    public async Task StateInitializer_Throws_WhenScopesAreEmptyAsync()
+    {
+        // Arrange
+        var sut = new Mem0Provider(this._httpClient, _ => new Mem0Provider.State(new Mem0ProviderScope()));
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.ClearStoredMemoriesAsync(new TestAgentSession()));
+        Assert.Empty(this._handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    public async Task StateInitializer_Throws_WhenScopeIdsAreBlankAsync(string blankId)
+    {
+        // Arrange
+        var sut = new Mem0Provider(this._httpClient, _ => new Mem0Provider.State(new Mem0ProviderScope { ThreadId = blankId }));
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.ClearStoredMemoriesAsync(new TestAgentSession()));
+        Assert.Empty(this._handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    public async Task ClearStoredMemoriesAsync_Throws_WhenRestoredStateHasBlankScopeIdsAsync(string blankId)
+    {
+        // Arrange
+        var sut = new Mem0Provider(this._httpClient, _ => new Mem0Provider.State(new Mem0ProviderScope { ThreadId = "tid" }));
+        var restoredSession = CreateRestoredSession(new Mem0Provider.State(new Mem0ProviderScope { ThreadId = blankId }));
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.ClearStoredMemoriesAsync(restoredSession));
+        Assert.Empty(this._handler.Requests);
+    }
+
+    [Fact]
+    public async Task ClearStoredMemoriesAsync_Throws_WhenRestoredStateHasEmptyScopesAsync()
+    {
+        // Arrange
+        var sut = new Mem0Provider(this._httpClient, _ => new Mem0Provider.State(new Mem0ProviderScope { ThreadId = "tid" }));
+        var restoredSession = CreateRestoredSession(new Mem0Provider.State(new Mem0ProviderScope()));
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.ClearStoredMemoriesAsync(restoredSession));
+        Assert.Empty(this._handler.Requests);
+    }
+
+    [Fact]
+    public async Task InvokingAsync_Throws_WhenRestoredStateHasEmptySearchScopeAsync()
+    {
+        // Arrange
+        var sut = new Mem0Provider(this._httpClient, _ => new Mem0Provider.State(new Mem0ProviderScope { ThreadId = "tid" }));
+        var restoredSession = CreateRestoredSession(new Mem0Provider.State(new Mem0ProviderScope { ThreadId = "tid" }, new Mem0ProviderScope()));
+        var invokingContext = new AIContextProvider.InvokingContext(s_mockAgent, restoredSession, new AIContext { Messages = new List<ChatMessage> { new(ChatRole.User, "Q?") } });
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.InvokingAsync(invokingContext).AsTask());
+        Assert.Empty(this._handler.Requests);
+    }
+
+    [Fact]
+    public async Task InvokedAsync_Throws_WhenRestoredStateHasEmptyStorageScopeAsync()
+    {
+        // Arrange
+        var sut = new Mem0Provider(this._httpClient, _ => new Mem0Provider.State(new Mem0ProviderScope { ThreadId = "tid" }));
+        var restoredSession = CreateRestoredSession(new Mem0Provider.State(new Mem0ProviderScope(), new Mem0ProviderScope { ThreadId = "tid" }));
+        var invokedContext = new AIContextProvider.InvokedContext(s_mockAgent, restoredSession, [new(ChatRole.User, "Hello")], [new(ChatRole.Assistant, "Hi")]);
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.InvokedAsync(invokedContext).AsTask());
+        Assert.Empty(this._handler.Requests);
     }
 
     [Fact]
@@ -685,6 +791,29 @@ public sealed class Mem0ProviderTests : IDisposable
         Assert.Equal("Hello", messages[0].Text);
     }
 
+    /// <summary>
+    /// Verifies that multiple messages build an ordered search query without blank separators.
+    /// </summary>
+    [Fact]
+    public async Task MessageInvokingAsync_WithBlankMessages_SearchesOnlyNonBlankTextInOrderAsync()
+    {
+        // Arrange
+        this._handler.EnqueueJsonResponse("[]");
+        var scope = new Mem0ProviderScope { UserId = "user" };
+        var provider = new Mem0Provider(this._httpClient, _ => new Mem0Provider.State(scope));
+        ChatMessage[] input = [new(ChatRole.User, "First topic"), new(ChatRole.User, " "), new(ChatRole.User, "Second topic")];
+        var context = new MessageAIContextProvider.InvokingContext(s_mockAgent, new TestAgentSession(), input);
+
+        // Act
+        var messages = await provider.InvokingAsync(context, TestContext.Current.CancellationToken);
+
+        // Assert
+        var request = Assert.Single(this._handler.Requests);
+        using var body = JsonDocument.Parse(request.RequestBody);
+        Assert.Equal($"First topic{Environment.NewLine}Second topic", body.RootElement.GetProperty("query").GetString());
+        Assert.Equal(input, messages);
+    }
+
     [Fact]
     public async Task MessageInvokingAsync_DefaultFilter_ExcludesNonExternalMessagesAsync()
     {
@@ -712,6 +841,17 @@ public sealed class Mem0ProviderTests : IDisposable
     }
 
     #endregion
+
+    /// <summary>
+    /// Creates a session restored from a serialized StateBag that already holds <paramref name="state"/>, so the
+    /// provider's state initializer never runs for it.
+    /// </summary>
+    private static TestAgentSession CreateRestoredSession(Mem0Provider.State state)
+    {
+        var stateBag = new AgentSessionStateBag();
+        stateBag.SetValue(nameof(Mem0Provider), state, Mem0JsonUtilities.DefaultOptions);
+        return new TestAgentSession(AgentSessionStateBag.Deserialize(stateBag.Serialize()));
+    }
 
     private static bool ContainsOrdinal(string source, string value) => source.IndexOf(value, StringComparison.Ordinal) >= 0;
 
@@ -765,6 +905,10 @@ public sealed class Mem0ProviderTests : IDisposable
         public TestAgentSession()
         {
             this.StateBag = new AgentSessionStateBag();
+        }
+
+        public TestAgentSession(AgentSessionStateBag stateBag) : base(stateBag)
+        {
         }
     }
 }

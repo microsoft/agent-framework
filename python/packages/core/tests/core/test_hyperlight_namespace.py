@@ -24,7 +24,7 @@ def test_hyperlight_namespace_dir_lists_lazy_exports() -> None:
 def test_hyperlight_namespace_lazy_loads_known_attribute(monkeypatch: pytest.MonkeyPatch) -> None:
     sentinel = object()
     fake_module = ModuleType("agent_framework_hyperlight")
-    fake_module.HyperlightCodeActProvider = sentinel  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    fake_module.HyperlightCodeActProvider = sentinel  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     monkeypatch.setitem(sys.modules, "agent_framework_hyperlight", fake_module)
 
     assert hyperlight.HyperlightCodeActProvider is sentinel
@@ -32,7 +32,7 @@ def test_hyperlight_namespace_lazy_loads_known_attribute(monkeypatch: pytest.Mon
 
 def test_hyperlight_namespace_unknown_attribute_raises_attribute_error() -> None:
     with pytest.raises(AttributeError, match="Module `hyperlight` has no attribute DoesNotExist."):
-        _ = hyperlight.DoesNotExist  # type: ignore[attr-defined]
+        _ = hyperlight.DoesNotExist  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 def test_hyperlight_namespace_missing_package_raises_helpful_error(monkeypatch: pytest.MonkeyPatch) -> None:

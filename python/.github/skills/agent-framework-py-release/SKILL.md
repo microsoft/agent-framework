@@ -1,11 +1,14 @@
 ---
 name: agent-framework-py-release
-description: Use when cutting a Python release for the microsoft/agent-framework monorepo. Triggers on "bump py versions", "cut a python release", "prepare release PR for python", "release py packages", "bump python to X.Y.Z", or similar requests to bump Python package versions and prepare a release PR. Handles all four lifecycle tiers (alpha, beta, rc, released) with CHANGELOG-driven selective bumps, floor bound checks, and post-bump validation.
+description: Use when cutting a Python release for the microsoft/agent-framework monorepo. Triggers on "bump py versions", "cut a python release", "prepare release PR for python", "release py packages", "bump python to X.Y.Z", or similar requests to bump Python package versions and prepare a release PR. Handles all four lifecycle tiers with CHANGELOG-driven selective bumps, a reviewed batch manifest, dependency checks, and the GitHub release handoff.
 ---
 
 # Agent Framework Python Release
 
 Cuts a Python release PR for the `microsoft/agent-framework` monorepo.
+
+Release preparation does **not** authorize production tags, GitHub release creation, publication, or deployment.
+Stop at the requested PR unless a maintainer separately authorizes the release handoff below.
 
 ## Core principle: CHANGELOG drives bumps
 
@@ -49,6 +52,11 @@ If the user states target versions or a date explicitly, use exactly what they s
   `tooling/requirements-*.txt` bundle only for single-version tools.
 - **Never rename an existing CHANGELOG section header** during a new release cut. Only INSERT a new section above existing ones.
 - **Footer reference links are part of the CHANGELOG edit**, not optional.
+- **One batch, one overall tag.** Generate `python/.github/release-<fulltag>.json` in the same
+  version-bump PR. Keep earlier per-tag manifests unchanged for browsing release-batch history.
+  Never replace the reviewed selection with "all versions absent from PyPI" or per-package tags.
+- **No publishing from GitHub or locally.** The maintainer publishes the GitHub release; PyPI publication happens
+  outside this repository. The GitHub release workflow is read-only validation; local `publish` tasks are retired.
 
 ## Workflow
 
@@ -169,11 +177,12 @@ Locate `## [Unreleased]` and the top existing release header. INSERT a new secti
 
 `<release-label>` is the released-tier target if any released package is bumping (e.g. `1.7.0`), or the date stamp (e.g. `1.0.0b260528`) if the release is prerelease-only. Reflect the user's framing.
 
-**Categorization heuristics (read commit subject + PR title/body):**
+**Categorization heuristics (read the Conventional Commits PR title + body; the `python:<target>` scope names the package, and `!` or the `breaking change` label marks a breaking change):**
 - **Added**: new public APIs, new packages, new samples, `feat(...)`, new re-exports from `agent_framework`, new capabilities surfaced from underlying SDKs
 - **Changed**: metadata/classifier corrections, dependency upgrades, test infra changes, signature adjustments on existing APIs, renames, doc updates, lifecycle transitions
 - **Fixed**: `fix(...)`, bug/crash/regression repairs, noise reduction (e.g. stop emitting spurious warnings), protocol-compliance fixes
-- **Removed**: deprecations/deletions (use `[BREAKING]` prefix if breaking)
+- **Removed**: deprecations/deletions
+- Mark every entry whose PR title has `!` (or the `breaking change` label) with `[BREAKING]`. The package stage, not `!`, decides the version bump: alpha, beta, and RC packages do not take a major bump.
 
 **Entry format:**
 - `- **agent-framework-<pkg>**: <subject, grammar-normalized> ([#NNNN](https://github.com/microsoft/agent-framework/pull/NNNN))`
@@ -319,10 +328,96 @@ rm "${file}.bak"
 
 If `core` did not bump this cycle, do not touch floors.
 
-### 7. Validate
+### 7. Generate the reviewed release batch and validate
+
+After applying the selected bumps and dependency edits, stage any new workspace package metadata with
+`git add python/packages/<package>/pyproject.toml`. The generator fails explicitly if workspace metadata is still
+untracked, rather than silently omitting that distribution. Existing tracked metadata need not be staged.
+Generate the manifest from that same metadata diff:
 
 ```bash
-cd python && uv run --group tool-runtime poe validate-python-release --base-ref "$RELEASE_BASE"
+RELEASE_TAG="python-<release-label>"
+uv run --directory python --group tool-runtime poe prepare-python-release --base-ref "$RELEASE_BASE" --tag "$RELEASE_TAG"
+```
+
+This command only generates and validates the manifest. It does not create commits, tags, or releases, and it
+does not publish packages.
+
+The generator reuses the release validator's changed-`pyproject.toml` selection, then includes only packages whose
+version increased (or new workspace packages). Compare package identity by canonical distribution name, not directory:
+a move does not make an existing version new, and a renamed distribution is a new identity. Dependency-only metadata
+edits remain part of dependency validation but do not select an unchanged version for publication. The generator
+rejects a Core release without a version increase for root `agent-framework`; the explicit cohort decision above
+still determines other bumps. The excluded standalone Lab workspace is not part of this batch.
+
+Commit **`python/.github/release-${RELEASE_TAG}.json` in this same PR**, together with the version and lockfile changes.
+The filename includes the full tag: `python-1.24.0` produces `python/.github/release-python-1.24.0.json`.
+Do not maintain a duplicate list of versions manually. Regenerate the new file after changing the bump list while
+the PR is open. Once it is part of the release base, it is historical: never edit, replace, or delete it.
+For example, `python/.github/release-python-1.24.0.json` contains:
+
+```json
+{
+  "tag": "python-1.24.0",
+  "packages": {
+    "agent-framework": "1.24.0",
+    "agent-framework-core": "1.24.0",
+    "agent-framework-foundry": "1.16.0"
+  },
+  "smoke_imports": {
+    "agent-framework": ["agent_framework:Agent"],
+    "agent-framework-core": ["agent_framework:Message"],
+    "agent-framework-foundry": ["agent_framework.foundry:FoundryAgent"]
+  }
+}
+```
+
+Contract:
+
+- `tag` and non-empty `packages` are required. The tag is one overall `python-<PEP440-version>` release label, not
+  a requirement that every selected distribution share a version. No source commit SHA is stored in this file:
+  the publisher reads `python/.github/release-<fulltag>.json` at the tagged commit, deriving this exact path from
+  the full tag. Never scan for the latest file or fall back to
+  the old fixed `.github/release.json` or root `release.json` paths.
+  Generation and PR validation reject tags already present in the freshly fetched local tag refs. Fetch tags as in
+  step 1 before preparation. Published-release validation permits its existing tag and checks the qualified
+  `refs/tags/<fulltag>` revision; PR checks use the immutable event SHA, not a moving merge ref.
+- Keys are exact canonical distribution names; values are PEP 440 strings equal to the tagged `project.version`.
+  The expected tag must match the manifest tag, preventing reuse of a stale batch. PyPI absence is validation,
+  **never selection**.
+- `smoke_imports` is an optional additive map of public `module:export` checks (classes or functions). The generator
+  emits it for **every** selected distribution. The consumer only has built-in defaults for meta/core/Foundry;
+  other packages require explicit reviewed checks. Unknown packages fail until `scripts/prepare_release.py`
+  has a reviewed public import entry. A check imports the module and resolves the export, without creating an
+  agent, opening a connection, or calling a service.
+- Prefer public `agent_framework.*` bridges. Never derive checks from build configuration (the root's
+  `agent_framework_meta` is not its public API), or substitute a private implementation module.
+  Packages without a bridge use their documented public top-level entry points. The explicit exceptions are
+  `agent_framework_azure_cosmos_memory`, `agent_framework_azure_documentdb`, `agent_framework_cohere`, `agent_framework_duckdb`,
+  `agent_framework_hosting`, `agent_framework_hosting_a2a`, `agent_framework_hosting_mcp`,
+  `agent_framework_hosting_responses`, `agent_framework_hosting_telegram`, `agent_framework_mongodb`,
+  `agent_framework_nvidia`, `agent_framework_oracle`, `agent_framework_postgres`, `agent_framework_qdrant`,
+  `agent_framework_sql_server`, and `agent_framework_typesafe`. See their package READMEs and exported `__all__`;
+  the inventory test checks each selected public export. A new exception must also be reviewed in the consumer
+  allowlist before release.
+
+From the repository root, check the generated file against the same base:
+
+```bash
+uv run --directory python --group tool-runtime python -m scripts.prepare_release --check --base-ref "$RELEASE_BASE" --tag "$RELEASE_TAG"
+```
+
+For version increases of existing distributions or an explicit manifest change, PR CI requires exactly one new
+per-tag manifest and enforces agreement between its filename, JSON tag, and version changes. Ordinary development
+PRs that only add new distribution identities do not need to choose a release tag or add a manifest. Explicit
+release preparation still includes all selected new packages, and a supplied manifest is always validated.
+Changes or deletions of historical manifests fail the check. Earlier files remain browsable on `main`;
+their old package versions are not revalidated against current metadata. PRs without version or manifest changes
+(including dependency maintenance) do not need to add a manifest. These files record reviewed intended batches,
+not proof that publication completed.
+
+```bash
+uv run --directory python --group tool-runtime poe validate-python-release --base-ref "$RELEASE_BASE"
 ```
 
 Use the same freshly fetched main ref that the release branch was based on (`upstream/main` above; use `origin/main`
@@ -340,7 +435,10 @@ package/bound and re-run before committing.
 
 Do not substitute the workspace-wide `validate-dependency-bounds-test` command here. That command runs every
 package's full tests and Pyright in separate isolated environments and is intentionally reserved for CI or an
-explicit dependency-range audit. If the release itself changes an external dependency range, also run
+explicit dependency-range audit. The `Dependency Bounds Validation` check in `python-dependency-bounds.yml` runs that
+full matrix for version-bump and new-workspace-package PRs and merge groups, while ordinary PRs skip it.
+The bounded local release probes remain separate and do not replace that regression coverage.
+If the release itself changes an external dependency range, also run
 `validate-dependency-bounds-project --mode both --package <pkg> --dependency <name>` for that dependency.
 
 If only prereleases changed (no `core` bump, no floor changes), release validation is still required because the
@@ -352,6 +450,7 @@ The project's pre-commit hook runs `poe check` / `poe typing` / `uv lock` and ma
 
 ```bash
 git add -u
+git add "python/.github/release-${RELEASE_TAG}.json"  # New files are not included by git add -u.
 git commit -m "<message>"   # may fail with "files were modified by this hook"
 git add -u                  # re-stage hook-generated changes
 git commit -m "<message>"   # succeeds
@@ -361,7 +460,7 @@ git commit -m "<message>"   # succeeds
 
 ```bash
 git commit -m "$(cat <<'EOF'
-Bump Python package versions for <release-label> release
+chore(python:meta): bump package versions for <release-label>
 
 <One paragraph explaining:
  - which packages bumped and why (CHANGELOG-driven)
@@ -379,6 +478,19 @@ git push origin bump-py-ver-release-YYMMDD
 ```
 
 The push output includes a `Create a pull request for '<branch>' on GitHub by visiting: <URL>` line — surface that to the user.
+
+### 10. Maintainer handoff: publish the GitHub release (only when authorized)
+
+1. Review and merge the version changes and `python/.github/release-<fulltag>.json` together.
+2. Publish a **non-draft GitHub release** at that merged commit with the **one** overall `python-<version>` tag
+   matching the reviewed manifest. GitHub creates the tag during publication if it does not exist; if it already
+   exists, confirm it points to that commit and never move it. Choose the title, release notes, and prerelease
+   status. Do not create per-package tags.
+
+PyPI publication is handled separately by the release team from that tag, so packages may appear on PyPI some
+time after the GitHub release is public. A published GitHub release is not evidence that packages are on PyPI.
+If a release needs source changes after publication, use a new tag and new package versions; never move or reuse
+an existing tag or edit its manifest.
 
 ## Pitfalls from past cycles — avoid repeating
 
@@ -404,4 +516,6 @@ The push output includes a `Create a pull request for '<branch>' on GitHub by vi
 - Lifecycle source of truth: `python/PACKAGE_STATUS.md`
 - Release validator: `python/scripts/dependencies/validate_dependency_bounds.py --mode release` (changed-package,
   lock-independent `lowest-direct` and `highest` import probes under a five-minute deadline)
+- Batch generator and read-only validator: `python/scripts/prepare_release.py`
+- Read-only PR/published-tag check: `.github/workflows/python-release.yml`
 - Poe task definitions: `python/pyproject.toml` `[tool.poe.tasks]`

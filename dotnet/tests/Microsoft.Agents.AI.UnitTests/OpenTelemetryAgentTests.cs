@@ -1318,6 +1318,23 @@ public class OpenTelemetryAgentTests
         Assert.Same(target, slot.GetService(typeof(OpenTelemetryChatClient)));
     }
 
+    /// <summary>Opt-in telemetry configuration is not retained while the slot is inactive.</summary>
+    [Fact]
+    public void DeferredOpenTelemetryChatClient_InertConfigurationDoesNotCarryOver()
+    {
+        // Arrange
+        using var slot = new DeferredOpenTelemetryChatClient(new AutoWireTestChatClient());
+
+        // Act
+        slot.EnableSensitiveData = true;
+        bool enabledWhileInert = slot.EnableSensitiveData;
+        slot.Activate(Guid.NewGuid().ToString());
+
+        // Assert
+        Assert.False(enabledWhileInert);
+        Assert.False(slot.EnableSensitiveData);
+    }
+
     private sealed class AutoWireTestChatClient : IChatClient
     {
         public Action<IEnumerable<ChatMessage>, ChatOptions?>? OnGetResponseAsync { get; set; }
