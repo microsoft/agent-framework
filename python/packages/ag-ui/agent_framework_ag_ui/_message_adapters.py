@@ -10,6 +10,7 @@ import copy
 import json
 import logging
 from collections import Counter
+from collections.abc import Sequence
 from typing import Any, cast, get_args
 from urllib.parse import urlsplit
 
@@ -23,11 +24,13 @@ from ._state import TOOL_RESULT_DISPLAY_KEY
 from ._utils import (
     _AGUI_HOST_PAYLOAD_OMITTED_KEY,
     _AGUI_MCP_TOOL_RESULT_KEY,
+    _AGUI_MEDIA_TYPE_KEY,
     _AGUI_TOOL_RESULT_HOST_PAYLOAD_KEY,
     _AGUI_TOOL_RESULT_MODEL_CONTENT_KEY,
     _MAX_MCP_HOST_PAYLOAD_HISTORY_SIZE_BYTES,
     AGUI_TO_FRAMEWORK_ROLE,
     FRAMEWORK_TO_AGUI_ROLE,
+    _agui_media_type,
     _bound_host_payload_history,
     _extract_mcp_tool_result_host_payload,
     _extract_tool_result_marker_values,
@@ -49,6 +52,35 @@ _VALID_CONTENT_TYPES = frozenset(get_args(ContentType))
 _ALLOWED_MULTIMODAL_URI_SCHEMES = frozenset({"data", "http", "https"})
 _APPROVAL_DECISION_IS_BOOLEAN_KEY = "_ag_ui_approval_decision_is_boolean"
 _LEGACY_MEDIA_PLACEHOLDER = "[Unsupported legacy media omitted by AG-UI URI policy.]"
+_BACKEND_SNAPSHOT_ORIGIN_KEY = "_agent_framework_ag_ui_backend_snapshot_origin"
+_BACKEND_SNAPSHOT_ORIGIN_MARKER = object()
+
+
+def _mark_backend_snapshot_origin(message: Message) -> None:
+    """Mark a provider message as derived from backend-owned snapshot history."""
+    message.additional_properties[_BACKEND_SNAPSHOT_ORIGIN_KEY] = _BACKEND_SNAPSHOT_ORIGIN_MARKER
+
+
+def _clear_backend_snapshot_origin(message: Message) -> None:
+    """Invalidate backend-snapshot provenance after client-controlled mutation."""
+    message.additional_properties.pop(_BACKEND_SNAPSHOT_ORIGIN_KEY, None)
+
+
+def _copy_backend_snapshot_origin(source: Message, target: Message) -> None:
+    """Preserve private backend-snapshot provenance on a derived provider message."""
+    if source.additional_properties.get(_BACKEND_SNAPSHOT_ORIGIN_KEY) is _BACKEND_SNAPSHOT_ORIGIN_MARKER:
+        _mark_backend_snapshot_origin(target)
+
+
+def _take_backend_snapshot_messages(messages: Sequence[Message]) -> list[Message]:
+    """Return normalized backend-snapshot messages and clear their private transport marker."""
+    snapshot_messages: list[Message] = []
+    for message in messages:
+        if message.additional_properties.get(_BACKEND_SNAPSHOT_ORIGIN_KEY) is not _BACKEND_SNAPSHOT_ORIGIN_MARKER:
+            continue
+        message.additional_properties.pop(_BACKEND_SNAPSHOT_ORIGIN_KEY, None)
+        snapshot_messages.append(message)
+    return snapshot_messages
 
 
 def _append_synthetic_tool_results(
@@ -57,6 +89,7 @@ def _append_synthetic_tool_results(
     result: str,
     *,
     excluded_tool_call_ids: set[str] | None = None,
+    backend_snapshot_origin: bool = False,
 ) -> None:
     excluded_tool_call_ids = excluded_tool_call_ids or set()
     # A call ID awaiting several occurrences still gets a single synthetic result.
@@ -65,17 +98,18 @@ def _append_synthetic_tool_results(
             logger.info("Not injecting synthetic tool result for non-abandoned call_id=%s", pending_call_id)
             continue
         logger.info("Injecting synthetic tool result for pending call_id=%s", pending_call_id)
-        sanitized.append(
-            Message(
-                role="tool",
-                contents=[
-                    Content.from_function_result(
-                        call_id=pending_call_id,
-                        result=result,
-                    )
-                ],
-            )
+        synthetic_result = Message(
+            role="tool",
+            contents=[
+                Content.from_function_result(
+                    call_id=pending_call_id,
+                    result=result,
+                )
+            ],
         )
+        if backend_snapshot_origin:
+            _mark_backend_snapshot_origin(synthetic_result)
+        sanitized.append(synthetic_result)
 
 
 def _tool_call_ids_per_occurrence(contents: list[Content]) -> list[str]:
@@ -113,6 +147,7 @@ def _sanitize_tool_history(
     sanitized: list[Message] = []
     pending_tool_call_ids: list[str] | None = None
     pending_confirm_changes_id: str | None = None
+    pending_tool_calls_from_backend_snapshot = False
     protected_ids = set(protected_tool_call_ids or set())
 
     def non_abandoned_tool_call_ids(start: int) -> set[str]:
@@ -133,9 +168,11 @@ def _sanitize_tool_history(
                     pending_tool_call_ids,
                     "Tool execution skipped - assistant continued before the tool result was available.",
                     excluded_tool_call_ids=non_abandoned_tool_call_ids(idx),
+                    backend_snapshot_origin=pending_tool_calls_from_backend_snapshot,
                 )
                 pending_tool_call_ids = None
                 pending_confirm_changes_id = None
+                pending_tool_calls_from_backend_snapshot = False
 
             tool_ids = _tool_call_ids_per_occurrence(msg.contents or [])
             confirm_changes_call = None
@@ -159,6 +196,7 @@ def _sanitize_tool_history(
                 if filtered_contents:
                     # Create a new message without confirm_changes to avoid mutating the input
                     filtered_msg = Message(role=msg.role, contents=filtered_contents)
+                    _copy_backend_snapshot_origin(msg, filtered_msg)
                     sanitized.append(filtered_msg)
                 # If no contents left after filtering, don't append anything
 
@@ -172,6 +210,9 @@ def _sanitize_tool_history(
                 sanitized.append(msg)
 
             pending_tool_call_ids = tool_ids if tool_ids else None
+            pending_tool_calls_from_backend_snapshot = bool(tool_ids) and (
+                msg.additional_properties.get(_BACKEND_SNAPSHOT_ORIGIN_KEY) is _BACKEND_SNAPSHOT_ORIGIN_MARKER
+            )
             pending_confirm_changes_id = (
                 str(confirm_changes_call.call_id) if confirm_changes_call and confirm_changes_call.call_id else None
             )
@@ -209,6 +250,8 @@ def _sanitize_tool_history(
                         )
                     ],
                 )
+                if pending_tool_calls_from_backend_snapshot:
+                    _mark_backend_snapshot_origin(synthetic_result)
                 sanitized.append(synthetic_result)
                 if pending_tool_call_ids:
                     pending_tool_call_ids = [
@@ -240,6 +283,8 @@ def _sanitize_tool_history(
                                 )
                             ],
                         )
+                        if pending_tool_calls_from_backend_snapshot:
+                            _mark_backend_snapshot_origin(synthetic_result)
                         sanitized.append(synthetic_result)
                         if pending_tool_call_ids:
                             pending_tool_call_ids = [
@@ -260,12 +305,16 @@ def _sanitize_tool_history(
                     pending_tool_call_ids,
                     "Tool execution skipped - user provided follow-up message",
                     excluded_tool_call_ids=non_abandoned_tool_call_ids(idx + 1),
+                    backend_snapshot_origin=pending_tool_calls_from_backend_snapshot,
                 )
                 pending_tool_call_ids = None
                 pending_confirm_changes_id = None
+                pending_tool_calls_from_backend_snapshot = False
 
             sanitized.append(msg)
             pending_confirm_changes_id = None
+            if not pending_tool_call_ids:
+                pending_tool_calls_from_backend_snapshot = False
             continue
 
         if role_value == "tool":
@@ -300,11 +349,13 @@ def _sanitize_tool_history(
                 pending_tool_call_ids,
                 "Tool execution skipped - conversation continued before the tool result was available.",
                 excluded_tool_call_ids=non_abandoned_tool_call_ids(idx),
+                backend_snapshot_origin=pending_tool_calls_from_backend_snapshot,
             )
 
         sanitized.append(msg)
         pending_tool_call_ids = None
         pending_confirm_changes_id = None
+        pending_tool_calls_from_backend_snapshot = False
 
     if pending_tool_call_ids:
         logger.info(
@@ -316,6 +367,7 @@ def _sanitize_tool_history(
             pending_tool_call_ids,
             "Tool execution skipped - conversation ended before the tool result was available.",
             excluded_tool_call_ids=non_abandoned_tool_call_ids(len(messages)),
+            backend_snapshot_origin=pending_tool_calls_from_backend_snapshot,
         )
 
     return sanitized
@@ -427,7 +479,7 @@ def _extract_multimodal_source_fields(
         elif source_type in {"base64", "data", "binary"}:
             data = cast(str | None, source_dict.get("value") or source_dict.get("data"))
         elif source_type in {"id", "file"}:
-            binary_id = cast(str | None, source_dict.get("id"))
+            binary_id = cast(str | None, source_dict.get("value") or source_dict.get("id"))
         else:
             url = cast(str | None, source_dict.get("url") or source_dict.get("uri") or url)
             data = cast(str | None, source_dict.get("value") or source_dict.get("data") or data)
@@ -593,9 +645,22 @@ def _normalize_snapshot_content(content: Any) -> Any:
             """Convert draft/legacy multimodal parts to AG-UI snapshot binary shape."""
             normalized: dict[str, Any] = {"type": "binary"}
             url, data, binary_id, mime_type = _extract_multimodal_source_fields(part)
-
+            part_type = str(part.get("type", "")).lower()
+            if mime_type is not None and not isinstance(mime_type, str):
+                raise ValueError("AG-UI multimodal content requires a string MIME type.")
+            if not mime_type:
+                mime_type = {
+                    "image": "image/*",
+                    "audio": "audio/*",
+                    "video": "video/*",
+                }.get(part_type, "application/octet-stream")
             if isinstance(mime_type, str) and mime_type:
                 normalized["mimeType"] = mime_type
+            media_type = part.get(_AGUI_MEDIA_TYPE_KEY)
+            if not isinstance(media_type, str) or media_type not in {"image", "audio", "video", "document"}:
+                media_type = part_type
+            if media_type in {"image", "audio", "video", "document"} and media_type != _agui_media_type(mime_type):
+                normalized[_AGUI_MEDIA_TYPE_KEY] = media_type
             if isinstance(url, str) and url:
                 normalized["url"] = url
             if isinstance(data, str) and data:
@@ -623,8 +688,8 @@ def _normalize_snapshot_content(content: Any) -> Any:
                 part["type"] = "text"
                 part_type = "text"
             elif part_type == "input_image":
-                part["type"] = "binary"
-                part_type = "binary"
+                part["type"] = "image"
+                part_type = "image"
 
             if part_type == "text":
                 text_parts.append(str(part.get("text", "")))
@@ -661,6 +726,7 @@ def normalize_agui_input_messages(
     *,
     sanitize_tool_history: bool = True,
     protected_tool_call_ids: set[str] | None = None,
+    backend_snapshot_message_ids: set[int] | None = None,
 ) -> tuple[list[Message], list[dict[str, Any]]]:
     """Normalize raw AG-UI messages into provider and snapshot formats.
 
@@ -671,8 +737,13 @@ def normalize_agui_input_messages(
             where pending-request responses must come explicitly from interrupt resume.
         protected_tool_call_ids: Server-owned tool calls that are still eligible
             to complete and must not receive synthetic skipped results.
+        backend_snapshot_message_ids: Object identities of raw messages restored
+            from the backend-owned Thread Snapshot.
     """
-    provider_messages = agui_messages_to_agent_framework(messages)
+    provider_messages = agui_messages_to_agent_framework(
+        messages,
+        backend_snapshot_message_ids=backend_snapshot_message_ids,
+    )
     if sanitize_tool_history:
         provider_messages = _sanitize_tool_history(provider_messages, protected_tool_call_ids=protected_tool_call_ids)
     provider_messages = _deduplicate_messages(provider_messages)
@@ -698,11 +769,17 @@ def _deserialize_model_replay_items(serialized_items: Any) -> list[Content] | No
         return None
 
 
-def agui_messages_to_agent_framework(messages: list[dict[str, Any]]) -> list[Message]:
+def agui_messages_to_agent_framework(
+    messages: list[dict[str, Any]],
+    *,
+    backend_snapshot_message_ids: set[int] | None = None,
+) -> list[Message]:
     """Convert AG-UI messages to Agent Framework format.
 
     Args:
-        messages: List of AG-UI messages
+        messages: List of AG-UI messages.
+        backend_snapshot_message_ids: Object identities of messages restored
+            from the backend-owned Thread Snapshot.
 
     Returns:
         List of Agent Framework Message objects
@@ -732,14 +809,14 @@ def agui_messages_to_agent_framework(messages: list[dict[str, Any]]) -> list[Mes
                     function_payload["arguments"] = modified_args
                 return
 
-    def _find_matching_func_call(call_id: str) -> Content | None:
+    def _find_matching_func_call(call_id: str) -> tuple[Message, Content] | None:
         for prev_msg in result:
             role_val = prev_msg.role if hasattr(prev_msg.role, "value") else str(prev_msg.role)
             if role_val != "assistant":
                 continue
             for content in prev_msg.contents or []:
                 if content.type == "function_call" and content.call_id == call_id and content.name != "confirm_changes":
-                    return content
+                    return prev_msg, content
         return None
 
     def _parse_arguments(arguments: Any) -> dict[str, Any] | None:
@@ -801,6 +878,12 @@ def agui_messages_to_agent_framework(messages: list[dict[str, Any]]) -> list[Mes
         return {key: value for key, value in modified_args.items() if key in allowed_keys}
 
     result: list[Message] = []
+
+    def _append_message(raw_message: dict[str, Any], message: Message) -> None:
+        if backend_snapshot_message_ids is not None and id(raw_message) in backend_snapshot_message_ids:
+            message.additional_properties[_BACKEND_SNAPSHOT_ORIGIN_KEY] = _BACKEND_SNAPSHOT_ORIGIN_MARKER
+        result.append(message)
+
     for msg in messages:
         # Handle standard tool result messages early (role="tool") to preserve provider invariants
         # This path maps AG‑UI tool messages to function_result content with the correct tool_call_id
@@ -850,7 +933,7 @@ def agui_messages_to_agent_framework(messages: list[dict[str, Any]]) -> list[Mes
                 )
                 if "id" in msg:
                     chat_msg.message_id = msg["id"]
-                result.append(chat_msg)
+                _append_message(msg, chat_msg)
                 continue
 
             if msg.get(_AGUI_HOST_PAYLOAD_OMITTED_KEY) is True:
@@ -861,7 +944,7 @@ def agui_messages_to_agent_framework(messages: list[dict[str, Any]]) -> list[Mes
                 )
                 if "id" in msg:
                     chat_msg.message_id = msg["id"]
-                result.append(chat_msg)
+                _append_message(msg, chat_msg)
                 continue
 
             is_approval = parsed is not None and "accepted" in parsed
@@ -883,9 +966,10 @@ def agui_messages_to_agent_framework(messages: list[dict[str, Any]]) -> list[Mes
                 resolved_call_id = _resolve_approval_call_id(tool_call_id, parsed)
                 if resolved_call_id:
                     approval_call_id = resolved_call_id
-                matching_func_call = _find_matching_func_call(approval_call_id)
+                matching_call = _find_matching_func_call(approval_call_id)
 
-                if matching_func_call:
+                if matching_call:
+                    matching_message, matching_func_call = matching_call
                     # Remove any existing tool result for this call_id since the framework
                     # will re-execute the tool after approval. Keeping old results causes
                     # OpenAI API errors ("tool message must follow assistant with tool_calls").
@@ -908,6 +992,7 @@ def agui_messages_to_agent_framework(messages: list[dict[str, Any]]) -> list[Mes
                     filtered_args = _filter_modified_args(modified_args, original_args)
                     state_args: dict[str, Any] | None = None
                     if filtered_args:
+                        _clear_backend_snapshot_origin(matching_message)
                         original_args = original_args or {}
                         merged_args: dict[str, Any]
                         if isinstance(original_args, dict) and original_args:
@@ -993,7 +1078,7 @@ def agui_messages_to_agent_framework(messages: list[dict[str, Any]]) -> list[Mes
                     )
                 if "id" in msg:
                     chat_msg.message_id = msg["id"]
-                result.append(chat_msg)
+                _append_message(msg, chat_msg)
                 continue
 
             # Cast result_content to acceptable type for function_result content
@@ -1012,7 +1097,7 @@ def agui_messages_to_agent_framework(messages: list[dict[str, Any]]) -> list[Mes
             )
             if "id" in msg:
                 chat_msg.message_id = msg["id"]
-            result.append(chat_msg)
+            _append_message(msg, chat_msg)
             continue
 
         # Backend tool rendering payloads without an explicit role
@@ -1028,7 +1113,7 @@ def agui_messages_to_agent_framework(messages: list[dict[str, Any]]) -> list[Mes
             )
             if "id" in msg:
                 chat_msg.message_id = msg["id"]
-            result.append(chat_msg)
+            _append_message(msg, chat_msg)
             continue
 
         # If assistant message includes tool calls, convert to Content.from_function_call(s)
@@ -1064,7 +1149,7 @@ def agui_messages_to_agent_framework(messages: list[dict[str, Any]]) -> list[Mes
             chat_msg = Message(role="assistant", contents=contents)
             if "id" in msg:
                 chat_msg.message_id = msg["id"]
-            result.append(chat_msg)
+            _append_message(msg, chat_msg)
             continue
 
         # No special handling required for assistant/plain messages here
@@ -1108,7 +1193,7 @@ def agui_messages_to_agent_framework(messages: list[dict[str, Any]]) -> list[Mes
         if "id" in msg:
             chat_msg.message_id = msg["id"]
 
-        result.append(chat_msg)
+        _append_message(msg, chat_msg)
 
     return result
 
@@ -1534,7 +1619,7 @@ def extract_text_from_contents(contents: list[Any]) -> str:
 
 
 def agui_messages_to_snapshot_format(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Normalize AG-UI messages for MessagesSnapshotEvent.
+    """Normalize AG-UI messages for snapshot persistence.
 
     Converts AG-UI input format (with 'input_text' type) to snapshot format (with 'text' type).
 
@@ -1542,7 +1627,7 @@ def agui_messages_to_snapshot_format(messages: list[dict[str, Any]]) -> list[dic
         messages: List of AG-UI messages in input format
 
     Returns:
-        List of normalized messages suitable for MessagesSnapshotEvent
+        List of normalized messages for snapshot persistence
     """
     from ._utils import generate_event_id
 

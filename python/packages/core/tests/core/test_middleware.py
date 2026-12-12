@@ -428,8 +428,8 @@ class TestAgentMiddlewarePipeline:
 
         response = await pipeline.execute(context, final_handler)
         assert response is not None
-        assert len(response.messages) == 1  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert response.messages[0].text == "response"  # type: ignore[union-attr]  # pyrefly: ignore[bad-index]  # ty: ignore[unresolved-attribute]
+        assert len(response.messages) == 1  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+        assert response.messages[0].text == "response"  # type: ignore[union-attr]  # pyrefly: ignore[bad-index]  # ty: ignore[missing-union-attribute]
         assert execution_order == ["handler"]
 
     async def test_execute_stream_with_pre_next_termination(self, mock_agent: SupportsAgentRun) -> None:
@@ -861,8 +861,8 @@ class TestChatMiddlewarePipeline:
 
         response = await pipeline.execute(context, final_handler)
         assert response is not None
-        assert len(response.messages) == 1  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert response.messages[0].text == "response"  # type: ignore[union-attr]  # pyrefly: ignore[bad-index]  # ty: ignore[unresolved-attribute]
+        assert len(response.messages) == 1  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+        assert response.messages[0].text == "response"  # type: ignore[union-attr]  # pyrefly: ignore[bad-index]  # ty: ignore[missing-union-attribute]
         assert execution_order == ["handler"]
 
     async def test_execute_stream_with_pre_next_termination(self, mock_chat_client: Any) -> None:

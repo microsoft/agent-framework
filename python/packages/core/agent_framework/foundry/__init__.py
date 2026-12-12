@@ -10,6 +10,8 @@ This module lazily re-exports objects from:
 - ``agent-framework-foundry-local``
 """
 
+from __future__ import annotations
+
 import importlib
 from typing import Any
 
@@ -35,15 +37,17 @@ _IMPORTS: dict[str, tuple[str, str]] = {
     "FoundryMemoryProvider": ("agent_framework_foundry", "agent-framework-foundry"),
     "FoundryAgentSessionStore": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "StoreProvider": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
+    "AgentSessionConflictError": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "AgentSessionStoreProvider": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
+    "ParsedHostedAgentRequest": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "CheckpointStoreProvider": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "FoundryCheckpointStore": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "ContextScopedStoreProvider": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
-    "FoundryFunctionApprovalStore": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "FoundryRequestScope": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
-    "FunctionApprovalStore": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
-    "FunctionApprovalStoreProvider": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "FoundryToolbox": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
+    "DEFAULT_OAUTH_CONSENT_ORIGINS": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
+    "INVOCATIONS_ALLOWED_REQUEST_FIELDS": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
+    "RESPONSES_ALLOWED_REQUEST_FIELDS": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "FoundryLocalChatOptions": ("agent_framework_foundry_local", "agent-framework-foundry-local"),
     "FoundryLocalClient": ("agent_framework_foundry_local", "agent-framework-foundry-local"),
     "FoundryLocalSettings": ("agent_framework_foundry_local", "agent-framework-foundry-local"),
@@ -54,10 +58,13 @@ _IMPORTS: dict[str, tuple[str, str]] = {
     "RawFoundryChatClient": ("agent_framework_foundry", "agent-framework-foundry"),
     "RawFoundryEmbeddingClient": ("agent_framework_foundry", "agent-framework-foundry"),
     "InvocationsHostServer": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
+    "InvocationsWorkflowHostServer": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
+    "InvalidHostedRequest": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "ResponsesHostServer": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
+    "ResponsesRequest": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
+    "ResponsesWorkflowHostServer": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "WorkflowSource": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "WorkflowTurn": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
-    "response_input_messages": ("agent_framework_foundry_hosting", "agent-framework-foundry-hosting"),
     "evaluate_foundry_target": ("agent_framework_foundry", "agent-framework-foundry"),
     "evaluate_traces": ("agent_framework_foundry", "agent-framework-foundry"),
     "to_prompt_agent": ("agent_framework_foundry", "agent-framework-foundry"),

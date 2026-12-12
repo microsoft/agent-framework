@@ -51,6 +51,18 @@ internal sealed class WorkflowHostAgent : AIAgent
         this._describeTask = this._workflow.DescribeProtocolAsync().AsTask();
     }
 
+    public WorkflowHostAgent(Workflow workflow, WorkflowAgentOptions options)
+        : this(
+            workflow,
+            id: (options ?? throw new ArgumentNullException(nameof(options))).Id,
+            name: options.Name,
+            description: options.Description,
+            executionEnvironment: options.ExecutionEnvironment,
+            includeExceptionDetails: options.IncludeExceptionDetails,
+            includeWorkflowOutputsInResponse: options.IncludeWorkflowOutputsInResponse)
+    {
+    }
+
     protected override string? IdCore => this._id;
     public override string? Name { get; }
     public override string? Description { get; }

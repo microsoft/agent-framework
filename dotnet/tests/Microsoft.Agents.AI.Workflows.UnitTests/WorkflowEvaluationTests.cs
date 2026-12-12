@@ -12,12 +12,84 @@ namespace Microsoft.Agents.AI.Workflows.UnitTests;
 /// </summary>
 public sealed class WorkflowEvaluationTests
 {
+    /// <summary>Implicit evaluation queries are inferred from the invocation shape without losing the response.</summary>
+    [Theory]
+    [InlineData("message", "What's next?")]
+    [InlineData("no-user", "")]
+    [InlineData("number", "42")]
+    [InlineData("no-invocation", "")]
+    public void BuildOverallItem_InfersQueryFromInvocationPayload(string shape, string expectedQuery)
+    {
+        // Arrange
+        const string ExecutorId = "planner";
+        var reply = new ChatMessage(ChatRole.Assistant, "Review the agenda.");
+        object? invocation = shape switch
+        {
+            "message" => new ChatMessage(ChatRole.User, expectedQuery),
+            "no-user" => new[] { new ChatMessage(ChatRole.System, "Plan the meeting.") },
+            "number" => 42,
+            _ => null,
+        };
+        List<WorkflowEvent> events = [];
+        if (invocation is not null)
+        {
+            events.Add(new ExecutorInvokedEvent(ExecutorId, invocation));
+        }
+
+        events.Add(new ExecutorCompletedEvent(ExecutorId, reply));
+
+        // Act
+        var item = WorkflowEvaluationExtensions.BuildOverallItem(events, ConversationSplitters.LastTurn, "Review.");
+
+        // Assert
+        Assert.NotNull(item);
+        Assert.Equal(expectedQuery, item.Query);
+        Assert.Equal("Review the agenda.", item.Response);
+        Assert.Equal("Review.", item.ExpectedOutput);
+        Assert.Collection(item.Conversation,
+            message =>
+            {
+                Assert.Equal(ChatRole.User, message.Role);
+                Assert.Equal(expectedQuery, message.Text);
+            },
+            message => Assert.Same(reply, message));
+    }
+
     [Fact]
     public void ExtractAgentData_EmptyEvents_ReturnsEmpty()
     {
         var result = WorkflowEvaluationExtensions.ExtractAgentData(new List<WorkflowEvent>(), splitter: null);
 
         Assert.Empty(result);
+    }
+
+    /// <summary>Evaluation accepts attachment-only turns and preserves the original completion in the overall conversation.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Evaluation_AttachmentOnlyTurnsUseEmptyDisplayText(bool useMessageList)
+    {
+        // Arrange
+        const string ExecutorId = "reviewer";
+        ChatMessage input = new(ChatRole.User, [new HostedFileContent("file_input")]);
+        ChatMessage output = new(ChatRole.Assistant, [new HostedFileContent("file_output")]);
+        List<WorkflowEvent> events =
+        [
+            new ExecutorInvokedEvent(ExecutorId, useMessageList ? new[] { input } : input),
+            new ExecutorCompletedEvent(ExecutorId, output),
+        ];
+
+        // Act
+        var overall = WorkflowEvaluationExtensions.BuildOverallItem(events, splitter: null, expectedOutput: null);
+        var agent = Assert.Single(WorkflowEvaluationExtensions.ExtractAgentData(events, splitter: null)[ExecutorId]);
+
+        // Assert
+        Assert.NotNull(overall);
+        Assert.Equal(string.Empty, overall.Query);
+        Assert.Equal(string.Empty, overall.Response);
+        Assert.Same(output, overall.Conversation[1]);
+        Assert.Equal(string.Empty, agent.Query);
+        Assert.Equal(string.Empty, agent.Response);
     }
 
     [Fact]
@@ -199,6 +271,41 @@ public sealed class WorkflowEvaluationTests
         Assert.Equal("Follow-up question", result["agent-1"][0].Query);
     }
 
+    /// <summary>
+    /// Verifies that a system-only invocation is evaluated without treating instructions as a user query.
+    /// </summary>
+    [Fact]
+    public void ExtractAgentData_SystemOnlyInvocationUsesEmptyQuery()
+    {
+        // Arrange
+        const string ExecutorId = "scheduler";
+        ChatMessage[] messages = [new(ChatRole.System, "Prepare the daily report.")];
+        List<WorkflowEvent> events =
+        [
+            new ExecutorInvokedEvent(ExecutorId, messages),
+            new ExecutorCompletedEvent(ExecutorId, "Report prepared."),
+        ];
+
+        // Act
+        var result = WorkflowEvaluationExtensions.ExtractAgentData(events, splitter: null);
+
+        // Assert
+        var item = Assert.Single(result[ExecutorId]);
+        Assert.Equal(string.Empty, item.Query);
+        Assert.Equal("Report prepared.", item.Response);
+        Assert.Collection(item.Conversation,
+            message =>
+            {
+                Assert.Equal(ChatRole.User, message.Role);
+                Assert.Equal(string.Empty, message.Text);
+            },
+            message =>
+            {
+                Assert.Equal(ChatRole.Assistant, message.Role);
+                Assert.Equal("Report prepared.", message.Text);
+            });
+    }
+
     [Fact]
     public void ExtractAgentData_AgentResponseData_ExtractsText()
     {
@@ -356,6 +463,54 @@ public sealed class WorkflowEvaluationTests
         Assert.Equal("How many plans does Netlife offer?", item.Query);
         Assert.Equal("Ofrece 41 planes", item.Response);
         Assert.Equal("Ofrece 41 planes", item.ExpectedOutput);
+    }
+
+    /// <summary>
+    /// Terminal executor output can be evaluated without agent response events.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BuildOverallItem_UsesLastEligibleCompletionAndLastUserMessage(bool useChatMessage)
+    {
+        // Arrange
+        var answer = new ChatMessage(ChatRole.Assistant, "Use the blue entrance.");
+        var events = new List<WorkflowEvent>
+        {
+            new ExecutorInvokedEvent("router", new ChatMessage[]
+            {
+                new(ChatRole.User, "Where is the venue?"),
+                new(ChatRole.Assistant, "On Main Street."),
+                new(ChatRole.User, "Which entrance should I use?"),
+                new(ChatRole.Assistant, "Let me check."),
+            }),
+            new ExecutorCompletedEvent("router", "Draft response"),
+            new ExecutorCompletedEvent("answer", useChatMessage ? answer : answer.Text),
+            new ExecutorCompletedEvent("metrics", 42),
+            new ExecutorCompletedEvent("_internal", "Internal bookkeeping"),
+        };
+        var splitter = ConversationSplitters.LastTurn;
+
+        // Act
+        var item = WorkflowEvaluationExtensions.BuildOverallItem(events, splitter, "The blue entrance.");
+
+        // Assert
+        Assert.NotNull(item);
+        Assert.Equal("Which entrance should I use?", item.Query);
+        Assert.Equal("Use the blue entrance.", item.Response);
+        Assert.Equal("The blue entrance.", item.ExpectedOutput);
+        Assert.Same(splitter, item.Splitter);
+        Assert.Collection(item.Conversation,
+            message =>
+            {
+                Assert.Equal(ChatRole.User, message.Role);
+                Assert.Equal("Which entrance should I use?", message.Text);
+            },
+            message =>
+            {
+                Assert.Equal(ChatRole.Assistant, message.Role);
+                Assert.Equal("Use the blue entrance.", message.Text);
+            });
     }
 
     [Fact]

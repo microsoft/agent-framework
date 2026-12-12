@@ -9,7 +9,7 @@ informed: []
 
 # .NET hosting: OpenAI Responses protocol helpers and optional execution state
 
-Implements [ADR-0032](../decisions/0032-dotnet-hosting-protocol-helpers.md), which realizes the
+Implements [ADR-0036](../decisions/0036-dotnet-hosting-protocol-helpers.md), which realizes the
 helper-first direction of [ADR-0027](../decisions/0027-hosting-channels.md) for .NET.
 
 ## What is the goal of this feature?
@@ -192,8 +192,8 @@ parsing a structured payload into a typed record), without coupling the holder t
 - Authenticate the caller before using any `GetSessionId(...)` result.
 - Authorize and bind the candidate id to the authenticated principal/tenant before using it as an
   `AgentSessionStore` key or a workflow checkpoint session id.
-- Multi-user hosts must add a trusted identity partition, or wrap the store with
-  `IsolationKeyScopedAgentSessionStore` so `AgentIsolationKeyProvider` supplies one.
+- Multi-user hosts must add a trusted identity partition, for example the caller key from
+  `IsolationKeyProvider`, added with `AgentSessionStoreKey.WithPartition(...)`.
 - Persist session/checkpoint state only after the run or stream has completed.
 
 ## E2E Code Samples
