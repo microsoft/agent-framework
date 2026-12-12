@@ -244,6 +244,8 @@ class BaseChatClient(SerializationMixin, ABC, Generic[OptionsCoT]):
     Examples:
         .. code-block:: python
 
+            import asyncio
+
             from agent_framework import (
                 BaseChatClient,
                 ChatResponse,
@@ -276,14 +278,17 @@ class BaseChatClient(SerializationMixin, ABC, Generic[OptionsCoT]):
                     return _get_response()
 
 
-            # Create an instance of your custom client
-            client = CustomChatClient()
+            async def main() -> None:
+                async with CustomChatClient() as client:
+                    messages = [Message(role="user", contents=["Hello!"])]
+                    response = await client.get_response(messages)
+                    print(response.text)
 
-            # Use the client to get responses
-            response = await client.get_response([Message(role="user", contents=["Hello, how are you?"])])
-            # Or stream responses
-            async for update in client.get_response([Message(role="user", contents=["Hello!"])], stream=True):
-                print(update)
+                    async for update in client.get_response(messages, stream=True):
+                        print(update.text)
+
+
+            asyncio.run(main())
     """
 
     OTEL_PROVIDER_NAME: ClassVar[str] = "unknown"
