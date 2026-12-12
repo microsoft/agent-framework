@@ -1,6 +1,5 @@
 name: Python Bug Report
 description: Report a reproducible bug in the Agent Framework Python SDK
-title: "Python: [Bug]: "
 labels: ["Python"]
 type: bug
 body:

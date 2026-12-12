@@ -19,9 +19,10 @@ Authentication Options:
 
 Prerequisites:
 - `pip install agent-framework-openai agent-framework-declarative`
-- Note: this sample uses `AgentFactory` (declarative agents), which is experimental and emits an `ExperimentalWarning` on first use.
+- `AgentFactory` is experimental and emits an `ExperimentalWarning` on first use.
 - For OpenAI example: Set OPENAI_API_KEY and GITHUB_PAT environment variables
-- For Azure AI example: Set up a Foundry connection in your Azure AI project
+- For the Azure AI example, install `agent-framework-foundry`, run `az login`, and set
+  FOUNDRY_PROJECT_ENDPOINT to the project that contains the GitHub MCP connection.
 """
 
 import asyncio

@@ -29,14 +29,16 @@ Set the following environment variables before running the examples:
 **For OpenAI:**
 - `OPENAI_API_KEY`: Your OpenAI API key
 
-**For the Azure examples (`FoundryChatClient`):**
+**For Microsoft Foundry (both Azure examples):**
 
-- `FOUNDRY_PROJECT_ENDPOINT`: Your Microsoft Foundry project endpoint, for example `https://your-account.services.ai.azure.com/api/projects/your-project`
-- `FOUNDRY_MODEL`: The name of your model deployment
+- `FOUNDRY_PROJECT_ENDPOINT`: Your full Foundry project endpoint, e.g. `https://your-account.services.ai.azure.com/api/projects/your-project`
+- `FOUNDRY_MODEL`: Your Foundry model deployment name
 
 **Note:** You can also provide configuration directly in code instead of using environment variables:
 ```python
-# Example: Pass the Foundry project endpoint directly
+from agent_framework.foundry import FoundryChatClient
+from azure.identity import AzureCliCredential
+
 client = FoundryChatClient(
     credential=AzureCliCredential(),
     project_endpoint="https://your-account.services.ai.azure.com/api/projects/your-project",
@@ -46,7 +48,7 @@ client = FoundryChatClient(
 
 ## Authentication
 
-The Azure examples use `AzureCliCredential` for authentication. Run `az login` in your terminal before running them, or replace `AzureCliCredential` with another Azure Identity credential.
+Both Azure examples use `AzureCliCredential`. Run `az login` before starting either example. To use another Azure Identity credential, pass it to `FoundryChatClient` through `credential`.
 
 ## Running the Examples
 
@@ -54,10 +56,10 @@ The Azure examples use `AzureCliCredential` for authentication. Run `az login` i
 # Run OpenAI example
 python openai_chat_multimodal.py
 
-# Run Azure Chat example (requires az login or API key)
+# Run Azure Chat example
 python azure_chat_multimodal.py
 
-# Run Azure Responses example (requires az login or API key)
+# Run Azure Responses example
 python azure_responses_multimodal.py
 ```
 
