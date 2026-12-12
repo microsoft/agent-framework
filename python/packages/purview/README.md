@@ -384,6 +384,13 @@ If blocked content must not be retained, set `store` to `False` so the framework
 conversation, and attach a history provider:
 
 ```python
+from agent_framework import Agent, InMemoryHistoryProvider
+from agent_framework.microsoft import PurviewChatPolicyMiddleware, PurviewSettings
+from agent_framework.openai import OpenAIChatClient
+from azure.identity import DefaultAzureCredential
+
+credential = DefaultAzureCredential()
+settings = PurviewSettings(app_name="My App")
 client = OpenAIChatClient(middleware=[PurviewChatPolicyMiddleware(credential, settings)])
 
 agent = Agent(
