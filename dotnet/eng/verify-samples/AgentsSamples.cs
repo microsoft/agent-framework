@@ -52,6 +52,19 @@ internal static class AgentsSamples
 
         new SampleDefinition
         {
+            Name = "Agent_With_AzureOpenAIResponses_ComputerUse",
+            ProjectPath = "samples/02-agents/AgentProviders/azure/Agent_With_AzureOpenAIResponses_ComputerUse",
+            RequiredEnvironmentVariables = ["AZURE_OPENAI_ENDPOINT"],
+            OptionalEnvironmentVariables = ["AZURE_OPENAI_DEPLOYMENT_NAME"],
+            ExpectedOutputDescription =
+            [
+                "The output should show a computer automation session running batched actions (such as click, type or keypress) against simulated browser screenshots, followed by a final response describing search results.",
+                "The output should not contain error messages or stack traces.",
+            ],
+        },
+
+        new SampleDefinition
+        {
             Name = "Agent_With_AzureAIProject",
             ProjectPath = "samples/02-agents/AgentProviders/azure/Agent_With_AzureAIProject",
             RequiredEnvironmentVariables = ["FOUNDRY_PROJECT_ENDPOINT"],
@@ -865,8 +878,8 @@ internal static class AgentsSamples
 
         new SampleDefinition
         {
-            Name = "Agent_With_GitHubCopilot",
-            ProjectPath = "samples/02-agents/AgentProviders/github-copilot/Agent_With_GitHubCopilot",
+            Name = "Agent_With_MicrosoftCopilot",
+            ProjectPath = "samples/02-agents/AgentProviders/microsoft-copilot/Agent_With_MicrosoftCopilot",
             RequiredEnvironmentVariables = [],
             // The sample prompts for shell command approval; provide "Y" for each possible permission request
             Inputs = ["Y", "Y", "Y"],
@@ -880,8 +893,8 @@ internal static class AgentsSamples
 
         new SampleDefinition
         {
-            Name = "Agent_With_GitHubCopilot_BYOK",
-            ProjectPath = "samples/02-agents/AgentProviders/github-copilot/Agent_With_GitHubCopilot_BYOK",
+            Name = "Agent_With_MicrosoftCopilot_BYOK",
+            ProjectPath = "samples/02-agents/AgentProviders/microsoft-copilot/Agent_With_MicrosoftCopilot_BYOK",
             RequiredEnvironmentVariables = ["BYOK_BASE_URL", "BYOK_API_KEY"],
             OptionalEnvironmentVariables = ["BYOK_PROVIDER_TYPE", "BYOK_MODEL_ID"],
             ExpectedOutputDescription =
@@ -907,6 +920,14 @@ internal static class AgentsSamples
                 "The output should contain two labeled sections, each with a joke about a pirate from a different Gemini client.",
                 "The output should not contain error messages or stack traces.",
             ],
+        },
+
+        new SampleDefinition
+        {
+            Name = "Agent_With_FoundryLocal",
+            ProjectPath = "samples/02-agents/AgentProviders/foundry-local/Agent_With_FoundryLocal",
+            OptionalEnvironmentVariables = ["FOUNDRY_LOCAL_MODEL"],
+            SkipReason = "Requires local Foundry Local runtime and model download.",
         },
 
         new SampleDefinition
@@ -1166,6 +1187,15 @@ internal static class AgentsSamples
 
         new SampleDefinition
         {
+            Name = "DevUI_Step02_McpApprovals",
+            ProjectPath = "samples/02-agents/DevUI/DevUI_Step02_McpApprovals",
+            RequiredEnvironmentVariables = ["AZURE_OPENAI_ENDPOINT"],
+            OptionalEnvironmentVariables = ["AZURE_OPENAI_DEPLOYMENT_NAME"],
+            SkipReason = "ASP.NET Core web server that does not exit on its own.",
+        },
+
+        new SampleDefinition
+        {
             Name = "FoundryAgent_Step07_Observability",
             ProjectPath = "samples/02-agents/AgentProviders/foundry/Agent_Step07_Observability",
             RequiredEnvironmentVariables = ["FOUNDRY_PROJECT_ENDPOINT"],
@@ -1188,8 +1218,8 @@ internal static class AgentsSamples
 
         new SampleDefinition
         {
-            Name = "FoundryAgent_Step15_ComputerUse",
-            ProjectPath = "samples/02-agents/AgentProviders/foundry/Agent_Step15_ComputerUse",
+            Name = "FoundryAgent_Step15_ComputerUsePreview",
+            ProjectPath = "samples/02-agents/AgentProviders/foundry/Agent_Step15_ComputerUsePreview",
             RequiredEnvironmentVariables = ["FOUNDRY_PROJECT_ENDPOINT", "AZURE_AI_COMPUTER_USE_DEPLOYMENT_NAME"],
             OptionalEnvironmentVariables = [],
             ExpectedOutputDescription = ["The output should show a computer automation session processing simulated browser screenshots with iteration steps and a final response describing search results."],

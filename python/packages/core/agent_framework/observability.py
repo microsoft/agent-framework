@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import importlib
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from enum import Enum
 from time import perf_counter, time_ns
+from types import ModuleType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -40,7 +42,6 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from opentelemetry import metrics, trace
-from opentelemetry._logs import get_logger as get_otel_logger
 from typing_extensions import Sentinel
 
 from . import __version__ as version_info
@@ -55,6 +56,7 @@ else:
     from typing_extensions import TypeVar  # pragma: no cover
 
 if TYPE_CHECKING:  # pragma: no cover
+    from opentelemetry._logs import Logger, LogRecord
     from opentelemetry.sdk._logs.export import LogRecordExporter
     from opentelemetry.sdk.metrics.export import MetricExporter
     from opentelemetry.sdk.metrics.view import View
@@ -115,8 +117,25 @@ AgentT = TypeVar("AgentT", bound="SupportsAgentRun")
 ChatClientT = TypeVar("ChatClientT", bound="SupportsChatGetResponse[Any]")
 
 
+def _import_otel_logs(module_name: str) -> ModuleType:
+    """Import public OTel logs modules, falling back for SDKs older than 1.46."""
+    try:
+        return importlib.import_module(module_name)
+    except ModuleNotFoundError as ex:
+        if ex.name not in {"opentelemetry.logs", "opentelemetry.sdk.logs", "opentelemetry.sdk.logs.export"} or not (
+            module_name == ex.name or module_name.startswith(f"{ex.name}.")
+        ):
+            raise
+        return importlib.import_module(module_name.replace(".logs", "._logs"))
+
+
 logger = logging.getLogger("agent_framework")
-otel_event_logger = get_otel_logger("agent_framework", version_info)
+_otel_logs = _import_otel_logs("opentelemetry.logs")
+otel_event_logger: Logger = (
+    _otel_logs.get_logger("agent_framework", version=version_info)
+    if _otel_logs.__name__ == "opentelemetry.logs"
+    else _otel_logs.get_logger("agent_framework", instrumenting_library_version=version_info)
+)
 
 
 INNER_RESPONSE_TELEMETRY_CAPTURED_FIELDS: Final[contextvars.ContextVar[set[str] | None]] = contextvars.ContextVar(
@@ -153,7 +172,6 @@ def _use_telemetry_conversation_id(
         _TELEMETRY_CONVERSATION_ID.reset(token)
 
 
-OTEL_METRICS: Final[str] = "__otel_metrics__"
 TOKEN_USAGE_BUCKET_BOUNDARIES: Final[tuple[float, ...]] = (
     1,
     4,
@@ -295,11 +313,11 @@ class OtelAttr(str, Enum):
     WORKFLOW_ID = "workflow.id"
     WORKFLOW_BUILDER_NAME = "workflow_builder.name"
     WORKFLOW_BUILDER_DESCRIPTION = "workflow_builder.description"
-    WORKFLOW_NAME = "workflow.name"
+    WORKFLOW_NAME = "gen_ai.workflow.name"
     WORKFLOW_DESCRIPTION = "workflow.description"
     WORKFLOW_DEFINITION = "workflow.definition"
     WORKFLOW_BUILD_SPAN = "workflow.build"
-    WORKFLOW_RUN_SPAN = "workflow.run"
+    WORKFLOW_RUN_SPAN = "invoke_workflow"
     WORKFLOW_STARTED = "workflow.started"
     WORKFLOW_COMPLETED = "workflow.completed"
     WORKFLOW_ERROR = "workflow.error"
@@ -851,6 +869,8 @@ def create_resource(
 
     This function reads standard OpenTelemetry environment variables to configure
     the resource, which identifies your service in telemetry backends.
+    Resources include the string attribute `microsoft.agent-framework="True"` by default,
+    shared by logs, traces, and metrics configured with this resource.
 
     The following environment variables are read:
     - OTEL_SERVICE_NAME: The name of the service (defaults to "agent_framework")
@@ -925,7 +945,7 @@ def create_resource(
     # Apply OTEL_RESOURCE_ATTRIBUTES first, as a base — everything applied after this
     # (attributes/kwargs, then service_name/service_version) takes precedence over it, so an
     # explicit value is never silently replaced by the environment.
-    resource_attributes: dict[str, Any] = {}
+    resource_attributes: dict[str, Any] = {"microsoft.agent-framework": "True"}
     if resource_attrs_env := os.getenv("OTEL_RESOURCE_ATTRIBUTES"):
         resource_attributes.update(_parse_headers(resource_attrs_env))
 
@@ -1273,13 +1293,13 @@ class ObservabilitySettings:
 
         # 3. Add console exporters if explicitly enabled
         if self.enable_console_exporters:
-            from opentelemetry.sdk._logs.export import ConsoleLogRecordExporter
             from opentelemetry.sdk.metrics.export import ConsoleMetricExporter
             from opentelemetry.sdk.trace.export import ConsoleSpanExporter
 
+            logs_export = _import_otel_logs("opentelemetry.sdk.logs.export")
             exporters.extend([
                 ConsoleSpanExporter(),
-                ConsoleLogRecordExporter(),
+                logs_export.ConsoleLogRecordExporter(),
                 ConsoleMetricExporter(),
             ])
 
@@ -1304,12 +1324,8 @@ class ObservabilitySettings:
             views: Optional list of OpenTelemetry views for metrics. Default is empty list.
         """
         try:
-            from opentelemetry._logs import set_logger_provider
-            from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-            from opentelemetry.sdk._logs.export import (
-                BatchLogRecordProcessor,
-                LogRecordExporter,
-            )
+            otel_sdk_logs = _import_otel_logs("opentelemetry.sdk.logs")
+            logs_export = _import_otel_logs("opentelemetry.sdk.logs.export")
             from opentelemetry.sdk.metrics import MeterProvider
             from opentelemetry.sdk.metrics.export import (
                 MetricExporter,
@@ -1318,6 +1334,8 @@ class ObservabilitySettings:
             from opentelemetry.sdk.trace import TracerProvider
             from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
         except ModuleNotFoundError as ex:
+            if ex.name is not None and not ex.name.startswith("opentelemetry.sdk"):
+                raise
             raise ModuleNotFoundError(
                 "`opentelemetry-sdk` is required to use `configure_otel_providers()`. "
                 "Please install `opentelemetry-sdk` and update your dependencies."
@@ -1336,10 +1354,27 @@ class ObservabilitySettings:
         for exp in exporters:
             if isinstance(exp, SpanExporter):
                 span_exporters.append(exp)
-            if isinstance(exp, LogRecordExporter):
-                log_exporters.append(exp)
+            if isinstance(exp, logs_export.LogRecordExporter):
+                log_exporters.append(cast("LogRecordExporter", exp))
             if isinstance(exp, MetricExporter):
                 metric_exporters.append(exp)
+
+        handler_module = otel_sdk_logs
+        if log_exporters and not hasattr(handler_module, "LoggingHandler"):
+            try:
+                handler_module = importlib.import_module("opentelemetry.instrumentation.logging.handler")
+            except ModuleNotFoundError as ex:
+                if ex.name not in {
+                    "opentelemetry.instrumentation",
+                    "opentelemetry.instrumentation.logging",
+                    "opentelemetry.instrumentation.logging.handler",
+                }:
+                    raise
+                raise ModuleNotFoundError(
+                    "With OpenTelemetry SDK 1.46 or later, `opentelemetry-instrumentation-logging` "
+                    "is required to export Python logs with `configure_otel_providers()`. "
+                    "Please install `opentelemetry-instrumentation-logging`."
+                ) from ex
 
         # Tracing
         if span_exporters:
@@ -1350,13 +1385,34 @@ class ObservabilitySettings:
 
         # Logging
         if log_exporters:
-            logger_provider = LoggerProvider(resource=resource)
+            logger_provider = otel_sdk_logs.LoggerProvider(resource=resource)
+            if handler_module is otel_sdk_logs:
+                handler = handler_module.LoggingHandler(logger_provider=logger_provider)
+            else:
+                if TYPE_CHECKING:
+                    from opentelemetry.instrumentation.logging.handler import LoggingHandler as BaseLoggingHandler
+                else:
+                    BaseLoggingHandler = handler_module.LoggingHandler
+
+                class NativeBodyLoggingHandler(BaseLoggingHandler):
+                    def _translate(self, record: logging.LogRecord) -> LogRecord:
+                        translated = super()._translate(record)
+                        # The relocated handler stringifies bodies the legacy SDK preserved.
+                        if (
+                            not self.formatter
+                            and not record.args
+                            and not isinstance(record.msg, str)
+                            and isinstance(record.msg, (type(None), bool, bytes, int, float, str, Sequence, Mapping))
+                        ):
+                            translated.body = record.msg  # pyright: ignore[reportUnknownMemberType]
+                        return translated
+
+                handler = NativeBodyLoggingHandler(logger_provider=logger_provider, log_code_attributes=True)
             for log_exporter in log_exporters:
-                logger_provider.add_log_record_processor(BatchLogRecordProcessor(log_exporter))
-            # Attach a handler with the provider to the root logger
-            handler = LoggingHandler(logger_provider=logger_provider)
+                logger_provider.add_log_record_processor(logs_export.BatchLogRecordProcessor(log_exporter))
+            # Attach a handler with the provider to the agent_framework logger
             logger.addHandler(handler)
-            set_logger_provider(logger_provider)
+            _otel_logs.set_logger_provider(logger_provider)
 
         # metrics
         if metric_exporters:
@@ -1624,6 +1680,8 @@ def configure_otel_providers(
 
     This method creates the exporters and providers for the application based on
     the provided values and environment variables and enables instrumentation.
+    All three signal providers share a resource that includes the string attribute
+    `microsoft.agent-framework="True"` by default.
 
     Call this method once during application startup, before any telemetry is captured.
     DO NOT call this method multiple times, as it may lead to unexpected behavior.
@@ -1642,6 +1700,20 @@ def configure_otel_providers(
         you can choose to use this method and take the exporter and provider that we created.
         Alternatively, you can setup the providers yourself, or through another library
         (e.g., Azure Monitor) and just call `enable_sensitive_telemetry()` to opt-in to sensitive data capture.
+
+    Note:
+        This is a convenience setup for Agent Framework telemetry. It attaches an OpenTelemetry
+        `LoggingHandler` to the `agent_framework` logger only, and it does not inspect, coordinate with,
+        or make assumptions about the application's other logging handlers. For example, if the
+        application also attaches its own `LoggingHandler` to the root logger, `agent_framework` records
+        propagate to it and are exported by both handlers. Applications that combine this function with
+        their own logging configuration own that composition and should use manual OpenTelemetry setup
+        when they need custom providers, filters, propagation, or exporters. See
+        `python/samples/02-agents/observability/advanced_manual_setup_console_output.py` for a manual
+        setup example.
+
+        With OpenTelemetry SDK 1.46 or later, exporting Python logs also requires
+        `opentelemetry-instrumentation-logging`, which provides the logging handler.
 
     Note:
         By default, the Agent Framework emits metrics with the prefixes `agent_framework`
@@ -2002,13 +2074,14 @@ class ChatTelemetryLayer(Generic[OptionsCoT]):
         model = merged_client_kwargs.get("model") or opts.get("model") or getattr(self, "model", None) or "unknown"
         service_url_func = getattr(self, "service_url", None)
         service_url = str(service_url_func() if callable(service_url_func) else "unknown")
-        attributes = _get_span_attributes(
+        span_kwargs = dict(merged_client_kwargs)
+        span_kwargs.update(
             operation_name=OtelAttr.CHAT_COMPLETION_OPERATION,
             provider_name=provider_name,
             model=model,
             service_url=service_url,
-            **merged_client_kwargs,
         )
+        attributes = _get_span_attributes(**span_kwargs)
         if (telemetry_conversation_id := _TELEMETRY_CONVERSATION_ID.get()) is not None:
             # Keep application-managed telemetry correlation separate from the
             # provider-owned conversation_id forwarded through chat options.
@@ -3653,15 +3726,19 @@ def workflow_tracer() -> Tracer:
     return get_tracer() if OBSERVABILITY_SETTINGS.ENABLED else trace.NoOpTracer()
 
 
-def _workflow_span_attributes(
+def _prepare_workflow_span(
     name: str,
     attributes: Mapping[str, str | int] | None = None,
-) -> dict[str, str | int] | None:
+) -> tuple[str, dict[str, str | int] | None]:
     span_attributes: dict[str, str | int] = dict(attributes) if attributes is not None else {}
     conversation_id = _TELEMETRY_CONVERSATION_ID.get()
-    if name == OtelAttr.WORKFLOW_RUN_SPAN and conversation_id is not None:
-        span_attributes.setdefault(OtelAttr.CONVERSATION_ID, conversation_id)
-    return span_attributes or None
+    if name == OtelAttr.WORKFLOW_RUN_SPAN:
+        span_attributes[OtelAttr.OPERATION] = "invoke_workflow"
+        if conversation_id is not None:
+            span_attributes.setdefault(OtelAttr.CONVERSATION_ID, conversation_id)
+        if workflow_name := span_attributes.get(OtelAttr.WORKFLOW_NAME):
+            name = f"{name} {workflow_name}"
+    return name, span_attributes or None
 
 
 @contextlib.contextmanager
@@ -3689,11 +3766,12 @@ def create_workflow_span(
     generator is later closed on GC from a different ``Context``. Streaming
     workflow runs should use :func:`start_workflow_span` instead.
     """
+    name, span_attributes = _prepare_workflow_span(name, attributes)
     return _capture_span_exceptions(
         workflow_tracer().start_as_current_span(
             name,
             kind=kind,
-            attributes=_workflow_span_attributes(name, attributes),
+            attributes=span_attributes,
             record_exception=False,
             set_status_on_exception=False,
         )
@@ -3713,7 +3791,8 @@ def start_workflow_span(
     across a yield causes ``ValueError: Token was created in a different
     Context`` when the generator is garbage-collected.
     """
-    return workflow_tracer().start_span(name, kind=kind, attributes=_workflow_span_attributes(name, attributes))
+    name, span_attributes = _prepare_workflow_span(name, attributes)
+    return workflow_tracer().start_span(name, kind=kind, attributes=span_attributes)
 
 
 def create_processing_span(

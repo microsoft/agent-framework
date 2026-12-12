@@ -37,6 +37,7 @@ See the README.md for each sample for the prerequisites for that sample.
 | [Azure Foundry Model](./azure/Agent_With_AzureFoundryModel/) | Use any model deployed to Microsoft Foundry |
 | [Azure OpenAI ChatCompletion](./azure/Agent_With_AzureOpenAIChatCompletion/) | Create an AIAgent using Azure OpenAI ChatCompletion |
 | [Azure OpenAI Responses](./azure/Agent_With_AzureOpenAIResponses/) | Create an AIAgent using Azure OpenAI Responses |
+| [Microsoft Foundry Responses computer use](./azure/Agent_With_AzureOpenAIResponses_ComputerUse/) | Use the GA computer tool with a Microsoft Foundry project Responses agent |
 
 ### [Custom](./custom/)
 
@@ -55,12 +56,18 @@ See the README.md for each sample for the prerequisites for that sample.
 See [foundry/README.md](./foundry/README.md) for the full list of Foundry agent samples,
 covering basics, function tools, structured output, middleware, MCP, code interpreter, and more.
 
-### [GitHub Copilot](./github-copilot/)
+### [Foundry Local](./foundry-local/)
 
 | Sample | Description |
 | --- | --- |
-| [GitHub Copilot](./github-copilot/Agent_With_GitHubCopilot/) | Create an AIAgent using GitHub Copilot SDK |
-| [GitHub Copilot BYOK](./github-copilot/Agent_With_GitHubCopilot_BYOK/) | Route GitHub Copilot agent requests through your own endpoint (Bring Your Own Key) |
+| [Agent with Foundry Local](./foundry-local/Agent_With_FoundryLocal/) | Create an AIAgent backed by on-device Microsoft Foundry Local using the OpenAI SDK (Responses and Chat Completions APIs) |
+
+### [Microsoft Copilot](./microsoft-copilot/)
+
+| Sample | Description |
+| --- | --- |
+| [Microsoft Copilot](./microsoft-copilot/Agent_With_MicrosoftCopilot/) | Create an AIAgent using Microsoft Copilot SDK |
+| [Microsoft Copilot BYOK](./microsoft-copilot/Agent_With_MicrosoftCopilot_BYOK/) | Route Microsoft Copilot agent requests through your own endpoint (Bring Your Own Key) |
 
 ### [Google Gemini](./google-gemini/)
 

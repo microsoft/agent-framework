@@ -29,8 +29,8 @@ public static class AgentFrameworkBuilderExtensions
     /// </para>
     /// <para>
     /// The aggregator runs as an in-process reverse proxy within the AppHost, requiring no external container image.
-    /// It serves the DevUI frontend from embedded resources in Microsoft.Agents.AI.DevUI when available, and
-    /// falls back to proxying from the first configured backend. It aggregates entity listings from all backends.
+    /// It serves the DevUI frontend from embedded resources in Microsoft.Agents.AI.DevUI and
+    /// aggregates entity listings from all backends.
     /// </para>
     /// <para>
     /// This resource is excluded from the deployment manifest as it is intended for development use only.
