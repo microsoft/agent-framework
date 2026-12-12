@@ -1,6 +1,9 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace Microsoft.Agents.AI.Foundry;
@@ -16,7 +19,8 @@ namespace Microsoft.Agents.AI.Foundry;
 /// </para>
 /// <para>
 /// These internal models replace hand-built <c>Dictionary&lt;string, object&gt;</c> payloads
-/// with compile-time–safe types that are serialized via <see cref="System.Text.Json"/>.
+/// with compile-time–safe types that are serialized via a source-generated
+/// <see cref="JsonSerializerContext"/> (<see cref="FoundryEvalJsonContext"/>).
 /// When the SDK ships typed models, these should be replaced.
 /// </para>
 /// </remarks>
@@ -57,13 +61,13 @@ internal sealed class WireToolCallContent : WireContentItem
     public required string Name { get; init; }
 
     [JsonPropertyName("arguments")]
-    public IDictionary<string, object?>? Arguments { get; init; }
+    public JsonElement? Arguments { get; init; }
 }
 
 internal sealed class WireToolResultContent : WireContentItem
 {
     [JsonPropertyName("tool_result")]
-    public required object ToolResult { get; init; }
+    public required JsonElement ToolResult { get; init; }
 }
 
 // -----------------------------------------------------------------------
@@ -119,7 +123,7 @@ internal sealed class WireToolDefinition
     public string? Description { get; init; }
 
     [JsonPropertyName("parameters")]
-    public object? Parameters { get; init; }
+    public JsonElement? Parameters { get; init; }
 }
 
 // -----------------------------------------------------------------------
@@ -185,19 +189,24 @@ internal sealed class WireCreateEvalRequest
     public required string Name { get; init; }
 
     [JsonPropertyName("data_source_config")]
-    public required object DataSourceConfig { get; init; }
+    public required WireDataSourceConfig DataSourceConfig { get; init; }
 
     [JsonPropertyName("testing_criteria")]
     public required List<WireTestingCriterion> TestingCriteria { get; init; }
 }
 
-// Data source configuration variants
+// Data source configuration variants (polymorphic by "type" discriminator;
+// derived types intentionally omit a Type property to avoid duplicate "type" keys on the wire)
 
-internal sealed class WireCustomDataSourceConfig
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "type")]
+[JsonDerivedType(typeof(WireCustomDataSourceConfig), "custom")]
+[JsonDerivedType(typeof(WireAzureAiDataSourceConfig), "azure_ai_source")]
+internal abstract class WireDataSourceConfig
 {
-    [JsonPropertyName("type")]
-    public string Type { get; init; } = "custom";
+}
 
+internal sealed class WireCustomDataSourceConfig : WireDataSourceConfig
+{
     [JsonPropertyName("item_schema")]
     public required WireItemSchema ItemSchema { get; init; }
 
@@ -205,11 +214,8 @@ internal sealed class WireCustomDataSourceConfig
     public bool IncludeSampleSchema { get; init; } = true;
 }
 
-internal sealed class WireAzureAiDataSourceConfig
+internal sealed class WireAzureAiDataSourceConfig : WireDataSourceConfig
 {
-    [JsonPropertyName("type")]
-    public string Type { get; init; } = "azure_ai_source";
-
     [JsonPropertyName("scenario")]
     public required string Scenario { get; init; }
 }
@@ -224,42 +230,46 @@ internal sealed class WireCreateRunRequest
     public required string Name { get; init; }
 
     [JsonPropertyName("data_source")]
-    public required object DataSource { get; init; }
+    public required WireDataSource DataSource { get; init; }
 }
 
 // -----------------------------------------------------------------------
-// Data source variants (used in run requests)
+// Data source variants (used in run requests; polymorphic by "type" discriminator;
+// derived types intentionally omit a Type property to avoid duplicate "type" keys on the wire)
 // -----------------------------------------------------------------------
 
-internal sealed class WireJsonlDataSource
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "type")]
+[JsonDerivedType(typeof(WireJsonlDataSource), "jsonl")]
+[JsonDerivedType(typeof(WireResponsesDataSource), "azure_ai_responses")]
+[JsonDerivedType(typeof(WireTracesDataSource), "azure_ai_traces")]
+[JsonDerivedType(typeof(WireTargetCompletionsDataSource), "azure_ai_target_completions")]
+internal abstract class WireDataSource
 {
-    [JsonPropertyName("type")]
-    public string Type { get; init; } = "jsonl";
-
-    [JsonPropertyName("source")]
-    public required WireFileContentSource Source { get; init; }
 }
 
-internal sealed class WireFileContentSource
+internal sealed class WireJsonlDataSource : WireDataSource
+{
+    [JsonPropertyName("source")]
+    public required WireFileContentSource<WireEvalItemPayload> Source { get; init; }
+}
+
+internal sealed class WireFileContentSource<TItem>
 {
     [JsonPropertyName("type")]
     public string Type { get; init; } = "file_content";
 
     [JsonPropertyName("content")]
-    public required List<WireItemWrapper> Content { get; init; }
+    public required List<WireItemWrapper<TItem>> Content { get; init; }
 }
 
-internal sealed class WireItemWrapper
+internal sealed class WireItemWrapper<TItem>
 {
     [JsonPropertyName("item")]
-    public required object Item { get; init; }
+    public required TItem Item { get; init; }
 }
 
-internal sealed class WireResponsesDataSource
+internal sealed class WireResponsesDataSource : WireDataSource
 {
-    [JsonPropertyName("type")]
-    public string Type { get; init; } = "azure_ai_responses";
-
     [JsonPropertyName("item_generation_params")]
     public required WireResponseRetrievalParams ItemGenerationParams { get; init; }
 }
@@ -273,14 +283,11 @@ internal sealed class WireResponseRetrievalParams
     public required Dictionary<string, string> DataMapping { get; init; }
 
     [JsonPropertyName("source")]
-    public required WireFileContentSource Source { get; init; }
+    public required WireFileContentSource<WireResponseIdItem> Source { get; init; }
 }
 
-internal sealed class WireTracesDataSource
+internal sealed class WireTracesDataSource : WireDataSource
 {
-    [JsonPropertyName("type")]
-    public string Type { get; init; } = "azure_ai_traces";
-
     [JsonPropertyName("lookback_hours")]
     public int LookbackHours { get; init; }
 
@@ -291,20 +298,17 @@ internal sealed class WireTracesDataSource
     public string? AgentId { get; init; }
 }
 
-internal sealed class WireTargetCompletionsDataSource
+internal sealed class WireTargetCompletionsDataSource : WireDataSource
 {
-    [JsonPropertyName("type")]
-    public string Type { get; init; } = "azure_ai_target_completions";
-
     [JsonPropertyName("target")]
-    public required IDictionary<string, object> Target { get; init; }
+    public required JsonElement Target { get; init; }
 
     [JsonPropertyName("source")]
-    public required WireFileContentSource Source { get; init; }
+    public required WireFileContentSource<WireQueryItem> Source { get; init; }
 }
 
 // -----------------------------------------------------------------------
-// Small item payloads used inside WireItemWrapper
+// Small item payloads used inside WireItemWrapper<TItem>
 // -----------------------------------------------------------------------
 
 internal sealed class WireResponseIdItem
@@ -318,3 +322,77 @@ internal sealed class WireQueryItem
     [JsonPropertyName("query")]
     public required string Query { get; init; }
 }
+
+// -----------------------------------------------------------------------
+// Source-generated JSON serialization utilities for Foundry Evals
+// -----------------------------------------------------------------------
+
+internal static class FoundryEvalJsonUtilities
+{
+    private static readonly JsonElement s_emptyStringElement =
+        JsonSerializer.SerializeToElement(string.Empty, FoundryEvalJsonContext.Default.String);
+
+    public static JsonSerializerOptions DefaultOptions { get; } = CreateDefaultOptions();
+
+    private static JsonSerializerOptions CreateDefaultOptions()
+    {
+        JsonSerializerOptions options = new(FoundryEvalJsonContext.Default.Options);
+        options.TypeInfoResolverChain.Clear();
+        // Put our source-generated context first so wire and common dictionary types always
+        // resolve without reflection, then chain AgentAbstractionsJsonUtilities (which includes
+        // AIJsonUtilities) for primitives, JsonNode, MEAI types, and optional reflection fallback.
+        options.TypeInfoResolverChain.Add(FoundryEvalJsonContext.Default);
+        options.TypeInfoResolverChain.Add(AgentAbstractionsJsonUtilities.DefaultOptions.TypeInfoResolver!);
+        options.MakeReadOnly();
+        return options;
+    }
+
+    public static JsonElement SerializeArgumentsToElement(IDictionary<string, object?> arguments) =>
+        JsonSerializer.SerializeToElement(
+            arguments,
+            DefaultOptions.GetTypeInfo(typeof(IDictionary<string, object?>)));
+
+    public static JsonElement SerializeTargetToElement(IDictionary<string, object> target) =>
+        JsonSerializer.SerializeToElement(
+            target,
+            DefaultOptions.GetTypeInfo(typeof(IDictionary<string, object?>)));
+
+    public static JsonElement SerializeToolResultToElement(object? result) =>
+        result switch
+        {
+            null => s_emptyStringElement,
+            string s => s.Length == 0
+                ? s_emptyStringElement
+                : JsonSerializer.SerializeToElement(s, FoundryEvalJsonContext.Default.String),
+            JsonElement je => je.ValueKind == JsonValueKind.Undefined
+                ? s_emptyStringElement
+                : je.Clone(),
+            JsonDocument jd => jd.RootElement.Clone(),
+            IDictionary<string, object?> dict => JsonSerializer.SerializeToElement(
+                dict,
+                DefaultOptions.GetTypeInfo(typeof(IDictionary<string, object?>))),
+            IReadOnlyDictionary<string, object?> readOnlyDict => JsonSerializer.SerializeToElement(
+                readOnlyDict,
+                DefaultOptions.GetTypeInfo(typeof(IReadOnlyDictionary<string, object?>))),
+            _ => JsonSerializer.SerializeToElement(result, DefaultOptions.GetTypeInfo(result.GetType())),
+        };
+}
+
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(WireCreateEvalRequest))]
+[JsonSerializable(typeof(WireCreateRunRequest))]
+[JsonSerializable(typeof(IDictionary<string, object?>))]
+[JsonSerializable(typeof(IReadOnlyDictionary<string, object?>))]
+[JsonSerializable(typeof(Dictionary<string, object?>))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
+[JsonSerializable(typeof(List<object?>))]
+[JsonSerializable(typeof(object?[]))]
+[JsonSerializable(typeof(List<string>))]
+[JsonSerializable(typeof(string[]))]
+[JsonSerializable(typeof(string))]
+[JsonSerializable(typeof(JsonElement))]
+[JsonSerializable(typeof(JsonNode))]
+[ExcludeFromCodeCoverage]
+internal sealed partial class FoundryEvalJsonContext : JsonSerializerContext;

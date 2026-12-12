@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Text.Json;
 using Microsoft.Extensions.AI;
 
 namespace Microsoft.Agents.AI.Foundry.UnitTests;
@@ -173,7 +174,9 @@ public sealed class FoundryEvalConverterTests
         {
             Assert.Equal("tool", item.Role);
             Assert.Equal(id, item.ToolCallId);
-            Assert.Equal(text, Assert.IsType<string>(Assert.IsType<WireToolResultContent>(Assert.Single(item.Content)).ToolResult));
+            JsonElement toolResult = Assert.IsType<WireToolResultContent>(Assert.Single(item.Content)).ToolResult;
+            Assert.Equal(JsonValueKind.String, toolResult.ValueKind);
+            Assert.Equal(text, toolResult.GetString());
         }
     }
 

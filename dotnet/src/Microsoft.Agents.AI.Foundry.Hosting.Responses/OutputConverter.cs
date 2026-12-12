@@ -2,14 +2,12 @@
 
 using System;
 using System.Collections.Generic;
-using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Encodings.Web;
 using System.Text.Json;
-using System.Text.Unicode;
+using System.Text.Json.Serialization.Metadata;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure.AI.AgentServer.Responses;
@@ -48,9 +46,6 @@ internal abstract record OutputConverterItem
 /// </summary>
 internal static class OutputConverter
 {
-    // Keep non-ASCII characters as-is while continuing to escape HTML-sensitive characters.
-    private static readonly JsonSerializerOptions s_jsonOptions = new() { Encoder = JavaScriptEncoder.Create(UnicodeRanges.All) };
-
     private sealed class PendingMcpCall(
         OutputItemMcpCallBuilder builder,
         LocalMcpExecutionContract contract,
@@ -73,6 +68,7 @@ internal static class OutputConverter
     /// <param name="stream">The SDK event stream builder.</param>
     /// <param name="stateBag">Optional session state bag used to persist tool-approval id mappings across turns.</param>
     /// <param name="localMcpFunctions">Locally executed function names and their MCP wire identities.</param>
+    /// <param name="jsonSerializerOptions">Optional serializer options for custom function result objects.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>
     /// An async enumerable of SDK response stream events. Workflow checkpoint boundaries are omitted.
@@ -82,6 +78,7 @@ internal static class OutputConverter
         ResponseEventStream stream,
         AgentSessionStateBag? stateBag = null,
         IReadOnlyDictionary<string, LocalMcpExecutionContract>? localMcpFunctions = null,
+        JsonSerializerOptions? jsonSerializerOptions = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         await foreach (OutputConverterItem item in ConvertUpdatesToItemsAsync(
@@ -89,6 +86,7 @@ internal static class OutputConverter
             stream,
             stateBag,
             localMcpFunctions,
+            jsonSerializerOptions,
             cancellationToken).ConfigureAwait(false))
         {
             if (item is OutputConverterItem.ResponseEvent responseEvent)
@@ -106,15 +104,15 @@ internal static class OutputConverter
     /// <param name="stream">The SDK event stream builder.</param>
     /// <param name="stateBag">Optional session state bag used to persist tool-approval id mappings across turns.</param>
     /// <param name="localMcpFunctions">Locally executed function names and their MCP wire identities.</param>
+    /// <param name="jsonSerializerOptions">Optional serializer options for custom function result objects.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Converted response events and workflow checkpoint boundaries in source order.</returns>
-    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Serializing function call arguments dictionary.")]
-    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Serializing function call arguments dictionary.")]
     public static async IAsyncEnumerable<OutputConverterItem> ConvertUpdatesToItemsAsync(
         IAsyncEnumerable<AgentResponseUpdate> updates,
         ResponseEventStream stream,
         AgentSessionStateBag? stateBag = null,
         IReadOnlyDictionary<string, LocalMcpExecutionContract>? localMcpFunctions = null,
+        JsonSerializerOptions? jsonSerializerOptions = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ResponseUsage? accumulatedUsage = null;
@@ -234,9 +232,7 @@ internal static class OutputConverter
                         accumulatedAnnotations = null;
                         previousMessageId = null;
 
-                        var arguments = functionCall.Arguments is not null
-                            ? JsonSerializer.Serialize(functionCall.Arguments, s_jsonOptions)
-                            : "{}";
+                        var arguments = SerializeArguments(functionCall.Arguments);
 
                         if (localMcpFunctions?.TryGetValue(functionCall.Name, out var localMcpFunction) is true)
                         {
@@ -305,9 +301,7 @@ internal static class OutputConverter
                         previousMessageId = null;
 
                         string serverLabel = mcpCall.ServerName ?? "mcp";
-                        string arguments = mcpCall.Arguments is not null
-                            ? JsonSerializer.Serialize(mcpCall.Arguments, s_jsonOptions)
-                            : "{}";
+                        string arguments = SerializeArguments(mcpCall.Arguments);
                         var contract = new LocalMcpExecutionContract(
                             serverLabel,
                             mcpCall.Name,
@@ -441,9 +435,7 @@ internal static class OutputConverter
                         // when the matching `mcp_approval_response` arrives on a subsequent turn.
                         var wireId = ToolApprovalIdMap.ComputeWireId(approvalRequest.RequestId);
 
-                        var approvalArguments = approvalFunctionCall.Arguments is not null
-                            ? JsonSerializer.Serialize(approvalFunctionCall.Arguments, s_jsonOptions)
-                            : "{}";
+                        var approvalArguments = SerializeArguments(approvalFunctionCall.Arguments);
                         LocalMcpExecutionContract? localMcpFunction = null;
                         _ = localMcpFunctions?.TryGetValue(approvalFunctionCall.Name, out localMcpFunction);
 
@@ -484,9 +476,7 @@ internal static class OutputConverter
 
                         string wireId = ToolApprovalIdMap.ComputeWireId(approvalRequest.RequestId);
                         string serverLabel = approvalMcpCall.ServerName ?? "mcp";
-                        string arguments = approvalMcpCall.Arguments is not null
-                            ? JsonSerializer.Serialize(approvalMcpCall.Arguments, s_jsonOptions)
-                            : "{}";
+                        string arguments = SerializeArguments(approvalMcpCall.Arguments);
                         ToolApprovalIdMap.Record(
                             stateBag,
                             wireId,
@@ -551,7 +541,7 @@ internal static class OutputConverter
                                 Output = string.Empty,
                                 Status = MCPToolCallStatus.Failed,
                             };
-                            item.Error["message"] = BinaryData.FromObjectAsJson(
+                            item.Error["message"] = SerializeJsonString(
                                 errorContent.Message ?? "An error occurred during agent execution.");
                             yield return pending.Builder.EmitDone(item);
                         }
@@ -685,7 +675,7 @@ internal static class OutputConverter
                         if (pendingMcpCall is not null)
                         {
                             _ = LocalMcpInvocationMap.Consume(stateBag, functionResult.CallId);
-                            string output = ConvertFunctionResultToText(functionResult.Result);
+                            string output = ConvertFunctionResultToText(functionResult.Result, jsonSerializerOptions);
                             bool failed = functionResult.Exception is not null;
                             yield return failed
                                 ? pendingMcpCall.Builder.EmitFailed()
@@ -702,7 +692,7 @@ internal static class OutputConverter
                             };
                             if (functionResult.Exception is not null)
                             {
-                                item.Error["message"] = BinaryData.FromObjectAsJson(functionResult.Exception.Message);
+                                item.Error["message"] = SerializeJsonString(functionResult.Exception.Message);
                             }
 
                             yield return pendingMcpCall.Builder.EmitDone(item);
@@ -721,7 +711,7 @@ internal static class OutputConverter
                             }
                         }
 
-                        var outputText = EncodeFunctionResultAsJsonStringPayload(functionResult.Result);
+                        var outputText = EncodeFunctionResultAsJsonStringPayload(functionResult.Result, jsonSerializerOptions);
 
                         // Use the SDK's convenience method so the OutputItemFunctionToolCallOutput
                         // is constructed with a populated Id. The public OutputItemFunctionToolCallOutput
@@ -868,7 +858,7 @@ internal static class OutputConverter
                 Output = string.Empty,
                 Status = MCPToolCallStatus.Failed,
             };
-            item.Error["message"] = BinaryData.FromObjectAsJson("Tool execution did not produce a result.");
+            item.Error["message"] = SerializeJsonString("Tool execution did not produce a result.");
             yield return pending.Builder.EmitDone(item);
         }
 
@@ -1184,14 +1174,24 @@ internal static class OutputConverter
     /// <see cref="JsonElement"/> / <see cref="JsonDocument"/> values are unwrapped first so
     /// a string-kind element does not get double-encoded into <c>"\"value\""</c>.
     /// </remarks>
-    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Serializing function call result payload.")]
-    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Serializing function call result payload.")]
-    internal static string EncodeFunctionResultAsJsonStringPayload(object? result) =>
-        JsonSerializer.Serialize(ConvertFunctionResultToText(result));
+    internal static string EncodeFunctionResultAsJsonStringPayload(
+        object? result,
+        JsonSerializerOptions? jsonSerializerOptions = null) =>
+        JsonSerializer.Serialize(
+            ConvertFunctionResultToText(result, jsonSerializerOptions),
+            FoundryResponsesJsonUtilities.StringTypeInfo);
 
-    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Serializing function call result payload.")]
-    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Serializing function call result payload.")]
-    private static string ConvertFunctionResultToText(object? result)
+    private static string SerializeArguments(IDictionary<string, object?>? arguments) =>
+        arguments is not null
+            ? JsonSerializer.Serialize(arguments, FoundryResponsesJsonUtilities.ArgumentsDictionaryTypeInfo)
+            : "{}";
+
+    private static BinaryData SerializeJsonString(string value) =>
+        BinaryData.FromBytes(JsonSerializer.SerializeToUtf8Bytes(value, FoundryResponsesJsonUtilities.StringTypeInfo));
+
+    private static string ConvertFunctionResultToText(
+        object? result,
+        JsonSerializerOptions? jsonSerializerOptions = null)
     {
         return result switch
         {
@@ -1199,12 +1199,44 @@ internal static class OutputConverter
             string s => s,
             JsonElement je => je.ValueKind == JsonValueKind.String
                 ? (je.GetString() ?? string.Empty)
-                : JsonSerializer.Serialize(je, s_jsonOptions),
+                : JsonSerializer.Serialize(je, FoundryResponsesJsonUtilities.JsonElementTypeInfo),
             JsonDocument jd => jd.RootElement.ValueKind == JsonValueKind.String
                 ? (jd.RootElement.GetString() ?? string.Empty)
-                : JsonSerializer.Serialize(jd.RootElement, s_jsonOptions),
-            _ => JsonSerializer.Serialize(result, s_jsonOptions),
+                : JsonSerializer.Serialize(jd.RootElement, FoundryResponsesJsonUtilities.JsonElementTypeInfo),
+            _ => SerializeFunctionResultObject(result, jsonSerializerOptions),
         };
+    }
+
+    private static string SerializeFunctionResultObject(
+        object result,
+        JsonSerializerOptions? jsonSerializerOptions)
+    {
+        Type runtimeType = result.GetType();
+        if (jsonSerializerOptions is not null)
+        {
+            if (jsonSerializerOptions.TryGetTypeInfo(runtimeType, out JsonTypeInfo? callerTypeInfo))
+            {
+                return JsonSerializer.Serialize(result, callerTypeInfo);
+            }
+
+            if (result is IDictionary<string, object?>
+                && jsonSerializerOptions.TryGetTypeInfo(typeof(IDictionary<string, object?>), out JsonTypeInfo? callerDictTypeInfo))
+            {
+                return JsonSerializer.Serialize(result, callerDictTypeInfo);
+            }
+        }
+
+        if (result is IDictionary<string, object?> dict)
+        {
+            return JsonSerializer.Serialize(dict, FoundryResponsesJsonUtilities.ArgumentsDictionaryTypeInfo);
+        }
+
+        if (result is IReadOnlyDictionary<string, object?> readOnlyDict)
+        {
+            return JsonSerializer.Serialize(readOnlyDict, FoundryResponsesJsonUtilities.ReadOnlyArgumentsDictionaryTypeInfo);
+        }
+
+        return JsonSerializer.Serialize(result, FoundryResponsesJsonUtilities.DefaultOptions.GetTypeInfo(runtimeType));
     }
 
     private static string ConvertMcpResultToText(IList<AIContent>? outputs)

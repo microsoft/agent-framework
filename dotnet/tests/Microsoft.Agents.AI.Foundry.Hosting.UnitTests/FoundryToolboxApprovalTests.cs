@@ -310,6 +310,76 @@ public sealed class FoundryToolboxApprovalTests
         Assert.Null(LocalMcpInvocationMap.Consume(session.StateBag, "call_cancelled"));
     }
 
+    [Fact]
+    public async Task LocalMcpInvocationTracker_RecordsArgumentsAndRoundTripsStateBagWithoutReflectionAsync()
+    {
+        // Arrange
+        using var extraDoc = System.Text.Json.JsonDocument.Parse("""{"unit":"metric"}""");
+        AIFunction toolWithArgs = AIFunctionFactory.Create(
+            (string city, int count) => $"{city}:{count}",
+            name: "local_weather")
+            .AsLocalMcpTool(serverLabel: "local-mcp");
+        AIFunction toolWithoutArgs = AIFunctionFactory.Create(
+            () => "ok",
+            name: "local_ping")
+            .AsLocalMcpTool(serverLabel: "local-mcp");
+
+        var turn = 0;
+        var client = new Mock<IChatClient>();
+        client.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                turn++;
+                return turn == 1
+                    ? new ChatResponse(new ChatMessage(
+                        ChatRole.Assistant,
+                        [
+                            new FunctionCallContent(
+                                "call_rich",
+                                toolWithArgs.Name,
+                                new Dictionary<string, object?>
+                                {
+                                    ["city"] = "Ереван <tag>",
+                                    ["count"] = 2,
+                                    ["nested"] = new Dictionary<string, object?> { ["active"] = true },
+                                    ["extra"] = extraDoc.RootElement.Clone(),
+                                }),
+                            new FunctionCallContent("call_empty", toolWithoutArgs.Name),
+                        ]))
+                    : new ChatResponse(new ChatMessage(ChatRole.Assistant, "done"));
+            });
+
+        AIAgent agent = new ChatClientAgent(client.Object, new ChatClientAgentOptions
+        {
+            ChatOptions = new ChatOptions { Tools = [toolWithArgs, toolWithoutArgs] },
+        });
+        AgentSession session = await agent.CreateSessionAsync();
+
+        // Act
+        _ = await agent.RunAsync([new ChatMessage(ChatRole.User, "Run local MCP tools")], session);
+        AgentSessionStateBag restored = AgentSessionStateBag.Deserialize(session.StateBag.Serialize());
+        LocalMcpInvocationMap.CallEntry? richEntry = LocalMcpInvocationMap.Consume(restored, "call_rich");
+        LocalMcpInvocationMap.CallEntry? emptyEntry = LocalMcpInvocationMap.Consume(restored, "call_empty");
+
+        // Assert
+        Assert.NotNull(richEntry);
+        Assert.Equal("local-mcp", richEntry.ServerLabel);
+        Assert.Equal("local_weather", richEntry.ToolName);
+        Assert.Contains("Ереван", richEntry.Arguments, StringComparison.Ordinal);
+        Assert.DoesNotContain("<tag>", richEntry.Arguments, StringComparison.Ordinal);
+        using var parsedArgs = System.Text.Json.JsonDocument.Parse(richEntry.Arguments);
+        Assert.Equal("Ереван <tag>", parsedArgs.RootElement.GetProperty("city").GetString());
+        Assert.Equal(2, parsedArgs.RootElement.GetProperty("count").GetInt32());
+        Assert.True(parsedArgs.RootElement.GetProperty("nested").GetProperty("active").GetBoolean());
+        Assert.Equal("metric", parsedArgs.RootElement.GetProperty("extra").GetProperty("unit").GetString());
+
+        Assert.NotNull(emptyEntry);
+        Assert.Equal("{}", emptyEntry.Arguments);
+    }
+
     private static async Task<AgentResponse> RunAsync(
         AIAgent agent, AgentSession session, IEnumerable<ChatMessage> messages, bool streaming)
     {

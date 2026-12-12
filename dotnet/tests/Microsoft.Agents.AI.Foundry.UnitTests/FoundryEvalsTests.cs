@@ -694,6 +694,213 @@ public sealed class FoundryEvalsTests
         FoundryEvals.EnsureAllSpecsValid(specs, "evaluators");
     }
 
+    /// <summary>Inline JSONL evals emit valid wire payloads with no duplicate "type" properties across all content types.</summary>
+    [Fact]
+    public async Task EvaluateAsync_InlineJsonlWirePayload_ProducesExactShapeWithoutDuplicatePropertiesAsync()
+    {
+        // Arrange
+        using var service = new EvalService(
+            """{"id":"eval-1"}""", """{"id":"run-1"}""", """{"status":"completed"}""", """{"data":[]}""");
+        using var argElementDoc = JsonDocument.Parse("""{"unit":"celsius","days":3}""");
+        using var resultDoc = JsonDocument.Parse("""{"temp":18,"sunny":true}""");
+        var lookup = AIFunctionFactory.Create((string city) => city, name: "get_weather", description: "Looks up weather");
+        var conversation = new List<ChatMessage>
+        {
+            new(ChatRole.User, [
+                new TextContent("Check Seattle weather"),
+                new UriContent(new Uri("https://example.test/sky.png"), "image/png"),
+            ]),
+            new(ChatRole.Assistant, [
+                new FunctionCallContent("call_1", "get_weather", new Dictionary<string, object?>
+                {
+                    ["city"] = "Seattle",
+                    ["count"] = 2,
+                    ["nested"] = new Dictionary<string, object?> { ["flag"] = true },
+                    ["extra"] = argElementDoc.RootElement.Clone(),
+                    ["optional"] = null,
+                }),
+                new FunctionCallContent("call_2", "ping"),
+            ]),
+            new(ChatRole.Tool, [
+                new FunctionResultContent("call_1", resultDoc),
+                new FunctionResultContent("call_2", new Dictionary<string, object?> { ["ok"] = true }),
+            ]),
+            new(ChatRole.Assistant, "It is 18C and sunny in Seattle."),
+        };
+        var item = new EvalItem(
+            query: "Check Seattle weather",
+            response: "It is 18C and sunny in Seattle.",
+            conversation: conversation)
+        {
+            Context = "Weather report",
+            ExpectedOutput = "18C sunny",
+            Tools = [lookup],
+        };
+        var evaluator = new FoundryEvals(service.Client, "judge", FoundryEvals.Relevance, FoundryEvals.Similarity);
+
+        // Act
+        await evaluator.EvaluateAsync([item], "Wire Check");
+
+        // Assert
+        string createEvalBody = service.Requests[0].Body!;
+        string createRunBody = service.Requests[1].Body!;
+        AssertNoDuplicateJsonProperties(createEvalBody);
+        AssertNoDuplicateJsonProperties(createRunBody);
+
+        using var evalDoc = JsonDocument.Parse(createEvalBody);
+        var dsConfig = evalDoc.RootElement.GetProperty("data_source_config");
+        Assert.Equal("custom", dsConfig.GetProperty("type").GetString());
+        Assert.True(dsConfig.GetProperty("include_sample_schema").GetBoolean());
+        Assert.Equal("object", dsConfig.GetProperty("item_schema").GetProperty("type").GetString());
+
+        using var runDoc = JsonDocument.Parse(createRunBody);
+        var dataSource = runDoc.RootElement.GetProperty("data_source");
+        Assert.Equal("jsonl", dataSource.GetProperty("type").GetString());
+        Assert.Equal("file_content", dataSource.GetProperty("source").GetProperty("type").GetString());
+
+        var wireItem = Assert.Single(dataSource.GetProperty("source").GetProperty("content").EnumerateArray()).GetProperty("item");
+        Assert.False(wireItem.TryGetProperty("type", out _));
+        Assert.False(wireItem.TryGetProperty("$type", out _));
+        Assert.Equal("Weather report", wireItem.GetProperty("context").GetString());
+        Assert.Equal("18C sunny", wireItem.GetProperty("ground_truth").GetString());
+
+        var queryContents = wireItem.GetProperty("query_messages")[0].GetProperty("content");
+        Assert.Equal("text", queryContents[0].GetProperty("type").GetString());
+        Assert.Equal("input_image", queryContents[1].GetProperty("type").GetString());
+
+        var responseMessages = wireItem.GetProperty("response_messages");
+        var toolCalls = responseMessages[0].GetProperty("content");
+        Assert.Equal("tool_call", toolCalls[0].GetProperty("type").GetString());
+        Assert.Equal("Seattle", toolCalls[0].GetProperty("arguments").GetProperty("city").GetString());
+        Assert.Equal(2, toolCalls[0].GetProperty("arguments").GetProperty("count").GetInt32());
+        Assert.True(toolCalls[0].GetProperty("arguments").GetProperty("nested").GetProperty("flag").GetBoolean());
+        Assert.Equal("celsius", toolCalls[0].GetProperty("arguments").GetProperty("extra").GetProperty("unit").GetString());
+        Assert.Equal(JsonValueKind.Null, toolCalls[0].GetProperty("arguments").GetProperty("optional").ValueKind);
+        Assert.False(toolCalls[1].TryGetProperty("arguments", out _));
+
+        var toolResult1 = responseMessages[1].GetProperty("content")[0];
+        Assert.Equal("tool_result", toolResult1.GetProperty("type").GetString());
+        Assert.Equal(18, toolResult1.GetProperty("tool_result").GetProperty("temp").GetInt32());
+
+        var toolResult2 = responseMessages[2].GetProperty("content")[0];
+        Assert.Equal("tool_result", toolResult2.GetProperty("type").GetString());
+        Assert.True(toolResult2.GetProperty("tool_result").GetProperty("ok").GetBoolean());
+    }
+
+    /// <summary>Responses, traces, and target-completion wire payloads contain exact discriminators and no duplicate keys.</summary>
+    [Fact]
+    public async Task EvaluateTracesAndTargetAsync_AllWireModes_ProduceExactShapeWithoutDuplicatePropertiesAsync()
+    {
+        // Arrange & Act: responses mode
+        using (var responsesService = new EvalService(
+            """{"id":"e1"}""", """{"id":"r1"}""", """{"status":"completed"}""", """{"data":[]}"""))
+        {
+            await FoundryEvals.EvaluateTracesAsync(
+                responsesService.Client, "judge", responseIds: ["resp_1"], evaluators: [FoundryEvals.Coherence]);
+
+            string evalBody = responsesService.Requests[0].Body!;
+            string runBody = responsesService.Requests[1].Body!;
+            AssertNoDuplicateJsonProperties(evalBody);
+            AssertNoDuplicateJsonProperties(runBody);
+
+            using var evalDoc = JsonDocument.Parse(evalBody);
+            Assert.Equal("azure_ai_source", evalDoc.RootElement.GetProperty("data_source_config").GetProperty("type").GetString());
+            Assert.Equal("responses", evalDoc.RootElement.GetProperty("data_source_config").GetProperty("scenario").GetString());
+
+            using var runDoc = JsonDocument.Parse(runBody);
+            var ds = runDoc.RootElement.GetProperty("data_source");
+            Assert.Equal("azure_ai_responses", ds.GetProperty("type").GetString());
+            var item = Assert.Single(ds.GetProperty("item_generation_params").GetProperty("source").GetProperty("content").EnumerateArray()).GetProperty("item");
+            Assert.False(item.TryGetProperty("type", out _));
+            Assert.Equal("resp_1", item.GetProperty("resp_id").GetString());
+        }
+
+        // Arrange & Act: traces mode
+        using (var tracesService = new EvalService(
+            """{"id":"e2"}""", """{"id":"r2"}""", """{"status":"completed"}""", """{"data":[]}"""))
+        {
+            await FoundryEvals.EvaluateTracesAsync(
+                tracesService.Client, "judge", traceIds: ["trace_1"], agentId: "agent_1", lookbackHours: 12, evaluators: [FoundryEvals.Coherence]);
+
+            string evalBody = tracesService.Requests[0].Body!;
+            string runBody = tracesService.Requests[1].Body!;
+            AssertNoDuplicateJsonProperties(evalBody);
+            AssertNoDuplicateJsonProperties(runBody);
+
+            using var evalDoc = JsonDocument.Parse(evalBody);
+            Assert.Equal("azure_ai_source", evalDoc.RootElement.GetProperty("data_source_config").GetProperty("type").GetString());
+            Assert.Equal("traces", evalDoc.RootElement.GetProperty("data_source_config").GetProperty("scenario").GetString());
+
+            using var runDoc = JsonDocument.Parse(runBody);
+            var ds = runDoc.RootElement.GetProperty("data_source");
+            Assert.Equal("azure_ai_traces", ds.GetProperty("type").GetString());
+            Assert.Equal(12, ds.GetProperty("lookback_hours").GetInt32());
+            Assert.Equal("agent_1", ds.GetProperty("agent_id").GetString());
+        }
+
+        // Arrange & Act: target completions mode (with nested dictionary and primitive values)
+        using (var targetService = new EvalService(
+            """{"id":"e3"}""", """{"id":"r3"}""", """{"status":"completed"}""", """{"data":[]}"""))
+        {
+            var target = new Dictionary<string, object>
+            {
+                ["type"] = "azure_ai_agent",
+                ["name"] = "support-agent",
+                ["version"] = 2,
+                ["metadata"] = new Dictionary<string, object?> { ["region"] = "westus", ["canary"] = true },
+                ["tags"] = new[] { "prod", "aot" },
+            };
+
+            await FoundryEvals.EvaluateFoundryTargetAsync(
+                targetService.Client, "judge", target, ["How do I reset?"], evaluators: [FoundryEvals.Relevance]);
+
+            string evalBody = targetService.Requests[0].Body!;
+            string runBody = targetService.Requests[1].Body!;
+            AssertNoDuplicateJsonProperties(evalBody);
+            AssertNoDuplicateJsonProperties(runBody);
+
+            using var evalDoc = JsonDocument.Parse(evalBody);
+            Assert.Equal("azure_ai_source", evalDoc.RootElement.GetProperty("data_source_config").GetProperty("type").GetString());
+            Assert.Equal("target_completions", evalDoc.RootElement.GetProperty("data_source_config").GetProperty("scenario").GetString());
+
+            using var runDoc = JsonDocument.Parse(runBody);
+            var ds = runDoc.RootElement.GetProperty("data_source");
+            Assert.Equal("azure_ai_target_completions", ds.GetProperty("type").GetString());
+            var wireTarget = ds.GetProperty("target");
+            Assert.Equal("azure_ai_agent", wireTarget.GetProperty("type").GetString());
+            Assert.Equal("support-agent", wireTarget.GetProperty("name").GetString());
+            Assert.Equal(2, wireTarget.GetProperty("version").GetInt32());
+            Assert.True(wireTarget.GetProperty("metadata").GetProperty("canary").GetBoolean());
+            Assert.Equal(["prod", "aot"], wireTarget.GetProperty("tags").EnumerateArray().Select(e => e.GetString()));
+            var item = Assert.Single(ds.GetProperty("source").GetProperty("content").EnumerateArray()).GetProperty("item");
+            Assert.False(item.TryGetProperty("type", out _));
+            Assert.Equal("How do I reset?", item.GetProperty("query").GetString());
+        }
+    }
+
+    private static void AssertNoDuplicateJsonProperties(string json)
+    {
+        var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(json));
+        var propertyScopes = new Stack<HashSet<string>>();
+
+        while (reader.Read())
+        {
+            switch (reader.TokenType)
+            {
+                case JsonTokenType.StartObject:
+                    propertyScopes.Push(new HashSet<string>(StringComparer.Ordinal));
+                    break;
+                case JsonTokenType.EndObject:
+                    _ = propertyScopes.Pop();
+                    break;
+                case JsonTokenType.PropertyName:
+                    string name = reader.GetString()!;
+                    Assert.True(propertyScopes.Peek().Add(name), $"Duplicate JSON property '{name}' found in payload: {json}");
+                    break;
+            }
+        }
+    }
+
     private sealed class EvalService : IDisposable
     {
         private readonly HttpClient _httpClient;

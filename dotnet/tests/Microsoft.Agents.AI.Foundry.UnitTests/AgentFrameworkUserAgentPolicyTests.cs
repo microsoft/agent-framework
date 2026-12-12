@@ -145,7 +145,7 @@ public sealed class AgentFrameworkUserAgentPolicyTests
     {
         // Two reads of the static property must return the same instance. The policy is stateless
         // and shared; allocating a fresh instance per registration site would bloat memory and
-        // defeat the dedup logic in OpenAIRequestPoliciesReflection.AddPolicyIfMissing.
+        // defeat the dedup logic in OpenAIRequestPoliciesRegistry.AddPolicyIfMissing.
         AgentFrameworkUserAgentPolicy first = FoundryUserAgentPolicies.Registration.BaseUserAgentPolicy;
         AgentFrameworkUserAgentPolicy second = FoundryUserAgentPolicies.Registration.BaseUserAgentPolicy;
         Assert.Same(first, second);

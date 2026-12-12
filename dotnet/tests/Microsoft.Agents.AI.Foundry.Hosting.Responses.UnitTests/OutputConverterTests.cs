@@ -3317,6 +3317,191 @@ public class OutputConverterTests
 
     #endregion
 
+    [Fact]
+    public async Task ConvertUpdatesToEventsAsync_ArgumentsAndErrors_SerializeWithoutReflectionAndPreserveEncodingAsync()
+    {
+        // Arrange
+        var (stream, _) = CreateTestStream();
+        var stateBag = new AgentSessionStateBag();
+        var args = new Dictionary<string, object?>
+        {
+            ["city"] = "Ереван <tag>&",
+            ["count"] = 3,
+            ["nested"] = new Dictionary<string, object?> { ["active"] = true },
+        };
+        var updates = new[]
+        {
+            new AgentResponseUpdate { Contents = [new FunctionCallContent("call_fc", "get_weather", args)] },
+            new AgentResponseUpdate { Contents = [new ToolApprovalRequestContent("req_fc", new FunctionCallContent("call_app", "approve_me", args))] },
+            new AgentResponseUpdate
+            {
+                Contents = [new McpServerToolCallContent("mcp_pending", "lookup", "srv") { Arguments = args }],
+            },
+            new AgentResponseUpdate { Contents = [new ErrorContent("Execution failed")] },
+        };
+
+        // Act
+        var events = new List<ResponseStreamEvent>();
+        await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(updates), stream, stateBag))
+        {
+            events.Add(evt);
+        }
+
+        var restoredBag = AgentSessionStateBag.Deserialize(stateBag.Serialize());
+
+        // Assert
+        var fcDone = Assert.Single(events.OfType<ResponseFunctionCallArgumentsDoneEvent>());
+        Assert.Contains("Ереван", fcDone.Arguments, StringComparison.Ordinal);
+        Assert.Contains("\\u003Ctag\\u003E\\u0026", fcDone.Arguments, StringComparison.Ordinal);
+        using (var doc = System.Text.Json.JsonDocument.Parse(fcDone.Arguments))
+        {
+            Assert.Equal("Ереван <tag>&", doc.RootElement.GetProperty("city").GetString());
+            Assert.Equal(3, doc.RootElement.GetProperty("count").GetInt32());
+            Assert.True(doc.RootElement.GetProperty("nested").GetProperty("active").GetBoolean());
+        }
+
+        var approval = Assert.IsType<OutputItemMcpApprovalRequest>(
+            events.OfType<ResponseOutputItemAddedEvent>().Select(e => e.Item).OfType<OutputItemMcpApprovalRequest>().Single());
+        Assert.Equal(fcDone.Arguments, approval.Arguments);
+        var restoredApproval = ToolApprovalIdMap.ResolveEntry(restoredBag, approval.Id);
+        Assert.NotNull(restoredApproval);
+        Assert.Equal(fcDone.Arguments, restoredApproval.Arguments);
+
+        var failedMcp = Assert.IsType<OutputItemMcpToolCall>(
+            events.OfType<ResponseOutputItemDoneEvent>().Select(e => e.Item).OfType<OutputItemMcpToolCall>().Single());
+        Assert.Equal(MCPToolCallStatus.Failed, failedMcp.Status);
+        Assert.Equal(fcDone.Arguments, failedMcp.Arguments);
+        Assert.Equal("\"Execution failed\"", failedMcp.Error["message"].ToString());
+        var restoredNativeMcp = NativeMcpCallIdMap.ResolveEntry(restoredBag, failedMcp.Id);
+        Assert.NotNull(restoredNativeMcp);
+        Assert.Equal("mcp_pending", restoredNativeMcp.CallId);
+    }
+
+    [Fact]
+    public async Task ConvertUpdatesToEventsAsync_McpToolFailureAndUnclosedPendingMcp_SerializeErrorMessagesWithoutReflectionAsync()
+    {
+        // Arrange: local MCP failure with exception
+        var (failedStream, _) = CreateTestStream();
+        var localMcp = new Dictionary<string, LocalMcpExecutionContract>
+        {
+            ["lookup"] = new("srv", "lookup", RequiresApproval: false),
+        };
+        var failedUpdates = new[]
+        {
+            new AgentResponseUpdate { Contents = [new FunctionCallContent("call_1", "lookup", new Dictionary<string, object?> { ["k"] = "v" })] },
+            new AgentResponseUpdate { Contents = [new FunctionResultContent("call_1", "partial") { Exception = new InvalidOperationException("boom") }] },
+        };
+
+        // Arrange: unclosed pending MCP call at end of stream
+        var (unclosedStream, _) = CreateTestStream();
+        var unclosedUpdates = new[]
+        {
+            new AgentResponseUpdate { Contents = [new McpServerToolCallContent("mcp_1", "lookup", "srv") { Arguments = new Dictionary<string, object?> { ["k"] = "v" } }] },
+        };
+
+        // Act
+        var failedEvents = new List<ResponseStreamEvent>();
+        await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(ToAsync(failedUpdates), failedStream, localMcpFunctions: localMcp))
+        {
+            failedEvents.Add(evt);
+        }
+
+        var unclosedEvents = await CollectAsync(unclosedStream, unclosedUpdates);
+
+        // Assert
+        var failedItem = Assert.IsType<OutputItemMcpToolCall>(Assert.Single(failedEvents.OfType<ResponseOutputItemDoneEvent>()).Item);
+        Assert.Equal("\"boom\"", failedItem.Error["message"].ToString());
+
+        var unclosedItem = Assert.IsType<OutputItemMcpToolCall>(Assert.Single(unclosedEvents.OfType<ResponseOutputItemDoneEvent>()).Item);
+        Assert.Equal("\"Tool execution did not produce a result.\"", unclosedItem.Error["message"].ToString());
+    }
+
+    [Fact]
+    public async Task EncodeFunctionResultAsJsonStringPayload_ReflectionFreeTypesAndCallerOptions_SerializeCleanlyAsync()
+    {
+        // Arrange
+        using var escapedUnicodeDoc = System.Text.Json.JsonDocument.Parse("""{"city":"\u0415"}""");
+        using var stringDoc = System.Text.Json.JsonDocument.Parse("\"Stock: 3\\nReserved: 1\"");
+        var dictResult = new Dictionary<string, object?> { ["city"] = "Ереван <b>", ["count"] = 4 };
+        var jsonNodeResult = new System.Text.Json.Nodes.JsonObject { ["city"] = "Ереван" };
+        var customResult = new CustomAotFunctionResult("Ереван", 7);
+
+        // Act
+        string nullPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(null);
+        string stringPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload("plain");
+        string elementPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(escapedUnicodeDoc.RootElement);
+        string docPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(escapedUnicodeDoc);
+        string unwrappedStringDocPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(stringDoc);
+        string dictPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(dictResult);
+        string nodePayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(jsonNodeResult);
+        string intPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(42);
+        string customPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(customResult, CustomAotResultJsonContext.Default.Options);
+
+        var (stream, _) = CreateTestStream();
+        var streamEvents = new List<ResponseStreamEvent>();
+        await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(
+            ToAsync([new AgentResponseUpdate { Contents = [new FunctionResultContent("call_custom", customResult)] }]),
+            stream,
+            jsonSerializerOptions: CustomAotResultJsonContext.Default.Options))
+        {
+            streamEvents.Add(evt);
+        }
+
+        // Assert
+        using (var doc = System.Text.Json.JsonDocument.Parse(nullPayload))
+        {
+            Assert.Equal(string.Empty, doc.RootElement.GetString());
+        }
+
+        using (var doc = System.Text.Json.JsonDocument.Parse(stringPayload))
+        {
+            Assert.Equal("plain", doc.RootElement.GetString());
+        }
+
+        using (var doc = System.Text.Json.JsonDocument.Parse(elementPayload))
+        {
+            Assert.Equal("""{"city":"Е"}""", doc.RootElement.GetString());
+        }
+
+        using (var doc = System.Text.Json.JsonDocument.Parse(docPayload))
+        {
+            Assert.Equal("""{"city":"Е"}""", doc.RootElement.GetString());
+        }
+
+        using (var doc = System.Text.Json.JsonDocument.Parse(unwrappedStringDocPayload))
+        {
+            Assert.Equal("Stock: 3\nReserved: 1", doc.RootElement.GetString());
+        }
+
+        using (var doc = System.Text.Json.JsonDocument.Parse(dictPayload))
+        {
+            string inner = doc.RootElement.GetString()!;
+            Assert.Contains("Ереван", inner, StringComparison.Ordinal);
+            Assert.Contains("\\u003Cb\\u003E", inner, StringComparison.Ordinal);
+        }
+
+        using (var doc = System.Text.Json.JsonDocument.Parse(nodePayload))
+        {
+            Assert.Equal("""{"city":"Ереван"}""", doc.RootElement.GetString());
+        }
+
+        using (var doc = System.Text.Json.JsonDocument.Parse(intPayload))
+        {
+            Assert.Equal("42", doc.RootElement.GetString());
+        }
+
+        using (var doc = System.Text.Json.JsonDocument.Parse(customPayload))
+        {
+            using var inner = System.Text.Json.JsonDocument.Parse(doc.RootElement.GetString()!);
+            Assert.Equal("Ереван", inner.RootElement.GetProperty("City").GetString());
+            Assert.Equal(7, inner.RootElement.GetProperty("Score").GetInt32());
+        }
+
+        var outputItem = Assert.IsType<OutputItemFunctionToolCallOutput>(
+            Assert.Single(streamEvents.OfType<ResponseOutputItemDoneEvent>()).Item);
+        Assert.Equal(customPayload, outputItem.Output.ToString());
+    }
+
     private sealed class RawToolCallContent : ToolCallContent
     {
         public RawToolCallContent(string callId) : base(callId) { }
@@ -3332,3 +3517,8 @@ public class OutputConverterTests
         await Task.CompletedTask;
     }
 }
+
+internal sealed record CustomAotFunctionResult(string City, int Score);
+
+[System.Text.Json.Serialization.JsonSerializable(typeof(CustomAotFunctionResult))]
+internal sealed partial class CustomAotResultJsonContext : System.Text.Json.Serialization.JsonSerializerContext;

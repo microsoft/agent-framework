@@ -669,7 +669,7 @@ public sealed class FoundryChatClient : DelegatingChatClient
 #pragma warning disable MEAI001 // Type is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.
         if (innerClient?.GetService<OpenAIRequestPolicies>() is { } policies)
         {
-            OpenAIRequestPoliciesReflection.AddPolicyIfMissing(
+            OpenAIRequestPoliciesRegistry.AddPolicyIfMissing(
                 policies,
                 ServedModelPolicy.Instance,
                 PipelinePosition.PerCall);
