@@ -400,14 +400,21 @@ class AgentExternalInputRequest:
     the Yield/Resume pattern for human-in-loop workflows.
 
     Examples:
+        Set ``OPENAI_API_KEY`` and ``OPENAI_MODEL``. This example assumes that
+        ``hitl_workflow.yaml`` invokes the ``Helper`` agent with ``input.externalLoop`` configured.
+        Evaluating the loop's Power Fx condition requires the .NET runtime.
+
         .. code-block:: python
 
+            from agent_framework import Agent
+            from agent_framework.openai import OpenAIChatClient
             from agent_framework_declarative import (
                 AgentExternalInputRequest,
                 AgentExternalInputResponse,
                 WorkflowFactory,
             )
 
+            agent = Agent(client=OpenAIChatClient(), name="Helper", instructions="Help the user with their request.")
             factory = WorkflowFactory(agents={"Helper": agent})
             workflow = factory.create_workflow_from_yaml_path("hitl_workflow.yaml")
 
@@ -444,26 +451,15 @@ class AgentExternalInputRequest:
 class AgentExternalInputResponse:
     """Response to an AgentExternalInputRequest.
 
-    Provided by the caller to resume agent execution with new user input.
-    This is the response type expected by the response_handler.
+    The resume handler reads ``user_input`` and restores conversation history from
+    workflow state. It does not use the ``messages`` field on this response.
 
     Examples:
         .. code-block:: python
 
             from agent_framework_declarative import AgentExternalInputResponse
 
-            # Basic response with user text input
             response = AgentExternalInputResponse(user_input="Yes, please proceed with the order.")
-
-        .. code-block:: python
-
-            from agent_framework_declarative import AgentExternalInputResponse
-
-            # Response with additional message history
-            response = AgentExternalInputResponse(
-                user_input="Approved",
-                messages=[],  # Additional context messages if needed
-            )
     """
 
     user_input: str
