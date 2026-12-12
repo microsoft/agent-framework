@@ -537,7 +537,13 @@ class RawOpenAIChatCompletionClient(
             A dict configuration that enables web search when passed to an Agent.
 
         Examples:
+            This example requires the OpenAI API. Set ``OPENAI_API_KEY`` and set
+            ``OPENAI_CHAT_COMPLETION_MODEL`` to a model that supports web search.
+            For Azure OpenAI, use the Responses API with ``OpenAIChatClient.get_web_search_tool()``.
+
             .. code-block:: python
+
+                import os
 
                 from agent_framework import Agent
                 from agent_framework.openai import OpenAIChatCompletionClient
@@ -556,7 +562,11 @@ class RawOpenAIChatCompletionClient(
                     }
                 )
 
-                agent = Agent(client=OpenAIChatCompletionClient(), tools=[tool])
+                client = OpenAIChatCompletionClient(
+                    api_key=os.environ["OPENAI_API_KEY"],
+                    model=os.environ["OPENAI_CHAT_COMPLETION_MODEL"],
+                )
+                agent = Agent(client=client, tools=[tool])
         """
         tool: dict[str, Any] = {"type": "web_search"}
 

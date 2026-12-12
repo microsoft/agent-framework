@@ -75,11 +75,10 @@ class _OpenAICompatBackend(FileSearchBackend):
 class OpenAIFileSearchBackend(_OpenAICompatBackend):
     """File search backend for OpenAI Responses API.
 
-    Use with ``OpenAIChatClient``, including when it targets Azure OpenAI through ``azure_endpoint``.
-    Requires an ``AsyncOpenAI`` or ``AsyncAzureOpenAI`` client.
+    Use with an ``OpenAIChatClient`` targeting the OpenAI API.
 
     Args:
-        client: An async OpenAI client (``AsyncOpenAI`` or ``AsyncAzureOpenAI``)
+        client: An async OpenAI client (``AsyncOpenAI``)
             that supports ``client.files.*`` and ``client.vector_stores.*`` APIs.
     """
 
