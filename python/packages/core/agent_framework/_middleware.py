@@ -856,43 +856,24 @@ class AgentMiddleware(ABC):
         AgentMiddleware is an abstract base class. You must subclass it and implement
         the ``process()`` method to create custom agent middleware.
 
+        Calling ``call_next()`` again repeats the agent run, including any completed
+        tool calls. For per-request retries, see :class:`ChatMiddleware`.
+
     Examples:
+        Given a configured chat client named ``client``, log each agent invocation.
+
         .. code-block:: python
 
-            from agent_framework import (
-                Agent,
-                AgentContext,
-                AgentMiddleware,
-                MiddlewareFailure,
-                MiddlewareTermination,
-            )
+            from agent_framework import Agent, AgentContext, AgentMiddleware
 
 
-            class RetryMiddleware(AgentMiddleware):
-                def __init__(self, max_retries: int = 3):
-                    self.max_retries = max_retries
-
+            class LoggingMiddleware(AgentMiddleware):
                 async def process(self, context: AgentContext, call_next):
-                    if context.stream:
-                        # A streaming call_next() returns before the provider is called, and errors
-                        # surface while the caller iterates the stream, so only retry non-streaming runs.
-                        await call_next()
-                        return
-                    for attempt in range(1, self.max_retries + 1):
-                        try:
-                            await call_next()
-                            return
-                        except (MiddlewareFailure, MiddlewareTermination):
-                            # Abort and stop signals must reach the caller unchanged.
-                            raise
-                        except Exception:
-                            if attempt == self.max_retries:
-                                raise
-                            print(f"Retry {attempt}/{self.max_retries}")
+                    print(f"Starting {context.agent.name}")
+                    await call_next()
 
 
-            # Use with an agent
-            agent = Agent(client=client, name="assistant", middleware=[RetryMiddleware()])
+            agent = Agent(client=client, name="assistant", middleware=[LoggingMiddleware()])
     """
 
     @abstractmethod
@@ -1062,6 +1043,48 @@ class ChatMiddleware(ABC):
                 name="assistant",
                 middleware=[SystemPromptMiddleware("You are a helpful assistant.")],
             )
+
+        With a configured OpenAI chat client named ``client``, retry only a model
+        request rejected for a temporary rate limit. The function-calling loop
+        keeps earlier tool results. Place this middleware last so a retry
+        does not repeat other chat middleware. ``max_retries`` counts additional
+        calls after the initial attempt. The provider SDK may also retry requests.
+
+        .. code-block:: python
+
+            import asyncio
+
+            from agent_framework import Agent, ChatContext, ChatMiddleware
+            from agent_framework.exceptions import ChatClientException
+            from openai import RateLimitError
+
+
+            class RetryMiddleware(ChatMiddleware):
+                def __init__(self, max_retries: int = 2):
+                    if max_retries < 0:
+                        raise ValueError("max_retries must be non-negative")
+                    self.max_retries = max_retries
+
+                async def process(self, context: ChatContext, call_next):
+                    if context.stream:
+                        # Iteration can fail after part of the response has been delivered.
+                        await call_next()
+                        return
+
+                    for attempt in range(self.max_retries + 1):
+                        try:
+                            await call_next()
+                            return
+                        except ChatClientException as exc:
+                            cause = exc.__cause__
+                            if not isinstance(cause, RateLimitError) or cause.code != "rate_limit_exceeded":
+                                raise
+                            if attempt == self.max_retries:
+                                raise
+                            await asyncio.sleep(2**attempt)
+
+
+            agent = Agent(client=client, middleware=[RetryMiddleware()])
     """
 
     @abstractmethod
