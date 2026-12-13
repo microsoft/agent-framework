@@ -33,8 +33,10 @@ IChatClient chatClient = new OpenAIClient(
     .GetResponsesClient()
     .AsIChatClientWithStoredOutputDisabled(model: deploymentName);
 
+builder.Services.AddChatClient(chatClient);
+
 // WARNING: When adding session persistence (e.g., WithInMemorySessionStore), or running in production,
-// make sure to also register an AgentIsolationKeyProvider to scope sessions by principal in multi-user
+// make sure to also register an IsolationKeyProvider to scope sessions by principal in multi-user
 // deployments, e.g.:
 // builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = ClaimTypes.NameIdentifier });
 //
@@ -44,12 +46,29 @@ IChatClient chatClient = new OpenAIClient(
 // and builder.Services.UseClaimsBasedAgentIsolation(), using a claim that uniquely identifies each caller.
 // See the AG-UI samples README's "Security considerations" for configuration and client requirements.
 
+// Server tools that the agent can execute.
+[Description("Get the current UTC time.")]
+static DateTimeOffset GetCurrentTime()
+{
+    return DateTimeOffset.UtcNow;
+}
+
+[Description("Gets the forecast for a specific location and date")]
+static ServerWeatherForecastResponse GetServerWeatherForecast(ServerWeatherForecastRequest request)
+{
+    return new ServerWeatherForecastResponse
+    {
+        Summary = "Sunny",
+        TemperatureC = 25,
+        Date = request.Date,
+    };
+}
+
 // Register the agent with the host and configure it to use an in-memory session store
 // so that conversation state is maintained across requests. In production, you may want to use a persistent session store.
 builder
-    .AddAIAgent(AgentName, (services, name) => chatClient.AsAIAgent(new ChatClientAgentOptions
+    .AddChatClientAgent(AgentName, new ChatClientAgentOptions
     {
-        Name = name,
         // Client tools are declarations on the server. If the model requests client and server tools
         // in the same response, the function-invocation loop returns both calls without executing them.
         // Bypassing keeps the non-approval-required server calls in the server session and initially
@@ -64,32 +83,19 @@ builder
         ChatOptions = new ChatOptions
         {
             Instructions = "You are a helpful assistant.",
-            Tools = services.GetKeyedServices<AITool>(name).ToList(),
+            Tools =
+            [
+                new HostedWebSearchTool(),
+                AIFunctionFactory.Create(GetCurrentTime, name: "get_current_time"),
+                AIFunctionFactory.Create(GetServerWeatherForecast, name: "get_server_weather_forecast", serializerOptions: AGUIServerSerializerContext.Default.Options),
+            ],
         },
-    }, services: services))
-    .WithAITools(
-        new HostedWebSearchTool(),
-        AIFunctionFactory.Create(
-            () => DateTimeOffset.UtcNow,
-            name: "get_current_time",
-            description: "Get the current UTC time."),
-        AIFunctionFactory.Create(
-            ([Description("The weather forecast request")] ServerWeatherForecastRequest request) =>
-            {
-                return new ServerWeatherForecastResponse()
-                {
-                    Summary = "Sunny",
-                    TemperatureC = 25,
-                    Date = request.Date
-                };
-            },
-            name: "get_server_weather_forecast",
-            description: "Gets the forecast for a specific location and date",
-            AGUIServerSerializerContext.Default.Options))
-    // This sample is a single-user local demo with no isolation provider, so the builder's default strict
-    // isolation wrapper would reject every request. Skipping it here lets MapAGUIServer add its own isolation
-    // wrapper, which is strict only when an AgentIsolationKeyProvider is registered (see the warning above).
-    .WithInMemorySessionStore(withIsolation: false);
+    })
+    // By default, the session store requires an isolation key and rejects every request without one. This sample is a
+    // single-user local demo with no IsolationKeyProvider, so it allows requests without a key. Once a provider is
+    // registered (see the warning above), its keys still keep each caller's sessions separate. For multi-user hosting,
+    // remove AllowMissingIsolationKey so requests without a key are rejected.
+    .WithInMemorySessionStore(configureIsolation: o => o.AllowMissingIsolationKey = true);
 
 WebApplication app = builder.Build();
 

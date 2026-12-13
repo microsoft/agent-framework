@@ -17,12 +17,13 @@ from collections.abc import (
     AsyncIterable,
     Awaitable,
     Callable,
+    Generator,
     Iterable,
     Mapping,
     Sequence,
 )
-from contextlib import suppress
-from dataclasses import dataclass
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from datetime import time as datetime_time
 from decimal import Decimal
@@ -109,6 +110,7 @@ def _generate_function_call_occurrence_id() -> str:
 DEFAULT_MAX_ITERATIONS: Final[int] = 40
 DEFAULT_MAX_CONSECUTIVE_ERRORS_PER_REQUEST: Final[int] = 3
 SHELL_TOOL_KIND_VALUE: Final[str] = "shell"
+_LOCAL_TOOL_RESULT_KEY: Final[str] = "agent_framework.local_tool_result"
 _TOOL_APPROVAL_STATE_KEY: Final[str] = "tool_approval"
 _APPROVAL_SESSION_IS_AUTHORITATIVE_KEY: Final[str] = "_approval_session_is_authoritative"
 _PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY: Final[str] = "_parent_tool_approval_source_ids"
@@ -138,10 +140,32 @@ _APPROVED_ARGUMENTS_CONTEXT_KEY: Final[str] = "_approved_function_arguments"
 _SECURITY_ARGUMENTS_SNAPSHOT_CONTEXT_KEY: Final[str] = "_security_function_arguments"
 _PREPARED_ARGUMENTS_CONTEXT_KEY: Final[str] = "_prepared_function_arguments"
 _AUTO_ARGUMENT_PREPARATION_CONTEXT_KEY: Final[str] = "_auto_prepare_function_arguments"
+_CLASSIFIED_WITHOUT_APPROVAL_CONTEXT_KEY: Final[str] = "_classified_without_approval"
+_CLASSIFIED_WITHOUT_APPROVAL_CONTEXT: Final[contextvars.ContextVar[bool | None]] = contextvars.ContextVar(
+    "agent_framework_core_classified_without_approval",
+    default=None,
+)
+_CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT: Final[contextvars.ContextVar[str | None]] = contextvars.ContextVar(
+    "agent_framework_core_classified_without_approval_function_name",
+    default=None,
+)
+_SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT: Final[
+    contextvars.ContextVar[tuple[Any, Callable[[Any], None], asyncio.Task[Any] | None] | None]
+] = contextvars.ContextVar("agent_framework_core_security_argument_materialization_context", default=None)
 _FUNCTION_INVOCATION_LIMIT_FALLBACK_TEXT: Final[str] = (
     "Function invocation limit reached before a final answer could be produced."
 )
 _USER_VISIBLE_CONTENT_TYPES: Final[set[str]] = {"data", "uri", "error", "hosted_file", "hosted_vector_store"}
+
+
+@contextmanager
+def _suspend_security_argument_materialization() -> Generator[None]:
+    """Prevent nested tool calls from inheriting one invocation's materialization capability."""
+    token = _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.set(None)
+    try:
+        yield
+    finally:
+        _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.reset(token)
 
 
 class _FunctionArgumentValidationError(TypeError):
@@ -309,9 +333,65 @@ class _FunctionResultCarrier:
 
     additional_properties: dict[str, Any]
     item_additional_properties: dict[str, Any]
+    private_metadata: dict[str, Any] = field(default_factory=dict[str, Any])
+    result_adapter: _FunctionResultAdapter | None = None
+    error_result_finalizer: Callable[[], None] | None = None
     exclusive_outer_keys: frozenset[str] = frozenset()
     exclusive_item_keys: frozenset[str] = frozenset()
     result_already_parsed: bool = False
+
+
+class _FunctionResultAdapter(typing.Protocol):
+    """Private operation-scoped result hook for integration-owned metadata."""
+
+    def postprocess(
+        self,
+        contents: list[Content],
+        context: FunctionInvocationContext,
+        function: FunctionTool,
+    ) -> list[Content]:
+        raise NotImplementedError
+
+    def handle_error(
+        self,
+        context: FunctionInvocationContext,
+        function: FunctionTool,
+    ) -> None:
+        pass
+
+
+class _FunctionResultPostprocessor(typing.Protocol):
+    """Private final-result hook that cannot be replaced by a user parser."""
+
+    def before_invoke(
+        self,
+        context: FunctionInvocationContext | None,
+        function: FunctionTool,
+    ) -> None:
+        pass
+
+    def postprocess(
+        self,
+        contents: list[Content],
+        context: FunctionInvocationContext | None,
+        function: FunctionTool,
+    ) -> list[Content]:
+        raise NotImplementedError
+
+    def postprocess_raw(
+        self,
+        result: Any,
+        context: FunctionInvocationContext | None,
+        function: FunctionTool,
+    ) -> Any:
+        pass
+
+    def handle_error(
+        self,
+        context: FunctionInvocationContext | None,
+        function: FunctionTool,
+    ) -> None:
+        pass
 
 
 class _FunctionResultPayloadBudget:
@@ -358,6 +438,11 @@ class _SkipParsingSentinel:
     return value is returned unchanged from :meth:`FunctionTool.invoke`. Callers may also
     request the raw value on a per-call basis by passing ``skip_parsing=True`` to
     :meth:`FunctionTool.invoke`.
+
+    Raw invocation bypasses operation-scoped adapters that depend on normalized
+    ``Content`` items. Scalar values therefore do not gain per-item security labels.
+    A tool's private final-result hook may still process raw values it explicitly
+    supports, such as an existing ``list[Content]``.
 
     Use the module-level ``SKIP_PARSING`` singleton — do not instantiate this class.
     """
@@ -416,9 +501,7 @@ def _parse_inputs(  # pyright: ignore[reportUnusedFunction]
     if inputs is None:
         return []
 
-    from ._types import (
-        Content,
-    )
+    from ._types import Content
 
     parsed_inputs: list[Content] = []
     if not isinstance(inputs, list):
@@ -500,6 +583,8 @@ _ToolParameterFormat: TypeAlias = Literal["compact", "json"]
 _ToolDescriptionFormat: TypeAlias = _ToolParameterFormat | Mapping[str, _ToolParameterFormat]
 _NormalizedToolDescriptionFormat: TypeAlias = _ToolParameterFormat | dict[str, _ToolParameterFormat]
 _TOOL_DESCRIPTION_FORMAT_ERROR = "tool_description_format must be 'compact', 'json', or a tool-name mapping."
+# model_dump's fallback (str for values JSON mode doesn't know) only exists on newer Pydantic 2 versions.
+_MODEL_DUMP_HAS_FALLBACK = "fallback" in inspect.signature(BaseModel.model_dump).parameters
 
 
 def _normalize_tool_description_format(  # pyright: ignore[reportUnusedFunction]
@@ -523,6 +608,28 @@ def _normalize_tool_description_format(  # pyright: ignore[reportUnusedFunction]
             raise ValueError(f"tool_description_format[{name!r}] must be 'compact' or 'json'; got {choice!r}.")
         normalized[name] = choice
     return normalized
+
+
+def _canonicalize_schema(schema: Any) -> Any:
+    """Recursively sort schema dictionary keys deterministically to preserve prompt cache stability.
+
+    Sorts all object-level keyword keys alphabetically, and recursively canonicalizes nested
+    schemas in mappings (properties, patternProperties, $defs, definitions, dependentSchemas)
+    and sequences (items, allOf, anyOf, oneOf). Non-dict/list values are returned unmodified.
+    """
+    if isinstance(schema, dict):
+        schema_dict = cast(dict[str, Any], schema)
+        result: dict[str, Any] = {}
+        for key, val in sorted(schema_dict.items(), key=lambda pair: pair[0]):
+            if isinstance(val, (dict, list)):
+                result[key] = _canonicalize_schema(val)
+            else:
+                result[key] = val
+        return result
+    if isinstance(schema, list):
+        schema_list = cast(list[Any], schema)
+        return [_canonicalize_schema(item) for item in schema_list]
+    return schema
 
 
 def _format_tool_parameters(  # pyright: ignore[reportUnusedFunction]
@@ -643,7 +750,10 @@ class FunctionTool(SerializationMixin):
         "_input_schema",
         "_schema_supplied",
         "_invoke_sync_on_event_loop",
+        "_result_postprocessor",
     }
+    # A tool that ``BaseAgent.as_tool()`` made keeps pointing at its agent when copied, as its function does.
+    _SHALLOW_COPY_FIELDS: ClassVar[set[str]] = {"raw_representation", "_wrapped_agent"}
 
     def __init__(
         self,
@@ -765,6 +875,7 @@ class FunctionTool(SerializationMixin):
         self._invocation_duration_histogram = _default_histogram()
         self.type: Literal["function_tool"] = "function_tool"
         self.result_parser = result_parser
+        self._result_postprocessor: _FunctionResultPostprocessor | None = None
 
     def _discover_injected_parameters(self) -> None:
         """Inspect the wrapped function for runtime injection parameters."""
@@ -1113,14 +1224,19 @@ class FunctionTool(SerializationMixin):
         ``skip_parsing=True`` per call. Either way the wrapped function's raw value
         is returned. This is intended for callers (e.g. sandboxed runtimes) that
         consume the value from Python directly and would otherwise undo the
-        ``Content`` wrapping.
+        ``Content`` wrapping. Operation-scoped adapters that run after ``Content``
+        normalization are bypassed, so scalar raw values do not gain per-item
+        security labels. Private final-result hooks may still process compatible
+        raw values such as an existing ``list[Content]``.
 
         Keyword Args:
             arguments: A mapping or model instance containing the arguments for the function.
             context: Explicit function invocation context carrying runtime kwargs.
             tool_call_id: Optional tool call identifier used for telemetry and tracing.
             skip_parsing: When ``True``, bypass parsing and return the wrapped function's
-                raw value instead of a ``list[Content]``. Defaults to ``False``.
+                raw value instead of a ``list[Content]``. This also bypasses
+                operation-scoped adapters that require normalized content. Defaults
+                to ``False``.
             kwargs: Direct function argument values. When provided, every keyword
                 must match a declared tool parameter. Runtime data must be passed
                 via ``context``.
@@ -1147,7 +1263,6 @@ class FunctionTool(SerializationMixin):
         direct_argument_kwargs = (
             {key: value for key, value in kwargs.items() if key in parameter_names} if arguments is None else {}
         )
-        runtime_kwargs = dict(context.kwargs) if context is not None else {}
         unexpected_kwargs = {key: value for key, value in kwargs.items() if key not in direct_argument_kwargs}
         if unexpected_kwargs:
             unexpected_names = ", ".join(sorted(unexpected_kwargs))
@@ -1160,6 +1275,23 @@ class FunctionTool(SerializationMixin):
         if arguments is None and context is not None:
             arguments = context.arguments
 
+        security_materialization = _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.get()
+        if security_materialization is not None:
+            active_context, materialize, origin_task = security_materialization
+            if (
+                asyncio.current_task() is origin_task
+                and active_context.function is self
+                and (context is None or context is active_context)
+            ):
+                direct_arguments = self._arguments_as_mapping(arguments)
+                if direct_arguments is not None:
+                    active_context.arguments = direct_arguments
+                active_context.metadata[_AUTO_ARGUMENT_PREPARATION_CONTEXT_KEY] = True
+                materialize(active_context)
+                arguments = active_context.arguments
+                context = active_context
+
+        runtime_kwargs = dict(context.kwargs) if context is not None else {}
         current_arguments = self._arguments_as_mapping(arguments)
         approval_visible_arguments = self._approval_visible_arguments(arguments, context)
         self._ensure_security_arguments_unchanged(context, current_arguments)
@@ -1188,11 +1320,26 @@ class FunctionTool(SerializationMixin):
         if self._context_parameter_name is not None and effective_context is not None:
             call_kwargs[self._context_parameter_name] = effective_context
 
+        if effective_context is not None:
+            carrier = effective_context.metadata.get(_FUNCTION_RESULT_CARRIER_CONTEXT_KEY)
+            if isinstance(carrier, _FunctionResultCarrier):
+                carrier.result_adapter = None
+        if self._result_postprocessor is not None:
+            self._result_postprocessor.before_invoke(effective_context, self)
+
         if not OBSERVABILITY_SETTINGS.ENABLED:
             logger.info(f"Function name: {self.name}")
             logger.debug(f"Function arguments: {observable_kwargs}")
-            result = await self._invoke_function(call_kwargs)
+            try:
+                with _suspend_security_argument_materialization():
+                    result = await self._invoke_function(call_kwargs)
+            except Exception:
+                if self._result_postprocessor is not None:
+                    self._result_postprocessor.handle_error(effective_context, self)
+                raise
             if skip_parsing:
+                if self._result_postprocessor is not None:
+                    result = self._result_postprocessor.postprocess_raw(result, effective_context, self)
                 logger.info(f"Function {self.name} succeeded.")
                 logger.debug(f"Function result: {type(result).__name__}")
                 return result
@@ -1209,6 +1356,16 @@ class FunctionTool(SerializationMixin):
                 try:
                     parsed = configured_parser(result)
                 except Exception as exception:
+                    if (
+                        isinstance(carrier, _FunctionResultCarrier)
+                        and carrier.result_adapter is not None
+                        and effective_context is not None
+                    ):
+                        result_adapter = carrier.result_adapter
+                        carrier.result_adapter = None
+                        result_adapter.handle_error(effective_context, self)
+                    if self._result_postprocessor is not None:
+                        self._result_postprocessor.handle_error(effective_context, self)
                     self.invocation_exception_count += 1
                     if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
                         logger.error(f"Function {self.name}: result parser failed. Error: {exception}")
@@ -1223,6 +1380,16 @@ class FunctionTool(SerializationMixin):
                     parsed = [Content.from_text(str(result))]
             if isinstance(parsed, str):
                 parsed = [Content.from_text(parsed)]
+            if self._result_postprocessor is not None:
+                parsed = self._result_postprocessor.postprocess(parsed, effective_context, self)
+            if (
+                isinstance(carrier, _FunctionResultCarrier)
+                and carrier.result_adapter is not None
+                and effective_context is not None
+            ):
+                result_adapter = carrier.result_adapter
+                carrier.result_adapter = None
+                parsed = result_adapter.postprocess(parsed, effective_context, self)
             logger.info(f"Function {self.name} succeeded.")
             if parsed:
                 types = [item.type for item in parsed]
@@ -1270,10 +1437,13 @@ class FunctionTool(SerializationMixin):
             start_time_stamp = perf_counter()
             end_time_stamp: float | None = None
             try:
-                result = await self._invoke_function(call_kwargs)
+                with _suspend_security_argument_materialization():
+                    result = await self._invoke_function(call_kwargs)
                 end_time_stamp = perf_counter()
             except Exception as exception:
                 end_time_stamp = perf_counter()
+                if self._result_postprocessor is not None:
+                    self._result_postprocessor.handle_error(effective_context, self)
                 metric_attributes[OtelAttr.ERROR_TYPE] = type(exception).__name__
                 capture_exception(span=span, exception=exception, timestamp=time_ns())
                 if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
@@ -1283,6 +1453,8 @@ class FunctionTool(SerializationMixin):
                 raise
             else:
                 if skip_parsing:
+                    if self._result_postprocessor is not None:
+                        result = self._result_postprocessor.postprocess_raw(result, effective_context, self)
                     logger.info(f"Function {self.name} succeeded.")
                     if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
                         result_str = str(result)
@@ -1303,6 +1475,16 @@ class FunctionTool(SerializationMixin):
                     try:
                         parsed = configured_parser(result)
                     except Exception as exception:
+                        if (
+                            isinstance(carrier, _FunctionResultCarrier)
+                            and carrier.result_adapter is not None
+                            and effective_context is not None
+                        ):
+                            result_adapter = carrier.result_adapter
+                            carrier.result_adapter = None
+                            result_adapter.handle_error(effective_context, self)
+                        if self._result_postprocessor is not None:
+                            self._result_postprocessor.handle_error(effective_context, self)
                         self.invocation_exception_count += 1
                         metric_attributes[OtelAttr.ERROR_TYPE] = type(exception).__name__
                         if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
@@ -1321,6 +1503,16 @@ class FunctionTool(SerializationMixin):
                         parsed = [Content.from_text(str(result))]
                 if isinstance(parsed, str):
                     parsed = [Content.from_text(parsed)]
+                if self._result_postprocessor is not None:
+                    parsed = self._result_postprocessor.postprocess(parsed, effective_context, self)
+                if (
+                    isinstance(carrier, _FunctionResultCarrier)
+                    and carrier.result_adapter is not None
+                    and effective_context is not None
+                ):
+                    result_adapter = carrier.result_adapter
+                    carrier.result_adapter = None
+                    parsed = result_adapter.postprocess(parsed, effective_context, self)
                 logger.info(f"Function {self.name} succeeded.")
                 if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED:
                     result_str = "\n".join(c.text or "" for c in parsed if c.type == "text") or str(parsed)
@@ -1351,11 +1543,14 @@ class FunctionTool(SerializationMixin):
         """Create the JSON schema of the parameters.
 
         Returns:
-            A dictionary containing the JSON schema for the function's parameters.
+            A dictionary containing the JSON schema for the function's parameters,
+            with deterministic recursive sorting to preserve prompt cache stability.
             The result is cached after the first call for performance.
         """
         if self._cached_parameters is None:
-            self._cached_parameters = self._input_schema
+            raw_schema = self._input_schema
+            canonical = _canonicalize_schema(raw_schema) if isinstance(raw_schema, dict) else raw_schema
+            self._cached_parameters = canonical if isinstance(canonical, dict) else {}
         return self._cached_parameters
 
     @staticmethod
@@ -1363,8 +1558,8 @@ class FunctionTool(SerializationMixin):
         """Recursively convert a value to a JSON-dumpable form."""
         from ._types import Content
 
-        if isinstance(value, list):
-            list_value = cast(list[object], value)
+        if isinstance(value, (list, tuple)):
+            list_value = cast(list[object] | tuple[object, ...], value)
             return [FunctionTool._make_dumpable(item) for item in list_value]
         if isinstance(value, dict):
             dict_value = cast(dict[object, object], value)
@@ -1372,12 +1567,34 @@ class FunctionTool(SerializationMixin):
         if isinstance(value, Content):
             return value.to_dict(exclude={"raw_representation", "additional_properties"})
         if isinstance(value, BaseModel):
-            return value.model_dump()
+            return FunctionTool._dump_model(value)
         if hasattr(value, "to_dict"):
             return value.to_dict()
         if hasattr(value, "text") and isinstance(value.text, str):
             return value.text
         return value
+
+    @staticmethod
+    def _dump_model(model: BaseModel) -> Any:
+        """Dump a Pydantic model in JSON mode.
+
+        JSON mode applies enum, datetime and UUID encoding and JSON-only serializers, and values it
+        doesn't know become their str() form. Pydantic versions without ``model_dump(..., fallback=...)``
+        get the same output from ``to_jsonable_python(..., serialize_unknown=True)``. If Pydantic still
+        can't dump the model (bytes that aren't valid UTF-8, a reference cycle), a placeholder is returned,
+        so no part of the model is sent without its serializers and exclusions.
+        """
+        try:
+            if _MODEL_DUMP_HAS_FALLBACK:
+                return model.model_dump(mode="json", fallback=str)
+            return to_jsonable_python(model, by_alias=False, serialize_unknown=True)
+        except Exception as exception:
+            logger.warning(
+                "Replacing %s in the tool result with a placeholder: it can't be serialized as JSON (%s).",
+                type(model).__name__,
+                type(exception).__name__,
+            )
+            return f"[{type(model).__name__} could not be serialized as JSON]"
 
     @staticmethod
     def parse_result(result: Any) -> list[Content]:
@@ -1406,7 +1623,7 @@ class FunctionTool(SerializationMixin):
             return [Content.from_text(result)]
         if isinstance(result, Content):
             return [result]
-        if isinstance(result, list) and any(isinstance(item, Content) for item in result):  # type: ignore[reportUnknownVariableType]
+        if isinstance(result, (list, tuple)) and any(isinstance(item, Content) for item in result):  # type: ignore[reportUnknownVariableType]
             parsed_items: list[Content] = []
             for item in result:  # type: ignore[reportUnknownVariableType]
                 if isinstance(item, Content):
@@ -1601,7 +1818,11 @@ def _matches_json_schema_type(value: Any, schema_type: str) -> bool:
         case "string":
             return isinstance(value, str)
         case "integer":
-            return isinstance(value, int) and not isinstance(value, bool)
+            # JSON Schema "integer" is a number without a fraction, so 3.0
+            # is valid (#9843). bool is not an integer here.
+            return (isinstance(value, int) and not isinstance(value, bool)) or (
+                isinstance(value, float) and value.is_integer()
+            )
         case "number":
             return (isinstance(value, int | float)) and not isinstance(value, bool)
         case "boolean":
@@ -1614,6 +1835,21 @@ def _matches_json_schema_type(value: Any, schema_type: str) -> bool:
             return value is None
         case _:
             return True
+
+
+def _normalize_json_schema_value(value: Any, allowed_types: list[str]) -> Any:
+    """Coerce a value to the type the schema asked for, where JSON is looser.
+
+    JSON has a single number type, so a model sends ``3.0`` for a parameter the
+    schema declares as ``integer``. Accepting it is only half the fix: a tool that
+    runs ``range(count)`` or indexes with it still raises on a float. Whole-number
+    floats become ``int`` when ``integer`` is the only numeric type allowed. When
+    ``number`` is allowed too the value's own type is the answer, so nothing is
+    narrowed to fit a declaration that also permits fractions.
+    """
+    if isinstance(value, float) and value.is_integer() and "integer" in allowed_types and "number" not in allowed_types:
+        return int(value)
+    return value
 
 
 def _validate_arguments_against_schema(
@@ -1636,7 +1872,7 @@ def _validate_arguments_against_schema(
         if unexpected_fields:
             raise TypeError(f"Unexpected argument(s) for '{tool_name}': {', '.join(unexpected_fields)}")
 
-    for field_name, field_value in parsed_arguments.items():
+    for field_name, field_value in list(parsed_arguments.items()):
         if not isinstance(properties.get(field_name), dict):
             continue
 
@@ -1651,6 +1887,7 @@ def _validate_arguments_against_schema(
                     f"Invalid type for '{field_name}' in '{tool_name}': "
                     f"expected {schema_type}, got {type(field_value).__name__}"
                 )
+            parsed_arguments[field_name] = _normalize_json_schema_value(field_value, [schema_type])
             continue
 
         if isinstance(schema_type, list):
@@ -1660,6 +1897,7 @@ def _validate_arguments_against_schema(
                     f"Invalid type for '{field_name}' in '{tool_name}': expected one of "
                     f"{allowed_types}, got {type(field_value).__name__}"
                 )
+            parsed_arguments[field_name] = _normalize_json_schema_value(field_value, allowed_types)
 
     return parsed_arguments
 
@@ -1766,10 +2004,19 @@ def tool(
             than providing a custom ``result_parser``.
 
     Note:
-        When approval_mode is set to "always_require", the function will not be executed
-        until explicit approval is given, this only applies to the auto-invocation flow.
-        It is also important to note that if the model returns multiple function calls, some that require approval
-        and others that do not, it will ask approval for all of them.
+        The auto-invocation flow evaluates ``approval_mode`` when it classifies the function-call batch.
+        A call classified as requiring approval waits for an approved response before execution.
+        Direct calls to :meth:`FunctionTool.invoke` do not enforce ``approval_mode``.
+
+        With an authoritative ``AgentSession``, a mixed approval batch defers local execution until its
+        required responses arrive. Known local calls that need no approval at the initial batch
+        classification are stored as implicitly allowed without a prompt. Changing a tool's
+        ``approval_mode`` before resume does not revoke that recorded allowance. The allowance covers
+        only the recorded call in that batch; newly classified calls use the current tool policy.
+
+        Resume uses the recorded name and arguments with the current tool registry. Function and security
+        middleware checks still apply. Local calls deferred only for Host input, without an approval batch,
+        are reclassified against current tool policy on resume.
 
     Example:
 
@@ -2154,21 +2401,26 @@ def _finalize_function_result(
         exception=exception,
         additional_properties=additional_properties,
     )
-    if carrier is None or function_result.items is None:
-        return function_result
+    if carrier is not None and function_result.items is not None:
+        updated_items = list(function_result.items)
+        for index, item in enumerate(updated_items):
+            updated_item = copy.copy(item)
+            updated_item.additional_properties = dict(updated_item.additional_properties)
+            for key in carrier.exclusive_outer_keys | carrier.exclusive_item_keys:
+                updated_item.additional_properties.pop(key, None)
+            is_hidden_variable_reference = (
+                updated_item.type == "text" and updated_item.additional_properties.get("_variable_reference") is True
+            )
+            if not is_hidden_variable_reference:
+                updated_item.additional_properties = merge_additional_properties(
+                    updated_item.additional_properties,
+                    carrier.item_additional_properties,
+                )
+            updated_items[index] = updated_item
+        function_result.items = updated_items
 
-    updated_items = list(function_result.items)
-    for index, item in enumerate(updated_items):
-        updated_item = copy.copy(item)
-        updated_item.additional_properties = dict(updated_item.additional_properties)
-        for key in carrier.exclusive_outer_keys | carrier.exclusive_item_keys:
-            updated_item.additional_properties.pop(key, None)
-        updated_item.additional_properties = merge_additional_properties(
-            updated_item.additional_properties,
-            carrier.item_additional_properties,
-        )
-        updated_items[index] = updated_item
-    function_result.items = updated_items
+    if exception is not None and carrier is not None and carrier.error_result_finalizer is not None:
+        carrier.error_result_finalizer()
     return function_result
 
 
@@ -2176,6 +2428,7 @@ async def _auto_invoke_function(
     function_call_content: Content,
     custom_args: dict[str, Any] | None = None,
     *,
+    classified_without_approval: bool = False,
     config: FunctionInvocationConfiguration,
     tool_map: dict[str, FunctionTool],
     invocation_session: AgentSession | None = None,
@@ -2188,6 +2441,7 @@ async def _auto_invoke_function(
     Args:
         function_call_content: The function call content from the model.
         custom_args: Additional custom arguments to merge with parsed arguments.
+        classified_without_approval: Whether this invocation was classified in the no-approval path.
 
     Keyword Args:
         config: The function invocation configuration.
@@ -2261,6 +2515,7 @@ async def _auto_invoke_function(
             "conversation_id",
             _PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY,
             _PARENT_SERVICE_SESSION_STATE_KEYS_CONTEXT_KEY,
+            _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT_KEY,
         }
     }
     raw_parent_approval_source_ids = (custom_args or {}).get(_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY)
@@ -2279,6 +2534,10 @@ async def _auto_invoke_function(
     if invocation_session is not None:
         runtime_kwargs["session"] = invocation_session
     args = dict(parsed_args)
+    effective_classified_without_approval = classified_without_approval and (
+        approval_response is None
+        or bool((approval_response.additional_properties or {}).get("_approval_exemption_only"))
+    )
 
     from ._middleware import FunctionInvocationContext, MiddlewareFailure
 
@@ -2296,13 +2555,26 @@ async def _auto_invoke_function(
                     tools=live_tools,
                 )
                 direct_context.metadata[_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY] = parent_approval_source_ids
+                direct_context.metadata[_CLASSIFIED_WITHOUT_APPROVAL_CONTEXT_KEY] = (
+                    effective_classified_without_approval
+                )
+                if approval_response is not None:
+                    direct_context.metadata["approval_response"] = approval_response
                 if host_payload_budget is not None:
                     direct_context.metadata[_FUNCTION_RESULT_PAYLOAD_BUDGET_CONTEXT_KEY] = host_payload_budget
-            function_result = await tool.invoke(
-                arguments=args,
-                context=direct_context,
-                tool_call_id=function_call_content.call_id,
+            classified_token = _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.set(effective_classified_without_approval)
+            classified_name_token = _CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT.set(
+                function_call_content.name if effective_classified_without_approval else None
             )
+            try:
+                function_result = await tool.invoke(
+                    arguments=args,
+                    context=direct_context,
+                    tool_call_id=function_call_content.call_id,
+                )
+            finally:
+                _CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT.reset(classified_name_token)
+                _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.reset(classified_token)
             return _finalize_function_result(
                 call_id=function_call_content.call_id,  # type: ignore[arg-type]
                 id=function_call_content.id,
@@ -2337,6 +2609,7 @@ async def _auto_invoke_function(
         tools=live_tools,
     )
     middleware_context.metadata[_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY] = parent_approval_source_ids
+    middleware_context.metadata[_CLASSIFIED_WITHOUT_APPROVAL_CONTEXT_KEY] = effective_classified_without_approval
     if host_payload_budget is not None:
         middleware_context.metadata[_FUNCTION_RESULT_PAYLOAD_BUDGET_CONTEXT_KEY] = host_payload_budget
     middleware_context.metadata[_AUTO_ARGUMENT_PREPARATION_CONTEXT_KEY] = True
@@ -2369,11 +2642,19 @@ async def _auto_invoke_function(
     async def final_function_handler(context_obj: Any) -> Any:
         nonlocal final_handler_started
         final_handler_started = True
-        return await tool.invoke(
-            arguments=context_obj.arguments,
-            context=context_obj,
-            tool_call_id=call_id,
+        classified_token = _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.set(effective_classified_without_approval)
+        classified_name_token = _CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT.set(
+            function_call_content.name if effective_classified_without_approval else None
         )
+        try:
+            return await tool.invoke(
+                arguments=context_obj.arguments,
+                context=context_obj,
+                tool_call_id=call_id,
+            )
+        finally:
+            _CLASSIFIED_WITHOUT_APPROVAL_FUNCTION_NAME_CONTEXT.reset(classified_name_token)
+            _CLASSIFIED_WITHOUT_APPROVAL_CONTEXT.reset(classified_token)
 
     def ensure_short_circuit_arguments_are_authorized() -> None:
         current_arguments = tool._arguments_as_mapping(  # pyright: ignore[reportPrivateUsage]
@@ -2498,6 +2779,7 @@ async def _execute_single_function_call(
     middleware_pipeline: FunctionMiddlewarePipeline | None,
     live_tools: list[ToolTypes] | None,
     host_payload_budget: _FunctionResultPayloadBudget | None,
+    classified_without_approval: bool,
 ) -> tuple[list[Content], bool]:
     from ._middleware import MiddlewareTermination
     from ._sessions import _suspend_run_persistence_gate  # pyright: ignore[reportPrivateUsage]
@@ -2520,6 +2802,7 @@ async def _execute_single_function_call(
             result = await _auto_invoke_function(
                 function_call_content=function_call,
                 custom_args=custom_args,
+                classified_without_approval=classified_without_approval,
                 tool_map=tool_map,
                 invocation_session=invocation_session,
                 middleware_pipeline=middleware_pipeline,
@@ -2542,9 +2825,39 @@ async def _execute_single_function_call(
     except UserInputRequiredException as exc:
         source_function_call = _underlying_function_call(function_call)
         call_id = source_function_call.call_id
-        propagated_contents = [item for item in exc.contents if isinstance(item, Content)] if exc.contents else []
+        propagated_contents = (
+            [copy.copy(item) for item in exc.contents if isinstance(item, Content)] if exc.contents else []
+        )
+        if any(item.type == "oauth_consent_request" for item in propagated_contents):
+            terminal_results = [item for item in propagated_contents if item.type == "function_result"]
+            if len(terminal_results) > 1:
+                # A malformed interruption is a tool failure: it must not abort the batch or pause the run.
+                return [
+                    _function_execution_error_result(
+                        source_function_call,
+                        source_function_call.name or "",
+                        ValueError("An OAuth consent interruption must contain at most one terminal function result."),
+                        config,
+                    )
+                ], False
+            if not terminal_results:
+                propagated_contents.insert(
+                    0,
+                    Content.from_function_result(
+                        call_id=call_id,  # type: ignore[arg-type]
+                        id=source_function_call.id,
+                        result=(
+                            "Error: OAuth consent is required. This tool invocation did not complete. "
+                            "The user must authorize access before this tool can be invoked in a later request."
+                        ),
+                        exception="OAuthConsentRequired",
+                        additional_properties=source_function_call.additional_properties,
+                    ),
+                )
         for item in propagated_contents:
             item.call_id = call_id
+            if item.type == "function_result":
+                item.id = source_function_call.id
             if not item.id:
                 item.id = source_function_call.id or call_id
         if propagated_contents:
@@ -2648,6 +2961,14 @@ async def _try_execute_function_call_groups(
     # Each locally executable call gets its own task so context changes made by
     # one tool cannot leak into another.
     def create_execution_task(function_call: Content) -> asyncio.Task[tuple[list[Content], bool]]:
+        call_requires_approval = (
+            function_call.type == "function_approval_response"
+            and not bool((function_call.additional_properties or {}).get("_approval_exemption_only"))
+        ) or (
+            _is_actionable_function_call(function_call)
+            and function_call.name is not None
+            and function_call.name in approval_tool_names
+        )
         return contextvars.copy_context().run(
             asyncio.create_task,
             _execute_single_function_call(
@@ -2659,6 +2980,7 @@ async def _try_execute_function_call_groups(
                 middleware_pipeline=middleware_pipeline,
                 live_tools=live_tools,
                 host_payload_budget=host_payload_budget,
+                classified_without_approval=not call_requires_approval,
             ),
         )
 
@@ -2929,6 +3251,18 @@ def _response_has_hosted_tool_approval(response: ChatResponse[Any]) -> bool:
     )
 
 
+def _response_has_pending_host_call(response: ChatResponse[Any]) -> bool:
+    """Return whether a Host-owned or computer call in the response still waits for its result.
+
+    These pauses stay in the model's own output and never become execution results.
+    """
+    return any(
+        content.type in ("function_call", "computer_tool_call") and content.user_input_request
+        for message in response.messages
+        for content in message.contents
+    )
+
+
 def _drop_unexecutable_tool_contents_from_response(response: ChatResponse[Any]) -> None:
     for message in response.messages:
         if any(_is_unexecutable_local_tool_content(content) for content in message.contents):
@@ -3036,9 +3370,28 @@ def _content_from_state(value: Any) -> Content | None:
     return None
 
 
+def _read_tool_approval_state(invocation_session: AgentSession | None) -> Mapping[str, Any] | None:
+    """Read approval state without converting or creating session state."""
+    if not _has_authoritative_approval_session(invocation_session):
+        return None
+    raw_state = cast("AgentSession", invocation_session).state.get(_TOOL_APPROVAL_STATE_KEY)
+    if isinstance(raw_state, dict):
+        return cast(dict[str, Any], raw_state)
+    from ._harness._tool_approval import ToolApprovalState
+
+    if isinstance(raw_state, ToolApprovalState):
+        return raw_state.to_dict(exclude={"type"})
+    if raw_state is not None:
+        raise TypeError(
+            f"Session state for {_TOOL_APPROVAL_STATE_KEY!r} must be a dict or ToolApprovalState, "
+            f"got {type(raw_state).__name__}."
+        )
+    return None
+
+
 def _load_pending_approval_requests(invocation_session: AgentSession | None) -> dict[str, Content]:
     """Load immutable approval-request snapshots keyed by request ID."""
-    state = _get_tool_approval_state(invocation_session, create=False)
+    state = _read_tool_approval_state(invocation_session)
     if state is None:
         return {}
     raw_requests = state.get(_PENDING_APPROVAL_REQUESTS_KEY, [])
@@ -3052,6 +3405,126 @@ def _load_pending_approval_requests(invocation_session: AgentSession | None) -> 
                 raise ValueError(f"Duplicate pending approval request id {request.id!r}.")
             pending[request.id] = request
     return pending
+
+
+def _load_pending_approval_ids(invocation_session: AgentSession | None) -> set[str]:  # pyright: ignore[reportUnusedFunction]
+    """Return unanswered approval IDs, including those in a mixed pause batch."""
+    pending = set(_load_pending_approval_requests(invocation_session))
+    answered: set[str] = set()
+    state = _read_tool_approval_state(invocation_session)
+    if state is None:
+        return pending
+
+    raw_groups = state.get(_ALREADY_APPROVED_APPROVAL_REQUEST_GROUPS_KEY)
+    if isinstance(raw_groups, list):
+        for raw_group in cast(list[Any], raw_groups):
+            if not isinstance(raw_group, Mapping):
+                continue
+            raw_responses = cast(Mapping[str, Any], raw_group).get(_APPROVAL_RESPONSES_KEY)
+            if not isinstance(raw_responses, list):
+                continue
+            for raw_response in cast(list[Any], raw_responses):
+                response = _content_from_state(raw_response)
+                if response is not None:
+                    request_id = response.additional_properties.get(_APPROVAL_REQUEST_ID_KEY)
+                    if isinstance(request_id, str):
+                        answered.add(request_id)
+
+    raw_batch = state.get(_PENDING_MIXED_PAUSE_BATCH_KEY)
+    if isinstance(raw_batch, Mapping):
+        raw_items = cast(Mapping[str, Any], raw_batch).get("items")
+        if isinstance(raw_items, list):
+            for raw_item in cast(list[Any], raw_items):
+                if not isinstance(raw_item, Mapping):
+                    continue
+                item = cast(Mapping[str, Any], raw_item)
+                if item.get("kind") != "approval":
+                    continue
+                request = _content_from_state(item.get("request"))
+                if request is None or request.id is None:
+                    continue
+                if item.get("response") is None:
+                    pending.add(request.id)
+                else:
+                    answered.add(request.id)
+    return pending - answered
+
+
+def _load_mixed_pause_host_calls(  # pyright: ignore[reportUnusedFunction]
+    invocation_session: AgentSession | None,
+) -> dict[tuple[str, str], bool]:
+    """Return each active mixed-batch host call and whether it is still unanswered."""
+    state = _read_tool_approval_state(invocation_session)
+    if state is None:
+        return {}
+    raw_batch = state.get(_PENDING_MIXED_PAUSE_BATCH_KEY)
+    if not isinstance(raw_batch, Mapping):
+        return {}
+    raw_items = cast(Mapping[str, Any], raw_batch).get("items")
+    if not isinstance(raw_items, list):
+        return {}
+    calls: dict[tuple[str, str], bool] = {}
+    for raw_item in cast(list[Any], raw_items):
+        if not isinstance(raw_item, Mapping):
+            continue
+        item = cast(Mapping[str, Any], raw_item)
+        if item.get("kind") != "host":
+            continue
+        request = _content_from_state(item.get("request"))
+        if request is None or request.type not in ("function_call", "computer_tool_call") or request.call_id is None:
+            continue
+        key = (request.type, request.call_id)
+        calls[key] = calls.get(key, False) or item.get("response") is None
+    return calls
+
+
+def _load_queued_approval_ids(invocation_session: AgentSession | None) -> set[str]:  # pyright: ignore[reportUnusedFunction]
+    """Return approval IDs queued by ToolApprovalMiddleware without changing session state."""
+    if not _has_authoritative_approval_session(invocation_session):
+        return set()
+    from ._harness._tool_approval import ToolApprovalState
+
+    queued: set[str] = set()
+    for raw_state in cast("AgentSession", invocation_session).state.values():
+        if isinstance(raw_state, ToolApprovalState):
+            raw_requests: Any = raw_state.queued_approval_requests
+        elif isinstance(raw_state, Mapping):
+            raw_requests = cast(Mapping[str, Any], raw_state).get("queued_approval_requests", [])
+        else:
+            continue
+        if not isinstance(raw_requests, list):
+            continue
+        for raw_request in cast(list[Any], raw_requests):
+            request = _content_from_state(raw_request)
+            if request is not None and request.type == "function_approval_request" and request.id is not None:
+                queued.add(request.id)
+    return queued
+
+
+def _load_collected_approval_response_ids(invocation_session: AgentSession | None) -> set[str]:  # pyright: ignore[reportUnusedFunction]
+    """Return approval IDs with decisions buffered by ToolApprovalMiddleware."""
+    if not _has_authoritative_approval_session(invocation_session):
+        return set()
+    from ._harness._tool_approval import ToolApprovalState
+
+    collected: set[str] = set()
+    for raw_state in cast("AgentSession", invocation_session).state.values():
+        if isinstance(raw_state, ToolApprovalState):
+            raw_responses: Any = raw_state.collected_approval_responses
+        elif isinstance(raw_state, Mapping):
+            raw_responses = cast(Mapping[str, Any], raw_state).get("collected_approval_responses", [])
+        else:
+            continue
+        if not isinstance(raw_responses, list):
+            continue
+        for raw_response in cast(list[Any], raw_responses):
+            response = _content_from_state(raw_response)
+            if response is None or response.type != "function_approval_response":
+                continue
+            request_id = response.additional_properties.get(_APPROVAL_REQUEST_ID_KEY)
+            if isinstance(request_id, str):
+                collected.add(request_id)
+    return collected
 
 
 def _save_pending_approval_requests(
@@ -3329,6 +3802,12 @@ def _store_already_approved_approval_requests(
     state[_ALREADY_APPROVED_APPROVAL_REQUEST_GROUPS_KEY] = pending_groups
 
 
+def _as_exemption_only_approval_response(request: Content) -> Content:
+    response = request.to_function_approval_response(approved=True)
+    response.additional_properties["_approval_exemption_only"] = True
+    return response
+
+
 def _stage_approval_batch_responses(
     invocation_session: AgentSession | None,
     approval_responses: Sequence[Content],
@@ -3423,7 +3902,7 @@ def _stage_approval_batch_responses(
                 request = _content_from_state(raw_request)
                 if request is None or request.type != "function_approval_request":
                     continue
-                responses.append(request.to_function_approval_response(approved=True))
+                responses.append(_as_exemption_only_approval_response(request))
         for request_id in group_ids:
             pending_requests.pop(request_id, None)
     if remaining_groups:
@@ -3440,8 +3919,9 @@ def _store_pending_mixed_pause_batch(
     *,
     deferred_function_calls: Sequence[Content] = (),
     function_call_order: Sequence[Mapping[str, str | None]] | None = None,
+    deferred_messages: Sequence[Message] = (),
 ) -> None:
-    """Persist the active ordered pause batch and any deferred local siblings."""
+    """Persist the active ordered pause batch, completed results, and deferred local siblings."""
     state = _get_tool_approval_state(invocation_session)
     if state is None:
         return
@@ -3450,21 +3930,34 @@ def _store_pending_mixed_pause_batch(
     kinds: set[str] = set()
     for group in pause_groups:
         for content in group:
+            if content.type == "function_result":
+                kinds.add("result")
+                items.append({"kind": "result", "response": content.to_dict()})
+                continue
             if content.type == "function_approval_request":
                 kind = "approval"
-            elif content.type == "function_call" and content.user_input_request:
+            elif content.user_input_request and content.type != "oauth_consent_request":
                 kind = "host"
             else:
                 continue
             kinds.add(kind)
             items.append({"kind": kind, "request": content.to_dict()})
 
-    if kinds == {"approval", "host"} or (kinds == {"host"} and deferred_function_calls):
+    if (
+        kinds == {"approval", "host"}
+        or (kinds == {"host"} and deferred_function_calls)
+        or ("result" in kinds and bool(kinds & {"approval", "host"}))
+    ):
         batch: dict[str, Any] = {"items": items}
         if deferred_function_calls:
             batch[_DEFERRED_FUNCTION_CALLS_KEY] = [function_call.to_dict() for function_call in deferred_function_calls]
         if function_call_order is not None:
             batch[_FUNCTION_CALL_ORDER_KEY] = [dict(item) for item in function_call_order]
+        if deferred_messages:
+            retained_messages = _copy_messages_for_function_invocation(deferred_messages)
+            for message in retained_messages:
+                message.contents = [content for content in message.contents if content.type != "oauth_consent_request"]
+            batch["messages"] = [message.to_dict() for message in retained_messages if message.contents]
         state[_PENDING_MIXED_PAUSE_BATCH_KEY] = batch
     else:
         state.pop(_PENDING_MIXED_PAUSE_BATCH_KEY, None)
@@ -3490,7 +3983,7 @@ def _match_mixed_pause_responses(
     host_items_by_occurrence: dict[str, int] = {}
     host_items_by_call: dict[str, list[int]] = {}
     for index, item in enumerate(items):
-        request = _content_from_state(item.get("request"))
+        request = _content_from_state(item.get("request", item.get("response")))
         if request is None:
             continue
         if item.get("kind") == "approval":
@@ -3504,7 +3997,7 @@ def _match_mixed_pause_responses(
                     approval_items[identity] = index
                 elif approval_items[identity] != index:
                     approval_items[identity] = None
-        elif item.get("kind") == "host" and request.call_id is not None:
+        elif item.get("kind") in {"host", "result"} and request.call_id is not None:
             host_items_by_call.setdefault(request.call_id, []).append(index)
             if request.id is not None:
                 host_items_by_occurrence[request.id] = index
@@ -3542,7 +4035,11 @@ def _match_mixed_pause_responses(
                 candidate = response
                 if response.id is not None:
                     item_index = host_items_by_occurrence.get(response.id)
-                    request = _content_from_state(items[item_index].get("request")) if item_index is not None else None
+                    request = (
+                        _content_from_state(items[item_index].get("request", items[item_index].get("response")))
+                        if item_index is not None
+                        else None
+                    )
                     if request is None or request.call_id != response.call_id:
                         item_index = None
                 else:
@@ -3611,7 +4108,7 @@ def _match_mixed_pause_responses(
         if response is None:
             return matched_content_ids, True, [], set()
         ordered_responses.append(response)
-        if item.get("kind") == "host":
+        if item.get("kind") in {"host", "result"}:
             host_result_ids.add(id(response))
     return matched_content_ids, False, ordered_responses, host_result_ids
 
@@ -3638,13 +4135,23 @@ def _stage_pending_mixed_pause_responses(
     if not items:
         state.pop(_PENDING_MIXED_PAUSE_BATCH_KEY, None)
         return False, False, set()
+    raw_messages = cast(Mapping[str, Any], raw_batch).get("messages")
+    if isinstance(raw_messages, list):
+        messages[:0] = _copy_messages_for_function_invocation([
+            raw_message if isinstance(raw_message, Message) else Message.from_dict(cast(dict[str, Any], raw_message))
+            for raw_message in cast(list[Any], raw_messages)
+        ])
 
     def bind_approval_response(response: Content) -> Content | None:
-        return _bind_approval_response_to_pending_request(
+        bound = _bind_approval_response_to_pending_request(
             response,
             invocation_session,
             consume=False,
         )
+        if bound is not None:
+            # Binding runs again after staging; retain replacement-request identity until then.
+            bound.id = bound.additional_properties[_APPROVAL_REQUEST_ID_KEY]
+        return bound
 
     def attributed_staged_replay_item_index(
         content: Content,
@@ -3669,7 +4176,7 @@ def _stage_pending_mixed_pause_responses(
                 candidate_state,
             ):
                 continue
-            request = _content_from_state(item.get("request"))
+            request = _content_from_state(item.get("request", item.get("response")))
             if request is None:
                 continue
             if item.get("kind") == "approval" and candidate.type == "function_approval_response":
@@ -3692,7 +4199,7 @@ def _stage_pending_mixed_pause_responses(
                 if request_ids.intersection(candidate_ids):
                     return item_index
             elif (
-                item.get("kind") == "host"
+                item.get("kind") in {"host", "result"}
                 and candidate.type == "function_result"
                 and candidate.call_id == request.call_id
                 and (candidate.id is None or candidate.id == request.id)
@@ -3703,9 +4210,8 @@ def _stage_pending_mixed_pause_responses(
     host_requests = [
         request
         for item in items
-        if item.get("kind") == "host"
-        and item.get("response") is None
-        and (request := _content_from_state(item.get("request"))) is not None
+        if (item.get("kind") == "host" and item.get("response") is None) or item.get("kind") == "result"
+        if (request := _content_from_state(item.get("request", item.get("response")))) is not None
         and request.call_id is not None
     ]
     approval_request_ids = {
@@ -3822,12 +4328,18 @@ def _stage_pending_mixed_pause_responses(
         messages[:] = filtered_messages
     updated_batch = dict(cast(Mapping[str, Any], raw_batch))
     updated_batch["items"] = items
+    if incomplete and any(item.get("kind") == "result" for item in items):
+        updated_batch["messages"] = [message.to_dict() for message in messages]
     state[_PENDING_MIXED_PAUSE_BATCH_KEY] = updated_batch
 
     if incomplete:
         return True, False, set()
 
-    messages.append(Message(role="user", contents=ordered_responses))
+    if any(item.get("kind") == "result" for item in items):
+        response_messages, _ = _messages_and_updates_for_terminal_contents(ordered_responses)
+        messages.extend(response_messages)
+    else:
+        messages.append(Message(role="user", contents=ordered_responses))
     return False, True, host_result_ids
 
 
@@ -4449,9 +4961,7 @@ def _replace_approval_contents_with_results(
     Returns:
         The terminal contents produced while resolving the approval responses, in response order.
     """
-    from ._types import (
-        Content,
-    )
+    from ._types import _APPROVAL_REJECTION_RESULT_KEY, Content  # pyright: ignore[reportPrivateUsage]
 
     result_groups_by_call_id: dict[str, deque[list[Content]]] = {}
     for result_group in approved_function_result_groups:
@@ -4578,7 +5088,10 @@ def _replace_approval_contents_with_results(
                             call_id=call_id,
                             id=occurrence.function_call.id if occurrence is not None else content.function_call.id,
                             result="Error: Tool call invocation was rejected by user.",
-                            additional_properties=content.function_call.additional_properties,
+                            additional_properties={
+                                **content.function_call.additional_properties,
+                                _APPROVAL_REJECTION_RESULT_KEY: True,
+                            },
                         )
                     ]
                 if not replacements:
@@ -4786,9 +5299,7 @@ def _clear_budget_state_from_session(
         if pending:
             return
         pending_pause_batch = tool_state.get(_PENDING_MIXED_PAUSE_BATCH_KEY)
-        if isinstance(pending_pause_batch, Mapping) and cast(Mapping[str, Any], pending_pause_batch).get(
-            _DEFERRED_FUNCTION_CALLS_KEY
-        ):
+        if isinstance(pending_pause_batch, Mapping):
             updated_batch = dict(cast(Mapping[str, Any], pending_pause_batch))
             updated_batch[_DEFERRED_BUDGET_STATE_KEY] = _portable_budget_snapshot(budget_state)
             tool_state[_PENDING_MIXED_PAUSE_BATCH_KEY] = updated_batch
@@ -4895,10 +5406,21 @@ def _reset_required_tool_choice(options: dict[str, Any]) -> None:
 
 
 def _prepare_messages_for_next_iteration(prepared_messages: list[Message], response: ChatResponse[Any]) -> None:
+    from ._types import Message
+
     if response.conversation_id is None:
         prepared_messages.extend(response.messages)
         return
-    prepared_messages[:] = response.messages[-1:]
+    local_results = [
+        content
+        for message in response.messages[:-1]
+        for content in message.contents
+        if content.type in {"function_result", "shell_tool_result", "computer_tool_result"}
+        and content.additional_properties.get(_LOCAL_TOOL_RESULT_KEY) is True
+    ]
+    prepared_messages[:] = (
+        [Message(role="tool", contents=local_results)] if local_results else []
+    ) + response.messages[-1:]
 
 
 @dataclass
@@ -5030,6 +5552,7 @@ def _handle_function_call_results(
             errors_in_a_row=errors_in_a_row,
             action="return",
             function_call_count=function_call_count,
+            response_messages=response_messages,
             streaming_updates=streaming_updates,
         )
 
@@ -5599,6 +6122,17 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             kwargs["middleware"] = chat_middleware
         super().__init__(**kwargs)
 
+    def _finalize_function_invocation_updates(
+        self,
+        updates: Sequence[ChatResponseUpdate],
+        *,
+        response_format: Any | None = None,
+    ) -> ChatResponse[Any]:
+        """Aggregate all model turns and tool results without reapplying per-turn processing."""
+        from ._types import ChatResponse
+
+        return ChatResponse.from_updates(updates, output_format_type=response_format)
+
     def _update_function_invocation_continuation_state(
         self,
         kwargs: dict[str, Any],
@@ -5619,6 +6153,109 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             and session.service_session_id != conversation_id
         ):
             session.service_session_id = conversation_id
+
+    async def _settle_oauth_consent_results(
+        self,
+        *,
+        super_get_response: Callable[..., Any],
+        response: ChatResponse[Any],
+        result_messages: Sequence[Message],
+        options: dict[str, Any],
+        request_kwargs: dict[str, Any],
+        compaction_strategy: CompactionStrategy | None,
+        tokenizer: TokenizerProtocol | None,
+        invocation_session: AgentSession | None,
+        input_messages: Sequence[Message] | None = None,
+    ) -> ChatResponse[Any] | None:
+        """Reconcile terminal OAuth batches and retain mixed pauses until their remaining calls resolve.
+
+        A reconciliation request replaces the model request that follows an ordinary batch, so it is
+        sent only where an ordinary batch also continues to the model. A tool-raised input or approval
+        request keeps the batch in the native pending batch. A Host-owned or computer call returned by
+        the same model turn keeps it in the returned response, as it does without OAuth consent. A
+        service-issued approval request keeps its provider protocol and does not hold the request back.
+
+        Returns:
+            The accepted reconciliation response, or ``None`` when no request was sent.
+        """
+        from ._sessions import is_local_history_conversation_id
+        from ._types import ChatResponse, Message
+
+        if not any(
+            content.type == "oauth_consent_request" for message in result_messages for content in message.contents
+        ):
+            return None
+        continuation_id = response.conversation_id or cast("str | None", options.get("conversation_id"))
+        if continuation_id is None or is_local_history_conversation_id(continuation_id):
+            return None
+        results = [
+            copy.copy(content)
+            for message in result_messages
+            for content in message.contents
+            if content.type == "function_result"
+        ]
+        if not results:
+            raise RuntimeError("OAuth consent reconciliation requires terminal function results.")
+        completed_calls = {(content.id, content.call_id) for content in results}
+        pending_calls: set[tuple[str | None, str | None]] = set()
+        pause_contents: list[Content] = []
+        for message in result_messages:
+            for content in message.contents:
+                if content.type == "function_result":
+                    pause_contents.append(content)
+                elif content.type == "function_approval_request" or (
+                    content.user_input_request and content.type != "oauth_consent_request"
+                ):
+                    source_call = content.function_call or content
+                    identity = (source_call.id, source_call.call_id)
+                    if identity not in completed_calls and identity not in pending_calls:
+                        pause_contents.append(content)
+                        pending_calls.add(identity)
+        if pending_calls:
+            _store_pending_mixed_pause_batch(
+                invocation_session, [pause_contents], deferred_messages=input_messages or ()
+            )
+            return None
+        if _response_has_pending_host_call(response):
+            return None
+        settlement_options = {**options, "conversation_id": continuation_id, "tool_choice": "none"}
+        if "background" in settlement_options:
+            settlement_options["background"] = False
+        settlement_messages = (
+            _copy_messages_for_function_invocation(input_messages)
+            if input_messages is not None
+            else [Message(role="tool", contents=results)]
+        )
+        for message in settlement_messages:
+            message.contents = [content for content in message.contents if content.type != "oauth_consent_request"]
+        settlement = await super_get_response(
+            messages=[message for message in settlement_messages if message.contents],
+            stream=False,
+            options=settlement_options,
+            compaction_strategy=compaction_strategy,
+            tokenizer=tokenizer,
+            client_kwargs=request_kwargs,
+        )
+        if not isinstance(settlement, ChatResponse) or settlement.conversation_id is None:
+            raise RuntimeError("OAuth consent reconciliation did not return a service continuation ID.")
+        settlement = cast("ChatResponse[Any]", settlement)
+        # The service accepted the outputs. Preserve that advance even if its new output is invalid.
+        self._update_function_invocation_continuation_state(
+            request_kwargs, settlement, session=invocation_session, options=options
+        )
+        response.conversation_id = settlement.conversation_id
+        if settlement.response_id is not None:
+            response.response_id = settlement.response_id
+        if settlement.continuation_token is not None:
+            raise RuntimeError("OAuth consent reconciliation returned an unfinished service response.")
+        if any(
+            content.type in {"function_call", "function_approval_request", "computer_tool_call", "shell_tool_call"}
+            or content.user_input_request
+            for message in settlement.messages
+            for content in message.contents
+        ):
+            raise RuntimeError("The service requested new tool execution or user input while settling OAuth consent.")
+        return settlement
 
     async def _settle_dangling_service_function_calls(
         self,
@@ -5794,6 +6431,19 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         )
         if approval_processing.action == "return":
             response = ChatResponse(messages=list(function_call_messages))
+            settlement = await self._settle_oauth_consent_results(
+                super_get_response=super_get_response,
+                response=response,
+                result_messages=approval_processing.response_messages,
+                options=options,
+                request_kwargs=request_kwargs,
+                compaction_strategy=compaction_strategy,
+                tokenizer=tokenizer,
+                invocation_session=invocation_session,
+                input_messages=prepared_messages,
+            )
+            if settlement is not None:
+                aggregated_usage = add_usage_details(aggregated_usage, settlement.usage_details)
             response.usage_details = aggregated_usage
             _clear_budget_state_from_session(invocation_session, budget_state)
             return _clear_internal_conversation_id(response)
@@ -5884,6 +6534,18 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 function_processing.function_call_count,
             )
             if function_processing.action == "return":
+                settlement = await self._settle_oauth_consent_results(
+                    super_get_response=super_get_response,
+                    response=response,
+                    result_messages=function_processing.response_messages,
+                    options=options,
+                    request_kwargs=request_kwargs,
+                    compaction_strategy=compaction_strategy,
+                    tokenizer=tokenizer,
+                    invocation_session=invocation_session,
+                )
+                if settlement is not None:
+                    aggregated_usage = add_usage_details(aggregated_usage, settlement.usage_details)
                 response.usage_details = aggregated_usage
                 _prepend_function_call_messages(response, function_call_messages[:terminal_prefix_length])
                 _clear_budget_state_from_session(invocation_session, budget_state)
@@ -5960,7 +6622,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
     ) -> AsyncIterable[ChatResponseUpdate]:
         """Run the streaming function invocation loop."""
         from ._middleware import MiddlewareFailure
-        from ._types import ChatResponseUpdate, Content, add_usage_details
+        from ._types import ChatResponse, ChatResponseUpdate, Content, add_usage_details
 
         errors_in_a_row = 0
         total_function_calls = int(budget_state.get("total_function_calls", 0) or 0)
@@ -6038,6 +6700,38 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 invocation_session=invocation_session,
             )
 
+        async def settle_oauth_pause(
+            response: ChatResponse[Any],
+            result_messages: Sequence[Message],
+            *,
+            input_messages: Sequence[Message] | None = None,
+        ) -> ChatResponseUpdate | None:
+            nonlocal completed_usage
+            settlement = await self._settle_oauth_consent_results(
+                super_get_response=super_get_response,
+                response=response,
+                result_messages=result_messages,
+                options=options,
+                request_kwargs=request_kwargs,
+                compaction_strategy=compaction_strategy,
+                tokenizer=tokenizer,
+                invocation_session=invocation_session,
+                input_messages=input_messages,
+            )
+            if settlement is None:
+                return None
+            if settlement.usage_details is not None:
+                completed_usage = add_usage_details(completed_usage, settlement.usage_details)
+            return ChatResponseUpdate(
+                response_id=settlement.response_id,
+                conversation_id=settlement.conversation_id,
+                contents=(
+                    [Content.from_usage(copy.deepcopy(completed_usage), merge_mode="replace")]
+                    if completed_usage is not None
+                    else []
+                ),
+            )
+
         # Apply limit decisions early to prevent execution during replay if limits are already breached.
         _apply_batch_limit_decision(
             "continue",
@@ -6070,6 +6764,14 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             total_function_calls,
             approval_processing.function_call_count,
         )
+        if approval_processing.action == "return":
+            settlement_update = await settle_oauth_pause(
+                ChatResponse(messages=list(approval_processing.response_messages)),
+                approval_processing.response_messages,
+                input_messages=prepared_messages,
+            )
+            if settlement_update is not None:
+                yield settlement_update
         for update in approval_processing.streaming_updates:
             yield update
         if approval_processing.action == "return":
@@ -6226,6 +6928,10 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 total_function_calls,
                 function_processing.function_call_count,
             )
+            if function_processing.action == "return":
+                settlement_update = await settle_oauth_pause(response, function_processing.response_messages)
+                if settlement_update is not None:
+                    yield settlement_update
             for update in function_processing.streaming_updates:
                 yield update
             if function_processing.action != "continue" and function_processing.action != "stop":
@@ -6341,10 +7047,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         client_kwargs: Mapping[str, Any] | None = None,
     ) -> Awaitable[ChatResponse[Any]] | ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
         from ._middleware import _as_middleware_list, categorize_middleware  # pyright: ignore[reportPrivateUsage]
-        from ._types import (
-            ChatResponse,
-            ResponseStream,
-        )
+        from ._types import ResponseStream
 
         super_get_response = cast(
             Callable[..., Any],
@@ -6470,7 +7173,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         def finalize_stream(updates: Sequence[ChatResponseUpdate]) -> ChatResponse[Any]:
             if invalidation_error:
                 raise invalidation_error[0]
-            return ChatResponse.from_updates(updates, output_format_type=response_format)
+            return self._finalize_function_invocation_updates(updates, response_format=response_format)
 
         return ResponseStream(
             self._stream_response_with_function_invocation(
