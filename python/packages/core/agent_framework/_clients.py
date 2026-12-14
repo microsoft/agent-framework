@@ -9,6 +9,7 @@ from collections.abc import (
     AsyncIterable,
     Awaitable,
     Callable,
+    Coroutine,
     Mapping,
     Sequence,
 )
@@ -1065,14 +1066,18 @@ class BaseEmbeddingClient(SerializationMixin, ABC, Generic[EmbeddingInputT, Embe
         if isawaitable(result):
             await result
 
-    async def close(self) -> None:
+    def close(self) -> Coroutine[Any, Any, None] | None:
         """Release client-owned connections and credentials.
 
         The default implementation does nothing. Resource-owning implementations
         override this method and must leave caller-supplied resources open.
-        Context exit also accepts legacy synchronous ``close()`` overrides.
-        Clients remain usable without entering an async context; callers can use
-        ``await client.close()`` to release their resources explicitly.
+        Both override shapes are part of the contract: an ``async def`` whose
+        result is awaited, and a plain ``def`` that returns ``None``. Leaving
+        the client context awaits the result only when it is awaitable, so it
+        releases resources for either shape.
+
+        Clients remain usable without entering an async context. To release the
+        resources of a client whose ``close`` is async, await its ``close()``.
         """
 
     @abstractmethod

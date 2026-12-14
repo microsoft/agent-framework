@@ -7,6 +7,7 @@ import json
 import logging
 from collections import deque
 from collections.abc import MutableMapping
+from io import BytesIO
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -1381,3 +1382,39 @@ async def test_bedrock_embedding_client_context_ownership(injected: bool) -> Non
     assert runtime.close.call_count == (0 if injected else 1)
     assert "_owns_client" not in client.to_dict()
     assert "_client_closed" not in client.to_dict()
+
+
+@pytest.mark.parametrize("injected", [False, True])
+async def test_bedrock_embedding_client_rejects_reuse_only_after_owned_close(injected: bool) -> None:
+    """An owned runtime client is unusable once closed; an injected one stays with its caller."""
+    runtime = MagicMock()
+    runtime.invoke_model.return_value = {
+        "body": BytesIO(json.dumps({"embedding": [0.1, 0.2], "inputTextTokenCount": 1}).encode())
+    }
+    kwargs: dict[str, Any] = (
+        {"client": cast(BaseClient, runtime)}
+        if injected
+        else {
+            "region": "us-east-1",
+            "access_key": "access",
+            "secret_key": "secret",
+        }
+    )
+
+    if injected:
+        client = BedrockEmbeddingClient(model="amazon.titan-embed-text-v2:0", **kwargs)
+    else:
+        with patch("agent_framework_bedrock._embedding_client.Boto3Session") as session_cls:
+            session_cls.return_value.client.return_value = runtime
+            client = BedrockEmbeddingClient(model="amazon.titan-embed-text-v2:0", **kwargs)
+
+    await client.close()
+    await client.close()
+    if injected:
+        assert len(await client.get_embeddings(["still the caller's client"])) == 1
+        runtime.close.assert_not_called()
+    else:
+        assert runtime.close.call_count == 1
+        with pytest.raises(RuntimeError, match="is closed"):
+            await client.get_embeddings(["after close"])
+        runtime.invoke_model.assert_not_called()

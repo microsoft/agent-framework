@@ -161,10 +161,16 @@ class RawBedrockEmbeddingClient(
 
     @override
     async def close(self) -> None:
-        """Close the owned runtime connection without closing caller-owned sessions."""
+        """Close the owned runtime connection without closing caller-owned sessions.
+
+        Closing a botocore client only clears its connection pools; a later call
+        would open new ones that a repeated ``close()`` then skips. The owned
+        client is therefore marked closed before its pools are cleared, and it
+        rejects further requests.
+        """
         if self._owns_client and not self._client_closed:
-            await asyncio.to_thread(self._bedrock_client.close)
             self._client_closed = True
+            await asyncio.to_thread(self._bedrock_client.close)
 
     def service_url(self) -> str:
         """Get the URL of the service."""
@@ -190,7 +196,13 @@ class RawBedrockEmbeddingClient(
 
         Raises:
             ValueError: If model is not provided or values is empty.
+            RuntimeError: If the runtime client owned by this instance has been closed.
         """
+        if self._client_closed:
+            raise RuntimeError(
+                "The Bedrock runtime client owned by this embedding client is closed. "
+                "Create a new client to send more requests."
+            )
         if not values:
             return GeneratedEmbeddings([], options=options)
 

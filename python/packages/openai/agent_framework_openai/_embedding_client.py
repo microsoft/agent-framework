@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import struct
 import sys
@@ -236,7 +237,7 @@ class RawOpenAIEmbeddingClient(
 
         self.client = client
         self._owns_client = async_client is None
-        self._client_closed = False
+        self._close_task: asyncio.Task[None] | None = None
         resolved_model = settings.get("model")
         self.model: str | None = resolved_model.strip() if isinstance(resolved_model, str) and resolved_model else None
 
@@ -258,10 +259,19 @@ class RawOpenAIEmbeddingClient(
 
     @override
     async def close(self) -> None:
-        """Close the connector-owned SDK connection, not caller-supplied credentials."""
-        if self._owns_client and not self._client_closed:
-            await self.client.close()
-            self._client_closed = True
+        """Close the connector-owned SDK connection, not caller-supplied credentials.
+
+        The SDK closes its httpx client, which httpx marks closed before its
+        transport finishes closing, so a teardown cancelled midway can never be
+        resumed by a later ``close()``. The teardown therefore runs as its own
+        task: cancelling a caller of ``close()`` leaves it running, and every
+        later call waits on that task.
+        """
+        if not self._owns_client:
+            return
+        if self._close_task is None:
+            self._close_task = asyncio.get_running_loop().create_task(self.client.close())
+        await asyncio.shield(self._close_task)
 
     def service_url(self) -> str:
         """Get the URL of the service."""

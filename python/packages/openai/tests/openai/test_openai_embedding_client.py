@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import os
 from typing import Any, cast
@@ -451,6 +452,35 @@ async def test_openai_embedding_client_context_ownership(injected: bool) -> None
         assert close.await_count == (0 if injected else 1)
     assert client.client.is_closed() is not injected
     assert "_owns_client" not in client.to_dict()
-    assert "_client_closed" not in client.to_dict()
+    assert "_close_task" not in client.to_dict()
     if sdk_client is not None:
         await sdk_client.close()
+
+
+async def test_openai_embedding_client_close_survives_a_cancelled_waiter() -> None:
+    """Cancelling one caller of close() must not cancel the SDK client teardown."""
+    client = OpenAIEmbeddingClient(model="text-embedding-3-small", api_key="test-key")
+    teardown_started = asyncio.Event()
+    finish_teardown = asyncio.Event()
+
+    async def slow_close() -> None:
+        teardown_started.set()
+        await finish_teardown.wait()
+
+    with patch.object(client.client, "close", new_callable=AsyncMock, side_effect=slow_close) as close:
+        cancelled_waiter = asyncio.create_task(client.close())
+        await teardown_started.wait()
+        cancelled_waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled_waiter
+
+        # A later close() waits on the same teardown instead of starting another one.
+        later_waiter = asyncio.create_task(client.close())
+        await asyncio.sleep(0)
+        assert not later_waiter.done()
+        assert close.call_count == 1
+
+        finish_teardown.set()
+        await later_waiter
+        await client.close()
+    assert close.call_count == 1
