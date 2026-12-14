@@ -4,7 +4,7 @@
 #     "agent-framework-foundry",
 #     "agent-framework-tools",
 #     "agent-framework-monty",
-#     "mcp",
+#     "mcp>=2.2.0,<3",
 #     "httpx2",
 #     "textual>=6.2.1",
 #     "rich>=13.7.1",
