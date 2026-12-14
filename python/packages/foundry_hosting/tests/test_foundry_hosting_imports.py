@@ -9,9 +9,17 @@ import textwrap
 from typing import Any, cast
 from unittest.mock import patch
 
+import agent_framework_foundry_hosting_invocations as invocations
+import agent_framework_foundry_hosting_responses as responses
 import pytest
 
 import agent_framework_foundry_hosting as hosting
+
+_PROTOCOL_PACKAGES: dict[str, Any] = {"Responses": responses, "Invocations": invocations}
+
+
+def _host(name: str) -> Any:
+    return getattr(_PROTOCOL_PACKAGES["Responses" if name.startswith("Responses") else "Invocations"], name)
 
 
 def test_package_import_is_lazy() -> None:
@@ -21,14 +29,16 @@ def test_package_import_is_lazy() -> None:
 
         import agent_framework_foundry_hosting
 
-        assert "agent_framework_foundry_hosting._invocations_agent" not in sys.modules
-        assert "agent_framework_foundry_hosting._invocations_shared" not in sys.modules
-        assert "agent_framework_foundry_hosting._invocations_workflow" not in sys.modules
-        assert "agent_framework_foundry_hosting._responses_agent" not in sys.modules
-        assert "agent_framework_foundry_hosting._responses_shared" not in sys.modules
-        assert "agent_framework_foundry_hosting._responses_workflow" not in sys.modules
-        assert "agent_framework_foundry_hosting._toolbox" not in sys.modules
+        assert "agent_framework_foundry_hosting_invocations._invocations_agent" not in sys.modules
+        assert "agent_framework_foundry_hosting_invocations._invocations_shared" not in sys.modules
+        assert "agent_framework_foundry_hosting_invocations._invocations_workflow" not in sys.modules
+        assert "agent_framework_foundry_hosting_responses._responses_agent" not in sys.modules
+        assert "agent_framework_foundry_hosting_responses._responses_shared" not in sys.modules
+        assert "agent_framework_foundry_hosting_responses._responses_workflow" not in sys.modules
+        assert "agent_framework_foundry._toolbox" not in sys.modules
         assert "agent_framework_foundry_hosting._shared" not in sys.modules
+        assert "azure.ai.agentserver.responses" not in sys.modules
+        assert "azure.ai.agentserver.invocations" not in sys.modules
         """
     )
     subprocess.run([sys.executable, "-I", "-c", code], check=True)
@@ -39,8 +49,10 @@ def test_allowed_request_field_exports_do_not_load_protocol_modules() -> None:
         """
         import sys
 
-        from agent_framework_foundry_hosting import (
+        from agent_framework_foundry_hosting_invocations import (
             INVOCATIONS_ALLOWED_REQUEST_FIELDS,
+        )
+        from agent_framework_foundry_hosting_responses import (
             RESPONSES_ALLOWED_REQUEST_FIELDS,
         )
 
@@ -49,8 +61,8 @@ def test_allowed_request_field_exports_do_not_load_protocol_modules() -> None:
         assert {"messages", "stream"} <= INVOCATIONS_ALLOWED_REQUEST_FIELDS
         assert {"input", "stream"} <= RESPONSES_ALLOWED_REQUEST_FIELDS
         assert "agent_framework_foundry_hosting._shared" not in sys.modules
-        assert "agent_framework_foundry_hosting._invocations_agent" not in sys.modules
-        assert "agent_framework_foundry_hosting._responses_agent" not in sys.modules
+        assert "agent_framework_foundry_hosting_invocations._invocations_agent" not in sys.modules
+        assert "agent_framework_foundry_hosting_responses._responses_agent" not in sys.modules
         """
     )
     subprocess.run([sys.executable, "-I", "-c", code], check=True)
@@ -65,13 +77,14 @@ def test_protocol_hosts_import_independently_in_either_order(protocol: str, work
     other_module = "agent" if workflow_first else "workflow"
     base = "ResponsesAgentServerHost" if protocol == "Responses" else "InvocationAgentServerHost"
     sdk_module = "responses.hosting" if protocol == "Responses" else "invocations"
+    package = f"agent_framework_foundry_hosting_{protocol.lower()}"
     code = textwrap.dedent(
         f"""
         import sys
 
-        from agent_framework_foundry_hosting import {names[0]}
-        assert "agent_framework_foundry_hosting._{protocol.lower()}_{other_module}" not in sys.modules
-        from agent_framework_foundry_hosting import {names[1]}
+        from {package} import {names[0]}
+        assert "{package}._{protocol.lower()}_{other_module}" not in sys.modules
+        from {package} import {names[1]}
         from azure.ai.agentserver.{sdk_module} import {base}
 
         assert {agent}.__bases__ == ({base},)
@@ -81,41 +94,64 @@ def test_protocol_hosts_import_independently_in_either_order(protocol: str, work
     subprocess.run([sys.executable, "-I", "-c", code], check=True)
 
 
-def test_native_workflow_and_storage_exports_match_runtime_and_typing_namespace() -> None:
+@pytest.mark.parametrize(
+    ("package", "names"),
+    [
+        (
+            hosting,
+            (
+                "AgentSessionConflictError",
+                "AgentSessionStoreProvider",
+                "CheckpointStoreProvider",
+                "ContextScopedStoreProvider",
+                "FoundryAgentSessionStore",
+                "FoundryCheckpointStore",
+                "FoundryRequestScope",
+                "ParsedHostedAgentRequest",
+                "StoreProvider",
+                "WorkflowTurn",
+                "WorkflowSource",
+                "InvalidHostedRequest",
+                "DEFAULT_OAUTH_CONSENT_ORIGINS",
+            ),
+        ),
+        (
+            responses,
+            (
+                "ResponsesHostServer",
+                "ResponsesRequest",
+                "ResponsesWorkflowHostServer",
+                "RESPONSES_ALLOWED_REQUEST_FIELDS",
+            ),
+        ),
+        (
+            invocations,
+            ("InvocationsHostServer", "InvocationsWorkflowHostServer", "INVOCATIONS_ALLOWED_REQUEST_FIELDS"),
+        ),
+    ],
+    ids=["shared", "responses", "invocations"],
+)
+def test_package_exports_match_runtime_and_typing_namespace(package: Any, names: tuple[str, ...]) -> None:
     import agent_framework.foundry as foundry
 
-    import agent_framework_foundry_hosting as hosting
-
-    for name in (
-        "AgentSessionConflictError",
-        "AgentSessionStoreProvider",
-        "CheckpointStoreProvider",
-        "ContextScopedStoreProvider",
-        "FoundryAgentSessionStore",
-        "FoundryCheckpointStore",
-        "FoundryRequestScope",
-        "ParsedHostedAgentRequest",
-        "StoreProvider",
-        "WorkflowTurn",
-        "WorkflowSource",
-        "ResponsesRequest",
-        "InvalidHostedRequest",
-        "ResponsesWorkflowHostServer",
-        "InvocationsWorkflowHostServer",
-        "INVOCATIONS_ALLOWED_REQUEST_FIELDS",
-        "RESPONSES_ALLOWED_REQUEST_FIELDS",
-        "DEFAULT_OAUTH_CONSENT_ORIGINS",
-    ):
-        assert name in hosting.__all__
-        assert name in dir(hosting)
+    for name in names:
+        assert name in package.__all__
+        assert name in dir(package)
         assert name in dir(foundry)
-        assert getattr(foundry, name) is getattr(hosting, name)
+        assert getattr(foundry, name) is getattr(package, name)
+
+
+def test_shared_package_does_not_export_protocol_hosts() -> None:
+    for name in ("ResponsesHostServer", "InvocationsHostServer", "ResponsesRequest", "FoundryToolbox"):
+        assert name not in hosting.__all__
+        with pytest.raises(AttributeError, match=name):
+            getattr(hosting, name)
 
 
 @pytest.mark.parametrize("protocol", ["Responses", "Invocations"])
 def test_host_signatures_expose_only_the_selected_execution_model(protocol: str) -> None:
-    agent_host = getattr(hosting, f"{protocol}HostServer")
-    workflow_host = getattr(hosting, f"{protocol}WorkflowHostServer")
+    agent_host = getattr(_PROTOCOL_PACKAGES[protocol], f"{protocol}HostServer")
+    workflow_host = getattr(_PROTOCOL_PACKAGES[protocol], f"{protocol}WorkflowHostServer")
     agent_parameters = inspect.signature(agent_host).parameters
     workflow_parameters = inspect.signature(workflow_host).parameters
     parser = "parse_input"
@@ -160,7 +196,7 @@ def test_host_signatures_expose_only_the_selected_execution_model(protocol: str)
     ],
 )
 def test_agent_hosts_reject_ambiguous_factories_before_sdk_construction(protocol: str, factory: Any) -> None:
-    host = getattr(hosting, f"{protocol}HostServer")
+    host = getattr(_PROTOCOL_PACKAGES[protocol], f"{protocol}HostServer")
     base = (
         "azure.ai.agentserver.responses.hosting.ResponsesAgentServerHost"
         if protocol == "Responses"
@@ -190,7 +226,7 @@ def test_agent_hosts_reject_ambiguous_factories_before_sdk_construction(protocol
     ],
 )
 def test_workflow_hosts_reject_agent_settings_before_sdk_construction(protocol: str, setting: str) -> None:
-    workflow_host = getattr(hosting, f"{protocol}WorkflowHostServer")
+    workflow_host = getattr(_PROTOCOL_PACKAGES[protocol], f"{protocol}WorkflowHostServer")
     parser = "parse_input"
     values: dict[str, Any] = {parser: lambda _: None, setting: None}
     base = (
@@ -206,7 +242,7 @@ def test_workflow_hosts_reject_agent_settings_before_sdk_construction(protocol: 
 
 @pytest.mark.parametrize("protocol", ["Responses", "Invocations"])
 def test_workflow_hosts_validate_factories_and_parsers_at_construction(protocol: str) -> None:
-    workflow_host = getattr(hosting, f"{protocol}WorkflowHostServer")
+    workflow_host = getattr(_PROTOCOL_PACKAGES[protocol], f"{protocol}WorkflowHostServer")
     parser = "parse_input"
     with pytest.raises(TypeError, match=parser):
         workflow_host(workflow=lambda _: None, **{parser: None})
@@ -215,10 +251,10 @@ def test_workflow_hosts_validate_factories_and_parsers_at_construction(protocol:
 
 
 def test_legacy_responses_request_name_is_not_exported() -> None:
-    assert "HostedResponseRequest" not in hosting.__all__
-    assert "HostedResponseRequest" not in dir(hosting)
+    assert "HostedResponseRequest" not in responses.__all__
+    assert "HostedResponseRequest" not in dir(responses)
     with pytest.raises(AttributeError, match="HostedResponseRequest"):
-        hosting.__getattr__("HostedResponseRequest")
+        responses.__getattr__("HostedResponseRequest")
 
 
 @pytest.mark.parametrize(
@@ -230,7 +266,7 @@ def test_legacy_responses_request_name_is_not_exported() -> None:
     ],
 )
 def test_legacy_parser_names_are_not_silently_forwarded_to_sdk(name: str, legacy: str) -> None:
-    host = getattr(hosting, name)
+    host = _host(name)
     source = "workflow" if "Workflow" in name else "agent"
     values = {source: lambda _: None, "parse_input": lambda _: None, legacy: lambda _: None}
     base = (
@@ -247,14 +283,14 @@ def test_legacy_parser_names_are_not_silently_forwarded_to_sdk(name: str, legacy
 @pytest.mark.parametrize("protocol", ["Responses", "Invocations"])
 @pytest.mark.parametrize("removed", ["prepare_options", "unsupported_options"])
 def test_agent_hosts_reject_removed_option_settings(protocol: str, removed: str) -> None:
-    host = getattr(hosting, f"{protocol}HostServer")
+    host = getattr(_PROTOCOL_PACKAGES[protocol], f"{protocol}HostServer")
     with pytest.raises(TypeError, match=removed):
         host(agent=lambda request: None, **{removed: None})
 
 
 def test_responses_workflow_host_rejects_removed_options() -> None:
     with pytest.raises(TypeError, match="options"):
-        cast(Any, hosting.ResponsesWorkflowHostServer)(
+        cast(Any, responses.ResponsesWorkflowHostServer)(
             workflow=lambda _: None,
             parse_input=lambda _: None,
             options=None,

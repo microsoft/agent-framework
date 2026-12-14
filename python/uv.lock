@@ -43,6 +43,9 @@ members = [
     "agent-framework-duckdb",
     "agent-framework-foundry",
     "agent-framework-foundry-hosting",
+    "agent-framework-foundry-hosting-a2a",
+    "agent-framework-foundry-hosting-invocations",
+    "agent-framework-foundry-hosting-responses",
     "agent-framework-foundry-local",
     "agent-framework-gemini",
     "agent-framework-github-copilot",
@@ -93,6 +96,12 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/b8/4d/975373c77f1c390f808e5079495db28982a3118e9bee813a2dcae10e878c/a2a_sdk-1.3.0.tar.gz", hash = "sha256:73694717de50f36aaebd57b8fc6636ecaa825eb0d4437984fa2cd17f703a6808", size = 439840, upload-time = "2026-10-27T10:07:04.845Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a8/c8/262490a338e07b269ed80f9b26d101532f7af4585238a9973a5f223ff3f4/a2a_sdk-1.3.0-py3-none-any.whl", hash = "sha256:b94a73b5dc7ff1afe5f11d324480f83386a64d02b8a6b719baf013595284cc6c", size = 282393, upload-time = "2026-10-27T10:07:02.914Z" },
+]
+
+[package.optional-dependencies]
+http-server = [
+    { name = "sse-starlette" },
+    { name = "starlette" },
 ]
 
 [[package]]
@@ -530,6 +539,8 @@ all = [
     { name = "agent-framework-durabletask" },
     { name = "agent-framework-foundry" },
     { name = "agent-framework-foundry-hosting" },
+    { name = "agent-framework-foundry-hosting-invocations" },
+    { name = "agent-framework-foundry-hosting-responses" },
     { name = "agent-framework-foundry-local", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'ARM64' and sys_platform == 'win32') or (platform_machine == 'aarch64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32') or (platform_machine == 'arm64' and sys_platform != 'linux' and sys_platform != 'win32')" },
     { name = "agent-framework-gemini" },
     { name = "agent-framework-github-copilot" },
@@ -581,6 +592,8 @@ requires-dist = [
     { name = "agent-framework-durabletask", marker = "extra == 'all'", specifier = ">=1.0.0b260922,<2" },
     { name = "agent-framework-foundry", marker = "extra == 'all'", editable = "packages/foundry" },
     { name = "agent-framework-foundry-hosting", marker = "extra == 'all'", editable = "packages/foundry_hosting" },
+    { name = "agent-framework-foundry-hosting-invocations", marker = "extra == 'all'", editable = "packages/foundry_hosting_invocations" },
+    { name = "agent-framework-foundry-hosting-responses", marker = "extra == 'all'", editable = "packages/foundry_hosting_responses" },
     { name = "agent-framework-foundry-local", marker = "(python_full_version >= '3.11' and python_full_version < '3.15' and platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'all') or (python_full_version >= '3.11' and python_full_version < '3.15' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'all') or (python_full_version >= '3.11' and python_full_version < '3.15' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'all') or (python_full_version >= '3.11' and python_full_version < '3.15' and platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'all') or (python_full_version >= '3.11' and python_full_version < '3.15' and platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'all') or (python_full_version >= '3.11' and python_full_version < '3.15' and platform_machine == 'aarch64' and sys_platform == 'win32' and extra == 'all') or (python_full_version >= '3.11' and python_full_version < '3.15' and platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'all')", editable = "packages/foundry_local" },
     { name = "agent-framework-gemini", marker = "extra == 'all'", editable = "packages/gemini" },
     { name = "agent-framework-github-copilot", marker = "extra == 'all'", editable = "packages/github_copilot" },
@@ -738,6 +751,8 @@ dependencies = [
     { name = "azure-ai-projects" },
     { name = "azure-identity" },
     { name = "httpx" },
+    { name = "httpx2" },
+    { name = "mcp" },
 ]
 
 [package.dev-dependencies]
@@ -753,6 +768,8 @@ requires-dist = [
     { name = "azure-ai-projects", specifier = ">=2.2.0,<3" },
     { name = "azure-identity", specifier = ">=1.15.0" },
     { name = "httpx", specifier = ">=0.28,<1" },
+    { name = "httpx2", specifier = ">=2.0.0,<3" },
+    { name = "mcp", specifier = ">=2.2.0,<3" },
 ]
 
 [package.metadata.requires-dev]
@@ -760,17 +777,100 @@ test = [{ name = "agent-framework-ag-ui", editable = "packages/ag-ui" }]
 
 [[package]]
 name = "agent-framework-foundry-hosting"
-version = "1.0.0b261208"
+version = "1.0.0rc1"
 source = { editable = "packages/foundry_hosting" }
 dependencies = [
     { name = "agent-framework-core" },
     { name = "azure-ai-agentserver-core" },
-    { name = "azure-ai-agentserver-invocations" },
-    { name = "azure-ai-agentserver-responses" },
-    { name = "httpx" },
-    { name = "httpx2" },
     { name = "mcp" },
-    { name = "tenacity" },
+]
+
+[package.dev-dependencies]
+test = [
+    { name = "agent-framework-foundry-hosting-invocations" },
+    { name = "agent-framework-foundry-hosting-responses" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "agent-framework-core", editable = "packages/core" },
+    { name = "azure-ai-agentserver-core", specifier = ">=2.1.0,<3" },
+    { name = "mcp", specifier = ">=2.2.0,<3" },
+]
+
+[package.metadata.requires-dev]
+test = [
+    { name = "agent-framework-foundry-hosting-invocations", editable = "packages/foundry_hosting_invocations" },
+    { name = "agent-framework-foundry-hosting-responses", editable = "packages/foundry_hosting_responses" },
+]
+
+[[package]]
+name = "agent-framework-foundry-hosting-a2a"
+version = "1.0.0a261214"
+source = { editable = "packages/foundry_hosting_a2a" }
+dependencies = [
+    { name = "a2a-sdk", extra = ["http-server"] },
+    { name = "agent-framework-core" },
+    { name = "agent-framework-foundry-hosting" },
+    { name = "agent-framework-hosting-a2a" },
+    { name = "azure-ai-agentserver-a2a" },
+    { name = "azure-ai-agentserver-core" },
+]
+
+[package.dev-dependencies]
+test = [
+    { name = "agent-framework-foundry" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "a2a-sdk", extras = ["http-server"], specifier = ">=1.2.3,<2" },
+    { name = "agent-framework-core", editable = "packages/core" },
+    { name = "agent-framework-foundry-hosting", editable = "packages/foundry_hosting" },
+    { name = "agent-framework-hosting-a2a", editable = "packages/hosting-a2a" },
+    { name = "azure-ai-agentserver-a2a", specifier = ">=1.0.0b1,<2" },
+    { name = "azure-ai-agentserver-core", specifier = ">=2.3.1b1,<3" },
+]
+
+[package.metadata.requires-dev]
+test = [{ name = "agent-framework-foundry", editable = "packages/foundry" }]
+
+[[package]]
+name = "agent-framework-foundry-hosting-invocations"
+version = "1.0.0rc1"
+source = { editable = "packages/foundry_hosting_invocations" }
+dependencies = [
+    { name = "agent-framework-core" },
+    { name = "agent-framework-foundry-hosting" },
+    { name = "azure-ai-agentserver-core" },
+    { name = "azure-ai-agentserver-invocations" },
+]
+
+[package.dev-dependencies]
+test = [
+    { name = "agent-framework-foundry" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "agent-framework-core", editable = "packages/core" },
+    { name = "agent-framework-foundry-hosting", editable = "packages/foundry_hosting" },
+    { name = "azure-ai-agentserver-core", specifier = ">=2.1.0,<3" },
+    { name = "azure-ai-agentserver-invocations", specifier = ">=1.1.0,<2" },
+]
+
+[package.metadata.requires-dev]
+test = [{ name = "agent-framework-foundry", editable = "packages/foundry" }]
+
+[[package]]
+name = "agent-framework-foundry-hosting-responses"
+version = "1.0.0rc1"
+source = { editable = "packages/foundry_hosting_responses" }
+dependencies = [
+    { name = "agent-framework-core" },
+    { name = "agent-framework-foundry-hosting" },
+    { name = "azure-ai-agentserver-core" },
+    { name = "azure-ai-agentserver-responses" },
 ]
 
 [package.dev-dependencies]
@@ -782,13 +882,9 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "agent-framework-core", editable = "packages/core" },
+    { name = "agent-framework-foundry-hosting", editable = "packages/foundry_hosting" },
     { name = "azure-ai-agentserver-core", specifier = ">=2.1.0,<3" },
-    { name = "azure-ai-agentserver-invocations", specifier = ">=1.1.0,<2" },
     { name = "azure-ai-agentserver-responses", specifier = ">=2.2.0,<3" },
-    { name = "httpx", specifier = ">=0.28,<1" },
-    { name = "httpx2", specifier = ">=2.0.0,<3" },
-    { name = "mcp", specifier = ">=2.2.0,<3" },
-    { name = "tenacity", specifier = ">=9.1.4,<10" },
 ]
 
 [package.metadata.requires-dev]
@@ -1493,8 +1589,23 @@ wheels = [
 ]
 
 [[package]]
+name = "azure-ai-agentserver-a2a"
+version = "1.0.0b1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "a2a-sdk", extra = ["http-server"] },
+    { name = "azure-ai-agentserver-core" },
+    { name = "opentelemetry-api" },
+    { name = "starlette" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/31/0f/90f54ab7794f953591a5c5314a5cb0b281137897164f2b41b5c3dd6bd25e/azure_ai_agentserver_a2a-1.0.0b1.tar.gz", hash = "sha256:6a110fe6c8f5c7290cf7562c9aeb6966c0f517d349f7e484c1a529a320ad7cbe", size = 53264, upload-time = "2026-11-05T09:56:29.422Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a9/6f/315b94869499ec83e312d2f6f1345ef788bcb8808d3b40ef7dc939d72b29/azure_ai_agentserver_a2a-1.0.0b1-py3-none-any.whl", hash = "sha256:e54dc54b88747023c42da6b3d3737b9568ef3b2823079ae594562392f292ebc2", size = 21232, upload-time = "2026-11-05T09:56:31.017Z" },
+]
+
+[[package]]
 name = "azure-ai-agentserver-core"
-version = "2.3.0"
+version = "2.4.0b1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -1507,9 +1618,9 @@ dependencies = [
     { name = "opentelemetry-sdk" },
     { name = "starlette" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8e/16/ad04c9b9181bdc0f8a2d1f647b2f8cd34d16b928654affc0204794fcaa19/azure_ai_agentserver_core-2.3.0.tar.gz", hash = "sha256:929daed75087729f892969390f6fd4beff5e71ff6fdaaf832194da66fee460a3", size = 435842, upload-time = "2026-10-30T05:27:05.517Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/dd/9f/651c0dea383e593303bfd007375e34e8f802e0815dbf2a13ea5d2cdf78e0/azure_ai_agentserver_core-2.4.0b1.tar.gz", hash = "sha256:d08101bb45a0fd3cddde0814202fffaaebaa219181b23791a6fe9562b92b6b94", size = 470548, upload-time = "2026-12-02T17:21:13.309Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/96/4c/754aa4e564f03565bddcab17e9c9ef6d20cd21d829a78a2434efeec81bf9/azure_ai_agentserver_core-2.3.0-py3-none-any.whl", hash = "sha256:ecdedb62fc7048396ebb7b90502affbe55829799bc52b867c3dbb5f17bdfba6f", size = 225886, upload-time = "2026-10-30T05:27:07.339Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/7e/48dbf8fd48fd36fcff13917aa2488d4ea09fea36bd7bde1a759ae1b2837f/azure_ai_agentserver_core-2.4.0b1-py3-none-any.whl", hash = "sha256:a721214ac330eb78b6feb06138973bcd62c811e9dd5f955b771afe0a3d69dbd9", size = 234350, upload-time = "2026-12-02T17:21:15.083Z" },
 ]
 
 [[package]]

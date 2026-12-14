@@ -42,6 +42,9 @@ column records whether `pip install agent-framework` installs the workspace pack
 | `agent-framework-duckdb` | `python/packages/duckdb` | `alpha` | `no` |
 | `agent-framework-foundry` | `python/packages/foundry` | `released` | `yes` |
 | `agent-framework-foundry-hosting` | `python/packages/foundry_hosting` | `rc` | `yes` |
+| `agent-framework-foundry-hosting-a2a` | `python/packages/foundry_hosting_a2a` | `alpha` | `no` |
+| `agent-framework-foundry-hosting-invocations` | `python/packages/foundry_hosting_invocations` | `rc` | `yes` |
+| `agent-framework-foundry-hosting-responses` | `python/packages/foundry_hosting_responses` | `rc` | `yes` |
 | `agent-framework-foundry-local` | `python/packages/foundry_local` | `beta` | `yes` |
 | `agent-framework-gemini` | `python/packages/gemini` | `beta` | `yes` |
 | `agent-framework-github-copilot` | `python/packages/github_copilot` | `released` | `yes` |
@@ -166,4 +169,6 @@ listed below.
 
 ### Release-candidate features
 
-There are currently no feature-level `rc` APIs.
+#### `FOUNDRY_TOOLBOX`
+
+- `agent-framework-foundry`: `FoundryToolbox` from `agent_framework_foundry/_toolbox.py`

@@ -29,6 +29,8 @@ dependencies = [
     "azure-ai-projects>=2.2.0,<3",
     "azure-identity>=1.15.0",
     "httpx>=0.28,<1",
+    "httpx2>=2.0.0,<3",
+    "mcp>=2.2.0,<3",
 ]
 
 [dependency-groups]
