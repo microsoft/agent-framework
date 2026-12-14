@@ -565,6 +565,7 @@ class RawOpenAIChatCompletionClient(
                 client = OpenAIChatCompletionClient(
                     api_key=os.environ["OPENAI_API_KEY"],
                     model=os.environ["OPENAI_CHAT_COMPLETION_MODEL"],
+                    base_url="https://api.openai.com/v1",
                 )
                 agent = Agent(client=client, tools=[tool])
         """
