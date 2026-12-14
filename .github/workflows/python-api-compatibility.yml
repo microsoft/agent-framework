@@ -36,10 +36,12 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const { hasBracketPrefix } = require('./.github/scripts/title_prefix.js');
+            // Inline, because the checkout is the base commit and may not have the title parser.
             const pr = context.payload.pull_request;
             const labeled = pr.labels.some((label) => label.name.toLowerCase() === 'breaking change');
-            core.setOutput('acknowledged', String(labeled || hasBracketPrefix(pr.title, '[BREAKING]')));
+            const bang = /^[A-Za-z]+(\([^()]*\))?!: /.test(pr.title);
+            const legacy = /^(?:(?:Python|\.NET):\s*)*\[BREAKING\](?=\s|$)/i.test(pr.title);
+            core.setOutput('acknowledged', String(labeled || bang || legacy));
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -170,7 +172,10 @@ jobs:
             args+=(--acknowledge-breaking-changes)
           fi
 
-          uv --no-config run \
+          env -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL -u UV_EXTRA_INDEX_URL -u UV_FIND_LINKS \
+            uv --no-config run \
             --no-project \
+            --default-index https://pypi.org/simple \
+            --exclude-newer "7 days" \
             --with "$griffe_requirement" \
             python "$RUNNER_TEMP/check_python_api_compatibility.py" "${args[@]}"

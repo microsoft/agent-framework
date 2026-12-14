@@ -235,7 +235,7 @@ The AG-UI `threadId` identifies a conversation to resume; it does not prove that
 Multi-user hosts need both controls:
 
 - **Authentication and authorization:** Validate the caller's credentials and require authorization on the AG-UI endpoint. `AddAGUIServer()` and `MapAGUIServer()` do not configure these controls. Protect endpoints even without session persistence, because callers can consume model resources and invoke the agent's exposed tools.
-- **Session isolation:** Register an `AgentIsolationKeyProvider` so persisted sessions are partitioned by a trusted caller identity. Authentication alone does not prevent one authenticated caller from supplying another caller's `threadId`.
+- **Session isolation:** Register an `IsolationKeyProvider` so persisted sessions are partitioned by a trusted caller identity. Authentication alone does not prevent one authenticated caller from supplying another caller's `threadId`.
 
 `MapAGUIServer` adds the caller's isolation partition to the key of every session lookup and save. Two users presenting the same `threadId` therefore access different sessions when their isolation keys differ. This applies to directly registered stores too, including the Step04 sample; using `WithSessionStore(...)` or `WithInMemorySessionStore(...)` is not required.
 
@@ -275,7 +275,7 @@ Use the sample's actual route and agent variable (`baseAgent` in Step04), or app
 builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = "sub" });
 ```
 
-Use this instead of the default registration, not in addition to it. A subject or object ID may only be unique within one issuer or tenant. Hosts accepting multiple issuers or tenants may need a custom `AgentIsolationKeyProvider` that combines validated issuer/tenant and subject values. Do not use display names, client-submitted user IDs, or `threadId` as caller identity. A tenant-only key intentionally shares sessions within that tenant; use a per-user key when users within a tenant must be isolated.
+Use this instead of the default registration, not in addition to it. A subject or object ID may only be unique within one issuer or tenant. Hosts accepting multiple issuers or tenants may need a custom `IsolationKeyProvider` that combines validated issuer/tenant and subject values. Do not use display names, client-submitted user IDs, or `threadId` as caller identity. A tenant-only key intentionally shares sessions within that tenant; use a per-user key when users within a tenant must be isolated.
 
 ### Authenticate every client request
 

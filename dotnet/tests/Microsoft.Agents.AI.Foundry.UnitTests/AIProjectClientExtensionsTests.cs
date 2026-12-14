@@ -752,6 +752,31 @@ public sealed class AIProjectClientExtensionsTests
         Assert.IsType<FoundryAgent>(agent);
     }
 
+    /// <summary>A partially supplied tool set reports all missing invocable functions from the agent definition.</summary>
+    [Fact]
+    public async Task AsAIAgent_WithPartialToolSet_ReportsAllMissingFunctionsAsync()
+    {
+        // Arrange
+        var definition = new DeclarativeAgentDefinition("test-model") { Instructions = "Test" };
+        foreach (string name in new[] { "lookup", "reserve", "cancel" })
+        {
+            definition.Tools.Add(ResponseTool.CreateFunctionTool(name, BinaryData.FromString("{}"), strictModeEnabled: false));
+        }
+
+        using var testClient = CreateTestAgentClientWithHandler(agentName: "test-agent", agentDefinitionResponse: definition);
+        var version = (await testClient.Client.AgentAdministrationClient.CreateAgentVersionAsync(
+            "test-agent", new ProjectsAgentVersionCreationOptions(definition))).Value;
+        var lookup = AIFunctionFactory.Create(() => "available", name: "lookup");
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => testClient.Client.AsAIAgent(version, tools: [lookup]));
+
+        // Assert
+        Assert.Contains("Function tool: reserve", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("Function tool: cancel", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("Function tool: lookup", exception.Message, StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// Verify that AsAIAgentAsync accepts declarative functions from definition.
     /// </summary>

@@ -511,7 +511,7 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
         builder.Services.AddKeyedSingleton<IChatClient>(
             "chat-client",
             new TestHelpers.SimpleMockChatClient("The capital of France is Paris."));
-        var agentBuilder = builder.AddAIAgent(
+        var agentBuilder = builder.AddChatClientAgent(
             AgentName,
             "You are a helpful assistant.",
             chatClientServiceKey: "chat-client");
@@ -531,7 +531,7 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
         if (withIsolation)
         {
             builder.Services.AddHttpContextAccessor();
-            builder.Services.AddSingleton<AgentIsolationKeyProvider, HeaderAgentIsolationKeyProvider>();
+            builder.Services.AddSingleton<IsolationKeyProvider, HeaderAgentIsolationKeyProvider>();
         }
         builder.AddOpenAIConversations();
         builder.AddOpenAIResponses();
@@ -570,7 +570,7 @@ public sealed class OpenAIResponsesIsolationTests : IAsyncDisposable
         GC.SuppressFinalize(this);
     }
 
-    private sealed class HeaderAgentIsolationKeyProvider : AgentIsolationKeyProvider
+    private sealed class HeaderAgentIsolationKeyProvider : IsolationKeyProvider
     {
         private readonly IHttpContextAccessor _httpContextAccessor;
 

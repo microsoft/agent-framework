@@ -318,8 +318,12 @@ public sealed class FoundryToolboxResponseLimitTests
         Assert.InRange(server.CompressedResponseBytes, 1, 1024);
     }
 
-    [Fact]
-    public async Task InvokeToolAsync_MultiEventSseWithinPerEventLimit_SucceedsAsync()
+    /// <summary>Recognizes standard SSE line endings between individually valid events.</summary>
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    [InlineData("\r")]
+    public async Task InvokeToolAsync_MultiEventSseWithinPerEventLimit_SucceedsAsync(string lineEnding)
     {
         // Arrange: 5 events of ~250 bytes each exceed the 512-byte per-event cap in aggregate,
         // but each individual event stays below 512 bytes.
@@ -328,6 +332,7 @@ public sealed class FoundryToolboxResponseLimitTests
         server.OversizedPayloadLength = 150;
         server.UseEventStream = true;
         server.ExtraSseEvents = 4;
+        server.SseLineEnding = lineEnding;
 
         var options = new FoundryToolboxServiceOptions
         {
@@ -451,6 +456,8 @@ public sealed class FoundryToolboxResponseLimitTests
 
         internal int ExtraSseEvents { get; set; }
 
+        internal string SseLineEnding { get; set; } = "\n";
+
         internal static async Task<OversizedToolboxLoopbackServer> StartAsync()
         {
             var builder = WebApplication.CreateBuilder();
@@ -564,7 +571,7 @@ public sealed class FoundryToolboxResponseLimitTests
                 sb.Append("event: message\ndata: ");
                 sb.Append(json);
                 sb.Append("\n\n");
-                bodyText = sb.ToString();
+                bodyText = sb.ToString().Replace("\n", this.SseLineEnding, StringComparison.Ordinal);
             }
             else
             {

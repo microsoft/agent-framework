@@ -212,6 +212,35 @@ public class ExecutorRouteGeneratorTests
         Assert.DoesNotContain(result.OutputCompilation.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error);
     }
 
+    /// <summary>Array messages and synchronous array results retain their types in generated routes.</summary>
+    [Fact]
+    public void SingleHandler_WithArrayResult_GeneratesTypedRoute()
+    {
+        // Arrange
+        var source = """
+            using Microsoft.Agents.AI.Workflows;
+
+            namespace TestNamespace;
+
+            public partial class TestExecutor : Executor
+            {
+                public TestExecutor() : base("test") { }
+
+                [MessageHandler]
+                private int[] Handle(string[] message, IWorkflowContext context) => [message.Length];
+            }
+            """;
+
+        // Act
+        var result = GeneratorTestHelper.RunGenerator(source);
+
+        // Assert
+        Assert.Empty(result.Diagnostics);
+        var generated = Assert.Single(result.RunResult.GeneratedTrees).ToString();
+        Assert.Contains(".AddHandler<string[], int[]>(this.Handle)", generated);
+        Assert.DoesNotContain(result.OutputCompilation.GetDiagnostics(), d => d.Severity == DiagnosticSeverity.Error);
+    }
+
     [Fact]
     public void IncrementalRun_ReorderedSendTypesKeepOutputButReplacementUpdatesIt()
     {
@@ -447,6 +476,36 @@ public class ExecutorRouteGeneratorTests
 
         var generated = result.RunResult.GeneratedTrees[0];
         SyntaxTreeAssert.RegisterSentMessageType(generated, "global::TestNamespace.SendMessage");
+    }
+
+    /// <summary>
+    /// Verifies that unrelated method annotations and omitted protocol types do not suppress a valid handler.
+    /// </summary>
+    [Fact]
+    public void Handler_WithOtherAttributeAndNullProtocolTypes_StillRegistersRoute()
+    {
+        // Arrange
+        const string Source = """
+            using System;
+            using Microsoft.Agents.AI.Workflows;
+
+            public partial class TestExecutor : Executor
+            {
+                public TestExecutor() : base("test") { }
+
+                [Obsolete("Use the new handler for new deployments.")]
+                [MessageHandler(Yield = null, Send = null)]
+                private void HandleMessage(string message, IWorkflowContext context) { }
+            }
+            """;
+
+        // Act
+        var result = GeneratorTestHelper.RunGenerator(Source);
+
+        // Assert
+        var generated = Assert.Single(result.RunResult.GeneratedTrees);
+        Assert.Empty(result.RunResult.Diagnostics);
+        SyntaxTreeAssert.AddHandler(generated, "this.HandleMessage", "string");
     }
 
     [Fact]
@@ -1371,6 +1430,41 @@ public class ExecutorRouteGeneratorTests
         // Executor's ConfigureProtocol is abstract — no base call needed.
         Assert.Contains("return protocolBuilder", generated);
         Assert.DoesNotContain("base.ConfigureProtocol", generated);
+    }
+
+    /// <summary>A protocol-only executor implements an abstract inherited protocol without calling it.</summary>
+    [Fact]
+    public void ProtocolOnly_InheritsAbstractProtocol_ImplementsItInGlobalNamespace()
+    {
+        // Arrange
+        const string Source = """
+            using Microsoft.Agents.AI.Workflows;
+
+            public abstract class AbstractExecutor : Executor
+            {
+                protected AbstractExecutor() : base("abstract") { }
+
+                protected abstract override ProtocolBuilder ConfigureProtocol(ProtocolBuilder protocolBuilder);
+            }
+
+            public sealed class DispatchNotice { }
+
+            [SendsMessage(typeof(DispatchNotice))]
+            [YieldsOutput(typeof(string))]
+            public partial class DispatchExecutor : AbstractExecutor { }
+            """;
+
+        // Act
+        var result = GeneratorTestHelper.RunGenerator(Source);
+
+        // Assert
+        Assert.Empty(result.Diagnostics);
+        var generated = Assert.Single(result.RunResult.GeneratedTrees);
+        SyntaxTreeAssert.HaveHierarchy(generated, "DispatchExecutor");
+        SyntaxTreeAssert.RegisterSentMessageType(generated, "global::DispatchNotice");
+        Assert.Contains(".YieldsOutput<string>()", generated.ToString());
+        Assert.DoesNotContain("base.ConfigureProtocol", generated.ToString());
+        Assert.DoesNotContain(result.OutputCompilation.GetDiagnostics(), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
     }
 
     #endregion

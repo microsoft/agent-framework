@@ -1,5 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Tasks;
@@ -58,6 +59,24 @@ public sealed class A2AAgentSessionTests
         Assert.Equal(JsonValueKind.Null, serialized.GetProperty("taskState").ValueKind);
         Assert.True(session.StateBag.TryGetValue<string>("destination", out var destination));
         Assert.Equal("Seattle", destination);
+    }
+
+    /// <summary>A non-object snapshot is rejected rather than being mistaken for a fresh A2A session.</summary>
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    public async Task DeserializeSessionAsync_RejectsNonObjectSnapshotAsync(string json)
+    {
+        // Arrange
+        var agent = new A2AAgent(Mock.Of<IA2AClient>());
+        using var snapshot = JsonDocument.Parse(json);
+
+        // Act
+        var exception = await Assert.ThrowsAsync<ArgumentException>("serializedState",
+            () => agent.DeserializeSessionAsync(snapshot.RootElement).AsTask());
+
+        // Assert
+        Assert.Contains("must be a JSON object", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -924,6 +924,14 @@ internal static class AgentsSamples
 
         new SampleDefinition
         {
+            Name = "Agent_With_FoundryLocal",
+            ProjectPath = "samples/02-agents/AgentProviders/foundry-local/Agent_With_FoundryLocal",
+            OptionalEnvironmentVariables = ["FOUNDRY_LOCAL_MODEL"],
+            SkipReason = "Requires local Foundry Local runtime and model download.",
+        },
+
+        new SampleDefinition
+        {
             Name = "Agent_With_ONNX",
             ProjectPath = "samples/02-agents/AgentProviders/onnx/Agent_With_ONNX",
             RequiredEnvironmentVariables = ["ONNX_MODEL_PATH"],
@@ -1172,6 +1180,15 @@ internal static class AgentsSamples
         {
             Name = "DevUI_Step01_BasicUsage",
             ProjectPath = "samples/02-agents/DevUI/DevUI_Step01_BasicUsage",
+            RequiredEnvironmentVariables = ["AZURE_OPENAI_ENDPOINT"],
+            OptionalEnvironmentVariables = ["AZURE_OPENAI_DEPLOYMENT_NAME"],
+            SkipReason = "ASP.NET Core web server that does not exit on its own.",
+        },
+
+        new SampleDefinition
+        {
+            Name = "DevUI_Step02_McpApprovals",
+            ProjectPath = "samples/02-agents/DevUI/DevUI_Step02_McpApprovals",
             RequiredEnvironmentVariables = ["AZURE_OPENAI_ENDPOINT"],
             OptionalEnvironmentVariables = ["AZURE_OPENAI_DEPLOYMENT_NAME"],
             SkipReason = "ASP.NET Core web server that does not exit on its own.",

@@ -25,7 +25,7 @@ using Microsoft.Agents.AI.Hosting.OpenAI;
 var builder = WebApplication.CreateBuilder(args);
 
 // Register your agents
-builder.AddAIAgent("assistant", "You are a helpful assistant.");
+builder.AddChatClientAgent("assistant", "You are a helpful assistant.");
 
 // Register DevUI services
 if (builder.Environment.IsDevelopment())
@@ -60,10 +60,10 @@ request so the decision can be matched to the exact function call shown in DevUI
 rather than trusting function details supplied by the caller.
 
 Configure a session store on every agent that exposes an
-`ApprovalRequiredAIFunction`:
+`ApprovalRequiredAIFunction` or a `HostedMcpServerTool` that requires approval:
 
 ```csharp
-builder.AddAIAgent("assistant", "You are a helpful assistant.")
+builder.AddChatClientAgent("assistant", "You are a helpful assistant.")
     .WithInMemorySessionStore();
 ```
 

@@ -42,11 +42,17 @@ from agent_framework import (
     add_usage_details,
     normalize_messages,
 )
+from agent_framework._agents import _tool_approval_source_ids  # pyright: ignore[reportPrivateUsage]
 from agent_framework._mcp import MCPTool
 from agent_framework._middleware import categorize_middleware
 from agent_framework._settings import load_settings
 from agent_framework._telemetry import mark_feature_used
-from agent_framework._tools import FunctionTool, ToolTypes
+from agent_framework._tools import (
+    _PARENT_SERVICE_SESSION_STATE_KEYS_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+    _PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+    FunctionTool,
+    ToolTypes,
+)
 from agent_framework._types import (
     AgentRunInputs,
     _get_data_bytes_as_str,  # pyright: ignore[reportPrivateUsage]
@@ -1559,6 +1565,14 @@ class RawGitHubCopilotAgent(BaseAgent, Generic[OptionsT]):
         approval_handler = self._function_approval_handler
         enforce = approval_handler is not None and ai_func.approval_mode == "always_require"
         runtime_kwargs = dict(function_invocation_kwargs) if function_invocation_kwargs is not None else {}
+        # Mirror the core function loop: approval middleware claims travel in a private kwargs channel and must reach
+        # tools only as context metadata, so agent tools that share the session keep parent approval state isolated.
+        claim = runtime_kwargs.pop(_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY, None)
+        runtime_kwargs.pop(_PARENT_SERVICE_SESSION_STATE_KEYS_CONTEXT_KEY, None)
+        claimed_approval_source_ids: frozenset[str] = (
+            cast("frozenset[str]", claim) if isinstance(claim, frozenset) else frozenset()
+        )
+        parent_approval_source_ids = _tool_approval_source_ids(self.middleware) | claimed_approval_source_ids
 
         async def handler(invocation: ToolInvocation) -> ToolResult:
             args: dict[str, Any] = invocation.arguments or {}
@@ -1584,6 +1598,7 @@ class RawGitHubCopilotAgent(BaseAgent, Generic[OptionsT]):
                     kwargs=runtime_kwargs,
                     parent_service_session_state_keys=parent_service_session_state_keys,
                 )
+                context.metadata[_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY] = parent_approval_source_ids
                 if ai_func.input_model:
                     args_instance = ai_func.input_model(**args)
                     result = await ai_func.invoke(
@@ -1601,7 +1616,7 @@ class RawGitHubCopilotAgent(BaseAgent, Generic[OptionsT]):
                     )
                 text = "\n".join(c.text for c in result if c.type == "text" and c.text)
                 return ToolResult(
-                    text_result_for_llm=text or str(result),
+                    text_result_for_llm=text,
                     result_type="success",
                 )
             except Exception as e:

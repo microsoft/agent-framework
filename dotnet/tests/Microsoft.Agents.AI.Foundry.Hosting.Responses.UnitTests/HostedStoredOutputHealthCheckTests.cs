@@ -8,6 +8,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Moq;
+using ChatCompletionOptions = OpenAI.Chat.ChatCompletionOptions;
 using CreateResponseOptions = OpenAI.Responses.CreateResponseOptions;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting.Responses.UnitTests;
@@ -66,6 +67,40 @@ public class HostedStoredOutputHealthCheckTests
         // Assert: the deployment is reported, and the agent named, before it can take traffic.
         Assert.Equal(HealthStatus.Unhealthy, result.Status);
         Assert.Contains("asks-to-store", (List<string>)result.Data["storingAgents"]);
+    }
+
+    /// <summary>Readiness distinguishes a known storage default from an explicit opt-out.</summary>
+    [Theory]
+    [InlineData(true, null, HealthStatus.Unhealthy)]
+    [InlineData(false, null, HealthStatus.Unhealthy)]
+    [InlineData(false, false, HealthStatus.Healthy)]
+    public async Task CheckHealthAsync_KnownRequestFormatsHonorStoredOutputSettingsAsync(bool responses, bool? storedOutput, HealthStatus expected)
+    {
+        // Arrange
+        const string AgentName = "known-request-format";
+        var agent = new ChatClientAgent(
+            NewSilentChatClient(),
+            new ChatClientAgentOptions
+            {
+                Name = AgentName,
+                ChatOptions = new ChatOptions
+                {
+                    RawRepresentationFactory = _ => responses
+                        ? new CreateResponseOptions { StoredOutputEnabled = storedOutput }
+                        : new ChatCompletionOptions { StoredOutputEnabled = storedOutput },
+                },
+            });
+        var check = BuildCheckFor(agent);
+
+        // Act
+        var result = await check.CheckHealthAsync(NewContext(), CancellationToken.None);
+
+        // Assert
+        Assert.Equal(expected, result.Status);
+        if (expected is HealthStatus.Unhealthy)
+        {
+            Assert.Equal(AgentName, Assert.Single(Assert.IsType<List<string>>(result.Data["storingAgents"])));
+        }
     }
 
     [Fact]

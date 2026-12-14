@@ -26,6 +26,59 @@ public sealed class JsonDocumentExtensionsTests
         Assert.Equal("inventory", record["label"]);
     }
 
+    /// <summary>A parsed response retains nested primitive lists and the explicit null field in a record.</summary>
+    [Fact]
+    public void ParseJsonValue_PreservesNestedListsAndExplicitNull()
+    {
+        // Arrange
+        const string Json = """{"measurements":[[1,2],[],[3]],"notes":null}""";
+        using var document = JsonDocument.Parse(Json);
+
+        // Act
+        var result = document.ParseJsonValue(Json);
+
+        // Assert
+        var record = Assert.IsType<Dictionary<string, object?>>(result);
+        Assert.Null(record["notes"]);
+        Assert.Collection(Assert.IsType<List<object?>>(record["measurements"]),
+            row => Assert.Equal(new object?[] { 1m, 2m }, Assert.IsType<List<object?>>(row)),
+            row => Assert.Empty(Assert.IsType<List<object?>>(row)),
+            row => Assert.Equal(3m, Assert.Single(Assert.IsType<List<object?>>(row))));
+    }
+
+    /// <summary>Without a declared schema, a nested object retains its own names and native scalar values.</summary>
+    [Fact]
+    public void ParseRecord_PreservesNestedObjectWithoutSchema()
+    {
+        // Arrange
+        using var document = JsonDocument.Parse("""{"item":{"sku":"P-20","count":4,"note":null}}""");
+
+        // Act
+        var record = document.ParseRecord(VariableType.RecordType);
+
+        // Assert
+        var item = Assert.IsType<Dictionary<string, object?>>(record["item"]);
+        Assert.Equal("P-20", Assert.IsType<string>(item["sku"]));
+        Assert.Equal(4, Assert.IsType<int>(item["count"]));
+        Assert.Null(item["note"]);
+    }
+
+    /// <summary>Typed arrays accept compatible null entries even when all entries are null.</summary>
+    [Fact]
+    public void ParseList_AllNullEntriesRequireADeclaredElementType()
+    {
+        // Arrange
+        using var document = JsonDocument.Parse("[null,null]");
+
+        // Act
+        var declared = document.ParseList(typeof(string[]));
+        var exception = Assert.Throws<DeclarativeActionException>(() => document.ParseList(VariableType.ListType));
+
+        // Assert
+        Assert.Collection(declared, Assert.Null, Assert.Null);
+        Assert.Contains("Unable to determine element type", exception.Message, StringComparison.Ordinal);
+    }
+
     /// <summary>Invalid input values are reported with the name of the workflow field that failed conversion.</summary>
     [Theory]
     [InlineData("""{"scheduled":"not-a-date"}""", "scheduled", typeof(DateTime))]

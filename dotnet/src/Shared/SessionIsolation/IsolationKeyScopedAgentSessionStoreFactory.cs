@@ -15,23 +15,23 @@ namespace Microsoft.Agents.AI.Hosting;
 /// <remarks>
 /// <para>
 /// A factory is created once per agent and holds the agent's <see cref="AgentSessionIsolationOptions"/> and the
-/// registered <see cref="AgentIsolationKeyProvider"/>. At the start of each run, the host asks the factory for a store.
+/// registered <see cref="IsolationKeyProvider"/>. At the start of each run, the host asks the factory for a store.
 /// The factory gets the caller's isolation key once and returns an <see cref="IsolationKeyScopedAgentSessionStore"/>
 /// that uses that key for the whole run.
 /// </para>
 /// <para>
 /// When no key is available, the key is required, and creating the store throws, unless
 /// <see cref="AgentSessionIsolationOptions.AllowMissingIsolationKey"/> is set for the agent. Agents without registered
-/// isolation settings require a key only when an <see cref="AgentIsolationKeyProvider"/> is registered.
+/// isolation settings require a key only when an <see cref="IsolationKeyProvider"/> is registered.
 /// </para>
 /// </remarks>
 internal sealed class IsolationKeyScopedAgentSessionStoreFactory
 {
-    private readonly AgentIsolationKeyProvider? _keyProvider;
+    private readonly IsolationKeyProvider? _keyProvider;
     private readonly bool _disabled;
     private readonly bool _keyRequired;
 
-    private IsolationKeyScopedAgentSessionStoreFactory(AgentIsolationKeyProvider? keyProvider, bool disabled, bool keyRequired)
+    private IsolationKeyScopedAgentSessionStoreFactory(IsolationKeyProvider? keyProvider, bool disabled, bool keyRequired)
     {
         this._keyProvider = keyProvider;
         this._disabled = disabled;
@@ -62,13 +62,13 @@ internal sealed class IsolationKeyScopedAgentSessionStoreFactory
             return new IsolationKeyScopedAgentSessionStoreFactory(keyProvider: null, disabled: true, keyRequired: false);
         }
 
-        AgentIsolationKeyProvider? keyProvider = services.GetService<AgentIsolationKeyProvider>();
+        IsolationKeyProvider? keyProvider = services.GetService<IsolationKeyProvider>();
         bool keyRequired = options is null ? keyProvider is not null : !options.AllowMissingIsolationKey;
         return new IsolationKeyScopedAgentSessionStoreFactory(keyProvider, disabled: false, keyRequired);
     }
 
     /// <summary>
-    /// Creates the store for a run, asking the <see cref="AgentIsolationKeyProvider"/> for the caller's key once.
+    /// Creates the store for a run, asking the <see cref="IsolationKeyProvider"/> for the caller's key once.
     /// </summary>
     /// <param name="store">The agent's session store.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
@@ -97,7 +97,7 @@ internal sealed class IsolationKeyScopedAgentSessionStoreFactory
     /// </summary>
     /// <param name="store">The agent's session store.</param>
     /// <param name="isolationKey">
-    /// The caller's isolation key, read from the <see cref="AgentIsolationKeyProvider"/> while the caller's request was
+    /// The caller's isolation key, read from the <see cref="IsolationKeyProvider"/> while the caller's request was
     /// active, or <see langword="null"/> when none was available.
     /// </param>
     /// <returns>The store to use for the run.</returns>
@@ -123,7 +123,7 @@ internal sealed class IsolationKeyScopedAgentSessionStoreFactory
         {
             throw new InvalidOperationException(
                 "An agent isolation key is required for this agent's sessions, but none was available. " +
-                "Register an AgentIsolationKeyProvider (for example with UseClaimsBasedAgentIsolation) that returns a key " +
+                "Register an IsolationKeyProvider (for example with UseClaimsBasedAgentIsolation) that returns a key " +
                 "for every caller, or set AgentSessionIsolationOptions.AllowMissingIsolationKey for the agent's session store.");
         }
 

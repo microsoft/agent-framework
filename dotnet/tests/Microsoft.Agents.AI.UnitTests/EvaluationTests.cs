@@ -17,6 +17,49 @@ namespace Microsoft.Agents.AI.UnitTests;
 /// </summary>
 public sealed class EvaluationTests
 {
+    /// <summary>Without a user turn, the conversation is evaluated as a response to an empty query.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SplitConversation_NoUserTurnPreservesAllResponseMessages(bool full)
+    {
+        // Arrange
+        ChatMessage[] conversation =
+        [
+            new(ChatRole.System, "Report the state of the batch."),
+            new(ChatRole.Assistant, "The batch completed."),
+        ];
+        var splitter = full ? ConversationSplitters.Full : ConversationSplitters.LastTurn;
+
+        // Act
+        var (query, response) = splitter.Split(conversation);
+
+        // Assert
+        Assert.Empty(query);
+        Assert.Equal(conversation, response);
+    }
+
+    /// <summary>A completed item passes only when every evaluator explicitly reports a pass.</summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(null, false)]
+    public void DetailedItemPassRequiresAllEvaluatorDecisions(bool? secondDecision, bool expectedPassed)
+    {
+        // Arrange
+        EvalItemResult complete = new("evaluated", "completed",
+            [new EvalScoreResult("relevance", 4, Passed: true), new EvalScoreResult("clarity", 4, secondDecision)]);
+        EvalItemResult noScores = new("no-results", "completed", []);
+
+        // Act
+        bool completePassed = complete.IsPassed;
+        bool noScoresPassed = noScores.IsPassed;
+
+        // Assert
+        Assert.Equal(expectedPassed, completePassed);
+        Assert.False(noScoresPassed);
+    }
+
     private static EvalItem CreateItem(
         string query = "What is the weather?",
         string response = "The weather in Seattle is sunny and 72°F.",
@@ -541,6 +584,64 @@ public sealed class EvaluationTests
         Assert.True(results.AllPassed);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AgentEvaluationResults_MetricWithErrorDiagnostic_Fails(bool withNonFailingInterpretation)
+    {
+        // Arrange
+        EvaluationMetric metric = withNonFailingInterpretation
+            ? new NumericMetric("Relevance", 5.0)
+            {
+                Interpretation = new EvaluationMetricInterpretation(EvaluationRating.Exceptional, failed: false),
+            }
+            : new EvaluationMetric("Relevance");
+        metric.AddDiagnostics(EvaluationDiagnostic.Error("Evaluator failed."));
+        var evalResult = new EvaluationResult(metric);
+
+        // Act
+        var results = new AgentEvaluationResults("test", [evalResult]);
+
+        // Assert
+        Assert.Equal(1, results.Total);
+        Assert.Equal(0, results.Passed);
+        Assert.Equal(1, results.Failed);
+        Assert.False(results.AllPassed);
+        var exception = Assert.Throws<InvalidOperationException>(() => results.AssertAllPassed());
+        Assert.Contains("0 passed", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("1 failed", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AgentEvaluationResults_MetricWithNonErrorDiagnostics_Passes()
+    {
+        // Arrange
+        var scoredMetric = new NumericMetric("Relevance", 5.0)
+        {
+            Interpretation = new EvaluationMetricInterpretation(EvaluationRating.Exceptional, failed: false),
+        };
+        scoredMetric.AddDiagnostics(
+            EvaluationDiagnostic.Informational("Model's evaluation chain of thought."),
+            EvaluationDiagnostic.Warning("Non-fatal evaluation warning."));
+
+        var informationalMetric = new NumericMetric("LatencyMs", 120.0);
+        informationalMetric.AddDiagnostics(
+            EvaluationDiagnostic.Informational("Timing note."),
+            EvaluationDiagnostic.Warning("Timing jitter."));
+
+        var evalResult = new EvaluationResult(scoredMetric, informationalMetric);
+
+        // Act
+        var results = new AgentEvaluationResults("test", [evalResult]);
+
+        // Assert
+        Assert.Equal(1, results.Total);
+        Assert.Equal(1, results.Passed);
+        Assert.Equal(0, results.Failed);
+        Assert.True(results.AllPassed);
+        results.AssertAllPassed();
+    }
+
     [Fact]
     public void AgentEvaluationResults_SubResults_AllPassedChecksChildren()
     {
@@ -819,6 +920,29 @@ public sealed class EvaluationTests
         results.AssertDimensionScoreAtLeast("optional", 3.0);
     }
 
+    /// <summary>A dimension marked applicable cannot pass a score gate without a numeric score.</summary>
+    [Fact]
+    public void AssertDimensionScoreAtLeast_ApplicableNullScoreReportsOffender()
+    {
+        // Arrange
+        var detailed = new EvalItemResult("item-1", "pass",
+        [
+            new EvalScoreResult("writing", 1.0, Passed: true)
+            {
+                Dimensions = [new RubricScore("clarity", Score: null, Applicable: true, Weight: 1, Reason: "not scored")],
+            },
+        ]);
+        var results = BuildResultsWithDetailed(detailed);
+
+        // Act
+        var error = Assert.Throws<InvalidOperationException>(
+            () => results.AssertDimensionScoreAtLeast("clarity", 3.0, evaluator: "writing", requireApplicable: true));
+
+        // Assert
+        Assert.Contains("item-1/writing/clarity=null", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("not applicable", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AssertDimensionScoreAtLeast_RequireApplicable_ThrowsWhenMissing()
     {
@@ -865,6 +989,43 @@ public sealed class EvaluationTests
         Assert.Contains("not found", ex.Message);
     }
 
+    /// <summary>Workflow-level gates find dimension data in child results and respect evaluator filtering.</summary>
+    [Fact]
+    public void AssertDimensionScoreAtLeast_UsesMatchingChildEvaluator()
+    {
+        // Arrange
+        var child = BuildResultsWithDetailed(new EvalItemResult("draft-1", "completed",
+        [
+            new EvalScoreResult("writing", 0.9, Passed: true)
+            {
+                Dimensions = [new RubricScore("clarity", Score: 4, Applicable: true, Weight: 1, Reason: "clear")],
+            },
+            new EvalScoreResult("policy", 0.4, Passed: false)
+            {
+                Dimensions = [new RubricScore("clarity", Score: 2, Applicable: true, Weight: 1, Reason: "unclear")],
+            },
+        ]));
+        var top = new AgentEvaluationResults("workflow", [])
+        {
+            SubResults = new Dictionary<string, AgentEvaluationResults>
+            {
+                ["empty"] = BuildResultsWithDetailed(),
+                ["writer"] = child,
+            },
+        };
+
+        // Act
+        top.AssertDimensionScoreAtLeast("clarity", 3, evaluator: "writing");
+        var low = Assert.Throws<InvalidOperationException>(() => top.AssertDimensionScoreAtLeast("clarity", 3, evaluator: "policy"));
+        var missing = Assert.Throws<InvalidOperationException>(() => top.AssertDimensionScoreAtLeast("accuracy", 3, evaluator: "writing"));
+
+        // Assert
+        Assert.Contains("draft-1/policy/clarity=2", low.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("not found", low.Message, StringComparison.Ordinal);
+        Assert.Contains("Dimension 'accuracy' was not found", missing.Message, StringComparison.Ordinal);
+        Assert.Contains("evaluator 'writing'", missing.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AssertNoFailedItems_AllPassing_DoesNotThrow()
     {
@@ -894,6 +1055,24 @@ public sealed class EvaluationTests
         var ex = Assert.Throws<InvalidOperationException>(() => results.AssertNoFailedItems());
         Assert.Contains("item-1:fail", ex.Message);
         Assert.Contains("item-2:errored", ex.Message);
+    }
+
+    /// <summary>A large evaluation failure reports representative items and the number omitted.</summary>
+    [Fact]
+    public void AssertNoFailedItems_SummarizesLongFailureList()
+    {
+        // Arrange
+        var results = BuildResultsWithDetailed(
+            Enumerable.Range(1, 8).Select(i => new EvalItemResult($"example-{i}", "fail", [new EvalScoreResult("relevance", 0.2, Passed: false)])).ToArray());
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => results.AssertNoFailedItems());
+
+        // Assert
+        Assert.Contains("example-1:fail", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("example-5:fail", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("example-6:fail", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("(+3 more)", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -2032,6 +2211,79 @@ public sealed class EvaluationTests
         Assert.Equal(2, stub.Calls.Count);
         Assert.Equal(2, results.Items.Count);
         Assert.Equal(2, results.Total);
+    }
+
+    [Fact]
+    public async Task EvaluateAsync_CompositeEvaluatorWithThrowingEvaluator_CountsItemAsFailedAsync()
+    {
+        // Arrange
+        var agent = new TestAIAgent
+        {
+            RunAsyncFunc = (_, _, _, _) => Task.FromResult(new AgentResponse(new ChatMessage(ChatRole.Assistant, "Paris."))),
+        };
+        using var chatClient = new StubChatClient();
+        var evaluator = new CompositeEvaluator(new ThrowingEvaluator("Relevance"));
+
+        // Act
+        var results = await agent.EvaluateAsync(
+            ["What is the capital of France?"],
+            evaluator,
+            new ChatConfiguration(chatClient));
+
+        // Assert
+        Assert.Equal(1, results.Total);
+        Assert.Equal(0, results.Passed);
+        Assert.Equal(1, results.Failed);
+        Assert.False(results.AllPassed);
+        var metric = Assert.Single(results.Items[0].Metrics.Values);
+        Assert.Equal("Relevance", metric.Name);
+        Assert.Null(metric.Interpretation);
+        Assert.True(metric.ContainsDiagnostics(static d => d.Severity == EvaluationDiagnosticSeverity.Error));
+        Assert.Throws<InvalidOperationException>(() => results.AssertAllPassed());
+    }
+
+    [Fact]
+    public async Task EvaluateAsync_CompositeEvaluatorWithMixedPassingAndThrowingEvaluators_CountsItemAsFailedAsync()
+    {
+        // Arrange
+        var agent = new TestAIAgent
+        {
+            RunAsyncFunc = (_, _, _, _) => Task.FromResult(new AgentResponse(new ChatMessage(ChatRole.Assistant, "Paris."))),
+        };
+        using var chatClient = new StubChatClient();
+        var evaluator = new CompositeEvaluator(new StubEvaluator(), new ThrowingEvaluator("Relevance"));
+
+        // Act
+        var results = await agent.EvaluateAsync(
+            ["What is the capital of France?"],
+            evaluator,
+            new ChatConfiguration(chatClient));
+
+        // Assert
+        Assert.Equal(1, results.Total);
+        Assert.Equal(0, results.Passed);
+        Assert.Equal(1, results.Failed);
+        Assert.False(results.AllPassed);
+        Assert.Equal(2, results.Items[0].Metrics.Count);
+        Assert.True(results.Items[0].Metrics.ContainsKey("stub_check"));
+        Assert.True(results.Items[0].Metrics["Relevance"].ContainsDiagnostics(static d => d.Severity == EvaluationDiagnosticSeverity.Error));
+        Assert.Throws<InvalidOperationException>(() => results.AssertAllPassed());
+    }
+
+    /// <summary>Stub IEvaluator that always throws to exercise CompositeEvaluator error diagnostics.</summary>
+    private sealed class ThrowingEvaluator(string metricName) : IEvaluator
+    {
+        public IReadOnlyCollection<string> EvaluationMetricNames { get; } = [metricName];
+
+        public ValueTask<EvaluationResult> EvaluateAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatResponse modelResponse,
+            ChatConfiguration? chatConfiguration = null,
+            IEnumerable<EvaluationContext>? additionalContext = null,
+            CancellationToken cancellationToken = default)
+        {
+            throw new InvalidOperationException("HTTP 400 (invalid_request_error: unsupported_value): temperature");
+        }
     }
 
     /// <summary>Stub IEvaluator that records calls and returns a fixed BooleanMetric.</summary>

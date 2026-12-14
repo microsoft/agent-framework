@@ -299,6 +299,42 @@ public sealed class ScopedContentProcessorTests
         Assert.Equal(ExecutionMode.EvaluateInline, executionMode);
     }
 
+    /// <summary>File and download requests select scopes for their own operation, not the upload-text scope.</summary>
+    [Theory]
+    [InlineData((int)Activity.UploadFile, (int)ProtectionScopeActivities.UploadFile)]
+    [InlineData((int)Activity.DownloadFile, (int)ProtectionScopeActivities.DownloadFile)]
+    [InlineData((int)Activity.DownloadText, (int)ProtectionScopeActivities.DownloadText)]
+    public void CheckApplicableScopes_SelectsScopeForRequestActivity(int activity, int scopeActivity)
+    {
+        // Arrange
+        ProcessContentRequest request = CreateProcessContentRequest((Activity)activity);
+        ProtectionScopesResponse scopes = new()
+        {
+            Scopes =
+            [
+                new()
+                {
+                    Activities = ProtectionScopeActivities.UploadText,
+                    Locations = [new("microsoft.graph.policyLocationApplication", "app-123")],
+                    ExecutionMode = ExecutionMode.EvaluateOffline,
+                },
+                new()
+                {
+                    Activities = (ProtectionScopeActivities)scopeActivity,
+                    Locations = [new("microsoft.graph.policyLocationApplication", "app-123")],
+                    ExecutionMode = ExecutionMode.EvaluateInline,
+                },
+            ],
+        };
+
+        // Act
+        (bool shouldProcess, _, ExecutionMode mode) = ScopedContentProcessor.CheckApplicableScopes(request, scopes);
+
+        // Assert
+        Assert.True(shouldProcess);
+        Assert.Equal(ExecutionMode.EvaluateInline, mode);
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("/sites/marketing")]
@@ -1697,11 +1733,11 @@ public sealed class ScopedContentProcessorTests
         };
     }
 
-    private static ProcessContentRequest CreateProcessContentRequest()
+    private static ProcessContentRequest CreateProcessContentRequest(Activity activity = Activity.UploadText)
     {
         PurviewTextContent content = new("Test content");
         ProcessConversationMetadata metadata = new(content, "msg-123", false, "Test message", "test-correlation-id");
-        ActivityMetadata activityMetadata = new(Activity.UploadText);
+        ActivityMetadata activityMetadata = new(activity);
         DeviceMetadata deviceMetadata = new()
         {
             OperatingSystemSpecifications = new()

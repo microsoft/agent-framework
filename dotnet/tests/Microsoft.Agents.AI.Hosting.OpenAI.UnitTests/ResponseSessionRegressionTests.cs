@@ -87,8 +87,8 @@ public sealed class ResponseSessionRegressionTests
         builder.AddAIAgent(AgentName, (_, _) => agent)
             .WithSessionStore(
                 (_, _) => new InMemoryAgentSessionStore(),
-                ServiceLifetime.Scoped,
-                configureIsolation: o => o.DisableIsolationKeyProvider = true);
+                configureIsolation: o => o.DisableIsolationKeyProvider = true,
+                lifetime: ServiceLifetime.Scoped);
         builder.AddOpenAIResponses();
 
         await using WebApplication app = builder.Build();
@@ -126,7 +126,7 @@ public sealed class ResponseSessionRegressionTests
     {
         // Arrange
         WebApplicationBuilder builder = CreateBuilder(validateScopes: true);
-        IHostedAgentBuilder agentBuilder = builder.AddAIAgent(
+        IAgentHostBuilder agentBuilder = builder.AddAIAgent(
             AgentName,
             (_, name) => new ChatClientAgent(new TestHelpers.SimpleMockChatClient(), name: name),
             ServiceLifetime.Scoped);
@@ -172,8 +172,8 @@ public sealed class ResponseSessionRegressionTests
         builder.AddAIAgent(AgentName, (_, _) => agent)
             .WithSessionStore(
                 (_, _) => storeTracker.CreateStore(),
-                ServiceLifetime.Scoped,
-                configureIsolation: o => o.DisableIsolationKeyProvider = true);
+                configureIsolation: o => o.DisableIsolationKeyProvider = true,
+                lifetime: ServiceLifetime.Scoped);
         builder.AddOpenAIResponses();
 
         await using WebApplication app = builder.Build();

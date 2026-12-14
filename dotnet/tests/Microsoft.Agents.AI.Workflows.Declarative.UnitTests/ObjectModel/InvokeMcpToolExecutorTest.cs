@@ -2536,6 +2536,69 @@ public sealed class InvokeMcpToolExecutorTest(ITestOutputHelper output) : Workfl
     }
 
     /// <summary>
+    /// Verifies that changing the conversation variable while approval is pending does not change
+    /// the conversation that receives the tool result, with or without a checkpoint/restore cycle.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InvokeMcpToolCaptureResponseUsesInitialConversationIdNotMutatedAsync(bool restore)
+    {
+        // Arrange
+        const string InitialConversationId = "initial-conversation";
+        const string MutatedConversationId = "mutated-conversation";
+
+        this.State.Set("TargetConversation", FormulaValue.New(InitialConversationId));
+        this.State.InitializeSystem();
+        this.State.Bind();
+
+        InvokeMcpTool.Builder builder = new()
+        {
+            Id = this.CreateActionId(),
+            DisplayName = this.FormatDisplayName(nameof(InvokeMcpToolCaptureResponseUsesInitialConversationIdNotMutatedAsync)),
+            ServerUrl = new StringExpression.Builder(StringExpression.Literal(TestServerUrl)),
+            ToolName = new StringExpression.Builder(StringExpression.Literal(TestToolName)),
+            ConversationId = new StringExpression.Builder(
+                StringExpression.Variable(PropertyPath.TopicVariable("TargetConversation"))),
+            RequireApproval = new BoolExpression.Builder(BoolExpression.Literal(true)),
+        };
+        InvokeMcpTool model = AssignParent<InvokeMcpTool>(builder);
+        MockMcpToolProvider mockProvider = new();
+        MockAgentProvider mockAgentProvider = new();
+        InvokeMcpToolExecutor action = new(model, mockProvider.Object, mockAgentProvider.Object, this.State);
+        List<ExternalInputRequest> emittedRequests = [];
+        Mock<IWorkflowContext> mockContext = CreateMockWorkflowContextWithStateStore(emittedRequests);
+        await action.HandleAsync(new ActionExecutorResult(action.Id), mockContext.Object, CancellationToken.None);
+        if (restore)
+        {
+            await InvokeProtectedMethodAsync(action, "OnCheckpointingAsync", mockContext.Object, CancellationToken.None);
+            await action.ResetAsync();
+            await InvokeProtectedMethodAsync(action, "OnCheckpointRestoredAsync", mockContext.Object, CancellationToken.None);
+        }
+
+        this.State.Set("TargetConversation", FormulaValue.New(MutatedConversationId));
+        this.State.Bind();
+        ExternalInputResponse response = await ApproveDiscoveryAsync(action, mockContext.Object, emittedRequests);
+
+        // Act
+        await action.CaptureResponseAsync(mockContext.Object, response, CancellationToken.None);
+
+        // Assert
+        mockAgentProvider.Verify(
+            provider => provider.CreateMessageAsync(
+                InitialConversationId,
+                It.IsAny<ChatMessage>(),
+                It.IsAny<CancellationToken>()),
+            Times.Once);
+        mockAgentProvider.Verify(
+            provider => provider.CreateMessageAsync(
+                MutatedConversationId,
+                It.IsAny<ChatMessage>(),
+                It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    /// <summary>
     /// Verifies that the approval snapshot survives a checkpoint/restore cycle.
     /// After restore, the originally-approved tool name must still be used even if state was mutated.
     /// </summary>
@@ -3111,6 +3174,102 @@ public sealed class InvokeMcpToolExecutorTest(ITestOutputHelper output) : Workfl
         // Assert - both invocations executed with their own approved tool names; nothing pending.
         Assert.Equal([ToolA, ToolB], capturedToolNames);
         Assert.Empty(liveSnapshots);
+    }
+
+    [Fact]
+    public async Task InvokeMcpToolCaptureResponseRequiresApprovalToMatchRespondedRequestAsync()
+    {
+        // Arrange
+        const string ToolA = "tool_alpha";
+        const string ToolB = "tool_beta";
+
+        this.State.Set("TargetTool", FormulaValue.New(ToolA));
+        this.State.InitializeSystem();
+        this.State.Bind();
+
+        InvokeMcpTool model = this.CreateModelWithVariableToolName(
+            displayName: nameof(InvokeMcpToolCaptureResponseRequiresApprovalToMatchRespondedRequestAsync),
+            serverUrl: TestServerUrl,
+            variableName: "TargetTool");
+
+        List<string?> capturedToolNames = [];
+        MetadataAwareMockMcpToolHandler mockProvider = new();
+        mockProvider.Setup(p => p.InvokeToolAsync(
+                It.IsAny<string>(),
+                It.IsAny<string?>(),
+                It.IsAny<string>(),
+                It.IsAny<IDictionary<string, object?>?>(),
+                It.IsAny<IDictionary<string, string>?>(),
+                It.IsAny<string?>(),
+                It.IsAny<CancellationToken>()))
+            .Callback<string, string?, string, IDictionary<string, object?>?, IDictionary<string, string>?, string?, CancellationToken>(
+                (_, _, toolName, _, _, _, _) =>
+                {
+                    if (!string.Equals(toolName, ListToolsToolName, StringComparison.Ordinal))
+                    {
+                        capturedToolNames.Add(toolName);
+                    }
+                })
+            .ReturnsAsync(new McpServerToolResultContent("capture-call-id")
+            {
+                Outputs = [new TextContent("ok")]
+            });
+        MockAgentProvider mockAgentProvider = new();
+        InvokeMcpToolExecutor action = new(model, mockProvider.Object, mockAgentProvider.Object, this.State);
+
+        List<ExternalInputRequest> emittedRequests = [];
+        Mock<IWorkflowContext> mockContext = CreateMockWorkflowContext(emittedRequests);
+
+        ConcurrentDictionary<string, ApprovalSnapshot> liveSnapshots = (ConcurrentDictionary<string, ApprovalSnapshot>)typeof(InvokeMcpToolExecutor)
+            .GetField("_approvalSnapshots", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .GetValue(action)!;
+
+        await action.HandleAsync(new ActionExecutorResult(action.Id), mockContext.Object, CancellationToken.None);
+        this.State.Set("TargetTool", FormulaValue.New(ToolB));
+        this.State.Bind();
+        await action.HandleAsync(new ActionExecutorResult(action.Id), mockContext.Object, CancellationToken.None);
+
+        await ApproveDiscoveryAsync(action, mockContext.Object, emittedRequests, emittedRequests[0]);
+        ExternalInputRequest requestA = emittedRequests[emittedRequests.Count - 1];
+        await ApproveDiscoveryAsync(action, mockContext.Object, emittedRequests, emittedRequests[1]);
+        ExternalInputRequest requestB = emittedRequests[emittedRequests.Count - 1];
+        int requestCount = emittedRequests.Count;
+
+        ToolApprovalRequestContent approvalB = requestB.AgentResponse.Messages
+            .SelectMany(m => m.Contents)
+            .OfType<ToolApprovalRequestContent>()
+            .Single();
+        ExternalInputResponse mismatchedResponse = Assert.IsType<ExternalInputResponse>(
+            ((IExternalRequestEnvelope)requestA).CreateResponse(
+                [new ChatMessage(ChatRole.User, [approvalB.CreateResponse(approved: true)])]));
+        Assert.NotEqual(approvalB.RequestId, mismatchedResponse.RequestId);
+
+        // Act
+        await action.CaptureResponseAsync(mockContext.Object, mismatchedResponse, CancellationToken.None);
+
+        // Assert - a response to request A cannot complete request B; both stay pending.
+        Assert.Empty(capturedToolNames);
+        Assert.Equal(2, liveSnapshots.Count);
+        Assert.Equal(requestCount, emittedRequests.Count);
+
+        // Act - responses correlated to their own requests still complete.
+        await action.CaptureResponseAsync(mockContext.Object, CreateCorrelatedApprovalResponse(requestA), CancellationToken.None);
+        await action.CaptureResponseAsync(mockContext.Object, CreateCorrelatedApprovalResponse(requestB), CancellationToken.None);
+
+        // Assert
+        Assert.Equal([ToolA, ToolB], capturedToolNames);
+        Assert.Empty(liveSnapshots);
+
+        static ExternalInputResponse CreateCorrelatedApprovalResponse(ExternalInputRequest request)
+        {
+            ToolApprovalRequestContent approval = request.AgentResponse.Messages
+                .SelectMany(m => m.Contents)
+                .OfType<ToolApprovalRequestContent>()
+                .Single();
+            return Assert.IsType<ExternalInputResponse>(
+                ((IExternalRequestEnvelope)request).CreateResponse(
+                    [new ChatMessage(ChatRole.User, [approval.CreateResponse(approved: true)])]));
+        }
     }
 
     [Fact]

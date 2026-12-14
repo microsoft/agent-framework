@@ -2,18 +2,68 @@
 
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.Dynamic;
 using System.Linq;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
 using Microsoft.Agents.ObjectModel;
 using Microsoft.Extensions.AI;
+using Microsoft.PowerFx.Functions;
 using Microsoft.PowerFx.Types;
 
 namespace Microsoft.Agents.AI.Workflows.Declarative.UnitTests.Extensions;
 
 public class FormulaValueExtensionsTests
 {
+    /// <summary>Power Fx errors keep their diagnostic text instead of being persisted as successful values.</summary>
+    [Fact]
+    public void FormulaErrorFormatsDiagnosticAndCannotBeStoredAsData()
+    {
+        // Arrange
+        var error = FormulaValue.NewError(new Microsoft.PowerFx.ExpressionError { Message = "The invoice total is unavailable." });
+
+        // Act
+        string display = error.Format();
+        var exception = Assert.Throws<DeclarativeModelException>(() => error.ToDataValue());
+
+        // Assert
+        Assert.StartsWith($"Error:{Environment.NewLine}", display, StringComparison.Ordinal);
+        Assert.Contains("The invoice total is unavailable.", display, StringComparison.Ordinal);
+        Assert.Contains(nameof(ErrorValue), exception.Message, StringComparison.Ordinal);
+        Assert.Equal(DataType.Unspecified, error.GetDataType());
+    }
+
+    /// <summary>Scalar schemas preserve the distinctions used by the declarative object model.</summary>
+    [Fact]
+    public void ScalarFormulaTypesMapToDeclarativeSchemaTypes()
+    {
+        // Arrange
+        (FormulaType Formula, DataType Schema)[] cases =
+        [
+            (FormulaType.Boolean, DataType.Boolean),
+            (FormulaType.Decimal, DataType.Number),
+            (FormulaType.Number, DataType.Float),
+            (FormulaType.Date, DataType.Date),
+            (FormulaType.DateTime, DataType.DateTime),
+            (FormulaType.Time, DataType.Time),
+            (FormulaType.String, DataType.String),
+            (FormulaType.Blank, DataType.Blank),
+            (FormulaType.Color, DataType.Color),
+            (FormulaType.Guid, DataType.Guid),
+            (FormulaType.Blob, DataType.File),
+            (FormulaType.UntypedObject, DataType.Any),
+            (FormulaType.Unknown, DataType.Unspecified),
+        ];
+
+        // Act
+        var mapped = cases.Select(item => item.Formula.ToDataType()).ToArray();
+
+        // Assert
+        Assert.Equal(cases.Select(item => item.Schema), mapped);
+    }
+
     /// <summary>Workflow records and tables restore chat message identifiers and content in order.</summary>
     [Theory]
     [InlineData(false)]
@@ -87,6 +137,55 @@ public class FormulaValueExtensionsTests
 
         // Assert
         Assert.True(JsonNode.DeepEquals(expected, actual), $"Unexpected table JSON: {actual}");
+    }
+
+    /// <summary>Timestamp rows retain their time of day through conversion to and from workflow state.</summary>
+    [Fact]
+    public void TimestampTableRoundTripPreservesTimesAndOrder()
+    {
+        // Arrange
+        DateTime start = new(2026, 6, 15, 9, 30, 0, DateTimeKind.Utc);
+        object values = new[] { start, start.AddHours(2) };
+
+        // Act
+        var restored = Assert.IsAssignableFrom<TableValue>(values.ToFormula().ToDataValue().ToFormula());
+
+        // Assert
+        Assert.Equal(FormulaType.DateTime, restored.Type.GetFieldType("Value"));
+        Assert.Equal([start, start.AddHours(2)], restored.Rows.Select(
+            row => Assert.IsType<DateTimeValue>(row.Value.GetField("Value")).GetConvertedValue(TimeZoneInfo.Utc)));
+    }
+
+    /// <summary>A table of durations preserves its time schema and ordered values when checkpointed.</summary>
+    [Fact]
+    public void DurationTableRoundTripPreservesTimeSchemaAndOrder()
+    {
+        // Arrange
+        TimeSpan[] durations = [TimeSpan.FromMinutes(45), TimeSpan.FromHours(2)];
+
+        // Act
+        var restored = Assert.IsAssignableFrom<TableValue>(durations.ToFormula().ToDataValue().ToFormula());
+
+        // Assert
+        Assert.Equal(FormulaType.Time, restored.Type.GetFieldType("Value"));
+        Assert.Equal(durations, restored.Rows.Select(
+            row => Assert.IsType<TimeValue>(row.Value.GetField("Value")).Value));
+    }
+
+    /// <summary>An empty set of dynamic rows has no schema fields until rows are provided.</summary>
+    [Fact]
+    public void EmptyDynamicTableHasNoRowsOrSchemaFields()
+    {
+        // Arrange
+        object values = Array.Empty<ExpandoObject>();
+
+        // Act
+        var table = Assert.IsAssignableFrom<TableValue>(values.ToFormula());
+        var schema = Assert.IsType<TableDataType>(table.GetDataType());
+
+        // Assert
+        Assert.Empty(table.Rows);
+        Assert.Empty(schema.Properties);
     }
 
     /// <summary>Nested workflow state retains scalar and table values after an object-model round trip.</summary>
@@ -270,6 +369,76 @@ public class FormulaValueExtensionsTests
         VoidValue formulaValue = FormulaValue.NewVoid();
         Assert.Equal(DataType.Unspecified, formulaValue.GetDataType());
         Assert.IsType<BlankDataValue>(formulaValue.ToDataValue());
+        Assert.Empty(formulaValue.Format());
+    }
+
+    /// <summary>A missing formula schema and a typed unset variable produce distinct blanks.</summary>
+    [Fact]
+    public void BlankCreationPreservesDeclaredTypeAndCanBePersisted()
+    {
+        // Arrange
+        FormulaType? unknownSchema = null;
+        FormulaValue? missingValue = null;
+
+        // Act
+        FormulaValue untyped = unknownSchema.NewBlank();
+        FormulaValue typed = FormulaType.String.NewBlank();
+        object checkpoint = missingValue.AsPortable();
+
+        // Assert
+        Assert.Equal(FormulaType.Blank, Assert.IsType<BlankValue>(untyped).Type);
+        Assert.Equal(FormulaType.String, Assert.IsType<BlankValue>(typed).Type);
+        Assert.IsType<BlankValue>(new PortableValue(checkpoint).ToFormula());
+    }
+
+    /// <summary>Non-scalar formula values expose their schema even when they are not workflow literals.</summary>
+    [Fact]
+    public void SpecialFormulaValuesExposeSchemasAndRenderDiagnostics()
+    {
+        // Arrange
+        Color color = Color.FromArgb(20, 40, 60);
+        using var document = JsonDocument.Parse("""{"item":"notebook"}""");
+        FormulaValue colorValue = FormulaValue.New(color);
+        FormulaValue attachment = FormulaValue.NewBlob(new byte[] { 10, 20, 30 });
+        FormulaValue untyped = FormulaValue.New(new JsonUntypedObject(document.RootElement));
+
+        // Act
+        var schemas = new[] { colorValue, attachment, untyped }.Select(value => value.GetDataType()).ToArray();
+
+        // Assert
+        Assert.Equal(new DataType[] { DataType.Color, DataType.File, DataType.Any }, schemas);
+        Assert.Equal(color.ToString(), colorValue.Format());
+        Assert.Equal("[BlobValue]", attachment.Format());
+        Assert.Equal("[BlobValue]", attachment.ToJson().GetValue<string>());
+    }
+
+    /// <summary>An untyped sequence with no concrete first item does not infer a column.</summary>
+    [Fact]
+    public void NullOnlyUntypedSequenceHasNoInferredColumn()
+    {
+        // Arrange
+        object?[] source = [null];
+
+        // Act
+        var table = Assert.IsAssignableFrom<TableValue>(source.ToFormula());
+
+        // Assert
+        Assert.Empty(table.Rows);
+        Assert.Empty(table.Type.FieldNames);
+    }
+
+    /// <summary>Inferring the schema of a dynamic table requires a record, not a scalar row.</summary>
+    [Fact]
+    public void DynamicTableSchemaRejectsScalarRows()
+    {
+        // Arrange
+        object rows = new[] { 42 };
+
+        // Act
+        var exception = Assert.Throws<DeclarativeModelException>(() => rows.GetFormulaType());
+
+        // Assert
+        Assert.Contains(nameof(Int32), exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -419,5 +588,34 @@ public class FormulaValueExtensionsTests
         Assert.Equal(FormulaType.Boolean, inferredType.GetFieldType("Available"));
         Assert.Equal(["notebook", "pencil"], restored.Rows.Select(row => Assert.IsType<StringValue>(row.Value.GetField("Item")).Value));
         Assert.Equal([true, false], restored.Rows.Select(row => Assert.IsType<BooleanValue>(row.Value.GetField("Available")).Value));
+    }
+
+    /// <summary>A dynamic table retains the numeric and temporal distinctions in its field schema.</summary>
+    [Fact]
+    public void DynamicTableInfersScalarFieldTypes()
+    {
+        // Arrange
+        ExpandoObject row = new();
+        IDictionary<string, object?> fields = row;
+        fields.Add("Units", 3);
+        fields.Add("TotalUnits", 9_000_000_000L);
+        fields.Add("Weight", 1.5f);
+        fields.Add("Cost", 7.25m);
+        fields.Add("Probability", 0.125d);
+        fields.Add("Recorded", new DateTime(2026, 6, 1, 13, 30, 0, DateTimeKind.Utc));
+        fields.Add("Elapsed", TimeSpan.FromMinutes(3));
+        object table = new[] { row };
+
+        // Act
+        TableType inferred = Assert.IsAssignableFrom<TableType>(table.GetFormulaType());
+
+        // Assert
+        Assert.Equal(FormulaType.Decimal, inferred.GetFieldType("Units"));
+        Assert.Equal(FormulaType.Decimal, inferred.GetFieldType("TotalUnits"));
+        Assert.Equal(FormulaType.Decimal, inferred.GetFieldType("Weight"));
+        Assert.Equal(FormulaType.Decimal, inferred.GetFieldType("Cost"));
+        Assert.Equal(FormulaType.Number, inferred.GetFieldType("Probability"));
+        Assert.Equal(FormulaType.DateTime, inferred.GetFieldType("Recorded"));
+        Assert.Equal(FormulaType.Time, inferred.GetFieldType("Elapsed"));
     }
 }

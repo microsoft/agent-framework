@@ -71,7 +71,7 @@ request builds the complete key, and stores only read it:
   between agents outside hosting add it themselves. Stores may
   treat it specially; Azure Blob Storage and Foundry State Store map it to the agent component they already
   used, so existing data keeps its physical key.
-- Conventional Hosting adds the value from `AgentIsolationKeyProvider` under the `isolation` partition.
+- Conventional Hosting adds the value from `IsolationKeyProvider` under the `isolation` partition.
   Hosting endpoints build keys with only the session id and `agentId`. At the start of each run, they read
   the caller's key once and wrap the agent's store in an internal store that adds that key as the
   `isolation` partition to every key used during the run. Background work uses the key read during the

@@ -12,6 +12,7 @@ using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Aspire.Hosting.ApplicationModel;
@@ -427,6 +428,64 @@ public class AspireDashboardTracingTests
         Assert.Equal(42, attributes["count"]?.GetValue<long>());
         Assert.Equal(0.75, attributes["score"]?.GetValue<double>());
         Assert.Equal("draft", attributes["labels"]?["arrayValue"]?["values"]?[0]?["stringValue"]?.GetValue<string>());
+    }
+
+    /// <summary>Incomplete OTLP attributes are skipped without losing the complete attributes on the same span.</summary>
+    [Fact]
+    public void ConvertToTraceEvents_PartialAttributes_PreservesCompleteEntries()
+    {
+        // Arrange
+        using var document = JsonDocument.Parse("""
+            {
+              "resourceSpans": [{"scopeSpans": [{"spans": [{
+                "traceId": "trace", "spanId": "span", "name": "invoke_agent",
+                "status": {},
+                "attributes": [
+                  {"value": {"stringValue": "unlabeled"}},
+                  {"key": "missing"},
+                  {"key": "not-an-object", "value": null},
+                  {"key": "large-count", "value": {"intValue": "9223372036854775808"}},
+                  {"key": "cached", "value": {"boolValue": false}}
+                ]
+              }]}]}]
+            }
+            """);
+
+        // Act
+        var events = AspireDashboardTraceClient.ConvertToTraceEvents(document.RootElement, "resp_123", "writer");
+
+        // Assert
+        var data = Assert.IsType<JsonObject>(Assert.Single(events)["data"]);
+        Assert.Equal("StatusCode.UNSET", data["status"]?.GetValue<string>());
+        var attributes = Assert.IsType<JsonObject>(data["attributes"]);
+        Assert.Equal(2, attributes.Count);
+        Assert.Equal("9223372036854775808", attributes["large-count"]?["intValue"]?.GetValue<string>());
+        Assert.False(attributes["cached"]?.GetValue<bool>());
+    }
+
+    /// <summary>A failed span remains an error even when the producer omits its status message.</summary>
+    [Fact]
+    public void ConvertToTraceEvents_ErrorWithoutMessage_ReportsFallback()
+    {
+        // Arrange
+        using var document = JsonDocument.Parse("""
+            {
+              "resourceSpans": [{"scopeSpans": [{"spans": [{
+                "traceId": "trace",
+                "spanId": "span",
+                "name": "invoke_agent",
+                "status": {"code": 2}
+              }]}]}]
+            }
+            """);
+
+        // Act
+        var events = AspireDashboardTraceClient.ConvertToTraceEvents(document.RootElement, "resp_123", "writer");
+
+        // Assert
+        var data = Assert.IsType<JsonObject>(Assert.Single(events)["data"]);
+        Assert.Equal("ERROR", data["status"]?.GetValue<string>());
+        Assert.Equal("Unknown error", data["error"]?.GetValue<string>());
     }
 
     /// <summary>
@@ -990,6 +1049,36 @@ public class AspireDashboardTracingTests
         {
             Assert.Equal(context.AgentTraceParents[responseId][3..35], traceIds[responseId]);
         }
+    }
+
+    /// <summary>Creating new responses beyond capacity evicts older trace mappings without losing recent traces.</summary>
+    [Fact]
+    public async Task Aggregator_TraceMappingCapacity_EvictsOlderResponsesAsync()
+    {
+        // Arrange
+        await using var context = await TracingProxyTestContext.StartAsync();
+        const string OldestTracePath = "/v1/responses/resp_capacity_0/traces";
+        using var firstRequest = CreateAgentRequest("resp_capacity_0", streaming: false);
+        using var firstResponse = await context.Client.SendAsync(firstRequest);
+        firstResponse.EnsureSuccessStatusCode();
+        using var initialTrace = await context.Client.GetAsync(new Uri(OldestTracePath, UriKind.Relative));
+        Assert.Equal(HttpStatusCode.OK, initialTrace.StatusCode);
+
+        // Act
+        for (int i = 1; i <= 512; i++)
+        {
+            using var request = CreateAgentRequest($"resp_capacity_{i}", streaming: false);
+            using var response = await context.Client.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+        }
+
+        using var evictedTrace = await context.Client.GetAsync(new Uri(OldestTracePath, UriKind.Relative));
+        using var retainedTrace = await context.Client.GetAsync(new Uri("/v1/responses/resp_capacity_512/traces", UriKind.Relative));
+
+        // Assert
+        Assert.Equal(HttpStatusCode.NotFound, evictedTrace.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, retainedTrace.StatusCode);
+        Assert.Equal(context.AgentTraceParents["resp_capacity_512"][3..35], context.DashboardTraceId);
     }
 
     private static HttpRequestMessage CreateAgentRequest(string responseId, bool streaming = true)

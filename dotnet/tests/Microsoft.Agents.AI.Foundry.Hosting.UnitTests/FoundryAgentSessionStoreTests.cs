@@ -91,6 +91,37 @@ public sealed class FoundryAgentSessionStoreTests
         Assert.Equal(0, agent.DeserializeCalls);
     }
 
+    /// <summary>An item without session bytes cannot be resumed, but it does not prevent starting a fresh session.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetOrCreateSessionAsync_ItemWithoutSessionBytes_CreatesFreshSessionAsync(bool includeEmptyField)
+    {
+        // Arrange
+        var backing = new FakeStateStore();
+        var store = NewStore(backing);
+        var agent = new TestAgent(name: "Concierge");
+        var key = Key("incomplete-session");
+        await store.SaveSessionAsync(agent, key, new TestSession());
+        var item = Assert.Single(backing.Items);
+        if (includeEmptyField)
+        {
+            item["session"] = BinaryData.FromBytes(ReadOnlyMemory<byte>.Empty);
+        }
+        else
+        {
+            Assert.True(item.Remove("session"));
+        }
+
+        // Act
+        var session = await store.GetOrCreateSessionAsync(agent, key);
+
+        // Assert
+        Assert.IsType<TestSession>(session);
+        Assert.Equal(1, agent.CreateCalls);
+        Assert.Equal(0, agent.DeserializeCalls);
+    }
+
     [Fact]
     public async Task GetOrCreateSessionAsync_NothingStored_ReturnsFreshSessionFromAgentAsync()
     {

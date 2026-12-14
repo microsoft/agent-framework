@@ -103,7 +103,7 @@ public class ClaimsIdentityAgentIsolationKeyProviderTests
         using ServiceProvider serviceProvider = services.BuildServiceProvider();
 
         // Act
-        var exception = Assert.Throws<InvalidOperationException>(() => serviceProvider.GetRequiredService<AgentIsolationKeyProvider>());
+        var exception = Assert.Throws<InvalidOperationException>(() => serviceProvider.GetRequiredService<IsolationKeyProvider>());
 
         // Assert
         Assert.Contains(typeof(IHttpContextAccessor).FullName!, exception.Message, StringComparison.Ordinal);
