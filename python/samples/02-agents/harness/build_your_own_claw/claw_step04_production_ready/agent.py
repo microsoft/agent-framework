@@ -213,7 +213,7 @@ def _build_skills_provider(credential: TokenCredential) -> tuple[SkillsProvider,
         logger.warning(
             "Foundry skills disabled: TOOLBOX_MCP_SERVER_URL is set but is not an http(s) URL. "
             "If this looks like an unsubstituted placeholder, check the environment variable wiring "
-            "in azure.yaml / agent.manifest.yaml.",
+            "in azure.yaml.",
         )
     else:
         logger.info("Foundry skills disabled. Set TOOLBOX_MCP_SERVER_URL to enable them.")

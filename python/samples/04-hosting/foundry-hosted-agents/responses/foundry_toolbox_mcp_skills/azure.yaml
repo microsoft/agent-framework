@@ -1,0 +1,57 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/Azure/azure-dev/main/schemas/v1.0/azure.yaml.json
+
+requiredVersions:
+  azd: '>=1.36.0'
+  extensions:
+    azure.ai.agents: '>=1.0.0-beta.20'
+    azure.ai.projects: '>=1.0.0-beta.14'
+name: hosted-toolbox-mcp-skills
+services:
+  ai-project:
+    host: azure.ai.project
+    deployments:
+      - name: gpt-5
+        model:
+          format: OpenAI
+          name: gpt-5
+          version: '2025-08-07'
+        sku:
+          name: GlobalStandard
+          capacity: 10
+  hosted-toolbox-mcp-skills:
+    host: azure.ai.agent
+    project: .
+    language: docker
+    docker:
+      remoteBuild: true
+    uses:
+      - ai-project
+    kind: hosted
+    name: hosted-toolbox-mcp-skills
+    description: A hosted agent that discovers MCP-based skills from a Foundry Toolbox and makes them available to the agent
+      via the agent skills provider.
+    metadata:
+      tags:
+        - AI Agent Hosting
+        - Azure AI AgentServer
+        - Responses Protocol
+        - Agent Framework
+        - MCP
+        - Model Context Protocol
+        - Agent Skills
+        - Foundry Toolbox
+        - Foundry Toolbox Skills
+    protocols:
+      - protocol: responses
+        version: 2.0.0
+    env:
+      AZURE_AI_MODEL_DEPLOYMENT_NAME: ${AZURE_AI_MODEL_DEPLOYMENT_NAME}
+      TOOLBOX_ENDPOINT: ${TOOLBOX_ENDPOINT}
+      PYTHONNOUSERSITE: '1'
+    startupCommand: python main.py
+    container:
+      resources:
+        cpu: '0.25'
+        memory: 0.5Gi
+infra:
+  provider: microsoft.foundry
