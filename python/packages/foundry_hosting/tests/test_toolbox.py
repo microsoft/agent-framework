@@ -658,9 +658,10 @@ def test_resolve_endpoint_prefers_explicit_env(monkeypatch: pytest.MonkeyPatch) 
     assert _resolve_toolbox_endpoint() == "https://host.services.ai.azure.com/toolboxes/tb/mcp?api-version=v1"
 
 
-def test_resolve_endpoint_builds_from_project_and_name(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("trailing_slashes", ["", "/", "///"])
+def test_resolve_endpoint_builds_from_project_and_name(monkeypatch: pytest.MonkeyPatch, trailing_slashes: str) -> None:
     monkeypatch.delenv("TOOLBOX_ENDPOINT", raising=False)
-    monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", "https://proj.services.ai.azure.com/")
+    monkeypatch.setenv("FOUNDRY_PROJECT_ENDPOINT", f"https://proj.services.ai.azure.com{trailing_slashes}")
     monkeypatch.setenv("TOOLBOX_NAME", "mybox")
     assert _resolve_toolbox_endpoint() == "https://proj.services.ai.azure.com/toolboxes/mybox/mcp?api-version=v1"
 
