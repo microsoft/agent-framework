@@ -145,7 +145,8 @@ class GroupChatOrchestrator(BaseGroupChatOrchestrator):
         will continue indefinitely. It is recommended to always set one of these to ensure proper termination.
 
         Example:
-            Set ``OPENAI_API_KEY`` and ``OPENAI_MODEL`` before running this example.
+            Install ``agent-framework-openai`` and set ``OPENAI_API_KEY`` and ``OPENAI_MODEL``
+            before running this example.
 
         .. code-block:: python
 
