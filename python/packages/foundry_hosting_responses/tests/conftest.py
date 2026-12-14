@@ -10,4 +10,4 @@ _SHARED_TEST_HELPERS = str(Path(__file__).resolve().parents[2] / "foundry_hostin
 if _SHARED_TEST_HELPERS not in sys.path:
     sys.path.insert(0, _SHARED_TEST_HELPERS)
 
-from hosting_test_fixtures import *  # noqa: E402, F403  # pyright: ignore[reportMissingImports, reportWildcardImportFromLibrary]
+from hosting_test_fixtures import *  # noqa  # pyright: ignore  # pyrefly: ignore  # ty: ignore[import-not-found]

@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Callable
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
 import pytest
 from a2a.types import AgentCapabilities, AgentCard, AgentInterface, AgentSkill
 from agent_framework import Agent, AgentResponseUpdate, Content
-from workflow_continuation_helpers import (  # pyright: ignore[reportMissingImports]  # pyrefly: ignore[missing-import]
+from workflow_continuation_helpers import (  # pyright: ignore  # pyrefly: ignore  # ty: ignore[import-not-found]
     CONSENT_LINK,
     ScriptedToolClient,
     approval_agent,
     build_minimal_workflow,
     consent_error,
     tool_call,
+    workflow_with_agent,
 )
 
 from agent_framework_foundry_hosting_a2a import A2AHostServer, A2AWorkflowHostServer
@@ -179,6 +182,71 @@ async def test_artifact_stream_marks_an_already_published_snapshot_as_the_last_c
     assert calls[0][0] == calls[1][0]
 
 
+async def test_artifact_stream_preserves_replacements_and_message_boundaries() -> None:
+    calls: list[tuple[list[Any], bool]] = []
+
+    class RecordingUpdater:
+        async def add_artifact(self, parts: list[Any], **kwargs: Any) -> None:
+            calls.append((parts, kwargs["last_chunk"]))
+
+    stream = _ArtifactStream(cast(Any, RecordingUpdater()), ["text"])
+    await stream.add(
+        AgentResponseUpdate(contents=[Content.from_text("draft")], role="assistant", message_id="m1")
+    )
+    await stream.flush(last_chunk=False)
+    await stream.add(
+        AgentResponseUpdate(
+            contents=[Content.from_text("final")],
+            role="assistant",
+            message_id="m1",
+            merge_mode="replace",
+        )
+    )
+    await stream.flush(last_chunk=False)
+    await stream.add(
+        AgentResponseUpdate(
+            contents=[tool_call("delete_file", "c1", path="x")],
+            role="assistant",
+            message_id="m2",
+            merge_mode="replace",
+        )
+    )
+    await stream.flush(last_chunk=True)
+
+    assert [part.text for part in calls[0][0]] == ["draft"]
+    assert [part.text for part in calls[1][0]] == ["final"]
+    assert [part.text for part in calls[2][0]] == ["final"]
+
+
+async def test_empty_same_message_replacement_clears_the_persisted_artifact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "agent_framework_foundry_hosting_a2a._a2a_agent._ARTIFACT_FLUSH_INTERVAL_SECONDS",
+        0,
+    )
+
+    async def updates() -> AsyncIterator[AgentResponseUpdate]:
+        yield AgentResponseUpdate(contents=[Content.from_text("draft")], role="assistant", message_id="m1")
+        yield AgentResponseUpdate(contents=[], role="assistant", message_id="m1", merge_mode="replace")
+
+    agent = Agent(client=ScriptedToolClient([[Content.from_text("unused")]]), name="agent")
+    agent.run = cast(Any, lambda *args, **kwargs: updates())
+    async with _client(_host(agent)) as client:
+        task = (await _send(client, _message({"text": "hi"})))["result"]["task"]
+        response = await client.post(
+            "/a2a",
+            headers=_HEADERS,
+            json={"jsonrpc": "2.0", "id": 2, "method": "GetTask", "params": {"id": task["id"]}},
+        )
+        stored = response.json()["result"]
+
+    assert response.status_code == 200
+    assert _state(stored) == "TASK_STATE_COMPLETED"
+    assert stored["artifacts"]
+    assert "parts" not in stored["artifacts"][0]
+
+
 async def test_consent_request_marks_the_task_auth_required() -> None:
     async def consent_stream() -> AsyncIterator[AgentResponseUpdate]:
         raise consent_error()
@@ -212,7 +280,7 @@ async def test_disallowed_consent_origin_fails_without_sending_the_link() -> Non
         yield  # pragma: no cover
 
     agent = Agent(client=ScriptedToolClient([[Content.from_text("unused")]]), name="agent")
-    agent.run = lambda *args, **kwargs: consent_stream()  # type: ignore[method-assign,assignment]
+    agent.run = cast(Any, lambda *args, **kwargs: consent_stream())
     async with _client(_host(agent)) as client:
         task = (await _send(client, _message({"text": "search"})))["result"]["task"]
 
@@ -220,18 +288,32 @@ async def test_disallowed_consent_origin_fails_without_sending_the_link() -> Non
     assert "evil" not in str(task)
 
 
-async def test_agent_failure_reports_only_host_authored_text() -> None:
+@pytest.mark.parametrize(("sensitive_data_enabled", "logs_secret"), [(False, False), (True, True)])
+async def test_agent_failure_sanitizes_task_and_gates_log_details(
+    sensitive_data_enabled: bool,
+    logs_secret: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(
+        "agent_framework_foundry_hosting_a2a._a2a_shared.OBSERVABILITY_SETTINGS",
+        SimpleNamespace(SENSITIVE_DATA_ENABLED=sensitive_data_enabled),
+    )
+
     def explode(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("secret detail")
 
     agent = Agent(client=ScriptedToolClient([[Content.from_text("unused")]]), name="agent")
     agent.run = explode  # type: ignore[method-assign,assignment]
+    caplog.set_level(logging.ERROR)
     async with _client(_host(agent)) as client:
         task = (await _send(client, _message({"text": "hi"})))["result"]["task"]
 
     assert _state(task) == "TASK_STATE_FAILED"
     assert _status_parts(task) == [{"text": FAILURE_MESSAGE}]
     assert "secret" not in str(task)
+    assert "error_type=RuntimeError" in caplog.text
+    assert ("secret detail" in caplog.text) is logs_secret
 
 
 async def test_input_outside_the_card_modes_is_rejected() -> None:
@@ -282,6 +364,55 @@ async def test_workflow_task_returns_its_outputs_as_an_artifact() -> None:
     assert [part["text"] for part in task["artifacts"][0]["parts"]] == ["echo me"]
 
 
+@pytest.mark.parametrize("scenario", ["success", "invalid_input", "run_failure"])
+async def test_workflow_closes_context_managed_agents_on_every_exit(
+    scenario: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    events: list[str] = []
+
+    class ContextManagedAgent(Agent[Any]):
+        async def __aenter__(self) -> ContextManagedAgent:
+            events.append("enter")
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            events.append("exit")
+
+    def factory(request: Any) -> Any:
+        agent = ContextManagedAgent(client=ScriptedToolClient([[Content.from_text("done")]]), name="managed")
+        if scenario == "run_failure":
+            def explode(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("secret workflow detail")
+
+            agent.run = explode  # type: ignore[method-assign,assignment]
+        return workflow_with_agent(agent)
+
+    monkeypatch.setattr(
+        "agent_framework_foundry_hosting_a2a._a2a_shared.OBSERVABILITY_SETTINGS",
+        SimpleNamespace(SENSITIVE_DATA_ENABLED=False),
+    )
+    caplog.set_level(logging.ERROR)
+    message = (
+        _message({"raw": "AAEC", "mediaType": "image/png"})
+        if scenario == "invalid_input"
+        else _message({"text": "hello"})
+    )
+    async with _client(_workflow_host(factory)) as client:
+        body = await _send(client, message)
+
+    if scenario == "success":
+        assert _state(body["result"]["task"]) == "TASK_STATE_COMPLETED"
+    elif scenario == "invalid_input":
+        assert "error" in body
+    else:
+        assert _state(body["result"]["task"]) == "TASK_STATE_FAILED"
+        assert "error_type=RuntimeError" in caplog.text
+        assert "secret workflow detail" not in caplog.text
+    assert events == ["enter", "exit"]
+
+
 async def test_workflow_tasks_cannot_be_continued() -> None:
     async with _client(_workflow_host()) as client:
         task = (await _send(client, _message({"text": "echo me"})))["result"]["task"]
@@ -291,14 +422,70 @@ async def test_workflow_tasks_cannot_be_continued() -> None:
     assert "error" in body
 
 
-async def test_workflow_factory_failure_reports_only_host_authored_text() -> None:
+async def test_workflow_factory_failure_reports_only_host_authored_text(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(
+        "agent_framework_foundry_hosting_a2a._a2a_shared.OBSERVABILITY_SETTINGS",
+        SimpleNamespace(SENSITIVE_DATA_ENABLED=False),
+    )
+
     def explode(request: Any) -> Any:
         raise RuntimeError("secret detail")
 
+    caplog.set_level(logging.ERROR)
     async with _client(_workflow_host(explode)) as client:
         body = await _send(client, _message({"text": "echo me"}))
 
     assert body["error"]["message"] == FAILURE_MESSAGE
+    assert "error_type=RuntimeError" in caplog.text
+    assert "secret detail" not in caplog.text
+
+
+async def test_cancelled_workflow_closes_context_managed_agent() -> None:
+    started = asyncio.Event()
+    events: list[str] = []
+
+    class ContextManagedAgent(Agent[Any]):
+        async def __aenter__(self) -> ContextManagedAgent:
+            events.append("enter")
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            events.append("exit")
+
+    def factory(request: Any) -> Any:
+        agent = ContextManagedAgent(client=ScriptedToolClient([[Content.from_text("unused")]]), name="managed")
+
+        async def blocked_run(*args: Any, **kwargs: Any) -> Any:
+            started.set()
+            await asyncio.Event().wait()
+
+        agent.run = blocked_run  # type: ignore[method-assign,assignment]
+        return workflow_with_agent(agent)
+
+    async with _client(_workflow_host(factory)) as client:
+        response = await client.post(
+            "/a2a",
+            headers=_HEADERS,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "SendMessage",
+                "params": {"message": _message({"text": "hi"}), "configuration": {"returnImmediately": True}},
+            },
+        )
+        task = response.json()["result"]["task"]
+        await asyncio.wait_for(started.wait(), 5)
+        cancelled = await client.post(
+            "/a2a",
+            headers=_HEADERS,
+            json={"jsonrpc": "2.0", "id": 2, "method": "CancelTask", "params": {"id": task["id"]}},
+        )
+
+    assert _state(cancelled.json()["result"]) == "TASK_STATE_CANCELED"
+    assert events == ["enter", "exit"]
 
 
 async def test_cancelled_task_stays_cancelled_and_frees_its_context() -> None:

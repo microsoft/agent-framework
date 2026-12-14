@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import sys
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Final, Literal
 
@@ -17,6 +18,7 @@ from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import InMemoryTaskStore, TaskStore, TaskUpdater
 from a2a.types import AgentCard, Message, Part, Task, TaskState
 from agent_framework._telemetry import mark_feature_used
+from agent_framework.observability import OBSERVABILITY_SETTINGS
 from agent_framework_foundry_hosting._shared import (
     _ShutdownChain,  # pyright: ignore[reportPrivateUsage]
     invocations_shutdown_kwargs,
@@ -37,6 +39,18 @@ INTERRUPTED_STATES: Final[frozenset[TaskState]] = frozenset({
 })
 # Shutdown leaves this share of the SDK's graceful wait for closing the handler, stores, and credentials.
 _DRAIN_SHARE: Final[float] = 0.8
+
+
+def log_a2a_failure(message: str) -> None:
+    """Log the exception type and include its details only when sensitive data logging is enabled."""
+    exc = sys.exc_info()[1]
+    logger.error(
+        "%s (error_type=%s).",
+        message,
+        type(exc).__name__ if exc is not None else "Unknown",
+        exc_info=exc if OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED else None,
+        stacklevel=2,
+    )
 
 
 def validate_agent_card(agent_card: object) -> AgentCard:
@@ -190,7 +204,7 @@ class _FoundryA2AHost(A2AAgentServerHost):  # pyright: ignore[reportUnusedClass]
             # Closing the handler cancels running executions, which would leave their tasks working in storage.
             await self._running_executions.drain(self._graceful_shutdown_timeout * _DRAIN_SHARE)
         except Exception:
-            logger.exception("Failed to drain running A2A executions.")
+            log_a2a_failure("Failed to drain running A2A executions")
         try:
             await self._native_request_handler.aclose()
         finally:

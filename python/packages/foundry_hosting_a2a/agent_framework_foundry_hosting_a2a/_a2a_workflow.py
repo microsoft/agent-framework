@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from typing import Any, Final, Literal
 
 from a2a.helpers import new_task
@@ -15,7 +15,7 @@ from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskStore, TaskUpdater
 from a2a.types import AgentCard, Part, TaskState
 from a2a.utils.errors import A2AError, InternalError, InvalidParamsError, InvalidRequestError
-from agent_framework_foundry_hosting._workflows_shared import WorkflowResolver, WorkflowSource
+from agent_framework_foundry_hosting._workflows_shared import WorkflowResolver, WorkflowSource, workflow_agents
 from agent_framework_hosting_a2a import a2a_from_workflow_run, a2a_to_workflow_run
 from azure.ai.agentserver.core import AgentConfig, get_request_context
 
@@ -23,11 +23,10 @@ from ._a2a_shared import (
     FAILURE_MESSAGE,
     _FoundryA2AHost,  # pyright: ignore[reportPrivateUsage]
     _RunningExecutions,  # pyright: ignore[reportPrivateUsage]
+    log_a2a_failure,
     task_owner,
     validate_agent_card,
 )
-
-logger = logging.getLogger(__name__)
 
 _CONTINUATION_UNSUPPORTED: Final[str] = (
     "A2A workflow hosting runs each task once. Send a new message without a task ID."
@@ -65,7 +64,7 @@ class _WorkflowExecutor(AgentExecutor):
             raise
         except Exception:
             # The SDK reports an exception's text to the caller, so only host-authored errors may leave.
-            logger.exception("A2A workflow execution failed")
+            log_a2a_failure("A2A workflow execution failed")
             raise InternalError(message=FAILURE_MESSAGE) from None
 
     async def _execute(self, context: RequestContext, event_queue: EventQueue) -> None:
@@ -85,32 +84,41 @@ class _WorkflowExecutor(AgentExecutor):
             try:
                 workflow = await self._resolver.resolve(context)
             except Exception:
-                logger.exception("The A2A workflow factory failed")
+                log_a2a_failure("The A2A workflow factory failed")
                 raise InternalError(message=FAILURE_MESSAGE) from None
-            try:
-                value = a2a_to_workflow_run(message, workflow, input_modes=self._input_modes)
-            except ValueError as exc:
-                raise InvalidParamsError(message=str(exc)) from None
+            async with AsyncExitStack() as resources:
+                entered: set[int] = set()
+                for agent in workflow_agents(workflow):
+                    if id(agent) not in entered and isinstance(agent, AbstractAsyncContextManager):
+                        entered.add(id(agent))
+                        await resources.enter_async_context(agent)
 
-            await event_queue.enqueue_event(
-                new_task(context.task_id, context.context_id, TaskState.TASK_STATE_SUBMITTED, history=[message])
-            )
-            await updater.start_work()
-            try:
-                result = await workflow.run(value)
-                if result.get_request_info_events():
-                    await updater.failed(message=updater.new_agent_message([Part(text=_EXTERNAL_INPUT_UNSUPPORTED)]))
+                try:
+                    value = a2a_to_workflow_run(message, workflow, input_modes=self._input_modes)
+                except ValueError as exc:
+                    raise InvalidParamsError(message=str(exc)) from None
+
+                await event_queue.enqueue_event(
+                    new_task(context.task_id, context.context_id, TaskState.TASK_STATE_SUBMITTED, history=[message])
+                )
+                await updater.start_work()
+                try:
+                    result = await workflow.run(value)
+                    if result.get_request_info_events():
+                        await updater.failed(
+                            message=updater.new_agent_message([Part(text=_EXTERNAL_INPUT_UNSUPPORTED)])
+                        )
+                        return
+                    parts = a2a_from_workflow_run(result, output_modes=self._output_modes)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log_a2a_failure("A2A workflow run failed")
+                    await updater.failed(message=updater.new_agent_message([Part(text=FAILURE_MESSAGE)]))
                     return
-                parts = a2a_from_workflow_run(result, output_modes=self._output_modes)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("A2A workflow run failed")
-                await updater.failed(message=updater.new_agent_message([Part(text=FAILURE_MESSAGE)]))
-                return
-            if parts:
-                await updater.add_artifact(parts, last_chunk=True)
-            await updater.complete()
+                if parts:
+                    await updater.add_artifact(parts, last_chunk=True)
+                await updater.complete()
         finally:
             self._running.discard(execution)
 

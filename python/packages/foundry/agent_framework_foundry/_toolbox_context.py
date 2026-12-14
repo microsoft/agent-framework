@@ -7,14 +7,24 @@ from __future__ import annotations
 import importlib
 from collections.abc import Callable
 from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from agent_framework_foundry_hosting._consent import ConsentError
+from typing import Any, Protocol, cast
 
 _AGENTSERVER_MODULES = frozenset({"azure.ai.agentserver", "azure.ai.agentserver.core"})
 _HOSTING_MODULES = frozenset({"agent_framework_foundry_hosting", "agent_framework_foundry_hosting._consent"})
+
+
+@dataclass(frozen=True, slots=True)
+class ConsentRequirement:
+    name: str
+    consent_url: str
+
+
+class _ConsentIntegration(Protocol):
+    def consent_url_from_error(self, exc: BaseException) -> list[object] | None: ...
+
+    def is_safe_oauth_consent_link(self, consent_url: str) -> bool: ...
 
 
 class _StandaloneRequestContext:
@@ -78,14 +88,24 @@ else:
     reset_request_context = _agentserver_core.reset_request_context
 
 
-def consent_requirements_from_error(exc: BaseException) -> list[ConsentError] | None:
+def consent_requirements_from_error(exc: BaseException) -> list[ConsentRequirement] | None:
     """Parse a Foundry consent error with the hosting contract when Foundry hosting is installed."""
     consent = _import_optional("agent_framework_foundry_hosting._consent", _HOSTING_MODULES)
     if consent is None:
         return None
-    requirements: list[ConsentError] | None = consent.consent_url_from_error(exc)
-    if not requirements or any(
-        not consent.is_safe_oauth_consent_link(requirement.consent_url) for requirement in requirements
-    ):
+    consent_integration = cast(_ConsentIntegration, consent)
+    requirements = consent_integration.consent_url_from_error(exc)
+    if not isinstance(requirements, list) or not requirements:
         return None
-    return requirements
+    parsed_requirements: list[ConsentRequirement] = []
+    for requirement in requirements:
+        name = getattr(requirement, "name", None)
+        consent_url = getattr(requirement, "consent_url", None)
+        if (
+            not isinstance(name, str)
+            or not isinstance(consent_url, str)
+            or not consent_integration.is_safe_oauth_consent_link(consent_url)
+        ):
+            return None
+        parsed_requirements.append(ConsentRequirement(name=name, consent_url=consent_url))
+    return parsed_requirements

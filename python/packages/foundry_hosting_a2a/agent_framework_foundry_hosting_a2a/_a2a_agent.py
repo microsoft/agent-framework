@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
@@ -65,12 +64,11 @@ from ._a2a_shared import (
     _FoundryA2AHost,  # pyright: ignore[reportPrivateUsage]
     _RunningExecutions,  # pyright: ignore[reportPrivateUsage]
     context_key,
+    log_a2a_failure,
     reemit_interrupted_status,
     task_owner,
     validate_agent_card,
 )
-
-logger = logging.getLogger(__name__)
 
 # The default provider shares the `agent_sessions` store with the other Foundry agent hosts.
 _DEFAULT_STORE_KEY_PREFIX: Final[str] = "a2a/"
@@ -153,12 +151,13 @@ class _ArtifactStream:
         self._artifact_id = uuid.uuid4().hex
         self._updates: list[AgentResponseUpdate] = []
         self._published: list[Part] = []
+        self._artifact_published = False
         self._final = False
         self._last_flush = 0.0
 
     async def add(self, update: AgentResponseUpdate) -> None:
         visible = [content for content in update.contents if content.type in _VISIBLE_CONTENT_TYPES]
-        if not visible or update.role == "user":
+        if update.role == "user" or (not visible and update.merge_mode != "replace"):
             return
         self._updates.append(
             AgentResponseUpdate(
@@ -166,6 +165,7 @@ class _ArtifactStream:
                 role=update.role,
                 author_name=update.author_name,
                 message_id=update.message_id,
+                merge_mode=update.merge_mode,
             )
         )
         now = asyncio.get_running_loop().time()
@@ -178,10 +178,11 @@ class _ArtifactStream:
             return
         parts = a2a_from_run(AgentResponse.from_updates(self._updates), output_modes=self._output_modes)
         # An unchanged snapshot is republished once to mark it as the last chunk.
-        if not parts or (parts == self._published and not last_chunk):
+        if (not parts and not self._artifact_published) or (parts == self._published and not last_chunk):
             return
         await self._updater.add_artifact(parts, artifact_id=self._artifact_id, append=False, last_chunk=last_chunk)
         self._published = parts
+        self._artifact_published = True
         self._final = last_chunk
 
 
@@ -250,7 +251,7 @@ class _AgentExecutor(AgentExecutor):
             raise
         except Exception:
             # The SDK reports an exception's text to the caller, so only host-authored errors may leave.
-            logger.exception("A2A agent execution failed")
+            log_a2a_failure("A2A agent execution failed")
             raise InternalError(message=FAILURE_MESSAGE) from None
 
     async def _execute(self, context: RequestContext, event_queue: EventQueue) -> None:
@@ -306,7 +307,7 @@ class _AgentExecutor(AgentExecutor):
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("A2A agent turn failed")
+                log_a2a_failure("A2A agent turn failed")
                 await updater.failed(message=updater.new_agent_message([Part(text=FAILURE_MESSAGE)]))
                 return
             # The context is free again before the caller learns the outcome.
@@ -398,7 +399,7 @@ class _AgentExecutor(AgentExecutor):
             try:
                 await session_store.set(storage_key, session)
             except Exception:
-                logger.exception("Failed to persist A2A agent session after a failed turn")
+                log_a2a_failure("Failed to persist A2A agent session after a failed turn")
             raise
         else:
             await session_store.set(storage_key, session)
@@ -480,7 +481,7 @@ class _AgentExecutor(AgentExecutor):
         try:
             await close()
         except Exception:
-            logger.exception("Failed to close an interrupted A2A agent stream")
+            log_a2a_failure("Failed to close an interrupted A2A agent stream")
 
 
 class A2AHostServer(_FoundryA2AHost):

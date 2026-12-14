@@ -254,9 +254,24 @@ class _EchoExecutor(Executor):
         await ctx.yield_output(message)
 
 
+class _PromptExecutor(Executor):
+    def __init__(self) -> None:
+        super().__init__("prompt")
+
+    @handler
+    async def forward(self, message: str, ctx: WorkflowContext[str]) -> None:
+        await ctx.send_message(message)
+
+
 def build_minimal_workflow() -> Workflow:
     """Build a fresh one-executor workflow with a stable name and executor ID."""
     return WorkflowBuilder(name="minimal", start_executor=_EchoExecutor()).build()
+
+
+def workflow_with_agent(agent: Agent[Any]) -> Workflow:
+    """Build a one-prompt workflow that runs the supplied agent."""
+    prompt = _PromptExecutor()
+    return WorkflowBuilder(start_executor=prompt).add_edge(prompt, AgentExecutor(agent)).build()
 
 
 class ContextChatClient(

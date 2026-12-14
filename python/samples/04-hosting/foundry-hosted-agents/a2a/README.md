@@ -37,6 +37,8 @@ Ask the agent to book a table. The `book_table` tool requires approval, so the t
 {"data": {"type": "function_approval_request", "request_id": "call_1", "function_call": {"name": "book_table", "arguments": {"restaurant": "Chez Paul", "people": 2}}}}
 ```
 
+For guidance on designing safe agents, see [Agent Safety](https://learn.microsoft.com/agent-framework/concepts/agents/safety).
+
 Answer on the **same task** with one data part that maps each request ID to a decision:
 
 ```bash
