@@ -15,6 +15,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from agent_framework import Workflow
+from agent_framework_foundry_hosting_invocations import (
+    InvocationsHostServer,
+    InvocationsWorkflowHostServer,
+)
+from agent_framework_foundry_hosting_responses import (
+    ResponsesHostServer,
+    ResponsesWorkflowHostServer,
+)
 from azure.ai.agentserver.core import (
     AgentConfig,
     FoundryAgentRequestContext,
@@ -24,20 +32,7 @@ from azure.ai.agentserver.core import (
 from azure.ai.agentserver.responses import ResponseContext, ResponsesServerOptions
 from azure.ai.agentserver.responses.models import CreateResponse, ResponseStreamEvent
 from starlette.responses import JSONResponse
-
-from agent_framework_foundry_hosting import (
-    AgentSessionConflictError,
-    InvalidHostedRequest,
-    InvocationsHostServer,
-    InvocationsWorkflowHostServer,
-    ResponsesHostServer,
-    ResponsesWorkflowHostServer,
-    WorkflowTurn,
-)
-from agent_framework_foundry_hosting._agents_shared import resolve_agent
-from agent_framework_foundry_hosting._workflows_shared import WorkflowConflictError
-
-from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] - pytest's importlib namespace  # pyrefly: ignore[missing-import] - pytest's importlib namespace  # pyrefly: ignore[missing-import] - pytest's importlib namespace
+from workflow_continuation_helpers import (  # pyright: ignore  # pyrefly: ignore  # ty: ignore[import-not-found]
     ACCEPTED_FACTORY_FORMS,
     FAILING_TEXT,
     REJECTED_FACTORIES,
@@ -53,6 +48,14 @@ from .workflow_continuation_helpers import (  # pyrefly: ignore[missing-import] 
     post_turn,
     response_failure,
 )
+
+from agent_framework_foundry_hosting import (
+    AgentSessionConflictError,
+    InvalidHostedRequest,
+    WorkflowTurn,
+)
+from agent_framework_foundry_hosting._agents_shared import resolve_agent
+from agent_framework_foundry_hosting._workflows_shared import WorkflowConflictError
 
 
 def _construct_with_factory(host_type: type[Any], factory: Any) -> Any:

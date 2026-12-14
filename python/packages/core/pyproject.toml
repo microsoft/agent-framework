@@ -52,6 +52,8 @@ all = [
     "agent-framework-durabletask>=1.0.0b260922,<2",
     "agent-framework-foundry>=2.0.0,<3",
     "agent-framework-foundry-hosting>=1.0.0b261208,<2",
+    "agent-framework-foundry-hosting-invocations>=1.0.0rc1,<2",
+    "agent-framework-foundry-hosting-responses>=1.0.0rc1,<2",
     "agent-framework-foundry-local>=1.0.0b261106,<2; python_version >= '3.11' and python_version < '3.15' and ((sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64' or platform_machine == 'x86_64' or platform_machine == 'aarch64')))",
     "agent-framework-gemini>=1.0.0b261112,<2",
     "agent-framework-github-copilot>=2.2.1,<3",

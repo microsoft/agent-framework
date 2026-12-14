@@ -1,5 +1,10 @@
 # /// script
-# dependencies = ["agent-framework-foundry-hosting", "agent-framework-foundry", "azure-identity", "python-dotenv"]
+# dependencies = [
+#     "agent-framework-foundry-hosting-responses",
+#     "agent-framework-foundry",
+#     "azure-identity",
+#     "python-dotenv",
+# ]
 # ///
 # Copyright (c) Microsoft. All rights reserved.
 
