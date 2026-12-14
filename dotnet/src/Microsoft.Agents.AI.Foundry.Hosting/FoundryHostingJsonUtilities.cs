@@ -1,11 +1,9 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
-using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Encodings.Web;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using System.Text.Unicode;
@@ -62,43 +60,12 @@ internal static partial class FoundryHostingJsonUtilities
 
     // Avoid registering sibling IReadOnlyDictionary<,> alongside IDictionary<,> because STJ
     // throws Ambiguous matches for BCL dictionaries implementing both interfaces.
-    [JsonSerializable(typeof(object))]
+    // Common primitives, JSON nodes, and MEAI types are resolved from AgentAbstractionsJsonUtilities.
     [JsonSerializable(typeof(IDictionary<string, object?>))]
     [JsonSerializable(typeof(Dictionary<string, object?>))]
-    [JsonSerializable(typeof(IDictionary<string, string>))]
     [JsonSerializable(typeof(Dictionary<string, string>))]
-    [JsonSerializable(typeof(IDictionary<string, int>))]
-    [JsonSerializable(typeof(Dictionary<string, int>))]
-    [JsonSerializable(typeof(IDictionary<string, bool>))]
-    [JsonSerializable(typeof(Dictionary<string, bool>))]
-    [JsonSerializable(typeof(IDictionary<string, double>))]
-    [JsonSerializable(typeof(Dictionary<string, double>))]
     [JsonSerializable(typeof(IList<object?>))]
-    [JsonSerializable(typeof(IEnumerable<object?>))]
-    [JsonSerializable(typeof(List<object?>))]
-    [JsonSerializable(typeof(object?[]))]
-    [JsonSerializable(typeof(List<string>))]
-    [JsonSerializable(typeof(string[]))]
-    [JsonSerializable(typeof(byte))]
-    [JsonSerializable(typeof(byte[]))]
-    [JsonSerializable(typeof(Guid))]
-    [JsonSerializable(typeof(DateOnly))]
-    [JsonSerializable(typeof(TimeOnly))]
-    [JsonSerializable(typeof(int[]))]
-    [JsonSerializable(typeof(List<int>))]
-    [JsonSerializable(typeof(long[]))]
-    [JsonSerializable(typeof(List<long>))]
-    [JsonSerializable(typeof(double[]))]
-    [JsonSerializable(typeof(List<double>))]
-    [JsonSerializable(typeof(float[]))]
-    [JsonSerializable(typeof(List<float>))]
-    [JsonSerializable(typeof(decimal[]))]
-    [JsonSerializable(typeof(List<decimal>))]
-    [JsonSerializable(typeof(bool[]))]
-    [JsonSerializable(typeof(List<bool>))]
-    [JsonSerializable(typeof(string))]
     [JsonSerializable(typeof(JsonElement))]
-    [JsonSerializable(typeof(JsonNode))]
     [ExcludeFromCodeCoverage]
     private sealed partial class ArgumentsJsonContext : JsonSerializerContext;
 

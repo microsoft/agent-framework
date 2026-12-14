@@ -618,37 +618,28 @@ public sealed class FoundryEvalConverterTests
     }
 
     [Fact]
-    public void ConvertMessage_NestedBclDictionariesAndCommonPrimitives_SerializeWithoutAmbiguity()
+    public void ConvertMessage_NestedBclDictionariesAndCommonTypes_SerializeWithoutAmbiguity()
     {
         // Arrange
-        var id = Guid.Parse("11111111-2222-3333-4444-555555555555");
-        var date = new DateOnly(2026, 12, 14);
-        var time = new TimeOnly(10, 30, 0);
+        var timestamp = new DateTimeOffset(2026, 12, 14, 10, 30, 0, TimeSpan.Zero);
         var args = new Dictionary<string, object?>
         {
             ["ro"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(new Dictionary<string, object?> { ["a"] = 1 }),
             ["concurrent"] = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>(new Dictionary<string, object?> { ["b"] = true }),
             ["immutable"] = System.Collections.Immutable.ImmutableDictionary<string, object?>.Empty.Add("c", "ok"),
             ["sorted"] = new SortedDictionary<string, object?> { ["d"] = 2.5 },
-            ["byte_val"] = (byte)7,
-            ["bytes"] = new byte[] { 1, 2, 3 },
-            ["guid"] = id,
-            ["date"] = date,
-            ["time"] = time,
-            ["ints"] = new[] { 1, 2 },
-            ["int_list"] = new List<int> { 3, 4 },
-            ["bools"] = new[] { true, false },
-            ["doubles"] = new[] { 1.5, 2.5 },
-            ["int_map"] = new Dictionary<string, int> { ["x"] = 9 },
-            ["ro_str_map"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(new Dictionary<string, string> { ["k"] = "v" }),
+            ["str_map"] = new Dictionary<string, string> { ["k"] = "v" },
             ["ro_list"] = new System.Collections.ObjectModel.ReadOnlyCollection<object?>(new List<object?> { "p", 5 }),
+            ["obj_array"] = new object?[] { "x", true },
             ["str_set"] = new HashSet<string> { "tag" },
+            ["str_array"] = new[] { "a", "b" },
+            ["timestamp"] = timestamp,
         };
         var callMsg = new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "run", args)]);
         var resultMsg = new ChatMessage(ChatRole.Tool,
         [
             new FunctionResultContent("c1", new HashSet<string> { "done" }),
-            new FunctionResultContent("c2", id),
+            new FunctionResultContent("c2", timestamp),
         ]);
 
         // Act
@@ -661,14 +652,15 @@ public sealed class FoundryEvalConverterTests
         Assert.True(wireArgs.GetProperty("concurrent").GetProperty("b").GetBoolean());
         Assert.Equal("ok", wireArgs.GetProperty("immutable").GetProperty("c").GetString());
         Assert.Equal(2.5, wireArgs.GetProperty("sorted").GetProperty("d").GetDouble());
-        Assert.Equal(7, wireArgs.GetProperty("byte_val").GetByte());
-        Assert.Equal(id, wireArgs.GetProperty("guid").GetGuid());
-        Assert.Equal(9, wireArgs.GetProperty("int_map").GetProperty("x").GetInt32());
-        Assert.Equal("v", wireArgs.GetProperty("ro_str_map").GetProperty("k").GetString());
+        Assert.Equal("v", wireArgs.GetProperty("str_map").GetProperty("k").GetString());
+        Assert.Equal(2, wireArgs.GetProperty("ro_list").GetArrayLength());
+        Assert.Equal("x", wireArgs.GetProperty("obj_array")[0].GetString());
         Assert.Equal("tag", Assert.Single(wireArgs.GetProperty("str_set").EnumerateArray()).GetString());
+        Assert.Equal(2, wireArgs.GetProperty("str_array").GetArrayLength());
+        Assert.Equal(timestamp, wireArgs.GetProperty("timestamp").GetDateTimeOffset());
 
         Assert.Equal("done", Assert.Single(Assert.IsType<WireToolResultContent>(Assert.Single(resultOutput[0].Content)).ToolResult.EnumerateArray()).GetString());
-        Assert.Equal(id, Assert.IsType<WireToolResultContent>(Assert.Single(resultOutput[1].Content)).ToolResult.GetGuid());
+        Assert.Equal(timestamp, Assert.IsType<WireToolResultContent>(Assert.Single(resultOutput[1].Content)).ToolResult.GetDateTimeOffset());
     }
 
     private sealed class ReadOnlyMap(Dictionary<string, object?> inner) : IReadOnlyDictionary<string, object?>

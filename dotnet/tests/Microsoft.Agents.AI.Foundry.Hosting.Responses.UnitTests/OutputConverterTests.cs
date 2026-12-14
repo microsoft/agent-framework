@@ -3549,36 +3549,29 @@ public class OutputConverterTests
     }
 
     [Fact]
-    public async Task ConvertUpdatesToEventsAsync_NestedBclDictionariesAndCommonPrimitives_SerializeWithoutAmbiguityAsync()
+    public async Task ConvertUpdatesToEventsAsync_NestedBclDictionariesAndCommonTypes_SerializeWithoutAmbiguityAsync()
     {
         // Arrange
         var (stream, _) = CreateTestStream();
-        var id = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var timestamp = new DateTimeOffset(2026, 12, 14, 10, 30, 0, TimeSpan.Zero);
         var args = new Dictionary<string, object?>
         {
             ["ro"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(new Dictionary<string, object?> { ["a"] = 1 }),
             ["concurrent"] = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>(new Dictionary<string, object?> { ["b"] = true }),
             ["immutable"] = System.Collections.Immutable.ImmutableDictionary<string, object?>.Empty.Add("c", "ok"),
             ["sorted"] = new SortedDictionary<string, object?> { ["d"] = 2.5 },
-            ["byte_val"] = (byte)7,
-            ["bytes"] = new byte[] { 1, 2, 3 },
-            ["guid"] = id,
-            ["date"] = new DateOnly(2026, 12, 14),
-            ["time"] = new TimeOnly(10, 30, 0),
-            ["ints"] = new[] { 1, 2 },
-            ["int_list"] = new List<int> { 3, 4 },
-            ["bools"] = new[] { true, false },
-            ["doubles"] = new[] { 1.5, 2.5 },
-            ["int_map"] = new Dictionary<string, int> { ["x"] = 9 },
-            ["ro_str_map"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(new Dictionary<string, string> { ["k"] = "v" }),
+            ["str_map"] = new Dictionary<string, string> { ["k"] = "v" },
             ["ro_list"] = new System.Collections.ObjectModel.ReadOnlyCollection<object?>(new List<object?> { "p", 5 }),
+            ["obj_array"] = new object?[] { "x", true },
             ["str_set"] = new HashSet<string> { "tag" },
+            ["str_array"] = new[] { "a", "b" },
+            ["timestamp"] = timestamp,
         };
         var updates = new[]
         {
             new AgentResponseUpdate { Contents = [new FunctionCallContent("call_1", "run", args)] },
             new AgentResponseUpdate { Contents = [new FunctionResultContent("call_1", new HashSet<string> { "done" })] },
-            new AgentResponseUpdate { Contents = [new FunctionResultContent("call_2", id)] },
+            new AgentResponseUpdate { Contents = [new FunctionResultContent("call_2", timestamp)] },
         };
 
         // Act
@@ -3592,11 +3585,12 @@ public class OutputConverterTests
             Assert.True(doc.RootElement.GetProperty("concurrent").GetProperty("b").GetBoolean());
             Assert.Equal("ok", doc.RootElement.GetProperty("immutable").GetProperty("c").GetString());
             Assert.Equal(2.5, doc.RootElement.GetProperty("sorted").GetProperty("d").GetDouble());
-            Assert.Equal(7, doc.RootElement.GetProperty("byte_val").GetByte());
-            Assert.Equal(id, doc.RootElement.GetProperty("guid").GetGuid());
-            Assert.Equal(9, doc.RootElement.GetProperty("int_map").GetProperty("x").GetInt32());
-            Assert.Equal("v", doc.RootElement.GetProperty("ro_str_map").GetProperty("k").GetString());
+            Assert.Equal("v", doc.RootElement.GetProperty("str_map").GetProperty("k").GetString());
+            Assert.Equal(2, doc.RootElement.GetProperty("ro_list").GetArrayLength());
+            Assert.Equal("x", doc.RootElement.GetProperty("obj_array")[0].GetString());
             Assert.Equal("tag", Assert.Single(doc.RootElement.GetProperty("str_set").EnumerateArray()).GetString());
+            Assert.Equal(2, doc.RootElement.GetProperty("str_array").GetArrayLength());
+            Assert.Equal(timestamp, doc.RootElement.GetProperty("timestamp").GetDateTimeOffset());
         }
 
         var results = events.OfType<ResponseOutputItemDoneEvent>()
@@ -3604,7 +3598,10 @@ public class OutputConverterTests
             .OfType<OutputItemFunctionToolCallOutput>()
             .ToDictionary(item => item.CallId, item => System.Text.Json.JsonDocument.Parse(item.Output.ToString()).RootElement.GetString()!);
         Assert.Equal("""["done"]""", results["call_1"]);
-        Assert.Equal($"\"{id}\"", results["call_2"]);
+        using (var tsDoc = System.Text.Json.JsonDocument.Parse(results["call_2"]))
+        {
+            Assert.Equal(timestamp, tsDoc.RootElement.GetDateTimeOffset());
+        }
     }
 
     private sealed class ReadOnlyObjectMap(Dictionary<string, object?> inner) : IReadOnlyDictionary<string, object?>

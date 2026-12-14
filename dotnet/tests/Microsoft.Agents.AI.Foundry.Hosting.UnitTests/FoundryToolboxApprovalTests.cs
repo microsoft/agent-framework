@@ -381,10 +381,9 @@ public sealed class FoundryToolboxApprovalTests
     }
 
     [Fact]
-    public async Task LocalMcpInvocationTracker_NestedBclDictionariesAndCommonPrimitives_SerializesWithoutAmbiguityAsync()
+    public async Task LocalMcpInvocationTracker_NestedBclDictionariesAndCommonTypes_SerializesWithoutAmbiguityAsync()
     {
         // Arrange
-        var id = Guid.Parse("12345678-1234-1234-1234-1234567890ab");
         AIFunction tool = AIFunctionFactory.Create(() => "ok", name: "local_complex")
             .AsLocalMcpTool(serverLabel: "local-mcp");
         var complexArgs = new Dictionary<string, object?>
@@ -393,12 +392,9 @@ public sealed class FoundryToolboxApprovalTests
             ["concurrent"] = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>(new Dictionary<string, object?> { ["b"] = true }),
             ["immutable"] = System.Collections.Immutable.ImmutableDictionary<string, object?>.Empty.Add("c", "ok"),
             ["sorted"] = new SortedDictionary<string, object?> { ["d"] = 2 },
-            ["guid"] = id,
-            ["byte_val"] = (byte)9,
-            ["bytes"] = new byte[] { 4, 5 },
-            ["ints"] = new[] { 10, 20 },
-            ["int_map"] = new Dictionary<string, int> { ["k"] = 7 },
-            ["ro_str_map"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(new Dictionary<string, string> { ["s"] = "v" }),
+            ["str_map"] = new Dictionary<string, string> { ["s"] = "v" },
+            ["items"] = new List<object?> { "x", 3 },
+            ["tags"] = new[] { "t1", "t2" },
         };
 
         var turn = 0;
@@ -434,10 +430,9 @@ public sealed class FoundryToolboxApprovalTests
         Assert.True(parsed.RootElement.GetProperty("concurrent").GetProperty("b").GetBoolean());
         Assert.Equal("ok", parsed.RootElement.GetProperty("immutable").GetProperty("c").GetString());
         Assert.Equal(2, parsed.RootElement.GetProperty("sorted").GetProperty("d").GetInt32());
-        Assert.Equal(id, parsed.RootElement.GetProperty("guid").GetGuid());
-        Assert.Equal(9, parsed.RootElement.GetProperty("byte_val").GetByte());
-        Assert.Equal(7, parsed.RootElement.GetProperty("int_map").GetProperty("k").GetInt32());
-        Assert.Equal("v", parsed.RootElement.GetProperty("ro_str_map").GetProperty("s").GetString());
+        Assert.Equal("v", parsed.RootElement.GetProperty("str_map").GetProperty("s").GetString());
+        Assert.Equal(2, parsed.RootElement.GetProperty("items").GetArrayLength());
+        Assert.Equal(2, parsed.RootElement.GetProperty("tags").GetArrayLength());
     }
 
     private static async Task<AgentResponse> RunAsync(

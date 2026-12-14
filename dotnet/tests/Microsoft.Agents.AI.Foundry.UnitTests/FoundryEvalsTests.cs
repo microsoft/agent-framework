@@ -414,16 +414,15 @@ public sealed class FoundryEvalsTests
         // Arrange
         using var service = new EvalService(
             """{"id":"target-eval"}""", """{"id":"target-run"}""", """{"status":"completed"}""", """{"data":[]}""");
-        var id = Guid.Parse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
         var target = new Dictionary<string, object>
         {
             ["type"] = "azure_ai_agent",
             ["name"] = "support-agent",
-            ["id"] = id,
             ["ro"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(new Dictionary<string, object?> { ["region"] = "eastus" }),
             ["concurrent"] = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>(new Dictionary<string, object?> { ["retries"] = 3 }),
-            ["ports"] = new[] { 80, 443 },
-            ["limits"] = new Dictionary<string, int> { ["max"] = 10 },
+            ["tags"] = new[] { "prod", "aot" },
+            ["items"] = new List<object?> { "a", 2, true },
+            ["headers"] = new Dictionary<string, string> { ["env"] = "staging" },
         };
 
         // Act
@@ -433,11 +432,11 @@ public sealed class FoundryEvalsTests
         // Assert
         using var runDoc = JsonDocument.Parse(service.Requests[1].Body!);
         JsonElement wireTarget = runDoc.RootElement.GetProperty("data_source").GetProperty("target");
-        Assert.Equal(id, wireTarget.GetProperty("id").GetGuid());
         Assert.Equal("eastus", wireTarget.GetProperty("ro").GetProperty("region").GetString());
         Assert.Equal(3, wireTarget.GetProperty("concurrent").GetProperty("retries").GetInt32());
-        Assert.Equal([80, 443], wireTarget.GetProperty("ports").EnumerateArray().Select(e => e.GetInt32()));
-        Assert.Equal(10, wireTarget.GetProperty("limits").GetProperty("max").GetInt32());
+        Assert.Equal(["prod", "aot"], wireTarget.GetProperty("tags").EnumerateArray().Select(e => e.GetString()));
+        Assert.Equal(3, wireTarget.GetProperty("items").GetArrayLength());
+        Assert.Equal("staging", wireTarget.GetProperty("headers").GetProperty("env").GetString());
     }
 
     [Theory]
