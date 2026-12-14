@@ -55,11 +55,16 @@ class SerializationProtocol(Protocol):
             # Serialize to dictionary - automatic type identification and nested serialization
             msg_dict = user_msg.to_dict()
             # Result: {
-            #     "type": "chat_message",
-            #     "role": {"type": "role", "value": "user"},
-            #     "contents": [{"type": "text_content", "text": "What's the weather like today?"}],
-            #     "message_id": "...",
-            #     "additional_properties": {}
+            #     "type": "message",
+            #     "role": "user",
+            #     "contents": [
+            #         {
+            #             "type": "text",
+            #             "text": "What's the weather like today?",
+            #             "additional_properties": {},
+            #         }
+            #     ],
+            #     "additional_properties": {},
             # }
 
             # Deserialize back to Message instance - automatic type reconstruction
