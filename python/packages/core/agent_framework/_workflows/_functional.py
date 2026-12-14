@@ -1435,7 +1435,7 @@ class RunContext:
 
         self._auto_request_info_ids_by_scope = {}
         seen_ids: set[str] = set()
-        for raw_key, raw_request_ids in data.items():
+        for raw_key, raw_request_ids in cast(dict[Any, Any], data).items():
             try:
                 key = _validate_step_cache_key(raw_key)
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -1447,7 +1447,7 @@ class RunContext:
                 raise ValueError(f"Corrupted checkpoint request_info ID metadata for step {key!r}.")
 
             request_ids: list[str] = []
-            for request_id in raw_request_ids:
+            for request_id in cast(list[Any], raw_request_ids):
                 if not isinstance(request_id, str) or not request_id.startswith("auto::"):
                     raise ValueError(f"Corrupted checkpoint request_info ID metadata for step {key!r}.")
                 index_text = request_id.removeprefix("auto::")
