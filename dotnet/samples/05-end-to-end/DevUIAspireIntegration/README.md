@@ -72,8 +72,9 @@ builder.AddChatClientAgent("writer", "You write short stories ...");
 
 ```csharp
 // EditorAgent/Program.cs
-builder.AddAIAgent("editor", (sp, key) => { ... });
-//                  ^^^^^^^^ this is the agent name
+builder.AddChatClientAgent("editor", "You edit short stories ...",
+    tools: [AIFunctionFactory.Create(FormatStory)]);
+//                         ^^^^^^^^ "editor" is the agent name
 ```
 
 The AppHost must use these exact names:
@@ -82,7 +83,7 @@ The AppHost must use these exact names:
 // DevUIIntegration.AppHost/Program.cs
 builder.AddDevUI("devui")
     .WithAgentService(writerAgent, agents: [new("writer")])   // ✅ matches AddChatClientAgent("writer", ...)
-    .WithAgentService(editorAgent, agents: [new("editor")])   // ✅ matches AddAIAgent("editor", ...)
+    .WithAgentService(editorAgent, agents: [new("editor")])   // ✅ matches AddChatClientAgent("editor", ...)
     .WaitFor(writerAgent)
     .WaitFor(editorAgent);
 ```

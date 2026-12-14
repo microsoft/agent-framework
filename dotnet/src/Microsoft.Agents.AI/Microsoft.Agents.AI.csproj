@@ -11,6 +11,7 @@
     <InjectSharedRedaction>true</InjectSharedRedaction>
     <InjectSharedUsage>true</InjectSharedUsage>
     <InjectSharedSkills>true</InjectSharedSkills>
+    <InjectSharedPromptCache>true</InjectSharedPromptCache>
     <InjectDiagnosticClassesOnLegacy>true</InjectDiagnosticClassesOnLegacy>
     <InjectExperimentalAttributeOnLegacy>true</InjectExperimentalAttributeOnLegacy>
     <InjectTrimAttributesOnLegacy>true</InjectTrimAttributesOnLegacy>

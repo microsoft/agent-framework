@@ -5,7 +5,6 @@
 using System.ClientModel.Primitives;
 using System.ComponentModel;
 using Azure.Identity;
-using Microsoft.Agents.AI;
 using Microsoft.Agents.AI.DevUI;
 using Microsoft.Agents.AI.Hosting;
 using Microsoft.Extensions.AI;
@@ -60,23 +59,17 @@ internal static class Program
         // Agent 1: Hosted MCP tool requiring human approval before execution.
         // A session store is required so the server preserves the pending approval request
         // and session state across the separate approval HTTP request from DevUI.
-        builder.AddAIAgent("mcp-docs-approval", (sp, name) =>
+        var mcpToolWithApproval = new HostedMcpServerTool(
+            serverName: MicrosoftLearnMcpServerName,
+            serverAddress: MicrosoftLearnMcpServerUrl)
         {
-            var mcpToolWithApproval = new HostedMcpServerTool(
-                serverName: MicrosoftLearnMcpServerName,
-                serverAddress: MicrosoftLearnMcpServerUrl)
-            {
-                AllowedTools = [MicrosoftDocsSearchToolName],
-                ApprovalMode = HostedMcpServerToolApprovalMode.AlwaysRequire
-            };
+            AllowedTools = [MicrosoftDocsSearchToolName],
+            ApprovalMode = HostedMcpServerToolApprovalMode.AlwaysRequire
+        };
 
-            return new ChatClientAgent(
-                name: name,
-                instructions: "You answer technical questions by searching Microsoft Learn documentation using your MCP tool.",
-                tools: [mcpToolWithApproval],
-                chatClient: sp.GetRequiredService<IChatClient>(),
-                services: sp);
-        })
+        builder.AddChatClientAgent("mcp-docs-approval",
+            instructions: "You answer technical questions by searching Microsoft Learn documentation using your MCP tool.",
+            tools: [mcpToolWithApproval])
         // By default, the session store requires an isolation key and rejects every request without one.
         // This sample is a single-user local DevUI demo with no IsolationKeyProvider, so it allows
         // requests without a key. For multi-user hosting, configure an IsolationKeyProvider and a
@@ -84,37 +77,25 @@ internal static class Program
         .WithInMemorySessionStore(configureIsolation: o => o.AllowMissingIsolationKey = true);
 
         // Agent 2: Hosted MCP tool with automatic approval (demonstrates mcp_call streaming and storage).
-        builder.AddAIAgent("mcp-docs-auto", (sp, name) =>
+        var mcpToolAutoApproved = new HostedMcpServerTool(
+            serverName: MicrosoftLearnMcpServerName,
+            serverAddress: MicrosoftLearnMcpServerUrl)
         {
-            var mcpToolAutoApproved = new HostedMcpServerTool(
-                serverName: MicrosoftLearnMcpServerName,
-                serverAddress: MicrosoftLearnMcpServerUrl)
-            {
-                AllowedTools = [MicrosoftDocsSearchToolName],
-                ApprovalMode = HostedMcpServerToolApprovalMode.NeverRequire
-            };
+            AllowedTools = [MicrosoftDocsSearchToolName],
+            ApprovalMode = HostedMcpServerToolApprovalMode.NeverRequire
+        };
 
-            return new ChatClientAgent(
-                name: name,
-                instructions: "You answer technical questions by searching Microsoft Learn documentation using your MCP tool.",
-                tools: [mcpToolAutoApproved],
-                chatClient: sp.GetRequiredService<IChatClient>(),
-                services: sp);
-        });
+        builder.AddChatClientAgent("mcp-docs-auto",
+            instructions: "You answer technical questions by searching Microsoft Learn documentation using your MCP tool.",
+            tools: [mcpToolAutoApproved]);
 
         // Agent 3: Local function tool requiring approval (for comparison with hosted MCP approvals).
-        builder.AddAIAgent("local-function-approval", (sp, name) =>
-        {
-            AIFunction weatherTool = new ApprovalRequiredAIFunction(
-                AIFunctionFactory.Create(GetWeather, name: "get_weather"));
+        AIFunction weatherTool = new ApprovalRequiredAIFunction(
+            AIFunctionFactory.Create(GetWeather, name: "get_weather"));
 
-            return new ChatClientAgent(
-                name: name,
-                instructions: "You are a helpful assistant. Use the weather tool when asked about weather.",
-                tools: [weatherTool],
-                chatClient: sp.GetRequiredService<IChatClient>(),
-                services: sp);
-        })
+        builder.AddChatClientAgent("local-function-approval",
+            instructions: "You are a helpful assistant. Use the weather tool when asked about weather.",
+            tools: [weatherTool])
         .WithInMemorySessionStore(configureIsolation: o => o.AllowMissingIsolationKey = true);
 
         builder.Services.AddOpenAIResponses();

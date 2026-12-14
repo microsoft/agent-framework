@@ -257,7 +257,7 @@ def _write_summary(
                 "",
                 (
                     "Published API breakages were acknowledged by the `breaking change` label "
-                    + "or `[BREAKING]` title prefix."
+                    + "or `!` in the PR title, e.g. `feat(python:core)!: ...`."
                 ),
             ]
         )
@@ -267,7 +267,7 @@ def _write_summary(
                 "",
                 (
                     "Restore compatibility or acknowledge the intentional break with the `breaking change` label "
-                    + "or `[BREAKING]` title prefix."
+                    + "or `!` in the PR title, e.g. `feat(python:core)!: ...`."
                 ),
             ]
         )

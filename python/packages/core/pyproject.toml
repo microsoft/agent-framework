@@ -71,7 +71,7 @@ all = [
 # These optional integrations depend on agent-framework-core, so core cannot list them as
 # runtime dependencies. They are declared here so isolated source checks can resolve their APIs.
 dev = [
-    "azure-ai-agentserver-core>=2.0.0b7,<3",
+    "azure-ai-agentserver-core>=2.1.0,<3",
     "graphviz>=0.20,<1",
     "opentelemetry-exporter-otlp>=1.39.0,<2",
     "types-pyyaml>=6.0,<7.0",
