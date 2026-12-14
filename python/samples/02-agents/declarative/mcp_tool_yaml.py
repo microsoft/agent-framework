@@ -20,12 +20,16 @@ Authentication Options:
 Prerequisites:
 - `pip install agent-framework-openai agent-framework-declarative`
 - `AgentFactory` is experimental and emits an `ExperimentalWarning` on first use.
-- For OpenAI example: Set OPENAI_API_KEY and GITHUB_PAT environment variables
+- For OpenAI example: Set OPENAI_API_KEY and GITHUB_PAT environment variables.
+  PowerFx `=Env.*` expansion requires Python <3.14 and the .NET runtime; on Python 3.14+
+  (or when PowerFx is unavailable), this sample falls back to reading GITHUB_PAT directly
+  from the environment so the literal `=Env.GITHUB_PAT` is never sent as a bearer token.
 - For the Azure AI example, install `agent-framework-foundry`, run `az login`, and set
   FOUNDRY_PROJECT_ENDPOINT to the project that contains the GitHub MCP connection.
 """
 
 import asyncio
+import os
 
 from agent_framework.declarative import AgentFactory
 from dotenv import load_dotenv
@@ -108,12 +112,26 @@ async def run_openai_example():
     print("Example 1: OpenAI.Responses with API Key Authentication")
     print("=" * 60)
 
+    github_pat = os.environ.get("GITHUB_PAT")
+    if not github_pat:
+        raise RuntimeError("Set the GITHUB_PAT environment variable before running the OpenAI MCP example.")
+
     factory = AgentFactory(
         safe_mode=False,  # Allow PowerFx env var resolution (=Env.VAR_NAME)
     )
 
     print("\nCreating agent from YAML definition...")
     agent = factory.create_agent_from_yaml(YAML_OPENAI_WITH_API_KEY)
+
+    # PowerFx is installed only on Python <3.14 (and requires the .NET runtime).
+    # If `=Env.GITHUB_PAT` was not expanded, substitute GITHUB_PAT from the environment.
+    tools = agent.default_options.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if isinstance(tool, dict) and tool.get("type") == "mcp":
+                headers = tool.get("headers")
+                if isinstance(headers, dict) and headers.get("Authorization") == "Bearer =Env.GITHUB_PAT":
+                    headers["Authorization"] = f"Bearer {github_pat}"
 
     async with agent:
         query = "What is my GitHub username?"
@@ -143,9 +161,27 @@ async def run_azure_ai_example():
     agent = await factory.create_agent_from_yaml_async(YAML_AZURE_AI_WITH_FOUNDRY_CONNECTION)
 
     async with agent:
+        session = agent.create_session()
         query = "What is my GitHub username?"
         print(f"\nUser: {query}")
-        response = await agent.run(query)
+        response = await agent.run(query, session=session)
+
+        # First-use OAuth connections can return an oauth_consent_request item.
+        # Print the consent URL, wait for browser authorization, and re-run on the same session.
+        while consent_requests := [
+            request for request in response.user_input_requests if request.type == "oauth_consent_request"
+        ]:
+            print("\nOAuth consent is required before the agent can access GitHub.")
+            for request in consent_requests:
+                if request.consent_link:
+                    print(f"Open this URL in your browser to authorize access:\n{request.consent_link}")
+            try:
+                await asyncio.to_thread(input, "\nComplete consent in your browser, then press Enter to continue...")
+            except EOFError:
+                print("\nNo interactive input available; re-run this sample after completing OAuth consent.")
+                return
+            response = await agent.run(query, session=session)
+
         print(f"\nAgent: {response.text}")
 
 

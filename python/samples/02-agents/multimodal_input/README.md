@@ -7,19 +7,19 @@ This folder contains examples demonstrating how to send multimodal content (imag
 ### OpenAI Chat Client
 
 - **File**: `openai_chat_multimodal.py`
-- **Description**: Shows how to send images, audio, and PDF files to OpenAI's Chat Completions API
+- **Description**: Shows how to send images and PDFs with `OpenAIChatClient` (Responses API) and audio with `OpenAIChatCompletionClient` (Chat Completions API)
 - **Supported formats**: PNG/JPEG images, WAV/MP3 audio, PDF documents
 
-### Azure OpenAI Chat Client
+### Microsoft Foundry Image Input
 
 - **File**: `azure_chat_multimodal.py`
-- **Description**: Shows how to send images to Azure OpenAI Chat Completions API
-- **Supported formats**: PNG/JPEG images (PDF files are NOT supported by Chat Completions API)
+- **Description**: Shows how to send images to Microsoft Foundry with `FoundryChatClient` (Responses API)
+- **Supported formats**: PNG/JPEG images (this sample sends an image; `FoundryChatClient` uses the Responses API and also supports PDFs)
 
-### Azure OpenAI Responses Client
+### Microsoft Foundry Image and PDF Input
 
 - **File**: `azure_responses_multimodal.py`
-- **Description**: Shows how to send images and PDF files to Azure OpenAI Responses API
+- **Description**: Shows how to send images and PDF files to Microsoft Foundry with `FoundryChatClient` (Responses API)
 - **Supported formats**: PNG/JPEG images, PDF documents (full multimodal support)
 
 ## Environment Variables
@@ -109,8 +109,7 @@ Content.from_data(
 
 ## API Differences
 
-- **OpenAI Chat Completions API**: Supports images, audio, and PDF files
-- **Azure OpenAI Chat Completions API**: Supports images only (no PDF/audio file types)
-- **Azure OpenAI Responses API**: Supports images and PDF files (full multimodal support)
+- **OpenAI (`openai_chat_multimodal.py`)**: Uses `OpenAIChatClient` (Responses API) for images and PDFs, and `OpenAIChatCompletionClient` (Chat Completions API) for audio
+- **Microsoft Foundry (`azure_chat_multimodal.py`, `azure_responses_multimodal.py`)**: Both samples use `FoundryChatClient` (Responses API), which supports images and PDF files
 
 Choose the appropriate client based on your multimodal needs and available APIs.

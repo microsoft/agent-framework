@@ -39,8 +39,8 @@ async def test_image() -> None:
 
 
 async def main() -> None:
-    print("=== Testing Azure OpenAI Multimodal ===")
-    print("Testing image analysis (supported by Chat Completions API)")
+    print("=== Testing Microsoft Foundry Multimodal ===")
+    print("Testing image analysis with FoundryChatClient (Responses API)")
     await test_image()
 
 
