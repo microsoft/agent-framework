@@ -9,7 +9,8 @@ import hashlib
 import json
 import logging
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Final, Literal
 from weakref import WeakSet
 
@@ -20,7 +21,17 @@ from a2a.server.events import EventQueue
 from a2a.server.events.event_queue_v2 import EventQueueSource
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import InMemoryTaskStore, TaskStore, TaskUpdater
-from a2a.types import AgentCard, Message, Part, SendMessageRequest, Task, TaskState
+from a2a.types import (
+    AgentCard,
+    CancelTaskRequest,
+    ListTasksRequest,
+    ListTasksResponse,
+    Message,
+    Part,
+    SendMessageRequest,
+    Task,
+    TaskState,
+)
 from a2a.utils.errors import InvalidRequestError, TaskNotCancelableError
 from agent_framework._telemetry import mark_feature_used
 from agent_framework.observability import OBSERVABILITY_SETTINGS
@@ -29,7 +40,13 @@ from agent_framework_foundry_hosting._shared import (
     invocations_shutdown_kwargs,
 )
 from azure.ai.agentserver.a2a import A2AAgentServerHost, FoundryTaskStore
-from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext
+from azure.ai.agentserver.core import (
+    AgentConfig,
+    FoundryAgentRequestContext,
+    get_request_context,
+    reset_request_context,
+    set_request_context,
+)
 
 from ._feature_usage import FeatureIndex
 
@@ -48,6 +65,7 @@ INTERRUPTED_STATES: Final[frozenset[TaskState]] = frozenset({
 })
 # Shutdown leaves this share of the SDK's graceful wait for closing the handler, stores, and credentials.
 _DRAIN_SHARE: Final[float] = 0.8
+_PLATFORM_CONTEXT_STATE_KEY: Final[str] = "_agent_framework_foundry_hosting_a2a_platform_context"
 
 
 def log_a2a_failure(message: str) -> None:
@@ -161,6 +179,44 @@ class _RunningExecutions:
             await sink.queue.join()
 
 
+class _FoundryContextTaskStore(TaskStore):
+    """Bind the task's current Foundry request context for every storage operation."""
+
+    def __init__(self, store: FoundryTaskStore) -> None:
+        self._store = store
+
+    @staticmethod
+    @contextmanager
+    def _bind_context(context: ServerCallContext) -> Iterator[None]:
+        platform_context = context.state.get(_PLATFORM_CONTEXT_STATE_KEY)
+        if platform_context is None:
+            yield
+            return
+        if not isinstance(platform_context, FoundryAgentRequestContext):
+            raise TypeError("The A2A task context contains an invalid Foundry request context.")
+        token = set_request_context(platform_context)
+        try:
+            yield
+        finally:
+            reset_request_context(token)
+
+    async def save(self, task: Task, context: ServerCallContext) -> None:
+        with self._bind_context(context):
+            await self._store.save(task, context)
+
+    async def get(self, task_id: str, context: ServerCallContext) -> Task | None:
+        with self._bind_context(context):
+            return await self._store.get(task_id, context)
+
+    async def list(self, params: ListTasksRequest, context: ServerCallContext) -> ListTasksResponse:
+        with self._bind_context(context):
+            return await self._store.list(params, context)
+
+    async def delete(self, task_id: str, context: ServerCallContext) -> None:
+        with self._bind_context(context):
+            await self._store.delete(task_id, context)
+
+
 class _FoundryRequestHandler(DefaultRequestHandler):
     """Keep continuation context and cancellation consistent with the task store."""
 
@@ -182,9 +238,14 @@ class _FoundryRequestHandler(DefaultRequestHandler):
         self._running = running
         self._requires_local_execution = not isinstance(task_store, (InMemoryTaskStore, VersionedTaskStore))
 
+    @staticmethod
+    def _capture_platform_context(context: ServerCallContext) -> None:
+        context.state[_PLATFORM_CONTEXT_STATE_KEY] = get_request_context()
+
     async def _setup_active_task(
         self, params: SendMessageRequest, call_context: ServerCallContext
     ) -> tuple[ActiveTask, RequestContext]:
+        self._capture_platform_context(call_context)
         if params.message.task_id and (self._requires_local_execution or not params.message.context_id):
             stored = await self._versioned_store.get(params.message.task_id, call_context)
             if stored is not None:
@@ -200,6 +261,10 @@ class _FoundryRequestHandler(DefaultRequestHandler):
                     canonical.message.context_id = stored.task.context_id
                     params = canonical
         return await super()._setup_active_task(params, call_context)
+
+    async def on_cancel_task(self, params: CancelTaskRequest, context: ServerCallContext) -> Task | None:
+        self._capture_platform_context(context)
+        return await super().on_cancel_task(params, context)
 
     @staticmethod
     def _not_local() -> TaskNotCancelableError:
@@ -261,6 +326,8 @@ class _FoundryA2AHost(A2AAgentServerHost):  # pyright: ignore[reportUnusedClass]
                 task_store = self._owned_foundry_task_store
             else:
                 task_store = InMemoryTaskStore()
+        if isinstance(task_store, FoundryTaskStore):
+            task_store = _FoundryContextTaskStore(task_store)
         self._native_request_handler = _FoundryRequestHandler(
             agent_executor=executor,
             task_store=task_store,

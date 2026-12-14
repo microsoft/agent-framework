@@ -399,11 +399,14 @@ class _AgentExecutor(AgentExecutor):
         except (_ContinuationRejected, InvalidHostedRequest, InvalidRequestError, _AgentOutputError):
             # The host rejected the turn, or cannot send what the agent asked; recording it would strand the context.
             raise
-        except BaseException:
+        except asyncio.CancelledError:
             try:
                 await session_store.set(storage_key, session)
             except Exception:
                 log_a2a_failure("Failed to persist A2A agent session after a failed turn")
+            raise
+        except Exception:
+            await session_store.set(storage_key, session)
             raise
         else:
             await session_store.set(storage_key, session)

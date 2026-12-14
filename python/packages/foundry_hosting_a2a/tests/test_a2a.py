@@ -14,6 +14,7 @@ import pytest
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import InMemoryTaskStore, TaskStore
 from a2a.types import AgentCapabilities, AgentCard, AgentInterface, AgentSkill, Task, TaskState
+from a2a_test_helpers import FailingSessionStore, RecordingFoundryTaskStore, StaticSessionStoreProvider
 from agent_framework import Agent, AgentResponse, AgentResponseUpdate, AgentSession, Content, ResponseStream
 from workflow_continuation_helpers import (  # pyright: ignore  # pyrefly: ignore  # ty: ignore[import-not-found]
     CONSENT_LINK,
@@ -63,11 +64,18 @@ def _message(*parts: dict[str, Any], task: dict[str, Any] | None = None, message
 
 
 async def _send(
-    client: httpx.AsyncClient, message: dict[str, Any], *, return_immediately: bool = False
+    client: httpx.AsyncClient,
+    message: dict[str, Any],
+    *,
+    return_immediately: bool = False,
+    call_id: str | None = None,
 ) -> dict[str, Any]:
+    headers = dict(_HEADERS)
+    if call_id is not None:
+        headers["x-agent-foundry-call-id"] = call_id
     response = await client.post(
         "/a2a",
-        headers=_HEADERS,
+        headers=headers,
         json={
             "jsonrpc": "2.0",
             "id": 1,
@@ -166,6 +174,27 @@ async def test_task_id_only_approval_resumes_after_sdk_eviction(monkeypatch: pyt
     assert resumed["id"] == task["id"]
     assert resumed["contextId"] == task["contextId"]
     assert executed == ["delete_file:x"]
+
+
+async def test_foundry_task_store_uses_the_current_call_id_for_retained_tasks() -> None:
+    store = RecordingFoundryTaskStore()
+    executed: list[str] = []
+    host = _host(approval_agent(_approval_script(), executed), task_store=store)
+    async with _client(host) as client:
+        task = (await _send(client, _message({"text": "delete x"}), call_id="call-a"))["result"]["task"]
+        (request_id,) = _request_ids(task)
+        resumed = (
+            await _send(
+                client,
+                _message(_approval_reply(request_id), task=task, message_id="m2"),
+                call_id="call-b",
+            )
+        )["result"]["task"]
+
+    assert _state(resumed) == "TASK_STATE_COMPLETED"
+    assert ("save", "call-a") in store.operations
+    assert ("get", "call-b") in store.operations
+    assert ("save", "call-b") in store.operations
 
 
 @pytest.mark.parametrize("unfinished", [False, True])
@@ -352,6 +381,22 @@ async def test_disallowed_consent_origin_fails_without_sending_the_link() -> Non
 
     assert _state(task) == "TASK_STATE_FAILED"
     assert "evil" not in str(task)
+
+
+async def test_consent_error_is_not_auth_required_when_session_persistence_fails() -> None:
+    async def consent_stream() -> AsyncIterator[AgentResponseUpdate]:
+        raise consent_error()
+        yield  # pragma: no cover
+
+    agent = Agent(client=ScriptedToolClient([[Content.from_text("unused")]]), name="agent")
+    setattr(agent, "run", lambda *args, **kwargs: consent_stream())
+    store = FailingSessionStore()
+    store.fail_next_set = True
+    provider = StaticSessionStoreProvider(store)
+    async with _client(_host(agent, agent_session_store_provider=provider)) as client:
+        task = (await _send(client, _message({"text": "search"})))["result"]["task"]
+
+    assert _state(task) == "TASK_STATE_FAILED"
 
 
 @pytest.mark.parametrize(("sensitive_data_enabled", "logs_secret"), [(False, False), (True, True)])
@@ -574,10 +619,13 @@ async def test_cancelled_task_stays_cancelled_and_frees_its_context() -> None:
         return blocked_stream() if calls == 1 else original_run(*args, **kwargs)
 
     setattr(agent, "run", run)
-    async with _client(_host(agent)) as client:
+    session_store = FailingSessionStore()
+    provider = StaticSessionStoreProvider(session_store)
+    task_store = RecordingFoundryTaskStore()
+    async with _client(_host(agent, agent_session_store_provider=provider, task_store=task_store)) as client:
         response = await client.post(
             "/a2a",
-            headers=_HEADERS,
+            headers={**_HEADERS, "x-agent-foundry-call-id": "call-start"},
             json={
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -587,18 +635,19 @@ async def test_cancelled_task_stays_cancelled_and_frees_its_context() -> None:
         )
         task = response.json()["result"]["task"]
         await asyncio.wait_for(started.wait(), 5)
+        session_store.fail_next_set = True
         cancelled = await client.post(
             "/a2a",
-            headers=_HEADERS,
+            headers={**_HEADERS, "x-agent-foundry-call-id": "call-cancel"},
             json={"jsonrpc": "2.0", "id": 2, "method": "CancelTask", "params": {"id": task["id"]}},
         )
         release.set()
         follow_up = _message({"text": "again"}, message_id="m2")
         follow_up["contextId"] = task["contextId"]
-        next_task = (await _send(client, follow_up))["result"]["task"]
+        next_task = (await _send(client, follow_up, call_id="call-next"))["result"]["task"]
         stored = await client.post(
             "/a2a",
-            headers=_HEADERS,
+            headers={**_HEADERS, "x-agent-foundry-call-id": "call-read"},
             json={"jsonrpc": "2.0", "id": 3, "method": "GetTask", "params": {"id": task["id"]}},
         )
 
@@ -606,6 +655,7 @@ async def test_cancelled_task_stays_cancelled_and_frees_its_context() -> None:
     assert _state(stored.json()["result"]) == "TASK_STATE_CANCELED"
     assert "artifacts" not in stored.json()["result"]
     assert _state(next_task) == "TASK_STATE_COMPLETED"
+    assert ("get", "call-cancel") in task_store.operations
 
 
 async def test_shared_unversioned_store_only_allows_the_executing_replica_to_cancel(
