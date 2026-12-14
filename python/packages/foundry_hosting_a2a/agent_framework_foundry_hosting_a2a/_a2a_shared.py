@@ -10,13 +10,18 @@ import json
 import logging
 import sys
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
+from weakref import WeakSet
 
-from a2a.server.agent_execution import AgentExecutor
+from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.cluster.task_store import VersionedTaskStore
 from a2a.server.context import ServerCallContext
+from a2a.server.events import EventQueue
+from a2a.server.events.event_queue_v2 import EventQueueSource
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import InMemoryTaskStore, TaskStore, TaskUpdater
-from a2a.types import AgentCard, Message, Part, Task, TaskState
+from a2a.types import AgentCard, Message, Part, SendMessageRequest, Task, TaskState
+from a2a.utils.errors import InvalidRequestError, TaskNotCancelableError
 from agent_framework._telemetry import mark_feature_used
 from agent_framework.observability import OBSERVABILITY_SETTINGS
 from agent_framework_foundry_hosting._shared import (
@@ -27,6 +32,10 @@ from azure.ai.agentserver.a2a import A2AAgentServerHost, FoundryTaskStore
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext
 
 from ._feature_usage import FeatureIndex
+
+if TYPE_CHECKING:
+    from a2a.server.agent_execution.active_task import ActiveTask
+    from a2a.server.cluster.version import TaskVersion
 
 logger = logging.getLogger(__name__)
 
@@ -113,25 +122,108 @@ async def reemit_interrupted_status(updater: TaskUpdater, task: Task, notice: st
 
 
 class _RunningExecutions:
-    """Track running ``execute`` calls so that shutdown can let them finish before the SDK closes their queues."""
+    """Track local execution and pending SDK persistence until shutdown."""
 
     def __init__(self) -> None:
-        self._tasks: set[asyncio.Task[Any]] = set()
+        self._tasks: dict[asyncio.Task[Any], tuple[str | None, EventQueue]] = {}
+        self._queues: WeakSet[EventQueueSource] = WeakSet()
 
-    def add_current(self) -> asyncio.Task[Any] | None:
+    def add_current(self, task_id: str | None, queue: EventQueue) -> None:
+        if isinstance(queue, EventQueueSource):
+            self._queues.add(queue)
         task = asyncio.current_task()
         if task is not None:
-            self._tasks.add(task)
-        return task
+            self._tasks[task] = (task_id, queue)
+            task.add_done_callback(self._discard)
 
-    def discard(self, task: asyncio.Task[Any] | None) -> None:
-        if task is not None:
-            self._tasks.discard(task)
+    def _discard(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.pop(task)
+
+    def owns(self, task_id: str, queue: EventQueue) -> bool:
+        return any(
+            not task.done() and local_id == task_id and local_queue is queue
+            for task, (local_id, local_queue) in self._tasks.items()
+        )
 
     async def drain(self, timeout: float) -> None:
-        pending = {task for task in self._tasks if not task.done()}
-        if pending and timeout > 0:
-            await asyncio.wait(pending, timeout=timeout)
+        async with asyncio.timeout(timeout):
+            while pending := {task for task in self._tasks if not task.done()}:
+                await asyncio.wait(pending)
+            await asyncio.gather(*(self._wait_for_persistence(queue) for queue in self._queues))
+
+    @staticmethod
+    async def _wait_for_persistence(queue: EventQueueSource) -> None:
+        # a2a-sdk 1.3 acknowledges the default sink only after saving each event.
+        # Joining the sink before dispatch can miss an event still in the incoming queue.
+        await queue._join_incoming_queue()  # pyright: ignore[reportPrivateUsage]
+        sink = queue._default_sink  # pyright: ignore[reportPrivateUsage]
+        if sink is not None:
+            await sink.queue.join()
+
+
+class _FoundryRequestHandler(DefaultRequestHandler):
+    """Keep continuation context and cancellation consistent with the task store."""
+
+    def __init__(
+        self,
+        *,
+        agent_executor: AgentExecutor,
+        task_store: TaskStore,
+        agent_card: AgentCard,
+        interrupted_task_timeout: float | None,
+        running: _RunningExecutions,
+    ) -> None:
+        super().__init__(
+            agent_executor=agent_executor,
+            task_store=task_store,
+            agent_card=agent_card,
+            interrupted_task_timeout=interrupted_task_timeout,
+        )
+        self._running = running
+        self._requires_local_execution = not isinstance(task_store, (InMemoryTaskStore, VersionedTaskStore))
+
+    async def _setup_active_task(
+        self, params: SendMessageRequest, call_context: ServerCallContext
+    ) -> tuple[ActiveTask, RequestContext]:
+        if params.message.task_id and (self._requires_local_execution or not params.message.context_id):
+            stored = await self._versioned_store.get(params.message.task_id, call_context)
+            if stored is not None:
+                if self._requires_local_execution and stored.task.status.state in (
+                    TaskState.TASK_STATE_SUBMITTED,
+                    TaskState.TASK_STATE_WORKING,
+                ):
+                    raise InvalidRequestError(message="This task is still running and cannot be continued.")
+                # The SDK otherwise generates a context ID before recreating an evicted task.
+                if not params.message.context_id:
+                    canonical = SendMessageRequest()
+                    canonical.CopyFrom(params)
+                    canonical.message.context_id = stored.task.context_id
+                    params = canonical
+        return await super()._setup_active_task(params, call_context)
+
+    @staticmethod
+    def _not_local() -> TaskNotCancelableError:
+        return TaskNotCancelableError(message="Only the replica running this task can cancel it.")
+
+    async def _cancel_remote(self, task_id: str, task: Task, version: TaskVersion, context: ServerCallContext) -> Task:
+        if self._requires_local_execution:
+            raise self._not_local()
+        return await super()._cancel_remote(task_id, task, version, context)
+
+    async def _cancel_local(self, task_id: str, context: ServerCallContext) -> Task:
+        if not self._requires_local_execution:
+            return await super()._cancel_local(task_id, context)
+        active = await self._active_task_registry.get(task_id)
+        if active is None:
+            raise self._not_local()
+        queue = active._event_queue_agent  # pyright: ignore[reportPrivateUsage]
+        if not self._running.owns(task_id, queue):
+            raise self._not_local()
+        # Use the verified instance: a registry hit alone can come from a subscriber, not the executor.
+        try:
+            return await active.cancel(context)
+        finally:
+            active.schedule_idle_release()
 
 
 class _FoundryA2AHost(A2AAgentServerHost):  # pyright: ignore[reportUnusedClass]
@@ -169,11 +261,12 @@ class _FoundryA2AHost(A2AAgentServerHost):  # pyright: ignore[reportUnusedClass]
                 task_store = self._owned_foundry_task_store
             else:
                 task_store = InMemoryTaskStore()
-        self._native_request_handler = DefaultRequestHandler(
+        self._native_request_handler = _FoundryRequestHandler(
             agent_executor=executor,
             task_store=task_store,
             agent_card=agent_card,
             interrupted_task_timeout=timeout,
+            running=running,
         )
         self._running_executions = running
         super().__init__(
@@ -201,8 +294,9 @@ class _FoundryA2AHost(A2AAgentServerHost):  # pyright: ignore[reportUnusedClass]
 
     async def _dispatch_shutdown(self) -> None:
         try:
-            # Closing the handler cancels running executions, which would leave their tasks working in storage.
             await self._running_executions.drain(self._graceful_shutdown_timeout * _DRAIN_SHARE)
+        except TimeoutError:
+            logger.warning("Grace period expired before Foundry A2A tasks finished persisting.")
         except Exception:
             log_a2a_failure("Failed to drain running A2A executions")
         try:

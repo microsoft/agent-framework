@@ -78,7 +78,13 @@ task. Consent links are limited to `allowed_oauth_consent_origins`, which defaul
 ### Interrupted tasks
 
 `interrupted_task_timeout_seconds` releases the in-process state of a task that waits in `input-required` or
-`auth-required`. A later message reloads the task from storage. Cancelling a task stops its turn.
+`auth-required`. A later message reloads the task and its conversation from storage. A continuation can omit
+`contextId` when it supplies `taskId`.
+
+With the default hosted task store or another unversioned shared store, route requests for the same task to one
+replica. A replica that cannot confirm local execution rejects cancellation, including for parked tasks. Send a
+continuation only after the task requests input or consent. The default local in-memory store keeps the SDK's
+cancellation behavior.
 
 ## Workflows
 
@@ -91,6 +97,8 @@ continued.
 
 - Push notifications and the authenticated extended agent card. A card that enables either is rejected.
 - Tools that the caller runs.
+- Resuming an unfinished provider operation from a continuation token. The task fails unless the agent has
+  issued an approval or OAuth consent request that the host can handle.
 - Foundry deployment configuration for A2A. The samples run locally.
 
 ## Tracing

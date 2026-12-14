@@ -15,7 +15,7 @@ from a2a.helpers import new_task
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskStore, TaskUpdater
-from a2a.types import AgentCard, Part, Task, TaskState
+from a2a.types import AgentCard, Part, TaskState
 from a2a.types import Message as A2AMessage
 from a2a.utils.errors import A2AError, InternalError, InvalidParamsError, InvalidRequestError
 from agent_framework import (
@@ -80,6 +80,7 @@ _APPROVAL_REPLY_HELP: Final[str] = (
     'Answer with one data part {"responses": {"<request_id>": {"approved": true}}} that decides every pending request.'
 )
 _CONSENT_HELP: Final[str] = "Complete the OAuth consent, then send the request again on this task."
+_PROVIDER_CONTINUATION_UNSUPPORTED: Final[str] = "A2A hosting cannot resume an unfinished provider operation."
 
 
 class _ContinuationRejected(Exception):
@@ -245,6 +246,7 @@ class _AgentExecutor(AgentExecutor):
         return
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        self._running.add_current(context.task_id, event_queue)
         try:
             await self._execute(context, event_queue)
         except (A2AError, asyncio.CancelledError):
@@ -256,10 +258,11 @@ class _AgentExecutor(AgentExecutor):
 
     async def _execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         message = context.message
-        if message is None or context.task_id is None or context.context_id is None:
-            raise InvalidParamsError(message="An A2A message is required.")
-        task_id, context_id = context.task_id, context.context_id
         current = context.current_task
+        task_id = context.task_id
+        context_id = current.context_id if current is not None else context.context_id
+        if message is None or task_id is None or not context_id:
+            raise InvalidParamsError(message="An A2A message is required.")
         interrupted = current is not None and current.status.state in INTERRUPTED_STATES
         config = self._config()
         platform = get_request_context()
@@ -286,37 +289,33 @@ class _AgentExecutor(AgentExecutor):
                 return
             raise InvalidRequestError(message=CONTEXT_BUSY_MESSAGE)
 
-        execution = self._running.add_current()
+        if current is None:
+            await event_queue.enqueue_event(
+                new_task(task_id, context_id, TaskState.TASK_STATE_SUBMITTED, history=[message])
+            )
         try:
-            if current is None:
-                await event_queue.enqueue_event(
-                    new_task(task_id, context_id, TaskState.TASK_STATE_SUBMITTED, history=[message])
+            async with slot:
+                state, parts = await self._run_turn(
+                    context, updater, owner, platform, config, context_id=context_id, run_messages=run_messages
                 )
-            try:
-                async with slot:
-                    state, parts = await self._run_turn(
-                        context, updater, owner, platform, config, run_messages=run_messages, current=current
-                    )
-            except _ContinuationRejected as exc:
-                if current is None:
-                    raise InvalidParamsError(message=str(exc)) from None
-                await reemit_interrupted_status(updater, current, str(exc))
-                return
-            except (InvalidParamsError, InvalidRequestError):
-                raise
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                log_a2a_failure("A2A agent turn failed")
-                await updater.failed(message=updater.new_agent_message([Part(text=FAILURE_MESSAGE)]))
-                return
-            # The context is free again before the caller learns the outcome.
-            if state == TaskState.TASK_STATE_COMPLETED:
-                await updater.complete()
-            else:
-                await updater.update_status(state, message=updater.new_agent_message(parts))
-        finally:
-            self._running.discard(execution)
+        except _ContinuationRejected as exc:
+            if current is None:
+                raise InvalidParamsError(message=str(exc)) from None
+            await reemit_interrupted_status(updater, current, str(exc))
+            return
+        except (InvalidParamsError, InvalidRequestError):
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log_a2a_failure("A2A agent turn failed")
+            await updater.failed(message=updater.new_agent_message([Part(text=FAILURE_MESSAGE)]))
+            return
+        # The context is free again before the caller learns the outcome.
+        if state == TaskState.TASK_STATE_COMPLETED:
+            await updater.complete()
+        else:
+            await updater.update_status(state, message=updater.new_agent_message(parts))
 
     async def _run_turn(
         self,
@@ -326,8 +325,8 @@ class _AgentExecutor(AgentExecutor):
         platform: FoundryAgentRequestContext,
         config: AgentConfig,
         *,
+        context_id: str,
         run_messages: list[Message] | None,
-        current: Task | None,
     ) -> tuple[TaskState, list[Part]]:
         task_id = cast(str, context.task_id)
         artifacts = _ArtifactStream(updater, self._output_modes)
@@ -335,7 +334,7 @@ class _AgentExecutor(AgentExecutor):
         try:
             async with (
                 self._request_agent(context) as agent,
-                self._request_session(owner, cast(str, context.context_id), platform, config) as session,
+                self._request_session(owner, context_id, platform, config) as session,
             ):
                 if run_messages is None:
                     run_messages = self._bind_approval_replies(cast(A2AMessage, context.message), task_id, session)
@@ -345,18 +344,23 @@ class _AgentExecutor(AgentExecutor):
                 await updater.start_work()
                 stream = agent.run(run_messages, session=session, stream=True)
                 completed = False
+                unfinished = False
                 try:
                     async for update in stream:
                         requests.add(update.contents)
                         await artifacts.add(update)
                     if isinstance(stream, ResponseStream):
-                        await stream.get_final_response()
+                        final_response = await stream.get_final_response()
+                        unfinished = final_response.continuation_token is not None
                     completed = True
                 finally:
                     if not completed:
                         await self._close_interrupted_stream(stream)
+                state, parts = self._turn_outcome(requests.contents(), session, task_id)
+                if unfinished and state == TaskState.TASK_STATE_COMPLETED:
+                    return TaskState.TASK_STATE_FAILED, [Part(text=_PROVIDER_CONTINUATION_UNSUPPORTED)]
                 await artifacts.flush(last_chunk=True)
-                return self._turn_outcome(requests.contents(), session, task_id)
+                return state, parts
         except Exception as exc:
             consent = self._consent_outcome(exc)
             if consent is None:

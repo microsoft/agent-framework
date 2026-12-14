@@ -259,9 +259,11 @@ def test_legacy_responses_request_name_is_not_exported() -> None:
 
 def test_responses_lazy_export_preserves_import_failure_cause() -> None:
     cause = AttributeError("missing dependency export")
-    with patch.object(responses.importlib, "import_module", side_effect=cause):
-        with pytest.raises(ImportError, match="Failed to resolve public export") as exc_info:
-            responses.__getattr__("ResponsesHostServer")
+    with (
+        patch.object(responses.importlib, "import_module", side_effect=cause),
+        pytest.raises(ImportError, match="Failed to resolve public export") as exc_info,
+    ):
+        responses.__getattr__("ResponsesHostServer")
 
     assert exc_info.value.__cause__ is cause
 

@@ -7,11 +7,14 @@ import logging
 from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import httpx
 import pytest
-from a2a.types import AgentCapabilities, AgentCard, AgentInterface, AgentSkill
-from agent_framework import Agent, AgentResponseUpdate, Content
+from a2a.server.context import ServerCallContext
+from a2a.server.tasks import InMemoryTaskStore, TaskStore
+from a2a.types import AgentCapabilities, AgentCard, AgentInterface, AgentSkill, Task, TaskState
+from agent_framework import Agent, AgentResponse, AgentResponseUpdate, AgentSession, Content, ResponseStream
 from workflow_continuation_helpers import (  # pyright: ignore  # pyrefly: ignore  # ty: ignore[import-not-found]
     CONSENT_LINK,
     ScriptedToolClient,
@@ -59,11 +62,18 @@ def _message(*parts: dict[str, Any], task: dict[str, Any] | None = None, message
     return message
 
 
-async def _send(client: httpx.AsyncClient, message: dict[str, Any]) -> dict[str, Any]:
+async def _send(
+    client: httpx.AsyncClient, message: dict[str, Any], *, return_immediately: bool = False
+) -> dict[str, Any]:
     response = await client.post(
         "/a2a",
         headers=_HEADERS,
-        json={"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {"message": message}},
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "SendMessage",
+            "params": {"message": message, "configuration": {"returnImmediately": return_immediately}},
+        },
     )
     assert response.status_code == 200
     return response.json()
@@ -132,6 +142,57 @@ async def test_approval_pauses_the_task_and_only_a_complete_decision_resumes_it(
     assert executed == ["delete_file:x"]
 
 
+async def test_task_id_only_approval_resumes_after_sdk_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
+    executed: list[str] = []
+    host = _host(approval_agent(_approval_script(), executed), interrupted_task_timeout_seconds=0.01)
+    registry = host._native_request_handler._active_task_registry  # pyright: ignore[reportPrivateUsage]
+    evicted = asyncio.Event()
+    remove_task = registry._remove_task  # pyright: ignore[reportPrivateUsage]
+
+    async def signal_eviction(active_task: Any) -> None:
+        await remove_task(active_task)
+        evicted.set()
+
+    monkeypatch.setattr(registry, "_remove_task", signal_eviction)
+    async with _client(host) as client:
+        task = (await _send(client, _message({"text": "delete x"})))["result"]["task"]
+        (request_id,) = _request_ids(task)
+        await asyncio.wait_for(evicted.wait(), 5)
+        follow_up = _message(_approval_reply(request_id), message_id="m2")
+        follow_up["taskId"] = task["id"]
+        resumed = (await _send(client, follow_up))["result"]["task"]
+
+    assert _state(resumed) == "TASK_STATE_COMPLETED"
+    assert resumed["id"] == task["id"]
+    assert resumed["contextId"] == task["contextId"]
+    assert executed == ["delete_file:x"]
+
+
+@pytest.mark.parametrize("unfinished", [False, True])
+async def test_task_completion_uses_the_final_provider_response(
+    unfinished: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def updates() -> AsyncIterator[AgentResponseUpdate]:
+        yield AgentResponseUpdate(
+            contents=[Content.from_text("partial")], continuation_token=None if unfinished else {}
+        )
+
+    agent = Agent(client=ScriptedToolClient([]), name="agent")
+    monkeypatch.setattr(
+        agent,
+        "run",
+        lambda *args, **kwargs: ResponseStream(
+            updates(), finalizer=lambda _: AgentResponse(continuation_token={} if unfinished else None)
+        ),
+    )
+    async with _client(_host(agent)) as client:
+        task = (await _send(client, _message({"text": "hi"})))["result"]["task"]
+
+    assert _state(task) == ("TASK_STATE_FAILED" if unfinished else "TASK_STATE_COMPLETED")
+    if unfinished:
+        assert _status_parts(task) == [{"text": "A2A hosting cannot resume an unfinished provider operation."}]
+
+
 async def test_unknown_approval_id_keeps_the_task_waiting_without_running_the_tool() -> None:
     executed: list[str] = []
     async with _client(_host(approval_agent(_approval_script(), executed))) as client:
@@ -190,9 +251,7 @@ async def test_artifact_stream_preserves_replacements_and_message_boundaries() -
             calls.append((parts, kwargs["last_chunk"]))
 
     stream = _ArtifactStream(cast(Any, RecordingUpdater()), ["text"])
-    await stream.add(
-        AgentResponseUpdate(contents=[Content.from_text("draft")], role="assistant", message_id="m1")
-    )
+    await stream.add(AgentResponseUpdate(contents=[Content.from_text("draft")], role="assistant", message_id="m1"))
     await stream.flush(last_chunk=False)
     await stream.add(
         AgentResponseUpdate(
@@ -247,10 +306,12 @@ async def test_empty_same_message_replacement_clears_the_persisted_artifact(
     assert "parts" not in stored["artifacts"][0]
 
 
-async def test_consent_request_marks_the_task_auth_required() -> None:
-    async def consent_stream() -> AsyncIterator[AgentResponseUpdate]:
-        raise consent_error()
-        yield  # pragma: no cover
+async def test_consent_request_marks_the_task_auth_required_and_resumes_with_task_id() -> None:
+    async def consent_stream(session: AgentSession) -> AsyncIterator[AgentResponseUpdate]:
+        if not session.state.get("consent_requested"):
+            session.state["consent_requested"] = True
+            raise consent_error()
+        yield AgentResponseUpdate(contents=[Content.from_text("consented")], role="assistant")
 
     class ConsentAgent:
         id = "consent"
@@ -258,7 +319,7 @@ async def test_consent_request_marks_the_task_auth_required() -> None:
         description = "An agent that needs consent"
 
         def run(self, messages: Any = None, *, stream: bool = False, session: Any = None, **_: Any) -> Any:
-            return consent_stream()
+            return consent_stream(session)
 
         def create_session(self, **kwargs: Any) -> Any:
             raise NotImplementedError
@@ -268,10 +329,15 @@ async def test_consent_request_marks_the_task_auth_required() -> None:
 
     async with _client(_host(ConsentAgent())) as client:
         task = (await _send(client, _message({"text": "search"})))["result"]["task"]
+        follow_up = _message({"text": "search"}, message_id="m2")
+        follow_up["taskId"] = task["id"]
+        resumed = (await _send(client, follow_up))["result"]["task"]
 
     assert _state(task) == "TASK_STATE_AUTH_REQUIRED"
     consent = [part["data"] for part in _status_parts(task) if "data" in part]
     assert consent == [{"type": "oauth_consent_request", "consent_link": CONSENT_LINK, "server_label": "learn"}]
+    assert _state(resumed) == "TASK_STATE_COMPLETED"
+    assert resumed["contextId"] == task["contextId"]
 
 
 async def test_disallowed_consent_origin_fails_without_sending_the_link() -> None:
@@ -383,6 +449,7 @@ async def test_workflow_closes_context_managed_agents_on_every_exit(
     def factory(request: Any) -> Any:
         agent = ContextManagedAgent(client=ScriptedToolClient([[Content.from_text("done")]]), name="managed")
         if scenario == "run_failure":
+
             def explode(*args: Any, **kwargs: Any) -> Any:
                 raise RuntimeError("secret workflow detail")
 
@@ -539,3 +606,75 @@ async def test_cancelled_task_stays_cancelled_and_frees_its_context() -> None:
     assert _state(stored.json()["result"]) == "TASK_STATE_CANCELED"
     assert "artifacts" not in stored.json()["result"]
     assert _state(next_task) == "TASK_STATE_COMPLETED"
+
+
+async def test_shared_unversioned_store_only_allows_the_executing_replica_to_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+
+    async def blocked_stream() -> AsyncIterator[AgentResponseUpdate]:
+        started.set()
+        yield await asyncio.Future[AgentResponseUpdate]()
+
+    agent = Agent(client=ScriptedToolClient([]), name="agent")
+    monkeypatch.setattr(agent, "run", lambda *args, **kwargs: blocked_stream())
+    store = Mock(spec=TaskStore, wraps=InMemoryTaskStore())
+    owner = _host(agent, task_store=store)
+    other = _host(agent, task_store=store)
+    registry = other._native_request_handler._active_task_registry  # pyright: ignore[reportPrivateUsage]
+    async with _client(owner) as issuer, _client(other) as replica:
+        task = (await _send(issuer, _message({"text": "hi"}), return_immediately=True))["result"]["task"]
+        await asyncio.wait_for(started.wait(), 5)
+        cancel = {"jsonrpc": "2.0", "id": 2, "method": "CancelTask", "params": {"id": task["id"]}}
+        try:
+            continued = await _send(replica, _message({"text": "continue"}, task=task), return_immediately=True)
+            assert continued["error"]["message"] == "This task is still running and cannot be continued."
+            response = await replica.post("/a2a", headers=_HEADERS, json=cancel)
+            assert response.json()["error"]["message"] == "Only the replica running this task can cancel it."
+
+            # A registry entry can represent observation rather than execution.
+            await registry.get_or_create(task["id"], ServerCallContext())
+            response = await replica.post("/a2a", headers=_HEADERS, json=cancel)
+            assert response.json()["error"]["message"] == "Only the replica running this task can cancel it."
+        finally:
+            cancelled = await issuer.post("/a2a", headers=_HEADERS, json=cancel)
+            await other._dispatch_shutdown()  # pyright: ignore[reportPrivateUsage]
+
+    assert _state(cancelled.json()["result"]) == "TASK_STATE_CANCELED"
+
+
+@pytest.mark.parametrize("release_during_grace_period", [True, False])
+async def test_shutdown_waits_for_task_persistence_up_to_the_grace_period(
+    release_during_grace_period: bool,
+) -> None:
+    saving = asyncio.Event()
+    release = asyncio.Event()
+
+    class DelayedStore(InMemoryTaskStore):
+        async def save(self, task: Task, context: ServerCallContext) -> None:
+            if task.status.state == TaskState.TASK_STATE_COMPLETED:
+                saving.set()
+                await release.wait()
+            await super().save(task, context)
+
+    store = DelayedStore()
+    agent = Agent(client=ScriptedToolClient([[Content.from_text("done")]]), name="agent")
+    host = _host(agent, task_store=store, shutdown_grace_period_seconds=1)
+    async with _client(host) as client:
+        task = (await _send(client, _message({"text": "hi"}), return_immediately=True))["result"]["task"]
+        await asyncio.wait_for(saving.wait(), 5)
+        shutdown = asyncio.create_task(host._dispatch_shutdown())  # pyright: ignore[reportPrivateUsage]
+        try:
+            done, _ = await asyncio.wait({shutdown}, timeout=0.05)
+            assert not done
+            if release_during_grace_period:
+                release.set()
+            await asyncio.wait_for(shutdown, 5)
+        finally:
+            release.set()
+
+    stored = await store.get(task["id"], ServerCallContext())
+    assert stored is not None
+    expected = TaskState.TASK_STATE_COMPLETED if release_during_grace_period else TaskState.TASK_STATE_WORKING
+    assert stored.status.state == expected
