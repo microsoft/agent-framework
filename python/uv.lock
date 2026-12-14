@@ -885,8 +885,8 @@ test = [
 requires-dist = [
     { name = "agent-framework-core", editable = "packages/core" },
     { name = "agent-framework-foundry-hosting", editable = "packages/foundry_hosting" },
-    { name = "azure-ai-agentserver-core", specifier = ">=2.2.0,<3" },
-    { name = "azure-ai-agentserver-responses", specifier = ">=2.2.0,<3" },
+    { name = "azure-ai-agentserver-core", specifier = ">=2.3.0,<3" },
+    { name = "azure-ai-agentserver-responses", specifier = ">=2.4.0,<3" },
 ]
 
 [package.metadata.requires-dev]
