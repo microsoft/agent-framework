@@ -231,7 +231,7 @@ async def test_empty_same_message_replacement_clears_the_persisted_artifact(
         yield AgentResponseUpdate(contents=[], role="assistant", message_id="m1", merge_mode="replace")
 
     agent = Agent(client=ScriptedToolClient([[Content.from_text("unused")]]), name="agent")
-    agent.run = cast(Any, lambda *args, **kwargs: updates())
+    setattr(agent, "run", lambda *args, **kwargs: updates())
     async with _client(_host(agent)) as client:
         task = (await _send(client, _message({"text": "hi"})))["result"]["task"]
         response = await client.post(
@@ -280,7 +280,7 @@ async def test_disallowed_consent_origin_fails_without_sending_the_link() -> Non
         yield  # pragma: no cover
 
     agent = Agent(client=ScriptedToolClient([[Content.from_text("unused")]]), name="agent")
-    agent.run = cast(Any, lambda *args, **kwargs: consent_stream())
+    setattr(agent, "run", lambda *args, **kwargs: consent_stream())
     async with _client(_host(agent)) as client:
         task = (await _send(client, _message({"text": "search"})))["result"]["task"]
 
@@ -304,7 +304,7 @@ async def test_agent_failure_sanitizes_task_and_gates_log_details(
         raise RuntimeError("secret detail")
 
     agent = Agent(client=ScriptedToolClient([[Content.from_text("unused")]]), name="agent")
-    agent.run = explode  # type: ignore[method-assign,assignment]
+    setattr(agent, "run", explode)
     caplog.set_level(logging.ERROR)
     async with _client(_host(agent)) as client:
         task = (await _send(client, _message({"text": "hi"})))["result"]["task"]
@@ -377,7 +377,7 @@ async def test_workflow_closes_context_managed_agents_on_every_exit(
             events.append("enter")
             return self
 
-        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
             events.append("exit")
 
     def factory(request: Any) -> Any:
@@ -386,7 +386,7 @@ async def test_workflow_closes_context_managed_agents_on_every_exit(
             def explode(*args: Any, **kwargs: Any) -> Any:
                 raise RuntimeError("secret workflow detail")
 
-            agent.run = explode  # type: ignore[method-assign,assignment]
+            setattr(agent, "run", explode)
         return workflow_with_agent(agent)
 
     monkeypatch.setattr(
@@ -452,7 +452,7 @@ async def test_cancelled_workflow_closes_context_managed_agent() -> None:
             events.append("enter")
             return self
 
-        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
             events.append("exit")
 
     def factory(request: Any) -> Any:
@@ -462,7 +462,7 @@ async def test_cancelled_workflow_closes_context_managed_agent() -> None:
             started.set()
             await asyncio.Event().wait()
 
-        agent.run = blocked_run  # type: ignore[method-assign,assignment]
+        setattr(agent, "run", blocked_run)
         return workflow_with_agent(agent)
 
     async with _client(_workflow_host(factory)) as client:
@@ -506,7 +506,7 @@ async def test_cancelled_task_stays_cancelled_and_frees_its_context() -> None:
         calls += 1
         return blocked_stream() if calls == 1 else original_run(*args, **kwargs)
 
-    agent.run = run  # type: ignore[method-assign,assignment]
+    setattr(agent, "run", run)
     async with _client(_host(agent)) as client:
         response = await client.post(
             "/a2a",

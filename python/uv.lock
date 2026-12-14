@@ -789,6 +789,7 @@ dependencies = [
 test = [
     { name = "agent-framework-foundry-hosting-invocations" },
     { name = "agent-framework-foundry-hosting-responses" },
+    { name = "httpx" },
 ]
 
 [package.metadata]
@@ -802,6 +803,7 @@ requires-dist = [
 test = [
     { name = "agent-framework-foundry-hosting-invocations", editable = "packages/foundry_hosting_invocations" },
     { name = "agent-framework-foundry-hosting-responses", editable = "packages/foundry_hosting_responses" },
+    { name = "httpx", specifier = ">=0.28,<1" },
 ]
 
 [[package]]
