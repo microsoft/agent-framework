@@ -824,6 +824,8 @@ dependencies = [
 [package.dev-dependencies]
 test = [
     { name = "agent-framework-foundry" },
+    { name = "agent-framework-foundry-hosting-invocations" },
+    { name = "agent-framework-foundry-hosting-responses" },
 ]
 
 [package.metadata]
@@ -837,7 +839,11 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-test = [{ name = "agent-framework-foundry", editable = "packages/foundry" }]
+test = [
+    { name = "agent-framework-foundry", editable = "packages/foundry" },
+    { name = "agent-framework-foundry-hosting-invocations", editable = "packages/foundry_hosting_invocations" },
+    { name = "agent-framework-foundry-hosting-responses", editable = "packages/foundry_hosting_responses" },
+]
 
 [[package]]
 name = "agent-framework-foundry-hosting-invocations"
