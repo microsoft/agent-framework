@@ -10,8 +10,9 @@ Status is grouped into these buckets:
 - `released` - stable packages without a prerelease suffix, these are stable packages that should not have breaking changes between versions
 - `deprecated` - removed or deprecated packages that should not be used for new work
 
-Lifecycle state and membership in the root `agent-framework` meta-package are independent. The `Meta package`
-column records whether `pip install agent-framework` installs the workspace package:
+Lifecycle state and membership in the root `agent-framework` meta-package are independent. The
+`Included by pip install agent-framework` column records whether that command installs the workspace package,
+not whether the package is itself a meta-package:
 
 - `yes` - included directly or through `agent-framework-core[all]`; environment markers may still limit supported
   Python versions or platforms
@@ -20,7 +21,7 @@ column records whether `pip install agent-framework` installs the workspace pack
 
 ## Current packages
 
-| Package | Path | State | Meta package |
+| Package | Path | State | Included by `pip install agent-framework` |
 | --- | --- | --- | --- |
 | `agent-framework` | `python/` | `released` | `n/a` |
 | `agent-framework-a2a` | `python/packages/a2a` | `beta` | `yes` |
