@@ -3,10 +3,10 @@
 import asyncio
 import logging
 import os
-from typing import cast
 
 from agent_framework import (
     Agent,
+    AgentResponse,
     AgentResponseUpdate,
     Message,
 )
@@ -220,7 +220,7 @@ Share your perspective authentically. Feel free to:
 
     # termination_condition: stop after 10 assistant messages
     # Mark participant responses as intermediate so the stream shows the
-    # conversation as it unfolds while the orchestrator's transcript remains the
+    # conversation as it unfolds while the orchestrator's completion remains the
     # terminal workflow output.
     workflow = (
         GroupChatBuilder(
@@ -252,26 +252,82 @@ Share your perspective authentically. Feel free to:
     print("DISCUSSION BEGINS")
     print("=" * 80 + "\n")
 
-    # Keep track of the last response to format output nicely in streaming mode
+    # Keep track of the active participant turn while streaming, and assemble the final transcript
+    # from intermediate participant updates plus the moderator's terminal completion update.
+    transcript: list[Message] = []
+    pending_updates: list[AgentResponseUpdate] = []
     last_response_id: str | None = None
+    active_author: str | None = None
+    printed_any = False
+
+    def flush_pending_turn() -> None:
+        if not pending_updates:
+            return
+        response = AgentResponse.from_updates(pending_updates)
+        if response.messages:
+            for msg in response.messages:
+                if msg.author_name is None and active_author is not None:
+                    msg.author_name = active_author
+            transcript.extend(response.messages)
+        else:
+            text = "".join(update.text for update in pending_updates)
+            if text:
+                transcript.append(Message(role="assistant", contents=[text], author_name=active_author))
+        pending_updates.clear()
+
     async for event in workflow.run(f"Please begin the discussion on: {topic}", stream=True):
-        if event.type in ("intermediate", "output"):
+        if event.type == "intermediate" and isinstance(event.data, AgentResponseUpdate):
+            data = event.data
+            if not data.text:
+                continue
+            author = data.author_name or event.executor_id
+            rid = data.response_id
+            is_new_turn = (
+                not pending_updates
+                or (rid is not None and rid != last_response_id)
+                or (rid is None and author != active_author)
+            )
+            if is_new_turn:
+                flush_pending_turn()
+                if printed_any:
+                    print("\n")
+                print(f"{author}:", end=" ", flush=True)
+                printed_any = True
+                last_response_id = rid
+                active_author = author
+            print(data.text, end="", flush=True)
+            pending_updates.append(data)
+        elif event.type == "executor_completed":
+            flush_pending_turn()
+        elif event.type == "output":
+            flush_pending_turn()
             data = event.data
             if isinstance(data, AgentResponseUpdate):
-                rid = data.response_id
-                if rid != last_response_id:
-                    if last_response_id is not None:
-                        print("\n")
-                    print(f"{data.author_name}:", end=" ", flush=True)
-                    last_response_id = rid
-                print(data.text, end="", flush=True)
-            elif event.type == "output":
-                # The output of the group chat workflow is a collection of chat messages from all participants
-                outputs = cast(list[Message], event.data)
-                print("\n" + "=" * 80)
-                print("\nFinal Conversation Transcript:\n")
-                for message in outputs:
-                    print(f"{message.author_name or message.role}: {message.text}\n")
+                author = data.author_name or event.executor_id or "Moderator"
+                if printed_any:
+                    print("\n")
+                print(f"{author}: {data.text}", flush=True)
+                printed_any = True
+                active_author = author
+                last_response_id = data.response_id
+                completion = AgentResponse.from_updates([data])
+                if completion.messages:
+                    for msg in completion.messages:
+                        if msg.author_name is None:
+                            msg.author_name = author
+                    transcript.extend(completion.messages)
+                elif data.text:
+                    transcript.append(Message(role=data.role or "assistant", contents=[data.text], author_name=author))
+            elif isinstance(data, AgentResponse):
+                transcript.extend(data.messages)
+
+    flush_pending_turn()
+
+    if transcript:
+        print("\n" + "=" * 80)
+        print("\nFinal Conversation Transcript:\n")
+        for message in transcript:
+            print(f"{message.author_name or message.role}: {message.text}\n")
 
     """
     Sample Output:
