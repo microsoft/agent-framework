@@ -400,9 +400,10 @@ class AgentExternalInputRequest:
     the Yield/Resume pattern for human-in-loop workflows.
 
     Examples:
-        Set ``OPENAI_API_KEY`` and ``OPENAI_MODEL``. This example assumes that
-        ``hitl_workflow.yaml`` invokes the ``Helper`` agent with ``input.externalLoop`` configured.
-        Evaluating the loop's Power Fx condition requires the .NET runtime.
+        Install ``agent-framework-openai`` and set ``OPENAI_API_KEY`` and ``OPENAI_MODEL``.
+        This example assumes that ``hitl_workflow.yaml`` invokes the ``Helper`` agent with
+        ``input.externalLoop`` configured. Evaluating the loop's Power Fx condition requires
+        the .NET runtime.
 
         .. code-block:: python
 
