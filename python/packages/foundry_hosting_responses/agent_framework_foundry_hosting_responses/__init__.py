@@ -60,7 +60,10 @@ __all__ = [
 def __getattr__(name: str) -> Any:
     """Lazily resolve public Foundry Responses hosting exports."""
     if module_name := _LAZY_EXPORTS.get(name):
-        value = getattr(importlib.import_module(module_name, __name__), name)
+        try:
+            value = getattr(importlib.import_module(module_name, __name__), name)
+        except AttributeError as exc:
+            raise ImportError(f"Failed to resolve public export {name!r} from {__name__!r}.") from exc
         globals()[name] = value
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
