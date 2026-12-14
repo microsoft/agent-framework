@@ -100,7 +100,7 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
         if (observer is not null)
         {
             previousScope = s_effectiveOptionsScope.Value;
-            currentScope = new EffectiveOptionsScope(observer, options);
+            currentScope = new EffectiveOptionsScope(observer, AIAgent.CurrentRunContext, options);
             s_effectiveOptionsScope.Value = currentScope;
         }
 
@@ -168,7 +168,7 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
         bool completedNormally = false;
 
         var observer = this.FindEffectiveOptionsObserver();
-        var currentScope = observer is not null ? new EffectiveOptionsScope(observer, options) : null;
+        var currentScope = observer is not null ? new EffectiveOptionsScope(observer, AIAgent.CurrentRunContext, options) : null;
 
         IAsyncEnumerator<ChatResponseUpdate> enumerator;
         if (currentScope is not null)
@@ -196,9 +196,12 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
                 bool hasNext;
                 if (currentScope is not null)
                 {
-                    // Re-establish the AsyncLocal scope around every MoveNextAsync: in C# async iterators,
-                    // ExecutionContext mutations do not persist across yield return boundaries, and restoring
-                    // previousScope before yielding keeps the caller isolated while suspended.
+                    // Re-establish the AsyncLocal scope and refresh RunContext around every MoveNextAsync:
+                    // in C# async iterators, ExecutionContext mutations do not persist across yield return
+                    // boundaries, ChatClientAgent.EnsureRunContextHasSession can replace CurrentRunContext
+                    // after each yield when the caller passed a null session, and restoring previousScope
+                    // before yielding keeps the caller isolated while suspended.
+                    currentScope.RunContext = AIAgent.CurrentRunContext;
                     var previousScope = s_effectiveOptionsScope.Value;
                     s_effectiveOptionsScope.Value = currentScope;
                     try
@@ -258,7 +261,12 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
     /// </summary>
     internal static void RecordEffectiveOptions(IChatClient observer, ChatOptions? options)
     {
-        if (s_effectiveOptionsScope.Value is { } scope && ReferenceEquals(scope.Observer, observer))
+        // Match both the pipeline observer and the owning AgentRunContext so a nested child agent run
+        // sharing the same preconfigured FunctionInvokingChatClient (with bypassing disabled) cannot
+        // overwrite the parent run's recorded options.
+        if (s_effectiveOptionsScope.Value is { } scope
+            && ReferenceEquals(scope.Observer, observer)
+            && ReferenceEquals(scope.RunContext, AIAgent.CurrentRunContext))
         {
             scope.Options = options;
         }
@@ -338,9 +346,11 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
         public Func<FunctionInvocationContext, CancellationToken, ValueTask<object?>>? Wrapper { get; set; }
     }
 
-    private sealed class EffectiveOptionsScope(IChatClient observer, ChatOptions? options)
+    private sealed class EffectiveOptionsScope(IChatClient observer, AgentRunContext? runContext, ChatOptions? options)
     {
         public IChatClient Observer { get; } = observer;
+
+        public AgentRunContext? RunContext { get; set; } = runContext;
 
         public ChatOptions? Options { get; set; } = options;
     }

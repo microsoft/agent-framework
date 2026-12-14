@@ -870,6 +870,101 @@ public class ChatClientAgent_ApprovalBypassTests
     }
 
     /// <summary>
+    /// Verifies that when a tool invokes a child agent sharing the same preconfigured
+    /// <see cref="FunctionInvokingChatClient"/> with approval bypassing disabled, the child run's
+    /// options do not overwrite the parent run's recorded effective options.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunAsync_PreconfiguredFicc_NestedChildAgentSharingClientWithoutBypass_DoesNotOverwriteParentOptionsAsync(bool streaming)
+    {
+        // Arrange
+        var executed = new List<string>();
+        var childTool = AIFunctionFactory.Create(() =>
+        {
+            executed.Add("child_tool");
+            return "child-ok";
+        }, "child_tool");
+        var parentFree = AIFunctionFactory.Create(() =>
+        {
+            executed.Add("parent_free");
+            return "parent-free-ok";
+        }, "parent_free");
+        var parentGated = new ApprovalRequiredAIFunction(AIFunctionFactory.Create(() =>
+        {
+            executed.Add("parent_gated");
+            return "parent-gated-ok";
+        }, "parent_gated"));
+
+        ChatClientAgent? childAgent = null;
+        var invokeChild = AIFunctionFactory.Create(async () =>
+        {
+            executed.Add("invoke_child");
+            var childResponse = await childAgent!.RunAsync("child prompt").ConfigureAwait(false);
+            return childResponse.Text;
+        }, "invoke_child");
+
+        var chatClient = CreateChatClient((_, opts, _) =>
+        {
+            // Distinguish child calls from parent calls by the tool set offered to the model.
+            if (opts?.Tools?.Any(t => string.Equals(t.Name, "child_tool", StringComparison.Ordinal)) is true)
+            {
+                return executed.Contains("child_tool")
+                    ? Task.FromResult(new ChatResponse([new ChatMessage(ChatRole.Assistant, "child-done")]))
+                    : Task.FromResult(new ChatResponse([new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("cc1", "child_tool")])]));
+            }
+
+            return executed.Contains("invoke_child")
+                ? executed.Contains("parent_gated")
+                    ? Task.FromResult(new ChatResponse([new ChatMessage(ChatRole.Assistant, "parent-done")]))
+                    : Task.FromResult(new ChatResponse([new ChatMessage(ChatRole.Assistant,
+                        [new FunctionCallContent("pc2", "parent_gated"), new FunctionCallContent("pc3", "parent_free")])]))
+                : Task.FromResult(new ChatResponse([new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("pc1", "invoke_child")])]));
+        });
+
+        using var sharedFicc = new FunctionInvokingChatClient(chatClient);
+
+        childAgent = new ChatClientAgent(
+            sharedFicc,
+            options: new ChatClientAgentOptions
+            {
+                ChatOptions = new ChatOptions { Tools = [childTool] },
+                ChatHistoryProvider = new InMemoryChatHistoryProvider(),
+                DisableApprovalNotRequiredFunctionBypassing = true,
+            },
+            services: new ServiceCollection().BuildServiceProvider());
+
+        var parentAgent = new ChatClientAgent(
+            sharedFicc,
+            options: new ChatClientAgentOptions
+            {
+                ChatOptions = new ChatOptions { Tools = [invokeChild, parentGated, parentFree] },
+                ChatHistoryProvider = new InMemoryChatHistoryProvider(),
+            },
+            services: new ServiceCollection().BuildServiceProvider());
+        var parentSession = await parentAgent.CreateSessionAsync();
+
+        // Act — Turn 1 runs invoke_child (which runs childAgent on sharedFicc), then returns [parent_gated, parent_free].
+        var turn1 = streaming
+            ? await parentAgent.RunStreamingAsync("Start", parentSession).ToAgentResponseAsync()
+            : await parentAgent.RunAsync("Start", parentSession);
+        var turn1Requests = GetApprovalRequests(turn1);
+
+        // Act — Turn 2 approves parent_gated.
+        var turn2 = streaming
+            ? await parentAgent.RunStreamingAsync(CreateApprovalResponses(turn1Requests, approved: true), parentSession).ToAgentResponseAsync()
+            : await parentAgent.RunAsync(CreateApprovalResponses(turn1Requests, approved: true), parentSession);
+
+        // Assert — childAgent's options did not clobber parentAgent's scope, so parent_free was bypassed.
+        Assert.Equal(["parent_gated"], turn1Requests.Select(ToolName));
+        Assert.Equal("parent-done", turn2.Text);
+        Assert.Contains("child_tool", executed);
+        Assert.Contains("parent_free", executed);
+        Assert.Contains("parent_gated", executed);
+    }
+
+    /// <summary>
     /// Verifies that adding a duplicate executable tool name on iteration 1 after
     /// <see cref="FunctionInvokingChatClient"/> clones <see cref="ChatOptions"/> is rejected.
     /// </summary>
