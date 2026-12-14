@@ -357,8 +357,8 @@ async def test_function_results_settle_only_matching_caller_requests(
             call = Content.from_function_call("shared", "caller_tool", id=occurrence_id)
             call.user_input_request = True
             yield AgentResponseUpdate(contents=[call], role="assistant")
-        for occurrence_id in result_ids:
-            result = Content.from_function_result("shared", id=occurrence_id, result="ok")
+        for result_id in result_ids:
+            result = Content.from_function_result("shared", id=result_id, result="ok")
             yield AgentResponseUpdate(contents=[result], role="tool")
 
     agent = Agent(client=ScriptedToolClient([]), name="agent")
