@@ -520,10 +520,13 @@ class A2AHostServer(_FoundryA2AHost):
         on that task.
 
         Args:
-            agent: Agent instance or sync/async factory called once per request. A factory receives the native A2A
-                ``RequestContext``: by keyword when it has a parameter named ``request``, otherwise as its first
-                positional parameter. The host enters and closes factory-owned context-managed agents; injected
-                instances remain application-owned. ``WorkflowAgent`` is rejected; use ``A2AWorkflowHostServer``.
+            agent: Agent instance or sync/async factory called once per request to construct or configure the same
+                logical agent. A factory receives the native A2A ``RequestContext``: by keyword when it has a
+                parameter named ``request``, otherwise as its first positional parameter. The host enters and closes
+                factory-owned context-managed agents; injected instances remain application-owned. Routing among
+                multiple logical agents is not supported or detected. If a factory returns different logical agents,
+                the application must isolate their session storage. ``WorkflowAgent`` is rejected; use
+                ``A2AWorkflowHostServer``.
 
         Keyword Args:
             agent_card: Native A2A v1.0 agent card. Its public interface URL depends on the deployment, so the
@@ -531,7 +534,9 @@ class A2AHostServer(_FoundryA2AHost):
                 notifications and the authenticated extended card are not supported.
             agent_session_store_provider: Context session storage. Defaults to an ``AgentSessionStoreProvider``
                 with the ``agent_sessions`` store; the host then prefixes its keys with ``a2a/``. Sessions are scoped
-                to the task owner, as native tasks are.
+                to the task owner, as native tasks are. The default namespace is not isolated by Foundry agent
+                identity. Applications that share the same backing store across hosted agents must provide
+                agent-specific session storage.
             task_store: Native A2A task store. Defaults to Foundry task storage when hosted and in-memory storage
                 locally. A supplied store remains application-owned.
             allowed_oauth_consent_origins: HTTPS origins allowed for OAuth consent links sent to the caller.

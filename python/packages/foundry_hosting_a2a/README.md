@@ -45,6 +45,9 @@ user isolation and the security model, are described in the
 
 - **Conversation.** Each A2A `contextId` maps to one MAF `AgentSession` per caller. The default store is the
   `agent_sessions` store with an `a2a/` key prefix: local files when run locally, Foundry state storage when hosted.
+- **Agent identity.** The default session namespace is scoped to the caller and context, not the Foundry agent
+  identity. If hosted agents share the same backing store, provide agent-specific session storage to prevent their
+  sessions from overlapping.
 - **Tasks.** Native tasks use Foundry task storage when hosted and in-memory storage locally, unless you pass
   `task_store=`. Tasks and sessions are scoped to the trusted caller identity. When hosted, a request without the
   platform user and call IDs is rejected.
@@ -53,6 +56,11 @@ user isolation and the security model, are described in the
 - **One turn at a time.** A second message for a context that is already running is rejected. This lock is per
   process; across replicas, the session store's conditional write detects the conflict.
 - **Failures.** A failed turn ends the task as `failed` with a generic message. Exception text is logged, not sent.
+
+`A2AHostServer` accepts an agent instance or a factory. The factory runs once per request to construct or configure
+the same logical agent. Routing among multiple logical agents is not supported, and the host does not check whether a
+factory returns a different agent. If an application does this, it must provide session storage that isolates each
+agent.
 
 ### Approvals
 
