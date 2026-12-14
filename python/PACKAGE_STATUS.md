@@ -41,7 +41,7 @@ column records whether `pip install agent-framework` installs the workspace pack
 | `agent-framework-devui` | `python/packages/devui` | `beta` | `yes` |
 | `agent-framework-duckdb` | `python/packages/duckdb` | `alpha` | `no` |
 | `agent-framework-foundry` | `python/packages/foundry` | `released` | `yes` |
-| `agent-framework-foundry-hosting` | `python/packages/foundry_hosting` | `beta` | `yes` |
+| `agent-framework-foundry-hosting` | `python/packages/foundry_hosting` | `rc` | `yes` |
 | `agent-framework-foundry-local` | `python/packages/foundry_local` | `beta` | `yes` |
 | `agent-framework-gemini` | `python/packages/gemini` | `beta` | `yes` |
 | `agent-framework-github-copilot` | `python/packages/github_copilot` | `released` | `yes` |
@@ -157,7 +157,7 @@ listed below.
 - `agent-framework-core`: `SessionStore` and `FileSessionStore` from
   `agent_framework/_sessions.py`
 - `agent-framework-foundry-hosting`: `FoundryAgentSessionStore` from
-  `agent_framework_foundry_hosting/_state_store.py`
+  `agent_framework_foundry_hosting/_shared.py`
 
 #### `TO_PROMPT_AGENT`
 
