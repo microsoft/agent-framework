@@ -2466,6 +2466,16 @@ class Message(SerializationMixin):
         )
         self.raw_representation = raw_representation
 
+    def __copy__(self) -> Message:
+        """Shallow-copy all runtime fields without scanning for slots on plain messages."""
+        # Message stores all fields in __dict__, but subclasses can add slots that the mixin must copy.
+        # Keep provider objects by reference; callers detach the mutable containers they modify.
+        if type(self) is not Message:
+            return cast(Message, super().__copy__())
+        result = Message.__new__(Message)
+        result.__dict__ = self.__dict__.copy()
+        return result
+
     @property
     def text(self) -> str:
         """Returns the text content of the message.

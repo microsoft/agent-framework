@@ -4096,6 +4096,43 @@ def test_content_shallow_copy_preserves_raw_representation() -> None:
     assert cloned.raw_representation is raw
 
 
+def test_message_shallow_copy_preserves_runtime_references_and_extra_attributes() -> None:
+    raw = _NonCopyableRaw()
+    message = Message("assistant", ["hello"], raw_representation=raw)
+    vars(message)["extra"] = object()
+
+    cloned = copy(message)
+
+    assert cloned.contents is message.contents
+    assert cloned.additional_properties is message.additional_properties
+    assert cloned.raw_representation is raw
+    assert vars(cloned)["extra"] is vars(message)["extra"]
+    cloned.author_name = "copy"
+    assert message.author_name is None
+
+
+def test_message_shallow_copy_preserves_subclass_slots_and_copy_override() -> None:
+    class ProviderMessage(Message):
+        __slots__ = ("provider_data",)
+        provider_data: object
+
+        def __copy__(self) -> Message:
+            cloned = super().__copy__()
+            cloned.author_name = "provider"
+            return cloned
+
+    message = ProviderMessage("assistant", ["hello"])
+    message.provider_data = object()
+
+    cloned = copy(message)
+
+    assert isinstance(cloned, ProviderMessage)
+    assert cloned.provider_data is message.provider_data
+    assert cloned.text == "hello"
+    assert cloned.author_name == "provider"
+    assert message.author_name is None
+
+
 def test_message_deepcopy_preserves_raw_representation():
     """Test that deepcopy of Message keeps raw_representation by reference."""
     import copy
