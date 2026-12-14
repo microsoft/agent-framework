@@ -1891,12 +1891,51 @@ public class CompactionMessageIndexTests
         Assert.True(ChatMessageContentEquality.ValuesEqual(boolTrue.RootElement, true));
         Assert.True(ChatMessageContentEquality.ValuesEqual(boolFalse.RootElement, false));
         Assert.True(ChatMessageContentEquality.ValuesEqual(num42.RootElement, 42));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(JsonDocument.Parse("0.00").RootElement, 0m));
         Assert.True(ChatMessageContentEquality.ValuesEqual(JsonDocument.Parse("1.2345678901234567").RootElement, 1.2345678901234567d));
         Assert.True(ChatMessageContentEquality.ValuesEqual(sciA.RootElement, 1e30d));
         Assert.True(ChatMessageContentEquality.ValuesEqual(JsonDocument.Parse("1.5").RootElement, 1.5f));
         Assert.False(ChatMessageContentEquality.ValuesEqual(num42.RootElement, double.NaN));
         Assert.False(ChatMessageContentEquality.ValuesEqual(num42.RootElement, float.PositiveInfinity));
         Assert.False(ChatMessageContentEquality.ValuesEqual(obj1.RootElement, "not-an-object"));
+
+        // Sub-decimal tiny JSON numbers must NOT round to 0 (both JSON/JSON and JSON/CLR paths)
+        using JsonDocument tinyJson = JsonDocument.Parse("1e-29");
+        using JsonDocument zeroJson = JsonDocument.Parse("0");
+        Assert.False(ChatMessageContentEquality.ValuesEqual(tinyJson.RootElement, zeroJson.RootElement));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(tinyJson.RootElement, 0m));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(0m, tinyJson.RootElement));
+
+        // JSON null and CLR null equivalence
+        Assert.True(ChatMessageContentEquality.ValuesEqual(jsonNull.RootElement, null));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(null, jsonNull.RootElement));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(num42.RootElement, null));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(null, num42.RootElement));
+
+        // JSON Object/Array vs CLR Dictionary/List structural matching
+        using JsonDocument nestedJson = JsonDocument.Parse("{\"items\":[1,null,\"x\"],\"meta\":{\"ok\":true}}");
+        Dictionary<string, object?> matchingDict = new()
+        {
+            ["items"] = new List<object?> { 1, null, "x" },
+            ["meta"] = new Dictionary<string, object?> { ["ok"] = true },
+        };
+        Dictionary<string, object?> mismatchedDict = new()
+        {
+            ["items"] = new List<object?> { 1, null, "y" },
+            ["meta"] = new Dictionary<string, object?> { ["ok"] = true },
+        };
+        Dictionary<string, object?> extraKeyDict = new()
+        {
+            ["items"] = new List<object?> { 1, null, "x" },
+            ["meta"] = new Dictionary<string, object?> { ["ok"] = true },
+            ["extra"] = 1,
+        };
+        Assert.True(ChatMessageContentEquality.ValuesEqual(nestedJson.RootElement, matchingDict));
+        Assert.True(ChatMessageContentEquality.ValuesEqual(matchingDict, nestedJson.RootElement));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(nestedJson.RootElement, mismatchedDict));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(nestedJson.RootElement, extraKeyDict));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(arr1.RootElement, new List<object?> { 1 }));
+        Assert.False(ChatMessageContentEquality.ValuesEqual(arr1.RootElement, new List<object?> { 1, 2, 3 }));
     }
 
     [Fact]

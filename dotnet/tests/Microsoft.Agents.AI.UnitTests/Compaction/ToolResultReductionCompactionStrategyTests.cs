@@ -1150,6 +1150,142 @@ public sealed class ToolResultReductionCompactionStrategyTests
         Assert.Equal("reduced-1", ((FunctionResultContent)turn2Result.Messages!.ElementAt(2).Contents[0]).Result?.ToString());
     }
 
+    [Fact]
+    public async Task CompactionProviderWithJsonNullResultPreservesCursorAcrossSessionSerializationAsync()
+    {
+        // Arrange — ID-less JsonValueKind.Null tool result deserializes as CLR null on round-trip
+        int reducerCalls = 0;
+        ToolResultReductionCompactionStrategy strategy = new(
+            (context, _) => new ValueTask<FunctionResultContent?>(context.CreateReducedResult($"reduced-{++reducerCalls}")),
+            CompactionTriggers.Always);
+        CompactionProvider provider = new(strategy);
+        Mock<AIAgent> mockAgent = new() { CallBase = true };
+        ChatClientAgentSession session = new();
+
+        using JsonDocument nullDoc1 = JsonDocument.Parse("null");
+        using JsonDocument nullDoc2 = JsonDocument.Parse("null");
+
+        await provider.InvokingAsync(new AIContextProvider.InvokingContext(
+            mockAgent.Object,
+            session,
+            new AIContext
+            {
+                Messages =
+                [
+                    new ChatMessage(ChatRole.User, "Check"),
+                    new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "check")]),
+                    new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", nullDoc1.RootElement.Clone())]),
+                ],
+            }));
+
+        // Act — serialize/deserialize session (JSON null becomes CLR null), then replay Turn 2 with JSON null
+        JsonElement serialized = session.Serialize();
+        ChatClientAgentSession restoredSession = ChatClientAgentSession.Deserialize(serialized);
+
+        AIContext turn2Result = await provider.InvokingAsync(new AIContextProvider.InvokingContext(
+            mockAgent.Object,
+            restoredSession,
+            new AIContext
+            {
+                Messages =
+                [
+                    new ChatMessage(ChatRole.User, "Check"),
+                    new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "check")]),
+                    new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", nullDoc2.RootElement.Clone())]),
+                    new ChatMessage(ChatRole.Assistant, "Nothing found."),
+                    new ChatMessage(ChatRole.User, "Next"),
+                ],
+            }));
+
+        // Assert — CLR null matched JsonValueKind.Null cursor without rebuilding or re-running reducer
+        Assert.Equal(1, reducerCalls);
+        Assert.Equal("reduced-1", ((FunctionResultContent)turn2Result.Messages!.ElementAt(2).Contents[0]).Result?.ToString());
+    }
+
+    [Fact]
+    public async Task CompactionProviderWithClrDictionaryAndListResultsPreservesCursorAcrossSessionSerializationAsync()
+    {
+        // Arrange — ID-less live CLR Dictionary and List results deserialize as JsonElement on round-trip
+        // (using AOT-registered collection types so the test runs with reflection-disabled JSON)
+        foreach (object livePayload in new object[]
+        {
+            new Dictionary<string, object?> { ["hits"] = new List<int> { 1, 2, 3 }, ["ok"] = true, ["empty"] = null },
+            new List<int> { 10, 20, 30 },
+        })
+        {
+            int reducerCalls = 0;
+            ToolResultReductionCompactionStrategy strategy = new(
+                (context, _) => new ValueTask<FunctionResultContent?>(context.CreateReducedResult($"reduced-{++reducerCalls}")),
+                CompactionTriggers.Always);
+            CompactionProvider provider = new(strategy);
+            Mock<AIAgent> mockAgent = new() { CallBase = true };
+            ChatClientAgentSession session = new();
+
+            List<ChatMessage> turn1 =
+            [
+                new ChatMessage(ChatRole.User, "Fetch"),
+                new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "fetch")]),
+                new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", livePayload)]),
+            ];
+
+            await provider.InvokingAsync(new AIContextProvider.InvokingContext(
+                mockAgent.Object,
+                session,
+                new AIContext { Messages = turn1 }));
+
+            // Act — round-trip session and invoke Turn 2 with unchanged live CLR payload
+            JsonElement serialized = session.Serialize();
+            ChatClientAgentSession restoredSession = ChatClientAgentSession.Deserialize(serialized);
+
+            AIContext turn2Result = await provider.InvokingAsync(new AIContextProvider.InvokingContext(
+                mockAgent.Object,
+                restoredSession,
+                new AIContext
+                {
+                    Messages =
+                    [
+                        .. turn1,
+                        new ChatMessage(ChatRole.Assistant, "Done."),
+                        new ChatMessage(ChatRole.User, "Next"),
+                    ],
+                }));
+
+            // Assert — structural JsonElement-to-CLR match kept cursor intact; reducer ran once
+            Assert.Equal(1, reducerCalls);
+            Assert.Equal("reduced-1", ((FunctionResultContent)turn2Result.Messages!.ElementAt(2).Contents[0]).Result?.ToString());
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CompactAsyncSubDecimalTinyJsonNumberReplacedWithZeroIsNotTreatedAsNoOpAsync(bool replaceWithJsonZero)
+    {
+        // Arrange — JSON 1e-29 rounds to 0m under TryGetDecimal, so replacing with JSON 0 or CLR 0m must NOT be a no-op
+        using JsonDocument tinyDoc = JsonDocument.Parse("1e-29");
+        using JsonDocument zeroDoc = JsonDocument.Parse("0");
+
+        ToolResultReductionCompactionStrategy strategy = new(
+            (context, _) => new ValueTask<FunctionResultContent?>(
+                context.CreateReducedResult(replaceWithJsonZero ? zeroDoc.RootElement.Clone() : 0m)),
+            CompactionTriggers.Always);
+
+        CompactionMessageIndex index = CompactionMessageIndex.Create(
+        [
+            new ChatMessage(ChatRole.User, "Measure"),
+            new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "measure")]),
+            new ChatMessage(ChatRole.Tool, [new FunctionResultContent("c1", tinyDoc.RootElement.Clone())]),
+        ]);
+
+        // Act
+        bool compacted = await strategy.CompactAsync(index);
+
+        // Assert
+        Assert.True(compacted);
+        FunctionResultContent reduced = Assert.IsType<FunctionResultContent>(Assert.Single(index.GetIncludedMessages().ElementAt(2).Contents));
+        Assert.Equal("0", reduced.Result?.ToString());
+    }
+
     private sealed class ScriptedChatClient(Func<IEnumerable<ChatMessage>, ChatResponse> handler) : IChatClient
     {
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)

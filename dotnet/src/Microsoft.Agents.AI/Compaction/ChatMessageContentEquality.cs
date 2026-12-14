@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -158,65 +159,112 @@ internal static class ChatMessageContentEquality
 
     private const int MaxJsonComparisonDepth = 64;
 
-    internal static bool ValuesEqual(object? left, object? right)
+    internal static bool ValuesEqual(object? left, object? right) =>
+        ValuesEqualCore(left, right, depth: 0);
+
+    private static bool ValuesEqualCore(object? left, object? right, int depth)
     {
         if (ReferenceEquals(left, right))
         {
             return true;
         }
 
-        if (left is null || right is null)
+        // A JSON null deserializes as CLR null on object?-typed properties (such as FunctionResultContent.Result),
+        // so treat JsonValueKind.Null and CLR null as equivalent to preserve cursor matching after round-trips.
+        if (left is null)
         {
-            return false;
+            return right is JsonElement rightNull && rightNull.ValueKind == JsonValueKind.Null;
+        }
+
+        if (right is null)
+        {
+            return left is JsonElement leftNull && leftNull.ValueKind == JsonValueKind.Null;
         }
 
         // JsonElement does not override Equals for value equality, formatting may differ after
-        // session serialization, and CLR primitives stored in object? properties deserialize back as JsonElement.
+        // session serialization, and CLR values stored in object? properties deserialize back as JsonElement.
         if (left is JsonElement leftJson)
         {
             return right is JsonElement rightJson
-                ? JsonElementsEqual(leftJson, rightJson)
-                : JsonElementEqualsObject(leftJson, right);
+                ? JsonElementsEqual(leftJson, rightJson, depth)
+                : JsonElementEqualsObject(leftJson, right, depth);
         }
 
         if (right is JsonElement rightOnlyJson)
         {
-            return JsonElementEqualsObject(rightOnlyJson, left);
+            return JsonElementEqualsObject(rightOnlyJson, left, depth);
         }
 
         return Equals(left, right);
     }
 
-    private static bool JsonElementEqualsObject(JsonElement element, object value) =>
+    private static bool JsonElementEqualsObject(JsonElement element, object value, int depth) =>
         element.ValueKind switch
         {
             JsonValueKind.String => value is string text && string.Equals(element.GetString(), text, StringComparison.Ordinal),
             JsonValueKind.True => value is true,
             JsonValueKind.False => value is false,
             JsonValueKind.Number => JsonNumberEqualsObject(element, value),
+            JsonValueKind.Object => depth < MaxJsonComparisonDepth && value is IDictionary dictionary && JsonObjectEqualsDictionary(element, dictionary, depth),
+            JsonValueKind.Array => depth < MaxJsonComparisonDepth && value is IEnumerable enumerable and not string and not IDictionary && JsonArrayEqualsEnumerable(element, enumerable, depth),
             _ => false,
         };
 
+    private static bool JsonObjectEqualsDictionary(JsonElement element, IDictionary dictionary, int depth)
+    {
+        int jsonCount = 0;
+        foreach (JsonProperty property in element.EnumerateObject())
+        {
+            jsonCount++;
+            if (!dictionary.Contains(property.Name) ||
+                !ValuesEqualCore(property.Value, dictionary[property.Name], depth + 1))
+            {
+                return false;
+            }
+        }
+
+        return jsonCount == dictionary.Count;
+    }
+
+    private static bool JsonArrayEqualsEnumerable(JsonElement element, IEnumerable enumerable, int depth)
+    {
+        JsonElement.ArrayEnumerator jsonEnum = element.EnumerateArray();
+        IEnumerator clrEnum = enumerable.GetEnumerator();
+        try
+        {
+            while (jsonEnum.MoveNext())
+            {
+                if (!clrEnum.MoveNext() || !ValuesEqualCore(jsonEnum.Current, clrEnum.Current, depth + 1))
+                {
+                    return false;
+                }
+            }
+
+            return !clrEnum.MoveNext();
+        }
+        finally
+        {
+            if (clrEnum is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+        }
+    }
+
     private static bool JsonNumberEqualsObject(JsonElement element, object value)
     {
-        // Finite floating-point values can lose precision or overflow when converted to decimal, so
-        // compare them via the exact JSON token representation written by Utf8JsonWriter.
-        if (value is double doubleValue)
+        // Compare normalized canonical representations without converting the JSON operand to decimal,
+        // avoiding silent rounding (for example 1e-29 rounding to 0m) and overflow on large values.
+        string? clrRaw = value switch
         {
-            return !double.IsNaN(doubleValue) && !double.IsInfinity(doubleValue) &&
-                NormalizeJsonNumber(element.GetRawText()) == NormalizeJsonNumber(FormatJsonNumber(doubleValue));
-        }
+            double d when !double.IsNaN(d) && !double.IsInfinity(d) => FormatJsonNumber(d),
+            float f when !float.IsNaN(f) && !float.IsInfinity(f) => FormatJsonNumber(f),
+            sbyte or byte or short or ushort or int or uint or long or ulong or decimal =>
+                ((IFormattable)value).ToString(null, CultureInfo.InvariantCulture),
+            _ => null,
+        };
 
-        if (value is float floatValue)
-        {
-            return !float.IsNaN(floatValue) && !float.IsInfinity(floatValue) &&
-                NormalizeJsonNumber(element.GetRawText()) == NormalizeJsonNumber(FormatJsonNumber(floatValue));
-        }
-
-        return value is IConvertible and not string and not bool and not char and not DateTime
-            && element.TryGetDecimal(out decimal jsonNumber)
-            && TryConvertToDecimal(value, out decimal objectNumber)
-            && jsonNumber == objectNumber;
+        return clrRaw is not null && NormalizeJsonNumber(element.GetRawText()) == NormalizeJsonNumber(clrRaw);
     }
 
     private static string FormatJsonNumber(double value)
@@ -239,20 +287,6 @@ internal static class ChatMessageContentEquality
         }
 
         return Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length);
-    }
-
-    private static bool TryConvertToDecimal(object value, out decimal result)
-    {
-        try
-        {
-            result = Convert.ToDecimal(value, CultureInfo.InvariantCulture);
-            return true;
-        }
-        catch (Exception ex) when (ex is OverflowException or FormatException or InvalidCastException)
-        {
-            result = 0;
-            return false;
-        }
     }
 
     private static bool JsonElementsEqual(JsonElement left, JsonElement right, int depth = 0)
@@ -311,23 +345,11 @@ internal static class ChatMessageContentEquality
                 return string.Equals(left.GetString(), right.GetString(), StringComparison.Ordinal);
 
             case JsonValueKind.Number:
-                return JsonNumbersEqual(left, right);
+                return NormalizeJsonNumber(left.GetRawText()) == NormalizeJsonNumber(right.GetRawText());
 
             default:
                 return true;
         }
-    }
-
-    private static bool JsonNumbersEqual(JsonElement left, JsonElement right)
-    {
-        if (left.TryGetDecimal(out decimal leftDecimal) && right.TryGetDecimal(out decimal rightDecimal))
-        {
-            return leftDecimal == rightDecimal;
-        }
-
-        // Compare arbitrary-precision JSON numbers losslessly beyond decimal range without
-        // falling back to lossy IEEE-754 double conversion.
-        return NormalizeJsonNumber(left.GetRawText()) == NormalizeJsonNumber(right.GetRawText());
     }
 
     private static (bool IsNegative, string Digits, long Exponent) NormalizeJsonNumber(string raw)
