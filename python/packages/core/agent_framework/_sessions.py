@@ -76,6 +76,7 @@ _INITIAL_SERVICE_CONTINUATION_CONTEXT_KEY = "_agent_framework_initial_service_co
 _LOADED_HISTORY_MESSAGES_CONTEXT_KEY = "_agent_framework_loaded_history_messages"
 _SERVICE_HISTORY_VERIFIED_SOURCES_CONTEXT_KEY = "_agent_framework_service_history_verified_sources"
 _SERVICE_HISTORY_COVERAGE_STATE_KEY = "_agent_framework_service_history_coverage"
+_APPROVAL_CONTROL_TYPES = frozenset({"function_approval_request", "function_approval_response"})
 
 JsonDumps: TypeAlias = Callable[[Any], str | bytes]
 JsonLoads: TypeAlias = Callable[[str | bytes], Any]
@@ -189,19 +190,24 @@ def filter_new_messages(existing: Sequence[Message], incoming: Sequence[Message]
     Handles both 'append-only' and 'full transcript replay' scenarios.
     Prevents superlinear growth and preserves legitimate duplicate turns.
     """
-    if not existing:
+    existing_count = len(existing)
+    max_overlap = min(existing_count, len(incoming))
+    if not max_overlap:
         return list(incoming)
 
-    existing_hashes = [_get_message_hash(m) for m in existing]
+    # An incoming batch of m messages can overlap at most the last m stored messages.
+    # Bound the scan before computing identities: each message without an ID requires serialization.
+    existing_hashes = [_get_message_hash(existing[i]) for i in range(existing_count - max_overlap, existing_count)]
     incoming_hashes = [_get_message_hash(m) for m in incoming]
 
-    for i in range(len(incoming_hashes) - len(existing_hashes) + 1):
-        if incoming_hashes[i : i + len(existing_hashes)] == existing_hashes:
-            if i == 0 and len(existing) == 1 and existing[-1].role == "user" and existing_hashes[-1][0] != "id":
+    # Use the original history length here. A full replay must fit, but it can follow a prefix of new context.
+    for i in range(len(incoming_hashes) - existing_count + 1):
+        if incoming_hashes[i : i + existing_count] == existing_hashes:
+            if i == 0 and existing_count == 1 and existing[-1].role == "user" and existing_hashes[-1][0] != "id":
                 break  # A repeated input without an ID is more important to retain than a possible replay.
-            return list(incoming[i + len(existing_hashes) :])
+            return list(incoming[i + existing_count :])
 
-    for overlap in range(min(len(existing_hashes), len(incoming_hashes)), 0, -1):
+    for overlap in range(max_overlap, 0, -1):
         if existing_hashes[-overlap:] != incoming_hashes[:overlap]:
             continue
         if overlap == 1 and existing[-1].role == "user" and existing_hashes[-1][0] != "id":
@@ -638,11 +644,14 @@ class SessionContext:
         for message in messages:
             msg_copy = copy.copy(message)
             msg_copy.additional_properties = dict(message.additional_properties)
-            message_attribution = dict(attribution)
+            # Give each copy its own marker and list of supplied origins so edits cannot affect sibling messages.
+            # Only messages with prior attribution need a merge to preserve the original source.
+            message_attribution = attribution.copy()
             if "origin_session_ids" in message_attribution:
                 message_attribution["origin_session_ids"] = list(message_attribution["origin_session_ids"])
-            existing_attribution = msg_copy.additional_properties.get("_attribution")
-            if isinstance(existing_attribution, Mapping):
+            if "_attribution" not in msg_copy.additional_properties:
+                msg_copy.additional_properties["_attribution"] = message_attribution
+            elif isinstance(existing_attribution := msg_copy.additional_properties["_attribution"], Mapping):
                 merged_attribution = dict(cast(Mapping[str, Any], existing_attribution))
                 for key, value in message_attribution.items():
                     if key == "origin_session_ids":
@@ -657,8 +666,6 @@ class SessionContext:
                     else:
                         merged_attribution.setdefault(key, value)
                 msg_copy.additional_properties["_attribution"] = merged_attribution
-            else:
-                msg_copy.additional_properties.setdefault("_attribution", message_attribution)
             copied.append(msg_copy)
         if source_id not in self.context_messages:
             self.context_messages[source_id] = []
@@ -893,10 +900,7 @@ def _approval_controls_to_keep(messages: Sequence[Message]) -> set[int]:
             if content.call_id is None:
                 continue
             is_terminal_result = content.type == "function_result"
-            is_follow_up_request = content.user_input_request and content.type not in {
-                "function_approval_request",
-                "function_approval_response",
-            }
+            is_follow_up_request = content.user_input_request and content.type not in _APPROVAL_CONTROL_TYPES
             if not (is_terminal_result or is_follow_up_request):
                 continue
             resolved_response = False
@@ -926,14 +930,28 @@ def _approval_controls_to_keep(messages: Sequence[Message]) -> set[int]:
 
 def _filter_approval_control_messages(messages: Sequence[Message]) -> list[Message]:
     """Remove resolved approval controls while preserving pending occurrences."""
-    controls_to_keep = _approval_controls_to_keep(messages)
+    controls_to_keep: set[int] | None = None
     filtered_messages: list[Message] = []
     for message in messages:
+        if not message.contents:
+            continue
+        # Look for controls while building the output. Ordinary messages need neither
+        # a separate detection pass over the history nor a new contents list.
+        for content in message.contents:
+            if content.type in _APPROVAL_CONTROL_TYPES:
+                break
+        else:
+            filtered_messages.append(message)
+            continue
+
+        # A later result can settle an earlier request, so resolve the full history on the first control.
+        # An empty set means no controls survive; only None means we have not scanned yet.
+        if controls_to_keep is None:
+            controls_to_keep = _approval_controls_to_keep(messages)
         filtered_contents = [
             content
             for content in message.contents
-            if content.type not in {"function_approval_request", "function_approval_response"}
-            or id(content) in controls_to_keep
+            if content.type not in _APPROVAL_CONTROL_TYPES or id(content) in controls_to_keep
         ]
         if not filtered_contents:
             continue

@@ -6,6 +6,7 @@ import json
 import logging
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import chain
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -510,6 +511,14 @@ def _reconcile_compaction_summaries(  # pyright: ignore[reportUnusedFunction]
     warn_on_rejection: bool = False,
 ) -> None:
     """Reconcile summaries rooted in source-owned messages without persisting unrelated rewrites."""
+    # Decide whether to build dependency maps from the messages, not the configured strategy.
+    # Middleware or the inner client can insert summaries into the working list, while stale
+    # exclusions may remain only on source messages that are no longer in that list.
+    if not message_replacements and not any(
+        GROUP_ANNOTATION_KEY in message.additional_properties for message in chain(source_messages, working_messages)
+    ):
+        return
+
     source_messages_by_identity = {id(message): message for message in source_messages}
     source_messages_by_id: dict[str, list[Message]] = {}
     for source_message in source_messages:
