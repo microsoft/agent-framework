@@ -99,19 +99,30 @@ class _TurnRequests:
 
     def add(self, contents: Iterable[Content]) -> None:
         for content in contents:
-            if content.type.endswith("_result") and content.call_id is not None:
-                # The agent ran this call itself after all, so it is not a request for the caller.
-                self._requests = [
-                    request
-                    for request in self._requests
-                    if request.type in ("function_approval_request", "oauth_consent_request")
-                    or request.call_id != content.call_id
-                ]
+            if content.type.endswith("_result"):
+                self._settle(content)
             elif content.user_input_request and not any(
                 content.type == "oauth_consent_request" and request.consent_link == content.consent_link
                 for request in self._requests
             ):
                 self._requests.append(content)
+
+    def _settle(self, result: Content) -> None:
+        call_type = f"{result.type.removesuffix('_result')}_call"
+        # A computer result's ID can identify the provider output item, not the call.
+        occurrence_id = result.id if result.type == "function_result" else None
+        matching = [
+            index
+            for index, request in enumerate(self._requests)
+            if request.type == call_type
+            and (
+                request.id == occurrence_id
+                if occurrence_id is not None
+                else result.call_id is not None and request.call_id == result.call_id
+            )
+        ]
+        if len(matching) == 1:
+            del self._requests[matching[0]]
 
     def contents(self) -> list[Content]:
         return list(self._requests)

@@ -339,6 +339,53 @@ async def test_empty_same_message_replacement_clears_the_persisted_artifact(
     assert "parts" not in stored["artifacts"][0]
 
 
+@pytest.mark.parametrize(
+    ("occurrence_ids", "result_ids", "expected_state"),
+    [
+        pytest.param(["a", "b"], ["a"], "TASK_STATE_FAILED", id="reused-call-id"),
+        pytest.param(["a", "b"], [None], "TASK_STATE_FAILED", id="ambiguous-legacy-result"),
+        pytest.param(["a"], ["other"], "TASK_STATE_FAILED", id="wrong-occurrence"),
+        pytest.param(["a", "b"], ["b", None], "TASK_STATE_COMPLETED", id="exact-then-unambiguous"),
+        pytest.param(["a"], [None], "TASK_STATE_COMPLETED", id="unambiguous-legacy-result"),
+    ],
+)
+async def test_function_results_settle_only_matching_caller_requests(
+    occurrence_ids: list[str], result_ids: list[str | None], expected_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def updates() -> AsyncIterator[AgentResponseUpdate]:
+        for occurrence_id in occurrence_ids:
+            call = Content.from_function_call("shared", "caller_tool", id=occurrence_id)
+            call.user_input_request = True
+            yield AgentResponseUpdate(contents=[call], role="assistant")
+        for occurrence_id in result_ids:
+            result = Content.from_function_result("shared", id=occurrence_id, result="ok")
+            yield AgentResponseUpdate(contents=[result], role="tool")
+
+    agent = Agent(client=ScriptedToolClient([]), name="agent")
+    monkeypatch.setattr(agent, "run", lambda *args, **kwargs: updates())
+    async with _client(_host(agent)) as client:
+        task = (await _send(client, _message({"text": "hi"})))["result"]["task"]
+
+    assert _state(task) == expected_state
+    if expected_state == "TASK_STATE_FAILED":
+        assert _status_parts(task) == [{"text": FAILURE_MESSAGE}]
+
+
+async def test_computer_result_can_have_a_different_provider_item_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def updates() -> AsyncIterator[AgentResponseUpdate]:
+        call = Content.from_computer_tool_call(id="cu_1", call_id="shared", actions=[{"type": "screenshot"}])
+        yield AgentResponseUpdate(contents=[call], role="assistant")
+        result = Content.from_computer_tool_result(id="cco_1", call_id="shared")
+        yield AgentResponseUpdate(contents=[result], role="tool")
+
+    agent = Agent(client=ScriptedToolClient([]), name="agent")
+    monkeypatch.setattr(agent, "run", lambda *args, **kwargs: updates())
+    async with _client(_host(agent)) as client:
+        task = (await _send(client, _message({"text": "hi"})))["result"]["task"]
+
+    assert _state(task) == "TASK_STATE_COMPLETED"
+
+
 async def test_consent_request_marks_the_task_auth_required_and_resumes_with_task_id() -> None:
     async def consent_stream(session: AgentSession) -> AsyncIterator[AgentResponseUpdate]:
         if not session.state.get("consent_requested"):
