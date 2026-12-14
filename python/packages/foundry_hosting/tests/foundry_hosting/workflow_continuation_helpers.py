@@ -44,6 +44,13 @@ from agent_framework import (
 )
 from agent_framework.exceptions import ToolExecutionException, UserInputRequiredException
 from agent_framework_foundry import FoundryChatClient
+from agent_framework_foundry_hosting_invocations import (
+    InvocationsWorkflowHostServer,
+)
+from agent_framework_foundry_hosting_invocations._invocations_shared import _workflow_frame
+from agent_framework_foundry_hosting_responses import (
+    ResponsesRequest,
+)
 from azure.ai.agentserver.responses import InMemoryResponseProvider
 from mcp import MCPError
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
@@ -51,12 +58,9 @@ from starlette.requests import ClientDisconnect, Request
 
 from agent_framework_foundry_hosting import (
     AgentSessionStoreProvider,
-    InvocationsWorkflowHostServer,
-    ResponsesRequest,
     WorkflowTurn,
 )
-from agent_framework_foundry_hosting._invocations_shared import _workflow_frame
-from agent_framework_foundry_hosting._toolbox import CONSENT_ERROR_CODE
+from agent_framework_foundry_hosting._consent import CONSENT_ERROR_CODE
 
 
 class _ReviewBeforeModel(Executor):
@@ -250,9 +254,24 @@ class _EchoExecutor(Executor):
         await ctx.yield_output(message)
 
 
+class _PromptExecutor(Executor):
+    def __init__(self) -> None:
+        super().__init__("prompt")
+
+    @handler
+    async def forward(self, message: str, ctx: WorkflowContext[str]) -> None:
+        await ctx.send_message(message)
+
+
 def build_minimal_workflow() -> Workflow:
     """Build a fresh one-executor workflow with a stable name and executor ID."""
     return WorkflowBuilder(name="minimal", start_executor=_EchoExecutor()).build()
+
+
+def workflow_with_agent(agent: Agent[Any]) -> Workflow:
+    """Build a one-prompt workflow that runs the supplied agent."""
+    prompt = _PromptExecutor()
+    return WorkflowBuilder(start_executor=prompt).add_edge(prompt, AgentExecutor(agent)).build()
 
 
 class ContextChatClient(

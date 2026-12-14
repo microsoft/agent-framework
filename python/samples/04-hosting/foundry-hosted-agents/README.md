@@ -2,9 +2,9 @@
 
 This directory contains samples that demonstrate how to use hosted [Agent Framework](https://github.com/microsoft/agent-framework) agents with different capabilities and configurations on Foundry using the Foundry Hosting Agent service. Each sample includes a README with instructions on how to set up, run, and interact with the agent.
 
-> [IMPORTANT] Migrating from Protocol version 1.0.0 to 2.0.0: Foundry Hosting Agents service has been updated to use Protocol version 2.0.0. Migrate your deployment configuration to `azure.yaml`, set its protocol version to 2.0.0, and upgrade to the latest `agent-framework-foundry-hosting` package. `agent-framework-foundry-hosting==1.0.0a260625` is the last version that supports Protocol version 1.0.0.
+> [IMPORTANT] Migrating from Protocol version 1.0.0 to 2.0.0: Foundry Hosting Agents service has been updated to use Protocol version 2.0.0. Migrate your deployment configuration to `azure.yaml`, set its protocol version to 2.0.0, and upgrade to the latest Foundry hosting packages. `agent-framework-foundry-hosting==1.0.0a260625` is the last version that supports Protocol version 1.0.0.
 >
-> The `agent-framework-foundry-hosting` Python API surface is intended to remain stable, but protocol 1.0.0 and 2.0.0 are incompatible. See the [Python migration guide](../../../packages/foundry_hosting/MIGRATION.md) for the code and configuration changes.
+> Each protocol now ships in its own package: `agent-framework-foundry-hosting-responses`, `agent-framework-foundry-hosting-invocations`, and the experimental `agent-framework-foundry-hosting-a2a`. All three depend on the shared `agent-framework-foundry-hosting` package, and every host is still imported from `agent_framework.foundry`. Protocol 1.0.0 and 2.0.0 are incompatible. See the [Python migration guide](../../../packages/foundry_hosting/MIGRATION.md) for the code and configuration changes.
 ## Samples
 
 ### Responses API
@@ -94,6 +94,18 @@ An opaque call ID correlates one request; it is not a storage namespace.
 | 3 | [Telegram](invocations/telegram/) | A Telegram bot routed through API Management to a direct-code hosted agent, with streaming responses and durable Cosmos DB history. |
 | 4 | [Native Workflow](invocations/basic/README.md#native-workflow-with-typed-tickets) | An explicit JSON parser maps typed tickets and pending review replies to a freshly built native workflow, with scoped exact-checkpoint continuation and JSON/SSE output. |
 | 5 | [Conversation lock](conversation_lock/) | The same model-free demo, for overlapping turns in one Invocations sandbox session. |
+
+### A2A (experimental)
+
+> [!WARNING]
+> `agent-framework-foundry-hosting-a2a` is an alpha package built on the preview `azure-ai-agentserver-a2a` SDK.
+> Its API and wire behavior may change. These samples run locally; Foundry deployment configuration for A2A is not
+> included yet.
+
+| # | Sample | Description |
+|---|--------|-------------|
+| 1 | [Basic](a2a/README.md#basic-agent) | An agent with a streamed text artifact, MAF session continuity per A2A context, and an approval-gated tool that pauses the task with `input-required`. |
+| 2 | [Workflow](a2a/README.md#workflow) | A model-free workflow that runs once per A2A task and returns its outputs as one artifact. |
 
 ## Running the Agent Host Locally
 

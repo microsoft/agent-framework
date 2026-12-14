@@ -6,7 +6,7 @@
 #     "agent-framework-purview",
 #     "agent-framework-tools",
 #     "agent-framework-monty",
-#     "agent-framework-foundry-hosting",
+#     "agent-framework-foundry-hosting-responses",
 #     "azure-ai-agentserver-core>=2.1.0,<3",
 #     "mcp",
 #     "httpx",

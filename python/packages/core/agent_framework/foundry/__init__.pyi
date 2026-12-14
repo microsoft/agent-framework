@@ -22,6 +22,7 @@ from agent_framework_foundry import (
     FoundryEmbeddingSettings,
     FoundryEvals,
     FoundryMemoryProvider,
+    FoundryToolbox,
     GeneratedEvaluatorRef,
     RawFoundryAgent,
     RawFoundryAgentChatClient,
@@ -33,8 +34,6 @@ from agent_framework_foundry import (
 )
 from agent_framework_foundry_hosting import (
     DEFAULT_OAUTH_CONSENT_ORIGINS,
-    INVOCATIONS_ALLOWED_REQUEST_FIELDS,
-    RESPONSES_ALLOWED_REQUEST_FIELDS,
     AgentSessionConflictError,
     AgentSessionStoreProvider,
     CheckpointStoreProvider,
@@ -42,17 +41,26 @@ from agent_framework_foundry_hosting import (
     FoundryAgentSessionStore,
     FoundryCheckpointStore,
     FoundryRequestScope,
-    FoundryToolbox,
     InvalidHostedRequest,
-    InvocationsHostServer,
-    InvocationsWorkflowHostServer,
     ParsedHostedAgentRequest,
-    ResponsesHostServer,
-    ResponsesRequest,
-    ResponsesWorkflowHostServer,
     StoreProvider,
     WorkflowSource,
     WorkflowTurn,
+)
+from agent_framework_foundry_hosting_a2a import (
+    A2AHostServer,
+    A2AWorkflowHostServer,
+)
+from agent_framework_foundry_hosting_invocations import (
+    INVOCATIONS_ALLOWED_REQUEST_FIELDS,
+    InvocationsHostServer,
+    InvocationsWorkflowHostServer,
+)
+from agent_framework_foundry_hosting_responses import (
+    RESPONSES_ALLOWED_REQUEST_FIELDS,
+    ResponsesHostServer,
+    ResponsesRequest,
+    ResponsesWorkflowHostServer,
 )
 from agent_framework_foundry_local import (
     FoundryLocalChatOptions,
@@ -65,6 +73,8 @@ __all__ = [
     "FOUNDRY_HOSTED_AGENT_SESSION_ID_KEY",
     "INVOCATIONS_ALLOWED_REQUEST_FIELDS",
     "RESPONSES_ALLOWED_REQUEST_FIELDS",
+    "A2AHostServer",
+    "A2AWorkflowHostServer",
     "AgentSessionConflictError",
     "AgentSessionStoreProvider",
     "AnalysisSection",
