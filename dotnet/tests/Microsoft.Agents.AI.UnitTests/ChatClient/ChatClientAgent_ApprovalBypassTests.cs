@@ -769,6 +769,107 @@ public class ChatClientAgent_ApprovalBypassTests
     }
 
     /// <summary>
+    /// Verifies that when a preconfigured <see cref="FunctionInvokingChatClient"/> is passed to
+    /// <see cref="ChatClientAgent"/> (so <see cref="DeferredOpenTelemetryChatClient"/> sits above it),
+    /// an approval-free tool added only to <see cref="FunctionInvokingChatClient.CurrentContext"/> after
+    /// <see cref="ChatToolMode.RequireAny"/> triggers an options clone is still bypassed in a mixed batch,
+    /// while preserving any caller-configured <see cref="FunctionInvokingChatClient.FunctionInvoker"/>.
+    /// </summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task RunAsync_PreconfiguredFicc_ToolAddedOnIterationAfterOptionsClone_BypassesApprovalAsync(
+        bool streaming,
+        bool withCustomInvoker)
+    {
+        // Arrange
+        var executed = new List<string>();
+        var customInvokerCalls = 0;
+
+        var step0 = AIFunctionFactory.Create(() =>
+        {
+            executed.Add("step0");
+            return "step0-ok";
+        }, "step0");
+        var late = AIFunctionFactory.Create(() =>
+        {
+            executed.Add("late");
+            return "late-ok";
+        }, "late");
+        var gated = new ApprovalRequiredAIFunction(AIFunctionFactory.Create(() =>
+        {
+            executed.Add("gated");
+            return "gated-ok";
+        }, "gated"));
+        var unlock = AIFunctionFactory.Create(() =>
+        {
+            FunctionInvokingChatClient.CurrentContext!.Options!.Tools!.Add(late);
+            executed.Add("unlock");
+            return "unlocked";
+        }, "unlock");
+
+        var callCount = 0;
+        var chatClient = CreateChatClient((_, _, _) =>
+        {
+            callCount++;
+            return callCount switch
+            {
+                1 => Task.FromResult(new ChatResponse([new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c0", "step0")])])),
+                2 => Task.FromResult(new ChatResponse([new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "unlock")])])),
+                3 => Task.FromResult(new ChatResponse([new ChatMessage(ChatRole.Assistant,
+                    [new FunctionCallContent("c2", "gated"), new FunctionCallContent("c3", "late")])])),
+                _ => Task.FromResult(new ChatResponse([new ChatMessage(ChatRole.Assistant, "Done.")])),
+            };
+        });
+
+        using var preconfiguredFicc = new FunctionInvokingChatClient(chatClient);
+        if (withCustomInvoker)
+        {
+            preconfiguredFicc.FunctionInvoker = (ctx, ct) =>
+            {
+                customInvokerCalls++;
+                return ctx.Function.InvokeAsync(ctx.Arguments, ct);
+            };
+        }
+
+        var agent = new ChatClientAgent(
+            preconfiguredFicc,
+            options: new ChatClientAgentOptions
+            {
+                ChatOptions = new ChatOptions
+                {
+                    Tools = [step0, unlock, gated],
+                    ToolMode = ChatToolMode.RequireAny,
+                },
+                ChatHistoryProvider = new InMemoryChatHistoryProvider(),
+            },
+            services: new ServiceCollection().BuildServiceProvider());
+        var session = await agent.CreateSessionAsync();
+
+        // Act — Turn 1 triggers options cloning via RequireAny on iteration 0 -> 1, then unlocks 'late' on iteration 1.
+        var firstResponse = streaming
+            ? await agent.RunStreamingAsync("Start", session).ToAgentResponseAsync()
+            : await agent.RunAsync("Start", session);
+        var firstRequests = GetApprovalRequests(firstResponse);
+
+        // Act — Turn 2 approves 'gated' with 'late' available on the resuming turn.
+        var resumeOptions = new ChatClientAgentRunOptions(new ChatOptions { Tools = [step0, unlock, gated, late] });
+        var approvalMessages = CreateApprovalResponses(firstRequests, approved: true);
+        var secondResponse = streaming
+            ? await agent.RunStreamingAsync(approvalMessages, session, resumeOptions).ToAgentResponseAsync()
+            : await agent.RunAsync(approvalMessages, session, resumeOptions);
+
+        // Assert
+        Assert.Equal(["gated"], firstRequests.Select(ToolName));
+        Assert.Equal("Done.", secondResponse.Text);
+        Assert.Contains("late", executed);
+        Assert.Contains("gated", executed);
+        Assert.Equal(withCustomInvoker ? 4 : 0, customInvokerCalls);
+    }
+
+    /// <summary>
     /// Verifies that adding a duplicate executable tool name on iteration 1 after
     /// <see cref="FunctionInvokingChatClient"/> clones <see cref="ChatOptions"/> is rejected.
     /// </summary>

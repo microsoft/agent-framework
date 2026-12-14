@@ -1,5 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
@@ -60,6 +61,8 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
     // intermediate options-cloning middleware). Scoped per async flow and keyed to the exact inner
     // observer instance in this pipeline so nested or concurrent agent runs cannot overwrite each other.
     private static readonly AsyncLocal<EffectiveOptionsScope?> s_effectiveOptionsScope = new();
+
+    private static readonly ConditionalWeakTable<FunctionInvokingChatClient, FunctionInvokerObserverHolder> s_invokerObservers = new();
 
     private readonly ILogger _logger;
 
@@ -262,9 +265,64 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
     }
 
     private IChatClient? FindEffectiveOptionsObserver()
-        => (IChatClient?)this.GetService<MessageInjectingChatClient>()
-            ?? (IChatClient?)this.GetService<PerServiceCallChatHistoryPersistingChatClient>()
-            ?? this.GetService<DeferredOpenTelemetryChatClient>();
+    {
+        var ficc = this.GetService<FunctionInvokingChatClient>();
+        if (ficc is null)
+        {
+            return null;
+        }
+
+        // Query through ficc rather than 'this' so only a decorator positioned below
+        // FunctionInvokingChatClient qualifies. When a caller passes a preconfigured
+        // FunctionInvokingChatClient, WithDefaultAgentMiddleware wraps DeferredOpenTelemetryChatClient
+        // above it, where it only observes inbound options and misses post-clone mutations.
+        var belowFiccObserver =
+            (IChatClient?)ficc.GetService<MessageInjectingChatClient>()
+            ?? (IChatClient?)ficc.GetService<PerServiceCallChatHistoryPersistingChatClient>()
+            ?? ficc.GetService<DeferredOpenTelemetryChatClient>();
+
+        if (belowFiccObserver is not null)
+        {
+            return belowFiccObserver;
+        }
+
+        // No decorator below FICC is present (such as a preconfigured FunctionInvokingChatClient
+        // or a custom UseProvidedChatClientAsIs pipeline). Observe context.Options via FunctionInvoker
+        // so mutations to cloned per-iteration options remain visible on outbound classification.
+        EnsureFunctionInvokerObserverInstalled(ficc);
+        return ficc;
+    }
+
+    private static void EnsureFunctionInvokerObserverInstalled(FunctionInvokingChatClient ficc)
+    {
+        var holder = s_invokerObservers.GetOrCreateValue(ficc);
+        lock (holder)
+        {
+            if (holder.Wrapper is not null && ReferenceEquals(ficc.FunctionInvoker, holder.Wrapper))
+            {
+                return;
+            }
+
+            var innerInvoker = ficc.FunctionInvoker;
+            holder.Wrapper = InvokeAndRecordOptionsAsync;
+            ficc.FunctionInvoker = holder.Wrapper;
+
+            ValueTask<object?> InvokeAndRecordOptionsAsync(FunctionInvocationContext context, CancellationToken cancellationToken)
+            {
+                // Record before invoking so even a tool that mutates Options.Tools and throws
+                // exposes the active cloned ChatOptions instance for outbound classification.
+                RecordEffectiveOptions(ficc, context.Options);
+                return innerInvoker is not null
+                    ? innerInvoker(context, cancellationToken)
+                    : context.Function.InvokeAsync(context.Arguments, cancellationToken);
+            }
+        }
+    }
+
+    private sealed class FunctionInvokerObserverHolder
+    {
+        public Func<FunctionInvocationContext, CancellationToken, ValueTask<object?>>? Wrapper { get; set; }
+    }
 
     private sealed class EffectiveOptionsScope(IChatClient observer, ChatOptions? options)
     {
