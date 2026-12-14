@@ -14,11 +14,12 @@ workflow input, and the workflow outputs become one task artifact. This sample n
 
 from __future__ import annotations
 
+from typing import Never
+
 from a2a.server.agent_execution import RequestContext
 from a2a.types import AgentCapabilities, AgentCard, AgentInterface, AgentSkill
 from agent_framework import Executor, Workflow, WorkflowBuilder, WorkflowContext, handler
 from agent_framework.foundry import A2AWorkflowHostServer
-from typing_extensions import Never
 
 
 class Shout(Executor):

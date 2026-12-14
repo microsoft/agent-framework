@@ -24,7 +24,7 @@ classifiers = [
 ]
 dependencies = [
     "agent-framework-core>=1.27.0,<2",
-    "agent-framework-foundry-hosting==1.0.0rc1",
+    "agent-framework-foundry-hosting==1.0.0b261208",
     "azure-ai-agentserver-core>=2.3.1b1,<3",
     "agent-framework-hosting-a2a==1.0.0a261208",
     "a2a-sdk[http-server]>=1.2.3,<2",

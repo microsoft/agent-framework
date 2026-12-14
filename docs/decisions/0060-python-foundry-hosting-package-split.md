@@ -61,6 +61,9 @@ protocols converge and `agent-framework-hosting-responses` becomes stable.
   requirements. The migration guide documents the change.
 - Bad, because Foundry hosting tests share fixtures across packages.
 
+The shared distribution retains its current development version until the next Python release PR. That release must
+bump it to an RC and update the protocol packages' exact pins together before publishing them.
+
 ## More Information
 
 The hosting contracts are described in [ADR-0059](0059-python-foundry-hosting-contracts.md).

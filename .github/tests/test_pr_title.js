@@ -69,7 +69,7 @@ describe('packages', () => {
   it('resolves targets per language on dash boundaries', () => {
     assert.equal(resolveTarget('declarative-workflows', packages.python), 'declarative');
     assert.equal(resolveTarget('workflows-declarative', packages.dotnet), 'workflows-declarative');
-    assert.equal(resolveTarget('foundry-hosting-a2a', packages.python), 'foundry-hosting');
+    assert.equal(resolveTarget('foundry-hosting-a2a', packages.python), 'foundry-hosting-a2a');
     assert.equal(resolveTarget('foundry-hosting-a2a', packages.dotnet), 'foundry-hosting-a2a');
     assert.equal(resolveTarget('core-mcp', packages.python), 'core');
     assert.equal(resolveTarget('samples', packages.python), 'samples');
