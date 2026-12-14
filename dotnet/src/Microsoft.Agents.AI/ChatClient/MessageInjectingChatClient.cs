@@ -69,6 +69,8 @@ public sealed class MessageInjectingChatClient : DelegatingChatClient
         ChatOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        ApprovalNotRequiredFunctionBypassingChatClient.RecordEffectiveOptions(this, options);
+
         var session = GetRequiredSession();
 
         var newMessages = await this.DrainInjectedMessagesAsync(session, messages as IList<ChatMessage> ?? messages.ToList(), cancellationToken).ConfigureAwait(false);
@@ -115,6 +117,8 @@ public sealed class MessageInjectingChatClient : DelegatingChatClient
         ChatOptions? options = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        ApprovalNotRequiredFunctionBypassingChatClient.RecordEffectiveOptions(this, options);
+
         var session = GetRequiredSession();
 
         var newMessages = await this.DrainInjectedMessagesAsync(session, messages as IList<ChatMessage> ?? messages.ToList(), cancellationToken).ConfigureAwait(false);
