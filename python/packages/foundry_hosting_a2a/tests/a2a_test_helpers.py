@@ -4,10 +4,10 @@
 
 from copy import deepcopy
 
-from agent_framework import AgentSession
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import InMemoryTaskStore
 from a2a.types import ListTasksRequest, ListTasksResponse, Task
+from agent_framework import AgentSession
 from azure.ai.agentserver.a2a import FoundryTaskStore
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext, get_request_context
 
@@ -36,9 +36,7 @@ class StaticSessionStoreProvider:
     def __init__(self, store: FailingSessionStore) -> None:
         self.store = store
 
-    def get_store(
-        self, *, config: AgentConfig, platform_context: FoundryAgentRequestContext
-    ) -> FailingSessionStore:
+    def get_store(self, *, config: AgentConfig, platform_context: FoundryAgentRequestContext) -> FailingSessionStore:
         return self.store
 
 

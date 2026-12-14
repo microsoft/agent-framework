@@ -387,13 +387,15 @@ async def test_disallowed_consent_origin_fails_without_sending_the_link() -> Non
     assert "evil" not in str(task)
 
 
-async def test_consent_error_is_not_auth_required_when_session_persistence_fails() -> None:
+async def test_consent_error_is_not_auth_required_when_session_persistence_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def consent_stream() -> AsyncIterator[AgentResponseUpdate]:
         raise consent_error()
         yield  # pragma: no cover
 
     agent = Agent(client=ScriptedToolClient([[Content.from_text("unused")]]), name="agent")
-    setattr(agent, "run", lambda *args, **kwargs: consent_stream())
+    monkeypatch.setattr(agent, "run", lambda *args, **kwargs: consent_stream())
     store = FailingSessionStore()
     store.fail_next_set = True
     provider = StaticSessionStoreProvider(store)
