@@ -656,24 +656,31 @@ class ChatContext:
     Examples:
         .. code-block:: python
 
-            from agent_framework import ChatMiddleware, ChatContext
+            from collections.abc import Awaitable, Callable
+
+            from agent_framework import ChatContext, ChatMiddleware, ChatResponse
 
 
-            class TokenCounterMiddleware(ChatMiddleware):
-                async def process(self, context: ChatContext, call_next):
+            class ChatInspectionMiddleware(ChatMiddleware):
+                async def process(
+                    self,
+                    context: ChatContext,
+                    call_next: Callable[[], Awaitable[None]],
+                ) -> None:
                     print(f"Chat client: {context.client.__class__.__name__}")
                     print(f"Messages: {len(context.messages)}")
-                    print(f"Model: {context.options.get('model')}")
+                    model = context.options.get("model") if context.options else None
+                    print(f"Model: {model}")
 
                     # Store metadata
-                    context.metadata["input_tokens"] = self.count_tokens(context.messages)
+                    context.metadata["message_count"] = len(context.messages)
 
                     # Continue execution
                     await call_next()
 
-                    # Access result and count output tokens
-                    if context.result:
-                        context.metadata["output_tokens"] = self.count_tokens(context.result)
+                    # Inspect the finalized result on non-streaming calls
+                    if isinstance(context.result, ChatResponse) and context.result.usage_details:
+                        context.metadata["usage_details"] = context.result.usage_details
     """
 
     def __init__(

@@ -4466,6 +4466,10 @@ async def apply_mcp_security_labels(
     Examples:
         .. code-block:: python
 
+            from agent_framework import Agent, MCPStdioTool
+            from agent_framework.security import SecureAgentConfig, apply_mcp_security_labels
+
+            # Assumes a configured chat client `client`
             async with MCPStdioTool(name="github", command="gh-mcp", args=["stdio"]) as mcp:
                 await apply_mcp_security_labels(mcp)
                 agent = Agent(
