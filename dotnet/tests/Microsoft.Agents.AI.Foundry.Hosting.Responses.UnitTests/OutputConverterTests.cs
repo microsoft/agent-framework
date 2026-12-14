@@ -3502,6 +3502,47 @@ public class OutputConverterTests
         Assert.Equal(customPayload, outputItem.Output.ToString());
     }
 
+    [Fact]
+    public void EncodeFunctionResultAsJsonStringPayload_ReadOnlyDictionaryAndCallerDictionaryInterface_SerializeCleanly()
+    {
+        // Arrange
+        var readOnlyDict = new ReadOnlyObjectMap(new Dictionary<string, object?> { ["city"] = "Ереван" });
+        var customDict = new CustomObjectDictionary { ["item"] = new CustomAotFunctionResult("Seattle", 9) };
+
+        // Act
+        string readOnlyPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(readOnlyDict);
+        string callerDictPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(
+            customDict,
+            CustomAotResultJsonContext.Default.Options);
+
+        // Assert
+        using (var doc = System.Text.Json.JsonDocument.Parse(readOnlyPayload))
+        {
+            Assert.Equal("""{"city":"Ереван"}""", doc.RootElement.GetString());
+        }
+
+        using (var doc = System.Text.Json.JsonDocument.Parse(callerDictPayload))
+        {
+            using var inner = System.Text.Json.JsonDocument.Parse(doc.RootElement.GetString()!);
+            Assert.Equal("Seattle", inner.RootElement.GetProperty("item").GetProperty("City").GetString());
+            Assert.Equal(9, inner.RootElement.GetProperty("item").GetProperty("Score").GetInt32());
+        }
+    }
+
+    private sealed class ReadOnlyObjectMap(Dictionary<string, object?> inner) : IReadOnlyDictionary<string, object?>
+    {
+        public object? this[string key] => inner[key];
+        public IEnumerable<string> Keys => inner.Keys;
+        public IEnumerable<object?> Values => inner.Values;
+        public int Count => inner.Count;
+        public bool ContainsKey(string key) => inner.ContainsKey(key);
+        public IEnumerator<KeyValuePair<string, object?>> GetEnumerator() => inner.GetEnumerator();
+        public bool TryGetValue(string key, out object? value) => inner.TryGetValue(key, out value);
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => inner.GetEnumerator();
+    }
+
+    private sealed class CustomObjectDictionary : Dictionary<string, object?>;
+
     private sealed class RawToolCallContent : ToolCallContent
     {
         public RawToolCallContent(string callId) : base(callId) { }
@@ -3521,4 +3562,5 @@ public class OutputConverterTests
 internal sealed record CustomAotFunctionResult(string City, int Score);
 
 [System.Text.Json.Serialization.JsonSerializable(typeof(CustomAotFunctionResult))]
+[System.Text.Json.Serialization.JsonSerializable(typeof(IDictionary<string, object?>))]
 internal sealed partial class CustomAotResultJsonContext : System.Text.Json.Serialization.JsonSerializerContext;

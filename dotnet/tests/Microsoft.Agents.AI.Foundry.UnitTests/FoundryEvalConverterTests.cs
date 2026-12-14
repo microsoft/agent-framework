@@ -545,4 +545,44 @@ public sealed class FoundryEvalConverterTests
         var image = Assert.IsType<WireImageContent>(output[0].Content[1]);
         Assert.Contains("data:image/png;base64,", image.ImageUrl);
     }
+
+    [Fact]
+    public void ConvertMessage_ToolResultVariants_SerializeToJsonElements()
+    {
+        // Arrange
+        using var jsonDoc = JsonDocument.Parse("""{"status":"ok"}""");
+        var readOnlyResult = new ReadOnlyMap(new Dictionary<string, object?> { ["region"] = "westus" });
+        var message = new ChatMessage(ChatRole.Tool,
+        [
+            new FunctionResultContent("c_element", jsonDoc.RootElement.Clone()),
+            new FunctionResultContent("c_undefined", default(JsonElement)),
+            new FunctionResultContent("c_readonly", readOnlyResult),
+            new FunctionResultContent("c_number", 42),
+        ]);
+
+        // Act
+        var output = FoundryEvalConverter.ConvertMessage(message);
+        JsonElement nullElement = FoundryEvalJsonUtilities.SerializeToolResultToElement(null);
+
+        // Assert
+        Assert.Equal(4, output.Count);
+        Assert.Equal("ok", Assert.IsType<WireToolResultContent>(Assert.Single(output[0].Content)).ToolResult.GetProperty("status").GetString());
+        Assert.Equal(string.Empty, Assert.IsType<WireToolResultContent>(Assert.Single(output[1].Content)).ToolResult.GetString());
+        Assert.Equal("westus", Assert.IsType<WireToolResultContent>(Assert.Single(output[2].Content)).ToolResult.GetProperty("region").GetString());
+        Assert.Equal(42, Assert.IsType<WireToolResultContent>(Assert.Single(output[3].Content)).ToolResult.GetInt32());
+        Assert.Equal(JsonValueKind.String, nullElement.ValueKind);
+        Assert.Equal(string.Empty, nullElement.GetString());
+    }
+
+    private sealed class ReadOnlyMap(Dictionary<string, object?> inner) : IReadOnlyDictionary<string, object?>
+    {
+        public object? this[string key] => inner[key];
+        public IEnumerable<string> Keys => inner.Keys;
+        public IEnumerable<object?> Values => inner.Values;
+        public int Count => inner.Count;
+        public bool ContainsKey(string key) => inner.ContainsKey(key);
+        public IEnumerator<KeyValuePair<string, object?>> GetEnumerator() => inner.GetEnumerator();
+        public bool TryGetValue(string key, out object? value) => inner.TryGetValue(key, out value);
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => inner.GetEnumerator();
+    }
 }
