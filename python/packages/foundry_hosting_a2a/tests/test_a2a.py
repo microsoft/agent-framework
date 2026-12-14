@@ -14,7 +14,11 @@ import pytest
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import InMemoryTaskStore, TaskStore
 from a2a.types import AgentCapabilities, AgentCard, AgentInterface, AgentSkill, Task, TaskState
-from a2a_test_helpers import FailingSessionStore, RecordingFoundryTaskStore, StaticSessionStoreProvider
+from a2a_test_helpers import (  # pyright: ignore[reportMissingImports]
+    FailingSessionStore,
+    RecordingFoundryTaskStore,
+    StaticSessionStoreProvider,
+)
 from agent_framework import Agent, AgentResponse, AgentResponseUpdate, AgentSession, Content, ResponseStream
 from workflow_continuation_helpers import (  # pyright: ignore  # pyrefly: ignore  # ty: ignore[import-not-found]
     CONSENT_LINK,
@@ -656,6 +660,7 @@ async def test_cancelled_task_stays_cancelled_and_frees_its_context() -> None:
     assert "artifacts" not in stored.json()["result"]
     assert _state(next_task) == "TASK_STATE_COMPLETED"
     assert ("get", "call-cancel") in task_store.operations
+    assert ("save", "call-cancel") in task_store.operations
 
 
 async def test_shared_unversioned_store_only_allows_the_executing_replica_to_cancel(

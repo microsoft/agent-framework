@@ -9,7 +9,7 @@ import hashlib
 import json
 import logging
 import sys
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Final, Literal
 from weakref import WeakSet
@@ -23,7 +23,6 @@ from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import InMemoryTaskStore, TaskStore, TaskUpdater
 from a2a.types import (
     AgentCard,
-    CancelTaskRequest,
     ListTasksRequest,
     ListTasksResponse,
     Message,
@@ -187,7 +186,7 @@ class _FoundryContextTaskStore(TaskStore):
 
     @staticmethod
     @contextmanager
-    def _bind_context(context: ServerCallContext) -> Iterator[None]:
+    def _bind_context(context: ServerCallContext) -> Generator[None]:
         platform_context = context.state.get(_PLATFORM_CONTEXT_STATE_KEY)
         if platform_context is None:
             yield
@@ -262,10 +261,6 @@ class _FoundryRequestHandler(DefaultRequestHandler):
                     params = canonical
         return await super()._setup_active_task(params, call_context)
 
-    async def on_cancel_task(self, params: CancelTaskRequest, context: ServerCallContext) -> Task | None:
-        self._capture_platform_context(context)
-        return await super().on_cancel_task(params, context)
-
     @staticmethod
     def _not_local() -> TaskNotCancelableError:
         return TaskNotCancelableError(message="Only the replica running this task can cancel it.")
@@ -284,6 +279,8 @@ class _FoundryRequestHandler(DefaultRequestHandler):
         queue = active._event_queue_agent  # pyright: ignore[reportPrivateUsage]
         if not self._running.owns(task_id, queue):
             raise self._not_local()
+        # The initial lookup runs in the request; cancellation can persist in the active task's consumer.
+        self._capture_platform_context(context)
         # Use the verified instance: a registry hit alone can come from a subscriber, not the executor.
         try:
             return await active.cancel(context)

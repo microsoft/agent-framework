@@ -47,7 +47,7 @@ class RecordingFoundryTaskStore(FoundryTaskStore):
 
     def __init__(self) -> None:
         super().__init__("a2a-test")
-        self._store = InMemoryTaskStore()
+        self._memory_store = InMemoryTaskStore()
         self.operations: list[tuple[str, str | None]] = []
 
     def _record(self, operation: str) -> None:
@@ -55,16 +55,16 @@ class RecordingFoundryTaskStore(FoundryTaskStore):
 
     async def save(self, task: Task, context: ServerCallContext) -> None:
         self._record("save")
-        await self._store.save(task, context)
+        await self._memory_store.save(task, context)
 
     async def get(self, task_id: str, context: ServerCallContext) -> Task | None:
         self._record("get")
-        return await self._store.get(task_id, context)
+        return await self._memory_store.get(task_id, context)
 
     async def list(self, params: ListTasksRequest, context: ServerCallContext) -> ListTasksResponse:
         self._record("list")
-        return await self._store.list(params, context)
+        return await self._memory_store.list(params, context)
 
     async def delete(self, task_id: str, context: ServerCallContext) -> None:
         self._record("delete")
-        await self._store.delete(task_id, context)
+        await self._memory_store.delete(task_id, context)
