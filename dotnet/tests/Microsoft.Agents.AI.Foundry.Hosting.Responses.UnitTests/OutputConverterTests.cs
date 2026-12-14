@@ -3417,14 +3417,14 @@ public class OutputConverterTests
     }
 
     [Fact]
-    public async Task EncodeFunctionResultAsJsonStringPayload_ReflectionFreeTypesAndCallerOptions_SerializeCleanlyAsync()
+    public void EncodeFunctionResultAsJsonStringPayload_ReflectionFreeTypes_SerializeCleanly()
     {
         // Arrange
         using var escapedUnicodeDoc = System.Text.Json.JsonDocument.Parse("""{"city":"\u0415"}""");
         using var stringDoc = System.Text.Json.JsonDocument.Parse("\"Stock: 3\\nReserved: 1\"");
         var dictResult = new Dictionary<string, object?> { ["city"] = "Ереван <b>", ["count"] = 4 };
+        var readOnlyDict = new ReadOnlyObjectMap(new Dictionary<string, object?> { ["city"] = "Ереван" });
         var jsonNodeResult = new System.Text.Json.Nodes.JsonObject { ["city"] = "Ереван" };
-        var customResult = new CustomAotFunctionResult("Ереван", 7);
 
         // Act
         string nullPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(null);
@@ -3433,19 +3433,9 @@ public class OutputConverterTests
         string docPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(escapedUnicodeDoc);
         string unwrappedStringDocPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(stringDoc);
         string dictPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(dictResult);
+        string readOnlyPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(readOnlyDict);
         string nodePayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(jsonNodeResult);
         string intPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(42);
-        string customPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(customResult, CustomAotResultJsonContext.Default.Options);
-
-        var (stream, _) = CreateTestStream();
-        var streamEvents = new List<ResponseStreamEvent>();
-        await foreach (var evt in OutputConverter.ConvertUpdatesToEventsAsync(
-            ToAsync([new AgentResponseUpdate { Contents = [new FunctionResultContent("call_custom", customResult)] }]),
-            stream,
-            jsonSerializerOptions: CustomAotResultJsonContext.Default.Options))
-        {
-            streamEvents.Add(evt);
-        }
 
         // Assert
         using (var doc = System.Text.Json.JsonDocument.Parse(nullPayload))
@@ -3480,6 +3470,11 @@ public class OutputConverterTests
             Assert.Contains("\\u003Cb\\u003E", inner, StringComparison.Ordinal);
         }
 
+        using (var doc = System.Text.Json.JsonDocument.Parse(readOnlyPayload))
+        {
+            Assert.Equal("""{"city":"Ереван"}""", doc.RootElement.GetString());
+        }
+
         using (var doc = System.Text.Json.JsonDocument.Parse(nodePayload))
         {
             Assert.Equal("""{"city":"Ереван"}""", doc.RootElement.GetString());
@@ -3488,44 +3483,6 @@ public class OutputConverterTests
         using (var doc = System.Text.Json.JsonDocument.Parse(intPayload))
         {
             Assert.Equal("42", doc.RootElement.GetString());
-        }
-
-        using (var doc = System.Text.Json.JsonDocument.Parse(customPayload))
-        {
-            using var inner = System.Text.Json.JsonDocument.Parse(doc.RootElement.GetString()!);
-            Assert.Equal("Ереван", inner.RootElement.GetProperty("City").GetString());
-            Assert.Equal(7, inner.RootElement.GetProperty("Score").GetInt32());
-        }
-
-        var outputItem = Assert.IsType<OutputItemFunctionToolCallOutput>(
-            Assert.Single(streamEvents.OfType<ResponseOutputItemDoneEvent>()).Item);
-        Assert.Equal(customPayload, outputItem.Output.ToString());
-    }
-
-    [Fact]
-    public void EncodeFunctionResultAsJsonStringPayload_ReadOnlyDictionaryAndCallerDictionaryInterface_SerializeCleanly()
-    {
-        // Arrange
-        var readOnlyDict = new ReadOnlyObjectMap(new Dictionary<string, object?> { ["city"] = "Ереван" });
-        var customDict = new CustomObjectDictionary { ["item"] = new CustomAotFunctionResult("Seattle", 9) };
-
-        // Act
-        string readOnlyPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(readOnlyDict);
-        string callerDictPayload = OutputConverter.EncodeFunctionResultAsJsonStringPayload(
-            customDict,
-            CustomAotResultJsonContext.Default.Options);
-
-        // Assert
-        using (var doc = System.Text.Json.JsonDocument.Parse(readOnlyPayload))
-        {
-            Assert.Equal("""{"city":"Ереван"}""", doc.RootElement.GetString());
-        }
-
-        using (var doc = System.Text.Json.JsonDocument.Parse(callerDictPayload))
-        {
-            using var inner = System.Text.Json.JsonDocument.Parse(doc.RootElement.GetString()!);
-            Assert.Equal("Seattle", inner.RootElement.GetProperty("item").GetProperty("City").GetString());
-            Assert.Equal(9, inner.RootElement.GetProperty("item").GetProperty("Score").GetInt32());
         }
     }
 
@@ -3540,8 +3497,6 @@ public class OutputConverterTests
         public bool TryGetValue(string key, out object? value) => inner.TryGetValue(key, out value);
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => inner.GetEnumerator();
     }
-
-    private sealed class CustomObjectDictionary : Dictionary<string, object?>;
 
     private sealed class RawToolCallContent : ToolCallContent
     {
@@ -3558,9 +3513,3 @@ public class OutputConverterTests
         await Task.CompletedTask;
     }
 }
-
-internal sealed record CustomAotFunctionResult(string City, int Score);
-
-[System.Text.Json.Serialization.JsonSerializable(typeof(CustomAotFunctionResult))]
-[System.Text.Json.Serialization.JsonSerializable(typeof(IDictionary<string, object?>))]
-internal sealed partial class CustomAotResultJsonContext : System.Text.Json.Serialization.JsonSerializerContext;
