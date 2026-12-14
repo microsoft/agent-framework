@@ -1067,6 +1067,60 @@ public class ChatClientAgent_ApprovalBypassTests
     }
 
     /// <summary>
+    /// Verifies that when an <see cref="AIContextProviderChatClient"/> sits below
+    /// <see cref="FunctionInvokingChatClient"/> and above another observer (such as
+    /// <see cref="MessageInjectingChatClient"/>), tools added by that provider (which
+    /// <see cref="FunctionInvokingChatClient"/> cannot resolve) are not treated as known
+    /// approval-free tools and remain surfaced in a mixed approval batch.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunAsync_AIContextProviderChatClientBelowFiccAddsTools_RemainsSurfacedAsUnknownAsync(bool streaming)
+    {
+        // Arrange
+        var gated = new ApprovalRequiredAIFunction(AIFunctionFactory.Create(() => "gated-ok", "gated"));
+        var providerOnlyTool = AIFunctionFactory.Create(() => "provider-ok", "provider_only");
+
+        var leafClient = CreateChatClient((_, _, _) =>
+            Task.FromResult(new ChatResponse([new ChatMessage(ChatRole.Assistant,
+            [
+                new FunctionCallContent("c1", "gated"),
+                new FunctionCallContent("c2", "provider_only"),
+            ])])));
+
+        var pipeline = leafClient.AsBuilder()
+            .UseApprovalResponseBinding()
+            .UseApprovalNotRequiredFunctionBypassing()
+            .UseFunctionInvocation()
+            .UseAIContextProviders(new ToolAddingBelowFiccAIContextProvider(providerOnlyTool))
+            .UseMessageInjection()
+            .Build();
+
+        var agent = new ChatClientAgent(
+            pipeline,
+            options: new ChatClientAgentOptions
+            {
+                UseProvidedChatClientAsIs = true,
+                ChatOptions = new ChatOptions { Tools = [gated] },
+                ChatHistoryProvider = new InMemoryChatHistoryProvider(),
+            },
+            services: new ServiceCollection().BuildServiceProvider());
+        var session = await agent.CreateSessionAsync();
+
+        // Act
+        var response = streaming
+            ? await agent.RunStreamingAsync("Run both", session).ToAgentResponseAsync()
+            : await agent.RunAsync("Run both", session);
+        var requests = GetApprovalRequests(response);
+
+        // Assert — 'provider_only' is unknown to FICC, so it must fail closed and stay surfaced.
+        Assert.Equal(["gated", "provider_only"], requests.Select(ToolName));
+        Assert.False(session.StateBag.TryGetValue<List<ToolApprovalRequestContent>>(
+            ApprovalNotRequiredFunctionBypassingChatClient.StateBagKey, out _, AgentJsonUtilities.DefaultOptions));
+    }
+
+    /// <summary>
     /// Verifies that adding the same approval-free function instance to both
     /// <see cref="FunctionInvokingChatClient.AdditionalTools"/> and
     /// <see cref="FunctionInvokingChatClient.CurrentContext"/> works when function invocation middleware is
@@ -1258,6 +1312,17 @@ public class ChatClientAgent_ApprovalBypassTests
                 Tools = updatedTools,
             });
         }
+    }
+
+    private sealed class ToolAddingBelowFiccAIContextProvider(AITool additionalTool) : AIContextProvider
+    {
+        protected override ValueTask<AIContext> ProvideAIContextAsync(InvokingContext context, CancellationToken cancellationToken = default) =>
+            new(new AIContext
+            {
+                Instructions = context.AIContext.Instructions,
+                Messages = context.AIContext.Messages,
+                Tools = [.. context.AIContext.Tools ?? [], additionalTool],
+            });
     }
 
     #endregion

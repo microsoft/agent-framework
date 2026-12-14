@@ -272,18 +272,19 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
             return null;
         }
 
-        // Query through ficc rather than 'this' so only a decorator positioned below
-        // FunctionInvokingChatClient qualifies. When a caller passes a preconfigured
-        // FunctionInvokingChatClient, WithDefaultAgentMiddleware wraps DeferredOpenTelemetryChatClient
-        // above it, where it only observes inbound options and misses post-clone mutations.
-        var belowFiccObserver =
-            (IChatClient?)ficc.GetService<MessageInjectingChatClient>()
-            ?? (IChatClient?)ficc.GetService<PerServiceCallChatHistoryPersistingChatClient>()
-            ?? ficc.GetService<DeferredOpenTelemetryChatClient>();
+        // Query through ficc rather than 'this' so only decorators positioned below
+        // FunctionInvokingChatClient qualify, and pick the one closest to ficc so any
+        // intervening options-cloning decorator (such as AIContextProviderChatClient) records
+        // the options FICC actually used before cloning or adding tools FICC cannot resolve.
+        IChatClient? closest = null;
+        PickHigherObserver(ref closest, ficc.GetService<MessageInjectingChatClient>());
+        PickHigherObserver(ref closest, ficc.GetService<PerServiceCallChatHistoryPersistingChatClient>());
+        PickHigherObserver(ref closest, ficc.GetService<AIContextProviderChatClient>());
+        PickHigherObserver(ref closest, ficc.GetService<DeferredOpenTelemetryChatClient>());
 
-        if (belowFiccObserver is not null)
+        if (closest is not null)
         {
-            return belowFiccObserver;
+            return closest;
         }
 
         // No decorator below FICC is present (such as a preconfigured FunctionInvokingChatClient
@@ -291,6 +292,19 @@ internal sealed partial class ApprovalNotRequiredFunctionBypassingChatClient : D
         // so mutations to cloned per-iteration options remain visible on outbound classification.
         EnsureFunctionInvokerObserverInstalled(ficc);
         return ficc;
+    }
+
+    private static void PickHigherObserver(ref IChatClient? closest, IChatClient? candidate)
+    {
+        if (candidate is null)
+        {
+            return;
+        }
+
+        if (closest is null || ReferenceEquals(candidate.GetService(closest.GetType()), closest))
+        {
+            closest = candidate;
+        }
     }
 
     private static void EnsureFunctionInvokerObserverInstalled(FunctionInvokingChatClient ficc)

@@ -53,6 +53,10 @@ internal sealed class AIContextProviderChatClient : DelegatingChatClient
         ChatOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        // Record before InvokeProvidersAsync clones options so approval bypassing above
+        // FunctionInvokingChatClient observes only tools FICC itself can resolve.
+        ApprovalNotRequiredFunctionBypassingChatClient.RecordEffectiveOptions(this, options);
+
         var runContext = GetRequiredRunContext();
         var (enrichedMessages, enrichedOptions) = await this.InvokeProvidersAsync(runContext, messages, options, cancellationToken).ConfigureAwait(false);
 
@@ -78,6 +82,8 @@ internal sealed class AIContextProviderChatClient : DelegatingChatClient
         ChatOptions? options = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        ApprovalNotRequiredFunctionBypassingChatClient.RecordEffectiveOptions(this, options);
+
         var runContext = GetRequiredRunContext();
         var (enrichedMessages, enrichedOptions) = await this.InvokeProvidersAsync(runContext, messages, options, cancellationToken).ConfigureAwait(false);
 
