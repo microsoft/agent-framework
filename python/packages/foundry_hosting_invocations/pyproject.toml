@@ -32,6 +32,7 @@ dependencies = [
 [dependency-groups]
 test = [
     "agent-framework-foundry>=2.0.0,<3",
+    "agent-framework-foundry-hosting-responses==1.0.0rc1",
 ]
 
 [tool.uv]

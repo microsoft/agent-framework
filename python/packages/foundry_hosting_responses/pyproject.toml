@@ -33,6 +33,7 @@ dependencies = [
 test = [
     "agent-framework-ag-ui>=1.7.1,<2",
     "agent-framework-foundry>=2.0.0,<3",
+    "agent-framework-foundry-hosting-invocations==1.0.0rc1",
 ]
 
 [tool.uv]
