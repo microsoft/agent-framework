@@ -636,6 +636,10 @@ public sealed class FoundryEvals : IAgentEvaluator
             ? evaluators
             : [Relevance, Coherence, TaskAdherence];
         EnsureAllSpecsValid(resolvedEvaluators, nameof(evaluators));
+
+        // Serialize target before creating the evaluation definition so invalid or unserializable
+        // target payloads fail fast without leaving an orphan eval resource on the service.
+        JsonElement serializedTarget = FoundryEvalJsonUtilities.SerializeTargetToElement(target);
         FoundryFeatureUsage.MarkUsed(FeatureIndex.FoundryEvals);
 
         var createEvalPayload = new WireCreateEvalRequest
@@ -662,7 +666,7 @@ public sealed class FoundryEvals : IAgentEvaluator
             Name = $"{evalName} Run",
             DataSource = new WireTargetCompletionsDataSource
             {
-                Target = FoundryEvalJsonUtilities.SerializeTargetToElement(target),
+                Target = serializedTarget,
                 Source = new WireFileContentSource<WireQueryItem>
                 {
                     Content = queryList.ConvertAll(q => new WireItemWrapper<WireQueryItem>

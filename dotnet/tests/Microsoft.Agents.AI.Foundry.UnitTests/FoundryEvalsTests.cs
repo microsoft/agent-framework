@@ -391,6 +391,55 @@ public sealed class FoundryEvalsTests
         Assert.Empty(service.Requests);
     }
 
+    [Fact]
+    public async Task EvaluateFoundryTargetAsync_UnserializableTarget_FailsBeforeCreatingEvaluationAsync()
+    {
+        // Arrange: a cyclic target dictionary fails during serialization and must fail before
+        // creating an orphan evaluation definition on the server.
+        using var service = new EvalService();
+        var target = new Dictionary<string, object> { ["type"] = "azure_ai_agent" };
+        target["self"] = target;
+
+        // Act
+        await Assert.ThrowsAsync<JsonException>(() => FoundryEvals.EvaluateFoundryTargetAsync(
+            service.Client, "judge", target, ["Question"], evaluators: [FoundryEvals.Relevance]));
+
+        // Assert
+        Assert.Empty(service.Requests);
+    }
+
+    [Fact]
+    public async Task EvaluateFoundryTargetAsync_NestedBclDictionariesAndCommonTypes_SerializesCleanlyAsync()
+    {
+        // Arrange
+        using var service = new EvalService(
+            """{"id":"target-eval"}""", """{"id":"target-run"}""", """{"status":"completed"}""", """{"data":[]}""");
+        var id = Guid.Parse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        var target = new Dictionary<string, object>
+        {
+            ["type"] = "azure_ai_agent",
+            ["name"] = "support-agent",
+            ["id"] = id,
+            ["ro"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(new Dictionary<string, object?> { ["region"] = "eastus" }),
+            ["concurrent"] = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>(new Dictionary<string, object?> { ["retries"] = 3 }),
+            ["ports"] = new[] { 80, 443 },
+            ["limits"] = new Dictionary<string, int> { ["max"] = 10 },
+        };
+
+        // Act
+        await FoundryEvals.EvaluateFoundryTargetAsync(
+            service.Client, "judge", target, ["Hello"], evaluators: [FoundryEvals.Relevance]);
+
+        // Assert
+        using var runDoc = JsonDocument.Parse(service.Requests[1].Body!);
+        JsonElement wireTarget = runDoc.RootElement.GetProperty("data_source").GetProperty("target");
+        Assert.Equal(id, wireTarget.GetProperty("id").GetGuid());
+        Assert.Equal("eastus", wireTarget.GetProperty("ro").GetProperty("region").GetString());
+        Assert.Equal(3, wireTarget.GetProperty("concurrent").GetProperty("retries").GetInt32());
+        Assert.Equal([80, 443], wireTarget.GetProperty("ports").EnumerateArray().Select(e => e.GetInt32()));
+        Assert.Equal(10, wireTarget.GetProperty("limits").GetProperty("max").GetInt32());
+    }
+
     [Theory]
     [InlineData(0, 10, "pollIntervalSeconds")]
     [InlineData(1, -1, "timeoutSeconds")]

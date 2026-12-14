@@ -1206,10 +1206,26 @@ internal static class OutputConverter
 
         if (result is IReadOnlyDictionary<string, object?> readOnlyDict)
         {
-            return JsonSerializer.Serialize(readOnlyDict, FoundryResponsesJsonUtilities.ReadOnlyArgumentsDictionaryTypeInfo);
+            // IReadOnlyDictionary<string, object?> is intentionally not registered alongside
+            // IDictionary<string, object?> because STJ throws Ambiguous matches on BCL dictionaries
+            // that implement both sibling interfaces. Copy read-only-only wrappers before serializing.
+            var copy = new Dictionary<string, object?>(readOnlyDict.Count, StringComparer.Ordinal);
+            foreach (KeyValuePair<string, object?> kvp in readOnlyDict)
+            {
+                copy[kvp.Key] = kvp.Value;
+            }
+
+            return JsonSerializer.Serialize(copy, FoundryResponsesJsonUtilities.ArgumentsDictionaryTypeInfo);
         }
 
-        return JsonSerializer.Serialize(result, FoundryResponsesJsonUtilities.DefaultOptions.GetTypeInfo(result.GetType()));
+        if (result is IEnumerable<AIContent> aiContents)
+        {
+            // Match covariant sequences (such as TextContent[] or List<TextContent>) explicitly because
+            // STJ's ObjectConverter inspects Type.GetInterfaces(), which does not list covariant interfaces.
+            return JsonSerializer.Serialize(aiContents, FoundryResponsesJsonUtilities.AIContentEnumerableTypeInfo);
+        }
+
+        return JsonSerializer.Serialize(result, FoundryResponsesJsonUtilities.ObjectTypeInfo);
     }
 
     private static string ConvertMcpResultToText(IList<AIContent>? outputs)

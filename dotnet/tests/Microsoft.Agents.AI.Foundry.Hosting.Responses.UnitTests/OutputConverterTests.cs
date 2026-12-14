@@ -1234,7 +1234,8 @@ public class OutputConverterTests
             var legacyStateBag = new AgentSessionStateBag();
             legacyStateBag.SetValue(
                 ToolApprovalIdMap.StateBagKey,
-                stateBag.GetValue<Dictionary<string, ToolApprovalIdMap.ApprovalEntry>>(ToolApprovalIdMap.StateBagKey));
+                stateBag.GetValue<Dictionary<string, ToolApprovalIdMap.ApprovalEntry>>(ToolApprovalIdMap.StateBagKey, FoundryResponsesJsonUtilities.StateBagOptions),
+                FoundryResponsesJsonUtilities.StateBagOptions);
             stateBag = AgentSessionStateBag.Deserialize(legacyStateBag.Serialize());
         }
 
@@ -3484,6 +3485,126 @@ public class OutputConverterTests
         {
             Assert.Equal("42", doc.RootElement.GetString());
         }
+    }
+
+    [Fact]
+    public async Task ConvertUpdatesToEventsAsync_PolymorphicAIContentAndJsonValueResults_PreserveDiscriminatorAndSerializeAsync()
+    {
+        // Arrange: covers single-block and multi-block McpClientTool results (AIContent / AIContent[])
+        // plus List<AIContent>, TextContent[], and concrete internal JsonValue subclasses.
+        var (stream, _) = CreateTestStream();
+        AIContent[] multiBlock = [new MeaiTextContent("first"), new MeaiTextContent("second")];
+        var contentList = new List<AIContent> { new MeaiTextContent("listed") };
+        MeaiTextContent[] textArray = [new MeaiTextContent("typed")];
+        var updates = new[]
+        {
+            new AgentResponseUpdate { Contents = [new FunctionResultContent("c_single", new MeaiTextContent("solo"))] },
+            new AgentResponseUpdate { Contents = [new FunctionResultContent("c_array", multiBlock)] },
+            new AgentResponseUpdate { Contents = [new FunctionResultContent("c_list", contentList)] },
+            new AgentResponseUpdate { Contents = [new FunctionResultContent("c_text_array", textArray)] },
+            new AgentResponseUpdate { Contents = [new FunctionResultContent("c_jv_str", System.Text.Json.Nodes.JsonValue.Create("hello <tag>&"))] },
+            new AgentResponseUpdate { Contents = [new FunctionResultContent("c_jv_int", System.Text.Json.Nodes.JsonValue.Create(42))] },
+            new AgentResponseUpdate { Contents = [new FunctionResultContent("c_jv_parsed", System.Text.Json.Nodes.JsonNode.Parse("\"parsed\""))] },
+        };
+
+        // Act
+        var events = await CollectAsync(stream, updates);
+
+        // Assert
+        var outputs = events.OfType<ResponseOutputItemDoneEvent>()
+            .Select(e => Assert.IsType<OutputItemFunctionToolCallOutput>(e.Item))
+            .ToDictionary(item => item.CallId, item => System.Text.Json.JsonDocument.Parse(item.Output.ToString()).RootElement.GetString()!);
+
+        using (var doc = System.Text.Json.JsonDocument.Parse(outputs["c_single"]))
+        {
+            Assert.Equal("text", doc.RootElement.GetProperty("$type").GetString());
+            Assert.Equal("solo", doc.RootElement.GetProperty("Text").GetString());
+        }
+
+        using (var doc = System.Text.Json.JsonDocument.Parse(outputs["c_array"]))
+        {
+            Assert.Equal(2, doc.RootElement.GetArrayLength());
+            Assert.Equal("text", doc.RootElement[0].GetProperty("$type").GetString());
+            Assert.Equal("first", doc.RootElement[0].GetProperty("Text").GetString());
+        }
+
+        using (var doc = System.Text.Json.JsonDocument.Parse(outputs["c_list"]))
+        {
+            Assert.Equal("listed", doc.RootElement[0].GetProperty("Text").GetString());
+        }
+
+        using (var doc = System.Text.Json.JsonDocument.Parse(outputs["c_text_array"]))
+        {
+            Assert.Equal("typed", doc.RootElement[0].GetProperty("Text").GetString());
+        }
+
+        Assert.Contains("\\u003Ctag\\u003E\\u0026", outputs["c_jv_str"], StringComparison.Ordinal);
+        using (var doc = System.Text.Json.JsonDocument.Parse(outputs["c_jv_str"]))
+        {
+            Assert.Equal("hello <tag>&", doc.RootElement.GetString());
+        }
+
+        Assert.Equal("42", outputs["c_jv_int"]);
+        Assert.Equal("\"parsed\"", outputs["c_jv_parsed"]);
+    }
+
+    [Fact]
+    public async Task ConvertUpdatesToEventsAsync_NestedBclDictionariesAndCommonPrimitives_SerializeWithoutAmbiguityAsync()
+    {
+        // Arrange
+        var (stream, _) = CreateTestStream();
+        var id = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var args = new Dictionary<string, object?>
+        {
+            ["ro"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(new Dictionary<string, object?> { ["a"] = 1 }),
+            ["concurrent"] = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>(new Dictionary<string, object?> { ["b"] = true }),
+            ["immutable"] = System.Collections.Immutable.ImmutableDictionary<string, object?>.Empty.Add("c", "ok"),
+            ["sorted"] = new SortedDictionary<string, object?> { ["d"] = 2.5 },
+            ["byte_val"] = (byte)7,
+            ["bytes"] = new byte[] { 1, 2, 3 },
+            ["guid"] = id,
+            ["date"] = new DateOnly(2026, 12, 14),
+            ["time"] = new TimeOnly(10, 30, 0),
+            ["ints"] = new[] { 1, 2 },
+            ["int_list"] = new List<int> { 3, 4 },
+            ["bools"] = new[] { true, false },
+            ["doubles"] = new[] { 1.5, 2.5 },
+            ["int_map"] = new Dictionary<string, int> { ["x"] = 9 },
+            ["ro_str_map"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(new Dictionary<string, string> { ["k"] = "v" }),
+            ["ro_list"] = new System.Collections.ObjectModel.ReadOnlyCollection<object?>(new List<object?> { "p", 5 }),
+            ["str_set"] = new HashSet<string> { "tag" },
+        };
+        var updates = new[]
+        {
+            new AgentResponseUpdate { Contents = [new FunctionCallContent("call_1", "run", args)] },
+            new AgentResponseUpdate { Contents = [new FunctionResultContent("call_1", new HashSet<string> { "done" })] },
+            new AgentResponseUpdate { Contents = [new FunctionResultContent("call_2", id)] },
+        };
+
+        // Act
+        var events = await CollectAsync(stream, updates);
+
+        // Assert
+        var fcDone = Assert.Single(events.OfType<ResponseFunctionCallArgumentsDoneEvent>());
+        using (var doc = System.Text.Json.JsonDocument.Parse(fcDone.Arguments))
+        {
+            Assert.Equal(1, doc.RootElement.GetProperty("ro").GetProperty("a").GetInt32());
+            Assert.True(doc.RootElement.GetProperty("concurrent").GetProperty("b").GetBoolean());
+            Assert.Equal("ok", doc.RootElement.GetProperty("immutable").GetProperty("c").GetString());
+            Assert.Equal(2.5, doc.RootElement.GetProperty("sorted").GetProperty("d").GetDouble());
+            Assert.Equal(7, doc.RootElement.GetProperty("byte_val").GetByte());
+            Assert.Equal(id, doc.RootElement.GetProperty("guid").GetGuid());
+            Assert.Equal(9, doc.RootElement.GetProperty("int_map").GetProperty("x").GetInt32());
+            Assert.Equal("v", doc.RootElement.GetProperty("ro_str_map").GetProperty("k").GetString());
+            Assert.Equal("tag", Assert.Single(doc.RootElement.GetProperty("str_set").EnumerateArray()).GetString());
+        }
+
+        var results = events.OfType<ResponseOutputItemDoneEvent>()
+            .Select(e => e.Item)
+            .OfType<OutputItemFunctionToolCallOutput>()
+            .ToDictionary(item => item.CallId, item => System.Text.Json.JsonDocument.Parse(item.Output.ToString()).RootElement.GetString()!);
+        Assert.Equal("""["done"]""", results["call_1"]);
+        Assert.Equal($"\"{id}\"", results["call_2"]);
     }
 
     private sealed class ReadOnlyObjectMap(Dictionary<string, object?> inner) : IReadOnlyDictionary<string, object?>

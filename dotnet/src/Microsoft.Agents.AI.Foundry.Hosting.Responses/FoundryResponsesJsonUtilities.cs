@@ -1,5 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Encodings.Web;
@@ -8,6 +9,7 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using System.Text.Unicode;
+using Microsoft.Extensions.AI;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting;
 
@@ -47,10 +49,23 @@ internal static partial class FoundryResponsesJsonUtilities
         DefaultOptions.GetTypeInfo(typeof(IDictionary<string, object?>));
 
     /// <summary>
-    /// Cached <see cref="JsonTypeInfo"/> for serializing <see cref="IReadOnlyDictionary{TKey, TValue}"/> with <see cref="DefaultOptions"/>.
+    /// Cached <see cref="JsonTypeInfo"/> for serializing <see cref="IEnumerable{T}"/> of <see cref="AIContent"/>
+    /// with <see cref="DefaultOptions"/>, including covariant arrays such as <c>TextContent[]</c>.
     /// </summary>
-    public static JsonTypeInfo ReadOnlyArgumentsDictionaryTypeInfo { get; } =
-        DefaultOptions.GetTypeInfo(typeof(IReadOnlyDictionary<string, object?>));
+    public static JsonTypeInfo AIContentEnumerableTypeInfo { get; } =
+        DefaultOptions.GetTypeInfo(typeof(IEnumerable<AIContent>));
+
+    /// <summary>
+    /// Cached <see cref="JsonTypeInfo"/> for polymorphic <see cref="object"/> serialization with <see cref="DefaultOptions"/>.
+    /// </summary>
+    /// <remarks>
+    /// Using the <see cref="object"/> contract preserves ancestor <see cref="JsonPolymorphicAttribute"/>
+    /// discriminators (such as <c>$type</c> on <see cref="AIContent"/>),
+    /// resolves interface contracts for concrete arrays and collections (such as <c>AIContent[]</c> and
+    /// <c>List&lt;AIContent&gt;</c>), and handles internal <see cref="JsonValue"/> subclasses.
+    /// </remarks>
+    public static JsonTypeInfo ObjectTypeInfo { get; } =
+        DefaultOptions.GetTypeInfo(typeof(object));
 
     /// <summary>
     /// Cached <see cref="JsonTypeInfo"/> for serializing <see cref="JsonElement"/> with <see cref="DefaultOptions"/>.
@@ -85,14 +100,42 @@ internal static partial class FoundryResponsesJsonUtilities
         return options;
     }
 
+    // Avoid registering sibling IReadOnlyDictionary<,> alongside IDictionary<,> because STJ
+    // throws Ambiguous matches for BCL dictionaries implementing both interfaces.
+    [JsonSerializable(typeof(object))]
     [JsonSerializable(typeof(Dictionary<string, object?>))]
     [JsonSerializable(typeof(IDictionary<string, object?>))]
-    [JsonSerializable(typeof(IReadOnlyDictionary<string, object?>))]
+    [JsonSerializable(typeof(IDictionary<string, string>))]
     [JsonSerializable(typeof(Dictionary<string, string>))]
+    [JsonSerializable(typeof(IDictionary<string, int>))]
+    [JsonSerializable(typeof(Dictionary<string, int>))]
+    [JsonSerializable(typeof(IDictionary<string, bool>))]
+    [JsonSerializable(typeof(Dictionary<string, bool>))]
+    [JsonSerializable(typeof(IDictionary<string, double>))]
+    [JsonSerializable(typeof(Dictionary<string, double>))]
+    [JsonSerializable(typeof(IList<object?>))]
+    [JsonSerializable(typeof(IEnumerable<object?>))]
     [JsonSerializable(typeof(List<object?>))]
     [JsonSerializable(typeof(object?[]))]
     [JsonSerializable(typeof(List<string>))]
     [JsonSerializable(typeof(string[]))]
+    [JsonSerializable(typeof(byte))]
+    [JsonSerializable(typeof(byte[]))]
+    [JsonSerializable(typeof(Guid))]
+    [JsonSerializable(typeof(DateOnly))]
+    [JsonSerializable(typeof(TimeOnly))]
+    [JsonSerializable(typeof(int[]))]
+    [JsonSerializable(typeof(List<int>))]
+    [JsonSerializable(typeof(long[]))]
+    [JsonSerializable(typeof(List<long>))]
+    [JsonSerializable(typeof(double[]))]
+    [JsonSerializable(typeof(List<double>))]
+    [JsonSerializable(typeof(float[]))]
+    [JsonSerializable(typeof(List<float>))]
+    [JsonSerializable(typeof(decimal[]))]
+    [JsonSerializable(typeof(List<decimal>))]
+    [JsonSerializable(typeof(bool[]))]
+    [JsonSerializable(typeof(List<bool>))]
     [JsonSerializable(typeof(string))]
     [JsonSerializable(typeof(JsonElement))]
     [JsonSerializable(typeof(JsonNode))]

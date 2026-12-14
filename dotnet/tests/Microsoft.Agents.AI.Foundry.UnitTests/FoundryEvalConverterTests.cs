@@ -574,6 +574,103 @@ public sealed class FoundryEvalConverterTests
         Assert.Equal(string.Empty, nullElement.GetString());
     }
 
+    [Fact]
+    public void ConvertMessage_PolymorphicAIContentAndJsonValueResults_PreserveDiscriminatorAndSerialize()
+    {
+        // Arrange
+        AIContent[] multiBlock = [new TextContent("first"), new TextContent("second")];
+        var contentList = new List<AIContent> { new TextContent("listed") };
+        TextContent[] textArray = [new TextContent("typed")];
+        var message = new ChatMessage(ChatRole.Tool,
+        [
+            new FunctionResultContent("c_single", new TextContent("solo")),
+            new FunctionResultContent("c_array", multiBlock),
+            new FunctionResultContent("c_list", contentList),
+            new FunctionResultContent("c_text_array", textArray),
+            new FunctionResultContent("c_jv_str", System.Text.Json.Nodes.JsonValue.Create("hello")),
+            new FunctionResultContent("c_jv_int", System.Text.Json.Nodes.JsonValue.Create(42)),
+            new FunctionResultContent("c_jv_parsed", System.Text.Json.Nodes.JsonNode.Parse("\"parsed\"")),
+        ]);
+
+        // Act
+        var output = FoundryEvalConverter.ConvertMessage(message);
+
+        // Assert
+        Assert.Equal(7, output.Count);
+        JsonElement single = Assert.IsType<WireToolResultContent>(Assert.Single(output[0].Content)).ToolResult;
+        Assert.Equal("text", single.GetProperty("$type").GetString());
+        Assert.Equal("solo", single.GetProperty("text").GetString());
+
+        JsonElement array = Assert.IsType<WireToolResultContent>(Assert.Single(output[1].Content)).ToolResult;
+        Assert.Equal(2, array.GetArrayLength());
+        Assert.Equal("text", array[0].GetProperty("$type").GetString());
+        Assert.Equal("first", array[0].GetProperty("text").GetString());
+
+        JsonElement list = Assert.IsType<WireToolResultContent>(Assert.Single(output[2].Content)).ToolResult;
+        Assert.Equal("listed", list[0].GetProperty("text").GetString());
+
+        JsonElement typed = Assert.IsType<WireToolResultContent>(Assert.Single(output[3].Content)).ToolResult;
+        Assert.Equal("typed", typed[0].GetProperty("text").GetString());
+
+        Assert.Equal("hello", Assert.IsType<WireToolResultContent>(Assert.Single(output[4].Content)).ToolResult.GetString());
+        Assert.Equal(42, Assert.IsType<WireToolResultContent>(Assert.Single(output[5].Content)).ToolResult.GetInt32());
+        Assert.Equal("parsed", Assert.IsType<WireToolResultContent>(Assert.Single(output[6].Content)).ToolResult.GetString());
+    }
+
+    [Fact]
+    public void ConvertMessage_NestedBclDictionariesAndCommonPrimitives_SerializeWithoutAmbiguity()
+    {
+        // Arrange
+        var id = Guid.Parse("11111111-2222-3333-4444-555555555555");
+        var date = new DateOnly(2026, 12, 14);
+        var time = new TimeOnly(10, 30, 0);
+        var args = new Dictionary<string, object?>
+        {
+            ["ro"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(new Dictionary<string, object?> { ["a"] = 1 }),
+            ["concurrent"] = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>(new Dictionary<string, object?> { ["b"] = true }),
+            ["immutable"] = System.Collections.Immutable.ImmutableDictionary<string, object?>.Empty.Add("c", "ok"),
+            ["sorted"] = new SortedDictionary<string, object?> { ["d"] = 2.5 },
+            ["byte_val"] = (byte)7,
+            ["bytes"] = new byte[] { 1, 2, 3 },
+            ["guid"] = id,
+            ["date"] = date,
+            ["time"] = time,
+            ["ints"] = new[] { 1, 2 },
+            ["int_list"] = new List<int> { 3, 4 },
+            ["bools"] = new[] { true, false },
+            ["doubles"] = new[] { 1.5, 2.5 },
+            ["int_map"] = new Dictionary<string, int> { ["x"] = 9 },
+            ["ro_str_map"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(new Dictionary<string, string> { ["k"] = "v" }),
+            ["ro_list"] = new System.Collections.ObjectModel.ReadOnlyCollection<object?>(new List<object?> { "p", 5 }),
+            ["str_set"] = new HashSet<string> { "tag" },
+        };
+        var callMsg = new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "run", args)]);
+        var resultMsg = new ChatMessage(ChatRole.Tool,
+        [
+            new FunctionResultContent("c1", new HashSet<string> { "done" }),
+            new FunctionResultContent("c2", id),
+        ]);
+
+        // Act
+        var callOutput = FoundryEvalConverter.ConvertMessage(callMsg);
+        var resultOutput = FoundryEvalConverter.ConvertMessage(resultMsg);
+
+        // Assert
+        JsonElement wireArgs = Assert.IsType<WireToolCallContent>(Assert.Single(Assert.Single(callOutput).Content)).Arguments!.Value;
+        Assert.Equal(1, wireArgs.GetProperty("ro").GetProperty("a").GetInt32());
+        Assert.True(wireArgs.GetProperty("concurrent").GetProperty("b").GetBoolean());
+        Assert.Equal("ok", wireArgs.GetProperty("immutable").GetProperty("c").GetString());
+        Assert.Equal(2.5, wireArgs.GetProperty("sorted").GetProperty("d").GetDouble());
+        Assert.Equal(7, wireArgs.GetProperty("byte_val").GetByte());
+        Assert.Equal(id, wireArgs.GetProperty("guid").GetGuid());
+        Assert.Equal(9, wireArgs.GetProperty("int_map").GetProperty("x").GetInt32());
+        Assert.Equal("v", wireArgs.GetProperty("ro_str_map").GetProperty("k").GetString());
+        Assert.Equal("tag", Assert.Single(wireArgs.GetProperty("str_set").EnumerateArray()).GetString());
+
+        Assert.Equal("done", Assert.Single(Assert.IsType<WireToolResultContent>(Assert.Single(resultOutput[0].Content)).ToolResult.EnumerateArray()).GetString());
+        Assert.Equal(id, Assert.IsType<WireToolResultContent>(Assert.Single(resultOutput[1].Content)).ToolResult.GetGuid());
+    }
+
     private sealed class ReadOnlyMap(Dictionary<string, object?> inner) : IReadOnlyDictionary<string, object?>
     {
         public object? this[string key] => inner[key];

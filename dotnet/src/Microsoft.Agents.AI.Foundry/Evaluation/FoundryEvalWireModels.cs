@@ -1,10 +1,13 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
+using Microsoft.Extensions.AI;
 
 namespace Microsoft.Agents.AI.Foundry;
 
@@ -334,6 +337,18 @@ internal static class FoundryEvalJsonUtilities
 
     public static JsonSerializerOptions DefaultOptions { get; } = CreateDefaultOptions();
 
+    private static readonly JsonTypeInfo s_dictionaryTypeInfo =
+        DefaultOptions.GetTypeInfo(typeof(IDictionary<string, object?>));
+
+    private static readonly JsonTypeInfo s_aiContentEnumerableTypeInfo =
+        DefaultOptions.GetTypeInfo(typeof(IEnumerable<AIContent>));
+
+    // Using the object contract preserves ancestor [JsonPolymorphic] discriminators (such as
+    // "$type" on AIContent), resolves interface contracts for concrete arrays/lists, and handles
+    // internal JsonValue subclasses.
+    private static readonly JsonTypeInfo s_objectTypeInfo =
+        DefaultOptions.GetTypeInfo(typeof(object));
+
     private static JsonSerializerOptions CreateDefaultOptions()
     {
         JsonSerializerOptions options = new(FoundryEvalJsonContext.Default.Options);
@@ -348,14 +363,10 @@ internal static class FoundryEvalJsonUtilities
     }
 
     public static JsonElement SerializeArgumentsToElement(IDictionary<string, object?> arguments) =>
-        JsonSerializer.SerializeToElement(
-            arguments,
-            DefaultOptions.GetTypeInfo(typeof(IDictionary<string, object?>)));
+        JsonSerializer.SerializeToElement(arguments, s_dictionaryTypeInfo);
 
     public static JsonElement SerializeTargetToElement(IDictionary<string, object> target) =>
-        JsonSerializer.SerializeToElement(
-            target,
-            DefaultOptions.GetTypeInfo(typeof(IDictionary<string, object?>)));
+        JsonSerializer.SerializeToElement(target, s_dictionaryTypeInfo);
 
     public static JsonElement SerializeToolResultToElement(object? result) =>
         result switch
@@ -368,14 +379,27 @@ internal static class FoundryEvalJsonUtilities
                 ? s_emptyStringElement
                 : je.Clone(),
             JsonDocument jd => jd.RootElement.Clone(),
-            IDictionary<string, object?> dict => JsonSerializer.SerializeToElement(
-                dict,
-                DefaultOptions.GetTypeInfo(typeof(IDictionary<string, object?>))),
-            IReadOnlyDictionary<string, object?> readOnlyDict => JsonSerializer.SerializeToElement(
-                readOnlyDict,
-                DefaultOptions.GetTypeInfo(typeof(IReadOnlyDictionary<string, object?>))),
-            _ => JsonSerializer.SerializeToElement(result, DefaultOptions.GetTypeInfo(result.GetType())),
+            IDictionary<string, object?> dict => JsonSerializer.SerializeToElement(dict, s_dictionaryTypeInfo),
+            // IReadOnlyDictionary<string, object?> is intentionally not registered alongside
+            // IDictionary<string, object?> because STJ throws Ambiguous matches on BCL dictionaries
+            // that implement both sibling interfaces. Copy read-only-only wrappers before serializing.
+            IReadOnlyDictionary<string, object?> readOnlyDict => SerializeReadOnlyDictionaryToElement(readOnlyDict),
+            // Match covariant sequences (such as TextContent[] or List<TextContent>) explicitly because
+            // STJ's ObjectConverter inspects Type.GetInterfaces(), which does not list covariant interfaces.
+            IEnumerable<AIContent> aiContents => JsonSerializer.SerializeToElement(aiContents, s_aiContentEnumerableTypeInfo),
+            _ => JsonSerializer.SerializeToElement(result, s_objectTypeInfo),
         };
+
+    private static JsonElement SerializeReadOnlyDictionaryToElement(IReadOnlyDictionary<string, object?> readOnlyDict)
+    {
+        var copy = new Dictionary<string, object?>(readOnlyDict.Count, StringComparer.Ordinal);
+        foreach (KeyValuePair<string, object?> kvp in readOnlyDict)
+        {
+            copy[kvp.Key] = kvp.Value;
+        }
+
+        return JsonSerializer.SerializeToElement(copy, s_dictionaryTypeInfo);
+    }
 }
 
 [JsonSourceGenerationOptions(
@@ -383,14 +407,40 @@ internal static class FoundryEvalJsonUtilities
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(WireCreateEvalRequest))]
 [JsonSerializable(typeof(WireCreateRunRequest))]
+[JsonSerializable(typeof(object))]
 [JsonSerializable(typeof(IDictionary<string, object?>))]
-[JsonSerializable(typeof(IReadOnlyDictionary<string, object?>))]
 [JsonSerializable(typeof(Dictionary<string, object?>))]
+[JsonSerializable(typeof(IDictionary<string, string>))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
+[JsonSerializable(typeof(IDictionary<string, int>))]
+[JsonSerializable(typeof(Dictionary<string, int>))]
+[JsonSerializable(typeof(IDictionary<string, bool>))]
+[JsonSerializable(typeof(Dictionary<string, bool>))]
+[JsonSerializable(typeof(IDictionary<string, double>))]
+[JsonSerializable(typeof(Dictionary<string, double>))]
+[JsonSerializable(typeof(IList<object?>))]
+[JsonSerializable(typeof(IEnumerable<object?>))]
 [JsonSerializable(typeof(List<object?>))]
 [JsonSerializable(typeof(object?[]))]
 [JsonSerializable(typeof(List<string>))]
 [JsonSerializable(typeof(string[]))]
+[JsonSerializable(typeof(byte))]
+[JsonSerializable(typeof(byte[]))]
+[JsonSerializable(typeof(Guid))]
+[JsonSerializable(typeof(DateOnly))]
+[JsonSerializable(typeof(TimeOnly))]
+[JsonSerializable(typeof(int[]))]
+[JsonSerializable(typeof(List<int>))]
+[JsonSerializable(typeof(long[]))]
+[JsonSerializable(typeof(List<long>))]
+[JsonSerializable(typeof(double[]))]
+[JsonSerializable(typeof(List<double>))]
+[JsonSerializable(typeof(float[]))]
+[JsonSerializable(typeof(List<float>))]
+[JsonSerializable(typeof(decimal[]))]
+[JsonSerializable(typeof(List<decimal>))]
+[JsonSerializable(typeof(bool[]))]
+[JsonSerializable(typeof(List<bool>))]
 [JsonSerializable(typeof(string))]
 [JsonSerializable(typeof(JsonElement))]
 [JsonSerializable(typeof(JsonNode))]
