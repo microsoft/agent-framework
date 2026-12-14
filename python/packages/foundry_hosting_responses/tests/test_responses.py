@@ -6218,7 +6218,9 @@ class TestNonStreaming:
                 "status": "completed",
                 "action": {"type": "search", "query": "kestrel"},
             }
-        transport = _OPENAI_HTTPX.MockTransport(_native_search_provider_transport(outbound, item))
+        transport = _OPENAI_HTTPX.MockTransport(
+            _native_search_provider_transport(outbound, item, response_factory=_OPENAI_HTTPX.Response)
+        )
         async with AsyncOpenAI(
             api_key="test-key",
             base_url="https://example.test/v1",

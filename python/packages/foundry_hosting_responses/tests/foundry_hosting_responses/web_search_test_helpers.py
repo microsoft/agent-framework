@@ -113,17 +113,20 @@ def _native_search_workflow(
 
 
 def _native_search_provider_transport(
-    requests: list[dict[str, Any]], item: Mapping[str, Any]
-) -> Callable[[Any], httpx.Response]:
+    requests: list[dict[str, Any]],
+    item: Mapping[str, Any],
+    *,
+    response_factory: Callable[..., Any] = httpx.Response,
+) -> Callable[[Any], Any]:
     """Serve one search response, then an empty follow-up, while recording provider requests."""
 
-    def handle(request: Any) -> httpx.Response:
+    def handle(request: Any) -> Any:
         requests.append(json.loads(request.content))
         payload = requests[-1]
         if payload.get("store") is False and any(
             item.get("type") == "file_search_call" and item.get("results") is None for item in payload["input"]
         ):
-            return httpx.Response(
+            return response_factory(
                 400,
                 json={
                     "error": {
@@ -155,7 +158,7 @@ def _native_search_provider_transport(
         }
         events.append({"type": "response.completed", "sequence_number": 3, "response": response})
         body = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+        return response_factory(200, headers={"content-type": "text/event-stream"}, text=body)
 
     return handle
 
