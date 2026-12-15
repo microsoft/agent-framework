@@ -149,10 +149,13 @@ public sealed class SummarizationCompactionStrategy : CompactionStrategy
     /// through the last summarized group, followed by a trailing user message containing <see cref="SummarizationPrompt"/>.
     /// Function tools are forwarded as non-invocable declarations so their definitions match while preventing invocation
     /// and approval interception; hosted tools are forwarded unchanged and remain active on the service during
-    /// summarization while the prompt instructs the model not to call tools. Tool mode is left unchanged because altering
-    /// tool choice can invalidate cached message prefixes. If the model still emits unanswered function calls, they are
-    /// answered with a tool-rejection result and the request is retried once. If no summary text is produced, the excluded
-    /// groups are restored and compaction is skipped.
+    /// summarization while the prompt instructs the model not to call tools. Non-required tool modes (such as
+    /// <see cref="ChatToolMode.None"/> and <see cref="ChatToolMode.Auto"/>) are preserved from the agent request so
+    /// cached prefixes stay aligned and <see cref="ChatToolMode.None"/> restrictions are honored, while
+    /// <see cref="RequiredChatToolMode"/> is omitted so the model is not forced to call a tool instead of summarizing.
+    /// If the model still emits unanswered function calls, they are answered with a tool-rejection result and the
+    /// request is retried once. If no summary text is produced, the excluded groups are restored and compaction is
+    /// skipped.
     /// </para>
     /// <para>
     /// Prompt-cache reuse requires <see cref="ChatClient"/> to target the same endpoint and model as the agent. Pass the
@@ -169,13 +172,14 @@ public sealed class SummarizationCompactionStrategy : CompactionStrategy
     /// <para>
     /// <strong>Security considerations:</strong> When enabled, hosted tools (such as <see cref="HostedWebSearchTool"/>,
     /// <see cref="HostedMcpServerTool"/>, and <see cref="HostedCodeInterpreterTool"/>) and their configuration (including
-    /// <see cref="HostedMcpServerTool.Headers"/>) are forwarded unchanged with tool mode left unset so provider tool
-    /// prefixes remain cacheable. Although any response containing a hosted tool call or approval request is rejected
-    /// before replacing history, untrusted content in summarized messages could still attempt indirect prompt injection
-    /// against server-executed hosted tools during the summarization request. Avoid combining
-    /// <see cref="PreservePromptCachePrefix"/> with write-capable or <see cref="HostedMcpServerToolApprovalMode.NeverRequire"/>
-    /// hosted MCP tools, or with <see cref="HostedWebSearchTool"/> on conversations containing sensitive data that must
-    /// not be sent in search queries.
+    /// <see cref="HostedMcpServerTool.Headers"/>) are forwarded unchanged with non-required tool modes preserved (or left
+    /// unset when the agent uses default tool choice) so provider tool prefixes remain cacheable. Although any response
+    /// containing a hosted tool call or approval request is rejected before replacing history, untrusted content in
+    /// summarized messages could still attempt indirect prompt injection against server-executed hosted tools during the
+    /// summarization request. Avoid combining <see cref="PreservePromptCachePrefix"/> with write-capable or
+    /// <see cref="HostedMcpServerToolApprovalMode.NeverRequire"/> hosted MCP tools, or with
+    /// <see cref="HostedWebSearchTool"/> on conversations containing sensitive data that must not be sent in search
+    /// queries.
     /// </para>
     /// </remarks>
     public bool PreservePromptCachePrefix { get; set; }
@@ -303,12 +307,19 @@ public sealed class SummarizationCompactionStrategy : CompactionStrategy
                 string trailingInstruction = declarationTools is not null ? NoToolCallsInstruction : SummaryOnlyInstruction;
                 summarizationMessages.Add(new ChatMessage(ChatRole.User, $"{this.SummarizationPrompt}\n\n{trailingInstruction}"));
 
-                // Leave ToolMode unchanged because overriding tool choice invalidates cached message prefixes on
-                // providers such as Anthropic; function tools are made non-invocable instead.
+                // Preserve non-required tool modes (such as ChatToolMode.None or ChatToolMode.Auto) so we
+                // never relax a caller's ChatToolMode.None prohibition on hosted tools and keep tool_choice
+                // aligned with the agent's cached prefix. Omit RequiredChatToolMode, which would force the
+                // model to call a tool instead of replying with summary text.
+                ChatToolMode? summarizationToolMode = requestOptions.ToolMode is RequiredChatToolMode
+                    ? null
+                    : requestOptions.ToolMode;
+
                 summarizationOptions = new ChatOptions
                 {
                     Instructions = requestOptions.Instructions,
                     Tools = declarationTools,
+                    ToolMode = summarizationToolMode,
                 };
             }
 

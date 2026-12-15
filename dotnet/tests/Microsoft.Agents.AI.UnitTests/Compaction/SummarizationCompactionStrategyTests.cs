@@ -2018,6 +2018,63 @@ public class SummarizationCompactionStrategyTests
         Assert.Contains(agentRequests[^1], m => string.Equals(m.Text, "Urgent user steering", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task CompactAsyncWithPromptCachePrefixPreservesNonRequiredToolModeAndOmitsRequiredToolModeAsync()
+    {
+        // Arrange — agent configures ChatToolMode.None with hosted tools; per-run override can also set None or RequireAny
+        List<ChatOptions?> capturedOptions = [];
+        Mock<IChatClient> mockClient = new();
+        mockClient.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IEnumerable<ChatMessage> _, ChatOptions? options, CancellationToken _) =>
+            {
+                capturedOptions.Add(options?.Clone());
+                return new ChatResponse([new ChatMessage(ChatRole.Assistant, $"R{capturedOptions.Count}")]);
+            });
+
+        SummarizationCompactionStrategy strategy = new(
+            mockClient.Object,
+            CompactionTriggers.GroupsExceed(4),
+            minimumPreservedGroups: 1,
+            target: _ => false)
+        {
+            PreservePromptCachePrefix = true,
+        };
+
+        ChatClientAgent agent = new(mockClient.Object, new ChatClientAgentOptions
+        {
+            ChatOptions = new()
+            {
+                Instructions = "Agent instructions",
+                Tools = [new HostedWebSearchTool()],
+                ToolMode = ChatToolMode.None,
+            },
+            AIContextProviders = [new CompactionProvider(strategy)],
+        });
+        AgentSession session = await agent.CreateSessionAsync();
+
+        // Act — turn 3 compacts under agent-level ChatToolMode.None (req #3 is summary)
+        await agent.RunAsync("Q1", session);
+        await agent.RunAsync("Q2", session);
+        await agent.RunAsync("Q3", session);
+
+        // Assert — summary request preserves ChatToolMode.None
+        Assert.Equal(4, capturedOptions.Count);
+        Assert.NotNull(capturedOptions[2]);
+        Assert.IsType<NoneChatToolMode>(capturedOptions[2]!.ToolMode);
+
+        // Act — turn 5 compacts under per-run ChatToolMode.RequireAny (req #6 is summary)
+        await agent.RunAsync("Q4", session);
+        await agent.RunAsync("Q5", session, new ChatClientAgentRunOptions(new ChatOptions { ToolMode = ChatToolMode.RequireAny }));
+
+        // Assert — RequiredChatToolMode is omitted on the summary request so the model is not forced to call a tool
+        Assert.Equal(7, capturedOptions.Count);
+        Assert.NotNull(capturedOptions[5]);
+        Assert.Null(capturedOptions[5]!.ToolMode);
+    }
+
     private static async Task RunAgentAsync(AIAgent agent, IEnumerable<ChatMessage> messages, AgentSession session, bool streaming)
     {
         if (streaming)

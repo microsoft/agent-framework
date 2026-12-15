@@ -174,10 +174,15 @@ public sealed class CompactionProvider : AIContextProvider
         // endpoint or model than context.Agent.GetService<IChatClient>() reports.
         if ((AIAgent.CurrentRunContext?.RunOptions as ChatClientAgentRunOptions)?.ChatClientFactory is null)
         {
+            ChatToolMode? effectiveToolMode =
+                (AIAgent.CurrentRunContext?.RunOptions as ChatClientAgentRunOptions)?.ChatOptions?.ToolMode ??
+                context.Agent.GetService<ChatOptions>()?.ToolMode;
+
             messageIndex.RequestOptions = new ChatOptions
             {
                 Instructions = context.AIContext.Instructions,
                 Tools = requestTools is not null ? [.. requestTools] : null,
+                ToolMode = effectiveToolMode,
             };
             messageIndex.RequestClientMetadata = context.Agent.GetService<IChatClient>()?.GetService<ChatClientMetadata>();
         }

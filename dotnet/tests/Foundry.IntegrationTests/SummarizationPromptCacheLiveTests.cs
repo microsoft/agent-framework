@@ -206,9 +206,11 @@ public sealed class SummarizationPromptCacheLiveTests(ITestOutputHelper output)
     {
         UsageRecordingChatClient recorder = new(baseClient);
 
-        // Build a unique > 2,000-token system prompt per scenario so OpenAI/Azure OpenAI's 1,024-token
-        // prompt-cache minimum is comfortably exceeded and earlier runs cannot warm this prefix.
-        string instructions = BuildLargeUniqueInstructions(label);
+        // Build a unique > 2,000-token prefix per scenario and include the same nonce in the first user turn
+        // so both the control summary (which omits agent instructions) and the treatment summary are isolated
+        // from earlier manual runs.
+        string scenarioNonce = Guid.NewGuid().ToString("N");
+        string instructions = BuildLargeUniqueInstructions(label, scenarioNonce);
 
         AIFunction weatherTool = AIFunctionFactory.Create(GetWeather);
         AIFunction checklistTool = AIFunctionFactory.Create(GetPackingChecklist);
@@ -236,7 +238,7 @@ public sealed class SummarizationPromptCacheLiveTests(ITestOutputHelper output)
 
         // Run 3 turns with realistic multi-paragraph itinerary notes so conversation history itself exceeds 1,500 tokens:
         // turn 1 populates cache, turn 2 extends prefix, turn 3 triggers compaction before main call #3.
-        await agent.RunAsync(BuildTurnPrompt("Paris", 1, 15), session);
+        await agent.RunAsync(BuildTurnPrompt("Paris", 1, 15, scenarioNonce), session);
         await agent.RunAsync(BuildTurnPrompt("Rome", 16, 30), session);
         await agent.RunAsync("Reply in one short sentence without calling any tools: what season is best to visit Oslo?", session);
 
@@ -271,10 +273,10 @@ public sealed class SummarizationPromptCacheLiveTests(ITestOutputHelper output)
         [Description("Number of days for the trip.")] int days) =>
         $"Packing checklist for {days} days in {city}: comfortable walking shoes, light jacket, adapter.";
 
-    private static string BuildLargeUniqueInstructions(string label)
+    private static string BuildLargeUniqueInstructions(string label, string? nonce = null)
     {
         StringBuilder sb = new();
-        sb.AppendLine($"Session isolation nonce: {Guid.NewGuid():N} ({label}).");
+        sb.AppendLine($"Session isolation nonce: {nonce ?? Guid.NewGuid().ToString("N")} ({label}).");
         sb.AppendLine("You are a thorough international travel advisor following an extensive corporate travel handbook.");
         sb.AppendLine("Always keep answers brief and factual when the user asks for a short sentence.");
         sb.AppendLine();
@@ -292,9 +294,14 @@ public sealed class SummarizationPromptCacheLiveTests(ITestOutputHelper output)
         return sb.ToString();
     }
 
-    private static string BuildTurnPrompt(string city, int startDay, int endDay)
+    private static string BuildTurnPrompt(string city, int startDay, int endDay, string? nonce = null)
     {
         StringBuilder sb = new();
+        if (nonce is not null)
+        {
+            sb.AppendLine($"Scenario isolation nonce: {nonce}.");
+        }
+
         sb.AppendLine($"Here are our draft trip notes for {city}. Reply in one short sentence without calling any tools acknowledging the best season to visit {city}.");
         for (int day = startDay; day <= endDay; day++)
         {
