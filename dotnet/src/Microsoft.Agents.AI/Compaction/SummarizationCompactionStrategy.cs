@@ -159,7 +159,7 @@ public sealed class SummarizationCompactionStrategy : CompactionStrategy
     /// </para>
     /// <para>
     /// Prompt-cache reuse requires <see cref="ChatClient"/> to target the same endpoint and model as the agent. Pass the
-    /// underlying model <see cref="IChatClient"/> rather than an agent-decorated pipeline, and avoid exposing unshadowed
+    /// underlying model <see cref="IChatClient"/> rather than an agent-decorated pipeline, and avoid configuring
     /// invocable or approval-required <see cref="FunctionInvokingChatClient.AdditionalTools"/>. When both the agent and
     /// summarization clients expose <see cref="ChatClientMetadata"/> and their provider name, endpoint URI, or default
     /// model conflict, the strategy falls back to the default summarization request so agent instructions, tool schemas,
@@ -241,12 +241,13 @@ public sealed class SummarizationCompactionStrategy : CompactionStrategy
             ? [.. requestOptions.Tools.Select(static tool => tool is AIFunctionDeclaration declaration ? new NonInvocableFunctionDeclaration(declaration) : tool)]
             : null;
 
-        // FunctionInvokingChatClient resolves AdditionalTools alongside ChatOptions.Tools and checks
-        // AdditionalTools independently for ApprovalRequiredAIFunction. Fail closed before marking groups
-        // or calling the model when AdditionalTools exposes an unshadowed invocable or approval-required tool.
-        if (HasUnsafeAdditionalTools(this.ChatClient, declarationTools))
+        // FunctionInvokingChatClient resolves AdditionalTools alongside ChatOptions.Tools, checks AdditionalTools
+        // independently for ApprovalRequiredAIFunction, and strips declaration-only Tools on its final iteration
+        // (which can expose an inner nested layer's AdditionalTools). Fail closed before marking groups or calling
+        // the model when any layer configures an invocable or approval-required AdditionalTools entry.
+        if (HasUnsafeAdditionalTools(this.ChatClient))
         {
-            logger.LogSummarizationFailed(0, "The summarization ChatClient cannot use unshadowed invocable or approval-required FunctionInvokingChatClient.AdditionalTools during compaction.");
+            logger.LogSummarizationFailed(0, "The summarization ChatClient cannot use invocable or approval-required FunctionInvokingChatClient.AdditionalTools during compaction.");
             return false;
         }
 
@@ -459,15 +460,15 @@ public sealed class SummarizationCompactionStrategy : CompactionStrategy
         chatClient.GetService<PerServiceCallChatHistoryPersistingChatClient>() is not null ||
         chatClient.GetService<AIContextProviderChatClient>() is not null;
 
-    private static bool HasUnsafeAdditionalTools(IChatClient chatClient, List<AITool>? declarationTools)
+    private static bool HasUnsafeAdditionalTools(IChatClient chatClient)
     {
-        HashSet<string>? shadowedNames = null;
         List<FunctionInvokingChatClient>? visited = null;
         IChatClient? current = chatClient;
 
-        // DelegatingChatClient.GetService<FunctionInvokingChatClient>() returns only the outermost layer.
-        // Walk past each discovered FunctionInvokingChatClient so nested invocation layers cannot hide
-        // unshadowed invocable or approval-required AdditionalTools behind an outer layer with none.
+        // DelegatingChatClient.GetService<FunctionInvokingChatClient>() returns only the outermost layer,
+        // and an outer layer strips declaration-only ChatOptions.Tools on its final iteration (which would
+        // unshadow an inner layer's AdditionalTools). Walk every FunctionInvokingChatClient layer and reject
+        // any invocable or approval-required AdditionalTools entry, failing closed if cyclic or uninspectable.
         while (current is not null)
         {
             FunctionInvokingChatClient? ficc = current.GetService<FunctionInvokingChatClient>();
@@ -478,27 +479,10 @@ public sealed class SummarizationCompactionStrategy : CompactionStrategy
 
             if (ficc.AdditionalTools is { Count: > 0 } additionalTools)
             {
-                if (shadowedNames is null && declarationTools is { Count: > 0 })
-                {
-                    shadowedNames = new HashSet<string>(StringComparer.Ordinal);
-                    for (int i = 0; i < declarationTools.Count; i++)
-                    {
-                        if (declarationTools[i] is AIFunctionDeclaration declaration)
-                        {
-                            shadowedNames.Add(declaration.Name);
-                        }
-                    }
-                }
-
                 for (int i = 0; i < additionalTools.Count; i++)
                 {
                     AITool tool = additionalTools[i];
-                    if (tool.GetService<ApprovalRequiredAIFunction>() is not null)
-                    {
-                        return true;
-                    }
-
-                    if (tool is AIFunction && shadowedNames?.Contains(tool.Name) is not true)
+                    if (tool is AIFunction || tool.GetService<ApprovalRequiredAIFunction>() is not null)
                     {
                         return true;
                     }

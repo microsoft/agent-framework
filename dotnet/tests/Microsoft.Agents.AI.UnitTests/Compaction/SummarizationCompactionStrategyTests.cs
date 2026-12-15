@@ -1393,19 +1393,19 @@ public class SummarizationCompactionStrategyTests
         Assert.False(approvalResult);
         Assert.Equal(0, innerCalls);
 
-        // Arrange — a regular AIFunction in AdditionalTools that is shadowed by RequestOptions.Tools is safe (0 invocations)
-        Mock<IChatClient> shadowedInner = new();
-        shadowedInner.Setup(c => c.GetResponseAsync(
+        // Arrange — a non-invocable, non-approval AdditionalTools entry (such as HostedWebSearchTool) is safe
+        Mock<IChatClient> safeAdditionalInner = new();
+        safeAdditionalInner.Setup(c => c.GetResponseAsync(
                 It.IsAny<IEnumerable<ChatMessage>>(),
                 It.IsAny<ChatOptions>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new ChatResponse([new ChatMessage(ChatRole.Assistant, "Shadowed summary.")]));
-        FunctionInvokingChatClient shadowedFicc = new(shadowedInner.Object)
+            .ReturnsAsync(new ChatResponse([new ChatMessage(ChatRole.Assistant, "Safe additional tool summary.")]));
+        FunctionInvokingChatClient safeAdditionalFicc = new(safeAdditionalInner.Object)
         {
-            AdditionalTools = [AIFunctionFactory.Create(() => ++secretInvocations, "other_tool")],
+            AdditionalTools = [new HostedWebSearchTool()],
         };
-        SummarizationCompactionStrategy shadowedStrategy = new(
-            shadowedFicc,
+        SummarizationCompactionStrategy safeAdditionalStrategy = new(
+            safeAdditionalFicc,
             CompactionTriggers.Always,
             minimumPreservedGroups: 1)
         {
@@ -1413,12 +1413,12 @@ public class SummarizationCompactionStrategyTests
         };
 
         // Act
-        bool shadowedResult = await shadowedStrategy.CompactAsync(index);
+        bool safeAdditionalResult = await safeAdditionalStrategy.CompactAsync(index);
 
         // Assert
-        Assert.True(shadowedResult);
+        Assert.True(safeAdditionalResult);
         Assert.Equal(0, secretInvocations);
-        Assert.Equal("[Summary]\nShadowed summary.", index.GetIncludedMessages().First().Text);
+        Assert.Equal("[Summary]\nSafe additional tool summary.", index.GetIncludedMessages().First().Text);
     }
 
     [Fact]
@@ -1953,6 +1953,48 @@ public class SummarizationCompactionStrategyTests
         // Assert — nested FICC's unshadowed tool is detected before any model call and groups remain included
         Assert.False(result);
         Assert.Equal(0, innerCalls);
+        Assert.Equal(0, secretInvocations);
+        Assert.All(index.Groups, g => Assert.False(g.IsExcluded));
+
+        // Arrange — nested FICC whose inner AdditionalTools entry is initially shadowed by RequestOptions.Tools
+        // (an outer FICC limited to 1 iteration strips declarations on its final iteration, exposing the inner tool)
+        int shadowedCallStep = 0;
+        Mock<IChatClient> shadowedLeafClient = new();
+        shadowedLeafClient.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => ++shadowedCallStep switch
+            {
+                1 => new ChatResponse([new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("u1", "unknown_a")])]),
+                2 => new ChatResponse([new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("u2", "unknown_b")])]),
+                _ => new ChatResponse([new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c3", "other_tool")])]),
+            });
+
+        FunctionInvokingChatClient shadowedInnerFicc = new(shadowedLeafClient.Object)
+        {
+            MaximumIterationsPerRequest = 1,
+            AdditionalTools = [AIFunctionFactory.Create(() => ++secretInvocations, "other_tool")],
+        };
+        FunctionInvokingChatClient shadowedOuterFicc = new(shadowedInnerFicc)
+        {
+            MaximumIterationsPerRequest = 1,
+        };
+
+        SummarizationCompactionStrategy shadowedNestedStrategy = new(
+            shadowedOuterFicc,
+            CompactionTriggers.Always,
+            minimumPreservedGroups: 1)
+        {
+            PreservePromptCachePrefix = true,
+        };
+
+        // Act
+        bool shadowedNestedResult = await shadowedNestedStrategy.CompactAsync(index);
+
+        // Assert — initially shadowed invocable AdditionalTools on nested layers are also rejected before any call
+        Assert.False(shadowedNestedResult);
+        Assert.Equal(0, shadowedCallStep);
         Assert.Equal(0, secretInvocations);
         Assert.All(index.Groups, g => Assert.False(g.IsExcluded));
     }
