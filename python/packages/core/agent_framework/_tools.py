@@ -228,10 +228,7 @@ def _pending_function_settlement_results_are_present(
     if not expected:
         return False
     available = [
-        content.to_dict()
-        for message in messages
-        for content in message.contents
-        if content.type == "function_result"
+        content.to_dict() for message in messages for content in message.contents if content.type == "function_result"
     ]
     for result in expected:
         try:
@@ -247,6 +244,39 @@ def _clear_pending_function_settlement(session: AgentSession | None) -> None:
         session.state.pop(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY, None)
 
 
+def _commit_pending_function_settlement(session: AgentSession | None) -> None:  # pyright: ignore[reportUnusedFunction]
+    """Mark everything recorded so far, and the running request's input, as saved by a per-service-call write.
+
+    The run continues after the write, so a later tool batch can record new results. Those must not bring the input
+    back, or a retry would repeat messages that history already holds. The record keeps one empty segment with the
+    running request's keys: later results join it without input, and a retry still drops the repeated request. The
+    run's end removes the record if no later result joined it.
+    """
+    record = _load_pending_function_settlement(session)
+    if session is None or record is None:
+        return
+    request_keys = record.get("next_request_keys")
+    if request_keys is None:
+        request_keys = cast(list[Mapping[str, Any]], record["runs"])[-1]["request_keys"]
+    session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = {
+        "runs": [{"input_messages": [], "request_keys": list(request_keys), "messages": []}],
+        "run_inputs_added": True,
+    }
+
+
+def _drop_committed_function_settlement(session: AgentSession | None) -> None:  # pyright: ignore[reportUnusedFunction]
+    """Remove a record that holds no results when its run ends; history already holds everything it covered."""
+    record = _load_pending_function_settlement(session)
+    if session is None or record is None:
+        return
+    if not any(
+        content.type == "function_result"
+        for message in _restore_pending_function_settlement_messages(record)
+        for content in message.contents
+    ):
+        _clear_pending_function_settlement(session)
+
+
 def _filter_pending_settlement_replays(  # pyright: ignore[reportUnusedFunction]
     messages: Sequence[Message], record: Mapping[str, Any]
 ) -> list[Message]:
@@ -256,7 +286,9 @@ def _filter_pending_settlement_replays(  # pyright: ignore[reportUnusedFunction]
     drops its tool outputs and approval decisions, and each plain message content (text, data, uri) that the most
     recent failed run's request held. Without the second part, a model that sees the request twice may repeat the
     tool call. Only the most recent request is matched: text from an older run that the caller sends again on
-    purpose is new input.
+    purpose is new input. A caller that replays the whole exchange also sends the calls of the recorded results.
+    Those calls are dropped with their results, because the record or the stored history already holds them, and a
+    call kept without its result is one the provider rejects.
     """
     recovered_results = [
         content
@@ -275,7 +307,7 @@ def _filter_pending_settlement_replays(  # pyright: ignore[reportUnusedFunction]
             response_call = content.function_call if content.type == "function_approval_response" else None
             call_id = response_call.call_id if response_call is not None else content.call_id
             occurrence_id = response_call.id if response_call is not None else content.id
-            is_replay = content.type in ("function_result", "function_approval_response") and (
+            is_replay = content.type in ("function_result", "function_approval_response", "function_call") and (
                 occurrence_id in recovered_ids or call_id in recovered_call_ids
             )
             repeat_key = _repeatable_input_key(message, content)
@@ -5993,11 +6025,39 @@ class _FunctionProcessingResult:
     middleware_terminated: bool = False
     fresh_results: tuple[Content, ...] = ()
     caller_owned_results: bool = False
+    service_recovery_input_messages: tuple[Message, ...] | None = None
 
 
 def _fresh_results_of(contents: Iterable[Content]) -> tuple[Content, ...]:
     """Pick the function results a locally run tool produced out of a step's contents."""
     return tuple(content for content in contents if content.type == "function_result")
+
+
+def _with_staged_host_results(
+    input_messages: Sequence[Message],
+    prepared_messages: Sequence[Message],
+    host_result_ids: set[int],
+) -> list[Message]:
+    """Add the Host results that an earlier partial resume supplied to this run's input.
+
+    The session holds those results until the batch completes, and no request has carried them to the service. A
+    settlement or a retained retry must send them with the rest, or their calls stay open on the service.
+    """
+    from ._types import Message
+
+    supplied = {
+        (content.call_id, content.id)
+        for message in input_messages
+        for content in message.contents
+        if content.type == "function_result"
+    }
+    staged = [
+        copy.copy(content)
+        for message in prepared_messages
+        for content in message.contents
+        if id(content) in host_result_ids and (content.call_id, content.id) not in supplied
+    ]
+    return [*input_messages, Message(role="tool", contents=staged)] if staged else list(input_messages)
 
 
 _FunctionCallExecutor: TypeAlias = Callable[..., Awaitable[_FunctionExecutionBatch]]
@@ -6341,6 +6401,10 @@ async def _resolve_approval_responses(
             return _FunctionProcessingResult(errors_in_a_row=errors_in_a_row, action="return")
         if completed_mixed_batch:
             deferred_function_calls, deferred_function_call_order = _load_deferred_mixed_pause_calls(approval_session)
+            if not recovery_enabled:
+                recovery_input_messages = _with_staged_host_results(
+                    recovery_input_messages, prepared_messages, host_result_ids
+                )
     else:
         partial_mixed_batch, host_result_ids = _stateless_mixed_pause_batch_status(prepared_messages)
         if not disable_approval_response_binding:
@@ -6386,7 +6450,7 @@ async def _resolve_approval_responses(
         if state is not None:
             state.pop(_PENDING_MIXED_PAUSE_BATCH_KEY, None)
         if deferred_function_calls:
-            return await _resolve_deferred_mixed_pause_calls(
+            deferred_processing = await _resolve_deferred_mixed_pause_calls(
                 prepared_messages=prepared_messages,
                 options=options,
                 errors_in_a_row=errors_in_a_row,
@@ -6401,6 +6465,8 @@ async def _resolve_approval_responses(
                 recovery_input_messages=recovery_input_messages,
                 recovery_enabled=recovery_enabled,
             )
+            deferred_processing.service_recovery_input_messages = tuple(recovery_input_messages)
+            return deferred_processing
 
     pending_responses_before_binding = list(
         _collect_approval_responses(prepared_messages, non_approval_result_ids=host_result_ids).values()
@@ -6650,6 +6716,7 @@ async def _resolve_approval_responses(
         middleware_terminated=should_terminate,
         fresh_results=_fresh_results_of(terminal_contents),
         caller_owned_results=bool(host_result_ids and _fresh_results_of(terminal_contents)),
+        service_recovery_input_messages=tuple(recovery_input_messages),
     )
 
 
@@ -6813,6 +6880,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         result_messages: Sequence[Message],
         input_messages: Sequence[Message] | None = None,
         allow_non_oauth_results: bool = False,
+        recovery_input_messages: Sequence[Message] = (),
     ) -> ChatResponse[Any] | None:
         """Commit terminal function results to service-owned history before returning.
 
@@ -6820,6 +6888,10 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         request commits their completed results to service-owned history. Incomplete local approval
         batches remain pending, while Host-owned, computer, and service-issued approval requests keep
         their own continuation protocols.
+
+        If the request fails, the service still holds the calls. The results, and any resume input in
+        ``recovery_input_messages`` that no request has carried, stay in the session so a retry can send
+        them. The error propagates, and the continuation stays on the last accepted response.
 
         Returns:
             The accepted reconciliation response, or ``None`` when no request was sent.
@@ -6882,14 +6954,22 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         )
         for message in settlement_messages:
             message.contents = [content for content in message.contents if content.type != "oauth_consent_request"]
-        settlement = await target.super_get_response(
-            messages=[message for message in settlement_messages if message.contents],
-            stream=False,
-            options=settlement_options,
-            compaction_strategy=target.compaction_strategy,
-            tokenizer=target.tokenizer,
-            client_kwargs=target.request_kwargs,
-        )
+        try:
+            settlement = await target.super_get_response(
+                messages=[message for message in settlement_messages if message.contents],
+                stream=False,
+                options=settlement_options,
+                compaction_strategy=target.compaction_strategy,
+                tokenizer=target.tokenizer,
+                client_kwargs=target.request_kwargs,
+            )
+        except Exception:
+            _record_pending_function_settlement(
+                target.invocation_session,
+                input_messages=recovery_input_messages,
+                transcript_messages=[Message(role="tool", contents=[copy.copy(result) for result in results])],
+            )
+            raise
         if not isinstance(settlement, ChatResponse) or settlement.conversation_id is None:
             raise RuntimeError("Function-result settlement did not return a service continuation ID.")
         settlement = cast("ChatResponse[Any]", settlement)
@@ -6928,6 +7008,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         """
         from ._sessions import is_local_history_conversation_id
         from ._types import ChatResponse, Message
+        from .observability import OBSERVABILITY_SETTINGS
 
         continuation_id = cast("str | None", target.options.get("conversation_id"))
         if not results or continuation_id is None or is_local_history_conversation_id(continuation_id):
@@ -6948,16 +7029,18 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     session=target.invocation_session,
                     options=target.options,
                 )
-        except Exception:
+        except Exception as exc:
             _record_pending_function_settlement(
                 target.invocation_session,
                 input_messages=(),
                 transcript_messages=[Message(role="tool", contents=[copy.copy(result) for result in results])],
             )
+            # Provider errors can carry service text, so the traceback is logged only with sensitive data enabled.
             logger.warning(
-                "Failed to settle dangling function calls on the service-managed conversation; "
+                "Failed to settle dangling function calls on the service-managed conversation (%s); "
                 "the next request over this conversation may be rejected by the service.",
-                exc_info=True,
+                type(exc).__name__,
+                exc_info=OBSERVABILITY_SETTINGS.SENSITIVE_DATA_ENABLED,
             )
 
     async def _retain_service_results_for_retry(
@@ -6983,13 +7066,15 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         *,
         caller_owned_results: bool,
         recovery_input_messages: Sequence[Message],
+        recovery_enabled: bool,
     ) -> Callable[[], Awaitable[None]]:
         if caller_owned_results:
+            # Local recovery already recorded these results before the request; a second copy would send each twice.
             return partial(
                 self._retain_service_results_for_retry,
                 target.invocation_session,
                 recovery_input_messages,
-                results,
+                () if recovery_enabled else results,
             )
         return partial(self._settle_service_results, target, results)
 
@@ -7094,6 +7179,12 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 input_messages=recovery_input_messages,
                 transcript_messages=approval_processing.response_messages,
             )
+        # Host results staged by an earlier partial resume are part of the input that no request has carried yet.
+        service_recovery_input_messages: Sequence[Message] = (
+            approval_processing.service_recovery_input_messages
+            if approval_processing.service_recovery_input_messages is not None
+            else recovery_input_messages
+        )
         function_call_messages.extend(approval_processing.response_messages)
         errors_in_a_row = approval_processing.errors_in_a_row
         total_function_calls = _record_function_calls(
@@ -7109,6 +7200,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 result_messages=approval_processing.response_messages,
                 input_messages=prepared_messages,
                 allow_non_oauth_results=approval_processing.middleware_terminated,
+                recovery_input_messages=service_recovery_input_messages,
             )
             if settlement is not None:
                 aggregated_usage = add_usage_details(aggregated_usage, settlement.usage_details)
@@ -7142,7 +7234,8 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 target,
                 fresh_results,
                 caller_owned_results=caller_owned_results,
-                recovery_input_messages=recovery_input_messages,
+                recovery_input_messages=service_recovery_input_messages,
+                recovery_enabled=recovery_enabled,
             )
             response = cast(
                 ChatResponse[Any],
@@ -7259,7 +7352,8 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             target,
             fresh_results,
             caller_owned_results=caller_owned_results,
-            recovery_input_messages=recovery_input_messages,
+            recovery_input_messages=service_recovery_input_messages,
+            recovery_enabled=recovery_enabled,
         )
         response = cast(
             ChatResponse[Any],
@@ -7403,6 +7497,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             *,
             input_messages: Sequence[Message] | None = None,
             allow_non_oauth_results: bool = False,
+            recovery_input_messages: Sequence[Message] = (),
         ) -> ChatResponseUpdate | None:
             nonlocal completed_usage
             settlement = await self._settle_terminal_service_results(
@@ -7411,6 +7506,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 result_messages=result_messages,
                 input_messages=input_messages,
                 allow_non_oauth_results=allow_non_oauth_results,
+                recovery_input_messages=recovery_input_messages,
             )
             if settlement is None:
                 return None
@@ -7460,6 +7556,12 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 input_messages=recovery_input_messages,
                 transcript_messages=approval_processing.response_messages,
             )
+        # Host results staged by an earlier partial resume are part of the input that no request has carried yet.
+        service_recovery_input_messages: Sequence[Message] = (
+            approval_processing.service_recovery_input_messages
+            if approval_processing.service_recovery_input_messages is not None
+            else recovery_input_messages
+        )
         errors_in_a_row = approval_processing.errors_in_a_row
         total_function_calls = _record_function_calls(
             budget_state,
@@ -7472,6 +7574,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 approval_processing.response_messages,
                 input_messages=prepared_messages,
                 allow_non_oauth_results=approval_processing.middleware_terminated,
+                recovery_input_messages=service_recovery_input_messages,
             )
             if settlement_update is not None:
                 yield settlement_update
@@ -7507,7 +7610,8 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 target,
                 fresh_results,
                 caller_owned_results=caller_owned_results,
-                recovery_input_messages=recovery_input_messages,
+                recovery_input_messages=service_recovery_input_messages,
+                recovery_enabled=recovery_enabled,
             )
             inner_stream = cast(
                 "ResponseStream[ChatResponseUpdate, ChatResponse[Any]]",
@@ -7689,7 +7793,8 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             target,
             fresh_results,
             caller_owned_results=caller_owned_results,
-            recovery_input_messages=recovery_input_messages,
+            recovery_input_messages=service_recovery_input_messages,
+            recovery_enabled=recovery_enabled,
         )
         final_inner_stream = cast(
             "ResponseStream[ChatResponseUpdate, ChatResponse[Any]]",

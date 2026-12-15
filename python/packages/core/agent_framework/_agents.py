@@ -672,6 +672,10 @@ class BaseAgent(SerializationMixin):
                     context.get_messages(include_input=True, include_response=True),
                 ):
                     _clear_pending_function_settlement(provider_session)
+        if provider_session is not None and not only_per_turn:
+            from ._tools import _drop_committed_function_settlement  # pyright: ignore[reportPrivateUsage]
+
+            _drop_committed_function_settlement(provider_session)
 
     def as_tool(
         self,

@@ -577,6 +577,88 @@ async def test_failed_mixed_host_approval_keeps_local_result_for_retry(
 
 
 @stream_modes
+async def test_failed_mixed_host_resume_with_local_history_records_the_local_result_once(
+    chat_client_base: "MockBaseChatClient", stream: bool
+) -> None:
+    """Local recovery records the result before the request. The failure must not record it a second time."""
+    runs: list[str] = []
+
+    @tool(name="local_tool", approval_mode="never_require")
+    def local_tool() -> str:
+        runs.append("local")
+        return "local-result"
+
+    host_tool = FunctionTool(name="host_tool", func=None, description="Executed by the caller.")
+    agent = Agent(
+        client=chat_client_base,
+        tools=[local_tool, host_tool],
+        context_providers=[InMemoryHistoryProvider()],
+        middleware=[FailProviderCall(2), StrictToolPairing()],
+    )
+    session = agent.create_session()
+    script_turns(chat_client_base, [call("h1", "host_tool"), call("l1", "local_tool")], stream=stream)
+    host_result = host_result_message(await run_agent(agent, "go", session, stream=stream))
+
+    with pytest.raises(RuntimeError, match="model down"):
+        await run_agent(agent, host_result, session, stream=stream)
+
+    assert runs == ["local"]
+    assert settlement_record_results(session) == [("l1", "local-result", None)]
+
+    script_turns(chat_client_base, ["final"], stream=stream)
+    retry = await run_agent(agent, host_result, session, stream=stream)
+
+    assert retry.text == "final"
+    assert runs == ["local"]
+
+
+@stream_modes
+async def test_failed_approval_after_a_partial_host_resume_keeps_the_staged_host_result(
+    chat_client_base: "MockBaseChatClient", stream: bool
+) -> None:
+    """An earlier resume supplied the Host result. No request has carried it, so a failed request keeps it too."""
+    runs: list[str] = []
+
+    @tool(name="guarded", approval_mode="always_require")
+    def guarded() -> str:
+        runs.append("guarded")
+        return "guarded-result"
+
+    host_tool = FunctionTool(name="host_tool", func=None, description="Executed by the caller.")
+    store_history_on_service(chat_client_base)
+    recorder = RecordRequests()
+    agent = Agent(
+        client=chat_client_base,
+        tools=[guarded, host_tool],
+        middleware=[recorder, FailProviderCall(2)],
+    )
+    session = agent.create_session()
+    script_turns(
+        chat_client_base,
+        [call("h1", "host_tool"), call("g1", "guarded")],
+        stream=stream,
+        conversation_id="resp_1",
+    )
+    paused = await run_agent(agent, "go", session, stream=stream)
+    await run_agent(agent, host_result_message(paused), session, stream=stream)
+    approval = approval_response_message(paused)
+
+    with pytest.raises(RuntimeError, match="model down"):
+        await run_agent(agent, approval, session, stream=stream)
+
+    assert runs == ["guarded"]
+    assert settlement_record_results(session) == [("g1", "guarded-result", None)]
+
+    script_turns(chat_client_base, ["final"], stream=stream, conversation_id="resp_2")
+    completed = await run_agent(agent, approval, session, stream=stream)
+
+    assert completed.text == "final"
+    assert runs == ["guarded"]
+    assert sorted(cast(list[str], recorder.requests[-1].result_call_ids)) == ["g1", "h1"]
+    assert session.state.get(PENDING_SETTLEMENT_STATE_KEY) is None
+
+
+@stream_modes
 async def test_aborted_approved_replay_settles_service_conversation(
     chat_client_base: "MockBaseChatClient", stream: bool
 ) -> None:
@@ -900,6 +982,37 @@ async def test_terminal_settlement_extends_the_response_that_ended_the_run(
 
 
 @stream_modes
+async def test_failed_terminal_settlement_keeps_the_result_for_retry(
+    chat_client_base: "MockBaseChatClient", stream: bool
+) -> None:
+    """The service still holds the call when the settlement request fails, so its result must stay for a retry."""
+    runs: list[str] = []
+
+    @tool(name="halt", approval_mode="never_require")
+    def halt() -> str:
+        runs.append("halt")
+        raise MiddlewareTermination(result="stopped")
+
+    agent, recorder, session = service_managed_agent(chat_client_base, [halt], FailProviderCall(2))
+    script_turns(chat_client_base, [call("c1", "halt")], stream=stream, conversation_id="resp_1")
+
+    with pytest.raises(RuntimeError, match="model down"):
+        await run_agent(agent, "go", session, stream=stream)
+
+    assert runs == ["halt"]
+    assert session.service_session_id == "resp_1"
+    assert settlement_record_results(session) == [("c1", "stopped", None)]
+
+    script_turns(chat_client_base, ["done"], stream=stream, conversation_id="resp_2")
+    retry = await run_agent(agent, None, session, stream=stream)
+
+    assert retry.text == "done"
+    assert runs == ["halt"]
+    assert (recorder.requests[-1].conversation_id, recorder.requests[-1].result_call_ids) == ("resp_1", ["c1"])
+    assert session.state.get(PENDING_SETTLEMENT_STATE_KEY) is None
+
+
+@stream_modes
 async def test_retry_of_an_approved_resume_after_a_settled_failure_runs_the_tool_once(
     chat_client_base: "MockBaseChatClient", stream: bool
 ) -> None:
@@ -982,6 +1095,7 @@ async def test_failed_settlement_keeps_the_model_error_and_the_continuation(
 
     assert len(recorder.requests) == 3
     assert "Failed to settle dangling function calls" in caplog.text
+    assert all(not record.exc_info for record in caplog.records if "Failed to settle" in record.message)
     assert session.service_session_id == "resp_1"
     assert settlement_record_results(session) == [("c1", "found", None)]
 
@@ -1076,6 +1190,51 @@ async def test_per_service_history_keeps_recovery_until_results_are_saved(
     assert runs == ["halt"]
     assert session.state.get(PENDING_SETTLEMENT_STATE_KEY) is None
     assert settlement_record_results(session) == []
+
+
+@stream_modes
+async def test_per_service_history_retry_after_a_later_tool_batch_does_not_repeat_saved_messages(
+    chat_client_base: "MockBaseChatClient", stream: bool
+) -> None:
+    """A service-call write saved the first batch. The second batch's record must not bring the input back."""
+    runs: list[str] = []
+
+    @tool(name="lookup", approval_mode="never_require")
+    def lookup() -> str:
+        runs.append("lookup")
+        return "found"
+
+    provider = InMemoryHistoryProvider()
+    agent = Agent(
+        client=chat_client_base,
+        tools=[lookup],
+        context_providers=[provider],
+        middleware=[FailProviderCall(3)],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+    script_turns(chat_client_base, [call("c1", "lookup")], [call("c2", "lookup")], stream=stream)
+
+    with pytest.raises(RuntimeError, match="model down"):
+        await run_agent(agent, "go", session, stream=stream)
+
+    assert runs == ["lookup", "lookup"]
+    assert settlement_record_results(session) == [("c2", "found", None)]
+
+    script_turns(chat_client_base, ["done"], stream=stream)
+    retry = await run_agent(agent, "go", session, stream=stream)
+
+    assert retry.text == "done"
+    assert runs == ["lookup", "lookup"]
+    assert describe(session.state[provider.source_id]["messages"]) == [
+        "user:text:go",
+        "assistant:function_call:c1",
+        "tool:function_result:c1",
+        "assistant:function_call:c2",
+        "tool:function_result:c2",
+        "assistant:text:done",
+    ]
+    assert session.state.get(PENDING_SETTLEMENT_STATE_KEY) is None
 
 
 @stream_modes
@@ -1730,6 +1889,23 @@ def test_retry_drops_only_the_content_the_failed_request_held(
     )
 
     assert describe(_filter_pending_settlement_replays([retry], record)) == kept
+
+
+def test_retry_drops_a_replayed_call_together_with_its_recorded_result() -> None:
+    """A caller that replays the whole exchange sends the call too. Dropping only its result leaves the call open."""
+    exchange = [
+        Message(role="assistant", contents=[call("c1", "halt")]),
+        Message(role="tool", contents=[Content.from_function_result(call_id="c1", result="stopped")]),
+    ]
+    session = AgentSession()
+    _record_pending_function_settlement(
+        session, input_messages=[Message(role="user", contents=["go"])], transcript_messages=exchange
+    )
+    record = _load_pending_function_settlement(session)
+    assert record is not None
+    replay = [Message(role="user", contents=["go"]), *copy.deepcopy(exchange), Message(role="user", contents=["next"])]
+
+    assert describe(_filter_pending_settlement_replays(replay, record)) == ["user:text:next"]
 
 
 @pytest.mark.parametrize(
