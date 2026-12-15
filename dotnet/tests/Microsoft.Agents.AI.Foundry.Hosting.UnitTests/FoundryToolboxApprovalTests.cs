@@ -435,6 +435,85 @@ public sealed class FoundryToolboxApprovalTests
         Assert.Equal(2, parsed.RootElement.GetProperty("tags").GetArrayLength());
     }
 
+    [Fact]
+    public void FoundryHostingJsonUtilities_WithoutReflectionFallback_SerializesAllContracts()
+    {
+        // Arrange: strip DefaultJsonTypeInfoResolver so this test enforces source-generated
+        // metadata even while the host process keeps reflection enabled for AgentServer.Core tests.
+        System.Text.Json.JsonSerializerOptions strictArgs = StripReflectionResolver(FoundryHostingJsonUtilities.ArgumentsOptions);
+        System.Text.Json.JsonSerializerOptions strictStateBag = StripReflectionResolver(FoundryHostingJsonUtilities.StateBagOptions);
+        var probe = new UnregisteredAotProbe("probe");
+        Assert.False(strictArgs.TryGetTypeInfo(probe.GetType(), out _));
+        Assert.False(strictStateBag.TryGetTypeInfo(probe.GetType(), out _));
+
+        IDictionary<string, object?> args = new Dictionary<string, object?>
+        {
+            ["city"] = "Ереван <tag>",
+            ["ro"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(new Dictionary<string, object?> { ["a"] = 1 }),
+            ["concurrent"] = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>(new Dictionary<string, object?> { ["b"] = true }),
+            ["immutable"] = System.Collections.Immutable.ImmutableDictionary<string, object?>.Empty.Add("c", "ok"),
+            ["sorted"] = new SortedDictionary<string, object?> { ["d"] = 2 },
+            ["str_map"] = new Dictionary<string, string> { ["s"] = "v" },
+            ["items"] = new List<object?> { "x", 3 },
+            ["tags"] = new[] { "t1", "t2" },
+        };
+        var map = new Dictionary<string, LocalMcpInvocationMap.CallEntry>
+        {
+            ["call_1"] = new() { FunctionName = "fn", ToolName = "tool", ServerLabel = "srv", Arguments = "{}" },
+        };
+
+        // Act
+        string argsJson = System.Text.Json.JsonSerializer.Serialize(args, strictArgs.GetTypeInfo(typeof(IDictionary<string, object?>)));
+        string mapJson = System.Text.Json.JsonSerializer.Serialize(map, strictStateBag.GetTypeInfo(typeof(Dictionary<string, LocalMcpInvocationMap.CallEntry>)));
+        var restoredMap = (Dictionary<string, LocalMcpInvocationMap.CallEntry>?)System.Text.Json.JsonSerializer.Deserialize(
+            mapJson,
+            strictStateBag.GetTypeInfo(typeof(Dictionary<string, LocalMcpInvocationMap.CallEntry>)));
+
+        // Assert
+        Assert.Contains("Ереван", argsJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("<tag>", argsJson, StringComparison.Ordinal);
+        Assert.NotNull(restoredMap);
+        Assert.Equal("srv", restoredMap["call_1"].ServerLabel);
+    }
+
+    private sealed record UnregisteredAotProbe(string Value);
+
+    private static System.Text.Json.JsonSerializerOptions StripReflectionResolver(System.Text.Json.JsonSerializerOptions source)
+    {
+        var copy = new System.Text.Json.JsonSerializerOptions(source);
+        copy.TypeInfoResolverChain.Clear();
+        foreach (System.Text.Json.Serialization.Metadata.IJsonTypeInfoResolver resolver in source.TypeInfoResolverChain)
+        {
+            if (ReferenceEquals(resolver, AgentAbstractionsJsonUtilities.DefaultOptions.TypeInfoResolver))
+            {
+                foreach (System.Text.Json.Serialization.Metadata.IJsonTypeInfoResolver inner in AgentAbstractionsJsonUtilities.DefaultOptions.TypeInfoResolverChain)
+                {
+                    if (ReferenceEquals(inner, AIJsonUtilities.DefaultOptions.TypeInfoResolver))
+                    {
+                        foreach (System.Text.Json.Serialization.Metadata.IJsonTypeInfoResolver aiResolver in AIJsonUtilities.DefaultOptions.TypeInfoResolverChain)
+                        {
+                            if (aiResolver is not System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver)
+                            {
+                                copy.TypeInfoResolverChain.Add(aiResolver);
+                            }
+                        }
+                    }
+                    else if (inner is not System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver)
+                    {
+                        copy.TypeInfoResolverChain.Add(inner);
+                    }
+                }
+            }
+            else if (resolver is not System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver)
+            {
+                copy.TypeInfoResolverChain.Add(resolver);
+            }
+        }
+
+        copy.MakeReadOnly();
+        return copy;
+    }
+
     private static async Task<AgentResponse> RunAsync(
         AIAgent agent, AgentSession session, IEnumerable<ChatMessage> messages, bool streaming)
     {

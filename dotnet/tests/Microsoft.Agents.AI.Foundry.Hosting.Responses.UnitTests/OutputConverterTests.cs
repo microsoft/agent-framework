@@ -3604,6 +3604,116 @@ public class OutputConverterTests
         }
     }
 
+    [Fact]
+    public void FoundryResponsesJsonUtilities_WithoutReflectionFallback_SerializesAllContracts()
+    {
+        // Arrange: strip DefaultJsonTypeInfoResolver so CI enforces source-generated contracts
+        // even while the test host keeps reflection enabled for Azure.AI.AgentServer.Responses tests.
+        System.Text.Json.JsonSerializerOptions strictDefault = StripReflectionResolver(FoundryResponsesJsonUtilities.DefaultOptions);
+        System.Text.Json.JsonSerializerOptions strictStateBag = StripReflectionResolver(FoundryResponsesJsonUtilities.StateBagOptions);
+        var probe = new UnregisteredResponsesAotProbe("probe");
+        Assert.False(strictDefault.TryGetTypeInfo(probe.GetType(), out _));
+        Assert.False(strictStateBag.TryGetTypeInfo(probe.GetType(), out _));
+
+        IDictionary<string, object?> args = new Dictionary<string, object?>
+        {
+            ["city"] = "Ереван <tag>&",
+            ["ro"] = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(new Dictionary<string, object?> { ["a"] = 1 }),
+            ["concurrent"] = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>(new Dictionary<string, object?> { ["b"] = true }),
+            ["immutable"] = System.Collections.Immutable.ImmutableDictionary<string, object?>.Empty.Add("c", "ok"),
+            ["sorted"] = new SortedDictionary<string, object?> { ["d"] = 2.5 },
+            ["str_map"] = new Dictionary<string, string> { ["k"] = "v" },
+            ["ro_list"] = new System.Collections.ObjectModel.ReadOnlyCollection<object?>(new List<object?> { "p", 5 }),
+            ["str_set"] = new HashSet<string> { "tag" },
+        };
+        AIContent[] multiContent = [new MeaiTextContent("first"), new MeaiTextContent("second")];
+        MeaiTextContent[] covariantContent = [new MeaiTextContent("typed")];
+
+        var approvals = new Dictionary<string, ToolApprovalIdMap.ApprovalEntry>
+        {
+            ["w1"] = new() { AfRequestId = "req", CallId = "c1", Name = "fn", Arguments = "{}" },
+        };
+        var localMcp = new Dictionary<string, LocalMcpCallIdMap.CallEntry>
+        {
+            ["w2"] = new() { CallId = "c2", FunctionName = "fn", ToolName = "t", ServerLabel = "srv" },
+        };
+        var nativeMcp = new Dictionary<string, NativeMcpCallIdMap.CallEntry>
+        {
+            ["w3"] = new() { CallId = "c3", ToolName = "t", ServerLabel = "srv" },
+        };
+
+        // Act
+        string argsJson = System.Text.Json.JsonSerializer.Serialize(args, strictDefault.GetTypeInfo(typeof(IDictionary<string, object?>)));
+        var parsedArgs = System.Text.Json.JsonSerializer.Deserialize(argsJson, FoundryResponsesJsonUtilities.DictionaryStringObjectTypeInfo);
+        string singleContentJson = System.Text.Json.JsonSerializer.Serialize(new MeaiTextContent("solo"), strictDefault.GetTypeInfo(typeof(object)));
+        string multiContentJson = System.Text.Json.JsonSerializer.Serialize(multiContent, strictDefault.GetTypeInfo(typeof(IEnumerable<AIContent>)));
+        string covariantContentJson = System.Text.Json.JsonSerializer.Serialize(covariantContent, strictDefault.GetTypeInfo(typeof(IEnumerable<AIContent>)));
+        string jsonValueJson = System.Text.Json.JsonSerializer.Serialize(System.Text.Json.Nodes.JsonValue.Create("hello <tag>&"), strictDefault.GetTypeInfo(typeof(object)));
+
+        string approvalsJson = System.Text.Json.JsonSerializer.Serialize(approvals, strictStateBag.GetTypeInfo(typeof(Dictionary<string, ToolApprovalIdMap.ApprovalEntry>)));
+        var restoredApprovals = (Dictionary<string, ToolApprovalIdMap.ApprovalEntry>?)System.Text.Json.JsonSerializer.Deserialize(
+            approvalsJson,
+            strictStateBag.GetTypeInfo(typeof(Dictionary<string, ToolApprovalIdMap.ApprovalEntry>)));
+        string localJson = System.Text.Json.JsonSerializer.Serialize(localMcp, strictStateBag.GetTypeInfo(typeof(Dictionary<string, LocalMcpCallIdMap.CallEntry>)));
+        var restoredLocal = (Dictionary<string, LocalMcpCallIdMap.CallEntry>?)System.Text.Json.JsonSerializer.Deserialize(
+            localJson,
+            strictStateBag.GetTypeInfo(typeof(Dictionary<string, LocalMcpCallIdMap.CallEntry>)));
+        string nativeJson = System.Text.Json.JsonSerializer.Serialize(nativeMcp, strictStateBag.GetTypeInfo(typeof(Dictionary<string, NativeMcpCallIdMap.CallEntry>)));
+        var restoredNative = (Dictionary<string, NativeMcpCallIdMap.CallEntry>?)System.Text.Json.JsonSerializer.Deserialize(
+            nativeJson,
+            strictStateBag.GetTypeInfo(typeof(Dictionary<string, NativeMcpCallIdMap.CallEntry>)));
+
+        // Assert
+        Assert.Contains("Ереван", argsJson, StringComparison.Ordinal);
+        Assert.Contains("\\u003Ctag\\u003E\\u0026", argsJson, StringComparison.Ordinal);
+        Assert.NotNull(parsedArgs);
+        Assert.Contains("\"$type\":\"text\"", singleContentJson, StringComparison.Ordinal);
+        Assert.Contains("\"first\"", multiContentJson, StringComparison.Ordinal);
+        Assert.Contains("\"typed\"", covariantContentJson, StringComparison.Ordinal);
+        Assert.Contains("\\u003Ctag\\u003E\\u0026", jsonValueJson, StringComparison.Ordinal);
+        Assert.Equal("c1", restoredApprovals!["w1"].CallId);
+        Assert.Equal("c2", restoredLocal!["w2"].CallId);
+        Assert.Equal("c3", restoredNative!["w3"].CallId);
+    }
+
+    private sealed record UnregisteredResponsesAotProbe(string Value);
+
+    private static System.Text.Json.JsonSerializerOptions StripReflectionResolver(System.Text.Json.JsonSerializerOptions source)
+    {
+        var copy = new System.Text.Json.JsonSerializerOptions(source);
+        copy.TypeInfoResolverChain.Clear();
+        foreach (System.Text.Json.Serialization.Metadata.IJsonTypeInfoResolver resolver in source.TypeInfoResolverChain)
+        {
+            if (ReferenceEquals(resolver, AgentAbstractionsJsonUtilities.DefaultOptions.TypeInfoResolver))
+            {
+                foreach (System.Text.Json.Serialization.Metadata.IJsonTypeInfoResolver inner in AgentAbstractionsJsonUtilities.DefaultOptions.TypeInfoResolverChain)
+                {
+                    if (ReferenceEquals(inner, AIJsonUtilities.DefaultOptions.TypeInfoResolver))
+                    {
+                        foreach (System.Text.Json.Serialization.Metadata.IJsonTypeInfoResolver aiResolver in AIJsonUtilities.DefaultOptions.TypeInfoResolverChain)
+                        {
+                            if (aiResolver is not System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver)
+                            {
+                                copy.TypeInfoResolverChain.Add(aiResolver);
+                            }
+                        }
+                    }
+                    else if (inner is not System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver)
+                    {
+                        copy.TypeInfoResolverChain.Add(inner);
+                    }
+                }
+            }
+            else if (resolver is not System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver)
+            {
+                copy.TypeInfoResolverChain.Add(resolver);
+            }
+        }
+
+        copy.MakeReadOnly();
+        return copy;
+    }
+
     private sealed class ReadOnlyObjectMap(Dictionary<string, object?> inner) : IReadOnlyDictionary<string, object?>
     {
         public object? this[string key] => inner[key];

@@ -747,6 +747,7 @@ public sealed class FoundryEvalsTests
     public async Task EvaluateAsync_InlineJsonlWirePayload_ProducesExactShapeWithoutDuplicatePropertiesAsync()
     {
         // Arrange
+        Assert.False(JsonSerializer.IsReflectionEnabledByDefault);
         using var service = new EvalService(
             """{"id":"eval-1"}""", """{"id":"run-1"}""", """{"status":"completed"}""", """{"data":[]}""");
         using var argElementDoc = JsonDocument.Parse("""{"unit":"celsius","days":3}""");
