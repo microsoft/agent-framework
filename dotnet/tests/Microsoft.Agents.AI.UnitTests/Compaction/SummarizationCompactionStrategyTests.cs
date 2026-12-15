@@ -1677,20 +1677,22 @@ public class SummarizationCompactionStrategyTests
     }
 
     [Theory]
-    [InlineData("openai", "https://primary.example/v1/", "gpt-5.4", "openai", "https://other.example/v1/", "gpt-5.4")]
-    [InlineData("openai", "https://primary.example/v1/", "gpt-5.4", "anthropic", "https://primary.example/v1/", "gpt-5.4")]
-    [InlineData("openai", "https://primary.example/v1/", "gpt-5.4", "openai", "https://primary.example/v1/", "gpt-5.4-mini")]
+    [InlineData("openai", "https://primary.example/v1/", "gpt-5.4", "openai", "https://other.example/v1/", "gpt-5.4", UriKind.Absolute)]
+    [InlineData("openai", "https://primary.example/v1/", "gpt-5.4", "anthropic", "https://primary.example/v1/", "gpt-5.4", UriKind.Absolute)]
+    [InlineData("openai", "https://primary.example/v1/", "gpt-5.4", "openai", "https://primary.example/v1/", "gpt-5.4-mini", UriKind.Absolute)]
+    [InlineData("openai", "/v1", "gpt-5.4", "openai", "/V1/", "gpt-5.4", UriKind.Relative)]
     public async Task CompactAsyncWithPromptCachePrefixFallsBackWhenClientMetadataMismatchesAsync(
         string agentProvider,
         string agentUri,
         string agentModel,
         string summarizerProvider,
         string summarizerUri,
-        string summarizerModel)
+        string summarizerModel,
+        UriKind uriKind)
     {
         // Arrange — agent and summarizer clients report incompatible ChatClientMetadata while agent has a credentialed HostedMcpServerTool
-        ChatClientMetadata agentMetadata = new(agentProvider, new Uri(agentUri), agentModel);
-        ChatClientMetadata summarizerMetadata = new(summarizerProvider, new Uri(summarizerUri), summarizerModel);
+        ChatClientMetadata agentMetadata = new(agentProvider, new Uri(agentUri, uriKind), agentModel);
+        ChatClientMetadata summarizerMetadata = new(summarizerProvider, new Uri(summarizerUri, uriKind), summarizerModel);
 
         int agentCalls = 0;
         Mock<IChatClient> agentClient = new();
@@ -1758,7 +1760,7 @@ public class SummarizationCompactionStrategyTests
 
     [Theory]
     [InlineData("https://primary.example/v1", "https://PRIMARY.example/v1/", UriKind.Absolute)]
-    [InlineData("/v1", "/V1/", UriKind.Relative)]
+    [InlineData("/v1", "/v1/", UriKind.Relative)]
     public async Task CompactAsyncWithPromptCachePrefixReusesPrefixWhenClientMetadataMatchesAsync(string agentUri, string summarizerUri, UriKind uriKind)
     {
         // Arrange — distinct IChatClient instances targeting the same provider, normalized endpoint URI, and model

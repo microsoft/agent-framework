@@ -442,7 +442,7 @@ public sealed class SummarizationCompactionStrategy : CompactionStrategy
     {
         if (!left.IsAbsoluteUri || !right.IsAbsoluteUri)
         {
-            return string.Equals(left.OriginalString.TrimEnd('/'), right.OriginalString.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
+            return string.Equals(left.OriginalString.TrimEnd('/'), right.OriginalString.TrimEnd('/'), StringComparison.Ordinal);
         }
 
         return string.Equals(left.Scheme, right.Scheme, StringComparison.OrdinalIgnoreCase) &&
