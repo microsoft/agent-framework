@@ -2194,12 +2194,13 @@ class TestAGUIChatClient:
         assert isinstance(stream, ResponseStream)
         updates: list[ChatResponseUpdate] = []
         async for update in stream:
-            updates.append(cast(ChatResponseUpdate, update))
+            updates.append(update)
 
         error_contents = [c for update in updates for c in update.contents if c.type == "error"]
         assert len(error_contents) == 1
         assert error_contents[0].message == "Function invocation is disabled"
         assert error_contents[0].error_code == "APPROVAL_INVOCATION_DISABLED"
+
 
 @pytest.mark.parametrize("mode", ["aggregated", "streaming", "final-response"])
 async def test_public_client_calls_server_validating_official_run_input(mode: str):
