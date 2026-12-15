@@ -90,11 +90,21 @@ _active_run_ctx: ContextVar[RunContext | None] = ContextVar("_active_run_ctx", d
 class _RequestInfoScope:
     """Track auto-generated request IDs within one stable workflow or step invocation."""
 
-    def __init__(self, context: RunContext, cache_key: str) -> None:
+    def __init__(self, context: RunContext, key: str) -> None:
         self.context = context
-        self.cache_key = cache_key
+        self.key = key
+        self.owner_task = asyncio.current_task()
         self.next_index = 0
         self.active = True
+        self._step_occurrences: dict[tuple[str, str, str], int] = {}
+
+    def next_step_key(self, step_name: str, wrapper_identity: str, identity: str) -> str:
+        """Allocate a request scope for an automatic step invocation under this caller."""
+        counter_key = (step_name, wrapper_identity, identity)
+        occurrence = self._step_occurrences.get(counter_key, 0)
+        self._step_occurrences[counter_key] = occurrence + 1
+        qualified_identity = hashlib.sha256(json.dumps([self.key, identity]).encode("utf-8")).hexdigest()
+        return _encode_step_cache_key("auto", step_name, wrapper_identity, qualified_identity, occurrence)
 
 
 _active_request_info_scope: ContextVar[_RequestInfoScope | None] = ContextVar(
@@ -790,13 +800,18 @@ class RunContext:
             response_type: The expected Python type of the response value.
 
         Keyword Args:
-            request_id: Stable identifier for this request. Required when
-                calling without an active workflow or step scope. When
-                omitted within an active scope, a deterministic
-                ``auto::<index>`` identifier is reused for the same execution
-                scope and request position during replay. Explicit IDs should
-                identify the same logical question on replay and be distinct
-                for concurrent questions that need separate answers.
+            request_id: Stable identifier for this request. When omitted, a
+                deterministic ``auto::<index>`` identifier is reused for the
+                same execution scope and request position during replay. A
+                workflow-owned child task can keep using its inherited step
+                scope after the step returns, while the workflow body is
+                still running. Automatic IDs are not shared across scopes. To
+                reuse an answer when replay may ask from a different scope,
+                pass the same stable ``request_id`` explicitly. If concurrent
+                questions in the same scope may arrive in a different order
+                on replay, use distinct, stable IDs or ask in separate steps
+                with stable replay identities. Use distinct explicit IDs for
+                any questions that need separate answers.
 
         Returns:
             The response value supplied during replay.  ``None`` is allowed
@@ -806,7 +821,7 @@ class RunContext:
         Raises:
             WorkflowInterrupted: Raised internally on initial execution
                 (not visible to workflow authors).
-            ValueError: If ``request_id`` is omitted and there is no active
+            ValueError: If ``request_id`` is omitted and there is no usable
                 workflow or step scope, unless the run was restored from a
                 checkpoint created before scoped request IDs.
         """
@@ -819,7 +834,21 @@ class RunContext:
                 self._auto_request_info_index += 1
             else:
                 scope = _active_request_info_scope.get()
-                if scope is None or scope.context is not self or not scope.active:
+                current_task = asyncio.current_task()
+                if (
+                    scope is None
+                    or scope.context is not self
+                    or (
+                        not scope.active
+                        and (
+                            self._root_task is None
+                            or self._root_task.done()
+                            or current_task is None
+                            or scope.owner_task is None
+                            or not self._is_workflow_task_descendant(current_task, scope.owner_task)
+                        )
+                    )
+                ):
                     raise ValueError(
                         "request_info() was called without an active workflow or step scope. "
                         "Pass an explicit, stable request_id for calls without an active scope."
@@ -1301,6 +1330,17 @@ class RunContext:
             return True
         return any(task is not current_task and not task.done() for task in self._workflow_tasks)
 
+    def _is_workflow_task_descendant(
+        self,
+        task: asyncio.Task[Any],
+        ancestor: asyncio.Task[Any],
+    ) -> bool:
+        """Return whether a tracked workflow task descends from the task owning a scope."""
+        current: asyncio.Future[Any] | None = task
+        while current is not None and current is not ancestor:
+            current = self._workflow_task_parents.get(current)
+        return current is ancestor and task is not ancestor
+
     def _get_cached_result(self, key: str) -> tuple[bool, Any]:
         if key in self._step_cache:
             if key in self._non_replayable_step_cache_keys:
@@ -1347,7 +1387,7 @@ class RunContext:
     def _get_scoped_auto_request_info_id(self, scope: _RequestInfoScope) -> str:
         request_index = scope.next_index
         scope.next_index += 1
-        request_ids = self._auto_request_info_ids_by_scope.setdefault(scope.cache_key, [])
+        request_ids = self._auto_request_info_ids_by_scope.setdefault(scope.key, [])
         if request_index < len(request_ids):
             return request_ids[request_index]
 
@@ -1661,6 +1701,18 @@ class StepWrapper(Generic[R]):
         legacy_cache_key = ctx._get_legacy_step_cache_key(self.name)
         cache_key = legacy_cache_key
         replay_identity = self._get_replay_identity(args, kwargs)
+        request_scope_key: str | None = None
+        parent_scope = _active_request_info_scope.get()
+        if (
+            ctx._uses_scoped_request_info_ids
+            and parent_scope is not None
+            and parent_scope.context is ctx
+            and (replay_identity is None or replay_identity[0] == "auto")
+        ):
+            # Count cache hits under this caller too, without counting descendants of bypassed steps.
+            identity = replay_identity[1] if replay_identity is not None else ""
+            request_scope_key = parent_scope.next_step_key(self.name, self._wrapper_identity, identity)
+
         if replay_identity is not None:
             identity_kind, identity = replay_identity
             if identity_kind == "explicit":
@@ -1711,7 +1763,9 @@ class StepWrapper(Generic[R]):
                 invocation_data = None
             await ctx.add_event(WorkflowEvent.executor_invoked(self.name, invocation_data))
             auto_request_info_index_before = ctx._auto_request_info_index
-            request_info_scope = _RequestInfoScope(ctx, cache_key)
+            request_info_scope = _RequestInfoScope(
+                ctx, request_scope_key if request_scope_key is not None else cache_key
+            )
             request_info_scope_token = _active_request_info_scope.set(request_info_scope)
             try:
                 try:
@@ -2285,10 +2339,17 @@ class FunctionalWorkflow:
             ctx._import_step_cache(step_cache_data)
             step_cache_auto_request_info_counts = checkpoint.state.get("_step_cache_auto_request_info_counts", {})
             ctx._import_step_cache_auto_request_info_counts(step_cache_auto_request_info_counts)
-            if checkpoint.graph_signature_hash == self.graph_signature_hash:
+            has_scoped_signature = checkpoint.graph_signature_hash == self.graph_signature_hash
+            # Legacy-signed checkpoints may still carry scoped metadata when no scoped ID was allocated.
+            if has_scoped_signature or "_auto_request_info_ids_by_scope" in checkpoint.state:
                 if "_auto_request_info_ids_by_scope" not in checkpoint.state:
                     raise ValueError("Corrupted checkpoint request_info ID metadata: missing scoped request IDs.")
                 ctx._import_auto_request_info_ids_by_scope(checkpoint.state["_auto_request_info_ids_by_scope"])
+                if not has_scoped_signature and any(ctx._auto_request_info_ids_by_scope.values()):
+                    raise ValueError(
+                        "Corrupted checkpoint request_info ID metadata: scoped request IDs require the scoped "
+                        "checkpoint signature."
+                    )
                 request_info_index = checkpoint.state.get("_auto_request_info_index")
                 highest_request_id_index = max(
                     (
@@ -2612,9 +2673,12 @@ class FunctionalWorkflow:
 
         return WorkflowCheckpoint(
             workflow_name=self.name,
-            # Runs resumed from legacy checkpoints keep legacy numbering, so older readers stay compatible.
+            # Require the scoped signature only once the checkpoint depends on scoped automatic IDs, so older
+            # readers can still restore checkpoints that use only explicit IDs or no requests.
             graph_signature_hash=(
-                self.graph_signature_hash if ctx._uses_scoped_request_info_ids else self._legacy_graph_signature_hash
+                self.graph_signature_hash
+                if ctx._uses_scoped_request_info_ids and any(ctx._auto_request_info_ids_by_scope.values())
+                else self._legacy_graph_signature_hash
             ),
             previous_checkpoint_id=previous_checkpoint_id,
             state=state,

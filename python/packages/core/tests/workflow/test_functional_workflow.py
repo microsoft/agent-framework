@@ -4917,6 +4917,79 @@ class TestDeterministicAutoRequestId:
         assert resumed.get_outputs() == [["work", "answer"]]
         assert work_calls == 1
 
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("resume_from_checkpoint", [False, True])
+    async def test_cached_parent_does_not_shift_request_id(self, stream: bool, resume_from_checkpoint: bool) -> None:
+        storage = InMemoryCheckpointStorage() if resume_from_checkpoint else None
+        parent_calls = 0
+
+        @step
+        async def ask(ctx: RunContext) -> str:
+            if ctx.get_state("inside_parent"):
+                raise LookupError("optional nested lookup")
+            return await ctx.request_info("question", response_type=str)
+
+        @step(replay_key=lambda: "parent")
+        async def parent(ctx: RunContext) -> None:
+            nonlocal parent_calls
+            parent_calls += 1
+            ctx.set_state("inside_parent", True)
+            try:
+                await ask()
+            except LookupError:
+                pass
+            finally:
+                ctx.set_state("inside_parent", False)
+
+        async def run_workflow(_: int) -> str:
+            await parent()
+            return await ask()
+
+        definition = workflow()(run_workflow)
+        wf = definition.build(checkpoint_storage=storage)
+        if stream:
+            requests = [event async for event in wf.run(1, stream=True) if event.type == "request_info"]
+        else:
+            paused = await wf.run(1)
+            requests = paused.get_request_info_events()
+        (request,) = requests
+
+        checkpoint_id = None
+        if storage is not None:
+            checkpoint = (await storage.list_checkpoints(workflow_name=wf.name))[-1]
+            checkpoint_id = checkpoint.checkpoint_id
+            wf = definition.build(checkpoint_storage=storage)
+
+        responses = {request.request_id: "answer"}
+        if stream:
+            events = [event async for event in wf.run(responses=responses, checkpoint_id=checkpoint_id, stream=True)]
+            assert not any(event.type == "request_info" for event in events)
+            assert [event.data for event in events if event.type == "output"] == ["answer"]
+        else:
+            resumed = await wf.run(responses=responses, checkpoint_id=checkpoint_id)
+            assert not resumed.get_request_info_events()
+            assert resumed.get_outputs() == ["answer"]
+        assert parent_calls == 1
+
+    async def test_cached_identical_sibling_step_keeps_its_request_position(self) -> None:
+        @step
+        async def ask(ctx: RunContext) -> str:
+            return await ctx.request_info("question", response_type=str)
+
+        @built_workflow
+        async def wf(_: int) -> list[str]:
+            return [await ask(), await ask()]
+
+        paused = await wf.run(1)
+        (first_request,) = paused.get_request_info_events()
+        paused = await wf.run(responses={first_request.request_id: "first"})
+        (second_request,) = paused.get_request_info_events()
+        assert second_request.request_id != first_request.request_id
+
+        resumed = await wf.run(responses={second_request.request_id: "second"})
+        assert not resumed.get_request_info_events()
+        assert resumed.get_outputs() == [["first", "second"]]
+
     async def test_concurrent_step_auto_request_ids_are_stable_when_execution_order_changes(self):
         @step(replay_key=lambda: "first")
         async def first(ctx: RunContext) -> str:
@@ -5135,10 +5208,126 @@ class TestDeterministicAutoRequestId:
         assert resumed.get_final_state() == WorkflowRunState.IDLE
         assert resumed.get_outputs() == ["answer"]
 
-    async def test_isolated_parallel_requests_with_explicit_ids_survive_reordering(self):
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_child_task_can_request_after_step_scope_exits(self, stream: bool):
+        release_child = asyncio.Event()
+        child_tasks: list[asyncio.Task[str]] = []
+
+        @step(replay_key=lambda: "start-child")
+        async def start_child(ctx: RunContext) -> None:
+            async def ask() -> str:
+                await release_child.wait()
+                return await ctx.request_info("question", response_type=str)
+
+            child_tasks.append(asyncio.create_task(ask()))
+
+        async def run_workflow(_: int) -> str:
+            await start_child()
+            release_child.set()
+            return await child_tasks[-1]
+
+        wf = workflow()(run_workflow).build()
+
+        if stream:
+            events = [event async for event in wf.run(1, stream=True)]
+            requests = [event for event in events if event.type == "request_info"]
+        else:
+            result = await wf.run(1)
+            requests = result.get_request_info_events()
+
+        assert [request.request_id for request in requests] == ["auto::0"]
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("resume_from_checkpoint", [False, True])
+    async def test_child_task_consumes_answer_after_step_scope_exits(self, stream: bool, resume_from_checkpoint: bool):
+        storage = InMemoryCheckpointStorage() if resume_from_checkpoint else None
+
+        def replay_key(_spawn: Callable[[bool], asyncio.Task[str]]) -> str:
+            return "start-child"
+
+        @step(replay_key=replay_key)
+        async def start_child(spawn: Callable[[bool], asyncio.Task[str]], ctx: RunContext) -> None:
+            first_run = not ctx.get_state("started")
+            ctx.set_state("started", True)
+            child = spawn(first_run)
+            if first_run:
+                # Pause before the step completes so replay executes the same step again.
+                await child
+
+        async def run_workflow(_: int, ctx: RunContext) -> str:
+            release_child = asyncio.Event()
+            child_tasks: list[asyncio.Task[str]] = []
+
+            async def ask() -> str:
+                await release_child.wait()
+                return await ctx.request_info("question", response_type=str)
+
+            def spawn(ask_before_return: bool) -> asyncio.Task[str]:
+                child = asyncio.create_task(ask())
+                child_tasks.append(child)
+                if ask_before_return:
+                    release_child.set()
+                return child
+
+            await start_child(spawn)
+            (child,) = child_tasks
+            release_child.set()
+            return await child
+
+        definition = workflow()(run_workflow)
+        wf = definition.build(checkpoint_storage=storage)
+        if stream:
+            requests = [event async for event in wf.run(1, stream=True) if event.type == "request_info"]
+        else:
+            paused = await wf.run(1)
+            requests = paused.get_request_info_events()
+        (request,) = requests
+        responses = {request.request_id: "answer"}
+
+        checkpoint_id = None
+        if storage is not None:
+            checkpoint = (await storage.list_checkpoints(workflow_name=wf.name))[-1]
+            checkpoint_id = checkpoint.checkpoint_id
+            wf = definition.build(checkpoint_storage=storage)
+
+        if stream:
+            events = [event async for event in wf.run(responses=responses, checkpoint_id=checkpoint_id, stream=True)]
+            assert not any(event.type == "request_info" for event in events)
+            assert [event.data for event in events if event.type == "output"] == ["answer"]
+        else:
+            resumed = await wf.run(responses=responses, checkpoint_id=checkpoint_id)
+            assert not resumed.get_request_info_events()
+            assert resumed.get_final_state() == WorkflowRunState.IDLE
+            assert resumed.get_outputs() == ["answer"]
+
+    async def test_child_task_cannot_request_with_inherited_scope_after_workflow_returns(self):
+        release_child = asyncio.Event()
+        child_tasks: list[asyncio.Task[str]] = []
+
+        @step(replay_key=lambda: "start-child")
+        async def start_child(ctx: RunContext) -> None:
+            async def ask() -> str:
+                await release_child.wait()
+                return await ctx.request_info("too late", response_type=str)
+
+            child_tasks.append(asyncio.create_task(ask()))
+
+        async def run_workflow(_: int) -> str:
+            await start_child()
+            return "finished"
+
+        result = await workflow()(run_workflow).build().run(1)
+        assert result.get_outputs() == ["finished"]
+
+        release_child.set()
+        with pytest.raises(ValueError, match="without an active workflow or step scope"):
+            await child_tasks[0]
+
+    @pytest.mark.parametrize("isolated", [False, True])
+    async def test_parallel_requests_with_explicit_ids_survive_reordering(self, isolated: bool) -> None:
         async def ask(ctx: RunContext, topic: str, delay: float) -> str:
             await asyncio.sleep(delay)
-            return await ctx.request_info(topic, response_type=str, request_id=f"detached:{topic}")
+            return await ctx.request_info(topic, response_type=str, request_id=f"question:{topic}")
 
         async def run_workflow(_: int, ctx: RunContext) -> list[str]:
             run_count = ctx.get_state("run_count") or 0
@@ -5147,11 +5336,11 @@ class TestDeterministicAutoRequestId:
             loop = asyncio.get_running_loop()
             task_a = loop.create_task(
                 ask(ctx, "A", 0 if first else 0.01),
-                context=contextvars.Context(),
+                context=contextvars.Context() if isolated else None,
             )
             task_b = loop.create_task(
                 ask(ctx, "B", 0.01 if first else 0),
-                context=contextvars.Context(),
+                context=contextvars.Context() if isolated else None,
             )
             return list(await asyncio.gather(task_a, task_b))
 
@@ -5161,12 +5350,12 @@ class TestDeterministicAutoRequestId:
         result = await wf.run(1)
         while result.get_final_state() == WorkflowRunState.IDLE_WITH_PENDING_REQUESTS:
             for request in result.get_request_info_events():
-                assert request.request_id in {"detached:A", "detached:B"}
+                assert request.request_id in {"question:A", "question:B"}
                 request_order.append(request.request_id)
                 responses[request.request_id] = f"answer-{request.data}"
             result = await wf.run(responses=dict(responses))
 
-        assert request_order == ["detached:A", "detached:B"]
+        assert request_order == ["question:A", "question:B"]
         assert result.get_final_state() == WorkflowRunState.IDLE
         assert result.get_outputs() == [["answer-A", "answer-B"]]
 
@@ -5289,6 +5478,81 @@ class TestDeterministicAutoRequestId:
         assert latest.checkpoint_id != legacy_checkpoint_id
         assert latest.graph_signature_hash == legacy_hash
         assert "_auto_request_info_ids_by_scope" not in latest.state
+
+    async def test_checkpoint_without_scoped_ids_keeps_legacy_signature(self):
+        storage = InMemoryCheckpointStorage()
+
+        @step
+        async def double(value: int) -> int:
+            return value * 2
+
+        async def run_workflow(value: int) -> int:
+            return await double(value)
+
+        wf = workflow()(run_workflow).build(checkpoint_storage=storage)
+        result = await wf.run(1)
+
+        assert result.get_outputs() == [2]
+        checkpoints = await storage.list_checkpoints(workflow_name=wf.name)
+        assert checkpoints
+        legacy_hash = wf._legacy_graph_signature_hash  # pyright: ignore[reportPrivateUsage]
+        assert all(checkpoint.graph_signature_hash == legacy_hash for checkpoint in checkpoints)
+
+    async def test_explicit_id_checkpoint_keeps_legacy_signature_until_scoped_id_is_allocated(self):
+        storage = InMemoryCheckpointStorage()
+
+        @step(replay_key=lambda: "explicit")
+        async def explicit_question(ctx: RunContext) -> str:
+            return await ctx.request_info("explicit question", response_type=str, request_id="explicit")
+
+        @step(replay_key=lambda: "automatic")
+        async def automatic_question(ctx: RunContext) -> str:
+            return await ctx.request_info("automatic question", response_type=str)
+
+        async def run_workflow(_: int) -> str:
+            return f"{await explicit_question()}/{await automatic_question()}"
+
+        initial_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
+        first_pause = await initial_workflow.run(1)
+        assert [event.request_id for event in first_pause.get_request_info_events()] == ["explicit"]
+        explicit_checkpoint = (await storage.list_checkpoints(workflow_name=initial_workflow.name))[-1]
+        legacy_hash = initial_workflow._legacy_graph_signature_hash  # pyright: ignore[reportPrivateUsage]
+        assert explicit_checkpoint.graph_signature_hash == legacy_hash
+
+        # A new worker restoring that legacy-signed checkpoint stays in scoped mode.
+        restored_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
+        second_pause = await restored_workflow.run(
+            checkpoint_id=explicit_checkpoint.checkpoint_id,
+            responses={"explicit": "A"},
+        )
+        automatic_request_id = second_pause.get_request_info_events()[0].request_id
+        scoped_checkpoint = (await storage.list_checkpoints(workflow_name=restored_workflow.name))[-1]
+        assert scoped_checkpoint.graph_signature_hash == restored_workflow.graph_signature_hash
+        assert any(scoped_checkpoint.state["_auto_request_info_ids_by_scope"].values())
+
+        resumed_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
+        resumed = await resumed_workflow.run(
+            checkpoint_id=scoped_checkpoint.checkpoint_id,
+            responses={automatic_request_id: "B"},
+        )
+        assert resumed.get_outputs() == ["A/B"]
+
+    async def test_legacy_signature_checkpoint_with_scoped_ids_is_rejected(self):
+        storage = InMemoryCheckpointStorage()
+
+        async def run_workflow(_: int, ctx: RunContext) -> str:
+            return await ctx.request_info("question", response_type=str)
+
+        wf = workflow()(run_workflow).build(checkpoint_storage=storage)
+        paused = await wf.run(1)
+        request_id = paused.get_request_info_events()[0].request_id
+        checkpoint = (await storage.list_checkpoints(workflow_name=wf.name))[-1]
+        checkpoint.graph_signature_hash = wf._legacy_graph_signature_hash  # pyright: ignore[reportPrivateUsage]
+        checkpoint_id = await storage.save(checkpoint)
+
+        restored_workflow = workflow()(run_workflow).build(checkpoint_storage=storage)
+        with pytest.raises(ValueError, match="require the scoped checkpoint signature"):
+            await restored_workflow.run(checkpoint_id=checkpoint_id, responses={request_id: "answer"})
 
 
 class TestPendingRequestsPruned:
