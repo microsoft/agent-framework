@@ -421,13 +421,11 @@ class ShellSession:
         # doesn't spuriously trigger a trap installed earlier in the session.
         # ``eval`` runs in the current shell, so cd, variables and functions
         # persist across commands.
-        # bash and zsh allow a shell function to redefine ``eval`` itself, so a
-        # command run earlier in the session could silently reroute every
-        # later command through it. Where the ``builtin`` keyword exists
-        # (bash, zsh) it is used to call the real ``eval`` builtin, bypassing
-        # any same-named function. dash and ash don't have ``builtin`` and
-        # can't define a function named after a special builtin, so the
-        # existing probe-selected dispatch is unaffected.
+        # Where the ``builtin`` keyword exists (bash, zsh), both the
+        # existence check and the dispatch call go through ``command``,
+        # which resolves its first argument only among builtins and
+        # executables, never functions. dash and ash don't have ``builtin``,
+        # so the existing probe-selected dispatch is unaffected.
         # Tracing (``set -x``) is switched off around the dispatch so the
         # ``eval`` line does not trace the command text. A prefix inside
         # ``eval`` turns it back on before the command runs, so the command's
@@ -439,8 +437,8 @@ class ShellSession:
         quoted = shlex.quote(f"__af_xr=1; case $__af_e in *x*) set -x;; esac; {command}")
         return (
             "__af_e=$-; set +ex; __af_xr=;"
-            " if command -v builtin >/dev/null 2>&1;"
-            f" then builtin eval {quoted};"
+            " if command builtin true >/dev/null 2>&1;"
+            f" then command builtin eval {quoted};"
             " elif (trap '' ERR 2>/dev/null; eval '}'; exit 0) >/dev/null 2>&1;"
             f" then eval {quoted};"
             f" else command eval {quoted};"
