@@ -27,6 +27,10 @@ namespace Microsoft.Agents.AI;
 /// </remarks>
 internal sealed class AIContextProviderChatClient : DelegatingChatClient
 {
+    // Exposes per-call ChatOptions metadata (such as upstream middleware ToolMode overrides) to
+    // internal providers like CompactionProvider without changing the public AIContext contract.
+    internal static readonly AsyncLocal<CallContext?> CurrentCallContext = new();
+
     private readonly IReadOnlyList<AIContextProvider> _providers;
 
     /// <summary>
@@ -156,10 +160,19 @@ internal sealed class AIContextProviderChatClient : DelegatingChatClient
             Tools = options?.Tools
         };
 
-        foreach (var provider in this._providers)
+        CallContext? previousCallContext = CurrentCallContext.Value;
+        CurrentCallContext.Value = new CallContext(options?.ToolMode);
+        try
         {
-            var invokingContext = new AIContextProvider.InvokingContext(runContext.Agent, runContext.Session, aiContext);
-            aiContext = await provider.InvokingAsync(invokingContext, cancellationToken).ConfigureAwait(false);
+            foreach (var provider in this._providers)
+            {
+                var invokingContext = new AIContextProvider.InvokingContext(runContext.Agent, runContext.Session, aiContext);
+                aiContext = await provider.InvokingAsync(invokingContext, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            CurrentCallContext.Value = previousCallContext;
         }
 
         // Materialize the accumulated context back into messages and options.
@@ -215,5 +228,15 @@ internal sealed class AIContextProviderChatClient : DelegatingChatClient
         {
             await provider.InvokedAsync(invokedContext, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    internal sealed class CallContext
+    {
+        public CallContext(ChatToolMode? toolMode)
+        {
+            this.ToolMode = toolMode;
+        }
+
+        public ChatToolMode? ToolMode { get; }
     }
 }

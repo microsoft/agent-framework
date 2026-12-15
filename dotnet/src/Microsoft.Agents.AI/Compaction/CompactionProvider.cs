@@ -174,9 +174,14 @@ public sealed class CompactionProvider : AIContextProvider
         // endpoint or model than context.Agent.GetService<IChatClient>() reports.
         if ((AIAgent.CurrentRunContext?.RunOptions as ChatClientAgentRunOptions)?.ChatClientFactory is null)
         {
+            // Prefer the active AIContextProviderChatClient per-call ToolMode when registered via
+            // UseAIContextProviders (so upstream chat-client middleware overrides like ChatToolMode.None
+            // are preserved); otherwise fall back to run-level or agent-level ChatOptions.ToolMode.
             ChatToolMode? effectiveToolMode =
-                (AIAgent.CurrentRunContext?.RunOptions as ChatClientAgentRunOptions)?.ChatOptions?.ToolMode ??
-                context.Agent.GetService<ChatOptions>()?.ToolMode;
+                AIContextProviderChatClient.CurrentCallContext.Value is { } callContext
+                    ? callContext.ToolMode
+                    : (AIAgent.CurrentRunContext?.RunOptions as ChatClientAgentRunOptions)?.ChatOptions?.ToolMode ??
+                      context.Agent.GetService<ChatOptions>()?.ToolMode;
 
             messageIndex.RequestOptions = new ChatOptions
             {

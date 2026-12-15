@@ -1756,12 +1756,14 @@ public class SummarizationCompactionStrategyTests
         Assert.Equal(strategy.SummarizationPrompt, summarizerMessages[0].Text);
     }
 
-    [Fact]
-    public async Task CompactAsyncWithPromptCachePrefixReusesPrefixWhenClientMetadataMatchesAsync()
+    [Theory]
+    [InlineData("https://primary.example/v1", "https://PRIMARY.example/v1/", UriKind.Absolute)]
+    [InlineData("/v1", "/V1/", UriKind.Relative)]
+    public async Task CompactAsyncWithPromptCachePrefixReusesPrefixWhenClientMetadataMatchesAsync(string agentUri, string summarizerUri, UriKind uriKind)
     {
         // Arrange — distinct IChatClient instances targeting the same provider, normalized endpoint URI, and model
-        ChatClientMetadata agentMetadata = new("openai", new Uri("https://primary.example/v1"), "gpt-5.4");
-        ChatClientMetadata summarizerMetadata = new("OpenAI", new Uri("https://PRIMARY.example/v1/"), "GPT-5.4");
+        ChatClientMetadata agentMetadata = new("openai", new Uri(agentUri, uriKind), "gpt-5.4");
+        ChatClientMetadata summarizerMetadata = new("OpenAI", new Uri(summarizerUri, uriKind), "GPT-5.4");
 
         int agentCalls = 0;
         Mock<IChatClient> agentClient = new();
@@ -2115,6 +2117,67 @@ public class SummarizationCompactionStrategyTests
         Assert.Equal(7, capturedOptions.Count);
         Assert.NotNull(capturedOptions[5]);
         Assert.Null(capturedOptions[5]!.ToolMode);
+    }
+
+    [Fact]
+    public async Task CompactAsyncViaUseAIContextProvidersPreservesPerCallToolModeAsync()
+    {
+        // Arrange — CompactionProvider registered via UseAIContextProviders while upstream chat middleware sets ToolMode = None
+        List<ChatOptions?> summarizerOptions = [];
+        Mock<IChatClient> summarizerClient = new();
+        summarizerClient.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IEnumerable<ChatMessage> _, ChatOptions? options, CancellationToken _) =>
+            {
+                summarizerOptions.Add(options?.Clone());
+                return new ChatResponse([new ChatMessage(ChatRole.Assistant, "Middleware-scoped summary.")]);
+            });
+
+        int mainCalls = 0;
+        Mock<IChatClient> leafAgentClient = new();
+        leafAgentClient.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new ChatResponse([new ChatMessage(ChatRole.Assistant, $"A{++mainCalls}")]));
+
+        SummarizationCompactionStrategy strategy = new(
+            summarizerClient.Object,
+            CompactionTriggers.GroupsExceed(4),
+            minimumPreservedGroups: 1,
+            target: _ => false)
+        {
+            PreservePromptCachePrefix = true,
+        };
+
+        // Upstream middleware sets per-call ToolMode = None before AIContextProviderChatClient runs, while agent defaults leave ToolMode unset.
+        IChatClient decoratedClient = leafAgentClient.Object
+            .AsBuilder()
+            .ConfigureOptions(options => options.ToolMode = ChatToolMode.None)
+            .UseAIContextProviders(new CompactionProvider(strategy))
+            .Build();
+
+        ChatClientAgent agent = new(decoratedClient, new ChatClientAgentOptions
+        {
+            ChatOptions = new()
+            {
+                Instructions = "Agent instructions",
+                Tools = [new HostedWebSearchTool()],
+            },
+        });
+        AgentSession session = await agent.CreateSessionAsync();
+
+        // Act — turn 3 triggers compaction inside AIContextProviderChatClient
+        await agent.RunAsync("Q1", session);
+        await agent.RunAsync("Q2", session);
+        await agent.RunAsync("Q3", session);
+
+        // Assert — per-call ToolMode.None from upstream middleware is preserved on the summary request
+        Assert.Single(summarizerOptions);
+        Assert.NotNull(summarizerOptions[0]);
+        Assert.IsType<NoneChatToolMode>(summarizerOptions[0]!.ToolMode);
     }
 
     private static async Task RunAgentAsync(AIAgent agent, IEnumerable<ChatMessage> messages, AgentSession session, bool streaming)

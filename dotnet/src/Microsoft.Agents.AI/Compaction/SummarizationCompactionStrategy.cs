@@ -462,21 +462,14 @@ public sealed class SummarizationCompactionStrategy : CompactionStrategy
 
     private static bool HasUnsafeAdditionalTools(IChatClient chatClient)
     {
-        List<FunctionInvokingChatClient>? visited = null;
-        IChatClient? current = chatClient;
+        HashSet<FunctionInvokingChatClient>? visited = null;
 
         // DelegatingChatClient.GetService<FunctionInvokingChatClient>() returns only the outermost layer,
         // and an outer layer strips declaration-only ChatOptions.Tools on its final iteration (which would
         // unshadow an inner layer's AdditionalTools). Walk every FunctionInvokingChatClient layer and reject
         // any invocable or approval-required AdditionalTools entry, failing closed if cyclic or uninspectable.
-        while (current is not null)
+        for (IChatClient? current = chatClient; current?.GetService<FunctionInvokingChatClient>() is { } ficc;)
         {
-            FunctionInvokingChatClient? ficc = current.GetService<FunctionInvokingChatClient>();
-            if (ficc is null)
-            {
-                return false;
-            }
-
             if (ficc.AdditionalTools is { Count: > 0 } additionalTools)
             {
                 for (int i = 0; i < additionalTools.Count; i++)
@@ -489,21 +482,21 @@ public sealed class SummarizationCompactionStrategy : CompactionStrategy
                 }
             }
 
-            visited ??= [];
-            for (int i = 0; i < visited.Count; i++)
-            {
-                if (ReferenceEquals(visited[i], ficc))
-                {
-                    return true;
-                }
-            }
-
-            visited.Add(ficc);
-
-            if (!TryGetInnerClient(ficc, out current))
+            if (!(visited ??= []).Add(ficc))
             {
                 return true;
             }
+
+#if NET8_0_OR_GREATER
+            current = GetDelegatingInnerClient(ficc);
+#else
+            if (GetDelegatingInnerClient(ficc) is not { } next)
+            {
+                return true;
+            }
+
+            current = next;
+#endif
         }
 
         return false;
@@ -512,27 +505,12 @@ public sealed class SummarizationCompactionStrategy : CompactionStrategy
 #if NET8_0_OR_GREATER
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "get_InnerClient")]
     private static extern IChatClient GetDelegatingInnerClient(DelegatingChatClient client);
-
-    private static bool TryGetInnerClient(DelegatingChatClient client, out IChatClient? innerClient)
-    {
-        innerClient = GetDelegatingInnerClient(client);
-        return true;
-    }
 #else
     private static readonly PropertyInfo? s_delegatingInnerClientProperty =
         typeof(DelegatingChatClient).GetProperty("InnerClient", BindingFlags.Instance | BindingFlags.NonPublic);
 
-    private static bool TryGetInnerClient(DelegatingChatClient client, out IChatClient? innerClient)
-    {
-        if (s_delegatingInnerClientProperty is null)
-        {
-            innerClient = null;
-            return false;
-        }
-
-        innerClient = s_delegatingInnerClientProperty.GetValue(client) as IChatClient;
-        return true;
-    }
+    private static IChatClient? GetDelegatingInnerClient(DelegatingChatClient client) =>
+        s_delegatingInnerClientProperty?.GetValue(client) as IChatClient;
 #endif
 
     private static (List<FunctionCallContent> UnansweredCalls, bool HasDisallowedContent) InspectPrefixResponse(ChatResponse response)
