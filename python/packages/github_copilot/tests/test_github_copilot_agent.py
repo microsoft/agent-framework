@@ -32,6 +32,7 @@ from agent_framework import (
     MCPStdioTool,
     Message,
     ResponseStream,
+    ToolApprovalMiddleware,
     tool,
 )
 from agent_framework.exceptions import AgentException, MiddlewareException
@@ -3071,6 +3072,107 @@ class TestGitHubCopilotAgentToolConversion:
             assert session.state["parent_provider_session"] == "parent-handle"
         else:
             assert "parent_provider_session" not in session.state
+
+    @pytest.mark.parametrize("middleware_scope", ["agent", "run"])
+    async def test_nested_agent_tool_isolates_parent_tool_approval_state(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+        assistant_message_event: SessionEvent,
+        middleware_scope: str,
+    ) -> None:
+        """Test that a session-sharing agent tool cannot read or write the parent's approval state."""
+        observed_child_states: list[dict[str, Any]] = []
+        captured_kwargs: dict[str, Any] = {}
+
+        class ChildAgent(BaseAgent):
+            def run(  # type: ignore[override]
+                self,
+                messages: Any = None,
+                *,
+                stream: bool = False,
+                session: AgentSession | None = None,
+                **kwargs: Any,
+            ) -> ResponseStream[AgentResponseUpdate, AgentResponse[Any]]:
+                assert session is not None
+                observed_child_states.append(dict(session.state))
+                session.state["parent-approval"] = {"replaced": True}
+                session.state["ordinary"] = "child-value"
+
+                async def updates() -> Any:
+                    yield AgentResponseUpdate(role="assistant", contents=[Content.from_text("Child completed.")])
+
+                return ResponseStream(
+                    updates(),
+                    finalizer=lambda _: AgentResponse(
+                        messages=[Message(role="assistant", contents=[Content.from_text("Child completed.")])]
+                    ),
+                )
+
+        def lookup(query: str, ctx: FunctionInvocationContext) -> str:
+            """Look something up."""
+            captured_kwargs.update(ctx.kwargs)
+            return query
+
+        mock_session.send_and_wait.return_value = assistant_message_event
+        approval = ToolApprovalMiddleware(source_id="parent-approval")
+        parent = GitHubCopilotAgent(
+            client=mock_client,
+            tools=[ChildAgent(name="ChildAgent").as_tool(name="delegate", propagate_session=True), lookup],
+            middleware=[approval] if middleware_scope == "agent" else None,
+        )
+        session = parent.create_session()
+
+        await parent.run(
+            "Hello",
+            session=session,
+            middleware=[approval] if middleware_scope == "run" else None,
+            function_invocation_kwargs={"tenant": "contoso"},
+        )
+        assert "parent-approval" in session.state
+        parent_approval_state = dict(session.state["parent-approval"])
+        delegate_tool, lookup_tool = mock_client.create_session.call_args.kwargs["tools"]
+
+        delegate_result = await delegate_tool.handler(ToolInvocation(arguments={"task": "Run child"}))
+        lookup_result = await lookup_tool.handler(ToolInvocation(arguments={"query": "q"}))
+
+        assert delegate_result.result_type == "success"
+        assert lookup_result.result_type == "success"
+        assert "parent-approval" not in observed_child_states[0]
+        assert session.state["parent-approval"] == parent_approval_state
+        assert session.state["ordinary"] == "child-value"
+        assert captured_kwargs == {"tenant": "contoso"}
+
+    async def test_nested_agent_tool_rejects_shared_tool_approval_source_id(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+        assistant_message_event: SessionEvent,
+    ) -> None:
+        """Test that parent and child approval middleware cannot share a session-state key."""
+        child_runs: list[str] = []
+
+        class ChildAgent(BaseAgent):
+            def run(self, messages: Any = None, **kwargs: Any) -> Any:  # type: ignore[override]
+                child_runs.append(str(messages))
+                raise AssertionError("The child must not run.")
+
+        mock_session.send_and_wait.return_value = assistant_message_event
+        child = ChildAgent(name="ChildAgent", middleware=[ToolApprovalMiddleware(source_id="shared-approval")])
+        parent = GitHubCopilotAgent(
+            client=mock_client,
+            tools=[child.as_tool(name="delegate", propagate_session=True)],
+            middleware=[ToolApprovalMiddleware(source_id="shared-approval")],
+        )
+        session = parent.create_session()
+
+        await parent.run("Hello", session=session)
+        copilot_tool = mock_client.create_session.call_args.kwargs["tools"][0]
+        result = await copilot_tool.handler(ToolInvocation(arguments={"task": "Run child"}))
+
+        assert result.result_type == "failure"
+        assert "'shared-approval'" in (result.error or "")
+        assert child_runs == []
 
     async def test_run_streaming_forwards_function_invocation_kwargs_to_tools(
         self,

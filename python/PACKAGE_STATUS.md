@@ -10,8 +10,9 @@ Status is grouped into these buckets:
 - `released` - stable packages without a prerelease suffix, these are stable packages that should not have breaking changes between versions
 - `deprecated` - removed or deprecated packages that should not be used for new work
 
-Lifecycle state and membership in the root `agent-framework` meta-package are independent. The `Meta package`
-column records whether `pip install agent-framework` installs the workspace package:
+Lifecycle state and membership in the root `agent-framework` meta-package are independent. The
+`Included by pip install agent-framework` column records whether that command installs the workspace package,
+not whether the package is itself a meta-package:
 
 - `yes` - included directly or through `agent-framework-core[all]`; environment markers may still limit supported
   Python versions or platforms
@@ -20,7 +21,7 @@ column records whether `pip install agent-framework` installs the workspace pack
 
 ## Current packages
 
-| Package | Path | State | Meta package |
+| Package | Path | State | Included by `pip install agent-framework` |
 | --- | --- | --- | --- |
 | `agent-framework` | `python/` | `released` | `n/a` |
 | `agent-framework-a2a` | `python/packages/a2a` | `beta` | `yes` |
@@ -41,7 +42,10 @@ column records whether `pip install agent-framework` installs the workspace pack
 | `agent-framework-devui` | `python/packages/devui` | `beta` | `yes` |
 | `agent-framework-duckdb` | `python/packages/duckdb` | `alpha` | `no` |
 | `agent-framework-foundry` | `python/packages/foundry` | `released` | `yes` |
-| `agent-framework-foundry-hosting` | `python/packages/foundry_hosting` | `beta` | `yes` |
+| `agent-framework-foundry-hosting` | `python/packages/foundry_hosting` | `rc` | `yes` |
+| `agent-framework-foundry-hosting-a2a` | `python/packages/foundry_hosting_a2a` | `alpha` | `no` |
+| `agent-framework-foundry-hosting-invocations` | `python/packages/foundry_hosting_invocations` | `rc` | `yes` |
+| `agent-framework-foundry-hosting-responses` | `python/packages/foundry_hosting_responses` | `rc` | `yes` |
 | `agent-framework-foundry-local` | `python/packages/foundry_local` | `beta` | `yes` |
 | `agent-framework-gemini` | `python/packages/gemini` | `beta` | `yes` |
 | `agent-framework-github-copilot` | `python/packages/github_copilot` | `released` | `yes` |
@@ -157,7 +161,7 @@ listed below.
 - `agent-framework-core`: `SessionStore` and `FileSessionStore` from
   `agent_framework/_sessions.py`
 - `agent-framework-foundry-hosting`: `FoundryAgentSessionStore` from
-  `agent_framework_foundry_hosting/_state_store.py`
+  `agent_framework_foundry_hosting/_shared.py`
 
 #### `TO_PROMPT_AGENT`
 
@@ -166,4 +170,6 @@ listed below.
 
 ### Release-candidate features
 
-There are currently no feature-level `rc` APIs.
+#### `FOUNDRY_TOOLBOX`
+
+- `agent-framework-foundry`: `FoundryToolbox` from `agent_framework_foundry/_toolbox.py`
