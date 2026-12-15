@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
+import threading
 from collections import deque
-from collections.abc import MutableMapping
+from collections.abc import AsyncGenerator, Callable, MutableMapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from io import BytesIO
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -1355,58 +1359,89 @@ def test_prepare_options_prompt_cleanup_uses_overridden_model_id() -> None:
     assert "toolConfig" not in request
 
 
+def _embedding_client_owning(runtime: MagicMock) -> BedrockEmbeddingClient:
+    """A client that owns the given runtime stub, so close() acts on the stub."""
+    with patch("agent_framework_bedrock._embedding_client.Boto3Session") as session_cls:
+        session_cls.return_value.client.return_value = runtime
+        return BedrockEmbeddingClient(
+            model="amazon.titan-embed-text-v2:0",
+            region="us-east-1",
+            access_key="access",
+            secret_key="secret",
+        )
+
+
+@asynccontextmanager
+async def _busy_default_executor() -> AsyncGenerator[threading.Event]:
+    """Leave the loop's default executor with one worker and keep it busy.
+
+    Work submitted to ``asyncio.to_thread`` is queued instead of run until the
+    yielded event is set; the block itself waits for the worker to wind down.
+    """
+    loop = asyncio.get_running_loop()
+    executor = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(executor)
+    started = asyncio.Event()
+    release = threading.Event()
+
+    def occupy_worker() -> None:
+        loop.call_soon_threadsafe(started.set)
+        release.wait()
+
+    blocker = loop.run_in_executor(None, occupy_worker)
+    await started.wait()
+    try:
+        yield release
+    finally:
+        release.set()
+        await blocker
+        executor.shutdown(wait=True)
+
+
+def _signal_to_thread(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """Report when the teardown reaches ``asyncio.to_thread``, which queues it before suspending."""
+    reached = asyncio.Event()
+    real_to_thread = asyncio.to_thread
+
+    async def tracking_to_thread(func: Callable[..., object], /, *args: object, **kwargs: object) -> object:
+        reached.set()
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", tracking_to_thread)
+    return reached
+
+
 @pytest.mark.parametrize("injected", [False, True])
 async def test_bedrock_embedding_client_context_ownership(injected: bool) -> None:
     """Context exit and close() release only the connector-owned runtime client."""
     runtime = MagicMock()
-    kwargs: dict[str, Any] = (
-        {"client": cast(BaseClient, runtime)}
+    client = (
+        BedrockEmbeddingClient(model="amazon.titan-embed-text-v2:0", client=cast(BaseClient, runtime))
         if injected
-        else {
-            "region": "us-east-1",
-            "access_key": "access",
-            "secret_key": "secret",
-        }
+        else _embedding_client_owning(runtime)
     )
-
-    if injected:
-        client = BedrockEmbeddingClient(model="amazon.titan-embed-text-v2:0", **kwargs)
-    else:
-        with patch("agent_framework_bedrock._embedding_client.Boto3Session") as session_cls:
-            session_cls.return_value.client.return_value = runtime
-            client = BedrockEmbeddingClient(model="amazon.titan-embed-text-v2:0", **kwargs)
 
     async with client as entered:
         assert entered is client
     await client.close()
     assert runtime.close.call_count == (0 if injected else 1)
     assert "_owns_client" not in client.to_dict()
-    assert "_client_closed" not in client.to_dict()
+    assert "_close_requested" not in client.to_dict()
+    assert "_close_task" not in client.to_dict()
 
 
 @pytest.mark.parametrize("injected", [False, True])
 async def test_bedrock_embedding_client_rejects_reuse_only_after_owned_close(injected: bool) -> None:
-    """An owned runtime client is unusable once closed; an injected one stays with its caller."""
+    """An owned runtime client is unusable once close() was requested; an injected one stays with its caller."""
     runtime = MagicMock()
     runtime.invoke_model.return_value = {
         "body": BytesIO(json.dumps({"embedding": [0.1, 0.2], "inputTextTokenCount": 1}).encode())
     }
-    kwargs: dict[str, Any] = (
-        {"client": cast(BaseClient, runtime)}
+    client = (
+        BedrockEmbeddingClient(model="amazon.titan-embed-text-v2:0", client=cast(BaseClient, runtime))
         if injected
-        else {
-            "region": "us-east-1",
-            "access_key": "access",
-            "secret_key": "secret",
-        }
+        else _embedding_client_owning(runtime)
     )
-
-    if injected:
-        client = BedrockEmbeddingClient(model="amazon.titan-embed-text-v2:0", **kwargs)
-    else:
-        with patch("agent_framework_bedrock._embedding_client.Boto3Session") as session_cls:
-            session_cls.return_value.client.return_value = runtime
-            client = BedrockEmbeddingClient(model="amazon.titan-embed-text-v2:0", **kwargs)
 
     await client.close()
     await client.close()
@@ -1418,3 +1453,69 @@ async def test_bedrock_embedding_client_rejects_reuse_only_after_owned_close(inj
         with pytest.raises(RuntimeError, match="is closed"):
             await client.get_embeddings(["after close"])
         runtime.invoke_model.assert_not_called()
+
+
+async def test_bedrock_embedding_client_close_survives_a_cancelled_waiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancelling the first caller must not drop a teardown still queued behind busy executor work."""
+    runtime = MagicMock()
+    client = _embedding_client_owning(runtime)
+    reached_to_thread = _signal_to_thread(monkeypatch)
+
+    async with _busy_default_executor() as release_worker:
+        cancelled_waiter = asyncio.create_task(client.close())
+        await reached_to_thread.wait()
+        cancelled_waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled_waiter
+        assert runtime.close.call_count == 0
+
+        # A later close() waits for that same teardown instead of returning as if it had run.
+        later_waiter = asyncio.create_task(client.close())
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not later_waiter.done()
+        with pytest.raises(RuntimeError, match="is closed"):
+            await client.get_embeddings(["after close"])
+
+        release_worker.set()
+        await later_waiter
+    await client.close()
+    assert runtime.close.call_count == 1
+
+
+async def test_bedrock_embedding_client_close_reports_a_failed_teardown_to_every_caller() -> None:
+    """A teardown that raised is raised again by the next close() rather than counted as done."""
+    runtime = MagicMock()
+    runtime.close.side_effect = RuntimeError("connection pools were not cleared")
+    client = _embedding_client_owning(runtime)
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="connection pools were not cleared"):
+            await client.close()
+    assert runtime.close.call_count == 1
+
+
+async def test_bedrock_embedding_client_close_reruns_a_teardown_cancelled_before_the_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A teardown task cancelled while still queued never reached the SDK, so the next close() carries it out."""
+    runtime = MagicMock()
+    client = _embedding_client_owning(runtime)
+    reached_to_thread = _signal_to_thread(monkeypatch)
+
+    async with _busy_default_executor() as release_worker:
+        first_waiter = asyncio.create_task(client.close())
+        await reached_to_thread.wait()
+        teardown = client._close_task
+        assert teardown is not None
+        teardown.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.shield(teardown)
+        with pytest.raises(asyncio.CancelledError):
+            await first_waiter
+        with pytest.raises(RuntimeError, match="is closed"):
+            await client.get_embeddings(["after close"])
+
+        release_worker.set()
+        await client.close()
+    assert runtime.close.call_count == 1

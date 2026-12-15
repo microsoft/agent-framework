@@ -131,7 +131,13 @@ class RawBedrockEmbeddingClient(
         resolved_region = settings.get("region") or DEFAULT_REGION
 
         self._owns_client = client is None
-        self._client_closed = False
+        # Set as soon as close() is requested: the owned runtime client rejects
+        # further requests from then on, even while its teardown is still queued.
+        self._close_requested = False
+        # The teardown itself. It is tracked apart from the request gate so that
+        # a cancelled caller cannot drop a close that has not run yet, and every
+        # later close() waits for that same attempt and sees its outcome.
+        self._close_task: asyncio.Task[None] | None = None
         if client:
             self._bedrock_client = client
             client_region = getattr(getattr(client, "meta", None), "region_name", None)
@@ -165,12 +171,22 @@ class RawBedrockEmbeddingClient(
 
         Closing a botocore client only clears its connection pools; a later call
         would open new ones that a repeated ``close()`` then skips. The owned
-        client is therefore marked closed before its pools are cleared, and it
-        rejects further requests.
+        client therefore rejects further requests as soon as ``close()`` is
+        requested. Whether that request has been carried out is tracked
+        separately: the teardown runs in its own task, so cancelling a caller
+        leaves a close that is still queued in place, and every later
+        ``close()`` waits for that same attempt and raises if it failed rather
+        than reporting success. Only a teardown that was itself cancelled
+        before reaching the SDK is started again.
         """
-        if self._owns_client and not self._client_closed:
-            self._client_closed = True
-            await asyncio.to_thread(self._bedrock_client.close)
+        if not self._owns_client:
+            return
+        self._close_requested = True
+        if self._close_task is None or self._close_task.cancelled():
+            self._close_task = asyncio.get_running_loop().create_task(
+                asyncio.to_thread(self._bedrock_client.close),
+            )
+        await asyncio.shield(self._close_task)
 
     def service_url(self) -> str:
         """Get the URL of the service."""
@@ -198,7 +214,7 @@ class RawBedrockEmbeddingClient(
             ValueError: If model is not provided or values is empty.
             RuntimeError: If the runtime client owned by this instance has been closed.
         """
-        if self._client_closed:
+        if self._close_requested:
             raise RuntimeError(
                 "The Bedrock runtime client owned by this embedding client is closed. "
                 "Create a new client to send more requests."
