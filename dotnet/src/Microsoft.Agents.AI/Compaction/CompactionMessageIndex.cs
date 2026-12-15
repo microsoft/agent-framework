@@ -39,6 +39,18 @@ public sealed class CompactionMessageIndex
     public Tokenizer? Tokenizer { get; }
 
     /// <summary>
+    /// Gets or sets the instructions and tools of the request being compacted, or <see langword="null"/> when no request
+    /// context is available (for example, when compacting through a chat reducer or <see cref="CompactionProvider.CompactAsync"/>).
+    /// </summary>
+    internal ChatOptions? RequestOptions { get; set; }
+
+    /// <summary>
+    /// Gets or sets the <see cref="ChatClientMetadata"/> of the agent's <see cref="IChatClient"/>, when available,
+    /// so strategies can verify endpoint and model compatibility before forwarding request context.
+    /// </summary>
+    internal ChatClientMetadata? RequestClientMetadata { get; set; }
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="CompactionMessageIndex"/> class with the specified groups.
     /// </summary>
     /// <param name="groups">The message groups.</param>

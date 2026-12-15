@@ -3,6 +3,8 @@
 [MAAI001]Microsoft.Agents.AI.ChatClientAgentOptions.PersistPartialMessagesOnCancellation.set -> void
 [MAAI001]Microsoft.Agents.AI.ChatClientAgentRunOptions.PersistPartialMessagesOnCancellation.get -> bool?
 [MAAI001]Microsoft.Agents.AI.ChatClientAgentRunOptions.PersistPartialMessagesOnCancellation.set -> void
+[MAAI001]Microsoft.Agents.AI.Compaction.SummarizationCompactionStrategy.PreservePromptCachePrefix.get -> bool
+[MAAI001]Microsoft.Agents.AI.Compaction.SummarizationCompactionStrategy.PreservePromptCachePrefix.set -> void
 [MAAI001]Microsoft.Agents.AI.InMemoryAgentSessionStore
 [MAAI001]Microsoft.Agents.AI.InMemoryAgentSessionStore.InMemoryAgentSessionStore() -> void
 [MAAI001]const Microsoft.Agents.AI.ChatClientAgent.PartialResponseMessageMarkerKey = "agent_framework.partial_response_message" -> string!
