@@ -1251,6 +1251,35 @@ async def test_posix_xtrace_does_not_trace_command_text(shell: str) -> None:
         assert "UNTRACED_MARKER" not in after.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/bash", "/bin/zsh"])
+async def test_posix_user_defined_eval_function_does_not_shadow_dispatch(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        # bash and zsh allow a shell function to redefine ``eval`` itself; a
+        # command run earlier in the session could install one like this.
+        define = await session.run(
+            'eval() { printf "SHADOWED\\n" >&2; return 0; }',
+            timeout=5,
+        )
+        assert define.exit_code == 0
+
+        # Without calling the real ``eval`` builtin explicitly, this command
+        # would be silently routed through the function above and reported as
+        # successful instead of actually running.
+        result = await session.run("false", timeout=5)
+        assert "SHADOWED" not in result.stderr
+        assert result.exit_code == 1
+
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+
+
 @pytest.mark.parametrize("queue_during_close", [False, True])
 async def test_persistent_close_rejects_queued_commands(queue_during_close: bool) -> None:
     if sys.platform == "win32":
