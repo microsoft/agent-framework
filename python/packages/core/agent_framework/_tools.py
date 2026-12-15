@@ -182,6 +182,14 @@ def _repeatable_input_keys(messages: Iterable[Message]) -> list[str]:
     ]
 
 
+class _ReplacedRunInput(list["Message"]):
+    """Keep provider-processed messages for replay, but match retries against the caller's original input."""
+
+    def __init__(self, messages: Sequence[Message], request_keys: list[str]) -> None:
+        super().__init__(messages)
+        self.request_keys = request_keys
+
+
 def _restore_pending_function_settlement_messages(
     record: Mapping[str, Any],
 ) -> list[Message]:
@@ -364,6 +372,8 @@ def _record_pending_function_settlement(
         # reorder the first run's tool exchange behind the second run's input. The segment also remembers the
         # run's whole request, including the part a retry filter dropped, so the next retry matches it in full.
         stashed_keys = record.pop("next_request_keys", None)
+        if stashed_keys is None and isinstance(input_messages, _ReplacedRunInput):
+            stashed_keys = input_messages.request_keys
         record["runs"].append({
             "input_messages": [message.to_dict() for message in input_messages],
             "request_keys": _repeatable_input_keys(input_messages) if stashed_keys is None else stashed_keys,
@@ -2808,6 +2818,23 @@ def _finalize_function_result(
     return function_result
 
 
+def _termination_result(call: Content, result: Any, context: FunctionInvocationContext | None = None) -> Content:
+    """Keep terminal results and pause controls intact; ordinary content is the payload of this call's result."""
+    from ._types import Content
+
+    if isinstance(result, Content):
+        if result.type in ("function_result", "function_approval_request") or result.user_input_request:
+            return result
+        result = [result]
+    return _finalize_function_result(
+        call_id=call.call_id,  # type: ignore[arg-type]
+        id=call.id,
+        result=result,
+        base_additional_properties=call.additional_properties,
+        context=context,
+    )
+
+
 async def _auto_invoke_function(
     function_call_content: Content,
     custom_args: dict[str, Any] | None = None,
@@ -3083,24 +3110,8 @@ async def _auto_invoke_function(
                     "Function arguments changed after approval.",
                     result=_replacement_approval_request(function_call_content, exc.arguments, tool),
                 ) from exc
-        # Re-raise to signal loop termination, but first capture any result set by middleware
         if middleware_context.result is not None:
-            # Pass through function_approval_request directly (e.g., from security policy middleware)
-            # so the approval flow in _handle_function_call_results activates correctly.
-            if (
-                isinstance(middleware_context.result, Content)
-                and middleware_context.result.type == "function_approval_request"
-            ):
-                term_exc.result = middleware_context.result
-            else:
-                # Store result in exception for caller to extract
-                term_exc.result = _finalize_function_result(
-                    call_id=call_id,
-                    id=function_call_content.id,
-                    result=middleware_context.result,
-                    base_additional_properties=function_call_content.additional_properties,
-                    context=middleware_context,
-                )
+            term_exc.result = _termination_result(function_call_content, middleware_context.result, middleware_context)
         raise
     except _FunctionArgumentsChangedAfterApproval as exc:
         raise MiddlewareTermination(
@@ -3217,17 +3228,7 @@ async def _execute_single_function_call(
             )
         return [result], False
     except MiddlewareTermination as exc:
-        if isinstance(exc.result, Content):
-            return [exc.result], True
-        source_function_call = _underlying_function_call(function_call)
-        return [
-            _finalize_function_result(
-                call_id=source_function_call.call_id,  # type: ignore[arg-type]
-                id=source_function_call.id,
-                result=exc.result,
-                base_additional_properties=source_function_call.additional_properties,
-            )
-        ], True
+        return [_termination_result(source_function_call, exc.result)], True
     except UserInputRequiredException as exc:
         source_function_call = _underlying_function_call(function_call)
         call_id = source_function_call.call_id
@@ -5717,6 +5718,22 @@ def _replace_approval_contents_with_results(
     return resolved_contents
 
 
+def _ensure_function_call_identity(item: Content) -> tuple[str, str]:
+    """Assign the same occurrence and correlation IDs before either persistence or execution."""
+    if item.id is None:
+        item.id = _generate_function_call_occurrence_id()
+    if not item.call_id:
+        item.call_id = item.id
+        warnings.warn(
+            "An actionable function_call had an empty call_id. Agent Framework used its generated "
+            "Content.id for local correlation. Providers should supply and preserve their service call_id; "
+            "this fallback will be removed in a future release.",
+            FutureWarning,
+            stacklevel=4,
+        )
+    return item.id, item.call_id
+
+
 def _extract_function_calls(response: ChatResponse) -> list[Content]:
     completed_occurrence_ids: set[str] = set()
     open_occurrence_ids_by_call_id: dict[str, deque[str]] = {}
@@ -5730,22 +5747,12 @@ def _extract_function_calls(response: ChatResponse) -> list[Content]:
                 continue
             if not _is_actionable_function_call(item):
                 continue
-            if item.id is None:
-                item.id = _generate_function_call_occurrence_id()
-            if not item.call_id:
-                item.call_id = item.id
-                warnings.warn(
-                    "An actionable function_call had an empty call_id. Agent Framework used its generated "
-                    "Content.id for local correlation. Providers should supply and preserve their service call_id; "
-                    "this fallback will be removed in a future release.",
-                    FutureWarning,
-                    stacklevel=3,
-                )
-            if item.id in seen_occurrence_ids:
+            occurrence_id, call_id = _ensure_function_call_identity(item)
+            if occurrence_id in seen_occurrence_ids:
                 continue
-            seen_occurrence_ids.add(item.id)
+            seen_occurrence_ids.add(occurrence_id)
             candidate_calls.append(item)
-            open_occurrence_ids_by_call_id.setdefault(item.call_id, deque()).append(item.id)
+            open_occurrence_ids_by_call_id.setdefault(call_id, deque()).append(occurrence_id)
     return [function_call for function_call in candidate_calls if function_call.id not in completed_occurrence_ids]
 
 
@@ -6025,7 +6032,7 @@ class _FunctionProcessingResult:
     middleware_terminated: bool = False
     fresh_results: tuple[Content, ...] = ()
     caller_owned_results: bool = False
-    service_recovery_input_messages: tuple[Message, ...] | None = None
+    service_recovery_input_messages: Sequence[Message] | None = None
 
 
 def _fresh_results_of(contents: Iterable[Content]) -> tuple[Content, ...]:
@@ -6057,7 +6064,10 @@ def _with_staged_host_results(
         for content in message.contents
         if id(content) in host_result_ids and (content.call_id, content.id) not in supplied
     ]
-    return [*input_messages, Message(role="tool", contents=staged)] if staged else list(input_messages)
+    messages = [*input_messages, Message(role="tool", contents=staged)] if staged else list(input_messages)
+    if isinstance(input_messages, _ReplacedRunInput):
+        return _ReplacedRunInput(messages, input_messages.request_keys)
+    return messages
 
 
 _FunctionCallExecutor: TypeAlias = Callable[..., Awaitable[_FunctionExecutionBatch]]
@@ -6465,7 +6475,7 @@ async def _resolve_approval_responses(
                 recovery_input_messages=recovery_input_messages,
                 recovery_enabled=recovery_enabled,
             )
-            deferred_processing.service_recovery_input_messages = tuple(recovery_input_messages)
+            deferred_processing.service_recovery_input_messages = recovery_input_messages
             return deferred_processing
 
     pending_responses_before_binding = list(
@@ -6716,7 +6726,7 @@ async def _resolve_approval_responses(
         middleware_terminated=should_terminate,
         fresh_results=_fresh_results_of(terminal_contents),
         caller_owned_results=bool(host_result_ids and _fresh_results_of(terminal_contents)),
-        service_recovery_input_messages=tuple(recovery_input_messages),
+        service_recovery_input_messages=recovery_input_messages,
     )
 
 

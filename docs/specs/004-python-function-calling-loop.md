@@ -434,14 +434,19 @@ that manually replay messages own the equivalent rule: do not resend an approval
 and the loop continues. `MiddlewareFailure` is the execution-time fail-closed escape: it is never converted into a
 successful result, the in-flight parallel batch is cancelled, no further tool call starts, no further model turn is
 consumed, and the exception propagates to the caller (for streaming runs, when the stream is consumed). Results
-already returned by completed calls are retained, and so is a rejected approval decision, which is a result that
-already exists: a resume that rejects one call and aborts on another keeps the rejection. For a caller-owned session
-with local history, the pending
-settlement transcript also contains terminal errors for calls that have no result, so retry does not execute
+already returned by completed calls are retained. Function middleware must clear `context.result` before
+raising `MiddlewareFailure` if the output must not be retained. Agent hooks withhold the result until
+`post_tool_call` accepts it. If that check fails, recovery uses a terminal error for that call and keeps the
+accepted results of its siblings. A resume that rejects one call and aborts on another keeps the rejection.
+For a caller-owned session with local history, the pending settlement transcript also contains terminal
+errors for calls that have no result, so retry does not execute
 completed calls again. The record is plain session state: it loads the same whether a session codec left its
-messages as dictionaries or restored them as `Message` objects. It also represents the interrupted run's own input,
-so a verbatim retry is not applied twice. The retry drops Host results and approval decisions that the record
-already holds. It also drops plain input (text, data, and uri contents) that equals the most recent failed
+messages as dictionaries or restored them as `Message` objects. Per-service-call history stores the same call
+occurrence IDs as the recovery transcript, even when the provider serializes each write. If a context provider
+replaces the input, the record keeps the processed messages but matches retries against the original request.
+Recovery prepends the missing transcript to the provider-processed retry input. The retry drops Host results
+and approval decisions that the record already holds. It also drops plain input (text, data, and uri contents)
+that equals the most recent failed
 request, matching each content once on role, author, and value. The record keeps a digest of that whole request,
 including the part an earlier retry already dropped, so a caller that resends its full request on every retry is
 matched every time. A model that sees the same user text again after its tool result may repeat the call, so a
@@ -471,7 +476,9 @@ may complete a side effect after its result is unavailable to the loop. Middlewa
 `MiddlewareFailure` — swallowing it converts a fail-closed abort back into a running, possibly unguarded loop.
 - `MiddlewareTermination` is a graceful stop, not a failure or cancellation. It ends the current function loop after
 the accepted batch finishes and returns terminal results that already exist, including a result supplied by
-middleware. It makes no ordinary follow-up model turn. A tool body that raises it ends the loop the same way, whether
+middleware. Ordinary `Content` is a payload of the originating call's `function_result`, not a standalone tool
+message. Existing results and pause controls pass through. It makes no ordinary follow-up model turn.
+A tool body that raises it ends the loop the same way, whether
 or not function middleware wraps the tool. When a service-managed conversation must retain those
 results, the loop sends one extra request with `tool_choice="none"` and advances the continuation before returning.
 Agent and chat middleware keep a result already set on their context, or use the exception's `result` when no

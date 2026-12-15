@@ -1875,6 +1875,17 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         response: ChatResponse,
     ) -> None:
         """Persist a single model-call response through the configured history providers."""
+        if not self._service_stores_history:
+            from ._tools import (
+                _ensure_function_call_identity,  # pyright: ignore[reportPrivateUsage]
+                _is_actionable_function_call,  # pyright: ignore[reportPrivateUsage]
+            )
+
+            # A serializing provider cannot see IDs assigned later by the function loop.
+            for message in response.messages:
+                for content in message.contents:
+                    if _is_actionable_function_call(content):
+                        _ensure_function_call_identity(content)
         service_call_context._response = _build_agent_response_from_chat_response(  # type: ignore[assignment]
             response,
             suppress_response_id=True,

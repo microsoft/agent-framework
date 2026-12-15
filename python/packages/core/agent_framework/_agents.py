@@ -1704,25 +1704,22 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         if active_session is None and self.context_providers:
             active_session = AgentSession()
             framework_created_session = True
-        recovery_input_messages = input_messages
-        pending_settlement_messages: list[Message] = []
-        if active_session is not None:
-            from ._tools import (
-                _filter_pending_settlement_replays,  # pyright: ignore[reportPrivateUsage]
-                _load_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
-                _repeatable_input_keys,  # pyright: ignore[reportPrivateUsage]
-                _restore_pending_function_settlement_messages,  # pyright: ignore[reportPrivateUsage]
-            )
+        from ._tools import (
+            _filter_pending_settlement_replays,  # pyright: ignore[reportPrivateUsage]
+            _load_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
+            _repeatable_input_keys,  # pyright: ignore[reportPrivateUsage]
+            _ReplacedRunInput,  # pyright: ignore[reportPrivateUsage]
+            _restore_pending_function_settlement_messages,  # pyright: ignore[reportPrivateUsage]
+        )
 
-            pending_settlement = _load_pending_function_settlement(active_session)
-            if pending_settlement is not None:
-                recovery_input_messages = _filter_pending_settlement_replays(input_messages, pending_settlement)
-                pending_settlement_messages = _restore_pending_function_settlement_messages(pending_settlement)
-                pending_settlement["run_inputs_added"] = False
-                # Taken before the filter and before context providers run: the next record segment must remember
-                # the caller's whole request, even the part the filter just dropped.
-                pending_settlement["next_request_keys"] = _repeatable_input_keys(input_messages)
-                input_messages = recovery_input_messages
+        pending_settlement_messages: list[Message] = []
+        pending_settlement = _load_pending_function_settlement(active_session)
+        if pending_settlement is not None:
+            pending_settlement_messages = _restore_pending_function_settlement_messages(pending_settlement)
+            pending_settlement["run_inputs_added"] = False
+            # Retain the whole request for the next retry, including the part the filter drops.
+            pending_settlement["next_request_keys"] = _repeatable_input_keys(input_messages)
+            input_messages = _filter_pending_settlement_replays(input_messages, pending_settlement)
 
         per_service_call_history_providers = self._resolve_per_service_call_history_providers(
             service_continuation_present=service_continuation[0],
@@ -1757,12 +1754,15 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
             service_stores_history=bool(service_stores_history),
             service_continuation=service_continuation,
         )
+        recovery_input_messages = session_context.input_messages
+        if pending_settlement is None and recovery_input_messages is not input_messages:
+            recovery_input_messages = _ReplacedRunInput(recovery_input_messages, _repeatable_input_keys(input_messages))
         if pending_settlement_messages:
             loaded_history = session_context.get_messages(
                 sources={provider.source_id for provider in self._get_history_providers() if provider.load_messages}
             )
             pending_settlement_messages = filter_new_messages(loaded_history, pending_settlement_messages)
-            session_context.input_messages = [*pending_settlement_messages, *recovery_input_messages]
+            session_context.input_messages = [*pending_settlement_messages, *session_context.input_messages]
             prepared_history_context = session_context.metadata.get(_PREPARED_PER_SERVICE_CALL_HISTORY_CONTEXT_KEY)
             if isinstance(prepared_history_context, SessionContext):
                 prepared_history_context.input_messages = session_context.input_messages.copy()

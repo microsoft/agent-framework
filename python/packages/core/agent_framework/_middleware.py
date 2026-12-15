@@ -120,8 +120,10 @@ class MiddlewareFailure(MiddlewareException):
     tool calls is cancelled, no further tool call starts, and the exception propagates
     to the caller of :meth:`Agent.run` (for streaming runs, it is raised when the
     stream is consumed). Completed calls with an available terminal result keep that
-    real result. Calls without a result receive a terminal error during recovery or
-    service settlement. Cancellation is cooperative: an async sibling stops at its
+    real result. Function middleware that rejects an output must clear ``context.result``
+    before raising this exception so recovery cannot send the rejected output. Calls
+    without a result receive a terminal error during recovery or service settlement.
+    Cancellation is cooperative: an async sibling stops at its
     next suspension point, while a synchronous tool body already executing in a worker
     thread cannot be interrupted. It may complete a side effect after its result has
     become unavailable to the loop.

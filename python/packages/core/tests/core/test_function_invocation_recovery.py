@@ -11,6 +11,7 @@ import asyncio
 import copy
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -21,6 +22,8 @@ from agent_framework import (
     ChatResponse,
     ChatResponseUpdate,
     Content,
+    ContextProvider,
+    FileHistoryProvider,
     FunctionInvocationContext,
     FunctionMiddleware,
     FunctionTool,
@@ -28,6 +31,7 @@ from agent_framework import (
     MiddlewareFailure,
     MiddlewareTermination,
     ResponseInvalidatedException,
+    SessionContext,
     tool,
 )
 from agent_framework._sessions import InMemoryHistoryProvider
@@ -1073,8 +1077,13 @@ async def test_settlement_after_a_model_failure_is_not_a_background_request(
 
 
 @stream_modes
+@pytest.mark.parametrize("enable_sensitive_data", [False, True], indirect=True)
 async def test_failed_settlement_keeps_the_model_error_and_the_continuation(
-    chat_client_base: "MockBaseChatClient", stream: bool, caplog: pytest.LogCaptureFixture
+    chat_client_base: "MockBaseChatClient",
+    stream: bool,
+    caplog: pytest.LogCaptureFixture,
+    span_exporter: Any,
+    enable_sensitive_data: bool,
 ) -> None:
     """The settlement request is best effort. When it fails too, the caller still gets the model error."""
     runs: list[str] = []
@@ -1094,8 +1103,10 @@ async def test_failed_settlement_keeps_the_model_error_and_the_continuation(
         await run_agent(agent, "go", session, stream=stream)
 
     assert len(recorder.requests) == 3
-    assert "Failed to settle dangling function calls" in caplog.text
-    assert all(not record.exc_info for record in caplog.records if "Failed to settle" in record.message)
+    warnings = [record for record in caplog.records if "Failed to settle dangling function calls" in record.message]
+    assert len(warnings) == 1
+    assert bool(warnings[0].exc_info) is enable_sensitive_data
+    assert ("RuntimeError: model down" in caplog.text) is enable_sensitive_data
     assert session.service_session_id == "resp_1"
     assert settlement_record_results(session) == [("c1", "found", None)]
 
@@ -1190,6 +1201,41 @@ async def test_per_service_history_keeps_recovery_until_results_are_saved(
     assert runs == ["halt"]
     assert session.state.get(PENDING_SETTLEMENT_STATE_KEY) is None
     assert settlement_record_results(session) == []
+
+
+@stream_modes
+async def test_file_history_retry_keeps_one_call_and_result(
+    chat_client_base: "MockBaseChatClient", stream: bool, tmp_path: Path
+) -> None:
+    """The serialized call and the retained result must share the same occurrence across a retry."""
+
+    @tool(name="lookup", approval_mode="never_require")
+    def lookup() -> str:
+        return "found"
+
+    provider = FileHistoryProvider(tmp_path)
+    recorder = RecordRequests()
+    agent = Agent(
+        client=chat_client_base,
+        tools=[lookup],
+        context_providers=[provider],
+        middleware=[FailProviderCall(2), recorder],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+    script_turns(chat_client_base, [call("c1", "lookup")], stream=stream)
+    with pytest.raises(RuntimeError, match="model down"):
+        await run_agent(agent, "go", session, stream=stream)
+
+    script_turns(chat_client_base, ["done"], stream=stream)
+    await run_agent(agent, "go", session, stream=stream)
+
+    exchange = ["user:text:go", "assistant:function_call:c1", "tool:function_result:c1"]
+    assert describe(recorder.requests[-1].messages) == exchange
+    saved = await provider.get_messages(session.session_id)
+    assert describe(saved) == [*exchange, "assistant:text:done"]
+    assert saved[1].contents[0].id is not None
+    assert saved[1].contents[0].id == saved[2].contents[0].id
 
 
 @stream_modes
@@ -1410,9 +1456,9 @@ async def test_termination_with_plain_result_ends_the_run(chat_client_base: "Moc
 
 @stream_modes
 @pytest.mark.parametrize("with_middleware", [False, True], ids=["no_middleware", "function_middleware"])
-@pytest.mark.parametrize("result", ["plain stop", None], ids=["with_result", "without_result"])
+@pytest.mark.parametrize("result", ["plain stop", None, Content.from_text("stopped")], ids=["plain", "none", "content"])
 async def test_tool_body_termination_ends_the_run_with_or_without_function_middleware(
-    chat_client_base: "MockBaseChatClient", stream: bool, with_middleware: bool, result: str | None
+    chat_client_base: "MockBaseChatClient", stream: bool, with_middleware: bool, result: str | Content | None
 ) -> None:
     """A tool body that raises ``MiddlewareTermination`` must not depend on other middleware to end the loop."""
 
@@ -1434,7 +1480,8 @@ async def test_tool_body_termination_ends_the_run_with_or_without_function_middl
     assert chat_client_base.call_count == 1
     assert describe(response.messages) == ["assistant:function_call:c1", "tool:function_result:c1"]
     terminal = response.messages[-1].contents[0]
-    assert terminal.result == (result or "")
+    assert terminal.result == (result.text if isinstance(result, Content) else result or "")
+    assert terminal.id == response.messages[0].contents[0].id
     assert terminal.exception is None
     assert terminal.additional_properties["trace"] == "kept"
 
@@ -1672,6 +1719,54 @@ async def test_retry_does_not_send_the_failed_input_twice(
     exchange = ["user:text:go", "assistant:function_call:c1", "tool:function_result:c1"]
     assert describe(recorder.requests[-1].messages) == [*exchange, *new_input]
     assert describe(session.state[provider.source_id]["messages"]) == [*exchange, *new_input, "assistant:text:done"]
+
+
+@stream_modes
+@pytest.mark.parametrize("per_call", [False, True])
+async def test_recovery_preserves_provider_replaced_input(
+    chat_client_base: "MockBaseChatClient", stream: bool, per_call: bool
+) -> None:
+    """Only provider-processed input belongs in the recovered transcript and the new request."""
+
+    class Redact(ContextProvider):
+        async def before_run(
+            self, *, agent: Any, session: AgentSession, context: SessionContext, state: dict[str, Any]
+        ) -> None:
+            context.input_messages = [
+                Message(role="user", contents=[message.text.replace("private", "redacted")])
+                for message in context.input_messages
+            ]
+
+    @tool(name="lookup", approval_mode="never_require")
+    def lookup() -> str:
+        return "found"
+
+    recorder = RecordRequests()
+    agent = Agent(
+        client=chat_client_base,
+        tools=[lookup],
+        context_providers=[InMemoryHistoryProvider(), Redact("redact")],
+        require_per_service_call_history_persistence=per_call,
+        middleware=[FailProviderCall(2), recorder],
+    )
+    session = agent.create_session()
+    script_turns(chat_client_base, [call("c1", "lookup")], stream=stream)
+    with pytest.raises(RuntimeError, match="model down"):
+        await run_agent(agent, "private first", session, stream=stream)
+
+    script_turns(chat_client_base, ["done"], stream=stream)
+    await run_agent(
+        agent,
+        [Message(role="user", contents=[text]) for text in ("private first", "private next")],
+        session,
+        stream=stream,
+    )
+    assert describe(recorder.requests[-1].messages) == [
+        "user:text:redacted first",
+        "assistant:function_call:c1",
+        "tool:function_result:c1",
+        "user:text:redacted next",
+    ]
 
 
 @stream_modes
