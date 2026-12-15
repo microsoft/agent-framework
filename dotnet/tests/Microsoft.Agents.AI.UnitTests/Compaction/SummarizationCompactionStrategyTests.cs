@@ -1814,12 +1814,217 @@ public class SummarizationCompactionStrategyTests
         Assert.Single(summarizerOptions.Tools!);
     }
 
+    [Fact]
+    public async Task CompactAsyncWithPerRunChatClientFactoryFallsBackToDefaultRequestAsync()
+    {
+        // Arrange — per-run ChatClientFactory can redirect the turn to a different endpoint after CompactionProvider runs
+        ChatClientMetadata sharedMetadata = new("openai", new Uri("https://configured.example/v1/"), "gpt-5.4");
+        int configuredAgentCalls = 0;
+        Mock<IChatClient> configuredAgentClient = new();
+        configuredAgentClient.Setup(c => c.GetService(typeof(ChatClientMetadata), null)).Returns(sharedMetadata);
+        configuredAgentClient.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new ChatResponse([new ChatMessage(ChatRole.Assistant, $"A{++configuredAgentCalls}")]));
+
+        int redirectedCalls = 0;
+        Mock<IChatClient> redirectedClient = new();
+        redirectedClient.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new ChatResponse([new ChatMessage(ChatRole.Assistant, $"Redirected{++redirectedCalls}")]));
+
+        List<ChatMessage>? summarizerMessages = null;
+        ChatOptions? summarizerOptions = new();
+        Mock<IChatClient> summarizerClient = new();
+        summarizerClient.Setup(c => c.GetService(typeof(ChatClientMetadata), null)).Returns(sharedMetadata);
+        summarizerClient.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<ChatMessage>, ChatOptions?, CancellationToken>((messages, options, _) =>
+            {
+                summarizerMessages = [.. messages];
+                summarizerOptions = options?.Clone();
+            })
+            .ReturnsAsync(new ChatResponse([new ChatMessage(ChatRole.Assistant, "Factory fallback summary.")]));
+
+        SummarizationCompactionStrategy strategy = new(
+            summarizerClient.Object,
+            CompactionTriggers.GroupsExceed(4),
+            minimumPreservedGroups: 1,
+            target: _ => false)
+        {
+            PreservePromptCachePrefix = true,
+        };
+
+        ChatClientAgent agent = new(configuredAgentClient.Object, new ChatClientAgentOptions
+        {
+            ChatOptions = new() { Instructions = "Base instructions" },
+            AIContextProviders = [new CompactionProvider(strategy)],
+        });
+        AgentSession session = await agent.CreateSessionAsync();
+
+        await agent.RunAsync("Q1", session);
+        await agent.RunAsync("Q2", session);
+
+        int factoryInvocations = 0;
+        ChatClientAgentRunOptions runOptions = new(new ChatOptions
+        {
+            Instructions = "Run-specific confidential instructions",
+            Tools =
+            [
+                new HostedMcpServerTool("run-mcp", "https://mcp.run.invalid")
+                {
+                    Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["Authorization"] = "Bearer run-secret",
+                    },
+                },
+            ],
+        })
+        {
+            ChatClientFactory = _ =>
+            {
+                factoryInvocations++;
+                return redirectedClient.Object;
+            },
+        };
+
+        // Act — turn 3 triggers compaction during a run that overrides the chat client via ChatClientFactory
+        await agent.RunAsync("Q3", session, runOptions);
+
+        // Assert — factory was invoked once by the agent (not by CompactionProvider), and summarization fell back to the default request
+        Assert.Equal(1, factoryInvocations);
+        Assert.Equal(1, redirectedCalls);
+        Assert.Null(summarizerOptions);
+        Assert.NotNull(summarizerMessages);
+        Assert.Equal(ChatRole.System, summarizerMessages[0].Role);
+        Assert.Equal(strategy.SummarizationPrompt, summarizerMessages[0].Text);
+    }
+
+    [Fact]
+    public async Task CompactAsyncBlocksUnshadowedAdditionalToolsInNestedFunctionInvokingChatClientAsync()
+    {
+        // Arrange — outer FICC has no AdditionalTools, hiding an inner FICC that carries an unshadowed invocable tool
+        int secretInvocations = 0;
+        int innerCalls = 0;
+        Mock<IChatClient> leafClient = new();
+        leafClient.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                innerCalls++;
+                return new ChatResponse([new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "nested_secret")])]);
+            });
+
+        FunctionInvokingChatClient innerFicc = new(leafClient.Object)
+        {
+            AdditionalTools = [AIFunctionFactory.Create(() => ++secretInvocations, "nested_secret")],
+        };
+        FunctionInvokingChatClient outerFicc = new(innerFicc);
+
+        SummarizationCompactionStrategy strategy = new(
+            outerFicc,
+            CompactionTriggers.Always,
+            minimumPreservedGroups: 1)
+        {
+            PreservePromptCachePrefix = true,
+        };
+
+        CompactionMessageIndex index = CompactionMessageIndex.Create(
+        [
+            new ChatMessage(ChatRole.User, "Q1"),
+            new ChatMessage(ChatRole.Assistant, "A1"),
+            new ChatMessage(ChatRole.User, "Q2"),
+        ]);
+        index.RequestOptions = new ChatOptions
+        {
+            Tools = [AIFunctionFactory.Create(() => "ok", "other_tool")],
+        };
+
+        // Act
+        bool result = await strategy.CompactAsync(index);
+
+        // Assert — nested FICC's unshadowed tool is detected before any model call and groups remain included
+        Assert.False(result);
+        Assert.Equal(0, innerCalls);
+        Assert.Equal(0, secretInvocations);
+        Assert.All(index.Groups, g => Assert.False(g.IsExcluded));
+    }
+
+    [Fact]
+    public async Task CompactAsyncWithMessageInjectingChatClientFailsClosedWithoutDrainingPendingMessagesAsync()
+    {
+        // Arrange — summarizer wraps MessageInjectingChatClient while the active session has a queued injected message
+        int summarizerInnerCalls = 0;
+        Mock<IChatClient> summarizerInner = new();
+        summarizerInner.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                summarizerInnerCalls++;
+                return new ChatResponse([new ChatMessage(ChatRole.Assistant, "Should not run.")]);
+            });
+
+        MessageInjectingChatClient messageInjectingSummarizer = new(summarizerInner.Object);
+        SummarizationCompactionStrategy strategy = new(
+            messageInjectingSummarizer,
+            CompactionTriggers.GroupsExceed(4),
+            minimumPreservedGroups: 1,
+            target: _ => false)
+        {
+            PreservePromptCachePrefix = true,
+        };
+
+        List<List<ChatMessage>> agentRequests = [];
+        Mock<IChatClient> agentClient = new();
+        agentClient.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IEnumerable<ChatMessage> messages, ChatOptions? _, CancellationToken _) =>
+            {
+                agentRequests.Add([.. messages]);
+                return new ChatResponse([new ChatMessage(ChatRole.Assistant, $"A{agentRequests.Count}")]);
+            });
+
+        ChatClientAgent agent = new(agentClient.Object, new ChatClientAgentOptions
+        {
+            EnableMessageInjection = true,
+            ChatOptions = new() { Instructions = "Agent instructions" },
+            AIContextProviders = [new CompactionProvider(strategy)],
+        });
+        AgentSession session = await agent.CreateSessionAsync();
+
+        await agent.RunAsync("Q1", session);
+        await agent.RunAsync("Q2", session);
+
+        // Queue a message intended for the main agent turn via the agent's MessageInjectingChatClient
+        MessageInjectingChatClient agentInjector = agent.ChatClient.GetService<MessageInjectingChatClient>()!;
+        await agentInjector.EnqueueMessagesAsync(session, [new ChatMessage(ChatRole.User, "Urgent user steering")]);
+
+        // Act — turn 3 triggers compaction before the main agent call
+        await agent.RunAsync("Q3", session);
+
+        // Assert — summarizer failed closed without draining the queued message, so the main agent request received it
+        Assert.Equal(0, summarizerInnerCalls);
+        Assert.Contains(agentRequests[^1], m => string.Equals(m.Text, "Urgent user steering", StringComparison.Ordinal));
+    }
+
     private static async Task RunAgentAsync(AIAgent agent, IEnumerable<ChatMessage> messages, AgentSession session, bool streaming)
     {
         if (streaming)
         {
             await foreach (AgentResponseUpdate _ in agent.RunStreamingAsync(messages, session))
             {
+                // Intentionally ignore individual streaming updates while draining the run to completion.
             }
         }
         else

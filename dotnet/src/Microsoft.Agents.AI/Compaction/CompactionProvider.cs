@@ -169,12 +169,18 @@ public sealed class CompactionProvider : AIContextProvider
 
         // Carry the current request's instructions, tools, and client metadata so strategies that invoke a model
         // can reuse the agent's prompt-cache prefix only when targeting a compatible endpoint and model.
-        messageIndex.RequestOptions = new ChatOptions
+        // Skip populating request context when ChatClientAgentRunOptions.ChatClientFactory is set, because
+        // ChatClientAgent invokes that factory after context providers run and may route the turn to a different
+        // endpoint or model than context.Agent.GetService<IChatClient>() reports.
+        if ((AIAgent.CurrentRunContext?.RunOptions as ChatClientAgentRunOptions)?.ChatClientFactory is null)
         {
-            Instructions = context.AIContext.Instructions,
-            Tools = requestTools is not null ? [.. requestTools] : null,
-        };
-        messageIndex.RequestClientMetadata = context.Agent.GetService<IChatClient>()?.GetService<ChatClientMetadata>();
+            messageIndex.RequestOptions = new ChatOptions
+            {
+                Instructions = context.AIContext.Instructions,
+                Tools = requestTools is not null ? [.. requestTools] : null,
+            };
+            messageIndex.RequestClientMetadata = context.Agent.GetService<IChatClient>()?.GetService<ChatClientMetadata>();
+        }
 
         string strategyName = this._compactionStrategy.GetType().Name;
         int beforeMessages = messageIndex.IncludedMessageCount;

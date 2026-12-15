@@ -5,6 +5,11 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
+#if NET8_0_OR_GREATER
+using System.Runtime.CompilerServices;
+#else
+using System.Reflection;
+#endif
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -439,38 +444,68 @@ public sealed class SummarizationCompactionStrategy : CompactionStrategy
         chatClient.GetService<ApprovalResponseBindingChatClient>() is not null ||
         chatClient.GetService<ApprovalNotRequiredFunctionBypassingChatClient>() is not null ||
         chatClient.GetService<InvocableFunctionBypassingChatClient>() is not null ||
+        chatClient.GetService<MessageInjectingChatClient>() is not null ||
         chatClient.GetService<PerServiceCallChatHistoryPersistingChatClient>() is not null ||
         chatClient.GetService<AIContextProviderChatClient>() is not null;
 
     private static bool HasUnsafeAdditionalTools(IChatClient chatClient, List<AITool>? declarationTools)
     {
-        if (chatClient.GetService<FunctionInvokingChatClient>() is not { AdditionalTools: { Count: > 0 } additionalTools })
-        {
-            return false;
-        }
-
         HashSet<string>? shadowedNames = null;
-        if (declarationTools is { Count: > 0 })
+        List<FunctionInvokingChatClient>? visited = null;
+        IChatClient? current = chatClient;
+
+        // DelegatingChatClient.GetService<FunctionInvokingChatClient>() returns only the outermost layer.
+        // Walk past each discovered FunctionInvokingChatClient so nested invocation layers cannot hide
+        // unshadowed invocable or approval-required AdditionalTools behind an outer layer with none.
+        while (current is not null)
         {
-            shadowedNames = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < declarationTools.Count; i++)
+            FunctionInvokingChatClient? ficc = current.GetService<FunctionInvokingChatClient>();
+            if (ficc is null)
             {
-                if (declarationTools[i] is AIFunctionDeclaration declaration)
+                return false;
+            }
+
+            if (ficc.AdditionalTools is { Count: > 0 } additionalTools)
+            {
+                if (shadowedNames is null && declarationTools is { Count: > 0 })
                 {
-                    shadowedNames.Add(declaration.Name);
+                    shadowedNames = new HashSet<string>(StringComparer.Ordinal);
+                    for (int i = 0; i < declarationTools.Count; i++)
+                    {
+                        if (declarationTools[i] is AIFunctionDeclaration declaration)
+                        {
+                            shadowedNames.Add(declaration.Name);
+                        }
+                    }
+                }
+
+                for (int i = 0; i < additionalTools.Count; i++)
+                {
+                    AITool tool = additionalTools[i];
+                    if (tool.GetService<ApprovalRequiredAIFunction>() is not null)
+                    {
+                        return true;
+                    }
+
+                    if (tool is AIFunction && shadowedNames?.Contains(tool.Name) is not true)
+                    {
+                        return true;
+                    }
                 }
             }
-        }
 
-        for (int i = 0; i < additionalTools.Count; i++)
-        {
-            AITool tool = additionalTools[i];
-            if (tool.GetService<ApprovalRequiredAIFunction>() is not null)
+            visited ??= [];
+            for (int i = 0; i < visited.Count; i++)
             {
-                return true;
+                if (ReferenceEquals(visited[i], ficc))
+                {
+                    return true;
+                }
             }
 
-            if (tool is AIFunction && shadowedNames?.Contains(tool.Name) is not true)
+            visited.Add(ficc);
+
+            if (!TryGetInnerClient(ficc, out current))
             {
                 return true;
             }
@@ -478,6 +513,32 @@ public sealed class SummarizationCompactionStrategy : CompactionStrategy
 
         return false;
     }
+
+#if NET8_0_OR_GREATER
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "get_InnerClient")]
+    private static extern IChatClient GetDelegatingInnerClient(DelegatingChatClient client);
+
+    private static bool TryGetInnerClient(DelegatingChatClient client, out IChatClient? innerClient)
+    {
+        innerClient = GetDelegatingInnerClient(client);
+        return true;
+    }
+#else
+    private static readonly PropertyInfo? s_delegatingInnerClientProperty =
+        typeof(DelegatingChatClient).GetProperty("InnerClient", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static bool TryGetInnerClient(DelegatingChatClient client, out IChatClient? innerClient)
+    {
+        if (s_delegatingInnerClientProperty is null)
+        {
+            innerClient = null;
+            return false;
+        }
+
+        innerClient = s_delegatingInnerClientProperty.GetValue(client) as IChatClient;
+        return true;
+    }
+#endif
 
     private static (List<FunctionCallContent> UnansweredCalls, bool HasDisallowedContent) InspectPrefixResponse(ChatResponse response)
     {
