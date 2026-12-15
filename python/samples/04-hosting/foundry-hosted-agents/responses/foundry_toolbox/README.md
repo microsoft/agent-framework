@@ -65,7 +65,8 @@ For `ghmcpoauth`, create an OAuth2-based connection to the GitHub MCP server:
 azd ai connection create ghmcpoauth --kind remote-tool --target https://api.githubcopilot.com/mcp --auth-type oauth2 --connector-name foundrygithubmcp -p https://<account>.services.ai.azure.com/api/projects/<project>
 ```
 
-> This sample uses `ghmcppat` by default, but you can switch to `ghmcpoauth` in the `toolbox.yaml` file.
+> This sample uses `ghmcppat` by default. To use `ghmcpoauth`, update `toolbox.yaml` for a manually created
+> toolbox, or the connection and toolbox services in `azure.yaml` for an azd-managed deployment.
 
 For `langmcpconn`, create an agent-identity-based connection to the Azure Language MCP server:
 
@@ -95,20 +96,20 @@ The agent uses `FoundryChatClient` from the Agent Framework to create an OpenAI-
 
 See [main.py](main.py) for the full implementation.
 
-### Request-owned connections
+### Request-owned resources
 
 The host receives `agent=create_agent`, not a process-wide agent instance.
-Every request creates a fresh client and Toolbox MCP connection **under that
-request's platform context**, then closes them afterward. The MCP HTTP writer
-captures context when connecting; reusing one connection across hosted requests
-would retain an earlier caller's `x-agent-foundry-call-id`. This pattern avoids
-that reuse without changing the semantics of long-lived Toolbox instances in
-other applications.
+Every request creates a fresh client and Toolbox MCP connection, then closes
+them afterward. This gives the sample one clear owner for its model transports,
+credential and Toolbox lifecycle. `FoundryToolbox` also supports long-lived
+instances: it resolves the current platform headers before each operation and
+reconnects the MCP session when that identity changes, so a shared instance does
+not retain an earlier caller's `x-agent-foundry-call-id`.
 
 The sample client closes only its own model/project transports and credential,
 including when MCP entry fails or the request is cancelled. Local authentication
 uses `AzureCliCredential`; deployed authentication uses managed identity.
-`history_source="agent_server"` reconstructs the outer Responses transcript and
+`history_source="host_managed"` reconstructs the outer Responses transcript and
 disables inner model storage. Caller `store=false` prevents host-managed state,
 not external tool side effects.
 
@@ -126,7 +127,7 @@ Native code-interpreter file citations are a separate tracked behavior
 
 #### Prerequisites
 
-1. **Azure Developer CLI (`azd`)** — [Install azd](https://learn.microsoft.com/en-us/azure/developer/azure-developer-cli/install-azd) (1.25 or later)
+1. **Azure Developer CLI (`azd`)** — [Install azd](https://learn.microsoft.com/en-us/azure/developer/azure-developer-cli/install-azd) (1.36.0 or later)
 2. Install the unified Foundry CLI extension bundle (provides `azd ai agent`, `connection`, `inspector`, `project`, `routine`, `skill`, and `toolbox`):
    ```bash
    # If you previously installed individual extensions, uninstall them first:
@@ -134,22 +135,28 @@ Native code-interpreter file citations are a separate tracked behavior
    #   azd ext uninstall azure.ai.toolboxes
    azd ext install microsoft.foundry
    ```
+   Requires `azure.ai.agents` 1.0.0-beta.20 or later and `azure.ai.projects` 1.0.0-beta.14 or later.
 3. Authenticate:
    ```bash
    azd auth login
    ```
+4. Prepare a GitHub MCP Personal Access Token (PAT) and the MCP endpoint of an existing Azure Language resource before initialization. The CLI may prompt for these values. Keep the PAT out of source control. The project's managed identity needs access to the Azure Language resource, and the calling user needs access for the Foundry MCP connection.
 
 #### Initialize the agent project
 
-No cloning required. Create a new folder and initialize from the manifest:
+No cloning required. Create an empty folder and initialize from this sample's `azure.yaml`:
 
 ```bash
 mkdir my-toolbox-agent && cd my-toolbox-agent
 
-azd ai agent init -m https://github.com/microsoft-foundry/foundry-samples/blob/main/samples/python/hosted-agents/agent-framework/responses/04-foundry-toolbox/agent.manifest.yaml
+azd ai agent init -t https://github.com/microsoft/agent-framework/blob/main/python/samples/04-hosting/foundry-hosted-agents/responses/foundry_toolbox/azure.yaml --src .
 ```
 
-Follow the prompts to configure your Foundry project and model deployment. If you don't have an existing Foundry project, `azd ai agent init` will guide you through creating one. Initializing also sets the selected project as the active project for the `azd ai` commands that follow.
+Follow the prompts to configure your Foundry project. To reuse an existing model deployment, add
+`--model-deployment <deployment-name>` and select its project. Initializing also sets the selected project as
+the active project for the `azd ai` commands that follow.
+
+Run every subsequent command from the initialized project directory containing `azure.yaml`. If initialization reports a different output directory, change to that directory first.
 
 #### Create the toolbox with `azd ai`
 
@@ -159,31 +166,36 @@ Follow the prompts to configure your Foundry project and model deployment. If yo
 > - [Toolbox overview](https://github.com/microsoft/GitHub-Copilot-for-Azure/blob/main/plugins/azure-skills/skills/microsoft-foundry/foundry-agent/toolbox/toolbox.md) — toolbox concept, API shape and schema, versions, endpoints, and MCP protocol.
 > - [Use toolbox in a hosted agent](https://github.com/microsoft/GitHub-Copilot-for-Azure/blob/main/plugins/azure-skills/skills/microsoft-foundry/foundry-agent/create/references/use-toolbox-in-hosted-agent.md) — endpoint resolution, env-var contract, payload shape, code integration patterns, and tracing.
 
-The agent reads the toolbox's MCP endpoint from `TOOLBOX_ENDPOINT`. Create the toolbox once from the bundled [`toolbox.yaml`](toolbox.yaml):
+The agent reads the toolbox's MCP endpoint from `TOOLBOX_ENDPOINT`. The initialized `azure.yaml` declares the toolbox and its connections. `azd provision` below creates the connections; `azd deploy --all` creates the toolbox and agent. If you entered the correct dependency values during initialization, skip these commands. Use them only to correct or replace those values:
 
 ```bash
-azd ai toolbox create agent-tools --from-file ./toolbox.yaml --project-endpoint https://<account>.services.ai.azure.com/api/projects/<project>
+azd env set GITHUB_MCP_PAT "<your-GitHub-MCP-PAT>"
+azd env set AZURE_LANGUAGE_MCP_ENDPOINT "https://<language-service>.cognitiveservices.azure.com/language/mcp?api-version=2025-11-15-preview"
 ```
 
-The first version becomes the default automatically. Use `azd ai toolbox list`, `azd ai toolbox show agent-tools`, and `azd ai toolbox version list agent-tools` to inspect, and `azd ai toolbox delete agent-tools --force` to remove it.
+After deployment, the first version becomes the default automatically. Use `azd ai toolbox list`, `azd ai toolbox show agent-tools`, and `azd ai toolbox version list agent-tools` to inspect, and `azd ai toolbox delete agent-tools --force` to remove it.
 
 To stage incremental changes safely, use `azd ai toolbox connection add/remove` and `azd ai toolbox skill add/list/remove`; each creates a new toolbox version that carries forward existing connections and skills but **doesn't** change the default. Promote a version with `azd ai toolbox publish agent-tools <version>` when you're ready to make it active.
 
-`azd ai toolbox create` prints the toolbox's versioned MCP endpoint. Copy that endpoint and store it in your `azd` environment so the agent connects to it:
-
-```bash
-azd env set TOOLBOX_ENDPOINT "https://<account>.services.ai.azure.com/api/projects/<project>/toolboxes/agent-tools/versions/1/mcp?api-version=v1"
-```
+The initialized project's `azure.yaml` maps `TOOLBOX_AGENT_TOOLS_MCP_ENDPOINT`, the toolbox's versioned MCP endpoint, to the agent's `TOOLBOX_ENDPOINT`. No manual endpoint copy is needed.
 
 #### Provision Azure resources (if needed)
 
-If you don't already have a Foundry project and model deployment:
+Provision before deploying so that the project's managed identity exists and can be authorized:
 
 ```bash
 azd provision
 ```
 
+On the Azure Language resource, grant **Cognitive Services Language Owner** to the Foundry **project's system-assigned managed identity**, not the parent Foundry account identity or your own user identity. An administrator may need to perform this assignment. See the [managed-identity authorization guide](https://github.com/microsoft-foundry/foundry-samples/blob/main/samples/python/hosted-agents/SUPPORTED_TOOLBOX_SCENARIOS/tools/mcp-microsoft-entra.md#step-2--authorize-the-identity) for identity lookup and role assignment instructions. Allow time for the assignment to propagate before invoking the agent.
+
 #### Run the agent locally
+
+Before running locally, deploy the connections, toolbox, and agent:
+
+```bash
+azd deploy --all
+```
 
 ```bash
 azd ai agent run
@@ -204,7 +216,7 @@ azd ai agent invoke --local "What tools do you have?"
 Once tested locally, deploy to Microsoft Foundry:
 
 ```bash
-azd deploy
+azd deploy --all
 ```
 
 For the full deployment guide, see [Deploy a hosted agent](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/deploy-hosted-agent).
@@ -226,7 +238,7 @@ azd ai agent invoke "What tools do you have?"
 #### Create the project
 
 1. Open the Command Palette (`Ctrl+Shift+P`) and run **Foundry Toolkit: Create Hosted Agent**.
-2. Select this sample from the gallery. The extension scaffolds the project into a new workspace and generates `agent.yaml`, `.env`, and `.vscode/tasks.json` + `launch.json` automatically.
+2. Select this sample from the gallery and follow the extension's project setup instructions.
 3. Complete the **Foundry Project Setup** to pick the subscription and Foundry project (or create a new one).
 
 #### Run and debug the agent
@@ -240,7 +252,7 @@ Press **F5** to start the agent in debug mode. The agent host will start on `htt
 
 #### Deploy to Foundry
 
-1. Open the Command Palette (`Ctrl+Shift+P`) and run **Foundry Toolkit: Deploy Hosted Agent**. The extension opens a **Deploy Hosted Agent** wizard and reads `agent.yaml` to auto-populate settings.
+1. Open the Command Palette (`Ctrl+Shift+P`) and run **Foundry Toolkit: Deploy Hosted Agent**. Review the configuration in the deployment wizard.
 2. If prompted, complete **Foundry Project Setup** to select subscription and project.
 3. On the **Basics** tab, choose deployment method (**Code** or **Container**) and confirm the agent name.
 4. On **Review + Deploy**, confirm runtime details, pick **CPU and Memory** size, and click **Deploy**.
@@ -279,9 +291,10 @@ portal **Agent Playground** (signed-in user) and by `azd ai agent invoke` (the d
 so the tools operate as that user and only act on resources the user can already access. The Foundry MCP
 server requires no extra license — just access to the Foundry project.
 
-Because the tool acts as a specific user, running the agent **locally** (`python main.py`) or calling the
-endpoint with a raw token uses whatever identity that token represents (`az login` user locally, the
-agent's managed identity when hosted). If that identity has no access to the target resources, the tool
+This tool requires a delegated Microsoft Entra user context. Service-principal or managed-identity
+credentials alone do not satisfy that requirement, even if that identity has access to the target resources.
+The hosted agent can still use managed identity for its own service access when the platform forwards
+the calling user's context. If the calling user has no access to the target resources, the tool
 returns an authorization error even though it is discovered and called correctly.
 
 > Some other Entra pass-through MCP servers add their **own** entitlement checks on top of the token. For

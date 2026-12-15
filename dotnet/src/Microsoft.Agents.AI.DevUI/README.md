@@ -3,7 +3,7 @@
 This package provides a web interface for testing and debugging AI agents during development.
 
 > [!WARNING]
-> DevUI is intended for development only. Its endpoints surface agent system instructions, tool definitions, model identifiers, and workflow structure. Do not expose DevUI to untrusted callers. By default, DevUI rejects any request whose remote endpoint is not a loopback address; see [Security](#security) below for the available options.
+> DevUI is intended for development only. Its endpoints surface agent system instructions, tool definitions, model identifiers, and workflow structure. Do not expose DevUI to untrusted callers. By default, DevUI requires a loopback network peer and loopback Host, and rejects cross-site state-changing browser requests; see [Security](#security) below for the available options.
 
 ## Installation
 
@@ -15,7 +15,10 @@ dotnet add package Microsoft.Agents.AI.Hosting.OpenAI
 
 ## Usage
 
-Add DevUI services and map the endpoint in your ASP.NET Core application:
+For single-user local development, register your configured `IChatClient` with
+`builder.Services.AddChatClient(chatClient)` as in the
+[basic usage sample](../../samples/02-agents/DevUI/DevUI_Step01_BasicUsage/Program.cs).
+Then register the agent and map the DevUI endpoints.
 
 ```csharp
 using Microsoft.Agents.AI.DevUI;
@@ -24,9 +27,14 @@ using Microsoft.Agents.AI.Hosting.OpenAI;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Register your agents
-builder.AddAIAgent("assistant", "You are a helpful assistant.")
-    .WithInMemorySessionStore(withIsolation: false); // Single-user local development only.
+// Register your configured IChatClient here.
+
+// Allow sessions without a caller key only for single-user local development.
+#pragma warning disable MAAI001 // Session storage is experimental.
+builder.AddChatClientAgent("assistant", "You are a helpful assistant.")
+    .WithInMemorySessionStore(configureIsolation: options =>
+        options.AllowMissingIsolationKey = builder.Environment.IsDevelopment());
+#pragma warning restore MAAI001
 
 // Register DevUI services
 if (builder.Environment.IsDevelopment())
@@ -55,33 +63,23 @@ app.Run();
 
 ## Sessions across conversation turns
 
-DevUI sends each turn as a separate HTTP request. The conversation ID identifies
-the conversation, but preserving an agent's `AgentSession.StateBag` between those
-requests also requires a session store on that agent's registration. The usage
-example enables this with `WithInMemorySessionStore(withIsolation: false)` for
-single-user local development. The default `withIsolation: true` requires an
-`AgentIsolationKeyProvider`; configure that provider and endpoint authorization
-when serving multiple callers, as shown in the shared hosting guide below.
+DevUI sends each turn as a separate HTTP request. To keep `AgentSession.StateBag`
+across turns, configure an `AgentSessionStore` on the `IAgentHostBuilder` returned
+by `AddChatClientAgent(...)` or by `AddAIAgent(...)` for a custom agent factory.
+The Responses endpoint uses the conversation ID to restore the session for the
+next turn. Start a new conversation in DevUI to get separate session state.
 
-This is separate from a `ChatHistoryProvider`: that provider reads and writes
-messages for the session it receives. Registering a custom history provider does
-not itself persist the enclosing session. Without an `AgentSessionStore`, the
-host creates a new agent session for the request, so a `ProviderSessionState<T>`
-initializer can run again even while DevUI is displaying the same conversation.
-`AddOpenAIConversations()` supplies the protocol's conversation storage; it does
-not replace the agent session store.
+`AddOpenAIConversations()` stores the protocol's conversation data. A custom
+`ChatHistoryProvider` manages messages for the session it receives. Neither
+persists the agent's state bag, so without a session store a
+`ProviderSessionState<T>` initializer can run again on every request.
 
-Configure the store on the `IHostedAgentBuilder` returned by `AddAIAgent(...)`,
-including when that call uses a factory to create an agent with a custom
-`ChatHistoryProvider`. Keep using the same conversation in DevUI for follow-up
-turns; starting a new conversation should create separate session state.
-
-The in-memory store is useful for local development and loses state on restart.
-Use `WithSessionStore(...)` with a persistent implementation when sessions must
-survive restarts or be shared across service instances. Authorize access to stored
-sessions and configure caller isolation as described in the
-[shared hosting guide](../../samples/04-hosting/README.md); a conversation ID alone
-does not establish ownership.
+By default, the session store requires a caller key. The example allows requests without
+a key in development because it assumes a single local user. For multiple users,
+keep the default, register an `IsolationKeyProvider` and authorize the endpoints
+as described in the [shared hosting guide](../../samples/04-hosting/README.md#choose-the-isolation-boundary).
+Use `WithSessionStore(...)` with persistent storage if sessions must survive
+restarts or be shared across instances.
 
 ## Function approvals
 
@@ -91,11 +89,15 @@ request so the decision can be matched to the exact function call shown in DevUI
 rather than trusting function details supplied by the caller.
 
 Configure a session store on every agent that exposes an
-`ApprovalRequiredAIFunction`:
+`ApprovalRequiredAIFunction` or a `HostedMcpServerTool` that requires approval:
 
 ```csharp
-builder.AddAIAgent("assistant", "You are a helpful assistant.")
-    .WithInMemorySessionStore(withIsolation: false); // Single-user local development only.
+// Single-user local development only.
+#pragma warning disable MAAI001 // Session storage is experimental.
+builder.AddChatClientAgent("assistant", "You are a helpful assistant.")
+    .WithInMemorySessionStore(configureIsolation: options =>
+        options.AllowMissingIsolationKey = builder.Environment.IsDevelopment());
+#pragma warning restore MAAI001
 ```
 
 `WithInMemorySessionStore()` preserves approvals between requests but loses them
@@ -121,21 +123,32 @@ available for continuation.
 
 ## Security
 
-DevUI exposes `/v1/entities` and `/v1/entities/{id}/info`, which return agent metadata including the system prompt (`ChatClientAgent.Instructions`). To prevent accidental disclosure, the DevUI route group is wrapped in a small endpoint filter that:
+DevUI exposes `/v1/entities` and `/v1/entities/{id}/info`, which return agent metadata including the system prompt (`ChatClientAgent.Instructions`). `AddDevUI()` also automatically applies the local peer, Host, and browser-origin checks to the standard `/v1/responses` and `/v1/conversations` paths and their descendants, regardless of where those endpoints are mapped in the application. A configured DevUI token protects the UI and entity endpoints mapped by `MapDevUI()`; it is not automatically imposed on those separately mapped standard backend routes.
 
-- Rejects requests from any non-loopback `RemoteIpAddress` with HTTP 403 by default.
-- Optionally requires a shared bearer token on every request.
+In the default local mode, DevUI:
+
+- Requires a loopback `RemoteIpAddress`.
+- Requires the `Host` header to be `localhost` or a loopback IPv4 or IPv6 address.
+- Rejects state-changing requests when `Origin` is invalid or does not match the request origin.
+- Rejects state-changing requests with `Sec-Fetch-Site: cross-site`.
+- Allows non-browser clients that send neither `Origin` nor `Sec-Fetch-Site`.
+- Optionally requires a shared bearer token on the endpoints mapped by `MapDevUI()`.
+
+Local-access and browser-request failures return HTTP 403. Missing or invalid configured tokens return HTTP 401 with `WWW-Authenticate: Bearer`. The `/meta` endpoint remains unauthenticated so the frontend can discover whether a token is required.
+
+Responses from the endpoints mapped by `MapDevUI()` and from the standard `/v1/responses` and `/v1/conversations` paths, including rejected responses, always include `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY` so other sites cannot embed DevUI in a frame (clickjacking). This applies even when `AllowRemoteAccess` is enabled. The policy is added alongside any `Content-Security-Policy` the host already sets, and other host endpoints are not affected.
 
 Configure via `DevUIOptions`:
 
 ```csharp
 builder.AddDevUI(options =>
 {
-    // Allow non-loopback callers. Set this only when the host fronts DevUI with
-    // its own authentication or network policy.
+    // Skip the built-in peer, Host, and browser-origin restrictions. Set this
+    // only when the host supplies its own network and browser-request policy.
     options.AllowRemoteAccess = true;
 
-    // Optional: require Authorization: Bearer <token> on every request.
+    // Optional: require a bearer token on the UI and entity endpoints mapped
+    // by MapDevUI(). Separately mapped standard backend routes do not inherit it.
     // Falls back to the DEVUI_AUTH_TOKEN environment variable when null.
     options.AuthToken = builder.Configuration["DevUI:AuthToken"];
 
@@ -144,6 +157,8 @@ builder.AddDevUI(options =>
 });
 ```
 
-The bundled bearer-token check uses constant-time comparison and is intended as a convenience for development scenarios. Production hosts should prefer a real ASP.NET Core authentication scheme via `ConfigureEndpoints`.
+`AllowRemoteAccess=true` skips the built-in peer, Host, and browser-origin restrictions, but it does not skip a configured bearer token on the endpoints mapped by `MapDevUI()`. The bundled token check uses constant-time comparison and is intended as a convenience for development scenarios.
 
-The DevUI route filter is not a substitute for authorization and caller isolation on separately mapped OpenAI Responses/Conversations endpoints. Protect each backend route group independently, and supply credentials compatible with that configuration. A shared DevUI token is not a per-user identity. See the [shared hosting guide](../../samples/04-hosting/README.md#development-tools).
+Automatic local backend checks are intentionally limited to the standard `/v1/responses` and `/v1/conversations` paths and their descendants. Custom OpenAI endpoint paths are not detected or protected. Neither `AuthToken` nor `ConfigureEndpoints` is automatically applied to separately mapped backend endpoints; attach host-supplied authorization directly when needed. A shared DevUI token is not a per-user identity.
+
+The built-in local checks reduce direct local-development risks; they are not a production authentication boundary and cannot authenticate the original caller when a public reverse proxy makes requests appear local. Reverse-proxied exposure requires host-owned authentication and network policy, normally with `AllowRemoteAccess=true` so the proxy traffic is evaluated by those host controls rather than DevUI's direct-loopback assumptions. See the [shared hosting guide](../../samples/04-hosting/README.md#development-tools).

@@ -19,18 +19,22 @@ to an unsafe sandbox reader. The hosted-upload helper can run on Windows.
 
 ## Prerequisites and lifecycle
 
-Set `FOUNDRY_PROJECT_ENDPOINT` and `AZURE_AI_MODEL_DEPLOYMENT_NAME`, plus either
+Set `FOUNDRY_PROJECT_ENDPOINT` and `FOUNDRY_MODEL`, plus either
 `TOOLBOX_ENDPOINT` or `TOOLBOX_NAME`. The Toolbox needs a code-interpreter tool;
 see the [Toolbox sample](../foundry_toolbox/). Authenticate local runs with
 `az login`. Deployed runs use the sandbox's managed identity.
+This sample's `azure.yaml` declares an `agent-tools` toolbox with code interpreter
+and web search and deploys it before the agent. For local runs, that toolbox must
+already exist, or you must provide the endpoint of another compatible toolbox.
 
-`ResponsesHostServer(agent=create_agent, history_source="agent_server")` creates
+`ResponsesHostServer(agent=create_agent, history_source="host_managed")` creates
 fresh clients and a Toolbox MCP connection for each request and closes their
-transports afterward. The MCP writer therefore inherits **this** request's
-platform call ID, not an earlier caller's. The outer Responses service supplies
-history; the host disables downstream model storage. An outer `store=false`
-request writes no host-managed state, but does not undo external tool side
-effects or delete uploads.
+transports afterward. This request-owned lifecycle gives the sample a clear
+cleanup boundary; `FoundryToolbox` also rebinds its MCP session to current
+platform headers if an instance is reused across requests. The outer Responses
+service supplies history; the host disables downstream model storage. An outer
+`store=false` request writes no host-managed state, but does not undo external
+tool side effects or delete uploads.
 
 Foundry session files and Toolbox code-interpreter container files are different
 resources. Reading an upload returns its text; it does not mount that upload into
@@ -75,7 +79,7 @@ uv run --script upload_file.py resources/contoso_q1_2026_report.txt \
 ```
 
 The helper's script metadata requires `azure-ai-projects>=2.3.0`, the documented
-SDK prerequisite for hosted-session file operations. The SDK uploads to
+Azure AI Projects SDK prerequisite for hosted-session file operations. That SDK uploads to
 `sample_files/contoso_q1_2026_report.txt`, relative to that
 sandbox's home directory. A portal/CLI upload to the home directory's root will
 not be visible to these tools; specify the `sample_files/` destination, or use
@@ -93,7 +97,7 @@ sandbox with the **request body** selector:
 ```
 
 The hosted platform's query-string `?agent_session_id=...` selector belongs to
-the **Invocations** protocol, not Responses. Do not rely on a local SDK accepting
+the **Invocations** protocol, not Responses. Do not rely on a local AgentServer SDK accepting
 a query selector as proof that the deployed Responses endpoint routes it.
 See the [protocol binding contract](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-sessions#how-each-protocol-binds-an-invocation-to-a-session).
 

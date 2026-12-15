@@ -1,9 +1,9 @@
 name: Python - API Compatibility
 
 on:
-  pull_request_target:
+  pull_request:
     branches: ["main"]
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
     paths:
       - "python/**"
       - ".github/scripts/check_python_api_compatibility.py"
@@ -30,17 +30,35 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      # GITHUB_TOKEN label changes do not emit a labeled workflow event.
+      - name: Determine breaking-change acknowledgement
+        id: breaking_change
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            // Inline, because the checkout is the base commit and may not have the title parser.
+            const pr = context.payload.pull_request;
+            const labeled = pr.labels.some((label) => label.name.toLowerCase() === 'breaking change');
+            const bang = /^[A-Za-z]+(\([^()]*\))?!: /.test(pr.title);
+            const legacy = /^(?:(?:Python|\.NET):\s*)*\[BREAKING\](?=\s|$)/i.test(pr.title);
+            core.setOutput('acknowledged', String(labeled || bang || legacy));
+
       - name: Set up uv
-        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
-          version: "0.12.9"
+          version-file: "python/pyproject.toml"
+          python-version: "3.13"
 
       - name: Compare public API with the PR base
         working-directory: ${{ runner.temp }}
         env:
-          BREAKING_CHANGE_ACKNOWLEDGED: ${{ contains(github.event.pull_request.labels.*.name, 'breaking change') }}
+          BREAKING_CHANGE_ACKNOWLEDGED: ${{ steps.breaking_change.outputs.acknowledged }}
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # The repository can be private, so git needs the read-only token to read PR refs.
+          GIT_READ_TOKEN: ${{ github.token }}
+          # The API check needs no LFS assets, so git archive keeps the pointer files.
+          GIT_LFS_SKIP_SMUDGE: "1"
           PR_NUMBER: ${{ github.event.pull_request.number }}
           UV_NO_CONFIG: "1"
         shell: bash
@@ -56,8 +74,15 @@ jobs:
             exit 0
           }
 
+          git_auth=(
+            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(
+              printf 'x-access-token:%s' "$GIT_READ_TOKEN" | base64 -w0
+            )"
+          )
+          unset GIT_READ_TOKEN
+
           set +e
-          git ls-remote \
+          git "${git_auth[@]}" ls-remote \
             --exit-code \
             --refs \
             "https://github.com/$GITHUB_REPOSITORY.git" \
@@ -72,12 +97,14 @@ jobs:
             exit "$ref_status"
           fi
 
-          git -C "$GITHUB_WORKSPACE" fetch \
+          git "${git_auth[@]}" -C "$GITHUB_WORKSPACE" fetch \
             --no-tags \
             --no-recurse-submodules \
             --depth=2 \
             "https://github.com/$GITHUB_REPOSITORY.git" \
             "refs/pull/$PR_NUMBER/merge"
+
+          unset git_auth
 
           MERGE_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse --verify 'FETCH_HEAD^{commit}')"
           BASE_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse "$MERGE_SHA^1")"
@@ -97,11 +124,16 @@ jobs:
 
           git -C "$GITHUB_WORKSPACE" show "$BASE_SHA:.github/scripts/check_python_api_compatibility.py" \
             > "$RUNNER_TEMP/check_python_api_compatibility.py"
-          git -C "$GITHUB_WORKSPACE" show "$BASE_SHA:python/pyproject.toml" \
-            > "$RUNNER_TEMP/python-pyproject.toml"
-
-          griffe_requirement="$(
-            python3 - "$RUNNER_TEMP/python-pyproject.toml" <<'PY'
+          if git -C "$GITHUB_WORKSPACE" cat-file -e \
+            "$BASE_SHA:python/tooling/requirements-api-compatibility.txt" 2>/dev/null; then
+            git -C "$GITHUB_WORKSPACE" show \
+              "$BASE_SHA:python/tooling/requirements-api-compatibility.txt" \
+              > "$RUNNER_TEMP/python-api-compatibility-requirements.txt"
+          else
+            git -C "$GITHUB_WORKSPACE" show "$BASE_SHA:python/pyproject.toml" \
+              > "$RUNNER_TEMP/python-base-pyproject.toml"
+            python3 - "$RUNNER_TEMP/python-base-pyproject.toml" \
+              > "$RUNNER_TEMP/python-api-compatibility-requirements.txt" <<'PY'
           import sys
           import tomllib
 
@@ -112,6 +144,21 @@ jobs:
           ]
           if len(requirements) != 1:
               raise SystemExit("Expected exactly one Griffe development dependency")
+          print(requirements[0])
+          PY
+          fi
+
+          griffe_requirement="$(
+            python3 - "$RUNNER_TEMP/python-api-compatibility-requirements.txt" <<'PY'
+          import sys
+
+          requirements = [
+              line.strip()
+              for line in open(sys.argv[1], encoding="utf-8")
+              if line.strip() and not line.lstrip().startswith("#")
+          ]
+          if len(requirements) != 1:
+              raise SystemExit("Expected exactly one Griffe tool requirement")
           print(requirements[0])
           PY
           )"
@@ -125,7 +172,10 @@ jobs:
             args+=(--acknowledge-breaking-changes)
           fi
 
-          uv --no-config run \
+          env -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL -u UV_EXTRA_INDEX_URL -u UV_FIND_LINKS \
+            uv --no-config run \
             --no-project \
+            --default-index https://pypi.org/simple \
+            --exclude-newer "7 days" \
             --with "$griffe_requirement" \
             python "$RUNNER_TEMP/check_python_api_compatibility.py" "${args[@]}"
