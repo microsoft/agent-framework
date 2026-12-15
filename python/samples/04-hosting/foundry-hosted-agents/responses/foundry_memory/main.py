@@ -3,7 +3,7 @@
 # dependencies = [
 #     "agent-framework-core",
 #     "agent-framework-foundry",
-#     "agent-framework-foundry-hosting",
+#     "agent-framework-foundry-hosting-responses",
 #     "azure-ai-agentserver-core>=2.1.0,<3",
 #     "azure-ai-projects>=2.2.0,<2.8.0",
 #     "azure-identity",

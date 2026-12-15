@@ -1545,7 +1545,7 @@ def test_agent_response_value_parses_final_message_with_response_format() -> Non
         response_format=OutputModel,
     )
 
-    assert response.text == '{"skill_name": "building-permit-compliance"}{"response": "Hello"}'
+    assert response.text == '{"skill_name": "building-permit-compliance"}\n{"response": "Hello"}'
     assert response.value is not None
     assert response.value.response == "Hello"
 
@@ -2254,7 +2254,19 @@ def test_agent_run_response_init_none_messages() -> None:
 
 def test_agent_run_response_text_property(chat_message: Message) -> None:
     response = AgentResponse(messages=[chat_message, chat_message])
-    assert response.text == "HelloHello"
+    assert response.text == "Hello\nHello"
+
+
+def test_agent_run_response_text_separates_messages_around_tool_calls() -> None:
+    # A preamble before a tool call and the final answer are separate messages and must not run together
+    response = AgentResponse(
+        messages=[
+            Message("assistant", [Content.from_text("Let me check."), Content.from_function_call("c1", "get_weather")]),
+            Message("tool", [Content.from_function_result("c1", result="sunny")]),
+            Message("assistant", ["It is sunny."]),
+        ]
+    )
+    assert response.text == "Let me check.\nIt is sunny."
 
 
 def test_agent_run_response_text_property_empty() -> None:
@@ -4094,6 +4106,43 @@ def test_content_shallow_copy_preserves_raw_representation() -> None:
     cloned = copy.copy(Content.from_text("hello", raw_representation=raw))
 
     assert cloned.raw_representation is raw
+
+
+def test_message_shallow_copy_preserves_runtime_references_and_extra_attributes() -> None:
+    raw = _NonCopyableRaw()
+    message = Message("assistant", ["hello"], raw_representation=raw)
+    vars(message)["extra"] = object()
+
+    cloned = copy(message)
+
+    assert cloned.contents is message.contents
+    assert cloned.additional_properties is message.additional_properties
+    assert cloned.raw_representation is raw
+    assert vars(cloned)["extra"] is vars(message)["extra"]
+    cloned.author_name = "copy"
+    assert message.author_name is None
+
+
+def test_message_shallow_copy_preserves_subclass_slots_and_copy_override() -> None:
+    class ProviderMessage(Message):
+        __slots__ = ("provider_data",)
+        provider_data: object
+
+        def __copy__(self) -> Message:
+            cloned = super().__copy__()
+            cloned.author_name = "provider"
+            return cloned
+
+    message = ProviderMessage("assistant", ["hello"])
+    message.provider_data = object()
+
+    cloned = copy(message)
+
+    assert isinstance(cloned, ProviderMessage)
+    assert cloned.provider_data is message.provider_data
+    assert cloned.text == "hello"
+    assert cloned.author_name == "provider"
+    assert message.author_name is None
 
 
 def test_message_deepcopy_preserves_raw_representation():

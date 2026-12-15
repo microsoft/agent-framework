@@ -1,5 +1,5 @@
 # /// script
-# dependencies = ["agent-framework-foundry-hosting", "httpx"]
+# dependencies = ["agent-framework-foundry-hosting-responses", "agent-framework-foundry-hosting-invocations", "httpx"]
 # ///
 # Copyright (c) Microsoft. All rights reserved.
 

@@ -27,7 +27,8 @@ dotnet/samples/
 │   │   ├── google-gemini/             # Google Gemini provider sample
 │   │   ├── ollama/                    # Ollama provider sample
 │   │   ├── onnx/                      # ONNX Runtime provider sample
-│   │   └── openai/                    # OpenAI provider samples
+│   │   ├── openai/                    # OpenAI provider samples
+│   │   └── systemone/                 # System One (Foundry Microsoft-Decision-1.1) decision API samples
 │   ├── AgentOpenTelemetry/            # OpenTelemetry integration
 │   ├── AgentSkills/                   # Agent skills patterns
 │   ├── AgentWithMemory/               # Memory providers (chat history, Mem0, Valkey, Foundry, AgentMemory)

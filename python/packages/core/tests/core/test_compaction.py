@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from agent_framework import (
+    EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
     GROUP_ANNOTATION_KEY,
     GROUP_HAS_REASONING_KEY,
@@ -43,6 +44,7 @@ from agent_framework._compaction import (
     _completed_function_calls,
     _format_summary_message,
     _function_call_result_pairs,
+    _reconcile_compaction_summaries,
     _select_summary_input_groups,
     _serialize_message,
     _unambiguous_approval_pairs,
@@ -206,6 +208,39 @@ def _group_unknown_value(message: Message, key: str) -> Any:
     if not isinstance(annotation, dict):
         return None
     return annotation.get(key)
+
+
+def test_reconciliation_clears_stale_exclusion_when_only_source_is_annotated() -> None:
+    source = Message(
+        "assistant",
+        ["original"],
+        additional_properties={
+            GROUP_ANNOTATION_KEY: {SUMMARIZED_BY_SUMMARY_ID_KEY: "missing"},
+            EXCLUDED_KEY: True,
+            EXCLUDE_REASON_KEY: "summarized",
+        },
+    )
+
+    _reconcile_compaction_summaries([source], [], {id(source)})
+
+    assert EXCLUDED_KEY not in source.additional_properties
+    assert EXCLUDE_REASON_KEY not in source.additional_properties
+    assert SUMMARIZED_BY_SUMMARY_ID_KEY not in source.additional_properties[GROUP_ANNOTATION_KEY]
+
+
+def test_reconciliation_inserts_summary_when_only_working_message_is_annotated() -> None:
+    source = Message("assistant", ["original"], message_id="source")
+    messages = [source]
+    summary = Message(
+        "user",
+        ["summary"],
+        message_id="summary",
+        additional_properties={GROUP_ANNOTATION_KEY: {SUMMARY_OF_MESSAGE_IDS_KEY: ["source"]}},
+    )
+
+    _reconcile_compaction_summaries(messages, [summary], {id(source)})
+
+    assert messages == [summary, source]
 
 
 def test_group_annotations_keep_tool_call_and_tool_result_atomic() -> None:

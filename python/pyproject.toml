@@ -101,6 +101,9 @@ agent-framework-devui = { workspace = true }
 agent-framework-duckdb = { workspace = true }
 agent-framework-foundry = { workspace = true }
 agent-framework-foundry-hosting = { workspace = true }
+agent-framework-foundry-hosting-a2a = { workspace = true }
+agent-framework-foundry-hosting-invocations = { workspace = true }
+agent-framework-foundry-hosting-responses = { workspace = true }
 agent-framework-foundry-local = { workspace = true }
 agent-framework-gemini = { workspace = true }
 agent-framework-github-copilot = { workspace = true }
