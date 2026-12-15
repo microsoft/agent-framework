@@ -211,6 +211,42 @@ def _restore_pending_function_settlement_messages(
     return restored
 
 
+def _pending_function_settlement_results_are_present(
+    session: AgentSession | None,
+    messages: Sequence[Message],
+) -> bool:
+    """Return whether every retained result is present in the history just persisted."""
+    record = _load_pending_function_settlement(session)
+    if record is None:
+        return False
+    expected = [
+        content.to_dict()
+        for message in _restore_pending_function_settlement_messages(record)
+        for content in message.contents
+        if content.type == "function_result"
+    ]
+    if not expected:
+        return False
+    available = [
+        content.to_dict()
+        for message in messages
+        for content in message.contents
+        if content.type == "function_result"
+    ]
+    for result in expected:
+        try:
+            available.remove(result)
+        except ValueError:
+            return False
+    return True
+
+
+def _clear_pending_function_settlement(session: AgentSession | None) -> None:
+    """Clear recovery only after its results have reached their history owner."""
+    if session is not None:
+        session.state.pop(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY, None)
+
+
 def _filter_pending_settlement_replays(  # pyright: ignore[reportUnusedFunction]
     messages: Sequence[Message], record: Mapping[str, Any]
 ) -> list[Message]:
@@ -330,29 +366,51 @@ def _pair_calls_with_results(
         for completed_call, group in completed_function_results
         if (results := [copy.copy(content) for content in group if content.type == "function_result"])
     ]
-    calls: list[Content] = []
-    results: list[Content] = []
+    calls_with_ids: list[tuple[Content, str]] = []
     for function_call in function_calls:
         call = _underlying_function_call(function_call)
-        if call.type != "function_call" or call.call_id is None:
+        if call.type == "function_call" and call.call_id is not None:
+            calls_with_ids.append((call, call.call_id))
+    result_groups: list[list[Content] | None] = [None] * len(calls_with_ids)
+
+    # Reserve every exact occurrence match before the call_id fallback. Otherwise an earlier id-less call could
+    # consume a result that belongs to a later call with a known occurrence id.
+    for call_index, (call, _) in enumerate(calls_with_ids):
+        if call.id is None:
             continue
-        slot = next((i for i, (done, _) in enumerate(unused) if call.id is not None and done.id == call.id), None)
-        if slot is None:
-            slot = next((i for i, (done, _) in enumerate(unused) if done.call_id == call.call_id), None)
-        calls.append(call)
+        slot = next((i for i, (done, _) in enumerate(unused) if done.id == call.id), None)
         if slot is not None:
-            results.extend(unused.pop(slot)[1])
+            result_groups[call_index] = unused.pop(slot)[1]
+
+    for call_index, (call, call_id) in enumerate(calls_with_ids):
+        if result_groups[call_index] is not None:
+            continue
+        slot = next(
+            (
+                i
+                for i, (done, _) in enumerate(unused)
+                if done.call_id == call_id and (call.id is None or done.id is None)
+            ),
+            None,
+        )
+        if slot is not None:
+            result_groups[call_index] = unused.pop(slot)[1]
+
+    results: list[Content] = []
+    for (call, call_id), group in zip(calls_with_ids, result_groups, strict=True):
+        if group is not None:
+            results.extend(group)
         else:
             results.append(
                 Content.from_function_result(
-                    call_id=call.call_id,
+                    call_id=call_id,
                     id=call.id,
                     result=error_result,
                     exception=error_exception,
                     additional_properties=call.additional_properties,
                 )
             )
-    return calls, results
+    return [call for call, _ in calls_with_ids], results
 
 
 async def _abort_function_batch(
@@ -364,6 +422,7 @@ async def _abort_function_batch(
     recovery_enabled: bool,
     settle: Callable[[Sequence[Content]], Awaitable[None]] | None,
     replay: bool,
+    assistant_messages: Sequence[Message] = (),
 ) -> None:
     """Keep what a fail-closed abort leaves behind, so the session stays usable and the caller can retry.
 
@@ -393,7 +452,11 @@ async def _abort_function_batch(
     if recovery_enabled:
         record = [Message(role="tool", contents=results)]
         if not replay:
-            record.insert(0, Message(role="assistant", contents=[copy.copy(call) for call in calls]))
+            assistant_transcript = [copy.copy(message) for message in assistant_messages if message.role == "assistant"]
+            if assistant_transcript:
+                record[:0] = assistant_transcript
+            else:
+                record.insert(0, Message(role="assistant", contents=[copy.copy(call) for call in calls]))
         _record_pending_function_settlement(session, input_messages=recovery_input_messages, transcript_messages=record)
     if settle is not None:
         answered = {result.call_id for result in results}
@@ -5929,6 +5992,7 @@ class _FunctionProcessingResult:
     streaming_updates: tuple[ChatResponseUpdate, ...] = ()
     middleware_terminated: bool = False
     fresh_results: tuple[Content, ...] = ()
+    caller_owned_results: bool = False
 
 
 def _fresh_results_of(contents: Iterable[Content]) -> tuple[Content, ...]:
@@ -6221,6 +6285,7 @@ async def _resolve_deferred_mixed_pause_calls(
         for content in terminal_contents
     )
     response_messages, streaming_updates = _messages_and_updates_for_terminal_contents(terminal_contents)
+    fresh_results = _fresh_results_of(terminal_contents)
     action: Literal["return", "continue", "stop"] = "continue"
     if should_terminate or requires_user_input:
         action = "return"
@@ -6233,6 +6298,8 @@ async def _resolve_deferred_mixed_pause_calls(
         response_messages=response_messages,
         streaming_updates=streaming_updates,
         middleware_terminated=should_terminate,
+        fresh_results=fresh_results,
+        caller_owned_results=bool(host_result_ids and fresh_results),
     )
 
 
@@ -6581,8 +6648,8 @@ async def _resolve_approval_responses(
         response_messages=response_messages,
         streaming_updates=streaming_updates,
         middleware_terminated=should_terminate,
-        # The caller owns a Host's result in a mixed batch, so a settlement without it would leave its call open.
-        fresh_results=() if host_result_ids else _fresh_results_of(terminal_contents),
+        fresh_results=_fresh_results_of(terminal_contents),
+        caller_owned_results=bool(host_result_ids and _fresh_results_of(terminal_contents)),
     )
 
 
@@ -6882,11 +6949,59 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     options=target.options,
                 )
         except Exception:
+            _record_pending_function_settlement(
+                target.invocation_session,
+                input_messages=(),
+                transcript_messages=[Message(role="tool", contents=[copy.copy(result) for result in results])],
+            )
             logger.warning(
                 "Failed to settle dangling function calls on the service-managed conversation; "
                 "the next request over this conversation may be rejected by the service.",
                 exc_info=True,
             )
+
+    async def _retain_service_results_for_retry(
+        self,
+        session: AgentSession | None,
+        input_messages: Sequence[Message],
+        results: Sequence[Content],
+    ) -> None:
+        """Keep local results when a Host-owned result must be resubmitted with them."""
+        from ._types import Message
+
+        if results:
+            _record_pending_function_settlement(
+                session,
+                input_messages=input_messages,
+                transcript_messages=[Message(role="tool", contents=[copy.copy(result) for result in results])],
+            )
+
+    def _model_failure_handler(
+        self,
+        target: _SettlementTarget,
+        results: Sequence[Content],
+        *,
+        caller_owned_results: bool,
+        recovery_input_messages: Sequence[Message],
+    ) -> Callable[[], Awaitable[None]]:
+        if caller_owned_results:
+            return partial(
+                self._retain_service_results_for_retry,
+                target.invocation_session,
+                recovery_input_messages,
+                results,
+            )
+        return partial(self._settle_service_results, target, results)
+
+    @staticmethod
+    def _clear_service_recovery_after_request(
+        session: AgentSession | None,
+        messages: Sequence[Message],
+        *,
+        recovery_enabled: bool,
+    ) -> None:
+        if not recovery_enabled and _pending_function_settlement_results_are_present(session, messages):
+            _clear_pending_function_settlement(session)
 
     def _get_function_middleware_pipeline(
         self,
@@ -7017,13 +7132,18 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         _keep_results_behind_their_calls(prepared_messages)
 
         # Phase 2: alternate model turns and local execution until a terminal response or safety limit is reached.
-        # `fresh_results` holds the results that no accepted model request has carried yet. If the next request
-        # fails, the service-managed conversation gets them in a settlement request.
+        # If the next request fails, `fresh_results` are settled unless a mixed Host batch still needs its caller.
         fresh_results = approval_processing.fresh_results
+        caller_owned_results = approval_processing.caller_owned_results
         for attempt_idx in range(attempt_start, max_iterations):
             budget_state["attempt_count"] = attempt_idx + 1
             on_invalidated = _response_invalidation_cleanup(invocation_session, budget_state)
-            on_failure = partial(self._settle_service_results, target, fresh_results)
+            on_failure = self._model_failure_handler(
+                target,
+                fresh_results,
+                caller_owned_results=caller_owned_results,
+                recovery_input_messages=recovery_input_messages,
+            )
             response = cast(
                 ChatResponse[Any],
                 await _await_provider_call(
@@ -7038,6 +7158,12 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     client_kwargs=request_kwargs,
                 ),
             )
+            self._clear_service_recovery_after_request(
+                invocation_session,
+                prepared_messages,
+                recovery_enabled=recovery_enabled,
+            )
+            caller_owned_results = False
             # Compaction inserts summaries only into prepared_messages while its exclusion
             # flags land on Message objects shared with the transcript. Reconcile summaries
             # supported entirely by transcript-owned messages before returning or persisting
@@ -7081,6 +7207,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     recovery_enabled=recovery_enabled,
                     settle=partial(self._settle_service_results, target),
                     replay=False,
+                    assistant_messages=response.messages,
                 )
                 raise
             if recovery_enabled:
@@ -7128,7 +7255,12 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             )
         options["tool_choice"] = "none"
         on_invalidated = _response_invalidation_cleanup(invocation_session, budget_state)
-        on_failure = partial(self._settle_service_results, target, fresh_results)
+        on_failure = self._model_failure_handler(
+            target,
+            fresh_results,
+            caller_owned_results=caller_owned_results,
+            recovery_input_messages=recovery_input_messages,
+        )
         response = cast(
             ChatResponse[Any],
             await _await_provider_call(
@@ -7142,6 +7274,11 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                 tokenizer=tokenizer,
                 client_kwargs=request_kwargs,
             ),
+        )
+        self._clear_service_recovery_after_request(
+            invocation_session,
+            prepared_messages,
+            recovery_enabled=recovery_enabled,
         )
         # See the Phase 2 reconciliation: the final no-tools call can compact further
         # groups, so those summaries must also reach the returned transcript.
@@ -7360,13 +7497,18 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
         _keep_results_behind_their_calls(prepared_messages)
 
         # Phase 2: stream each model turn, finalize it, execute its calls, then advance the transcript.
-        # `fresh_results` holds the results that no accepted model request has carried yet. If the next request
-        # fails, the service-managed conversation gets them in a settlement request.
+        # If the next request fails, `fresh_results` are settled unless a mixed Host batch still needs its caller.
         fresh_results = approval_processing.fresh_results
+        caller_owned_results = approval_processing.caller_owned_results
         for attempt_idx in range(attempt_start, max_iterations):
             budget_state["attempt_count"] = attempt_idx + 1
             on_invalidated = _response_invalidation_cleanup(invocation_session, budget_state, invalidation_error)
-            on_failure = partial(self._settle_service_results, target, fresh_results)
+            on_failure = self._model_failure_handler(
+                target,
+                fresh_results,
+                caller_owned_results=caller_owned_results,
+                recovery_input_messages=recovery_input_messages,
+            )
             inner_stream = cast(
                 "ResponseStream[ChatResponseUpdate, ChatResponse[Any]]",
                 await _await_provider_call(
@@ -7445,6 +7587,12 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     yield project_cumulative_usage(update)
 
                 response = await _await_provider_call(inner_stream.get_final_response, on_invalidated)
+            self._clear_service_recovery_after_request(
+                invocation_session,
+                prepared_messages,
+                recovery_enabled=recovery_enabled,
+            )
+            caller_owned_results = False
             if usage_correction := finish_usage_turn(response.usage_details):
                 yield usage_correction
             fallback_added = False
@@ -7488,6 +7636,7 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     recovery_enabled=recovery_enabled,
                     settle=partial(self._settle_service_results, target),
                     replay=False,
+                    assistant_messages=response.messages,
                 )
                 raise
             if recovery_enabled:
@@ -7536,7 +7685,12 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
             )
         options["tool_choice"] = "none"
         on_invalidated = _response_invalidation_cleanup(invocation_session, budget_state, invalidation_error)
-        on_failure = partial(self._settle_service_results, target, fresh_results)
+        on_failure = self._model_failure_handler(
+            target,
+            fresh_results,
+            caller_owned_results=caller_owned_results,
+            recovery_input_messages=recovery_input_messages,
+        )
         final_inner_stream = cast(
             "ResponseStream[ChatResponseUpdate, ChatResponse[Any]]",
             await _await_provider_call(
@@ -7560,6 +7714,11 @@ class FunctionInvocationLayer(Generic[OptionsCoT]):
                     continue
                 yield project_cumulative_usage(update)
             final_response = await _await_provider_call(final_inner_stream.get_final_response, on_invalidated)
+        self._clear_service_recovery_after_request(
+            invocation_session,
+            prepared_messages,
+            recovery_enabled=recovery_enabled,
+        )
         if usage_correction := finish_usage_turn(final_response.usage_details):
             yield usage_correction
         fallback_added = _ensure_function_invocation_limit_fallback_response(final_response)

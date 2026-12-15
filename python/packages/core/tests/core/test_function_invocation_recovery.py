@@ -486,6 +486,97 @@ async def test_aborted_deferred_mixed_batch_settles_service_conversation_with_ho
 
 
 @stream_modes
+async def test_failed_mixed_host_resume_keeps_local_result_for_retry(
+    chat_client_base: "MockBaseChatClient", stream: bool
+) -> None:
+    """A failed request cannot settle a mixed batch without the caller-owned Host result."""
+    runs: list[str] = []
+
+    @tool(name="local_tool", approval_mode="never_require")
+    def local_tool() -> str:
+        runs.append("local")
+        return "local-result"
+
+    host_tool = FunctionTool(name="host_tool", func=None, description="Executed by the caller.")
+    store_history_on_service(chat_client_base)
+    recorder = RecordRequests()
+    agent = Agent(
+        client=chat_client_base,
+        tools=[local_tool, host_tool],
+        middleware=[recorder, FailProviderCall(2)],
+    )
+    session = agent.create_session()
+    script_turns(
+        chat_client_base,
+        [call("h1", "host_tool"), call("l1", "local_tool")],
+        stream=stream,
+        conversation_id="resp_1",
+    )
+    host_result = host_result_message(await run_agent(agent, "go", session, stream=stream))
+
+    with pytest.raises(RuntimeError, match="model down"):
+        await run_agent(agent, host_result, session, stream=stream)
+
+    assert runs == ["local"]
+    assert settlement_record_results(session) == [("l1", "local-result", None)]
+    assert session.service_session_id == "resp_1"
+
+    script_turns(chat_client_base, ["final"], stream=stream, conversation_id="resp_2")
+    retry = await run_agent(agent, host_result, session, stream=stream)
+
+    assert retry.text == "final"
+    assert runs == ["local"]
+    assert recorder.requests[-1].result_call_ids == ["h1", "l1"]
+    assert session.state.get(PENDING_SETTLEMENT_STATE_KEY) is None
+    assert session.service_session_id == "resp_2"
+
+
+@stream_modes
+async def test_failed_mixed_host_approval_keeps_local_result_for_retry(
+    chat_client_base: "MockBaseChatClient", stream: bool
+) -> None:
+    """A local approval result stays recoverable when its sibling Host result belongs to the caller."""
+    runs: list[str] = []
+
+    @tool(name="guarded", approval_mode="always_require")
+    def guarded() -> str:
+        runs.append("guarded")
+        return "guarded-result"
+
+    host_tool = FunctionTool(name="host_tool", func=None, description="Executed by the caller.")
+    store_history_on_service(chat_client_base)
+    recorder = RecordRequests()
+    agent = Agent(
+        client=chat_client_base,
+        tools=[guarded, host_tool],
+        middleware=[recorder, FailProviderCall(2)],
+    )
+    session = agent.create_session()
+    script_turns(
+        chat_client_base,
+        [call("h1", "host_tool"), call("g1", "guarded")],
+        stream=stream,
+        conversation_id="resp_1",
+    )
+    paused = await run_agent(agent, "go", session, stream=stream)
+    resume = [host_result_message(paused), approval_response_message(paused)]
+
+    with pytest.raises(RuntimeError, match="model down"):
+        await run_agent(agent, resume, session, stream=stream)
+
+    assert runs == ["guarded"]
+    assert settlement_record_results(session) == [("g1", "guarded-result", None)]
+
+    script_turns(chat_client_base, ["final"], stream=stream, conversation_id="resp_2")
+    completed = await run_agent(agent, resume, session, stream=stream)
+
+    assert completed.text == "final"
+    assert runs == ["guarded"]
+    assert recorder.requests[-1].result_call_ids == ["h1", "g1"]
+    assert session.state.get(PENDING_SETTLEMENT_STATE_KEY) is None
+
+
+@stream_modes
 async def test_aborted_approved_replay_settles_service_conversation(
     chat_client_base: "MockBaseChatClient", stream: bool
 ) -> None:
@@ -873,9 +964,11 @@ async def test_failed_settlement_keeps_the_model_error_and_the_continuation(
     chat_client_base: "MockBaseChatClient", stream: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The settlement request is best effort. When it fails too, the caller still gets the model error."""
+    runs: list[str] = []
 
     @tool(name="lookup", approval_mode="never_require")
     def lookup() -> str:
+        runs.append("lookup")
         return "found"
 
     agent, recorder, session = service_managed_agent(chat_client_base, [lookup], FailProviderCall(2, 3))
@@ -890,6 +983,15 @@ async def test_failed_settlement_keeps_the_model_error_and_the_continuation(
     assert len(recorder.requests) == 3
     assert "Failed to settle dangling function calls" in caplog.text
     assert session.service_session_id == "resp_1"
+    assert settlement_record_results(session) == [("c1", "found", None)]
+
+    script_turns(chat_client_base, ["done"], stream=stream, conversation_id="resp_2")
+    retry = await run_agent(agent, None, session, stream=stream)
+
+    assert retry.text == "done"
+    assert runs == ["lookup"]
+    assert recorder.requests[-1].result_call_ids == ["c1"]
+    assert session.state.get(PENDING_SETTLEMENT_STATE_KEY) is None
 
 
 @stream_modes
@@ -936,6 +1038,44 @@ async def test_failed_model_call_on_local_history_sends_no_settlement_request(
 
     assert len(recorder.requests) == 2
     assert settlement_record_results(session) == [("c1", "found", None)]
+
+
+@stream_modes
+async def test_per_service_history_keeps_recovery_until_results_are_saved(
+    chat_client_base: "MockBaseChatClient", stream: bool
+) -> None:
+    """A terminal tool result stays recoverable until a later service-call write stores it."""
+    runs: list[str] = []
+
+    @tool(name="halt", approval_mode="never_require")
+    def halt() -> str:
+        runs.append("halt")
+        raise MiddlewareTermination(result="stopped")
+
+    provider = InMemoryHistoryProvider()
+    agent = Agent(
+        client=chat_client_base,
+        tools=[halt],
+        context_providers=[provider],
+        middleware=[StrictToolPairing()],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+    script_turns(chat_client_base, [call("c1", "halt")], ["done"], stream=stream)
+
+    stopped = await run_agent(agent, "go", session, stream=stream)
+
+    assert describe(stopped.messages) == ["assistant:function_call:c1", "tool:function_result:c1"]
+    assert stopped.messages[-1].contents[0].result == "stopped"
+    assert runs == ["halt"]
+    assert session.state.get(PENDING_SETTLEMENT_STATE_KEY) is not None
+
+    completed = await run_agent(agent, None, session, stream=stream)
+
+    assert completed.text == "done"
+    assert runs == ["halt"]
+    assert session.state.get(PENDING_SETTLEMENT_STATE_KEY) is None
+    assert settlement_record_results(session) == []
 
 
 @stream_modes
@@ -995,7 +1135,7 @@ async def test_provider_stream_failure_hook_ignores_errors_thrown_in_by_the_cons
     async def on_failure() -> None:
         failures.append("failure")
 
-    iterator = cast("AsyncGenerator[int, None]", _iterate_provider_stream(stream(), lambda error: None, on_failure))
+    iterator = cast(AsyncGenerator[int, None], _iterate_provider_stream(stream(), lambda error: None, on_failure))
     assert await anext(iterator) == 1
     with pytest.raises(RuntimeError, match="from the consumer"):
         await iterator.athrow(RuntimeError("from the consumer"))
@@ -1874,6 +2014,42 @@ def test_pairing_serves_each_completed_group_to_one_call() -> None:
     )
 
     assert [(result.result, result.exception) for result in results] == [("real", None), ("aborted", "Abort")]
+
+
+def test_pairing_reserves_known_occurrences_before_call_id_fallback() -> None:
+    """An earlier id-less call must not take a result that exactly matches a later occurrence."""
+    idless = call("c", "lookup")
+    exact = call("c", "lookup", occurrence_id="occ-2")
+
+    _, results = _pair_calls_with_results(
+        [idless, exact],
+        [
+            (exact, [Content.from_function_result(call_id="c", id="occ-2", result="exact")]),
+            (idless, [Content.from_function_result(call_id="c", result="fallback")]),
+        ],
+        error_result="aborted",
+        error_exception="Abort",
+    )
+
+    assert [result.result for result in results] == ["fallback", "exact"]
+
+
+def test_pairing_does_not_fallback_between_different_known_occurrences() -> None:
+    """A reused provider call id cannot pair results with a different known occurrence."""
+    call_1 = call("c", "lookup", occurrence_id="occ-1")
+    call_2 = call("c", "lookup", occurrence_id="occ-2")
+
+    _, results = _pair_calls_with_results(
+        [call_1, call_2],
+        [(call("c", "lookup", occurrence_id="other"), [Content.from_function_result(call_id="c", result="wrong")])],
+        error_result="aborted",
+        error_exception="Abort",
+    )
+
+    assert [(result.result, result.exception) for result in results] == [
+        ("aborted", "Abort"),
+        ("aborted", "Abort"),
+    ]
 
 
 def test_pairing_gives_a_call_without_results_one_error_result() -> None:

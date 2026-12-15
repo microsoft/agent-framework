@@ -1886,6 +1886,17 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
                 context=service_call_context,
                 state=self._session.state.setdefault(provider.source_id, {}),
             )
+            if provider.store_inputs:
+                from ._tools import (
+                    _clear_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
+                    _pending_function_settlement_results_are_present,  # pyright: ignore[reportPrivateUsage]
+                )
+
+                if _pending_function_settlement_results_are_present(
+                    self._session,
+                    service_call_context.get_messages(include_input=True, include_response=True),
+                ):
+                    _clear_pending_function_settlement(self._session)
 
     def _strip_local_conversation_id(self, context: ChatContext) -> None:
         """Remove the local sentinel before the leaf chat client is invoked."""

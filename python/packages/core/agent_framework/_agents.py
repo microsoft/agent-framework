@@ -661,10 +661,17 @@ class BaseAgent(SerializationMixin):
                 context=context,
                 state=provider_session.state.setdefault(provider.source_id, {}),
             )
-        if provider_session is not None and not only_per_turn and not in_loop_iteration:
-            from ._tools import _PENDING_FUNCTION_SETTLEMENT_STATE_KEY  # pyright: ignore[reportPrivateUsage]
+            if isinstance(provider, HistoryProvider) and provider.store_inputs:
+                from ._tools import (
+                    _clear_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
+                    _pending_function_settlement_results_are_present,  # pyright: ignore[reportPrivateUsage]
+                )
 
-            provider_session.state.pop(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY, None)
+                if _pending_function_settlement_results_are_present(
+                    provider_session,
+                    context.get_messages(include_input=True, include_response=True),
+                ):
+                    _clear_pending_function_settlement(provider_session)
 
     def as_tool(
         self,
