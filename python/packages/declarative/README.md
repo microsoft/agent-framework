@@ -22,9 +22,32 @@ This package ships at two different stability levels:
   **experimental** and may change or be removed in future versions without notice.
   Using any of these symbols emits an `ExperimentalWarning` on first use.
 
+`WorkflowFactory` creates its default `AgentFactory` lazily when loading an
+agent definition from the workflow's `agents` section, including references to
+agent YAML files. That path uses the experimental declarative-agent APIs and
+emits the corresponding warning. When no custom `agent_factory` is supplied,
+`WorkflowFactory` loads `env_file` during initialization, independently of agent
+creation. Workflow expressions such as `=Env.NAME` can read those variables when
+`restrict_env_to_configuration=False`; explicit `configuration` values still
+take precedence.
+
+Workflows containing only workflow actions use the stable workflow APIs. To use
+agents through that surface, create them with the appropriate client and pass
+them through `WorkflowFactory(agents=...)` or `register_agent(...)`. Registered
+agents take precedence over matching YAML definitions and bypass declarative
+agent loading.
+
 ## Declarative features
 
 The declarative packages provides support for building agents based on a declarative yaml specification.
+
+## Agent loading diagnostics
+
+When workflow agent creation fails, the error log identifies the agent and exception
+type without including the raw exception message, which can contain referenced-file
+content. The raised `DeclarativeWorkflowError` retains the original error details and
+exception cause for application diagnostics. Applications must not expose those details
+to callers who are not authorized to read the referenced configuration.
 
 ## HTTP request client ownership and cookies
 

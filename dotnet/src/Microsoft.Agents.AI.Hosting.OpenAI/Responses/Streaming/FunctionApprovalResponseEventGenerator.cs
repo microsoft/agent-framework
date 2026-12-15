@@ -16,7 +16,7 @@ internal sealed class ToolApprovalResponseEventGenerator(
         SequenceNumber seq,
         int outputIndex) : StreamingEventGenerator
 {
-    public override bool IsSupported(AIContent content) => content is ToolApprovalResponseContent;
+    public override bool IsSupported(AIContent content) => false;
 
     public override IEnumerable<StreamingResponseEvent> ProcessContent(AIContent content)
     {
@@ -25,14 +25,47 @@ internal sealed class ToolApprovalResponseEventGenerator(
             throw new InvalidOperationException("ToolApprovalResponseEventGenerator only supports ToolApprovalResponseContent.");
         }
 
+        string itemId = idGenerator.GenerateMessageId();
+
+        // Only MCP approval responses have a standard OpenAI Responses output item type.
+        MCPApprovalResponseItemResource? mcpApprovalResponseItem = approvalResponse.ToolCall is McpServerToolCallContent
+            ? new MCPApprovalResponseItemResource
+            {
+                Id = itemId,
+                ApprovalRequestId = approvalResponse.RequestId,
+                Approve = approvalResponse.Approved,
+                Reason = approvalResponse.Reason
+            }
+            : null;
+
+        if (mcpApprovalResponseItem is not null)
+        {
+            yield return new StreamingOutputItemAdded
+            {
+                SequenceNumber = seq.Increment(),
+                OutputIndex = outputIndex,
+                Item = mcpApprovalResponseItem
+            };
+        }
+
         yield return new StreamingFunctionApprovalResponded
         {
             SequenceNumber = seq.Increment(),
             OutputIndex = outputIndex,
             RequestId = approvalResponse.RequestId,
             Approved = approvalResponse.Approved,
-            ItemId = idGenerator.GenerateMessageId()
+            ItemId = itemId
         };
+
+        if (mcpApprovalResponseItem is not null)
+        {
+            yield return new StreamingOutputItemDone
+            {
+                SequenceNumber = seq.Increment(),
+                OutputIndex = outputIndex,
+                Item = mcpApprovalResponseItem
+            };
+        }
     }
 
     public override IEnumerable<StreamingResponseEvent> Complete() => [];

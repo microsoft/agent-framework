@@ -21,6 +21,7 @@ from collections.abc import (
     Sequence,
     Sized,
 )
+from copy import copy as shallow_copy
 from copy import deepcopy
 from datetime import datetime
 from inspect import isawaitable, ismethod
@@ -490,7 +491,7 @@ _MERGEABLE_CONTENT_TYPES: Final[frozenset[str]] = frozenset({
     "code_interpreter_tool_call",
     "code_interpreter_tool_result",
 })
-APPROVAL_REJECTION_RESULT_KEY = "_approval_rejection_result"
+_APPROVAL_REJECTION_RESULT_KEY = "_approval_rejection_result"
 SKILL_CONTEXT_NAME_KEY = "_skill_context_name"
 
 _CONTENT_TYPES: Final[frozenset[str]] = frozenset(get_args(ContentType))
@@ -2465,6 +2466,16 @@ class Message(SerializationMixin):
         )
         self.raw_representation = raw_representation
 
+    def __copy__(self) -> Message:
+        """Shallow-copy all runtime fields without scanning for slots on plain messages."""
+        # Message stores all fields in __dict__, but subclasses can add slots that the mixin must copy.
+        # Keep provider objects by reference; callers detach the mutable containers they modify.
+        if type(self) is not Message:
+            return cast(Message, super().__copy__())
+        result = Message.__new__(Message)
+        result.__dict__ = self.__dict__.copy()
+        return result
+
     @property
     def text(self) -> str:
         """Returns the text content of the message.
@@ -3116,6 +3127,21 @@ class ContinuationToken(TypedDict):
 # endregion
 
 
+def _validate_structured_json(model: Any, text: str) -> Any:
+    """Validate JSON against ``model`` with alias validation enabled.
+
+    Providers are asked for alias-keyed output (the model's JSON schema uses aliases), so aliases are
+    always accepted, even for a model configured with ``validate_by_alias=False``. The model's own
+    ``validate_by_name`` / ``populate_by_name`` setting is preserved. Overriding ``by_alias`` needs
+    pydantic 2.11; earlier versions use the model's own settings.
+    """
+    from pydantic import VERSION
+
+    if tuple(int(part) for part in VERSION.split(".")[:2]) >= (2, 11):
+        return model.model_validate_json(text, by_alias=True)
+    return model.model_validate_json(text)
+
+
 def _parse_structured_response_value(text: str, response_format: Any | None) -> Any | None:
     if response_format is None:
         return None
@@ -3125,7 +3151,7 @@ def _parse_structured_response_value(text: str, response_format: Any | None) -> 
         from pydantic import BaseModel
 
         if issubclass(response_format, BaseModel):
-            return response_format.model_validate_json(text)
+            return _validate_structured_json(response_format, text)
     if isinstance(response_format, Mapping):
         try:
             return json.loads(text)
@@ -4176,6 +4202,54 @@ def map_chat_to_agent_update(update: ChatResponseUpdate, agent_name: str | None)
     )
     _copy_operation_state(update, agent_update)
     return agent_update
+
+
+_UsageUpdateT = TypeVar("_UsageUpdateT", AgentResponseUpdate, ChatResponseUpdate)
+
+
+class _CumulativeUsageProjector:  # pyright: ignore[reportUnusedClass]
+    """Project usage of consecutive inner streams as cumulative usage of one outer stream.
+
+    Each inner stream (for example one agent run) restarts its cumulative ``replace`` usage snapshots. Once an
+    inner stream completes, later ``replace`` snapshots are rebased onto the usage of the completed inner streams,
+    so a consumer that honors ``replace`` keeps that earlier usage. ``append`` usage passes through unchanged, and
+    the first inner stream is never changed.
+
+    Call ``project`` for every update the outer stream yields and ``complete_inner_stream`` after each inner stream.
+    """
+
+    def __init__(self) -> None:
+        self._completed_usage: UsageDetails | None = None
+        self._inner_usage: UsageDetails | None = None
+
+    def project(self, update: _UsageUpdateT) -> _UsageUpdateT:
+        """Return ``update`` with its ``replace`` usage rebased onto completed inner streams, without mutating it."""
+        projected_contents: list[Content] | None = None
+        for index, content in enumerate(update.contents):
+            if content.type != "usage":
+                continue
+            if content.merge_mode == "replace":
+                self._inner_usage = deepcopy(content.usage_details)
+            else:
+                self._inner_usage = add_usage_details(self._inner_usage, content.usage_details)
+            if self._completed_usage is None or content.merge_mode != "replace":
+                continue
+            if projected_contents is None:
+                projected_contents = list(update.contents)
+            projected_content = shallow_copy(content)
+            projected_content.usage_details = add_usage_details(self._completed_usage, content.usage_details)
+            projected_contents[index] = projected_content
+        if projected_contents is None:
+            return update
+        projected_update = shallow_copy(update)
+        projected_update.contents = projected_contents
+        return projected_update
+
+    def complete_inner_stream(self) -> None:
+        """Fold the usage of the current inner stream into the completed usage."""
+        if self._inner_usage is not None:
+            self._completed_usage = add_usage_details(self._completed_usage, self._inner_usage)
+        self._inner_usage = None
 
 
 # Type variables for ResponseStream

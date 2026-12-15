@@ -245,8 +245,9 @@ class RedisHistoryProvider(HistoryProvider):
             # vector stores already apply in _create_client.
             if not isinstance(redis_client, redis.Redis):
                 raise TypeError("Redis history providers require a standalone redis.asyncio.Redis client")
-            connection_kwargs = cast(dict[str, Any], redis_client.connection_pool.connection_kwargs)  # pyright: ignore[reportUnknownMemberType]
-            if not connection_kwargs.get("decode_responses", False):
+            connection_pool: Any = redis_client.connection_pool
+            connection_kwargs: dict[str, Any] = connection_pool.connection_kwargs
+            if not connection_kwargs.get("decode_responses"):
                 raise ValueError("Redis history providers require decode_responses=True")
         else:
             connection_sources = sum(source is not None for source in (redis_url, credential_provider))

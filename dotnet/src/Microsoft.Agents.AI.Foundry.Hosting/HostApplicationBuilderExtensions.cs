@@ -1,142 +1,68 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
-using Microsoft.Extensions.Configuration;
+using System;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Shared.Diagnostics;
 
 namespace Microsoft.Agents.AI.Foundry.Hosting;
 
 /// <summary>
-/// Extension methods for registering Foundry Responses hosting on an <see cref="IHostApplicationBuilder"/>.
+/// Extension methods for registering the protocol-neutral parts of a Foundry Hosted Agent on an
+/// <see cref="IHostApplicationBuilder"/>.
 /// </summary>
 public static class HostApplicationBuilderExtensions
 {
     /// <summary>
-    /// Registers the Azure AI Responses Server SDK and the Agent Framework response handler
-    /// on a host application builder.
+    /// Registers the <see cref="AgentSessionStore"/> that Foundry hosting uses to load and save the hosted
+    /// agent's sessions, on a host application builder.
     /// </summary>
     /// <remarks>
-    /// Use this overload for applications that can access their host builder. In a Foundry hosted
-    /// environment it binds the response-storage and resilient-task-storage identity and endpoint
-    /// from the same <c>ResponsesServer</c> configuration section, as required by AgentServer.
+    /// The store registered last is used, as described for
+    /// <see cref="ServiceCollectionExtensions.AddFoundryAgentSessionStore(IServiceCollection, AgentSessionStore)"/>.
+    /// The DI container never disposes <paramref name="agentSessionStore"/>. Each store keeps its own
+    /// sessions, so changing the store means sessions saved in the previous store are no longer found.
     /// <code>
-    /// builder.Services.AddKeyedSingleton&lt;AIAgent&gt;("my-agent", myAgent);
-    /// builder.AddFoundryResponses();
+    /// builder.AddFoundryAgentSessionStore(mySessionStore);
     /// </code>
     /// </remarks>
     /// <param name="host">The host application builder.</param>
-    /// <param name="options">Optional hosting behavior. Required inputs belong on the extension method parameters.</param>
+    /// <param name="agentSessionStore">The session store to use.</param>
     /// <returns>The host application builder for chaining.</returns>
-    public static IHostApplicationBuilder AddFoundryResponses(
+    public static IHostApplicationBuilder AddFoundryAgentSessionStore(
         this IHostApplicationBuilder host,
-        FoundryResponsesServerOptions? options = null)
+        AgentSessionStore agentSessionStore)
     {
         _ = Throw.IfNull(host);
-        FoundryResponsesServerOptions configuredOptions = ResolveFoundryResponsesServerOptions(host, options);
-        bool serverAdded = ServiceCollectionExtensions.AddResponsesServerOnce(
-            host.Services,
-            host,
-            configuredOptions,
-            options is not null);
-        host.Services.AddHealthChecks();
-        ServiceCollectionExtensions.ConfigureFoundryListenPort(host.Services);
-        ServiceCollectionExtensions.ConfigureFoundryResponsesServerOptions(
-            host.Services,
-            configuredOptions,
-            includeServerOptions: serverAdded,
-            applyOptions: serverAdded || options is not null);
-        host.Services.TryAddSingleton<AgentSessionStore>(_ => ServiceCollectionExtensions.CreateDefaultAgentSessionStore());
-        ServiceCollectionExtensions.RegisterResponseHandler(host.Services);
-        ServiceCollectionExtensions.MarkFeatureUsed();
+        host.Services.AddFoundryAgentSessionStore(agentSessionStore);
         return host;
     }
 
     /// <summary>
-    /// Registers the Azure AI Responses Server SDK and a specific <see cref="AIAgent"/> on a host
-    /// application builder.
+    /// Registers a factory for the <see cref="AgentSessionStore"/> that Foundry hosting uses to load and save
+    /// the hosted agent's sessions, with the specified DI lifetime, on a host application builder.
     /// </summary>
     /// <remarks>
+    /// The protocol handler looks the store up once per run, from the DI scope of that run. The store's
+    /// lifetime is independent of the agent's lifetime. The store registered last is used, as described for
+    /// <see cref="ServiceCollectionExtensions.AddFoundryAgentSessionStore(IServiceCollection, Func{IServiceProvider, AgentSessionStore}, ServiceLifetime)"/>.
     /// <code>
-    /// builder.AddFoundryResponses(myAgent);
+    /// builder.AddFoundryAgentSessionStore(
+    ///     sp => new MySessionStore(sp.GetRequiredService&lt;MyDbContext&gt;()),
+    ///     ServiceLifetime.Scoped);
     /// </code>
     /// </remarks>
     /// <param name="host">The host application builder.</param>
-    /// <param name="agent">The agent instance to register.</param>
-    /// <param name="agentSessionStore">The agent session store to use, or <see langword="null"/> for the default.</param>
-    /// <param name="options">Optional hosting behavior. Required inputs belong on the extension method parameters.</param>
+    /// <param name="agentSessionStoreFactory">Creates the session store from the service provider of the current DI scope.</param>
+    /// <param name="lifetime">The DI lifetime of the session store. Defaults to <see cref="ServiceLifetime.Singleton"/>.</param>
     /// <returns>The host application builder for chaining.</returns>
-    public static IHostApplicationBuilder AddFoundryResponses(
+    public static IHostApplicationBuilder AddFoundryAgentSessionStore(
         this IHostApplicationBuilder host,
-        AIAgent agent,
-        AgentSessionStore? agentSessionStore = null,
-        FoundryResponsesServerOptions? options = null)
+        Func<IServiceProvider, AgentSessionStore> agentSessionStoreFactory,
+        ServiceLifetime lifetime = ServiceLifetime.Singleton)
     {
         _ = Throw.IfNull(host);
-        _ = Throw.IfNull(agent);
-
-        FoundryResponsesServerOptions configuredOptions = ResolveFoundryResponsesServerOptions(host, options);
-        bool serverAdded = ServiceCollectionExtensions.AddResponsesServerOnce(
-            host.Services,
-            host,
-            configuredOptions,
-            options is not null);
-        host.Services.AddHealthChecks();
-        ServiceCollectionExtensions.ConfigureFoundryListenPort(host.Services);
-        ServiceCollectionExtensions.ConfigureFoundryResponsesServerOptions(
-            host.Services,
-            configuredOptions,
-            includeServerOptions: serverAdded,
-            applyOptions: serverAdded || options is not null);
-        agentSessionStore ??= ServiceCollectionExtensions.CreateDefaultAgentSessionStore();
-
-        if (!string.IsNullOrWhiteSpace(agent.Name))
-        {
-            host.Services.TryAddKeyedSingleton(agent.Name, agent);
-            host.Services.TryAddKeyedSingleton(agent.Name, agentSessionStore);
-        }
-
-        host.Services.TryAddSingleton(agent);
-        host.Services.TryAddSingleton(agentSessionStore);
-
-        ServiceCollectionExtensions.RegisterResponseHandler(host.Services);
-        ServiceCollectionExtensions.MarkFeatureUsed();
+        host.Services.AddFoundryAgentSessionStore(agentSessionStoreFactory, lifetime);
         return host;
-    }
-
-    private static FoundryResponsesServerOptions ResolveFoundryResponsesServerOptions(
-        IHostApplicationBuilder host,
-        FoundryResponsesServerOptions? suppliedOptions)
-    {
-        if (suppliedOptions is not null)
-        {
-            // AgentServer applies code configuration after host configuration. A supplied options
-            // object follows the same contract, including its inherited AgentServer defaults.
-            return ServiceCollectionExtensions.CopyFoundryResponsesServerOptions(suppliedOptions);
-        }
-
-        FoundryResponsesServerOptions options = new();
-        IConfigurationSection section =
-            host.Configuration.GetSection(ServiceCollectionExtensions.ResponsesServerSettingsSectionName);
-        options.DefaultModel = section[nameof(FoundryResponsesServerOptions.DefaultModel)];
-        if (int.TryParse(
-            section[nameof(FoundryResponsesServerOptions.DefaultFetchHistoryCount)],
-            out int defaultFetchHistoryCount))
-        {
-            options.DefaultFetchHistoryCount = defaultFetchHistoryCount;
-        }
-
-        if (bool.TryParse(section[nameof(FoundryResponsesServerOptions.ResilientBackground)], out bool resilientBackground))
-        {
-            options.ResilientBackground = resilientBackground;
-        }
-
-        if (bool.TryParse(section[nameof(FoundryResponsesServerOptions.SteerableConversations)], out bool steerableConversations))
-        {
-            options.SteerableConversations = steerableConversations;
-        }
-
-        return options;
     }
 }

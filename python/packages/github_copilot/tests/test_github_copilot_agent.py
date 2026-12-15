@@ -10,7 +10,7 @@ import unittest.mock
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -32,6 +32,7 @@ from agent_framework import (
     MCPStdioTool,
     Message,
     ResponseStream,
+    ToolApprovalMiddleware,
     tool,
 )
 from agent_framework.exceptions import AgentException, MiddlewareException
@@ -48,6 +49,7 @@ from copilot.session_events import (
     ToolExecutionCompleteResult,
 )
 from copilot.tools import ToolInvocation, ToolResult
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agent_framework_github_copilot import GitHubCopilotAgent, GitHubCopilotOptions, RawGitHubCopilotAgent
 from agent_framework_github_copilot._feature_usage import FeatureIndex
@@ -129,7 +131,9 @@ def mock_session() -> MagicMock:
     """Create a mock CopilotSession."""
     session = MagicMock()
     session.session_id = "test-session-id"
-    session.send = AsyncMock(return_value="test-message-id")
+    # No request ID, like a legacy runtime, so streaming accepts every event. Tests of request
+    # correlation set a request ID and emit the matching user message event.
+    session.send = AsyncMock(return_value=None)
     session.send_and_wait = AsyncMock()
     session.destroy = AsyncMock()
     session.on = MagicMock(return_value=lambda: None)
@@ -1350,6 +1354,362 @@ class TestGitHubCopilotAgentRunStreaming:
         assert responses[3].contents[0].type == "text"
 
 
+class TestGitHubCopilotAgentStructuredOutput:
+    """Test cases for response_format (structured output) support."""
+
+    class Answer(BaseModel):
+        value: int
+
+    async def test_run_passes_response_format_as_response_schema(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+    ) -> None:
+        """response_format is forwarded to send_and_wait and parsed into AgentResponse.value."""
+        mock_session.send_and_wait.return_value = create_session_event(
+            SessionEventType.ASSISTANT_MESSAGE, content='{"value": 42}', message_id="msg-1"
+        )
+
+        agent = GitHubCopilotAgent(client=mock_client)
+        response = await agent.run("What is 19 + 23?", options=cast(Any, {"response_format": self.Answer}))
+
+        assert mock_session.send_and_wait.call_args.kwargs["response_schema"] is self.Answer
+        assert response.value == self.Answer(value=42)
+
+    async def test_run_uses_default_options_response_format(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+    ) -> None:
+        """response_format from default_options is used and not leaked into create_session."""
+        mock_session.send_and_wait.return_value = create_session_event(
+            SessionEventType.ASSISTANT_MESSAGE, content='{"value": 7}', message_id="msg-1"
+        )
+
+        agent = GitHubCopilotAgent(client=mock_client, default_options=cast(Any, {"response_format": self.Answer}))
+        response = await agent.run("Hi")
+
+        assert mock_session.send_and_wait.call_args.kwargs["response_schema"] is self.Answer
+        assert "response_format" not in mock_client.create_session.call_args.kwargs
+        assert response.value == self.Answer(value=7)
+
+    async def test_run_accepts_json_schema_mapping(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+    ) -> None:
+        """A JSON Schema mapping is forwarded unchanged."""
+        schema = {"type": "object", "properties": {"value": {"type": "integer"}}, "required": ["value"]}
+        mock_session.send_and_wait.return_value = create_session_event(
+            SessionEventType.ASSISTANT_MESSAGE, content='{"value": 1}', message_id="msg-1"
+        )
+
+        agent = GitHubCopilotAgent(client=mock_client)
+        response = await agent.run("Hi", options=cast(Any, {"response_format": schema}))
+
+        assert mock_session.send_and_wait.call_args.kwargs["response_schema"] == schema
+        assert response.value == {"value": 1}
+
+    async def test_run_without_response_format_sends_no_schema(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+        assistant_message_event: SessionEvent,
+    ) -> None:
+        """No schema is sent when response_format is not set."""
+        mock_session.send_and_wait.return_value = assistant_message_event
+
+        agent = GitHubCopilotAgent(client=mock_client)
+        await agent.run("Hi")
+
+        assert mock_session.send_and_wait.call_args.kwargs["response_schema"] is None
+
+    async def test_run_converts_mapping_schema_to_plain_dict(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+    ) -> None:
+        """Non-dict mappings are converted to plain dicts so the SDK can serialize them."""
+        schema = MappingProxyType({
+            "type": "object",
+            "properties": MappingProxyType({"value": MappingProxyType({"type": "integer"})}),
+        })
+        mock_session.send_and_wait.return_value = create_session_event(
+            SessionEventType.ASSISTANT_MESSAGE, content='{"value": 1}', message_id="msg-1"
+        )
+
+        agent = GitHubCopilotAgent(client=mock_client)
+        await agent.run("Hi", options=cast(Any, {"response_format": schema}))
+
+        sent = mock_session.send_and_wait.call_args.kwargs["response_schema"]
+        assert type(sent) is dict
+        assert type(sent["properties"]["value"]) is dict
+        json.dumps(sent)
+
+    async def test_run_parses_aliased_model_by_alias(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+    ) -> None:
+        """Aliased models are validated by alias only, matching the schema sent to the SDK."""
+
+        class Aliased(BaseModel):
+            model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)
+            item_count: int = Field(alias="itemCount")
+
+        mock_session.send_and_wait.return_value = create_session_event(
+            SessionEventType.ASSISTANT_MESSAGE, content='{"itemCount": 3}', message_id="msg-1"
+        )
+        # Core validation with the model's own settings would fail here.
+        with pytest.raises(ValidationError):
+            Aliased.model_validate_json('{"itemCount": 3}')
+
+        agent = GitHubCopilotAgent(client=mock_client)
+        response = await agent.run("Hi", options=cast(Any, {"response_format": Aliased}))
+
+        assert response.value is not None
+        assert response.value.item_count == 3
+
+    class Defaulted(BaseModel):
+        model_config = ConfigDict(validate_by_alias=False, validate_by_name=True)
+        item_count: int = Field(default=0, alias="itemCount")
+
+    async def test_run_keeps_provider_value_for_defaulted_aliased_field(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+    ) -> None:
+        """An alias-keyed value is not lost to the field default (non-streaming)."""
+        mock_session.send_and_wait.return_value = create_session_event(
+            SessionEventType.ASSISTANT_MESSAGE, content='{"itemCount": 3}', message_id="msg-1"
+        )
+
+        agent = GitHubCopilotAgent(client=mock_client)
+        response = await agent.run("Hi", options=cast(Any, {"response_format": self.Defaulted}))
+
+        assert response.value is not None
+        assert response.value.item_count == 3
+
+    async def test_streaming_keeps_provider_value_for_defaulted_aliased_field(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+    ) -> None:
+        """An alias-keyed value is not lost to the field default (streaming)."""
+        events = [
+            create_session_event(
+                SessionEventType.ASSISTANT_MESSAGE_DELTA, delta_content='{"itemCount": 3}', message_id="root"
+            ),
+            create_session_event(SessionEventType.SESSION_IDLE),
+        ]
+
+        def mock_on(handler: Any) -> Any:
+            for event in events:
+                handler(event)
+            return lambda: None
+
+        mock_session.on = mock_on
+
+        agent = GitHubCopilotAgent(client=mock_client)
+        stream = agent.run("Hi", stream=True, options=cast(Any, {"response_format": self.Defaulted}))
+        async for _ in stream:
+            pass
+        response = await stream.get_final_response()
+
+        assert response.value is not None
+        assert response.value.item_count == 3
+
+    async def test_streaming_value_ignores_trailing_subagent_text(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+    ) -> None:
+        """A sub-agent delta after the root answer does not replace the structured value."""
+        child = create_session_event(
+            SessionEventType.ASSISTANT_MESSAGE_DELTA, delta_content="child chatter", message_id="child"
+        )
+        child.agent_id = "sub-agent"
+        events = [
+            create_session_event(
+                SessionEventType.ASSISTANT_MESSAGE_DELTA, delta_content='{"value": 9}', message_id="root"
+            ),
+            child,
+            create_session_event(SessionEventType.SESSION_IDLE),
+        ]
+
+        def mock_on(handler: Any) -> Any:
+            for event in events:
+                handler(event)
+            return lambda: None
+
+        mock_session.on = mock_on
+
+        agent = GitHubCopilotAgent(client=mock_client)
+        stream = agent.run("Hi", stream=True, options=cast(Any, {"response_format": self.Answer}))
+        texts = [u.text async for u in stream]
+        response = await stream.get_final_response()
+
+        assert "child chatter" in "".join(texts)
+        assert response.value == self.Answer(value=9)
+
+    async def test_streaming_ignores_subagent_idle_before_root_answer(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+    ) -> None:
+        """A sub-agent idle event does not end the stream or drop the root structured answer."""
+        child_idle = create_session_event(SessionEventType.SESSION_IDLE)
+        child_idle.agent_id = "sub-agent"
+        events = [
+            create_session_event(SessionEventType.ASSISTANT_MESSAGE_DELTA, delta_content="preamble", message_id="pre"),
+            child_idle,
+            create_session_event(
+                SessionEventType.ASSISTANT_MESSAGE_DELTA, delta_content='{"value": 11}', message_id="root"
+            ),
+            create_session_event(SessionEventType.SESSION_IDLE),
+        ]
+
+        def mock_on(handler: Any) -> Any:
+            for event in events:
+                handler(event)
+            return lambda: None
+
+        mock_session.on = mock_on
+
+        agent = GitHubCopilotAgent(client=mock_client)
+        stream = agent.run("Hi", stream=True, options=cast(Any, {"response_format": self.Answer}))
+        texts = [u.text async for u in stream]
+        response = await stream.get_final_response()
+
+        assert '{"value": 11}' in "".join(texts)
+        assert response.value is not None
+        assert response.value.value == 11
+
+    @staticmethod
+    def _replay(mock_session: MagicMock, events: list[SessionEvent]) -> None:
+        mock_session.send.return_value = "req-1"
+
+        def mock_on(handler: Any) -> Any:
+            for event in events:
+                handler(event)
+            return lambda: None
+
+        mock_session.on = mock_on
+
+    async def _stream_value(self, mock_client: MagicMock) -> tuple[list[str], Any]:
+        agent = GitHubCopilotAgent(client=mock_client)
+        stream = agent.run("Hi", stream=True, options=cast(Any, {"response_format": self.Answer}))
+        texts = [u.text async for u in stream]
+        return texts, await stream.get_final_response()
+
+    async def test_streaming_ignores_events_from_an_earlier_request(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+    ) -> None:
+        """An earlier request's root answer and idle must not supply or end this run."""
+        self._replay(
+            mock_session,
+            [
+                create_session_event(
+                    SessionEventType.ASSISTANT_MESSAGE_DELTA, delta_content='{"value": 1}', message_id="old"
+                ),
+                create_session_event(SessionEventType.SESSION_IDLE),
+                create_session_event(SessionEventType.USER_MESSAGE, message_id="req-1"),
+                create_session_event(
+                    SessionEventType.ASSISTANT_MESSAGE_DELTA, delta_content='{"value": 2}', message_id="new"
+                ),
+                create_session_event(SessionEventType.SESSION_IDLE),
+            ],
+        )
+
+        texts, response = await self._stream_value(mock_client)
+
+        assert "".join(texts) == '{"value": 2}'
+        assert response.value is not None
+        assert response.value.value == 2
+
+    async def test_streaming_rejects_aborted_root_idle(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+    ) -> None:
+        """An aborted idle is an error, not a successful structured result."""
+        aborted_idle = create_session_event(SessionEventType.SESSION_IDLE)
+        aborted_data: Any = aborted_idle.data
+        aborted_data.aborted = True
+        self._replay(
+            mock_session,
+            [
+                create_session_event(SessionEventType.USER_MESSAGE, message_id="req-1"),
+                create_session_event(
+                    SessionEventType.ASSISTANT_MESSAGE_DELTA, delta_content='{"value": 1}', message_id="m1"
+                ),
+                aborted_idle,
+            ],
+        )
+
+        with pytest.raises(AgentException, match="aborted"):
+            await self._stream_value(mock_client)
+
+    async def test_streaming_ignores_autopilot_idle_until_final_response(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+    ) -> None:
+        """An autopilot idle does not end the stream; the later final root response is used."""
+        autopilot_idle = create_session_event(SessionEventType.SESSION_IDLE)
+        autopilot_data: Any = autopilot_idle.data
+        autopilot_data.mode = "autopilot"
+        self._replay(
+            mock_session,
+            [
+                create_session_event(SessionEventType.USER_MESSAGE, message_id="req-1"),
+                create_session_event(
+                    SessionEventType.ASSISTANT_MESSAGE_DELTA, delta_content='{"value": 1}', message_id="m1"
+                ),
+                autopilot_idle,
+                create_session_event(
+                    SessionEventType.ASSISTANT_MESSAGE_DELTA, delta_content='{"value": 2}', message_id="m2"
+                ),
+                create_session_event(SessionEventType.SESSION_IDLE),
+            ],
+        )
+
+        _, response = await self._stream_value(mock_client)
+
+        assert response.value is not None
+        assert response.value.value == 2
+
+    async def test_streaming_passes_response_format_and_parses_value(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+    ) -> None:
+        """Streaming forwards the schema to send and parses the final value after the stream."""
+        events = [
+            create_session_event(SessionEventType.ASSISTANT_MESSAGE_DELTA, delta_content='{"value": ', message_id="m"),
+            create_session_event(SessionEventType.ASSISTANT_MESSAGE_DELTA, delta_content="5}", message_id="m"),
+            create_session_event(SessionEventType.SESSION_IDLE),
+        ]
+
+        def mock_on(handler: Any) -> Any:
+            for event in events:
+                handler(event)
+            return lambda: None
+
+        mock_session.on = mock_on
+
+        agent = GitHubCopilotAgent(client=mock_client)
+        stream = agent.run("Hi", stream=True, options=cast(Any, {"response_format": self.Answer}))
+        async for _ in stream:
+            pass
+        response = await stream.get_final_response()
+
+        assert mock_session.send.call_args.kwargs["response_schema"] is self.Answer
+        assert response.value == self.Answer(value=5)
+
+
 class TestGitHubCopilotAgentSessionManagement:
     """Test cases for session management."""
 
@@ -2567,6 +2927,38 @@ class TestGitHubCopilotAgentToolConversion:
         assert result.result_type == "success"
         assert result.text_result_for_llm == "no args result"
 
+    @pytest.mark.parametrize(
+        "tool_return",
+        [None, "", Content.from_data(data=b"\x89PNG\r\n\x1a\n", media_type="image/png")],
+        ids=["none", "empty_string", "image_only"],
+    )
+    async def test_tool_handler_returns_empty_text_when_tool_returns_no_text(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+        tool_return: Any,
+    ) -> None:
+        """Test that a tool result without text reaches the model as an empty string, not as a Python repr."""
+
+        def no_text_tool() -> Any:
+            """A tool that returns no text."""
+            return tool_return
+
+        agent = GitHubCopilotAgent(client=mock_client, tools=[no_text_tool])
+        await agent.start()
+
+        await agent._get_or_create_session(AgentSession())  # type: ignore
+
+        call_args = mock_client.create_session.call_args
+        config = call_args.kwargs
+        copilot_tool = config["tools"][0]
+
+        result = await copilot_tool.handler(ToolInvocation(arguments={}))
+
+        assert isinstance(result, ToolResult)
+        assert result.result_type == "success"
+        assert result.text_result_for_llm == ""
+
     async def test_run_forwards_function_invocation_kwargs_to_tools(
         self,
         mock_client: MagicMock,
@@ -2680,6 +3072,107 @@ class TestGitHubCopilotAgentToolConversion:
             assert session.state["parent_provider_session"] == "parent-handle"
         else:
             assert "parent_provider_session" not in session.state
+
+    @pytest.mark.parametrize("middleware_scope", ["agent", "run"])
+    async def test_nested_agent_tool_isolates_parent_tool_approval_state(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+        assistant_message_event: SessionEvent,
+        middleware_scope: str,
+    ) -> None:
+        """Test that a session-sharing agent tool cannot read or write the parent's approval state."""
+        observed_child_states: list[dict[str, Any]] = []
+        captured_kwargs: dict[str, Any] = {}
+
+        class ChildAgent(BaseAgent):
+            def run(  # type: ignore[override]
+                self,
+                messages: Any = None,
+                *,
+                stream: bool = False,
+                session: AgentSession | None = None,
+                **kwargs: Any,
+            ) -> ResponseStream[AgentResponseUpdate, AgentResponse[Any]]:
+                assert session is not None
+                observed_child_states.append(dict(session.state))
+                session.state["parent-approval"] = {"replaced": True}
+                session.state["ordinary"] = "child-value"
+
+                async def updates() -> Any:
+                    yield AgentResponseUpdate(role="assistant", contents=[Content.from_text("Child completed.")])
+
+                return ResponseStream(
+                    updates(),
+                    finalizer=lambda _: AgentResponse(
+                        messages=[Message(role="assistant", contents=[Content.from_text("Child completed.")])]
+                    ),
+                )
+
+        def lookup(query: str, ctx: FunctionInvocationContext) -> str:
+            """Look something up."""
+            captured_kwargs.update(ctx.kwargs)
+            return query
+
+        mock_session.send_and_wait.return_value = assistant_message_event
+        approval = ToolApprovalMiddleware(source_id="parent-approval")
+        parent = GitHubCopilotAgent(
+            client=mock_client,
+            tools=[ChildAgent(name="ChildAgent").as_tool(name="delegate", propagate_session=True), lookup],
+            middleware=[approval] if middleware_scope == "agent" else None,
+        )
+        session = parent.create_session()
+
+        await parent.run(
+            "Hello",
+            session=session,
+            middleware=[approval] if middleware_scope == "run" else None,
+            function_invocation_kwargs={"tenant": "contoso"},
+        )
+        assert "parent-approval" in session.state
+        parent_approval_state = dict(session.state["parent-approval"])
+        delegate_tool, lookup_tool = mock_client.create_session.call_args.kwargs["tools"]
+
+        delegate_result = await delegate_tool.handler(ToolInvocation(arguments={"task": "Run child"}))
+        lookup_result = await lookup_tool.handler(ToolInvocation(arguments={"query": "q"}))
+
+        assert delegate_result.result_type == "success"
+        assert lookup_result.result_type == "success"
+        assert "parent-approval" not in observed_child_states[0]
+        assert session.state["parent-approval"] == parent_approval_state
+        assert session.state["ordinary"] == "child-value"
+        assert captured_kwargs == {"tenant": "contoso"}
+
+    async def test_nested_agent_tool_rejects_shared_tool_approval_source_id(
+        self,
+        mock_client: MagicMock,
+        mock_session: MagicMock,
+        assistant_message_event: SessionEvent,
+    ) -> None:
+        """Test that parent and child approval middleware cannot share a session-state key."""
+        child_runs: list[str] = []
+
+        class ChildAgent(BaseAgent):
+            def run(self, messages: Any = None, **kwargs: Any) -> Any:  # type: ignore[override]
+                child_runs.append(str(messages))
+                raise AssertionError("The child must not run.")
+
+        mock_session.send_and_wait.return_value = assistant_message_event
+        child = ChildAgent(name="ChildAgent", middleware=[ToolApprovalMiddleware(source_id="shared-approval")])
+        parent = GitHubCopilotAgent(
+            client=mock_client,
+            tools=[child.as_tool(name="delegate", propagate_session=True)],
+            middleware=[ToolApprovalMiddleware(source_id="shared-approval")],
+        )
+        session = parent.create_session()
+
+        await parent.run("Hello", session=session)
+        copilot_tool = mock_client.create_session.call_args.kwargs["tools"][0]
+        result = await copilot_tool.handler(ToolInvocation(arguments={"task": "Run child"}))
+
+        assert result.result_type == "failure"
+        assert "'shared-approval'" in (result.error or "")
+        assert child_runs == []
 
     async def test_run_streaming_forwards_function_invocation_kwargs_to_tools(
         self,

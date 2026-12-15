@@ -48,6 +48,7 @@ from .._types import (
     Message,
     ResponseStream,
     UsageDetails,
+    _CumulativeUsageProjector,  # pyright: ignore[reportPrivateUsage]
     add_usage_details,
     merge_additional_properties,
     normalize_messages,
@@ -646,6 +647,9 @@ class AgentLoopMiddleware(AgentMiddleware):
             stamped_options = dict(context.options) if context.options is not None else {}
             stamped_options[_LOOP_ITERATION_TOKEN_KEY] = object()
             context.options = stamped_options
+            # Each iteration restarts its replace usage snapshots; keep earlier iterations' usage, as non-streaming
+            # runs do.
+            usage_projector = _CumulativeUsageProjector()
             try:
                 while True:
                     try:
@@ -659,9 +663,10 @@ class AgentLoopMiddleware(AgentMiddleware):
 
                         async with inner:
                             async for update in inner:
-                                yield update
+                                yield usage_projector.project(update)
 
                             holder["final"] = await inner.get_final_response()
+                        usage_projector.complete_inner_stream()
                     except MiddlewareTermination:
                         # The pipeline's MiddlewareTermination suppression is no longer active once
                         # process() has returned (the stream is consumed lazily), so a termination
