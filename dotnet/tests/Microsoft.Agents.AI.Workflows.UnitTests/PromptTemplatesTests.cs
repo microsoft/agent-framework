@@ -188,6 +188,71 @@ public class PromptTemplatesTests
         Assert.Contains(ConcreteLanguageMarker, prompt);
     }
 
+    /// <summary>
+    /// Verifies that a facts update renders the task and uses earlier facts only when available.
+    /// </summary>
+    [Theory]
+    [InlineData(true, FactsText)]
+    [InlineData(false, "")]
+    public void FactsUpdateOverride_UsesAvailableLedger(bool hasLedger, string expectedFacts)
+    {
+        // Arrange
+        MagenticPromptOverrides overrides = new() { TaskLedgerFactsUpdatePrompt = "Update {task}. Old facts: [{old_facts}]." };
+        MagenticTaskContext context = CreateContext(overrides: overrides);
+        if (!hasLedger)
+        {
+            context.TaskLedger = null;
+        }
+
+        // Act
+        string prompt = context.ToTaskLedgerFactsUpdatePrompt();
+
+        // Assert
+        Assert.Equal($"Update {context.Task}. Old facts: [{expectedFacts}].", prompt);
+    }
+
+    /// <summary>
+    /// Verifies that the initial and revised plans can use different templates with the same team.
+    /// </summary>
+    [Fact]
+    public void PlanOverrides_RenderInitialAndRevisedPlans()
+    {
+        // Arrange
+        MagenticPromptOverrides overrides = new()
+        {
+            TaskLedgerPlanPrompt = "Create a plan for {team}",
+            TaskLedgerPlanUpdatePrompt = "Revise the plan for {team}",
+        };
+        MagenticTaskContext context = CreateContext(overrides: overrides);
+
+        // Act
+        string initial = context.ToTaskLedgerPlanPrompt();
+        string revised = context.ToTaskLedgerPlanUpdatePrompt();
+
+        // Assert
+        Assert.Contains("Researcher", context.TeamDescription);
+        Assert.Contains("Coder", context.TeamDescription);
+        Assert.Equal($"Create a plan for {context.TeamDescription}", initial);
+        Assert.Equal($"Revise the plan for {context.TeamDescription}", revised);
+    }
+
+    /// <summary>
+    /// Verifies that the full ledger override renders the task, team, facts, and plan without a language directive.
+    /// </summary>
+    [Fact]
+    public void FullTaskLedgerOverride_RendersOnlyTheRequestedContext()
+    {
+        // Arrange
+        MagenticPromptOverrides overrides = new() { TaskLedgerFullPrompt = "{task} | {team} | {facts} | {plan}" };
+        MagenticTaskContext context = CreateContext(responseLanguage: "Esperanto", overrides: overrides);
+
+        // Act
+        string prompt = context.ToTaskLedgerFullPrompt();
+
+        // Assert
+        Assert.Equal($"{context.Task} | {context.TeamDescription} | {FactsText} | {PlanText}", prompt);
+    }
+
     [Fact]
     public void ProgressLedgerOverride_InjectsSchemaViaPlaceholder()
     {

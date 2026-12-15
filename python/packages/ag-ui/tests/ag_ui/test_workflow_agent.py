@@ -24,6 +24,7 @@ from agent_framework import (
 )
 
 from agent_framework_ag_ui import AgentFrameworkWorkflow
+from agent_framework_ag_ui._message_adapters import agui_messages_to_snapshot_format
 from agent_framework_ag_ui._snapshots import _SNAPSHOT_SCOPE_INPUT_KEY
 from agent_framework_ag_ui._workflow import _CHECKPOINT_REQUEST_OWNER_KEY
 
@@ -701,7 +702,7 @@ async def test_workflow_snapshot_preserves_streamed_reasoning() -> None:
 
     # The reasoning really did stream ...
     reasoning_deltas = [
-        event.delta  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        event.delta  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         for event in events
         if event.type == "REASONING_MESSAGE_CONTENT"
     ]
@@ -1043,7 +1044,8 @@ async def test_workflow_hitl_content_reply_survives_snapshot_hydration(workflow_
     hydrated = await _run(agent, {"thread_id": "content-thread", "messages": [], _SNAPSHOT_SCOPE_INPUT_KEY: "scope"})
     replay = next(event for event in hydrated if event.type == "MESSAGES_SNAPSHOT")
     replay_replies = [message for message in replay.messages if message.role == "user" and message.id != "start"]
-    assert [message.model_dump(by_alias=True, exclude_none=True) for message in replay_replies] == user_replies
+    replay_messages = [message.model_dump(by_alias=True, exclude_none=True) for message in replay_replies]
+    assert agui_messages_to_snapshot_format(replay_messages) == user_replies
     assert len(handled) == 1
 
 
@@ -1163,11 +1165,11 @@ async def test_workflow_hitl_resume_dedupes_normalized_current_turn_content(
     hydrated = await _run(agent, {"thread_id": "overlap-thread", "messages": [], _SNAPSHOT_SCOPE_INPUT_KEY: "tenant-a"})
     replay = next(event for event in hydrated if event.type == "MESSAGES_SNAPSHOT")
     replay_users = [
-        message.model_dump(by_alias=True, exclude_none=True)["content"]
-        for message in replay.messages
-        if message.role == "user"
+        message.model_dump(by_alias=True, exclude_none=True) for message in replay.messages if message.role == "user"
     ]
-    assert replay_users == [message["content"] for message in user_messages]
+    assert [message["content"] for message in agui_messages_to_snapshot_format(replay_users)] == [
+        message["content"] for message in user_messages
+    ]
     assert handled == [resume_replies]
 
 
