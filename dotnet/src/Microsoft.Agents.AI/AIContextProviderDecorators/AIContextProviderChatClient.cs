@@ -161,7 +161,7 @@ internal sealed class AIContextProviderChatClient : DelegatingChatClient
         };
 
         CallContext? previousCallContext = CurrentCallContext.Value;
-        CurrentCallContext.Value = new CallContext(options?.ToolMode);
+        CurrentCallContext.Value = new CallContext(runContext, options?.ToolMode);
         try
         {
             foreach (var provider in this._providers)
@@ -232,10 +232,13 @@ internal sealed class AIContextProviderChatClient : DelegatingChatClient
 
     internal sealed class CallContext
     {
-        public CallContext(ChatToolMode? toolMode)
+        public CallContext(AgentRunContext runContext, ChatToolMode? toolMode)
         {
+            this.RunContext = runContext;
             this.ToolMode = toolMode;
         }
+
+        public AgentRunContext RunContext { get; }
 
         public ChatToolMode? ToolMode { get; }
     }

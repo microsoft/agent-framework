@@ -172,15 +172,18 @@ public sealed class CompactionProvider : AIContextProvider
         // Skip populating request context when ChatClientAgentRunOptions.ChatClientFactory is set, because
         // ChatClientAgent invokes that factory after context providers run and may route the turn to a different
         // endpoint or model than context.Agent.GetService<IChatClient>() reports.
-        if ((AIAgent.CurrentRunContext?.RunOptions as ChatClientAgentRunOptions)?.ChatClientFactory is null)
+        AgentRunContext? currentRunContext = AIAgent.CurrentRunContext;
+        if ((currentRunContext?.RunOptions as ChatClientAgentRunOptions)?.ChatClientFactory is null)
         {
             // Prefer the active AIContextProviderChatClient per-call ToolMode when registered via
-            // UseAIContextProviders (so upstream chat-client middleware overrides like ChatToolMode.None
-            // are preserved); otherwise fall back to run-level or agent-level ChatOptions.ToolMode.
+            // UseAIContextProviders for this exact run context (so upstream chat-client middleware
+            // overrides like ChatToolMode.None are preserved without leaking into nested agent runs);
+            // otherwise fall back to run-level or agent-level ChatOptions.ToolMode.
             ChatToolMode? effectiveToolMode =
-                AIContextProviderChatClient.CurrentCallContext.Value is { } callContext
+                AIContextProviderChatClient.CurrentCallContext.Value is { } callContext &&
+                ReferenceEquals(callContext.RunContext, currentRunContext)
                     ? callContext.ToolMode
-                    : (AIAgent.CurrentRunContext?.RunOptions as ChatClientAgentRunOptions)?.ChatOptions?.ToolMode ??
+                    : (currentRunContext?.RunOptions as ChatClientAgentRunOptions)?.ChatOptions?.ToolMode ??
                       context.Agent.GetService<ChatOptions>()?.ToolMode;
 
             messageIndex.RequestOptions = new ChatOptions

@@ -2180,6 +2180,89 @@ public class SummarizationCompactionStrategyTests
         Assert.IsType<NoneChatToolMode>(summarizerOptions[0]!.ToolMode);
     }
 
+    [Fact]
+    public async Task CompactAsyncInNestedAgentDoesNotInheritOuterUseAIContextProvidersToolModeAsync()
+    {
+        // Arrange — an outer agent invokes a nested agent from inside a UseAIContextProviders provider;
+        // the outer call has ToolMode = Auto while the nested agent configures agent-level ToolMode = None.
+        List<ChatOptions?> innerSummarizerOptions = [];
+        Mock<IChatClient> innerSummarizerClient = new();
+        innerSummarizerClient.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IEnumerable<ChatMessage> _, ChatOptions? options, CancellationToken _) =>
+            {
+                innerSummarizerOptions.Add(options?.Clone());
+                return new ChatResponse([new ChatMessage(ChatRole.Assistant, "Nested summary.")]);
+            });
+
+        int innerCalls = 0;
+        Mock<IChatClient> innerLeafClient = new();
+        innerLeafClient.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new ChatResponse([new ChatMessage(ChatRole.Assistant, $"InnerA{++innerCalls}")]));
+
+        SummarizationCompactionStrategy innerStrategy = new(
+            innerSummarizerClient.Object,
+            CompactionTriggers.GroupsExceed(4),
+            minimumPreservedGroups: 1,
+            target: _ => false)
+        {
+            PreservePromptCachePrefix = true,
+        };
+
+        ChatClientAgent innerAgent = new(innerLeafClient.Object, new ChatClientAgentOptions
+        {
+            ChatOptions = new()
+            {
+                Instructions = "Inner instructions",
+                Tools = [new HostedWebSearchTool()],
+                ToolMode = ChatToolMode.None,
+            },
+            AIContextProviders = [new CompactionProvider(innerStrategy)],
+        });
+        AgentSession innerSession = await innerAgent.CreateSessionAsync();
+
+        // Seed 2 turns on the nested agent so its next call (invoked inside the outer provider) triggers compaction.
+        await innerAgent.RunAsync("InnerQ1", innerSession);
+        await innerAgent.RunAsync("InnerQ2", innerSession);
+
+        Mock<IChatClient> outerLeafClient = new();
+        outerLeafClient.Setup(c => c.GetResponseAsync(
+                It.IsAny<IEnumerable<ChatMessage>>(),
+                It.IsAny<ChatOptions>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ChatResponse([new ChatMessage(ChatRole.Assistant, "OuterA1")]));
+
+        IChatClient outerClient = outerLeafClient.Object
+            .AsBuilder()
+            .ConfigureOptions(options => options.ToolMode = ChatToolMode.Auto)
+            .UseAIContextProviders(new NestedAgentInvokingContextProvider(innerAgent, innerSession))
+            .Build();
+
+        ChatClientAgent outerAgent = new(outerClient);
+
+        // Act — outer agent runs with ToolMode.Auto and its provider invokes innerAgent (triggering compaction)
+        await outerAgent.RunAsync("OuterQ1");
+
+        // Assert — nested agent's summarization preserves its own ToolMode.None instead of inheriting outer ToolMode.Auto
+        Assert.Single(innerSummarizerOptions);
+        Assert.NotNull(innerSummarizerOptions[0]);
+        Assert.IsType<NoneChatToolMode>(innerSummarizerOptions[0]!.ToolMode);
+    }
+
+    private sealed class NestedAgentInvokingContextProvider(AIAgent nestedAgent, AgentSession nestedSession) : AIContextProvider
+    {
+        protected override async ValueTask<AIContext> InvokingCoreAsync(InvokingContext context, CancellationToken cancellationToken = default)
+        {
+            await nestedAgent.RunAsync("InnerQ3", nestedSession, cancellationToken: cancellationToken);
+            return context.AIContext;
+        }
+    }
+
     private static async Task RunAgentAsync(AIAgent agent, IEnumerable<ChatMessage> messages, AgentSession session, bool streaming)
     {
         if (streaming)
