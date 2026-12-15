@@ -44,6 +44,7 @@ from agent_framework._harness._loop import (
     DEFAULT_NEXT_MESSAGE,
     AgentLoopMiddleware,
 )
+from agent_framework._tools import _PENDING_FUNCTION_SETTLEMENT_STATE_KEY  # pyright: ignore[reportPrivateUsage]
 
 from .conftest import MockBaseChatClient
 
@@ -147,6 +148,26 @@ class RecordingChatClient(BaseChatClient[ChatOptions[None]]):
 
 
 # region construction / validation
+
+
+def test_fresh_context_restore_preserves_live_function_settlement_state() -> None:
+    """A committed record is not resurrected, and a newer pending record is not discarded."""
+    session = AgentSession()
+    session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = {"runs": ["committed"]}
+    committed_snapshot = session.to_dict()
+    session.state.pop(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY)
+
+    AgentLoopMiddleware._restore_session(session, committed_snapshot)
+
+    assert _PENDING_FUNCTION_SETTLEMENT_STATE_KEY not in session.state
+
+    pending_snapshot = session.to_dict()
+    pending_record = {"runs": ["pending"]}
+    session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = pending_record
+
+    AgentLoopMiddleware._restore_session(session, pending_snapshot)
+
+    assert session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] is pending_record
 
 
 def always_continue(**kwargs: Any) -> bool:

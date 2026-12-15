@@ -501,7 +501,14 @@ class AgentLoopMiddleware(AgentMiddleware):
 
         restored = AgentSession.from_dict(snapshot)
         session.service_session_id = restored.service_session_id
+        from .._tools import _PENDING_FUNCTION_SETTLEMENT_STATE_KEY  # pyright: ignore[reportPrivateUsage]
+
+        pending_settlement = session.state.get(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY)
         session.state = restored.state
+        if pending_settlement is None:
+            session.state.pop(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY, None)
+        else:
+            session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = pending_settlement
 
     async def _fire_turn_scoped_after_providers(
         self,
