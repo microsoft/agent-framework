@@ -22,10 +22,24 @@ namespace Microsoft.Agents.AI;
 /// Partition names are compared using ordinal, case-sensitive comparison. Partition ordering does not
 /// affect identity. Names and values cannot be empty or whitespace.
 /// </para>
+/// <para>
+/// Callers that share one store between several agents add the <see cref="AgentIdPartitionName"/> partition
+/// to keep each agent's sessions apart. Stores do not derive the agent identity themselves.
+/// </para>
 /// </remarks>
 [Experimental(DiagnosticIds.Experiments.AgentsAIExperiments)]
 public sealed class AgentSessionStoreKey : IEquatable<AgentSessionStoreKey>
 {
+    /// <summary>
+    /// The name of the well-known partition that identifies the agent that owns a session.
+    /// </summary>
+    /// <remarks>
+    /// The value must be stable for as long as the session needs to be found again, for example across
+    /// application restarts. Like every partition it is part of the session identity. Stores may give it
+    /// special treatment in their physical layout, for example by grouping each agent's sessions together.
+    /// </remarks>
+    public const string AgentIdPartitionName = "agentId";
+
     private readonly int _hashCode;
 
     /// <summary>

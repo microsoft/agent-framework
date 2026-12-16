@@ -1,5 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
+
 namespace Microsoft.Agents.AI.Hosting.OpenAI.UnitTests;
 
 /// <summary>
@@ -7,6 +9,42 @@ namespace Microsoft.Agents.AI.Hosting.OpenAI.UnitTests;
 /// </summary>
 public sealed class IdGeneratorTests
 {
+    /// <summary>New output identifiers inherit the partition of a generated conversation.</summary>
+    [Fact]
+    public void Generate_InheritsPartitionFromGeneratedConversation()
+    {
+        // Arrange
+        var generator = new IdGenerator(responseId: null, conversationId: null, randomSeed: 11);
+
+        // Act
+        string messageId = generator.GenerateMessageId();
+        string resultId = generator.GenerateFunctionOutputId();
+
+        // Assert
+        string partition = generator.ConversationId[^16..];
+        Assert.EndsWith(partition, messageId, StringComparison.Ordinal);
+        Assert.EndsWith(partition, resultId, StringComparison.Ordinal);
+        Assert.StartsWith("msg_", messageId, StringComparison.Ordinal);
+        Assert.StartsWith("funcout_", resultId, StringComparison.Ordinal);
+    }
+
+    /// <summary>Caller-managed conversation names remain valid without introducing an inferred partition.</summary>
+    [Theory]
+    [InlineData("catalog")]
+    [InlineData("conv_catalog")]
+    public void Generate_AcceptsUnpartitionedConversationNames(string conversationId)
+    {
+        // Arrange
+        var generator = new IdGenerator(responseId: null, conversationId, randomSeed: 11);
+
+        // Act
+        string messageId = generator.GenerateMessageId();
+
+        // Assert
+        Assert.Equal(conversationId, generator.ConversationId);
+        Assert.Matches("^msg_[A-Za-z0-9]{32}$", messageId);
+    }
+
     [Fact]
     public void Constructor_WithResponseIdAndConversationId_InitializesCorrectly()
     {

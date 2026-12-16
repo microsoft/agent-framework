@@ -428,8 +428,8 @@ class TestAgentMiddlewarePipeline:
 
         response = await pipeline.execute(context, final_handler)
         assert response is not None
-        assert len(response.messages) == 1  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert response.messages[0].text == "response"  # type: ignore[union-attr]  # pyrefly: ignore[bad-index]  # ty: ignore[unresolved-attribute]
+        assert len(response.messages) == 1  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+        assert response.messages[0].text == "response"  # type: ignore[union-attr]  # pyrefly: ignore[bad-index]  # ty: ignore[missing-union-attribute]
         assert execution_order == ["handler"]
 
     async def test_execute_stream_with_pre_next_termination(self, mock_agent: SupportsAgentRun) -> None:
@@ -590,6 +590,28 @@ class TestFunctionMiddlewarePipeline:
         assert execution_order == ["handler"]
         # Result should be set on context
         assert context.result == "test result"
+
+    async def test_failed_final_handler_publishes_no_result(self, mock_function: FunctionTool) -> None:
+        """A final handler that raises must not leave its un-awaited coroutine in context.result."""
+        results_seen_after_failure: list[Any] = []
+
+        class SwallowFailure(FunctionMiddleware):
+            async def process(self, context: FunctionInvocationContext, call_next: Any) -> None:
+                try:
+                    await call_next()
+                except RuntimeError:
+                    results_seen_after_failure.append(context.result)
+
+        pipeline = FunctionMiddlewarePipeline(SwallowFailure())
+        context = FunctionInvocationContext(function=mock_function, arguments=FunctionTestArgs(name="test"))
+
+        async def final_handler(ctx: FunctionInvocationContext) -> str:
+            raise RuntimeError("tool failed")
+
+        result = await pipeline.execute(context, final_handler)
+
+        assert results_seen_after_failure == [None]
+        assert result is None
 
     def test_init_empty(self) -> None:
         """Test FunctionMiddlewarePipeline initialization with no middleware."""
@@ -861,8 +883,8 @@ class TestChatMiddlewarePipeline:
 
         response = await pipeline.execute(context, final_handler)
         assert response is not None
-        assert len(response.messages) == 1  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert response.messages[0].text == "response"  # type: ignore[union-attr]  # pyrefly: ignore[bad-index]  # ty: ignore[unresolved-attribute]
+        assert len(response.messages) == 1  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+        assert response.messages[0].text == "response"  # type: ignore[union-attr]  # pyrefly: ignore[bad-index]  # ty: ignore[missing-union-attribute]
         assert execution_order == ["handler"]
 
     async def test_execute_stream_with_pre_next_termination(self, mock_chat_client: Any) -> None:
