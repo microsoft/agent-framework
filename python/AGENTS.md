@@ -122,7 +122,11 @@ python/
 - [ollama](packages/ollama/AGENTS.md) - Local Ollama inference
 
 ### Azure Integrations
-- [foundry](packages/foundry/README.md) - Microsoft Foundry chat, agent, memory, and embedding integrations
+- [foundry](packages/foundry/README.md) - Microsoft Foundry chat, agent, memory, embedding, and Toolbox integrations
+- [foundry_hosting](packages/foundry_hosting/README.md) - Shared core for hosting on Foundry Hosted Agents
+- [foundry_hosting_responses](packages/foundry_hosting_responses/README.md) - Foundry Responses protocol hosts
+- [foundry_hosting_invocations](packages/foundry_hosting_invocations/README.md) - Foundry Invocations protocol hosts
+- [foundry_hosting_a2a](packages/foundry_hosting_a2a/README.md) - Experimental Foundry A2A protocol hosts
 - [azure-contentunderstanding](packages/azure-contentunderstanding/AGENTS.md) - Azure Content Understanding context provider
 - [azure-ai-search](packages/azure-ai-search/AGENTS.md) - Azure AI Search RAG
 - [azure-cosmos](packages/azure-cosmos/AGENTS.md) - Azure Cosmos DB for NoSQL vector, history, and checkpoint integrations

@@ -14,8 +14,9 @@ then select the intended RC or stable version. Consult the package metadata, loc
 documentation for those old and new versions. Compare their public exports and host signatures before applying
 the mappings below; for a stable version, also check for changes made after the RC.
 
-Installing the new `agent-framework-foundry-hosting` package also installs a compatible Core dependency;
-no separate Core installation is needed. Update the application's lockfile using the new package's
+The hosts now ship in protocol packages; see [Install the protocol package](#install-the-protocol-package).
+Installing a protocol package also installs `agent-framework-foundry-hosting` and a compatible Core dependency;
+no separate installation is needed. Update the application's lockfile using the new package's
 constraints, and import hosting APIs from `agent_framework.foundry`. Check the new package's feature
 lifecycle before relying on experimental APIs such as Invocations or Toolbox.
 
@@ -25,6 +26,23 @@ checking later changes in the new release.
 
 **AgentServer SDK** refers to the `azure-ai-agentserver-core`, `azure-ai-agentserver-responses`, and
 `azure-ai-agentserver-invocations` packages, not Agent Framework or the OpenAI SDK.
+
+## Install the protocol package
+
+`agent-framework-foundry-hosting` is now the shared, protocol-neutral core. Replace it in requirements, PEP 723
+headers, `pyproject.toml` files and container images with the package for each protocol you serve:
+
+| Hosts used | Package to install |
+| --- | --- |
+| `ResponsesHostServer`, `ResponsesWorkflowHostServer` | `agent-framework-foundry-hosting-responses` |
+| `InvocationsHostServer`, `InvocationsWorkflowHostServer` | `agent-framework-foundry-hosting-invocations` |
+| `A2AHostServer`, `A2AWorkflowHostServer` (new, experimental) | `agent-framework-foundry-hosting-a2a` |
+
+Imports from `agent_framework.foundry` do not change. Code that imported hosts directly from
+`agent_framework_foundry_hosting` must import from `agent_framework.foundry` or from the protocol package module,
+such as `agent_framework_foundry_hosting_responses`. `FoundryToolbox` moved to `agent-framework-foundry`; import it
+from `agent_framework.foundry` as before. When it runs inside a hosted agent, the Toolbox still resolves the platform
+request headers and handles Foundry OAuth consent.
 
 ## Migration order
 

@@ -1,5 +1,5 @@
 # /// script
-# dependencies = ["agent-framework-foundry-hosting", "pydantic"]
+# dependencies = ["agent-framework-foundry-hosting-responses", "pydantic"]
 # ///
 # Copyright (c) Microsoft. All rights reserved.
 

@@ -1,8 +1,20 @@
 # Foundry Hosting
 
-This package provides the integration of Agent Framework agents and workflows with the Foundry Agent Server, which can be hosted on Foundry infrastructure.
+This package is the shared, protocol-neutral core for hosting Agent Framework agents and workflows on the Foundry
+Agent Server, which can be hosted on Foundry infrastructure. It provides state stores, request scopes, Foundry OAuth
+consent handling and the shared host machinery. Each protocol ships in its own package:
 
-Applications use the public package imports below.
+| Package | Hosts | Status |
+| --- | --- | --- |
+| [`agent-framework-foundry-hosting-responses`](../foundry_hosting_responses/README.md) | `ResponsesHostServer`, `ResponsesWorkflowHostServer` | Release candidate |
+| [`agent-framework-foundry-hosting-invocations`](../foundry_hosting_invocations/README.md) | `InvocationsHostServer`, `InvocationsWorkflowHostServer` | Release candidate |
+| [`agent-framework-foundry-hosting-a2a`](../foundry_hosting_a2a/README.md) | `A2AHostServer`, `A2AWorkflowHostServer` | Experimental (alpha) |
+
+Install the protocol package you serve; it installs this package. Import every host and shared type from
+`agent_framework.foundry`. `FoundryToolbox` lives in `agent-framework-foundry`.
+
+This README documents the shared concepts and the Responses and Invocations hosts. See the
+[A2A package README](../foundry_hosting_a2a/README.md) for A2A.
 
 In this README, **AgentServer SDK** refers to `azure-ai-agentserver-core`,
 `azure-ai-agentserver-responses`, and `azure-ai-agentserver-invocations`.
@@ -12,12 +24,13 @@ In this README, **AgentServer SDK** refers to `azure-ai-agentserver-core`,
 
 Use `ResponsesHostServer` or `InvocationsHostServer` for agents. Use
 `ResponsesWorkflowHostServer` or `InvocationsWorkflowHostServer` for native workflows.
-All four hosts remain in `agent-framework-foundry-hosting`, with matching lazy exports
-under `agent_framework.foundry`. Invocations and Toolbox retain their experimental boundary;
-the split does not promote them.
+Each host lives in its protocol package, with matching lazy exports under `agent_framework.foundry`.
 
 ### Breaking changes
 
+- Install `agent-framework-foundry-hosting-responses` or `agent-framework-foundry-hosting-invocations` for the
+  hosts; `agent-framework-foundry-hosting` alone no longer contains them. Imports from `agent_framework.foundry`
+  are unchanged. `FoundryToolbox` moved to `agent-framework-foundry`.
 - Move native workflows from `ResponsesHostServer` or `InvocationsHostServer` to the corresponding workflow host.
   Agent hosts still take `agent=`.
 - Rename `parse_response` and `parse_request` to `parse_input`, `HostedResponseRequest` to `ResponsesRequest`,
