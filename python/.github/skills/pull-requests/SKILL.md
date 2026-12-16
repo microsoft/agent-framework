@@ -18,6 +18,16 @@ Always follow the repository PR template at
 [`.github/pull_request_template.md`](../../../../.github/pull_request_template.md). Keep its
 exact structure and headings. Fill every section:
 
+### PR title
+Use a Conventional Commits title:
+`<type>(<language>:<target>)[!]: <description>`, for example
+`fix(python:core-mcp): handle empty tool list` or
+`feat(dotnet:workflows-declarative): add action`. The target is the package
+(`core`, `abstractions`, `ai`, …) with an optional dash-separated feature. Use
+no scope only for changes outside `python/` and `dotnet/`, such as `ci: ...`.
+Do not add `Python:`, `.NET:`, or `[BREAKING]` prefixes. See
+[CONTRIBUTING.md](../../../../CONTRIBUTING.md#pull-request-titles).
+
 ### `### Motivation & Context`
 Explain *why* the change is needed: the problem it solves and the scenario it
 contributes to. Describe the net change relative to `main` — this is implied, so
@@ -32,6 +42,9 @@ prompts:
   reviewers only**. Automated/AI reviewers must ignore it and review the entire
   change rather than narrowing scope to it.
 
+For material Python public-API changes, follow the additional guidance in the
+[root PR skill's Description & Review Guide section](../../../../.github/skills/pull-requests/SKILL.md#-description--review-guide).
+
 ### `### Related Issue`
 Link the issue the PR fixes using a GitHub closing keyword (`Fixes #123` /
 `Closes #123`) so it closes automatically on merge. For a non-trivial change,
@@ -39,6 +52,9 @@ confirm that a maintainer added the `ready-for-implementation` label or explicit
 agreed with the direction in an issue comment. A PR with no agreed issue may be
 closed without detailed review. Before opening, confirm there is no other open PR
 for the same issue; if there is, explain how this PR differs.
+
+For team-only work and investigation or planning outcomes, follow the approval
+boundaries in the [root PR skill's Related Issue section](../../../../.github/skills/pull-requests/SKILL.md#-related-issue).
 
 For a trivial change that does not require an issue, replace the `Fixes #`
 placeholder with `N/A - trivial change` and briefly explain why the change is an
@@ -63,11 +79,8 @@ Check every item that applies. Confirm that the PR links to an agreed issue or
 documents a trivial-change or repository-automation exception. For the
 breaking-change item:
 - Leave **"This is not a breaking change."** checked for the common case.
-- If the change **is** breaking, add the `breaking change` label **or** put
-  `[BREAKING]` in the title prefix, before or after a language prefix such as
-  `Python:` or `.NET:` — workflows keep the label and the title prefix in sync
-  automatically (see `.github/workflows/label-title-prefix.yml` and
-  `.github/workflows/label-pr.yml`).
+- If the change **is** breaking, add `!` before the colon in the PR title, for
+  example `feat(python:core)!: ...`. A workflow adds the `breaking change` label.
 
 ### Do not
 - Do **not** add ad-hoc sections such as "Validation" or "Tests run"; CI/CD and

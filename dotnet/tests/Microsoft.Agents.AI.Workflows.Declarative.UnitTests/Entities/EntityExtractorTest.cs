@@ -164,6 +164,21 @@ public sealed class EntityExtractorTest(ITestOutputHelper output) : WorkflowTest
         Assert.Equal(DateTime.Parse(value), dateTime);
     }
 
+    /// <summary>An invalid local date-time reports a diagnostic instead of assigning a default date.</summary>
+    [Fact]
+    public void Parse_DateTimeNoTimeZoneEntity_InvalidValue_ReturnsError()
+    {
+        // Arrange
+        EntityReference entity = CreateDateTimeNoTimeZoneEntity();
+
+        // Act
+        EntityExtractionResult result = EntityExtractor.Parse(entity, "2026-02-30 10:30:00");
+
+        // Assert
+        Assert.False(result.IsValid);
+        Assert.Contains("Invalid date value", result.ErrorMessage, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("01:30:00")]
     [InlineData("1:30:00")]

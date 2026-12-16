@@ -102,6 +102,26 @@ public sealed class StreamingUpdatePipelineResponseTests
     }
 
     /// <summary>
+    /// A synthetic streaming response exposes no HTTP headers, including through either lookup API.
+    /// </summary>
+    [Fact]
+    public void Headers_DoNotExposeTransportMetadata()
+    {
+        // Arrange
+        using PipelineResponse response = new StreamingUpdatePipelineResponse(CreateTestUpdatesAsync());
+
+        // Act
+        PipelineResponseHeaders headers = response.Headers;
+
+        // Assert
+        Assert.False(headers.TryGetValue("Content-Type", out string? value));
+        Assert.Null(value);
+        Assert.False(headers.TryGetValues("Content-Type", out IEnumerable<string>? values));
+        Assert.Null(values);
+        Assert.Empty(headers);
+    }
+
+    /// <summary>
     /// Verify that BufferContent throws NotSupportedException.
     /// </summary>
     [Fact]

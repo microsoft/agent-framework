@@ -215,10 +215,9 @@ async def test_live_legacy_index_fails_closed_until_recreated(
         }
     ])
     adjacent_key = f"{prefix.rstrip(':')}-other:foreign"
-    await cast(
-        Awaitable[int],
-        client.hset(adjacent_key, mapping={"content": "foreign", "user_id": "Alice"}),
-    )
+    write = client.hset(adjacent_key, mapping={"content": "foreign", "user_id": "Alice"})
+    assert isinstance(write, Awaitable)
+    await write
 
     for overwrite_index in (False, True):
         incompatible = _provider(
