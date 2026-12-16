@@ -5,7 +5,7 @@
 :class:`FileMemoryProvider` gives an agent a session-scoped, file-based memory
 system. Each memory is stored as an individual file with a meaningful name, and
 large files can carry a companion description file — named after the whole
-memory file name (``notes.md`` becomes ``notes.md._description.md``) — that
+memory file name (``notes.md`` becomes ``notes.md.memory-description.md``) — that
 provides a short summary used for discovery. A ``memories.md`` index file is
 maintained automatically and injected into the agent's context so the model
 knows what memories already exist.
@@ -88,14 +88,16 @@ DEFAULT_FILE_MEMORY_INSTRUCTIONS = (
 
 
 _DESCRIPTION_SUFFIX = "_description.md"
-# New-format sidecars are ``<whole memory file name>._description.md``. The
-# separating dot is what isolates the format: a *legacy* sidecar is
-# ``<stem>_description.md`` where ``<stem>`` is the memory file name with its
-# last extension removed, and a stem never ends in ``.`` (removing an extension
-# always cuts at a dot). So ``<name>._description.md`` can never equal any
-# legacy sidecar name, which makes the two namespaces disjoint by construction:
-# an old sidecar can never be read as another memory's description.
-_NEW_DESCRIPTION_SUFFIX = f".{_DESCRIPTION_SUFFIX}"
+# New-format sidecars are ``<whole memory file name>.<new suffix>``. The
+# suffix deliberately does *not* itself end in ``_description.md``: a legacy
+# sidecar is ``<stem>_description.md``, and a stem may end in a dot (``notes..md``
+# has stem ``notes.``), so any new name ending in ``_description.md`` can be
+# spelled as some file's legacy sidecar (for example, ``notes``'s new sidecar
+# would equal the legacy sidecar of ``notes..md``). Ending in
+# ``-description.md`` instead makes the two namespaces disjoint by construction:
+# an old sidecar can never equal a new one, and an old sidecar can never be read
+# as another memory's new-format description.
+_NEW_DESCRIPTION_SUFFIX = ".memory-description.md"
 _MEMORY_INDEX_FILE_NAME = "memories.md"
 _MAX_INDEX_ENTRIES = 50
 # Common per-component filesystem name budget (bytes on ext4, APFS and NTFS).
@@ -146,12 +148,12 @@ def _requires_digest_sidecar(file_name: str) -> bool:
 def _description_file_name(file_name: str) -> str:
     """Return the companion description file name for ``file_name``.
 
-    The suffix is appended to the *whole* memory file name after a separating
-    dot, so ``notes.md`` becomes ``notes.md._description.md`` while ``notes``
-    becomes ``notes._description.md``. Keeping the extension in the derivation
+    The suffix is appended to the *whole* memory file name, so ``notes.md``
+    becomes ``notes.md.memory-description.md`` while ``notes`` becomes
+    ``notes.memory-description.md``. Keeping the extension in the derivation
     makes the mapping injective — distinct memory files always get distinct
-    sidecars — and the dot keeps the new names disjoint from every legacy
-    ``<stem>_description.md`` name (see :data:`_NEW_DESCRIPTION_SUFFIX`).
+    sidecars — and the hyphenated suffix keeps the new names disjoint from every
+    legacy ``<stem>_description.md`` name (see :data:`_NEW_DESCRIPTION_SUFFIX`).
 
     Names whose verbatim sidecar would not fit within
     :data:`_MAX_DESCRIPTION_FILE_NAME_BYTES`, and names in the reserved digest
@@ -190,49 +192,78 @@ def _legacy_sidecar_is_unambiguous(file_name: str, existing_file_names: Iterable
     description; when it is ambiguous the description is left unread rather
     than guessed at.
 
-    Stems are compared with :meth:`str.casefold` because a case-folding store
-    (NTFS, APFS) treats ``Notes.md`` and ``notes.md`` as the same file and folds
-    their legacy sidecars together too; folding in the conservative direction
-    only ever suppresses a risky read, it never invents one.
+    Stems are compared with NFD + :meth:`str.casefold` because a folding store
+    (NTFS, APFS) can treat differently-cased or differently-normalized spellings
+    as the same file and folds their legacy sidecars together too; folding in the
+    conservative direction only ever suppresses a risky read, it never invents
+    one.
     """
     dot_index = file_name.rfind(".")
-    folded_file_name = file_name.casefold()
-    stem = (file_name[:dot_index] if dot_index > 0 else file_name).casefold()
+    folded_file_name = _fold_identity(file_name)
+    stem = _fold_identity(file_name[:dot_index] if dot_index > 0 else file_name)
     for other in existing_file_names:
-        if other.casefold() == folded_file_name:
+        if _fold_identity(other) == folded_file_name:
             continue
         other_dot_index = other.rfind(".")
-        other_stem = (other[:other_dot_index] if other_dot_index > 0 else other).casefold()
+        other_stem = _fold_identity(other[:other_dot_index] if other_dot_index > 0 else other)
         if other_stem == stem:
             return False
     return True
 
 
-async def _canonical_file_name(store: AgentFileStore, working_folder: str, file_name: str) -> str:
+def _fold_identity(name: str) -> str:
+    """Fold a file name for conservative filesystem-identity comparisons."""
+    return unicodedata.normalize("NFD", name.casefold())
+
+
+def _find_listed_name(target: str, names: Iterable[str]) -> str | None:
+    """Return the listed name that aliases ``target`` on the backend, if one does.
+
+    Exact matches win. Otherwise case-folding and normalization-folding are tried
+    in separate tiers, and a tier only resolves when it names exactly one entry;
+    this avoids conflating distinct files on a case-sensitive or non-normalizing
+    store when several entries happen to fold together.
+    """
+    listed = list(names)
+    if target in listed:
+        return target
+    lowered = target.lower()
+    case_matches = [name for name in listed if name.lower() == lowered]
+    if len(case_matches) == 1:
+        return case_matches[0]
+    if case_matches:
+        return None
+    folded = unicodedata.normalize("NFD", target).casefold()
+    normalization_matches = [name for name in listed if unicodedata.normalize("NFD", name).casefold() == folded]
+    if len(normalization_matches) == 1:
+        return normalization_matches[0]
+    return None
+
+
+async def _canonical_file_name(
+    store: AgentFileStore,
+    working_folder: str,
+    file_name: str,
+    file_names: set[str] | None = None,
+) -> str:
     """Return the name under which ``file_name`` is actually stored.
 
-    Only consulted before hashing a digest sidecar: on a case-folding store the
-    same memory can be addressed under several spellings, and hashing each
-    spelling would scatter one description across several sidecars. A
-    case-sensitive store keeps distinct spellings distinct because
-    :meth:`~agent_framework.AgentFileStore.file_exists` answers for the exact
-    name only, so a differently-cased name that does not exist yet keeps its own
-    spelling instead of being collapsed onto its neighbour.
-
-    The alias search folds with :meth:`str.lower`, mirroring the key function
-    :class:`InMemoryAgentFileStore` itself uses, so an entry is only adopted
-    when the store would treat it as the very same file.
+    On a case- or normalization-folding store the same memory can be addressed
+    under several spellings, and deriving a digest (or verbatim) sidecar from each
+    spelling would scatter one description across several sidecars. A store that
+    keeps distinct spellings distinct answers :meth:`~agent_framework.AgentFileStore.file_exists`
+    ``False`` for a spelling that does not exist, so a differently-cased or
+    differently-normalized name that is not an alias keeps its own spelling
+    instead of being collapsed onto its neighbour.
     """
-    entries = await store.list_children(working_folder)
-    if any(entry.name == file_name for entry in entries):
+    if file_names is None:
+        entries = await store.list_children(working_folder)
+        file_names = {entry.name for entry in entries if entry.type == FileStoreEntry.FILE}
+    if file_name in file_names:
         return file_name
     if not await store.file_exists(_combine_paths(working_folder, file_name)):
         return file_name
-    lowered = file_name.lower()
-    for entry in entries:
-        if entry.name.lower() == lowered:
-            return entry.name
-    return file_name
+    return _find_listed_name(file_name, file_names) or file_name
 
 
 def _is_internal_file(file_name: str) -> bool:
@@ -241,7 +272,11 @@ def _is_internal_file(file_name: str) -> bool:
     Internal files are the description sidecars and the ``memories.md`` index.
     """
     lowered = file_name.lower()
-    return lowered.endswith(_DESCRIPTION_SUFFIX) or lowered == _MEMORY_INDEX_FILE_NAME
+    return (
+        lowered.endswith(_DESCRIPTION_SUFFIX)
+        or lowered.endswith(_NEW_DESCRIPTION_SUFFIX)
+        or lowered == _MEMORY_INDEX_FILE_NAME
+    )
 
 
 def _combine_paths(base_path: str, relative_path: str) -> str:
@@ -454,40 +489,72 @@ class FileMemoryProvider(ContextProvider):
             )
         return _storage_key_segment(raw_scope, encoded_prefix=_ENCODED_SCOPE_PREFIX)
 
-    async def _memory_file_names(self, working_folder: str) -> set[str]:
-        """Return the agent-visible memory file names in ``working_folder``."""
+    async def _list_file_names(self, working_folder: str) -> tuple[set[str], set[str]]:
+        """Return ``(all_file_names, visible_memory_names)`` for ``working_folder``."""
         entries = await self.store.list_children(working_folder)
-        return {
-            entry.name for entry in entries if entry.type == FileStoreEntry.FILE and not _is_internal_file(entry.name)
-        }
+        all_names = {entry.name for entry in entries if entry.type == FileStoreEntry.FILE}
+        visible = {name for name in all_names if not _is_internal_file(name)}
+        return all_names, visible
 
-    async def _sidecar_path(self, working_folder: str, file_name: str) -> str:
+    async def _sidecar_path(
+        self, working_folder: str, file_name: str, file_names: set[str] | None = None
+    ) -> str:
         """Return the store path of the new-format description sidecar for ``file_name``.
 
-        Digest names are derived from the backend's canonical stored file name
-        so a case-folding store cannot scatter one description across several
-        sidecars; verbatim names need no resolution because the store folds them
-        on its own.
+        The stored name is resolved *before* deciding whether the sidecar fits
+        verbatim, because an alias can have a different byte length than the
+        canonical spelling and thus flip between the verbatim and digest forms.
         """
-        if _requires_digest_sidecar(file_name):
-            file_name = await _canonical_file_name(self.store, working_folder, file_name)
-        return _combine_paths(working_folder, _description_file_name(file_name))
+        canonical = await _canonical_file_name(self.store, working_folder, file_name, file_names)
+        return _combine_paths(working_folder, _description_file_name(canonical))
 
-    def _legacy_sidecar_path(self, working_folder: str, file_name: str, existing: set[str]) -> str | None:
-        """Return the legacy sidecar path, or ``None`` when it is not unambiguously ``file_name``'s."""
-        if not _legacy_sidecar_is_unambiguous(file_name, existing):
+    async def _legacy_sidecar_name(
+        self,
+        working_folder: str,
+        file_name: str,
+        all_file_names: set[str],
+        visible_names: set[str],
+    ) -> str | None:
+        """Return the stored legacy sidecar name for ``file_name``, if one exists and is unambiguous.
+
+        The companion is resolved from the directory listing instead of probing
+        a derived path: for a long memory name the legacy name can exceed the
+        filesystem's 255-byte component limit, and probing it would raise
+        instead of simply finding no legacy sidecar.
+        """
+        if not _legacy_sidecar_is_unambiguous(file_name, visible_names):
             return None
-        return _combine_paths(working_folder, _legacy_description_file_name(file_name))
+        legacy_name = _legacy_description_file_name(file_name)
+        if legacy_name in all_file_names:
+            return legacy_name
+        if len(legacy_name.encode("utf-8")) > _MAX_DESCRIPTION_FILE_NAME_BYTES:
+            return None
+        try:
+            if not await self.store.file_exists(_combine_paths(working_folder, legacy_name)):
+                return None
+        except (OSError, ValueError):
+            return None
+        return _find_listed_name(legacy_name, all_file_names)
 
-    async def _read_description(self, working_folder: str, file_name: str, existing: set[str]) -> str | None:
+    async def _read_description(
+        self,
+        working_folder: str,
+        file_name: str,
+        all_file_names: set[str],
+        visible_names: set[str],
+    ) -> str | None:
         """Return the description for ``file_name``, falling back to an unambiguous legacy sidecar."""
-        description = await self.store.read(await self._sidecar_path(working_folder, file_name))
+        description = await self.store.read(
+            await self._sidecar_path(working_folder, file_name, all_file_names)
+        )
         if description is not None:
             return description
-        legacy_path = self._legacy_sidecar_path(working_folder, file_name, existing)
-        if legacy_path is None:
+        legacy_name = await self._legacy_sidecar_name(
+            working_folder, file_name, all_file_names, visible_names
+        )
+        if legacy_name is None:
             return None
-        return await self.store.read(legacy_path)
+        return await self.store.read(_combine_paths(working_folder, legacy_name))
 
     async def _rebuild_index(self, working_folder: str) -> None:
         """Rebuild the ``memories.md`` index for ``working_folder``.
@@ -499,10 +566,11 @@ class FileMemoryProvider(ContextProvider):
         file_names = [entry.name for entry in entries if entry.type == FileStoreEntry.FILE]
         sorted_files = sorted((name for name in file_names if not _is_internal_file(name)), key=str.lower)
         available = set(sorted_files)
+        all_names = set(file_names)
 
         lines = ["# Memory Index", ""]
         for file_name in sorted_files[:_MAX_INDEX_ENTRIES]:
-            description = await self._read_description(working_folder, file_name, available)
+            description = await self._read_description(working_folder, file_name, all_names, available)
             if description and description.strip():
                 lines.append(f"- **{file_name}**: {description.strip()}")
             else:
@@ -550,7 +618,8 @@ class FileMemoryProvider(ContextProvider):
             # they cannot interleave edits or index rebuilds.
             async with _store_write_lock(self.store, working_folder):
                 try:
-                    desc_path = await self._sidecar_path(working_folder, normalized)
+                    all_names, _ = await self._list_file_names(working_folder)
+                    desc_path = await self._sidecar_path(working_folder, normalized, all_names)
                     await self.store.write(path, content)
                     if description and description.strip():
                         await self.store.write(desc_path, description)
@@ -559,11 +628,12 @@ class FileMemoryProvider(ContextProvider):
                         # A legacy sidecar left behind by the pre-isolation format would otherwise
                         # be read back as this file's description, so clearing the description
                         # clears it too — but only when it unambiguously belongs to this file.
-                        legacy_path = self._legacy_sidecar_path(
-                            working_folder, normalized, await self._memory_file_names(working_folder)
+                        all_after, visible_after = await self._list_file_names(working_folder)
+                        legacy_name = await self._legacy_sidecar_name(
+                            working_folder, normalized, all_after, visible_after
                         )
-                        if legacy_path is not None:
-                            await self.store.delete(legacy_path)
+                        if legacy_name is not None:
+                            await self.store.delete(_combine_paths(working_folder, legacy_name))
                     await self._rebuild_index(working_folder)
                 except ValueError as exc:
                     return f"Could not write file '{file_name}': {exc}"
@@ -606,14 +676,16 @@ class FileMemoryProvider(ContextProvider):
                     # Resolve the sidecar before the file disappears: a digest name is derived
                     # from the backend's canonical stored name, which is only discoverable while
                     # the file is still listed.
-                    desc_path = await self._sidecar_path(working_folder, normalized)
+                    all_names, _ = await self._list_file_names(working_folder)
+                    desc_path = await self._sidecar_path(working_folder, normalized, all_names)
                     deleted = await self.store.delete(path)
                     await self.store.delete(desc_path)
-                    legacy_path = self._legacy_sidecar_path(
-                        working_folder, normalized, await self._memory_file_names(working_folder)
+                    all_after, visible_after = await self._list_file_names(working_folder)
+                    legacy_name = await self._legacy_sidecar_name(
+                        working_folder, normalized, all_after, visible_after
                     )
-                    if legacy_path is not None:
-                        await self.store.delete(legacy_path)
+                    if legacy_name is not None:
+                        await self.store.delete(_combine_paths(working_folder, legacy_name))
                     await self._rebuild_index(working_folder)
                 except ValueError as exc:
                     return f"Could not delete file '{file_name}': {exc}"
@@ -627,6 +699,7 @@ class FileMemoryProvider(ContextProvider):
             try:
                 entries = await self.store.list_children(working_folder)
                 file_names = [entry.name for entry in entries if entry.type == FileStoreEntry.FILE]
+                all_names = set(file_names)
                 available = {name for name in file_names if not _is_internal_file(name)}
                 results: list[dict[str, Any]] = []
                 for file_name in file_names:
@@ -634,7 +707,9 @@ class FileMemoryProvider(ContextProvider):
                         continue
                     if not _matches_glob(file_name, glob_pattern):
                         continue
-                    description = await self._read_description(working_folder, file_name, available)
+                    description = await self._read_description(
+                        working_folder, file_name, all_names, available
+                    )
                     results.append({"name": file_name, "type": "file", "description": description})
             except OSError as exc:
                 return f"Could not list memory files: {exc.strerror or exc}"
