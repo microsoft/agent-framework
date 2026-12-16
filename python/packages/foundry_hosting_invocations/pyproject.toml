@@ -23,15 +23,15 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-    "agent-framework-core>=1.27.0,<2",
-    "agent-framework-foundry-hosting==1.0.0b261208",
+    "agent-framework-core>=1.28.0,<2",
+    "agent-framework-foundry-hosting==1.0.0rc1",
     "azure-ai-agentserver-core>=2.1.0,<3",
     "azure-ai-agentserver-invocations>=1.1.0,<2",
 ]
 
 [dependency-groups]
 test = [
-    "agent-framework-foundry>=2.0.0,<3",
+    "agent-framework-foundry>=2.1.0,<3",
     "agent-framework-foundry-hosting-responses==1.0.0rc1",
 ]
 

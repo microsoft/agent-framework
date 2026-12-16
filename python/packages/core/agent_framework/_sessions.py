@@ -28,7 +28,7 @@ import uuid
 import warnings
 import weakref
 from abc import abstractmethod
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
@@ -588,6 +588,8 @@ class SessionContext:
         self._response: AgentResponse | None = None
         self.options: dict[str, Any] = options or {}
         self.metadata: dict[str, Any] = metadata or {}
+        self._compaction_inputs: dict[int, tuple[Message, tuple[tuple[str, Message], ...] | None]] = {}
+        self._compacted_message_order: tuple[tuple[str, Message], ...] = ()
 
     @property
     def response(self) -> AgentResponse | None:
@@ -738,8 +740,9 @@ class SessionContext:
     ) -> list[Message]:
         """Get context messages, optionally filtered and including input/response.
 
-        Returns messages in provider execution order (dict insertion order),
-        with input and response appended if requested.
+        Returns messages in provider execution order unless compaction defines
+        an interleaved order. Later additions follow the compacted messages.
+        Input and response are appended if requested.
 
         Args:
             sources: If provided, only include context messages from these sources.
@@ -750,13 +753,26 @@ class SessionContext:
         Returns:
             Flattened list of messages in conversation order.
         """
-        result: list[Message] = []
-        for source_id, messages in self.context_messages.items():
-            if sources is not None and source_id not in sources:
-                continue
-            if exclude_sources is not None and source_id in exclude_sources:
-                continue
-            result.extend(messages)
+        selected = {
+            source_id: messages
+            for source_id, messages in self.context_messages.items()
+            if (sources is None or source_id in sources)
+            and (exclude_sources is None or source_id not in exclude_sources)
+        }
+        if self._compacted_message_order:
+            positions: dict[tuple[str, int], deque[int]] = defaultdict(deque)
+            for index, (source_id, message) in enumerate(self._compacted_message_order):
+                positions[source_id, id(message)].append(index)
+            tail = len(self._compacted_message_order)
+            ranked: list[tuple[int, Message]] = []
+            for source_id, messages in selected.items():
+                for message in messages:
+                    ranks = positions.get((source_id, id(message)))
+                    ranked.append((ranks.popleft() if ranks else tail, message))
+            ranked.sort(key=lambda entry: entry[0])
+            result = [message for _, message in ranked]
+        else:
+            result = [message for messages in selected.values() for message in messages]
         if include_input and self.input_messages:
             result.extend(self.input_messages)
         if include_response and self.response and self.response.messages:
@@ -1885,6 +1901,7 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         input_messages, context_messages = _split_service_call_messages(messages)
         service_call_context.input_messages = input_messages
         service_call_context.context_messages = context_messages
+        service_call_context._compacted_message_order = ()  # pyright: ignore[reportPrivateUsage]
 
     async def _persist_service_call_response(
         self,
@@ -1893,6 +1910,17 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
         response: ChatResponse,
     ) -> None:
         """Persist a single model-call response through the configured history providers."""
+        if not self._service_stores_history:
+            from ._tools import (
+                _ensure_function_call_identity,  # pyright: ignore[reportPrivateUsage]
+                _is_actionable_function_call,  # pyright: ignore[reportPrivateUsage]
+            )
+
+            # A serializing provider cannot see IDs assigned later by the function loop.
+            for message in response.messages:
+                for content in message.contents:
+                    if _is_actionable_function_call(content):
+                        _ensure_function_call_identity(content)
         service_call_context._response = _build_agent_response_from_chat_response(  # type: ignore[assignment]
             response,
             suppress_response_id=True,
@@ -1904,6 +1932,17 @@ class PerServiceCallHistoryPersistingMiddleware(ChatMiddleware):
                 context=service_call_context,
                 state=self._session.state.setdefault(provider.source_id, {}),
             )
+            if provider.store_inputs:
+                from ._tools import (
+                    _commit_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
+                    _pending_function_settlement_results_are_present,  # pyright: ignore[reportPrivateUsage]
+                )
+
+                if _pending_function_settlement_results_are_present(
+                    self._session,
+                    service_call_context.get_messages(include_input=True, include_response=True),
+                ):
+                    _commit_pending_function_settlement(self._session)
 
     def _strip_local_conversation_id(self, context: ChatContext) -> None:
         """Remove the local sentinel before the leaf chat client is invoked."""
