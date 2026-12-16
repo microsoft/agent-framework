@@ -529,11 +529,21 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
 
             // Collect output items for conversation storage
             List<ItemResource> outputItems = [];
+            StreamingResponseCompleted? deferredCompletion = null;
 
             // Execute using the injected executor
             await foreach (var streamingEvent in this._executor.ExecuteAsync(context, request, conversationHistory, linkedCts.Token).ConfigureAwait(false))
             {
-                state.AddStreamingEvent(streamingEvent);
+                if (streamingEvent is StreamingResponseCompleted completed &&
+                    this._conversationStorage is not null && state.ConversationStorageId is not null)
+                {
+                    // A client can read the conversation as soon as it sees response.completed.
+                    deferredCompletion = completed;
+                }
+                else
+                {
+                    state.AddStreamingEvent(streamingEvent);
+                }
 
                 // Collect output items
                 if (streamingEvent is StreamingOutputItemDone itemDone)
@@ -557,8 +567,11 @@ internal sealed class InMemoryResponsesService : IResponsesService, IDisposable
                 }
             }
 
-            // Update response status to completed if not already in a terminal state
-            if (!state.IsTerminal)
+            if (deferredCompletion is not null)
+            {
+                state.AddStreamingEvent(deferredCompletion);
+            }
+            else if (!state.IsTerminal)
             {
                 var completedResponse = state.Response! with
                 {

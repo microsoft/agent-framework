@@ -109,11 +109,17 @@ internal sealed class HostedAgentResponseExecutor : IResponseExecutor
                 };
             }
 
-            AIAgent executionAgent = sessionStore is null
-                ? agent
-                : new AIHostAgent(agent, sessionStore, sessionStorageIdentity: registrationKey);
             return await AgentResponseExecution.ValidatePendingApprovalResponsesAsync(
-                executionAgent, request, cancellationToken).ConfigureAwait(false);
+                agent,
+                // Validation runs during the HTTP request, so the provider can identify the caller.
+                async ct => sessionStore is null
+                    ? null
+                    : new ResponseSessionStorage(
+                        await IsolationKeyScopedAgentSessionStoreFactory.Create(services, registrationKey)
+                            .CreateStoreAsync(sessionStore, ct).ConfigureAwait(false),
+                        registrationKey),
+                request,
+                cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -136,13 +142,19 @@ internal sealed class HostedAgentResponseExecutor : IResponseExecutor
 #pragma warning disable MAAI001
             AgentSessionStore? sessionStore = services.GetKeyedService<AgentSessionStore>(registrationKey);
 #pragma warning restore MAAI001
-            AIAgent executionAgent = sessionStore is null
-                ? agent
-                : new AIHostAgent(agent, sessionStore, sessionStorageIdentity: registrationKey);
+            // The agent is picked per request, so its isolation settings are read per run. Background work cannot
+            // safely query IHttpContextAccessor after the request has ended, so the run's store uses the trusted
+            // isolation key captured by InMemoryResponsesService before detaching.
+            ResponseSessionStorage? sessionStorage = sessionStore is null
+                ? null
+                : new ResponseSessionStorage(
+                    IsolationKeyScopedAgentSessionStoreFactory.Create(services, registrationKey)
+                        .CreateStore(sessionStore, context.IsolationKey),
+                    registrationKey);
 
             // Once selected, hosted agents use the same execution behavior as fixed-agent endpoints.
             await foreach (StreamingResponseEvent streamingEvent in AgentResponseExecution.ExecuteAsync(
-                executionAgent, this._mapOptions, context, request, conversationHistory, cancellationToken).ConfigureAwait(false))
+                agent, sessionStorage, this._mapOptions, context, request, conversationHistory, cancellationToken).ConfigureAwait(false))
             {
                 yield return streamingEvent;
             }

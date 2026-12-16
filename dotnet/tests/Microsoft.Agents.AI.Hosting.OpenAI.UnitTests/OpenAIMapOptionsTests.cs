@@ -312,7 +312,7 @@ public sealed class OpenAIMapOptionsTests
 
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient("Hello there.");
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent(agentName, "You are a helpful assistant.", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent(agentName, "You are a helpful assistant.", chatClientServiceKey: "chat-client");
         builder.AddOpenAIResponses();
 
         WebApplication app = builder.Build();
@@ -337,7 +337,7 @@ public sealed class OpenAIMapOptionsTests
 
         IChatClient mockChatClient = new TestHelpers.SimpleMockChatClient("Hello there.");
         builder.Services.AddKeyedSingleton("chat-client", mockChatClient);
-        builder.AddAIAgent(agentName, "You are a helpful assistant.", chatClientServiceKey: "chat-client");
+        builder.AddChatClientAgent(agentName, "You are a helpful assistant.", chatClientServiceKey: "chat-client");
         builder.AddOpenAIChatCompletions();
 
         WebApplication app = builder.Build();
