@@ -115,21 +115,22 @@ async def main() -> None:
         context_providers=[shared_memory],
     )
 
-    # 5. Night 1: a new session records a handover note in shared memory.
-    night_1 = agent.create_session()
-    query = (
-        "Tonight the backup link to the Oslo site flapped three times between 01:00 and 03:00. "
-        "The vendor says a planned fiber repair will cause flaps again tomorrow night, "
-        "and these flaps should not be escalated. Record this in the handover note."
-    )
-    print(f"Night 1 user: {query}")
-    print(f"Night 1 agent: {await agent.run(query, session=night_1)}\n")
+    async with agent:
+        # 5. Night 1: a new session records a handover note in shared memory.
+        night_1 = agent.create_session()
+        query = (
+            "Tonight the backup link to the Oslo site flapped three times between 01:00 and 03:00. "
+            "The vendor says a planned fiber repair will cause flaps again tomorrow night, "
+            "and these flaps should not be escalated. Record this in the handover note."
+        )
+        print(f"Night 1 user: {query}")
+        print(f"Night 1 agent: {await agent.run(query, session=night_1)}\n")
 
-    # 6. Night 2: a different session in the same scope reads the note.
-    night_2 = agent.create_session()
-    query = "The Oslo backup link just flapped at 01:30. Should I escalate it?"
-    print(f"Night 2 user: {query}")
-    print(f"Night 2 agent: {await agent.run(query, session=night_2)}")
+        # 6. Night 2: a different session in the same scope reads the note.
+        night_2 = agent.create_session()
+        query = "The Oslo backup link just flapped at 01:30. Should I escalate it?"
+        print(f"Night 2 user: {query}")
+        print(f"Night 2 agent: {await agent.run(query, session=night_2)}")
 
 
 if __name__ == "__main__":
