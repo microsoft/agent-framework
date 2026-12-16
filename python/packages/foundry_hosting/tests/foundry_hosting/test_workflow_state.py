@@ -35,7 +35,11 @@ from agent_framework import (
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext
 from azure.ai.agentserver.core.storage import FoundryStorageConflictError, FoundryStoragePreconditionError
 
-from agent_framework_foundry_hosting import CheckpointStoreProvider, FoundryRequestScope, WorkflowTurn
+from agent_framework_foundry_hosting import (
+    CheckpointStoreProvider,
+    FoundryRequestScope,
+    WorkflowTurn,
+)
 from agent_framework_foundry_hosting._workflows_shared import (
     FoundryWorkflowBindingStore,
     HostedWorkflowRun,

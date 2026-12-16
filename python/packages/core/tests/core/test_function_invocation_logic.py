@@ -7,7 +7,7 @@ import logging
 import math
 import threading
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Sequence
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as datetime_time
 from decimal import Decimal
@@ -33,6 +33,7 @@ from agent_framework import (
     ResponseInvalidatedException,
     ResponseStream,
     SupportsChatGetResponse,
+    UsageDetails,
     chat_middleware,
     tool,
 )
@@ -10626,6 +10627,95 @@ async def test_streaming_function_loop_sums_usage_across_provider_turns(
     assert response.usage_details == {"input_token_count": 8, "output_token_count": 6}
 
 
+async def test_function_loop_sums_usage_across_provider_turns(chat_client_base: SupportsChatGetResponse) -> None:
+    @tool(name="get_value", approval_mode="never_require")
+    def get_value() -> str:
+        return "value"
+
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        ChatResponse(
+            messages=Message(
+                role="assistant",
+                contents=[Content.from_function_call(call_id="call_1", name="get_value", arguments="{}")],
+            ),
+            usage_details={"input_token_count": 3, "output_token_count": 2},
+        ),
+        ChatResponse(
+            messages=Message(role="assistant", contents=["done"]),
+            usage_details={"input_token_count": 5, "output_token_count": 4},
+        ),
+    ]
+
+    response = await chat_client_base.get_response(
+        [Message(role="user", contents=["hello"])],
+        options={"tool_choice": "auto", "tools": [get_value]},
+    )
+
+    assert response.usage_details == {"input_token_count": 8, "output_token_count": 6}
+
+
+async def test_streaming_function_loop_emits_a_usage_correction_for_usage_only_the_final_response_reports(
+    chat_client_base: SupportsChatGetResponse,
+) -> None:
+    """A provider turn can report its usage only in its final response. The outer stream must still end on the total."""
+
+    @tool(name="get_value", approval_mode="never_require")
+    def get_value() -> str:
+        return "value"
+
+    turns: Iterator[tuple[list[ChatResponseUpdate], UsageDetails | None]] = iter([
+        (
+            [
+                ChatResponseUpdate(
+                    contents=[Content.from_function_call(call_id="call_1", name="get_value", arguments="{}")],
+                    role="assistant",
+                ),
+                ChatResponseUpdate(
+                    contents=[
+                        Content.from_usage({"input_token_count": 3, "output_token_count": 2}, merge_mode="replace")
+                    ],
+                    role="assistant",
+                ),
+            ],
+            None,
+        ),
+        (
+            [ChatResponseUpdate(contents=[Content.from_text("done")], role="assistant")],
+            UsageDetails(input_token_count=5, output_token_count=4),
+        ),
+    ])
+
+    def scripted_stream(**kwargs: Any) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+        del kwargs
+        turn_updates, final_usage = next(turns)
+
+        async def updates() -> AsyncIterable[ChatResponseUpdate]:
+            for update in turn_updates:
+                yield update
+
+        def finalize(collected: Sequence[ChatResponseUpdate]) -> ChatResponse:
+            response = ChatResponse.from_updates(collected)
+            if final_usage is not None:
+                response.usage_details = final_usage
+            return response
+
+        return ResponseStream(updates(), finalizer=finalize)
+
+    chat_client_base._get_streaming_response = scripted_stream  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
+    stream = chat_client_base.get_response(
+        [Message(role="user", contents=["hello"])],
+        options={"tool_choice": "auto", "tools": [get_value]},
+        stream=True,
+    )
+    streamed_usage = [
+        content.usage_details async for update in stream for content in update.contents if content.type == "usage"
+    ]
+    response = await stream.get_final_response()
+
+    assert streamed_usage[-1] == {"input_token_count": 8, "output_token_count": 6}
+    assert response.usage_details == {"input_token_count": 8, "output_token_count": 6}
+
+
 async def test_streaming_approval_requests_in_assistant_message(chat_client_base: SupportsChatGetResponse):
     """Approval requests should be added to assistant updates in streaming mode."""
     exec_counter = 0
@@ -11324,6 +11414,88 @@ async def test_terminate_loop_streaming_single_function_call(chat_client_base: S
 
     # Verify the second streaming response is still in the queue (wasn't consumed)
     assert len(chat_client_base.streaming_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+async def test_middleware_termination_settles_real_results_on_service_conversation(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+) -> None:
+    """Middleware termination submits completed results before returning on service-owned history."""
+    requests: list[dict[str, Any]] = []
+    tool_calls: list[str] = []
+    middleware_calls: list[str] = []
+
+    @chat_middleware
+    async def record_requests(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        requests.append({"options": dict(context.options or {}), "messages": copy.deepcopy(context.messages)})
+        await call_next()
+
+    @tool(approval_mode="never_require")
+    async def completed_tool() -> str:
+        tool_calls.append("completed")
+        return "real-tool-result"
+
+    class TerminateAfterTool(FunctionMiddleware):
+        async def process(self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]) -> None:
+            middleware_calls.append("before")
+            await call_next()
+            middleware_calls.append("after")
+            raise MiddlewareTermination
+
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [
+                ChatResponseUpdate(
+                    role="assistant",
+                    contents=[Content.from_function_call("call", "completed_tool", arguments={})],
+                    conversation_id="service-thread",
+                )
+            ]
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(
+                messages=[
+                    Message(
+                        "assistant",
+                        contents=[Content.from_function_call("call", "completed_tool", arguments={})],
+                    )
+                ],
+                conversation_id="service-thread",
+            )
+        ]
+    settlement = ChatResponse(messages=[Message("assistant", contents=["settled"])], conversation_id="settled-thread")
+    chat_client_base.run_responses.append(settlement)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    options: ChatOptions = {"store": True, "tools": [completed_tool]}
+    session = AgentSession()
+    client_kwargs = {"session": session, "middleware": [TerminateAfterTool()]}
+    if streaming:
+        response = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tool."])],
+            stream=True,
+            options=options,
+            client_kwargs=client_kwargs,
+        ).get_final_response()
+    else:
+        response = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tool."])], options=options, client_kwargs=client_kwargs
+        )
+
+    assert len(requests) == 2
+    assert tool_calls == ["completed"]
+    assert middleware_calls == ["before", "after"]
+    assert requests[1]["options"]["tool_choice"] == "none"
+    submitted_results = [
+        content
+        for message in requests[1]["messages"]
+        for content in message.contents
+        if content.type == "function_result"
+    ]
+    assert [(content.call_id, content.result) for content in submitted_results] == [("call", "real-tool-result")]
+    assert response.messages[-1].contents[0].result == "real-tool-result"
+    assert session.service_session_id == "settled-thread"
 
 
 async def test_conversation_id_updated_in_options_between_tool_iterations():

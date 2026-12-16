@@ -78,6 +78,8 @@ class ReleaseCandidateFeature(str, Enum):
     on enum membership or attribute presence over time.
     """
 
+    FOUNDRY_TOOLBOX = "FOUNDRY_TOOLBOX"
+
 
 class FeatureStageWarning(FutureWarning):
     """Base warning category for staged APIs."""
