@@ -1191,10 +1191,11 @@ async def test_posix_malformed_command_reports_syntax_error(shell: str, command:
     if not os.path.exists(shell):
         pytest.skip(f"{shell} is not available")
 
-    # The evaluator will be chosen from the running shell
-    fake_eval = tmp_path / "eval"
-    fake_eval.write_text("#!/bin/sh\nexit 0\n")
-    fake_eval.chmod(0o755)
+    # Dispatch must use the shell's evaluator, not executables found on PATH.
+    for name in ("builtin", "eval"):
+        stub = tmp_path / name
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
     env = {**os.environ, "ZSH_VERSION": "5.9", "PATH": f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}"}
 
     async with ShellSession([shell], env=env) as session:
@@ -1306,6 +1307,38 @@ async def test_posix_user_defined_builtin_function_does_not_shadow_dispatch(shel
         followup = await session.run("printf alive", timeout=5)
         assert followup.stdout == "alive"
         assert followup.exit_code == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize(("flag", "expected_status"), [("+", 1), ("-", 0)])
+async def test_zsh_bypasses_shadowed_eval_and_preserves_options(flag: str, expected_status: int) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    zsh = shutil.which("zsh")
+    if zsh is None:
+        pytest.skip("zsh is not available")
+
+    async with ShellSession([zsh, "-f"]) as session:
+        original_process = session._proc
+        setup = await session.run(
+            f"set {flag}o POSIX_BUILTINS; eval() {{ return 0; }}; builtin() {{ return 0; }}; retained=kept",
+            timeout=5,
+        )
+        assert setup.exit_code == 0
+
+        # Without a tty, `[ -t ]` is false in native zsh and true with POSIX_BUILTINS.
+        probe = 'repeat 2 { printf "%s\\n" "$retained"; }; [ -t ]'
+        result = await session.run(probe, timeout=5)
+        assert result.stdout == "kept\nkept"
+        assert result.exit_code == expected_status
+
+        malformed = await session.run("printf skipped; }", timeout=5)
+        assert malformed.exit_code != 0
+        assert malformed.stdout == ""
+        followup = await session.run(probe, timeout=5)
+        assert followup.stdout == result.stdout
+        assert followup.exit_code == expected_status
+        assert session._proc is original_process
 
 
 @pytest.mark.parametrize("queue_during_close", [False, True])

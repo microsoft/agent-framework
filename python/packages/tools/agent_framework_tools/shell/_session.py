@@ -408,41 +408,32 @@ class ShellSession:
         # parsed separately from the exit-status and completion-marker
         # trailer. Unbalanced braces or quotes fail without consuming the
         # trailer, while complete earlier lines and incomplete constructs keep
-        # the selected shell's native behavior. ``command`` keeps syntax
-        # errors from exiting a POSIX ``sh`` (dash, ash), but native zsh
-        # resolves ``command eval`` through ``PATH``. A throwaway subshell
-        # therefore checks whether a syntax error in plain ``eval`` (a special
-        # builtin, unaffected by ``PATH``) is fatal in the running shell: if
-        # not (bash, zsh), plain ``eval`` is used; otherwise ``command eval``.
-        # The choice depends only on the running shell's behavior, not on
-        # inherited variables or executables on ``PATH``. The probe disables
-        # ``ERR`` trapping for its own scope only (a subshell's traps never
-        # leak back to the parent), so its own deliberately-malformed command
-        # doesn't spuriously trigger a trap installed earlier in the session.
+        # the selected shell's native behavior. ``command eval`` bypasses
+        # functions and keeps syntax errors from exiting dash and ash.
         # ``eval`` runs in the current shell, so cd, variables and functions
         # persist across commands.
-        # Where the ``builtin`` keyword exists (bash, zsh), both the
-        # existence check and the dispatch call go through ``command``,
-        # which resolves its first argument only among builtins and
-        # executables, never functions. dash and ash don't have ``builtin``,
-        # so the existing probe-selected dispatch is unaffected.
         # Tracing (``set -x``) is switched off around the dispatch so the
         # ``eval`` line does not trace the command text. A prefix inside
         # ``eval`` turns it back on before the command runs, so the command's
         # own ``set +x`` still hides what follows it. If the command fails to
         # parse before that prefix runs, the trailer restores tracing instead.
-        # — we save and restore the prior errexit state around the trailer
-        # so ``set -e`` (and other shell options) persist across commands
-        # exactly as the user configured them.
-        quoted = shlex.quote(f"__af_xr=1; case $__af_e in *x*) set -x;; esac; {command}")
+        #
+        # Detect zsh by its expansion syntax, not the value of ZSH_VERSION.
+        # Native zsh needs POSIX_BUILTINS for ``command eval`` to reach the
+        # builtin instead of searching PATH. Restore the option before the
+        # payload executes (it has already been parsed), or after a parse error.
+        payload = f"__af_xr=1; case $__af_e in *x*) set -x;; esac; {command}"
+        quoted = shlex.quote(payload)
+        quoted_zsh = shlex.quote(f'case "$__af_restore_pb" in 1) set +o POSIX_BUILTINS;; esac; {payload}')
         return (
             "__af_e=$-; set +ex; __af_xr=;"
-            " if command builtin true >/dev/null 2>&1;"
-            f" then command builtin eval {quoted};"
-            " elif (trap '' ERR 2>/dev/null; eval '}'; exit 0) >/dev/null 2>&1;"
-            f" then eval {quoted};"
-            f" else command eval {quoted};"
-            " fi; __af_rc=$?;"
+            " if ( __af_zsh=${+ZSH_VERSION} ) 2>/dev/null; then"
+            "   __af_restore_pb=;"
+            "   if ! [[ -o POSIX_BUILTINS ]]; then set -o POSIX_BUILTINS; __af_restore_pb=1; fi;"
+            f"   command eval {quoted_zsh}; __af_rc=$?;"
+            '   case "${__af_xr:-n}$__af_restore_pb" in n1) set +o POSIX_BUILTINS;; esac;'
+            f" else command eval {quoted}; __af_rc=$?;"
+            " fi;"
             ' case "${__af_xr:-n}$__af_e" in n*x*) set -x;; esac;'
             f' case "$__af_e" in *e*) set -e;; esac;'
             f" printf '\\n{sentinel}_%s\\n' \"$__af_rc\"\n"
