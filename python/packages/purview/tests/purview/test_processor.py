@@ -1397,6 +1397,53 @@ class TestScopedContentProcessorCaching:
 
         mock_client.get_protection_scopes.assert_called_once()
 
+    @pytest.mark.parametrize(
+        ("mode", "action", "expected_block"),
+        [
+            (ExecutionMode.EVALUATE_INLINE, DlpActionInfo(action=DlpAction.BLOCK_ACCESS), True),
+            (ExecutionMode.EVALUATE_OFFLINE, DlpActionInfo(restriction_action=RestrictionAction.BLOCK), True),
+            (ExecutionMode.EVALUATE_OFFLINE, DlpActionInfo(restriction_action=RestrictionAction.OTHER), False),
+        ],
+    )
+    async def test_oversized_scopes_apply_on_every_miss(
+        self,
+        mock_client: AsyncMock,
+        settings: PurviewSettings,
+        mode: ExecutionMode,
+        action: DlpActionInfo,
+        expected_block: bool,
+    ) -> None:
+        """Apply the scope verdict even when ProcessContent returns no actions and the scopes cannot fit."""
+        from agent_framework_purview._cache import InMemoryCacheProvider
+        from agent_framework_purview._models import ProtectionScopesResponse
+
+        cache = InMemoryCacheProvider(max_size_bytes=1)
+        processor = ScopedContentProcessor(mock_client, settings, cache_provider=cache)
+        scope = PolicyScope(
+            activities=ProtectionScopeActivities.UPLOAD_TEXT,
+            execution_mode=mode,
+            locations=[PolicyLocation(data_type="microsoft.graph.policyLocationApplication", value="app-id")],
+            policy_actions=[action],
+        )
+        mock_client.get_protection_scopes.return_value = ProtectionScopesResponse(scopes=[scope])
+        mock_client.process_content.side_effect = [
+            ProcessContentResponse(id="first"),
+            ProcessContentResponse(id="next"),
+        ]
+
+        decisions: list[bool] = []
+        for _ in range(2):
+            blocked, _ = await processor.process_messages(
+                [Message(role="user", contents=["Test"])], Activity.UPLOAD_TEXT
+            )
+            await asyncio.gather(*processor._background_tasks)
+            decisions.append(blocked)
+            assert cache._current_size_bytes == 0
+
+        assert mock_client.get_protection_scopes.await_count == 2
+        assert mock_client.process_content.await_count == 2
+        assert decisions == [expected_block, expected_block]
+
     async def test_payment_required_exception_cached_at_tenant_level(
         self, mock_client: AsyncMock, settings: PurviewSettings
     ) -> None:

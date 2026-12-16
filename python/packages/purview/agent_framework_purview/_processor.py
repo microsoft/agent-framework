@@ -388,7 +388,12 @@ class ScopedContentProcessor:
         task = asyncio.create_task(self._refresh_protection_scopes_background(ps_req, cache_key, copy(pc_request)))
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
-        return await self._call_process_content(pc_request, cache_key, dlp_actions=[])
+        pc_resp = await self._call_process_content(pc_request, cache_key, dlp_actions=[])
+        # A scope can block the current request even when the response is too large to cache.
+        scope_actions = await task
+        if scope_actions:
+            pc_resp.policy_actions = self._combine_policy_actions(pc_resp.policy_actions, scope_actions)
+        return pc_resp
 
     async def _process_with_cached_scopes(
         self,
@@ -422,7 +427,10 @@ class ScopedContentProcessor:
 
             return await self._call_process_content(pc_request, cache_key, dlp_actions=dlp_actions)
 
-        # No applicable scopes - send content activities in background
+        self._queue_content_activities(pc_request)
+        return ProcessContentResponse(id="204", correlation_id=pc_request.correlation_id)
+
+    def _queue_content_activities(self, pc_request: ProcessContentRequest) -> None:
         ca_req = ContentActivitiesRequest(
             user_id=pc_request.user_id,
             tenant_id=pc_request.tenant_id,
@@ -433,8 +441,6 @@ class ScopedContentProcessor:
         task = asyncio.create_task(self._send_content_activities_background(ca_req))
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
-        # Respond with HttpStatusCode 204(No Content)
-        return ProcessContentResponse(id="204", correlation_id=pc_request.correlation_id)
 
     async def _call_process_content(
         self,
@@ -453,28 +459,24 @@ class ScopedContentProcessor:
 
     async def _refresh_protection_scopes_background(
         self, ps_req: ProtectionScopesRequest, cache_key: str, pc_request: ProcessContentRequest
-    ) -> None:
-        """Fetch protection scopes and warm the cache without blocking the foreground call."""
+    ) -> list[DlpActionInfo]:
+        """Refresh scopes in parallel with ProcessContent and return the applicable actions."""
         ttl = self._settings.get("cache_ttl_seconds")
         ttl_seconds = ttl if ttl is not None else 14400
+        scope_actions: list[DlpActionInfo] = []
         try:
             ps_resp = await self._client.get_protection_scopes(ps_req)
+            should_process, scope_actions, _ = self._check_applicable_scopes(pc_request, ps_resp)
             await self._cache.set(cache_key, ps_resp, ttl_seconds=ttl_seconds)
-            should_process, _, _ = self._check_applicable_scopes(pc_request, ps_resp)
             if not should_process:
-                ca_req = ContentActivitiesRequest(
-                    user_id=pc_request.user_id,
-                    tenant_id=pc_request.tenant_id,
-                    content_to_process=pc_request.content_to_process,
-                    correlation_id=pc_request.correlation_id,
-                )
-                await self._send_content_activities_background(ca_req)
+                self._queue_content_activities(pc_request)
         except PurviewPaymentRequiredError as ex:
             tenant_payment_cache_key = f"purview:payment_required:{ps_req.tenant_id}"
             await self._cache.set(tenant_payment_cache_key, ex, ttl_seconds=ttl_seconds)
             logger.warning("Background protection scopes refresh failed with payment required: %s", ex)
         except Exception as ex:
             logger.warning("Background protection scopes refresh failed: %s", ex)
+        return scope_actions
 
     async def _process_content_background(self, pc_request: ProcessContentRequest, cache_key: str) -> None:
         """Process content in background for offline execution mode."""
