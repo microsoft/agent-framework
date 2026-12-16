@@ -388,7 +388,7 @@ class TestErrorHandling:
         # Should return an awaitable
         assert inspect.isawaitable(result)
         check_result = await result
-        assert check_result.passed is True  # ty: ignore[unresolved-attribute]
+        assert check_result.passed is True  # ty: ignore[missing-attribute]
 
 
 # ---------------------------------------------------------------------------
@@ -1014,7 +1014,7 @@ class TestToolCalledCheckModeAny:
         )
         check = tool_called_check("tool_a", "tool_b", mode="any")
         result = check(item)
-        assert result.passed is True  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert result.passed is True  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
     async def test_any_mode_none_called(self):
         """mode='any' fails when no expected tools are called."""
@@ -1026,8 +1026,8 @@ class TestToolCalledCheckModeAny:
         )
         check = tool_called_check("tool_a", "tool_b", mode="any")
         result = check(item)
-        assert result.passed is False  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-        assert "None of expected tools" in result.reason  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        assert result.passed is False  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+        assert "None of expected tools" in result.reason  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 class TestCoerceResultScoreError:

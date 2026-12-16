@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- Microsoft.Agents.AI.Copilot targets modern .NET TFMs -->
+    <TargetFrameworks>$(TestTargetFrameworksCore)</TargetFrameworks>
+    <NoWarn>$(NoWarn);MCPSDK001</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Microsoft.Agents.AI.Copilot\Microsoft.Agents.AI.Copilot.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\FeatureUsageAssert.cs" Link="FeatureUsageAssert.cs" />
+    <ProjectReference Include="..\..\src\Microsoft.Agents.AI.Abstractions\Microsoft.Agents.AI.Abstractions.csproj" />
+    <Using Include="Microsoft.Agents.AI.Testing" />
+  </ItemGroup>
+  
+</Project>

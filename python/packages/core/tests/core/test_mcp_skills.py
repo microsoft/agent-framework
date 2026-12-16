@@ -49,7 +49,7 @@ from .conftest import MockAgent
 
 
 # Shared context for exercising skill sources where the agent/session are irrelevant.
-_SOURCE_CTX = SkillsSourceContext(agent=MockAgent())  # type: ignore[abstract]  # pyrefly: ignore[bad-instantiation]  # ty: ignore[call-non-callable]
+_SOURCE_CTX = SkillsSourceContext(agent=MockAgent())  # type: ignore[abstract]  # pyrefly: ignore[bad-instantiation]  # ty: ignore[abstract-class-instantiation]
 
 SAMPLE_SKILL_MD = """\
 ---
@@ -179,7 +179,7 @@ def _secure_skills_source(
     from agent_framework._mcp import MCPTool
     from agent_framework.security import SecureMCPToolProxy
 
-    mcp_tool = MCPTool(name="skills", session=client)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+    mcp_tool = MCPTool(name="skills", session=client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
     proxy = (
         SecureMCPToolProxy(mcp_tool)
         if server_ifc_policy is None
@@ -1214,7 +1214,7 @@ class TestMCPSkillsIFC:
         from agent_framework._mcp import MCPTool
         from agent_framework.security import SecureMCPToolProxy
 
-        proxy = SecureMCPToolProxy(MCPTool(name="skills"))  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        proxy = SecureMCPToolProxy(MCPTool(name="skills"))  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
 
         with pytest.raises(RuntimeError, match="must be connected"):
             await proxy.skills_source().get_skills(_SOURCE_CTX)
@@ -1225,7 +1225,7 @@ class TestMCPSkillsIFC:
 
         client = _make_client()
         proxy = SecureMCPToolProxy(
-            MCPTool(name="skills", session=client)  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+            MCPTool(name="skills", session=client)  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
         )
 
         with pytest.raises(TypeError, match="skills_source.*owns"):
@@ -1245,7 +1245,7 @@ class TestMCPSkillsIFC:
                 meta=_PRIVATE_IFC_META,
             ),
         })
-        mcp_tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[call-non-callable]
+        mcp_tool = MCPTool(  # type: ignore[abstract]  # ty: ignore[abstract-class-instantiation]
             name="skills",
             session=old_client,
         )

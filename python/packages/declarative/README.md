@@ -41,6 +41,14 @@ agent loading.
 
 The declarative packages provides support for building agents based on a declarative yaml specification.
 
+## Agent loading diagnostics
+
+When workflow agent creation fails, the error log identifies the agent and exception
+type without including the raw exception message, which can contain referenced-file
+content. The raised `DeclarativeWorkflowError` retains the original error details and
+exception cause for application diagnostics. Applications must not expose those details
+to callers who are not authorized to read the referenced configuration.
+
 ## HTTP request client ownership and cookies
 
 **Breaking change:** The HTTP client created by `DefaultHttpRequestHandler` no longer

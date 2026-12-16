@@ -408,7 +408,7 @@ class WorkflowFactory:
                 agents[agent_name] = agent
                 logger.debug(f"Created agent '{agent_name}' from definition")
             except Exception as e:
-                logger.error(f"Failed to create agent '{agent_name}': {e}")
+                logger.error("Failed to create agent '%s' (%s)", agent_name, type(e).__name__)
                 raise DeclarativeWorkflowError(f"Failed to create agent '{agent_name}': {e}") from e
 
         return self._create_workflow(workflow_def, name, description, agents)
