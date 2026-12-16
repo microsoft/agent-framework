@@ -1,7 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
 using System;
-using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading;
@@ -173,8 +172,6 @@ internal sealed class ConsentAwareMcpClientAIFunction : AIFunction
 
 internal static class LocalMcpInvocationTracker
 {
-    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Serializing function call arguments dictionary.")]
-    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Serializing function call arguments dictionary.")]
     public static void Record(LocalMcpExecutionContract contract)
     {
         FunctionCallContent? call = FunctionInvokingChatClient.CurrentContext?.CallContent;
@@ -185,7 +182,7 @@ internal static class LocalMcpInvocationTracker
         }
 
         string arguments = call.Arguments is not null
-            ? JsonSerializer.Serialize(call.Arguments)
+            ? JsonSerializer.Serialize(call.Arguments, FoundryHostingJsonUtilities.ArgumentsDictionaryTypeInfo)
             : "{}";
         LocalMcpInvocationMap.Record(
             stateBag,
