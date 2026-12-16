@@ -278,12 +278,20 @@ class PurviewChatPolicyMiddleware(ChatMiddleware):
 
     .. code-block:: python
 
+        import os
+
         from agent_framework.microsoft import PurviewChatPolicyMiddleware, PurviewSettings
         from agent_framework.openai import OpenAIChatClient
+        from azure.identity import DefaultAzureCredential
 
-        credential = ...  # TokenCredential, AsyncTokenCredential, or callable
+        credential = DefaultAzureCredential()
         settings = PurviewSettings(app_name="My App")
-        client = OpenAIChatClient(middleware=[PurviewChatPolicyMiddleware(credential, settings)])
+        client = OpenAIChatClient(
+            model=os.environ["AZURE_OPENAI_MODEL"],
+            azure_endpoint=os.environ["AZURE_OPENAI_ENDPOINT"],
+            credential=credential,
+            middleware=[PurviewChatPolicyMiddleware(credential, settings)],
+        )
     """
 
     def __init__(
