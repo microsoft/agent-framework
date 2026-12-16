@@ -1,10 +1,11 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 import asyncio
+from typing import Literal, TypedDict
 
 from agent_framework import Agent, Message
 from agent_framework.anthropic import AnthropicChatOptions, AnthropicClient
-from agent_framework.openai import OpenAIChatClient, OpenAIChatOptions
+from agent_framework.openai import OpenAIChatClient
 from dotenv import load_dotenv
 
 # Load environment variables from .env file
@@ -13,15 +14,14 @@ load_dotenv()
 """TypedDict-based Chat Options.
 
 In Agent Framework, we have made ChatClient and Agent generic over a ChatOptions typeddict, this means that
-you can override which options are available for a given client or agent by providing your own TypedDict subclass.
+you can choose which options are available for a given client or agent by providing your own TypedDict.
 And we include the most common options for all ChatClient providers out of the box.
 
 This sample demonstrates the TypedDict-based approach for chat client and agent options,
 which provides:
 1. IDE autocomplete for available options
 2. Type checking to catch errors at development time
-3. An example of defining provider-specific options by extending the base options,
-    including overriding unsupported options.
+3. An example of defining model-specific options with only supported parameters.
 
 The sample shows usage with both OpenAI and Anthropic clients, demonstrating
 how provider-specific options work for ChatClient and Agent. But the same approach works for other providers too.
@@ -81,11 +81,15 @@ async def demo_anthropic_agent() -> None:
     print(f"Agent Response: {response.text}")
 
 
-class OpenAIReasoningChatOptions(OpenAIChatOptions, total=False):
+class ReasoningOptions(TypedDict, total=False):
+    effort: Literal["low", "medium", "high"]
+
+
+class OpenAIReasoningChatOptions(TypedDict, total=False):
     """Chat options for OpenAI reasoning models (o1, o3, o4-mini, etc.).
 
     Reasoning models have different parameter support compared to standard models.
-    This TypedDict marks unsupported parameters with ``None`` type.
+    This TypedDict lists only the supported parameters used in this sample.
 
     Examples:
         .. code-block:: python
@@ -96,15 +100,9 @@ class OpenAIReasoningChatOptions(OpenAIChatOptions, total=False):
             }
     """
 
-    # Unsupported parameters for reasoning models (override with None)
-    temperature: None
-    top_p: None
-    frequency_penalty: None
-    presence_penalty: None
-    logit_bias: None
-    logprobs: None
-    top_logprobs: None
-    stop: None  # Not supported for o3 and o4-mini
+    max_tokens: int
+    allow_multiple_tool_calls: bool
+    reasoning: ReasoningOptions
 
 
 async def demo_openai_chat_client_reasoning_models() -> None:

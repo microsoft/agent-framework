@@ -17,14 +17,17 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import importlib
 import json
 import logging
 import os
+import re
 import sys
 import weakref
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from enum import Enum
 from time import perf_counter, time_ns
+from types import ModuleType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -40,7 +43,6 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from opentelemetry import metrics, trace
-from opentelemetry._logs import get_logger as get_otel_logger
 from typing_extensions import Sentinel
 
 from . import __version__ as version_info
@@ -55,6 +57,7 @@ else:
     from typing_extensions import TypeVar  # pragma: no cover
 
 if TYPE_CHECKING:  # pragma: no cover
+    from opentelemetry._logs import Logger, LogRecord
     from opentelemetry.sdk._logs.export import LogRecordExporter
     from opentelemetry.sdk.metrics.export import MetricExporter
     from opentelemetry.sdk.metrics.view import View
@@ -115,8 +118,25 @@ AgentT = TypeVar("AgentT", bound="SupportsAgentRun")
 ChatClientT = TypeVar("ChatClientT", bound="SupportsChatGetResponse[Any]")
 
 
+def _import_otel_logs(module_name: str) -> ModuleType:
+    """Import public OTel logs modules, falling back for SDKs older than 1.46."""
+    try:
+        return importlib.import_module(module_name)
+    except ModuleNotFoundError as ex:
+        if ex.name not in {"opentelemetry.logs", "opentelemetry.sdk.logs", "opentelemetry.sdk.logs.export"} or not (
+            module_name == ex.name or module_name.startswith(f"{ex.name}.")
+        ):
+            raise
+        return importlib.import_module(module_name.replace(".logs", "._logs"))
+
+
 logger = logging.getLogger("agent_framework")
-otel_event_logger = get_otel_logger("agent_framework", version_info)
+_otel_logs = _import_otel_logs("opentelemetry.logs")
+otel_event_logger: Logger = (
+    _otel_logs.get_logger("agent_framework", version=version_info)
+    if _otel_logs.__name__ == "opentelemetry.logs"
+    else _otel_logs.get_logger("agent_framework", instrumenting_library_version=version_info)
+)
 
 
 INNER_RESPONSE_TELEMETRY_CAPTURED_FIELDS: Final[contextvars.ContextVar[set[str] | None]] = contextvars.ContextVar(
@@ -347,6 +367,9 @@ class OtelAttr(str, Enum):
     MCP_METHOD_NAME = "mcp.method.name"
     MCP_PROTOCOL_VERSION = "mcp.protocol.version"
     MCP_SESSION_ID = "mcp.session.id"
+    # Identity of the MCP server an MCP-served tool call was routed to (set on execute_tool spans).
+    TOOL_SERVER_NAME = "microsoft.tool.server.name"
+    URL_FULL = "url.full"
     PROMPT_NAME = "gen_ai.prompt.name"
     NETWORK_TRANSPORT = "network.transport"
     NETWORK_PROTOCOL_NAME = "network.protocol.name"
@@ -1274,13 +1297,13 @@ class ObservabilitySettings:
 
         # 3. Add console exporters if explicitly enabled
         if self.enable_console_exporters:
-            from opentelemetry.sdk._logs.export import ConsoleLogRecordExporter
             from opentelemetry.sdk.metrics.export import ConsoleMetricExporter
             from opentelemetry.sdk.trace.export import ConsoleSpanExporter
 
+            logs_export = _import_otel_logs("opentelemetry.sdk.logs.export")
             exporters.extend([
                 ConsoleSpanExporter(),
-                ConsoleLogRecordExporter(),
+                logs_export.ConsoleLogRecordExporter(),
                 ConsoleMetricExporter(),
             ])
 
@@ -1305,12 +1328,8 @@ class ObservabilitySettings:
             views: Optional list of OpenTelemetry views for metrics. Default is empty list.
         """
         try:
-            from opentelemetry._logs import set_logger_provider
-            from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-            from opentelemetry.sdk._logs.export import (
-                BatchLogRecordProcessor,
-                LogRecordExporter,
-            )
+            otel_sdk_logs = _import_otel_logs("opentelemetry.sdk.logs")
+            logs_export = _import_otel_logs("opentelemetry.sdk.logs.export")
             from opentelemetry.sdk.metrics import MeterProvider
             from opentelemetry.sdk.metrics.export import (
                 MetricExporter,
@@ -1319,6 +1338,8 @@ class ObservabilitySettings:
             from opentelemetry.sdk.trace import TracerProvider
             from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
         except ModuleNotFoundError as ex:
+            if ex.name is not None and not ex.name.startswith("opentelemetry.sdk"):
+                raise
             raise ModuleNotFoundError(
                 "`opentelemetry-sdk` is required to use `configure_otel_providers()`. "
                 "Please install `opentelemetry-sdk` and update your dependencies."
@@ -1337,10 +1358,27 @@ class ObservabilitySettings:
         for exp in exporters:
             if isinstance(exp, SpanExporter):
                 span_exporters.append(exp)
-            if isinstance(exp, LogRecordExporter):
-                log_exporters.append(exp)
+            if isinstance(exp, logs_export.LogRecordExporter):
+                log_exporters.append(cast("LogRecordExporter", exp))
             if isinstance(exp, MetricExporter):
                 metric_exporters.append(exp)
+
+        handler_module = otel_sdk_logs
+        if log_exporters and not hasattr(handler_module, "LoggingHandler"):
+            try:
+                handler_module = importlib.import_module("opentelemetry.instrumentation.logging.handler")
+            except ModuleNotFoundError as ex:
+                if ex.name not in {
+                    "opentelemetry.instrumentation",
+                    "opentelemetry.instrumentation.logging",
+                    "opentelemetry.instrumentation.logging.handler",
+                }:
+                    raise
+                raise ModuleNotFoundError(
+                    "With OpenTelemetry SDK 1.46 or later, `opentelemetry-instrumentation-logging` "
+                    "is required to export Python logs with `configure_otel_providers()`. "
+                    "Please install `opentelemetry-instrumentation-logging`."
+                ) from ex
 
         # Tracing
         if span_exporters:
@@ -1351,13 +1389,34 @@ class ObservabilitySettings:
 
         # Logging
         if log_exporters:
-            logger_provider = LoggerProvider(resource=resource)
+            logger_provider = otel_sdk_logs.LoggerProvider(resource=resource)
+            if handler_module is otel_sdk_logs:
+                handler = handler_module.LoggingHandler(logger_provider=logger_provider)
+            else:
+                if TYPE_CHECKING:
+                    from opentelemetry.instrumentation.logging.handler import LoggingHandler as BaseLoggingHandler
+                else:
+                    BaseLoggingHandler = handler_module.LoggingHandler
+
+                class NativeBodyLoggingHandler(BaseLoggingHandler):
+                    def _translate(self, record: logging.LogRecord) -> LogRecord:
+                        translated = super()._translate(record)
+                        # The relocated handler stringifies bodies the legacy SDK preserved.
+                        if (
+                            not self.formatter
+                            and not record.args
+                            and not isinstance(record.msg, str)
+                            and isinstance(record.msg, (type(None), bool, bytes, int, float, str, Sequence, Mapping))
+                        ):
+                            translated.body = record.msg  # pyright: ignore[reportUnknownMemberType]
+                        return translated
+
+                handler = NativeBodyLoggingHandler(logger_provider=logger_provider, log_code_attributes=True)
             for log_exporter in log_exporters:
-                logger_provider.add_log_record_processor(BatchLogRecordProcessor(log_exporter))
+                logger_provider.add_log_record_processor(logs_export.BatchLogRecordProcessor(log_exporter))
             # Attach a handler with the provider to the agent_framework logger
-            handler = LoggingHandler(logger_provider=logger_provider)
             logger.addHandler(handler)
-            set_logger_provider(logger_provider)
+            _otel_logs.set_logger_provider(logger_provider)
 
         # metrics
         if metric_exporters:
@@ -1656,6 +1715,9 @@ def configure_otel_providers(
         when they need custom providers, filters, propagation, or exporters. See
         `python/samples/02-agents/observability/advanced_manual_setup_console_output.py` for a manual
         setup example.
+
+        With OpenTelemetry SDK 1.46 or later, exporting Python logs also requires
+        `opentelemetry-instrumentation-logging`, which provides the logging handler.
 
     Note:
         By default, the Agent Framework emits metrics with the prefixes `agent_framework`
@@ -2016,13 +2078,14 @@ class ChatTelemetryLayer(Generic[OptionsCoT]):
         model = merged_client_kwargs.get("model") or opts.get("model") or getattr(self, "model", None) or "unknown"
         service_url_func = getattr(self, "service_url", None)
         service_url = str(service_url_func() if callable(service_url_func) else "unknown")
-        attributes = _get_span_attributes(
+        span_kwargs = dict(merged_client_kwargs)
+        span_kwargs.update(
             operation_name=OtelAttr.CHAT_COMPLETION_OPERATION,
             provider_name=provider_name,
             model=model,
             service_url=service_url,
-            **merged_client_kwargs,
         )
+        attributes = _get_span_attributes(**span_kwargs)
         if (telemetry_conversation_id := _TELEMETRY_CONVERSATION_ID.get()) is not None:
             # Keep application-managed telemetry correlation separate from the
             # provider-owned conversation_id forwarded through chat options.
@@ -2699,7 +2762,58 @@ class AgentTelemetryLayer:
 # region Otel Helpers
 
 
-def get_function_span_attributes(function: FunctionTool, tool_call_id: str | None = None) -> dict[str, str]:
+# ``FunctionTool.additional_properties`` keys under which an MCP-served function carries the identity of the
+# MCP server it calls. ``get_function_span_attributes`` reads them to stamp ``microsoft.tool.server.name`` and
+# ``url.full`` on the ``execute_tool`` span, plus the standard ``server.address`` and ``server.port`` derived from
+# the URL. The name is the client-configured ``MCPTool.name`` (an alias), not the remote service's own
+# ``service.name``, so it is deliberately not mapped to ``server.service.name``. Only the URL's origin is ever
+# recorded; see ``_mcp_server_endpoint``.
+_MCP_SERVER_NAME_PROPERTY = "_mcp_server_name"
+_MCP_SERVER_URL_PROPERTY = "_mcp_server_url"
+
+
+def _mcp_server_endpoint(url: object) -> tuple[str, str, int] | None:
+    """Return ``(origin, host, port)`` for an http(s) MCP server URL, else ``None``.
+
+    User info, path, query and fragment can all carry credentials (for example ``/token/<secret>/mcp`` or
+    ``?code=<key>``), so only the scheme, host and port are kept. Malformed URLs yield ``None`` instead of
+    raising, so they can never prevent a tool from running.
+    """
+    if not isinstance(url, str) or not url:
+        return None
+    url = url.strip()
+    scheme, _, remainder = url.partition("://")
+    if scheme.lower() not in {"http", "https"}:
+        return None
+    # Inspect the raw host and port before urlparse can remove embedded control characters.
+    authority = re.split(r"[/#?]", remainder, maxsplit=1)[0].rpartition("@")[2]
+    if "\\" in authority or any(char.isspace() or not char.isprintable() for char in authority):
+        return None
+    try:
+        parts = urlparse(url)
+        host = parts.hostname
+        port = parts.port
+        if not host:
+            return None
+        if "[" in authority or "]" in authority:
+            # urlparse validates the address inside the brackets but can ignore text outside them.
+            if not re.fullmatch(r"\[[^\[\]]+\](?::[0-9]*)?", authority):
+                return None
+            netloc = f"[{host}]"
+        elif re.fullmatch(rb"[a-zA-Z0-9._~-]+", host.encode("idna")):
+            netloc = host
+        else:
+            return None
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    else:
+        netloc = f"{netloc}:{port}"
+    return f"{parts.scheme}://{netloc}", host, port
+
+
+def get_function_span_attributes(function: FunctionTool, tool_call_id: str | None = None) -> dict[str, Any]:
     """Get the span attributes for the given function.
 
     Args:
@@ -2707,9 +2821,9 @@ def get_function_span_attributes(function: FunctionTool, tool_call_id: str | Non
         tool_call_id: The id of the tool_call that was requested.
 
     Returns:
-        dict[str, str]: The span attributes.
+        dict[str, Any]: The span attributes.
     """
-    attributes: dict[str, str] = {
+    attributes: dict[str, Any] = {
         OtelAttr.OPERATION: OtelAttr.TOOL_EXECUTION_OPERATION,
         OtelAttr.TOOL_NAME: function.name,
         OtelAttr.TOOL_CALL_ID: tool_call_id or "unknown",
@@ -2717,11 +2831,19 @@ def get_function_span_attributes(function: FunctionTool, tool_call_id: str | Non
     }
     if function.description:
         attributes[OtelAttr.TOOL_DESCRIPTION] = function.description
+    properties = function.additional_properties or {}
+    server_name = properties.get(_MCP_SERVER_NAME_PROPERTY)
+    if isinstance(server_name, str) and server_name:
+        attributes[OtelAttr.TOOL_SERVER_NAME] = server_name
+    # Re-validated here so a caller-supplied or modified value is also reduced to its origin, or omitted.
+    endpoint = _mcp_server_endpoint(properties.get(_MCP_SERVER_URL_PROPERTY))
+    if endpoint is not None:
+        attributes[OtelAttr.URL_FULL], attributes[OtelAttr.ADDRESS], attributes[OtelAttr.PORT] = endpoint
     return attributes
 
 
 def get_function_span(
-    attributes: dict[str, str],
+    attributes: dict[str, Any],
 ) -> _AgnosticContextManager[trace.Span]:
     """Starts a span for the given function.
 

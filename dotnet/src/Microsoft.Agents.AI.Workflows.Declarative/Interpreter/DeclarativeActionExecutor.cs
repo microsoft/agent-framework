@@ -149,6 +149,26 @@ internal abstract class DeclarativeActionExecutor : Executor<ActionExecutorResul
 #endif
     }
 
+    protected async ValueTask PropagateSensitivityAsync(
+        PropertyPath? targetPath, IWorkflowContext context, SensitivityLevel sensitivity, CancellationToken cancellationToken)
+    {
+        if (targetPath is null || sensitivity != SensitivityLevel.Sensitive)
+        {
+            return;
+        }
+
+        string variableName = targetPath.VariableName ?? throw new DeclarativeActionException($"Invalid variable reference: '{targetPath}'.");
+        string? scopeName = targetPath.NamespaceAlias;
+        if (scopeName is null || !DeclarativeWorkflowContext.ManagedScopes.Contains(scopeName))
+        {
+            throw new DeclarativeActionException($"Cannot manage variable definitions in scope: '{scopeName}'.");
+        }
+
+        this.State.SetSensitivity(variableName, scopeName, sensitivity);
+        await WorkflowFormulaState.QueueSensitivityUpdateAsync(
+            context, variableName, WorkflowFormulaState.GetScopeName(scopeName), sensitivity, delete: false, cancellationToken).ConfigureAwait(false);
+    }
+
     protected T GetNonSensitiveValue<T>(EvaluationResult<T> result, string location)
     {
         if (result.Sensitivity == SensitivityLevel.Sensitive)
@@ -158,6 +178,22 @@ internal abstract class DeclarativeActionExecutor : Executor<ActionExecutorResul
         }
 
         return result.Value;
+    }
+
+    protected TableValue GetTableValue(FormulaValue value, PropertyPath path, SensitivityLevel sensitivity)
+    {
+        if (value is TableValue tableValue)
+        {
+            return tableValue;
+        }
+
+        if (sensitivity == SensitivityLevel.Sensitive)
+        {
+            Trace.TraceWarning("Table evaluation returned an empty table for reference: {0}.", path);
+            return FormulaValue.NewTable(value.Type is TableType tableType ? tableType.ToRecord() : RecordType.Empty());
+        }
+
+        throw this.Exception($"Require '{path}' to be a table, not: '{value.GetType().Name}'.");
     }
 
     protected DeclarativeActionException Exception(string text, Exception? exception = null)

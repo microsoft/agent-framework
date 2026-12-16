@@ -1,5 +1,6 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Text.Json;
@@ -8,6 +9,25 @@ namespace Microsoft.Agents.AI.Workflows.UnitTests;
 
 public class OutputTagTests
 {
+    /// <summary>Output consumers using a runtime type can select assignable results without losing tags.</summary>
+    [Theory]
+    [InlineData(typeof(string), true)]
+    [InlineData(typeof(IComparable), true)]
+    [InlineData(typeof(int), false)]
+    public void WorkflowOutputEvent_ExtractsOnlyAssignableResults(Type requestedType, bool compatible)
+    {
+        // Arrange
+        var output = new WorkflowOutputEvent("inventory total", "inventory", OutputTag.Intermediate);
+
+        // Act
+        object? payload = output.AsType(requestedType);
+
+        // Assert
+        Assert.Equal(compatible ? "inventory total" : null, payload);
+        Assert.True(output.HasTag(OutputTag.Intermediate));
+        Assert.Equal("inventory", output.ExecutorId);
+    }
+
     [Fact]
     public void Test_OutputTag_KnownValues()
     {
