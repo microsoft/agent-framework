@@ -29,6 +29,7 @@ from agent_framework import (
     ChatOptions,
     ChatResponse,
     ChatResponseUpdate,
+    CompactionProvider,
     Content,
     ContextProvider,
     ContinuationToken,
@@ -5528,6 +5529,26 @@ async def test_psc_reuses_fides_prepared_history_for_first_service_call(stream: 
     assert provider.get_calls == 1
     assert any(message.text == "history-snapshot-1" for message in client.received_messages[0])
     assert all(message.text != "history-snapshot-2" for message in client.received_messages[0])
+
+
+@_psc_stream_params
+async def test_psc_prepared_history_preserves_interleaved_compaction_order(stream: bool) -> None:
+    class InsertNote:
+        async def __call__(self, messages: list[Message]) -> bool:
+            messages.insert(1, Message(role="assistant", contents=["note"]))
+            return True
+
+    provider = _PscSpyHistoryProvider()
+    provider._messages.extend([Message(role="user", contents=["first"]), Message(role="assistant", contents=["last"])])
+    client = _PscSpyChatClient(provider=provider, stores_by_default=False, script=[("text", "done")])
+    agent = Agent(
+        client=cast(SupportsChatGetResponse, client),
+        context_providers=[provider, CompactionProvider(before_strategy=InsertNote())],
+        require_per_service_call_history_persistence=True,
+    )
+
+    assert await _psc_run(agent, "Continue", agent.create_session(), stream=stream) == "done"
+    assert [message.text for message in client.received_messages[0]] == ["first", "note", "last", "Continue"]
 
 
 @_psc_stream_params
