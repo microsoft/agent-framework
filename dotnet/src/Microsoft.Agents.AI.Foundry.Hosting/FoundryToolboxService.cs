@@ -256,7 +256,9 @@ internal sealed partial class FoundryToolboxService : IHostedService, IAsyncDisp
         string tokenScope,
         string? featuresHeader,
         HttpMessageHandler? primaryHandler = null,
-        string? callId = null)
+        string? callId = null,
+        int maxResponseBodyBytes = McpResponseLimitHandler.DefaultMaxResponseBodyBytes,
+        int maxSseEventBytes = McpResponseLimitHandler.DefaultMaxSseEventBytes)
     {
         _ = Throw.IfNull(endpoint);
         _ = Throw.IfNull(credential);
@@ -270,10 +272,20 @@ internal sealed partial class FoundryToolboxService : IHostedService, IAsyncDisp
 
         // The bearer handler must run before the pinning handler so any credential it adds
         // is removed before network dispatch if a future transport creates a foreign request.
-        return new FoundryToolboxBearerTokenHandler(credential, tokenScope, featuresHeader, endpoint, callId)
+        var bearerHandler = new FoundryToolboxBearerTokenHandler(credential, tokenScope, featuresHeader, endpoint, callId)
         {
             InnerHandler = originPinningHandler
         };
+
+        // Keep the response-size limiter outermost so it bounds decoded response bytes after any
+        // primary-handler decompression, avoids retrying limit rejections, and bounds final error
+        // responses after retries are exhausted. Dispose the owned per-connection chain with the
+        // HttpClient; SharedHttpMessageHandler still protects the service's pooled primary handler.
+        return new McpResponseLimitHandler(
+            bearerHandler,
+            maxResponseBodyBytes,
+            maxSseEventBytes,
+            disposeInnerHandler: true);
     }
 
     internal static HttpClientTransportOptions CreateToolboxTransportOptions(Uri endpoint, string toolboxName) =>
@@ -334,7 +346,9 @@ internal sealed partial class FoundryToolboxService : IHostedService, IAsyncDisp
                 this._options.TokenScope,
                 this._featuresHeader,
                 new SharedHttpMessageHandler(primaryHandler),
-                callId));
+                callId,
+                this._options.MaxResponseBodyBytes,
+                this._options.MaxSseEventBytes));
 
         var transportOptions = CreateToolboxTransportOptions(endpoint, toolboxName);
         var transport = new HttpClientTransport(transportOptions, httpClient);

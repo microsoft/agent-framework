@@ -11,6 +11,7 @@ using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
+using Azure.AI.Extensions.OpenAI;
 using Azure.AI.Projects.Agents;
 using Microsoft.Extensions.AI;
 using OpenAI;
@@ -22,6 +23,69 @@ namespace Microsoft.Agents.AI.Foundry.UnitTests;
 
 public class FoundryAIToolTests
 {
+    /// <summary>Azure AI Search accepts omitted options and preserves the indexes when options are supplied.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreateAzureAISearchTool_PreservesOptionalIndexConfiguration(bool configureIndex)
+    {
+        // Arrange
+        AzureAISearchToolOptions? options = configureIndex
+            ? new([new AzureAISearchToolIndex { IndexName = "product-catalog" }])
+            : null;
+
+        // Act
+        AITool tool = FoundryAITool.CreateAzureAISearchTool(options);
+        var providerTool = Assert.IsType<AzureAISearchTool>(tool.GetService(typeof(ResponseTool)));
+        using JsonDocument json = JsonDocument.Parse(ModelReaderWriter.Write(providerTool, ModelReaderWriterOptions.Json).ToString());
+
+        // Assert
+        Assert.Equal("azure_ai_search", json.RootElement.GetProperty("type").GetString());
+        var indexes = json.RootElement.GetProperty("azure_ai_search").GetProperty("indexes");
+        if (configureIndex)
+        {
+            Assert.Equal("product-catalog", Assert.Single(indexes.EnumerateArray()).GetProperty("index_name").GetString());
+        }
+        else
+        {
+            Assert.Empty(indexes.EnumerateArray());
+        }
+    }
+
+    [Fact]
+    public void CreateBrowserAutomationTool_ReturnsGaBrowserAutomationTool()
+    {
+        // Arrange
+        var options = new BrowserAutomationToolOptions(new BrowserAutomationToolConnectionOptions("browser-connection-id"));
+
+        // Act
+        AITool tool = FoundryAITool.CreateBrowserAutomationTool(options);
+
+        // Assert
+        var responseTool = Assert.IsAssignableFrom<ResponseTool>(tool.GetService(typeof(ResponseTool)));
+        var browserAutomationTool = Assert.IsType<BrowserAutomationTool>(responseTool);
+        Assert.Same(options, browserAutomationTool.BrowserAutomation);
+    }
+
+    [Fact]
+    public void CreateBrowserAutomationTool_SerializesAsGaBrowserAutomationTool()
+    {
+        // Arrange
+        var options = new BrowserAutomationToolOptions(new BrowserAutomationToolConnectionOptions("browser-connection-id"));
+
+        // Act
+        AITool tool = FoundryAITool.CreateBrowserAutomationTool(options);
+
+        // Assert
+        var responseTool = Assert.IsAssignableFrom<ResponseTool>(tool.GetService(typeof(ResponseTool)));
+        using JsonDocument json = JsonDocument.Parse(ModelReaderWriter.Write(responseTool, ModelReaderWriterOptions.Json).ToString());
+        Assert.Equal("browser_automation", json.RootElement.GetProperty("type").GetString());
+        Assert.Equal(
+            "browser-connection-id",
+            json.RootElement.GetProperty("browser_automation").GetProperty("connection").GetProperty("project_connection_id").GetString());
+        Assert.Equal(["browser_automation", "type"], json.RootElement.EnumerateObject().Select(property => property.Name).OrderBy(name => name, StringComparer.Ordinal));
+    }
+
     [Fact]
     public void CreateComputerTool_Parameterless_SerializesAsGaComputerTool()
     {

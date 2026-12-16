@@ -1892,6 +1892,50 @@ public class ToolApprovalAgentTests
         Assert.Equal("Auto-approved", response.Text);
     }
 
+    /// <summary>Separate user approvals for distinct tool arguments remain distinct standing rules.</summary>
+    [Fact]
+    public async Task RunAsync_DistinctApprovedArguments_PersistSeparateRulesAsync()
+    {
+        // Arrange
+        var session = new ChatClientAgentSession();
+        using var quantity = JsonDocument.Parse("3");
+        ToolApprovalRequestContent first = new("request-1", new FunctionCallContent(
+            "call-1", "lookup", new Dictionary<string, object?> { ["quantity"] = quantity.RootElement }));
+        ToolApprovalRequestContent second = new("request-2", new FunctionCallContent(
+            "call-2", "lookup", new Dictionary<string, object?> { ["quantity"] = 4 }));
+        ToolApprovalRequestContent third = new("request-3", new FunctionCallContent(
+            "call-3", "lookup", new Dictionary<string, object?> { ["quantity"] = 4, ["category"] = null }));
+
+        // Act
+        await EstablishStandingRuleAsync(session, first, withArguments: true);
+        await EstablishStandingRuleAsync(session, second, withArguments: true);
+        await EstablishStandingRuleAsync(session, third, withArguments: true);
+
+        // Assert
+        var state = session.StateBag.GetValue<ToolApprovalState>("toolApprovalState", AgentJsonUtilities.DefaultOptions);
+        Assert.NotNull(state);
+        Assert.Collection(state.Rules,
+            rule =>
+            {
+                Assert.Equal("lookup", rule.ToolName);
+                Assert.NotNull(rule.Arguments);
+                Assert.Equal("3", Assert.Single(rule.Arguments).Value);
+            },
+            rule =>
+            {
+                Assert.Equal("lookup", rule.ToolName);
+                Assert.NotNull(rule.Arguments);
+                Assert.Equal("4", Assert.Single(rule.Arguments).Value);
+            },
+            rule =>
+            {
+                Assert.Equal("lookup", rule.ToolName);
+                Assert.NotNull(rule.Arguments);
+                Assert.Equal("4", rule.Arguments["quantity"]);
+                Assert.Equal("null", rule.Arguments["category"]);
+            });
+    }
+
     #endregion
 
     #region Auto-Approved Removal
