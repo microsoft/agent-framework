@@ -105,6 +105,41 @@ advance its mutable head, and ensure only one caller advances it at a time.
 `AgentState` does not provide that application-level locking or optimistic
 concurrency control.
 
+### Session owners
+
+`AgentState` treats a session id as an opaque key. It does not know who owns the
+session. Anyone who has the id can continue the session, and
+`get_or_create_session(...)` creates a session for any unknown id. That is fine
+for ids your app mints and keeps private. It is not enough when the id comes
+from the caller (an A2A `context_id`, an MCP tool argument) or can leak (logs,
+shared links), and more than one user reaches the same state.
+
+Bind the id to the authenticated principal with `scoped_session_key(...)`, and
+use the scoped key for every read and write:
+
+```python
+from agent_framework_hosting import scoped_session_key
+
+agent = await state.get_target()
+if previous_response_id is None:
+    session = agent.create_session()
+else:
+    session = await state.get_or_create_session(scoped_session_key(authenticated_user_id, previous_response_id))
+result = await agent.run("Hello", session=session)
+await state.set_session(scoped_session_key(authenticated_user_id, response_id), session)
+```
+
+The key is the SHA-256 hex digest of the framed `[owner, session_id]` pair, so
+the same id under another owner resolves to a different session. Your app
+derives the owner from its own authentication, never from request fields the
+caller controls. Sessions stored under raw ids are not reachable through scoped
+keys, so turning scoping on starts new sessions.
+
+Use scoped keys on every route that reads or writes the same store. A route that
+accepts raw ids could otherwise address a scoped session by its key. The key
+does not hold the owner or session id in plain text, but it is not a secret:
+predictable values can be recovered by guessing.
+
 Targets can be direct instances, synchronous factories, asynchronous factories,
 or awaitables:
 
@@ -165,6 +200,43 @@ the new workflow reuses the executors registered on the builder. An
 one request to the next. Use a builder for independent requests only when it
 creates its executors in `build()`. The orchestration builders do this for the
 agents you give them, but they share any executor instance you pass in.
+
+### When caching a workflow is safe
+
+`WorkflowState` caches the resolved workflow by default, so every call uses the
+same workflow and executors. Caching is safe when:
+
+- one trusted caller or conversation uses the state, such as local development
+  or a single-user bot;
+- no executor keeps state for a caller, such as a workflow of plain function
+  executors; or
+- you resume human-in-the-loop requests in memory with `run(responses=...)` and
+  one caller owns the workflow.
+
+Caching is not safe when different users or conversations call the same target
+and the workflow has `AgentExecutor` instances or other executors that keep
+state. Use a factory that creates the workflow and its executors, with
+`cache_target=False`, for those callers.
+
+`WorkflowState` emits one `UserWarning` when it shares `AgentExecutor`
+instances between calls: when it caches a workflow that has them, or when
+`cache_target=False` resolves a workflow that reuses them. The check includes
+sub-workflows in a `WorkflowExecutor`, such as the approval step that
+`with_request_info()` adds. It does not detect other stateful executors. If
+your app meets one of the safe cases above, filter the warning:
+
+```python
+import warnings
+
+warnings.filterwarnings("ignore", message="WorkflowState", category=UserWarning)
+```
+
+### Workflow agents
+
+`AgentState` does not accept `WorkflowAgent` or `FunctionalWorkflowAgent`
+targets (from `workflow.as_agent()`) and raises `TypeError`. One workflow agent
+keeps workflow state and pending requests in memory between runs, so one
+instance would serve every session. Host graph workflows with `WorkflowState`.
 
 Cross-channel identity linking, multicast delivery, background runs,
 continuation tokens, and durable delivery runners are follow-up enhancements,
