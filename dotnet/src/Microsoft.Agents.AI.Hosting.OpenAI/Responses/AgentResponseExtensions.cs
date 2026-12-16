@@ -2,10 +2,10 @@
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text.Json;
 using Microsoft.Agents.AI.Hosting.OpenAI.Responses.Converters;
 using Microsoft.Agents.AI.Hosting.OpenAI.Responses.Models;
+using Microsoft.Agents.AI.Hosting.OpenAI.Responses.Streaming;
 using Microsoft.Extensions.AI;
 
 namespace Microsoft.Agents.AI.Hosting.OpenAI.Responses;
@@ -41,8 +41,19 @@ internal static class AgentResponseExtensions
             });
         }
 
-        output.AddRange(agentResponse.Messages
-            .SelectMany(msg => msg.ToItemResource(context.IdGenerator, context.JsonSerializerOptions)));
+        Dictionary<string, McpServerToolCallContent> pendingMcpCalls = new(StringComparer.Ordinal);
+        foreach (ChatMessage msg in agentResponse.Messages)
+        {
+            output.AddRange(ToItemResourceCore(msg, context.IdGenerator, context.JsonSerializerOptions, pendingMcpCalls));
+        }
+
+        foreach (McpServerToolCallContent pendingCall in pendingMcpCalls.Values)
+        {
+            output.Add(McpCallEventGenerator.CreateItemResource(
+                pendingCall,
+                result: null,
+                context.JsonSerializerOptions));
+        }
 
         return new Response
         {
@@ -91,6 +102,27 @@ internal static class AgentResponseExtensions
     /// <returns>An enumerable of ItemResource objects.</returns>
     public static IEnumerable<ItemResource> ToItemResource(this ChatMessage message, IdGenerator idGenerator, JsonSerializerOptions jsonSerializerOptions)
     {
+        Dictionary<string, McpServerToolCallContent> pendingMcpCalls = new(StringComparer.Ordinal);
+        foreach (ItemResource item in ToItemResourceCore(message, idGenerator, jsonSerializerOptions, pendingMcpCalls))
+        {
+            yield return item;
+        }
+
+        foreach (McpServerToolCallContent pendingCall in pendingMcpCalls.Values)
+        {
+            yield return McpCallEventGenerator.CreateItemResource(
+                pendingCall,
+                result: null,
+                jsonSerializerOptions);
+        }
+    }
+
+    private static IEnumerable<ItemResource> ToItemResourceCore(
+        ChatMessage message,
+        IdGenerator idGenerator,
+        JsonSerializerOptions jsonSerializerOptions,
+        Dictionary<string, McpServerToolCallContent> pendingMcpCalls)
+    {
         List<ItemContent> contents = [];
         foreach (AIContent content in message.Contents)
         {
@@ -102,6 +134,39 @@ internal static class AgentResponseExtensions
                 case FunctionResultContent functionResultContent:
                     yield return functionResultContent.ToFunctionToolCallOutputItemResource(
                         idGenerator.GenerateFunctionOutputId());
+                    break;
+                case McpServerToolCallContent mcpCall:
+                    pendingMcpCalls[mcpCall.CallId] = mcpCall;
+                    break;
+                case McpServerToolResultContent mcpResult:
+                    if (pendingMcpCalls.Remove(mcpResult.CallId, out McpServerToolCallContent? associatedCall))
+                    {
+                        yield return McpCallEventGenerator.CreateItemResource(
+                            associatedCall,
+                            mcpResult,
+                            jsonSerializerOptions);
+                    }
+
+                    break;
+                case ToolApprovalRequestContent { ToolCall: McpServerToolCallContent mcpApprovalCall } approvalRequest:
+                    yield return new MCPApprovalRequestItemResource
+                    {
+                        Id = approvalRequest.RequestId,
+                        ServerLabel = mcpApprovalCall.ServerName ?? string.Empty,
+                        Name = mcpApprovalCall.Name,
+                        Arguments = ToolApprovalRequestEventGenerator.SerializeArgumentsObject(
+                            mcpApprovalCall.Arguments,
+                            jsonSerializerOptions).GetRawText()
+                    };
+                    break;
+                case ToolApprovalResponseContent { ToolCall: McpServerToolCallContent } approvalResponse:
+                    yield return new MCPApprovalResponseItemResource
+                    {
+                        Id = idGenerator.GenerateMessageId(),
+                        ApprovalRequestId = approvalResponse.RequestId,
+                        Approve = approvalResponse.Approved,
+                        Reason = approvalResponse.Reason
+                    };
                     break;
                 default:
                     if (ItemContentConverter.ToItemContent(content) is { } itemContent)

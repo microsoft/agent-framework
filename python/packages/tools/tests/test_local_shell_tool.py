@@ -31,7 +31,7 @@ from agent_framework_tools.shell._executor import _popen_kwargs_for_group, run_s
 from agent_framework_tools.shell._truncate import _OutputBuffer
 from agent_framework_tools.shell._types import ShellMode
 
-_TEST_SHELL = "agent-framework-test-shell"
+_TEST_SHELL = r"C:\agent-framework\test-shell.exe" if sys.platform == "win32" else "/opt/agent-framework-test-shell"
 _APPROVED_COMMAND = "printf '%s' approved-value"
 _ALTERNATE_COMMAND = "printf '%s' alternate-value"
 _POWERSHELL = shutil.which("pwsh") or (shutil.which("powershell") if sys.platform == "win32" else None)
@@ -341,7 +341,7 @@ async def test_capture_closes_real_inherited_pipes_repeatedly(monkeypatch: pytes
 
             await asyncio.wait_for(wait_for_parent(), timeout=5)
             child = psutil.Process(int(output.stdout.format()[0]))
-            transport = proc._transport  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]  # pyright: ignore[reportAttributeAccessIssue]
+            transport = proc._transport  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]  # pyright: ignore[reportAttributeAccessIssue]
             pipes = [transport.get_pipe_transport(fd) for fd in (1, 2)]
             assert all(pipe is not None for pipe in pipes)
             handles = [pipe.get_extra_info("pipe") for pipe in pipes if pipe is not None]
@@ -547,14 +547,70 @@ def test_local_shell_tool_handles_mode_and_environment_variants(monkeypatch: pyt
         mode="stateless",
         approval_mode="never_require",
         acknowledge_unsafe=True,
-        env={"ONLY": "2"},
+        env={"ONLY": "2", "PATH": os.environ["PATH"]},
         clean_env=True,
     )
 
-    assert inherited._env is not None
-    assert inherited._env["INHERITED"] == "yes"
-    assert inherited._env["EXTRA"] == "1"
-    assert clean._env == {"ONLY": "2"}
+    inherited_env = inherited._launch_env()
+    clean_env = clean._launch_env()
+    assert inherited_env["INHERITED"] == "yes"
+    assert inherited_env["EXTRA"] == "1"
+    assert clean_env["ONLY"] == "2"
+    assert "INHERITED" not in clean_env
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell syntax")
+async def test_environment_changes_after_construction_are_inherited(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AF_LATE_VALUE", raising=False)
+    tool = LocalShellTool(mode="stateless", approval_mode="never_require", acknowledge_unsafe=True)
+    monkeypatch.setenv("AF_LATE_VALUE", "late")
+
+    result = await tool.run('echo "$AF_LATE_VALUE"')
+
+    assert result.stdout.strip() == "late"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX PATH search")
+@pytest.mark.parametrize("mode", ["stateless", "persistent"])
+@pytest.mark.parametrize(
+    ("env", "clean_env"),
+    [({"PATH": "."}, False), ({"PATH": "bin"}, False), ({"PATH": ""}, False), ({"ONLY": "1"}, True)],
+)
+def test_shell_path_without_full_directories_is_rejected(mode: ShellMode, env: dict[str, str], clean_env: bool) -> None:
+    with pytest.raises(ValueError, match="at least one full directory path"):
+        LocalShellTool(mode=mode, env=env, clean_env=clean_env, approval_mode="never_require", acknowledge_unsafe=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX PATH search")
+@pytest.mark.parametrize("mode", ["stateless", "persistent"])
+@pytest.mark.parametrize("path_source", ["env", "inherited"])
+async def test_relative_path_entries_are_not_searched_by_the_shell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: ShellMode, path_source: str
+) -> None:
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    marker = tmp_path / "planted-ran"
+    planted = workdir / "af-planted-tool"
+    planted.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\n")
+    planted.chmod(0o755)
+    unsafe_path = os.pathsep.join(["", ".", os.environ.get("PATH", "")])
+    env: dict[str, str] | None = None
+    if path_source == "env":
+        env = {"PATH": unsafe_path}
+    else:
+        monkeypatch.setenv("PATH", unsafe_path)
+
+    async with LocalShellTool(
+        mode=mode,
+        workdir=workdir,
+        env=env,
+        approval_mode="never_require",
+        acknowledge_unsafe=True,
+    ) as tool:
+        result = await tool.run("af-planted-tool")
+
+    assert result.exit_code != 0
+    assert not marker.exists()
 
 
 async def test_local_shell_tool_stateless_start_is_noop() -> None:
@@ -582,16 +638,16 @@ async def test_local_shell_tool_as_function_returns_policy_errors() -> None:
     assert function.description == "custom shell"
 
 
-def test_local_shell_tool_reanchors_powershell_paths() -> None:
+def test_local_shell_tool_resets_workdir_with_powershell_paths() -> None:
     tool = LocalShellTool(
         mode="persistent",
-        shell="pwsh",
+        shell=[r"C:\Program Files\PowerShell\7\pwsh.exe"] if sys.platform == "win32" else ["/usr/bin/pwsh"],
         workdir="C:\\repo",
         approval_mode="never_require",
         acknowledge_unsafe=True,
     )
 
-    assert tool._maybe_reanchor("Get-ChildItem").startswith("Set-Location -LiteralPath 'C:\\repo'")
+    assert tool._maybe_reset_workdir("Get-ChildItem").startswith("Set-Location -LiteralPath 'C:\\repo'")
 
 
 def test_popen_kwargs_for_group_covers_windows_branch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -659,7 +715,7 @@ async def test_persistent_preserves_cwd_and_exports_across_calls(tmp_path: os.Pa
         approval_mode="never_require",
         acknowledge_unsafe=True,
         workdir=str(tmp_path),
-        confine_workdir=False,
+        disable_workdir_reset_on_each_call=True,
     ) as tool:
         await tool.run("export AGENT_FRAMEWORK_TEST_MARKER=xyz")
         result = await tool.run("echo $AGENT_FRAMEWORK_TEST_MARKER")
@@ -768,7 +824,7 @@ async def test_persistent_preserves_state_powershell(tmp_path: os.PathLike[str])
         approval_mode="never_require",
         acknowledge_unsafe=True,
         workdir=str(tmp_path),
-        confine_workdir=False,
+        disable_workdir_reset_on_each_call=True,
     ) as tool:
         await tool.run("$env:AGENT_FRAMEWORK_TEST_MARKER = 'xyz'")
         result = await tool.run("Write-Output $env:AGENT_FRAMEWORK_TEST_MARKER")
@@ -906,10 +962,10 @@ async def test_variable_shell_approval_cannot_be_replayed_on_later_turn_or_sessi
     assert create_process.await_args.args == (_TEST_SHELL, "-c", _APPROVED_COMMAND)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX persistent reanchor test")
-async def test_persistent_confines_workdir_by_default(tmp_path: os.PathLike[str]) -> None:
-    """With the default ``confine_workdir=True``, a ``cd`` in one call
-    must not leak into the next: each command is reanchored to ``workdir``."""
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX persistent workdir reset test")
+async def test_persistent_resets_workdir_each_call_by_default(tmp_path: os.PathLike[str]) -> None:
+    """By default (``disable_workdir_reset_on_each_call=False``), a ``cd`` in one call
+    must not leak into the next: each command starts in ``workdir`` again."""
     subdir = os.path.join(str(tmp_path), "sub")
     os.mkdir(subdir)
     async with LocalShellTool(
@@ -921,6 +977,32 @@ async def test_persistent_confines_workdir_by_default(tmp_path: os.PathLike[str]
         await tool.run(f"cd {subdir}")
         pwd = await tool.run("pwd")
         assert os.path.realpath(pwd.stdout.strip()) == os.path.realpath(str(tmp_path))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX persistent workdir reset test")
+async def test_persistent_workdir_reset_does_not_restrict_file_access(tmp_path: Path) -> None:
+    """The per-call workdir reset only sets where a command starts. A single
+    command can still leave ``workdir`` and read files outside it; only the
+    next call starts back in ``workdir``."""
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside-content", encoding="utf-8")
+    async with LocalShellTool(
+        mode="persistent",
+        approval_mode="never_require",
+        acknowledge_unsafe=True,
+        workdir=workdir,
+    ) as tool:
+        moved = await tool.run("cd .. && pwd && cat outside.txt")
+        by_path = await tool.run(f"cat '{outside}'")
+        pwd = await tool.run("pwd")
+
+    moved_lines = moved.stdout.splitlines()
+    assert os.path.realpath(moved_lines[0]) == os.path.realpath(str(tmp_path))
+    assert moved_lines[1] == "outside-content"
+    assert by_path.stdout.strip() == "outside-content"
+    assert os.path.realpath(pwd.stdout.strip()) == os.path.realpath(workdir)
 
 
 @pytest.mark.parametrize(
@@ -1193,9 +1275,9 @@ async def test_persistent_close_during_start_does_not_dispatch_command() -> None
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell persistent reanchor test")
-async def test_persistent_confines_workdir_by_default_powershell(tmp_path: os.PathLike[str]) -> None:
-    """PowerShell counterpart of the POSIX confinement check."""
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell persistent workdir reset test")
+async def test_persistent_resets_workdir_each_call_by_default_powershell(tmp_path: os.PathLike[str]) -> None:
+    """PowerShell counterpart of the POSIX workdir reset check."""
     subdir = os.path.join(str(tmp_path), "sub")
     os.mkdir(subdir)
     async with LocalShellTool(
