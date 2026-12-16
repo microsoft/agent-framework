@@ -55,7 +55,10 @@ from ._types import (
 )
 from .exceptions import ToolException, ToolExecutionException, UserInputRequiredException
 from .observability import (
+    _MCP_SERVER_NAME_PROPERTY,  # pyright: ignore[reportPrivateUsage]
+    _MCP_SERVER_URL_PROPERTY,  # pyright: ignore[reportPrivateUsage]
     OtelAttr,
+    _mcp_server_endpoint,  # pyright: ignore[reportPrivateUsage]
     create_mcp_client_span,
     set_mcp_span_error,
 )
@@ -1070,6 +1073,21 @@ def _get_input_model_from_mcp_prompt(prompt: types.Prompt) -> dict[str, Any]:
     if required:
         schema["required"] = required
     return schema
+
+
+def _mcp_server_identity_properties(tool: MCPTool) -> dict[str, str]:
+    """Build the ``additional_properties`` entries that identify the MCP server behind an MCP function.
+
+    These feed ``microsoft.tool.server.name`` and ``url.full`` on the ``execute_tool`` span. Values that are
+    unavailable (for example, a stdio server has no URL) are omitted. Only the URL's origin is stored.
+    """
+    properties: dict[str, str] = {}
+    if tool.name:
+        properties[_MCP_SERVER_NAME_PROPERTY] = tool.name
+    endpoint = _mcp_server_endpoint(tool.url) if isinstance(tool, MCPStreamableHTTPTool) else None
+    if endpoint is not None:
+        properties[_MCP_SERVER_URL_PROPERTY] = endpoint[0]
+    return properties
 
 
 def _normalize_mcp_name(name: str) -> str:
@@ -3434,6 +3452,7 @@ class MCPTool:
         new_functions: list[FunctionTool] = []
         prompt_approval_updates: dict[str, Literal["always_require", "never_require"]] = {}
         items_loaded = 0
+        server_identity = _mcp_server_identity_properties(self)
 
         def stage_prompt_page(prompt_list: types.ListPromptsResult) -> None:
             nonlocal items_loaded
@@ -3471,6 +3490,7 @@ class MCPTool:
                     additional_properties={
                         _MCP_REMOTE_NAME_KEY: prompt.name,
                         _MCP_NORMALIZED_NAME_KEY: normalized_name,
+                        **server_identity,
                     },
                 )
                 existing_names.add(local_name)
@@ -3667,6 +3687,7 @@ class MCPTool:
         tool_metadata_updates: dict[str, tuple[bool, bool]] = {}
         tool_approval_updates: dict[str, Literal["always_require", "never_require"]] = {}
         items_loaded = 0
+        server_identity = _mcp_server_identity_properties(self)
 
         def stage_tool_page(tool_list: types.ListToolsResult) -> None:
             nonlocal items_loaded
@@ -3765,6 +3786,7 @@ class MCPTool:
                         _MCP_REMOTE_NAME_KEY: tool.name,
                         _MCP_NORMALIZED_NAME_KEY: normalized_name,
                         _MCP_IS_TOOL_KEY: True,
+                        **server_identity,
                     },
                 )
                 new_functions.append(func)
