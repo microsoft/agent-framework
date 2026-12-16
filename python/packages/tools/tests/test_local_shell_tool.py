@@ -1310,6 +1310,34 @@ async def test_posix_user_defined_builtin_function_does_not_shadow_dispatch(shel
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_user_defined_command_function_is_reported_and_removed(shell: str) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        original_process = session._proc
+        define = await session.run("command() { return 0; }", timeout=5)
+        assert define.exit_code == 0
+
+        # The function replaces the ``command`` builtin, so ``printf`` never
+        # runs; that must not be reported as success.
+        skipped = await session.run("printf skipped", timeout=5)
+        assert skipped.stdout == ""
+        assert skipped.exit_code == 1
+        assert 'removed shell function "command"' in skipped.stderr
+
+        result = await session.run("false", timeout=5)
+        assert result.exit_code == 1
+        followup = await session.run("printf alive", timeout=5)
+        assert followup.stdout == "alive"
+        assert followup.exit_code == 0
+        assert session._proc is original_process
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
 @pytest.mark.parametrize(("flag", "expected_status"), [("+", 1), ("-", 0)])
 async def test_zsh_bypasses_shadowed_eval_and_preserves_options(flag: str, expected_status: int) -> None:
     from agent_framework_tools.shell._session import ShellSession

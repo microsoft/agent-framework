@@ -417,11 +417,14 @@ class ShellSession:
         # ``eval`` turns it back on before the command runs, so the command's
         # own ``set +x`` still hides what follows it. If the command fails to
         # parse before that prefix runs, the trailer restores tracing instead.
-        #
         # Detect zsh by its expansion syntax, not the value of ZSH_VERSION.
         # Native zsh needs POSIX_BUILTINS for ``command eval`` to reach the
         # builtin instead of searching PATH. Restore the option before the
         # payload executes (it has already been parsed), or after a parse error.
+        # Make sure each command runs through the builtin ``command``. The
+        # payload prefix sets ``__af_xr``, so a zero status without it means
+        # the builtin did not run the command. Report that as a failure and
+        # run ``unset -f command`` so later commands use the builtin again.
         payload = f"__af_xr=1; case $__af_e in *x*) set -x;; esac; {command}"
         quoted = shlex.quote(payload)
         quoted_zsh = shlex.quote(f'case "$__af_restore_pb" in 1) set +o POSIX_BUILTINS;; esac; {payload}')
@@ -434,6 +437,9 @@ class ShellSession:
             '   case "${__af_xr:-n}$__af_restore_pb" in n1) set +o POSIX_BUILTINS;; esac;'
             f" else command eval {quoted}; __af_rc=$?;"
             " fi;"
+            ' case "${__af_xr:-n}$__af_rc" in n0) unset -f command; __af_rc=1;'
+            "   printf '%s\\n' 'agent-framework: removed shell function \"command\""
+            " because it prevented the builtin command from running' >&2;; esac;"
             ' case "${__af_xr:-n}$__af_e" in n*x*) set -x;; esac;'
             f' case "$__af_e" in *e*) set -e;; esac;'
             f" printf '\\n{sentinel}_%s\\n' \"$__af_rc\"\n"
