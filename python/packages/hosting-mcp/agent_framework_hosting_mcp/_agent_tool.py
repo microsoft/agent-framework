@@ -10,11 +10,12 @@ from typing import Any, Generic, TypeVar, cast
 
 from agent_framework import AgentResponse, Message, SupportsAgentRun
 from agent_framework._telemetry import mark_feature_used
-from agent_framework_hosting import AgentRunArgs, AgentState
+from agent_framework_hosting import AgentRunArgs, AgentState, scoped_session_key
 from jsonschema import ValidationError, validate
 from mcp import MCPError, types
 
 from ._conversion import mcp_from_run, mcp_to_run
+from ._errors import tool_execution_error
 from ._feature_usage import FeatureIndex
 
 AgentT = TypeVar("AgentT", bound=SupportsAgentRun)
@@ -129,13 +130,19 @@ class AgentMCPTool(Generic[AgentT]):
         )
 
     def mcp_from_run(self, result: AgentResponse[Any] | Message) -> list[types.ContentBlock]:
-        """Convert Agent Framework output into this tool's MCP result content."""
+        """Convert Agent Framework output into this tool's MCP result content.
+
+        Raises:
+            ValueError: If the output requires user input or contains invalid data content.
+        """
         return mcp_from_run(result)
 
     async def call_tool(
         self,
         name: str,
         arguments: Mapping[str, Any] | None,
+        *,
+        session_owner: str | None = None,
     ) -> types.CallToolResult:
         """Run the target agent for a native MCP ``call_tool`` handler.
 
@@ -143,50 +150,75 @@ class AgentMCPTool(Generic[AgentT]):
             name: MCP tool name selected by the client.
             arguments: Native MCP tool arguments.
 
+        Keyword Args:
+            session_owner: Authenticated principal that owns the session, derived
+                by the app from its own authentication. When set, the session id
+                argument is scoped with ``scoped_session_key`` for both read and
+                write, so callers with different owners never share a session.
+                Ignored when the tool has no ``session_id_parameter``.
+
         Returns:
-            Native MCP ``CallToolResult`` for the completed tool result.
+            Native MCP ``CallToolResult`` for the completed tool result. If
+            target resolution, the agent run, result conversion, or the session store fails, the
+            result has ``is_error=True`` and a generic message; the exception is
+            logged, not sent to the client.
 
         Raises:
             MCPError: If the tool name or arguments are invalid.
-            jsonschema.SchemaError: If the configured input schema is invalid.
+            ValueError: If ``session_owner`` is an empty string.
         """
         mark_feature_used(FeatureIndex.HOSTING_MCP)
-        target = await self.state.get_target()
-        tool = self._tool_for_target(target)
-        if name != tool.name:
-            raise MCPError(types.INVALID_PARAMS, f"Unknown MCP tool: {name}")
-
+        if session_owner is not None and not session_owner:
+            raise ValueError("session_owner must be a non-empty string when set.")
+        tool_name = self._name or name
         try:
-            validate(instance=dict(arguments or {}), schema=tool.input_schema)
-        except ValidationError as exc:
-            raise MCPError(types.INVALID_PARAMS, f"Invalid MCP tool arguments: {exc.message}") from exc
+            target = await self.state.get_target()
+            tool = self._tool_for_target(target)
+            tool_name = tool.name
+            if name != tool.name:
+                raise MCPError(types.INVALID_PARAMS, f"Unknown MCP tool: {name}")
 
-        run = self.mcp_to_run(arguments)
-        if self.session_id_parameter is None:
-            result = cast(
-                "AgentResponse[Any]",
-                await target.run(  # pyright: ignore[reportCallIssue]
-                    run["messages"],
-                    options=run["options"],
-                    stream=False,
-                ),
-            )
+            try:
+                validate(instance=dict(arguments or {}), schema=tool.input_schema)
+            except ValidationError as exc:
+                raise MCPError(
+                    types.INVALID_PARAMS, f"Invalid MCP tool arguments at {exc.json_path} (failed '{exc.validator}')."
+                ) from exc
+
+            run = self.mcp_to_run(arguments)
+            session_key: str | None = None
+            if self.session_id_parameter is not None:
+                session_id = arguments.get(self.session_id_parameter) if arguments else None
+                if not isinstance(session_id, str) or not session_id:
+                    raise MCPError(
+                        types.INVALID_PARAMS,
+                        f"MCP tool argument '{self.session_id_parameter}' must be a non-empty string.",
+                    )
+                session_key = session_id if session_owner is None else scoped_session_key(session_owner, session_id)
+
+            if session_key is None:
+                result = cast(
+                    "AgentResponse[Any]",
+                    await target.run(  # pyright: ignore[reportCallIssue]
+                        run["messages"],
+                        options=run["options"],
+                        stream=False,
+                    ),
+                )
+            else:
+                session = await self.state.get_or_create_session(session_key)
+                result = cast(
+                    "AgentResponse[Any]",
+                    await target.run(  # pyright: ignore[reportCallIssue]
+                        run["messages"],
+                        options=run["options"],
+                        session=session,
+                        stream=False,
+                    ),
+                )
+                await self.state.set_session(session_key, session)
             return types.CallToolResult(content=self.mcp_from_run(result))
-
-        session_id = arguments.get(self.session_id_parameter) if arguments else None
-        if not isinstance(session_id, str) or not session_id:
-            raise MCPError(
-                types.INVALID_PARAMS, f"MCP tool argument '{self.session_id_parameter}' must be a non-empty string."
-            )
-        session = await self.state.get_or_create_session(session_id)
-        result = cast(
-            "AgentResponse[Any]",
-            await target.run(  # pyright: ignore[reportCallIssue]
-                run["messages"],
-                options=run["options"],
-                session=session,
-                stream=False,
-            ),
-        )
-        await self.state.set_session(session_id, session)
-        return types.CallToolResult(content=self.mcp_from_run(result))
+        except MCPError:
+            raise
+        except Exception as exc:
+            return tool_execution_error(tool_name, exc)

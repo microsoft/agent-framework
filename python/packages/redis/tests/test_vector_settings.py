@@ -101,7 +101,7 @@ def test_invalid_url_override_type(factory):
     ],
 )
 async def test_incompatible_client_encoding_rejected_before_io(factory, source, kwargs):
-    borrowed = Redis(**kwargs) if source == "borrowed" else None
+    borrowed = Redis(protocol=2, **kwargs) if source == "borrowed" else None
     try:
         with (
             patch.object(Redis, "execute_command", new_callable=AsyncMock) as execute,
@@ -123,7 +123,7 @@ async def test_incompatible_client_encoding_rejected_before_io(factory, source, 
 async def test_strict_utf8_aliases_accepted(factory, encoding):
     async with factory(redis_url=f"redis://localhost:6379/0?encoding={encoding}&encoding_errors=strict") as owner:
         assert owner.redis_client.get_encoder().encode("a\u00e9b\u00e9c") == "a\u00e9b\u00e9c".encode()
-    async with Redis(encoding=encoding) as borrowed, factory(redis_client=borrowed) as owner:
+    async with Redis(encoding=encoding, protocol=2) as borrowed, factory(redis_client=borrowed) as owner:
         assert owner.redis_client is borrowed
         assert borrowed.get_encoder().encode("a\u00e9b\u00e9c") != borrowed.get_encoder().encode("abc")
 
@@ -131,7 +131,7 @@ async def test_strict_utf8_aliases_accepted(factory, encoding):
 @pytest.mark.parametrize("source", ["path", "query", "borrowed"])
 @pytest.mark.parametrize("db", [-1, 1, 2, 3, 4])
 async def test_nonzero_database_rejected_before_io(factory, source, db):
-    borrowed = Redis(db=db) if source == "borrowed" else None
+    borrowed = Redis(db=db, protocol=2) if source == "borrowed" else None
     try:
         with (
             patch.object(Redis, "execute_command", new_callable=AsyncMock) as execute,
@@ -159,7 +159,7 @@ async def test_resolved_database_zero_accepted(factory, url):
 
 async def test_borrowed_client_bypasses_settings_and_is_not_closed(factory, monkeypatch, tmp_path):
     monkeypatch.setenv("REDIS_URL", "invalid")
-    borrowed = Redis(host="borrowed")
+    borrowed = Redis(host="borrowed", protocol=2)
     with patch.object(borrowed, "aclose") as close:
         async with factory(redis_client=borrowed, env_file_path=str(tmp_path / "missing.env")) as owner:
             assert owner.redis_client is borrowed

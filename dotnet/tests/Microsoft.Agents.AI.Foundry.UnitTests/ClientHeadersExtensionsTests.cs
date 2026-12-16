@@ -134,6 +134,29 @@ public sealed class ClientHeadersExtensionsTests
     // 4. WithClientHeaders (bulk) is all-or-nothing on first invalid key
     // -------------------------------------------------------------------------------------------
 
+    /// <summary>An empty batch does not allocate a carrier or disturb existing client headers.</summary>
+    [Fact]
+    public void WithClientHeaders_EmptyBatchLeavesOptionsUnchanged()
+    {
+        // Arrange
+        ChatOptions empty = new();
+        ChatOptions populated = new ChatOptions().WithClientHeader("x-client-chat-id", "chat-1");
+
+        // Act
+        var emptyResult = empty.WithClientHeaders([]);
+        var populatedResult = populated.WithClientHeaders([]);
+
+        // Assert
+        Assert.Same(empty, emptyResult);
+        Assert.Null(empty.AdditionalProperties);
+        Assert.Same(populated, populatedResult);
+        var headers = populated.GetClientHeaders();
+        Assert.NotNull(headers);
+        var header = Assert.Single(headers);
+        Assert.Equal("x-client-chat-id", header.Key);
+        Assert.Equal("chat-1", header.Value);
+    }
+
     [Fact]
     public void WithClientHeaders_AllOrNothing_OnInvalidKey()
     {

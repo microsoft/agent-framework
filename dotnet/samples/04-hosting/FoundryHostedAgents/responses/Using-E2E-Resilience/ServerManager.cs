@@ -150,35 +150,6 @@ internal sealed class ServerManager(ServerManager.InterruptionKind interruptionK
         this._server = null;
     }
 
-    public void DeleteStaleStreamLocks()
-    {
-        string streamsPath = Path.Combine(this.StateRoot, "streams");
-        if (!Directory.Exists(streamsPath))
-        {
-            return;
-        }
-
-        foreach (string lockPath in Directory.EnumerateFiles(streamsPath, "*.jsonl.lock", SearchOption.TopDirectoryOnly))
-        {
-            for (int attempt = 1; attempt <= 10; attempt++)
-            {
-                try
-                {
-                    File.Delete(lockPath);
-                    break;
-                }
-                catch (UnauthorizedAccessException) when (attempt < 10)
-                {
-                    Thread.Sleep(TimeSpan.FromMilliseconds(250));
-                }
-                catch (IOException) when (attempt < 10)
-                {
-                    Thread.Sleep(TimeSpan.FromMilliseconds(250));
-                }
-            }
-        }
-    }
-
     public void MarkSucceeded() => this._succeeded = true;
 
     public async ValueTask DisposeAsync()
