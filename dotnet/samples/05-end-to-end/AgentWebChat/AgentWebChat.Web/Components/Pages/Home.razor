@@ -36,9 +36,9 @@
                     <option value="@agent.Name">@GetAgentDisplayName(agent.Name!) - @agent.Description</option>
                 }
             </select>
-            @if (!string.IsNullOrEmpty(selectedAgentName) && currentConversation is null)
+            @if (!string.IsNullOrEmpty(selectedAgentName))
             {
-                <button class="start-chat-btn" @onclick="StartNewConversation">
+                <button class="start-chat-btn" @onclick="StartNewConversation" disabled="@isStreaming">
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <line x1="12" y1="5" x2="12" y2="19"></line>
                         <line x1="5" y1="12" x2="19" y2="12"></line>
@@ -600,10 +600,15 @@
         transition: all 0.2s;
     }
 
-    .start-chat-btn:hover {
+    .start-chat-btn:hover:not(:disabled) {
         background: #4f46e5;
         transform: translateY(-1px);
         box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3);
+    }
+
+    .start-chat-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
     }
 
     .conversations-section {
@@ -1003,7 +1008,7 @@
 
 	private void StartNewConversation()
 	{
-		if (string.IsNullOrEmpty(selectedAgentName))
+		if (string.IsNullOrEmpty(selectedAgentName) || isStreaming)
 			return;
 
 		var newConversation = new Conversation

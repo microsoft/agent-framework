@@ -61,6 +61,9 @@ pass-through concrete media types (with wildcard validation such as
 data parts; structured workflow output becomes a data part, or JSON text when
 only `text` is advertised. Custom modes are accepted when a native part already
 carries that media type, and otherwise raise instead of guessing a serializer.
+Input URL parts without a media type validate as their `data:` URI media type
+or `application/octet-stream`; they never skip input-mode validation. URL
+scheme and host policy is application-owned.
 
 Workflow mode inference is conservative: string schemas map to `text`, binary
 strings to `application/octet-stream`, and JSON-compatible schemas to
