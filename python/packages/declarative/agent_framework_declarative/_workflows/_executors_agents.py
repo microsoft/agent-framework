@@ -408,7 +408,8 @@ class AgentExternalInputRequest:
         Install ``agent-framework-openai`` and set ``OPENAI_API_KEY`` and ``OPENAI_MODEL``.
         This example assumes that ``hitl_workflow.yaml`` invokes the ``Helper`` agent with
         ``input.externalLoop`` configured. Evaluating the loop's Power Fx condition requires
-        the .NET runtime.
+        Python 3.11-3.13 and a compatible .NET runtime. On Python 3.14 and later, the
+        ``powerfx`` dependency is not installed and the workflow fails before it requests input.
 
         .. code-block:: python
 
