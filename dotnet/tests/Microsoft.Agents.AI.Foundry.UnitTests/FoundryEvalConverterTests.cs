@@ -126,6 +126,57 @@ public sealed class FoundryEvalConverterTests
         Assert.Equal(string.Empty, text.Text);
     }
 
+    /// <summary>Unsupported attachments are not emitted as images and supported text remains intact.</summary>
+    [Fact]
+    public void ConvertMessage_OmitsNonImageAttachmentsAndEmptyText()
+    {
+        // Arrange
+        byte[] bytes = [1, 2];
+        var message = new ChatMessage(ChatRole.User,
+        [
+            new TextContent(string.Empty),
+            new UriContent(new Uri("https://example.test/notes.txt"), "text/plain"),
+            new DataContent(bytes, "application/octet-stream"),
+            new TextContent("Summarize the note")
+        ]);
+
+        // Act
+        var output = FoundryEvalConverter.ConvertMessage(message);
+
+        // Assert
+        var projected = Assert.Single(output);
+        Assert.Equal("user", projected.Role);
+        Assert.Equal("Summarize the note", Assert.IsType<WireTextContent>(Assert.Single(projected.Content)).Text);
+    }
+
+    /// <summary>Tool results take precedence over message text and keep their correlation identifiers.</summary>
+    [Fact]
+    public void ConvertMessage_ToolResultsOverrideTextAndNormalizeEmptyResult()
+    {
+        // Arrange
+        var message = new ChatMessage(ChatRole.Assistant,
+        [
+            new TextContent("Looking up the title"),
+            new FunctionResultContent("call_title", null),
+            new FunctionResultContent("call_page", "Page 1")
+        ]);
+
+        // Act
+        var output = FoundryEvalConverter.ConvertMessage(message);
+
+        // Assert
+        Assert.Collection(output,
+            item => AssertResult(item, "call_title", string.Empty),
+            item => AssertResult(item, "call_page", "Page 1"));
+
+        static void AssertResult(WireMessage item, string id, string text)
+        {
+            Assert.Equal("tool", item.Role);
+            Assert.Equal(id, item.ToolCallId);
+            Assert.Equal(text, Assert.IsType<string>(Assert.IsType<WireToolResultContent>(Assert.Single(item.Content)).ToolResult));
+        }
+    }
+
     [Fact]
     public void ConvertMessage_MixedContent_ProducesAllContentTypes()
     {
@@ -246,13 +297,33 @@ public sealed class FoundryEvalConverterTests
     public void BuildTestingCriteria_ToolEvaluator_IncludesToolDefinitions()
     {
         var criteria = FoundryEvalConverter.BuildTestingCriteria(
-            ["tool_call_accuracy"], "gpt-4o-mini", includeDataMapping: true);
+            ["tool_call_accuracy"], "gpt-4o-mini", includeDataMapping: true, includeToolDefinitions: true);
 
         Assert.Single(criteria);
         var mapping = criteria[0].DataMapping;
         Assert.NotNull(mapping);
         Assert.True(mapping.ContainsKey("tool_definitions"));
         Assert.Equal("{{item.tool_definitions}}", mapping["tool_definitions"]);
+    }
+
+    [Theory]
+    [InlineData("intent_resolution")]
+    [InlineData("task_adherence")]
+    [InlineData("task_completion")]
+    [InlineData("task_navigation_efficiency")]
+    public void BuildTestingCriteria_AgentToolEvaluator_IncludesToolDefinitions(string evaluator)
+    {
+        // Arrange
+        // Act
+        var criteria = FoundryEvalConverter.BuildTestingCriteria(
+            [evaluator], "gpt-4o-mini", includeDataMapping: true, includeToolDefinitions: true);
+
+        // Assert
+        Assert.Single(criteria);
+        var mapping = criteria[0].DataMapping;
+        Assert.NotNull(mapping);
+        Assert.True(mapping.TryGetValue("tool_definitions", out var toolDefinitions));
+        Assert.Equal("{{item.tool_definitions}}", toolDefinitions);
     }
 
     [Fact]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import sys
-from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, MutableMapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from copy import deepcopy
 from functools import partial
@@ -18,6 +18,8 @@ from typing import (
     Generic,
     Literal,
     Protocol,
+    Self,
+    TypedDict,
     cast,
     overload,
     runtime_checkable,
@@ -46,20 +48,27 @@ from ._sessions import (
     SessionContext,
     _adopt_run_persistence_gate_claim,  # pyright: ignore[reportPrivateUsage]
     _defer_run_persistence,  # pyright: ignore[reportPrivateUsage]
+    _normalize_service_continuation,  # pyright: ignore[reportPrivateUsage]
     _run_identity_scope,  # pyright: ignore[reportPrivateUsage]
+    _set_service_continuation,  # pyright: ignore[reportPrivateUsage]
+    filter_new_messages,
     is_local_history_conversation_id,
 )
 from ._telemetry import FeatureIndex, mark_feature_used
 from ._types import (
+    _EVALUATION_TOOLS_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
     AgentResponse,
     AgentResponseUpdate,
     AgentRunInputs,
     ChatResponse,
     ChatResponseUpdate,
+    ContinuationToken,
     Message,
     ResponseStream,
     _append_instructions,  # pyright: ignore[reportPrivateUsage]
     _build_agent_response_from_chat_response,  # pyright: ignore[reportPrivateUsage]
+    _capture_evaluation_tools,  # pyright: ignore[reportPrivateUsage]
+    _copy_operation_state,  # pyright: ignore[reportPrivateUsage]
     map_chat_to_agent_update,
     normalize_messages,
 )
@@ -75,12 +84,10 @@ if sys.version_info >= (3, 13):
     from typing import TypeVar  # pragma: no cover
 else:
     from typing_extensions import TypeVar  # pragma: no cover
-if sys.version_info >= (3, 11):
-    from typing import Self, TypedDict  # pragma: no cover
-else:
-    from typing_extensions import Self, TypedDict  # pragma: no cover
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from mcp import types
     from mcp.server.lowlevel import Server
     from pydantic import BaseModel
@@ -101,6 +108,7 @@ logger = logging.getLogger("agent_framework")
 # and nothing leaks into the caller's context while a stream is paused.
 _LOOP_ITERATION_TOKEN_KEY = "_agent_loop_iteration"  # nosec B105 - a context-options key, not a credential  # ruff: ignore[hardcoded-password-string]
 _DELEGATED_STATE_MISSING = object()
+_PREPARED_PER_SERVICE_CALL_HISTORY_CONTEXT_KEY = "_agent_framework_prepared_per_service_call_history"
 
 
 def _tool_approval_source_ids(middleware: Sequence[MiddlewareTypes] | None) -> frozenset[str]:
@@ -111,6 +119,17 @@ def _tool_approval_source_ids(middleware: Sequence[MiddlewareTypes] | None) -> f
     from ._harness._tool_approval import ToolApprovalMiddleware
 
     return frozenset(item.source_id for item in middleware if isinstance(item, ToolApprovalMiddleware))
+
+
+def _provider_service_session_state_keys(agent: object) -> frozenset[str]:
+    """Return provider-owned session-state keys declared by an agent or its client."""
+    keys: set[str] = set()
+    # A generic Agent can use a provider client that persists its own continuation state.
+    for owner in (agent, getattr(agent, "client", None)):
+        declared = getattr(owner, "service_session_state_keys", ())
+        if isinstance(declared, (list, tuple, set, frozenset)):
+            keys.update(key for key in cast("Collection[Any]", declared) if isinstance(key, str))
+    return frozenset(keys)
 
 
 def _merge_delegated_session_state(
@@ -262,6 +281,7 @@ class _RunContext(TypedDict):
     agent_name: str
     suppress_response_id: bool
     chat_options: MutableMapping[str, Any]
+    evaluation_tools: dict[str, dict[str, Any]]
     compaction_strategy: CompactionStrategy | None
     tokenizer: TokenizerProtocol | None
     client_kwargs: Mapping[str, Any]
@@ -383,7 +403,8 @@ class SupportsAgentRun(Protocol):
             messages: The message(s) to send to the agent.
 
         Keyword Args:
-            stream: Whether to stream the response. Defaults to False.
+            stream: Whether to stream the response. Defaults to False. Streams
+                may include response metadata updates without message contents.
             session: The conversation session associated with the message(s).
             function_invocation_kwargs: Keyword arguments forwarded to tool invocation.
             client_kwargs: Additional client-specific keyword arguments.
@@ -640,6 +661,21 @@ class BaseAgent(SerializationMixin):
                 context=context,
                 state=provider_session.state.setdefault(provider.source_id, {}),
             )
+            if isinstance(provider, HistoryProvider) and provider.store_inputs:
+                from ._tools import (
+                    _clear_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
+                    _pending_function_settlement_results_are_present,  # pyright: ignore[reportPrivateUsage]
+                )
+
+                if _pending_function_settlement_results_are_present(
+                    provider_session,
+                    context.get_messages(include_input=True, include_response=True),
+                ):
+                    _clear_pending_function_settlement(provider_session)
+        if provider_session is not None and not only_per_turn:
+            from ._tools import _drop_committed_function_settlement  # pyright: ignore[reportPrivateUsage]
+
+            _drop_committed_function_settlement(provider_session)
 
     def as_tool(
         self,
@@ -665,9 +701,10 @@ class BaseAgent(SerializationMixin):
             propagate_session: If True, the parent agent's session is forwarded
                 to this sub-agent's ``run()`` call. Application-state changes
                 propagate back to the parent, while framework approval continuation
-                state remains isolated. Defaults to False. The sub-agent always
-                receives an AgentSession so session-backed middleware can run.
-                When False, that session is private to this invocation.
+                state and provider-owned service session state remain isolated.
+                Defaults to False. The sub-agent always receives an AgentSession
+                so session-backed middleware can run. When False, that session is
+                private to this invocation.
 
         Returns:
             A FunctionTool that can be used as a tool by other agents.
@@ -680,8 +717,16 @@ class BaseAgent(SerializationMixin):
 
             When parent and child both use ToolApprovalMiddleware with
             ``propagate_session=True``, configure distinct middleware ``source_id``
-            values. The delegated call raises ToolExecutionException before running
+            values, whether the parent middleware is set on the agent or passed to a
+            single run. The delegated call raises ToolExecutionException before running
             the child when their shared session-state keys overlap.
+
+            Direct or custom-loop invocation with ``propagate_session=True`` must set
+            :attr:`FunctionInvocationContext.parent_service_session_state_keys` when
+            the parent session is non-empty. Automatic function calling supplies it.
+
+            ``WorkflowAgent.as_tool()`` is not supported, because every caller of
+            the tool would share the state of one workflow.
 
         Examples:
             .. code-block:: python
@@ -733,10 +778,24 @@ class BaseAgent(SerializationMixin):
             session = AgentSession()
             child_approval_source_ids = _tool_approval_source_ids(self.middleware)
             parent_approval_source_ids: frozenset[str] = frozenset()
+            parent_service_session_state_keys: frozenset[str] = frozenset()
 
             if propagate_session and parent_session is not None:
                 from ._tools import _PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY  # pyright: ignore[reportPrivateUsage]
 
+                # A custom loop can bypass the framework seam that identifies the parent provider's state.
+                # Refuse a non-empty shared session rather than guessing which keys are safe to delegate.
+                if ctx.parent_service_session_state_keys is None:
+                    if parent_session.state:
+                        raise ToolExecutionException(
+                            f"Agent tool {tool_name!r} cannot safely propagate a non-empty parent session because "
+                            "the invocation path did not provide parent provider-owned session state keys. "
+                            "Use the automatic function-calling loop, set "
+                            "FunctionInvocationContext.parent_service_session_state_keys in a custom loop, "
+                            "or set propagate_session=False."
+                        )
+                else:
+                    parent_service_session_state_keys = ctx.parent_service_session_state_keys
                 raw_parent_approval_source_ids = ctx.metadata.get(_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY)
                 parent_approval_source_ids = (
                     cast("frozenset[str]", raw_parent_approval_source_ids)
@@ -755,6 +814,14 @@ class BaseAgent(SerializationMixin):
             parent_state: MutableMapping[str, Any] | None = None
             initial_child_state: dict[str, Any] | None = None
             excluded_state_keys: frozenset[str] = frozenset()
+            from ._tools import (
+                _FUNCTION_RECOVERY_ENABLED_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+                _FUNCTION_RUN_INPUT_MESSAGES_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+            )
+
+            child_function_invocation_kwargs = dict(ctx.kwargs)
+            child_function_invocation_kwargs.pop(_FUNCTION_RUN_INPUT_MESSAGES_CONTEXT_KEY, None)
+            child_function_invocation_kwargs.pop(_FUNCTION_RECOVERY_ENABLED_CONTEXT_KEY, None)
 
             # Propagate application state through a child-owned copy. Framework
             # approval continuation state stays isolated so an unresolved child
@@ -763,6 +830,7 @@ class BaseAgent(SerializationMixin):
                 from ._tools import (
                     _FUNCTION_INVOCATION_BUDGET_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
                     _FUNCTION_RESULT_PAYLOAD_BUDGET_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
+                    _PENDING_FUNCTION_SETTLEMENT_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
                     _TOOL_APPROVAL_STATE_KEY,  # pyright: ignore[reportPrivateUsage]
                 )
 
@@ -770,6 +838,11 @@ class BaseAgent(SerializationMixin):
                     _TOOL_APPROVAL_STATE_KEY,
                     _FUNCTION_INVOCATION_BUDGET_STATE_KEY,
                     _FUNCTION_RESULT_PAYLOAD_BUDGET_STATE_KEY,
+                    _PENDING_FUNCTION_SETTLEMENT_STATE_KEY,
+                    # Service handles belong to one agent's remote resources, not shared application state.
+                    # Exclude them in both directions so later children cannot inherit an earlier child's handles.
+                    *_provider_service_session_state_keys(self),
+                    *parent_service_session_state_keys,
                     *child_approval_source_ids,
                     *parent_approval_source_ids,
                 })
@@ -784,7 +857,7 @@ class BaseAgent(SerializationMixin):
                     str(kwargs.get(arg_name, "")),
                     stream=True,
                     session=session,
-                    function_invocation_kwargs=dict(ctx.kwargs),
+                    function_invocation_kwargs=child_function_invocation_kwargs,
                 )
                 if stream_callback is not None:
                     # The callback is a host-facing observer: feed it the *released*
@@ -846,6 +919,8 @@ class BaseAgent(SerializationMixin):
             func=_agent_wrapper,
             input_model=input_schema,
             approval_mode=approval_mode,
+            # Private link for hosts that must know which agent a tool delegates to. Serialization skips it.
+            _wrapped_agent=self,
         )
 
 
@@ -959,7 +1034,7 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         tokenizer: TokenizerProtocol | None = None,
         additional_properties: MutableMapping[str, Any] | None = None,
     ) -> None:
-        """Initialize a Agent instance.
+        """Initialize an Agent instance.
 
         Args:
             client: The chat client to use for the agent.
@@ -1087,26 +1162,28 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
     def _get_history_providers(self) -> list[HistoryProvider]:
         return [provider for provider in self.context_providers if isinstance(provider, HistoryProvider)]
 
+    def _service_continuation_option_names(self) -> tuple[str, ...]:
+        """Return the client-declared options that activate service continuation."""
+        declared = getattr(self.client, "SERVICE_CONTINUATION_OPTION_NAMES", ("conversation_id",))
+        if not isinstance(declared, Sequence) or isinstance(declared, (str, bytes, bytearray)):
+            return ("conversation_id",)
+        names = tuple(name for name in cast(Sequence[Any], declared) if isinstance(name, str))
+        return names or ("conversation_id",)
+
     def _resolve_per_service_call_history_providers(
         self,
         *,
-        session: AgentSession | None,
-        conversation_id: str | None,
+        service_continuation_present: bool,
         service_stores_history: bool,
     ) -> list[HistoryProvider]:
         history_providers = self._get_history_providers()
         if not self.require_per_service_call_history_persistence or not history_providers:
             return []
 
-        # A live service-managed session id takes precedence over the resolved conversation id.
-        # Structured values are validated by _get_chat_conversation_id before generic forwarding.
-        session_conversation_id = self._get_chat_conversation_id(session)
-        if session_conversation_id:
-            conversation_id = session_conversation_id
         # Without service-side storage the middleware persists locally and drives the function
         # loop with a local sentinel, which cannot be reconciled with an existing service-managed
         # conversation. When the service stores history, an existing conversation id is expected.
-        if conversation_id is not None and not service_stores_history:
+        if service_continuation_present and not service_stores_history:
             raise AgentInvalidRequestException(
                 "require_per_service_call_history_persistence cannot be used "
                 "with an existing service-managed conversation."
@@ -1331,6 +1408,32 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         ):
             session.service_session_id = response.conversation_id
 
+    def _refresh_service_continuation_context(
+        self,
+        context: _RunContext,
+        continuation_token: ContinuationToken | None = None,
+    ) -> None:
+        """Synchronize provider metadata with the continuation used by the completed run."""
+        options = dict(context["chat_options"])
+        session = context["session"]
+        conversation_id = self._get_chat_conversation_id(session)
+        continuation_option_names = self._service_continuation_option_names()
+        if continuation_token is not None and "continuation_token" in continuation_option_names:
+            for option_name in continuation_option_names:
+                options.pop(option_name, None)
+            options["continuation_token"] = continuation_token
+        elif conversation_id is not None:
+            for option_name in continuation_option_names:
+                if option_name != "conversation_id":
+                    options.pop(option_name, None)
+            options["conversation_id"] = conversation_id
+        session_context = context["session_context"]
+        session_context.service_session_id = session.service_session_id if session is not None else None
+        _set_service_continuation(
+            session_context,
+            _normalize_service_continuation(continuation_option_names, options),
+        )
+
     def _update_session_from_chat_response_update(
         self,
         session: AgentSession | None,
@@ -1364,12 +1467,14 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
 
         session = context["session"]
         self._update_session_from_chat_response(session, response)
+        self._refresh_service_continuation_context(context, response.continuation_token)
 
         agent_response = _build_agent_response_from_chat_response(
             response,
             response_format=context["chat_options"].get("response_format"),
             suppress_response_id=context["suppress_response_id"],
         )
+        agent_response.additional_properties[_EVALUATION_TOOLS_METADATA_KEY] = context["evaluation_tools"]
         session_context = context["session_context"]
         session_context._response = agent_response  # type: ignore[assignment]
         await self._run_after_providers(session=session, context=session_context)
@@ -1402,10 +1507,12 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
                 and session.service_session_id != conversation_id
             ):
                 session.service_session_id = conversation_id
+            self._refresh_service_continuation_context(context, response.continuation_token)
 
             session_context = context["session_context"]
             if context["suppress_response_id"]:
                 response.response_id = None
+            response.additional_properties[_EVALUATION_TOOLS_METADATA_KEY] = context["evaluation_tools"]
             session_context._response = response  # type: ignore[assignment]
             # Result hooks run during finalization, outside the per-pull identity
             # scope registered below, so re-stamp this run's identity around its
@@ -1446,7 +1553,28 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         # carries this run's identity; nested runs re-stamp their own within theirs.
         stream = stream.with_pull_context_manager(partial(_run_identity_scope, run_identity))
 
-        return stream.with_transform_hook(_propagate_conversation_id).with_result_hook(_post_hook)
+        stream = stream.with_transform_hook(_propagate_conversation_id).with_result_hook(_post_hook)
+
+        async def _with_evaluation_metadata() -> AsyncIterable[AgentResponseUpdate]:
+            async with stream:
+                async for update in stream:
+                    yield update
+                response = await stream.get_final_response()
+                metadata_update = AgentResponseUpdate(
+                    continuation_token=response.continuation_token,
+                    additional_properties={
+                        _EVALUATION_TOOLS_METADATA_KEY: deepcopy(
+                            response.additional_properties[_EVALUATION_TOOLS_METADATA_KEY]
+                        )
+                    },
+                )
+                _copy_operation_state(response, metadata_update)
+                yield metadata_update
+
+        async def _finalize_with_metadata(updates: Sequence[AgentResponseUpdate]) -> AgentResponse[Any]:
+            return await stream.get_final_response()
+
+        return ResponseStream(_with_evaluation_metadata(), finalizer=_finalize_with_metadata)
 
     def _finalize_response_updates(
         self,
@@ -1455,6 +1583,10 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         response_format: Any | None = None,
     ) -> AgentResponse[Any]:
         """Finalize response updates into a single AgentResponse."""
+        if isinstance(self.client, BaseChatClient):
+            return self.client._finalize_agent_response_updates(  # pyright: ignore[reportPrivateUsage]
+                updates, response_format=response_format
+            )
         return AgentResponse.from_updates(
             updates,
             output_format_type=response_format,
@@ -1528,8 +1660,33 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         )
         # Resolve conversation_id from the same combined view so an agent-level default is honored
         # when the runtime omits it (a live session id still takes precedence below).
-        effective_conversation_id = effective_options.get("conversation_id")
+        effective_conversation_id = cast(str | None, effective_options.get("conversation_id"))
         session_conversation_id = self._get_chat_conversation_id(session)
+        resolved_conversation_id = (
+            session_conversation_id if session_conversation_id is not None else effective_conversation_id
+        )
+        continuation_option_names = self._service_continuation_option_names()
+        continuation_token_present = (
+            "continuation_token" in continuation_option_names
+            and effective_options.get("continuation_token") is not None
+        )
+        if continuation_token_present:
+            resolved_conversation_id = None
+            for option_name in continuation_option_names:
+                if option_name != "continuation_token":
+                    effective_options.pop(option_name, None)
+                    opts.pop(option_name, None)
+        elif resolved_conversation_id is not None:
+            for option_name in continuation_option_names:
+                if option_name != "conversation_id":
+                    effective_options.pop(option_name, None)
+                    opts.pop(option_name, None)
+            effective_options["conversation_id"] = resolved_conversation_id
+        service_continuation = _normalize_service_continuation(
+            continuation_option_names,
+            effective_options,
+        )
+        opts.pop("conversation_id", None)
         # Auto-inject InMemoryHistoryProvider when session is provided, no context providers
         # registered, and no service-side storage indicators
         if (
@@ -1537,21 +1694,35 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
             and not any(
                 provider.load_messages for provider in self.context_providers if isinstance(provider, HistoryProvider)
             )
-            and not session_conversation_id
-            and not effective_conversation_id
+            and not service_continuation[0]
             and not service_stores_history
         ):
-            self.context_providers.append(InMemoryHistoryProvider())
+            self.context_providers.insert(0, InMemoryHistoryProvider())
 
         active_session = session
         framework_created_session = False
         if active_session is None and self.context_providers:
             active_session = AgentSession()
             framework_created_session = True
+        from ._tools import (
+            _filter_pending_settlement_replays,  # pyright: ignore[reportPrivateUsage]
+            _load_pending_function_settlement,  # pyright: ignore[reportPrivateUsage]
+            _repeatable_input_keys,  # pyright: ignore[reportPrivateUsage]
+            _ReplacedRunInput,  # pyright: ignore[reportPrivateUsage]
+            _restore_pending_function_settlement_messages,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        pending_settlement_messages: list[Message] = []
+        pending_settlement = _load_pending_function_settlement(active_session)
+        if pending_settlement is not None:
+            pending_settlement_messages = _restore_pending_function_settlement_messages(pending_settlement)
+            pending_settlement["run_inputs_added"] = False
+            # Retain the whole request for the next retry, including the part the filter drops.
+            pending_settlement["next_request_keys"] = _repeatable_input_keys(input_messages)
+            input_messages = _filter_pending_settlement_replays(input_messages, pending_settlement)
 
         per_service_call_history_providers = self._resolve_per_service_call_history_providers(
-            session=active_session,
-            conversation_id=effective_conversation_id,
+            service_continuation_present=service_continuation[0],
             service_stores_history=service_stores_history,
         )
 
@@ -1579,7 +1750,30 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
             session=active_session,
             input_messages=input_messages,
             options=opts,
+            conversation_id=resolved_conversation_id,
+            service_stores_history=bool(service_stores_history),
+            service_continuation=service_continuation,
         )
+        recovery_input_messages = session_context.input_messages
+        if pending_settlement is None and recovery_input_messages is not input_messages:
+            recovery_input_messages = _ReplacedRunInput(recovery_input_messages, _repeatable_input_keys(input_messages))
+        if pending_settlement_messages:
+            loaded_history = session_context.get_messages(
+                sources={provider.source_id for provider in self._get_history_providers() if provider.load_messages}
+            )
+            pending_settlement_messages = filter_new_messages(loaded_history, pending_settlement_messages)
+            session_context.input_messages = [*pending_settlement_messages, *session_context.input_messages]
+            prepared_history_context = session_context.metadata.get(_PREPARED_PER_SERVICE_CALL_HISTORY_CONTEXT_KEY)
+            if isinstance(prepared_history_context, SessionContext):
+                prepared_history_context.input_messages = session_context.input_messages.copy()
+        if continuation_token_present:
+            for option_name in continuation_option_names:
+                if option_name != "continuation_token":
+                    chat_options.pop(option_name, None)
+        elif resolved_conversation_id is not None:
+            for option_name in continuation_option_names:
+                if option_name != "conversation_id":
+                    chat_options.pop(option_name, None)
         default_additional_args = chat_options.pop("additional_function_arguments", None)
         if isinstance(default_additional_args, Mapping):
             existing_additional_args = {
@@ -1589,7 +1783,10 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
 
         agent_name = self._get_agent_name()
         from ._mcp import MCPTool
-        from ._tools import _PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY  # pyright: ignore[reportPrivateUsage]
+        from ._tools import (
+            _PARENT_SERVICE_SESSION_STATE_KEYS_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+            _PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+        )
 
         base_tools = _normalize_tools(chat_options.pop("tools", None))
         mcp_duplicate_message = "Tool names must be unique. Consider setting `tool_name_prefix` on the MCPTool."
@@ -1600,6 +1797,13 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         # Extract additional function arguments
         effective_function_invocation_kwargs = (
             dict(function_invocation_kwargs) if function_invocation_kwargs is not None else {}
+        )
+        # Approval middleware that runs for this invocation claims its session-state key here. Keep the claim out of
+        # the kwargs that MCP header providers and tools can read. As for the other readers of this private channel,
+        # only a frozenset is a claim; any other value is no claim.
+        claim = effective_function_invocation_kwargs.pop(_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY, None)
+        claimed_approval_source_ids: frozenset[str] = (
+            cast("frozenset[str]", claim) if isinstance(claim, frozenset) else frozenset()
         )
         additional_function_arguments = {**effective_function_invocation_kwargs, **existing_additional_args}
 
@@ -1634,17 +1838,28 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
                 duplicate_error_message=mcp_duplicate_message,
             )
 
-        additional_function_arguments[_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY] = _tool_approval_source_ids(
-            self.middleware
+        from ._tools import (
+            _FUNCTION_RECOVERY_ENABLED_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+            _FUNCTION_RUN_INPUT_MESSAGES_CONTEXT_KEY,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        additional_function_arguments[_FUNCTION_RUN_INPUT_MESSAGES_CONTEXT_KEY] = recovery_input_messages
+        additional_function_arguments[_FUNCTION_RECOVERY_ENABLED_CONTEXT_KEY] = not service_stores_history
+
+        # Claims only add isolated keys; they never remove keys declared by this agent's own middleware.
+        additional_function_arguments[_PARENT_TOOL_APPROVAL_SOURCE_IDS_CONTEXT_KEY] = (
+            _tool_approval_source_ids(self.middleware) | claimed_approval_source_ids
+        )
+        # Recompute ownership for this invoking agent; caller kwargs must not replace its declarations.
+        additional_function_arguments[_PARENT_SERVICE_SESSION_STATE_KEYS_CONTEXT_KEY] = (
+            _provider_service_session_state_keys(self)
         )
 
         model = opts.pop("model", None)
 
         # Build options dict from run() options merged with provided options
         run_opts: dict[str, Any] = {
-            "conversation_id": self._get_chat_conversation_id(active_session)
-            if active_session
-            else opts.pop("conversation_id", None),
+            "conversation_id": resolved_conversation_id,
             "allow_multiple_tool_calls": opts.pop("allow_multiple_tool_calls", None),
             "frequency_penalty": opts.pop("frequency_penalty", None),
             "logit_bias": opts.pop("logit_bias", None),
@@ -1671,8 +1886,13 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         # scoping, but it is framework-private metadata and must not reach the client.
         co.pop(_LOOP_ITERATION_TOKEN_KEY, None)
 
-        # Build session_messages from session context: context messages + input messages
-        session_messages: list[Message] = session_context.get_messages(include_input=True)
+        # Build the first model input from the exact prepared history snapshot, when present.
+        prepared_history_context = session_context.metadata.get(_PREPARED_PER_SERVICE_CALL_HISTORY_CONTEXT_KEY)
+        session_messages: list[Message] = (
+            prepared_history_context.get_messages(include_input=True)
+            if isinstance(prepared_history_context, SessionContext)
+            else session_context.get_messages(include_input=True)
+        )
 
         effective_client_kwargs = dict(client_kwargs) if client_kwargs is not None else {}
         from ._tools import _APPROVAL_SESSION_IS_AUTHORITATIVE_KEY  # pyright: ignore[reportPrivateUsage]
@@ -1687,8 +1907,22 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
                 agent=self,
                 session=active_session,
                 providers=per_service_call_history_providers,
+                run_context=session_context,
                 service_stores_history=service_stores_history,
+                prepared_context=(
+                    prepared_history_context if isinstance(prepared_history_context, SessionContext) else None
+                ),
+                service_continuation_option_names=continuation_option_names,
             )
+        if per_service_call_history_middleware is not None:
+            existing_middleware = cast(
+                "MiddlewareTypes | Sequence[MiddlewareTypes] | None", effective_client_kwargs.get("middleware")
+            )
+            effective_client_kwargs["middleware"] = [
+                *_as_middleware_list(existing_middleware),
+                per_service_call_history_middleware,
+            ]
+
         provider_middleware = session_context.get_middleware()
         if provider_middleware:
             # Providers may only contribute chat/function middleware (enforced by
@@ -1708,14 +1942,11 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
                     *provider_function_chat_middleware,
                 ]
 
-        if per_service_call_history_middleware is not None:
-            existing_middleware = cast(
-                "MiddlewareTypes | Sequence[MiddlewareTypes] | None", effective_client_kwargs.get("middleware")
-            )
-            effective_client_kwargs["middleware"] = [
-                *_as_middleware_list(existing_middleware),
-                per_service_call_history_middleware,
-            ]
+        evaluation_tools: dict[str, dict[str, Any]] = {}
+        if isinstance(self.client, BaseChatClient):
+            effective_client_kwargs["_evaluation_tool_capture"] = partial(_capture_evaluation_tools, evaluation_tools)
+        else:
+            _capture_evaluation_tools(evaluation_tools, co.get("tools"))
 
         return {
             "session": active_session,
@@ -1725,6 +1956,7 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
             "agent_name": agent_name,
             "suppress_response_id": bool(per_service_call_history_providers) and not service_stores_history,
             "chat_options": co,
+            "evaluation_tools": evaluation_tools,
             "compaction_strategy": compaction_strategy or self.compaction_strategy,
             "tokenizer": tokenizer or self.tokenizer,
             "client_kwargs": effective_client_kwargs,
@@ -1737,6 +1969,9 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         session: AgentSession | None,
         input_messages: list[Message] | None = None,
         options: dict[str, Any] | None = None,
+        conversation_id: str | None = None,
+        service_stores_history: bool = False,
+        service_continuation: tuple[bool, str | None] = (False, None),
     ) -> tuple[SessionContext, dict[str, Any]]:
         """Prepare the session context and messages for agent execution.
 
@@ -1747,6 +1982,9 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
             session: The conversation session (None for stateless invocation).
             input_messages: Messages to process.
             options: Runtime options dict (already copied, safe to mutate).
+            conversation_id: Effective provider conversation identity after session/default/runtime precedence.
+            service_stores_history: Whether the service owns history for this run.
+            service_continuation: Whether service history is resumed and its normalized identity.
 
         Returns:
             A tuple containing:
@@ -1768,24 +2006,32 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         if provider_session is None and self.context_providers:
             provider_session = AgentSession()
 
+        context_options = dict(options or {})
+        if conversation_id is not None:
+            context_options["conversation_id"] = conversation_id
+        if not service_continuation[0]:
+            service_continuation = _normalize_service_continuation(
+                self._service_continuation_option_names(),
+                _merge_options(self.default_options, context_options),
+            )
         session_context = SessionContext(
             session_id=provider_session.session_id if provider_session else None,
             service_session_id=provider_session.service_session_id if provider_session else None,
             input_messages=input_messages or [],
-            options=options or {},
+            options=context_options,
         )
+        _set_service_continuation(session_context, service_continuation)
 
-        # When per-service-call persistence is enabled, the per-service-call middleware owns
-        # HistoryProvider loading (it loads locally when the service does not store history, or
-        # relies on the service when it does), so skip them on the once-per-run before_run path.
+        # Per-service-call persistence owns later reloads and every write. The first local
+        # snapshot is prepared here; service-owned history is not loaded from local providers.
         per_service_call_history_required = self.require_per_service_call_history_persistence and bool(
             self._get_history_providers()
         )
 
-        # Run before_run providers (forward order, skip HistoryProvider when per-service-call
-        # persistence owns loading)
+        # Run providers in declared order. Service-owned history remains remote; local
+        # per-service-call history is loaded here and reused by the first service call.
         for provider in self.context_providers:
-            if per_service_call_history_required and isinstance(provider, HistoryProvider):
+            if per_service_call_history_required and service_stores_history and isinstance(provider, HistoryProvider):
                 continue
             if isinstance(provider, HistoryProvider) and not provider.load_messages:
                 continue
@@ -1797,6 +2043,26 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
                 context=session_context,
                 state=provider_session.state.setdefault(provider.source_id, {}),
             )
+
+        if per_service_call_history_required and not service_stores_history:
+            if provider_session is None:
+                raise RuntimeError("Provider session must be available when local history is prepared.")
+            prepared_context = SessionContext(
+                session_id=provider_session.session_id,
+                service_session_id=provider_session.service_session_id,
+                input_messages=session_context.input_messages.copy(),
+                context_messages={
+                    source_id: messages.copy() for source_id, messages in session_context.context_messages.items()
+                },
+                instructions=session_context.instructions.copy(),
+                tools=session_context.tools.copy(),
+                options=session_context.options.copy(),
+                metadata=session_context.metadata,
+            )
+            prepared_context._compacted_message_order = (  # pyright: ignore[reportPrivateUsage]
+                session_context._compacted_message_order  # pyright: ignore[reportPrivateUsage]
+            )
+            session_context.metadata[_PREPARED_PER_SERVICE_CALL_HISTORY_CONTEXT_KEY] = prepared_context
 
         # Merge provider-contributed tools into chat_options
         if session_context.tools:
@@ -1838,8 +2104,9 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
         """
         try:
             from mcp import types
+            from mcp.server import ServerRequestContext
             from mcp.server.lowlevel import Server
-            from mcp.shared.exceptions import McpError
+            from mcp.shared.exceptions import MCPError
         except ModuleNotFoundError as exc:
             raise ModuleNotFoundError(
                 "`mcp` is required to use `Agent.as_mcp_server()`. Please install `mcp`."
@@ -1848,55 +2115,57 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
 
         server_args: dict[str, Any] = {
             "name": server_name,
-            "version": version,
             "instructions": instructions,
         }
+
+        if version is not None:
+            server_args["version"] = version
+
         if lifespan:
             server_args["lifespan"] = lifespan
         if kwargs:
             server_args.update(kwargs)
 
-        server: Server[Any] = Server(**server_args)
-
         agent_tool = self.as_tool(name=self._get_agent_name())
 
-        async def _log(level: types.LoggingLevel, data: Any) -> None:
-            """Log a message to the server and logger."""
-            # Log to the local logger
+        async def _log(ctx: ServerRequestContext[dict[str, Any]], level: types.LoggingLevel, data: Any) -> None:
+            """Log locally and forward through the session handling this request."""
             logger.log(LOG_LEVEL_MAPPING[level], data)
-            if server and server.request_context and server.request_context.session:
-                try:
-                    await server.request_context.session.send_log_message(level=level, data=data)
-                except Exception as e:
-                    logger.error("Failed to send log message to server: %s", e)
+            try:
+                await ctx.session.send_log_message(  # pyright: ignore[reportDeprecated]
+                    level=level,
+                    data=data,
+                )
+            except Exception as exc:
+                logger.error("Failed to send log message to MCP client: %s", exc)
 
-        @server.list_tools()
-        async def _list_tools() -> list[types.Tool]:
+        async def _list_tools(
+            ctx: ServerRequestContext[dict[str, Any]], _params: types.PaginatedRequestParams | None
+        ) -> types.ListToolsResult:
             """List all tools in the agent."""
             schema = agent_tool.parameters()
 
             tool = types.Tool(
                 name=agent_tool.name,
                 description=agent_tool.description,
-                inputSchema=schema,
+                input_schema=schema,
             )
 
-            await _log(level="debug", data=f"Agent tool: {agent_tool}")
-            return [tool]
+            await _log(ctx, level="debug", data=f"Agent tool: {agent_tool}")
+            return types.ListToolsResult(tools=[tool])
 
-        @server.call_tool()
         async def _call_tool(
-            name: str, arguments: dict[str, Any]
-        ) -> Sequence[types.TextContent | types.ImageContent | types.AudioContent | types.EmbeddedResource]:
+            ctx: ServerRequestContext[dict[str, Any]], params: types.CallToolRequestParams
+        ) -> types.CallToolResult:
             """Call a tool in the agent."""
-            await _log(level="debug", data=f"Calling tool with args: {arguments}")
+            arguments = params.arguments or {}
+            name = params.name
+            await _log(ctx, level="debug", data=f"Calling tool with args: {arguments}")
 
             if name != agent_tool.name:
-                raise McpError(
-                    error=types.ErrorData(
-                        code=types.INTERNAL_ERROR,
-                        message=f"Tool {name} not found",
-                    ),
+                raise MCPError(
+                    code=types.INTERNAL_ERROR,
+                    message=f"Tool {name} not found",
                 )
 
             # Create an instance of the input model with the arguments
@@ -1906,17 +2175,15 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
                 )
                 result = await agent_tool.invoke(arguments=args_instance)
             except Exception as e:
-                raise McpError(
-                    error=types.ErrorData(
-                        code=types.INTERNAL_ERROR,
-                        message=f"Error calling tool {name}: {e}",
-                    ),
+                raise MCPError(
+                    code=types.INTERNAL_ERROR,
+                    message=f"Error calling tool {name}: {e}",
                 ) from e
 
             # Convert result to MCP content.
             # Currently only text items are forwarded over MCP; rich content
             # (images, audio) is not yet supported in the MCP server path.
-            mcp_content: list[types.TextContent | types.ImageContent | types.EmbeddedResource] = []
+            mcp_content: list[types.ContentBlock] = []
             for c in result:
                 if c.type == "text" and c.text:
                     mcp_content.append(types.TextContent(type="text", text=c.text))
@@ -1925,15 +2192,22 @@ class RawAgent(BaseAgent, Generic[OptionsCoT]):
                         "MCP server does not yet forward rich content (images, audio) "
                         "in tool results. Rich content items will be omitted."
                     )
-            return mcp_content or [types.TextContent(type="text", text="")]
+            return types.CallToolResult(content=mcp_content)
 
-        @server.set_logging_level()
-        async def _set_logging_level(level: types.LoggingLevel) -> None:
-            """Set the logging level for the server."""
-            logger.setLevel(LOG_LEVEL_MAPPING[level])
-            # emit this log with the new minimum level
-            await _log(level=level, data=f"Log level set to {level}")
+        async def _set_logging_level(
+            ctx: ServerRequestContext[dict[str, Any]], params: types.SetLevelRequestParams
+        ) -> types.EmptyResult:
+            """Set the local threshold and confirm it through the requesting MCP session."""
+            logger.setLevel(LOG_LEVEL_MAPPING[params.level])
+            await _log(ctx, level=params.level, data=f"Log level set to {params.level}")
+            return types.EmptyResult()
 
+        server: Server[Any] = Server(  # pyright: ignore[reportDeprecated]
+            **server_args,
+            on_list_tools=_list_tools,
+            on_call_tool=_call_tool,
+            on_set_logging_level=_set_logging_level,
+        )
         return server
 
     def _get_agent_name(self) -> str:
@@ -2061,7 +2335,7 @@ class Agent(
         tokenizer: TokenizerProtocol | None = None,
         additional_properties: MutableMapping[str, Any] | None = None,
     ) -> None:
-        """Initialize a Agent instance."""
+        """Initialize an Agent instance."""
         super().__init__(
             client=client,
             instructions=instructions,

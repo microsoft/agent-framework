@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
@@ -35,7 +36,7 @@ public sealed class AGUIEndpointRouteBuilderExtensionsTests
         AssertFeatureUsed(63);
     }
 
-    private static void AssertFeatureUsed(int featureIndex)
+    internal static void AssertFeatureUsed(int featureIndex)
     {
 #pragma warning disable MAAI001
         string userAgent = FeatureUsage.ApplyToUserAgent(string.Empty);
@@ -74,16 +75,12 @@ public sealed class AGUIEndpointRouteBuilderExtensionsTests
     }
 
     [Fact]
-    public void MapAGUIServer_WithAgentName_ResolvesKeyedAgentFromDI()
+    public void MapAGUIServer_WithAgentName_DoesNotResolveAgentAtMapTime()
     {
         // Arrange
         Mock<IEndpointRouteBuilder> endpointsMock = new();
         Mock<IServiceProvider> serviceProviderMock = new();
-        AIAgent agent = new NamedTestAgent();
-
-        serviceProviderMock.As<IKeyedServiceProvider>()
-            .Setup(sp => sp.GetRequiredKeyedService(typeof(AIAgent), "test-agent"))
-            .Returns(agent);
+        serviceProviderMock.As<IKeyedServiceProvider>();
 
         endpointsMock.Setup(e => e.ServiceProvider).Returns(serviceProviderMock.Object);
         endpointsMock.Setup(e => e.DataSources).Returns([]);
@@ -94,23 +91,19 @@ public sealed class AGUIEndpointRouteBuilderExtensionsTests
         // Assert
         Assert.NotNull(result);
         serviceProviderMock.As<IKeyedServiceProvider>()
-            .Verify(sp => sp.GetRequiredKeyedService(typeof(AIAgent), "test-agent"), Times.Once);
+            .Verify(sp => sp.GetRequiredKeyedService(typeof(AIAgent), It.IsAny<object?>()), Times.Never);
     }
 
     [Fact]
-    public void MapAGUIServer_WithHostedAgentBuilder_ResolvesAgentByBuilderName()
+    public void MapAGUIServer_WithAgentHostBuilder_DoesNotResolveAgentAtMapTime()
     {
         // Arrange
         Mock<IEndpointRouteBuilder> endpointsMock = new();
         Mock<IServiceProvider> serviceProviderMock = new();
-        Mock<IHostedAgentBuilder> agentBuilderMock = new();
-        AIAgent agent = new NamedTestAgent();
+        Mock<IAgentHostBuilder> agentBuilderMock = new();
+        serviceProviderMock.As<IKeyedServiceProvider>();
 
         agentBuilderMock.Setup(b => b.Name).Returns("test-agent");
-
-        serviceProviderMock.As<IKeyedServiceProvider>()
-            .Setup(sp => sp.GetRequiredKeyedService(typeof(AIAgent), "test-agent"))
-            .Returns(agent);
 
         endpointsMock.Setup(e => e.ServiceProvider).Returns(serviceProviderMock.Object);
         endpointsMock.Setup(e => e.DataSources).Returns([]);
@@ -121,21 +114,17 @@ public sealed class AGUIEndpointRouteBuilderExtensionsTests
         // Assert
         Assert.NotNull(result);
         serviceProviderMock.As<IKeyedServiceProvider>()
-            .Verify(sp => sp.GetRequiredKeyedService(typeof(AIAgent), "test-agent"), Times.Once);
+            .Verify(sp => sp.GetRequiredKeyedService(typeof(AIAgent), It.IsAny<object?>()), Times.Never);
     }
 
     [Fact]
-    public void MapAGUIServer_WithAgent_ResolvesSessionStoreFromDI()
+    public void MapAGUIServer_WithAgent_DoesNotResolveSessionStoreAtMapTime()
     {
         // Arrange
         Mock<IEndpointRouteBuilder> endpointsMock = new();
         Mock<IServiceProvider> serviceProviderMock = new();
-        Mock<AgentSessionStore> sessionStoreMock = new();
         AIAgent agent = new NamedTestAgent();
-
-        serviceProviderMock.As<IKeyedServiceProvider>()
-            .Setup(sp => sp.GetKeyedService(typeof(AgentSessionStore), "test-agent"))
-            .Returns(sessionStoreMock.Object);
+        serviceProviderMock.As<IKeyedServiceProvider>();
 
         endpointsMock.Setup(e => e.ServiceProvider).Returns(serviceProviderMock.Object);
         endpointsMock.Setup(e => e.DataSources).Returns([]);
@@ -146,8 +135,43 @@ public sealed class AGUIEndpointRouteBuilderExtensionsTests
         // Assert
         Assert.NotNull(result);
         serviceProviderMock.As<IKeyedServiceProvider>()
-            .Verify(sp => sp.GetKeyedService(typeof(AgentSessionStore), "test-agent"), Times.Once);
-        sessionStoreMock.Verify(s => s.GetService(typeof(IsolationKeyScopedAgentSessionStore), null), Times.Once);
+            .Verify(sp => sp.GetKeyedService(typeof(AgentSessionStore), It.IsAny<object?>()), Times.Never);
+    }
+
+    [Fact]
+    public void MapAGUIServer_WithAgentSelector_DoesNotInvokeSelectorAtMapTime()
+    {
+        // Arrange
+        Mock<IEndpointRouteBuilder> endpointsMock = new();
+        Mock<IServiceProvider> serviceProviderMock = new();
+        serviceProviderMock.As<IKeyedServiceProvider>();
+        endpointsMock.Setup(e => e.ServiceProvider).Returns(serviceProviderMock.Object);
+        endpointsMock.Setup(e => e.DataSources).Returns([]);
+        int selectorInvocations = 0;
+
+        // Act
+        IEndpointConventionBuilder? result = endpointsMock.Object.MapAGUIServer("/api/{agentId}", _ =>
+        {
+            selectorInvocations++;
+            return new NamedTestAgent();
+        });
+
+        // Assert
+        Assert.NotNull(result);
+        Assert.Equal(0, selectorInvocations);
+    }
+
+    [Fact]
+    public void MapAGUIServer_WithNullAgentSelector_ThrowsArgumentNullException()
+    {
+        // Arrange
+        Mock<IEndpointRouteBuilder> endpointsMock = new();
+        Mock<IServiceProvider> serviceProviderMock = new();
+        endpointsMock.Setup(e => e.ServiceProvider).Returns(serviceProviderMock.Object);
+
+        // Act & Assert
+        Assert.Throws<ArgumentNullException>(() =>
+            endpointsMock.Object.MapAGUIServer("/api/agent", (Func<HttpContext, AIAgent?>)null!));
     }
 
     [Fact]
@@ -220,11 +244,13 @@ public sealed class AGUIEndpointRouteBuilderExtensionsTests
 
         // Act & Assert
         Assert.Throws<ArgumentNullException>(() =>
-            endpointsMock.Object.MapAGUIServer((IHostedAgentBuilder)null!, "/api/agent"));
+            endpointsMock.Object.MapAGUIServer((IAgentHostBuilder)null!, "/api/agent"));
     }
 
     private sealed class TestAgent : AIAgent
     {
+        public override string? Name => "TestAgent";
+
         protected override Task<AgentResponse> RunCoreAsync(IEnumerable<ChatMessage> messages, AgentSession? session = null, AgentRunOptions? options = null, CancellationToken cancellationToken = default) => throw new NotImplementedException();
 
         protected override IAsyncEnumerable<AgentResponseUpdate> RunCoreStreamingAsync(IEnumerable<ChatMessage> messages, AgentSession? session = null, AgentRunOptions? options = null, CancellationToken cancellationToken = default) => throw new NotImplementedException();

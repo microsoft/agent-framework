@@ -7,7 +7,9 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterable, Mapping, Sequence
+from contextlib import AsyncExitStack
 from http.cookiejar import CookieJar, DefaultCookiePolicy
+from types import TracebackType
 from typing import Any, cast
 
 import httpx
@@ -185,8 +187,8 @@ class AGUIHttpService:
             thread_id: Thread identifier for conversation continuity
             run_id: Unique run identifier
             messages: List of messages in AG-UI format
-            state: Optional state object to send to server
-            tools: Optional list of tools available to the agent
+            state: Optional state object to send to server. Sent as null when omitted.
+            tools: Optional list of tools available to the agent. Sent as an empty list when omitted.
             available_interrupts: Optional list of interrupt descriptors available for resumption
             resume: Optional resume payload to continue a paused run
 
@@ -210,18 +212,16 @@ class AGUIHttpService:
                     if event["type"] == "TEXT_MESSAGE_CONTENT":
                         print(event["delta"])
         """
-        # Build request payload
+        # Keep required RunAgentInput fields present without inventing state or forwarded properties.
         request_data: dict[str, Any] = {
             "thread_id": thread_id,
             "run_id": run_id,
             "messages": messages,
+            "state": state,
+            "tools": tools if tools is not None else [],
+            "context": [],
+            "forwardedProps": None,
         }
-
-        if state is not None:
-            request_data["state"] = state
-
-        if tools is not None:
-            request_data["tools"] = tools
 
         serialized_available_interrupts = _serialize_available_interrupts(available_interrupts)
         if serialized_available_interrupts is not None:
@@ -238,22 +238,40 @@ class AGUIHttpService:
         )
 
         # Stream the response using SSE
-        async with self.http_client.stream(
-            "POST",
-            self.endpoint,
-            json=request_data,
-            headers={"Accept": "text/event-stream"},
-        ) as response:
+        async with AsyncExitStack() as stack:
+            stream_context = self.http_client.stream(
+                "POST",
+                self.endpoint,
+                json=request_data,
+                headers={"Accept": "text/event-stream"},
+            )
+            response = await stream_context.__aenter__()
+
+            async def exit_response(
+                exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+            ) -> bool | None:
+                try:
+                    return await stream_context.__aexit__(exc_type, exc, tb)
+                except Exception:
+                    if exc is None or isinstance(exc, GeneratorExit):
+                        raise
+                    logger.warning("HTTP response cleanup failed while handling an existing exception.", exc_info=True)
+                    return False
+
+            stack.push_async_exit(exit_response)
             try:
                 response.raise_for_status()
             except httpx.HTTPStatusError as e:
-                logger.error(f"HTTP request failed: {e.response.status_code} - {e.response.text}")
+                logger.error("HTTP request failed: %s", e.response.status_code)
                 raise
 
             async for line in response.aiter_lines():
                 # Parse Server-Sent Events format
-                if line.startswith("data: "):
-                    data = line[6:]  # Remove "data: " prefix
+                if line.startswith("data:"):
+                    data = line[5:]
+                    # The space after "data:" is optional in SSE.
+                    if data.startswith(" "):
+                        data = data[1:]
                     try:
                         event = json.loads(data)
                         logger.debug(f"Received event: {event.get('type', 'UNKNOWN')}")

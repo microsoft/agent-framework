@@ -1,9 +1,9 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = [
 #     "agent-framework-core",
 #     "agent-framework-foundry",
-#     "agent-framework-foundry-hosting",
+#     "agent-framework-foundry-hosting-responses",
 #     "azure-ai-agentserver-core>=2.1.0,<3",
 #     "azure-identity",
 #     "python-dotenv",
@@ -22,17 +22,16 @@ from contextlib import AsyncExitStack
 from types import TracebackType
 
 from agent_framework import Agent
-from agent_framework.foundry import FoundryChatClient, FoundryToolbox
-from agent_framework_foundry_hosting import ResponsesHostServer
+from agent_framework.foundry import FoundryChatClient, FoundryToolbox, ResponsesHostServer, ResponsesRequest
 from azure.ai.agentserver.core import AgentConfig, get_request_context
 from azure.identity.aio import AzureCliCredential, ManagedIdentityCredential
 from dotenv import load_dotenv
 
 
-def create_agent() -> Agent:
-    """Create tools inside this request so the MCP writer captures its call ID."""
+def create_agent(*, request: ResponsesRequest) -> Agent:
+    """Create request-owned SDK resources and close them with the agent."""
     endpoint = os.environ["FOUNDRY_PROJECT_ENDPOINT"]
-    model = os.environ["AZURE_AI_MODEL_DEPLOYMENT_NAME"]
+    model = os.environ.get("FOUNDRY_MODEL") or os.environ["AZURE_AI_MODEL_DEPLOYMENT_NAME"]
     credential = (
         ManagedIdentityCredential(client_id=os.environ.get("FOUNDRY_AGENT_INSTANCE_CLIENT_ID"))
         if AgentConfig.from_env().is_hosted
@@ -67,7 +66,7 @@ def create_agent() -> Agent:
 
 async def main() -> None:
     load_dotenv()
-    server = ResponsesHostServer(agent=create_agent, history_source="agent_server")
+    server = ResponsesHostServer(agent=create_agent, history_source="host_managed")
     await server.run_async()
 
 
