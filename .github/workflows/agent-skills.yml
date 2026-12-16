@@ -30,7 +30,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version-file: "python/pyproject.toml"
 
@@ -43,7 +43,10 @@ jobs:
           while IFS= read -r skill_file; do
             [[ -z "$skill_file" ]] && continue
             found_skill=1
-            uvx --from "skills-ref==0.1.1" agentskills validate "$(dirname "$skill_file")"
+            env -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL -u UV_EXTRA_INDEX_URL -u UV_FIND_LINKS \
+              uvx --no-config --default-index https://pypi.org/simple \
+              --exclude-newer "7 days" --from "skills-ref==0.1.1" \
+              agentskills validate "$(dirname "$skill_file")"
           done < <(find skills -mindepth 2 -maxdepth 2 -name SKILL.md -print | sort)
 
           if (( found_skill == 0 )); then

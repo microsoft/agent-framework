@@ -12,6 +12,7 @@ import pytest
 from agent_framework import AgentResponse, Message
 from agent_framework._sessions import AgentSession, SessionContext
 from agent_framework.exceptions import SettingNotFoundError
+from azure.cosmos.agent_memory.aio import AsyncCosmosMemoryClient
 
 from agent_framework_azure_cosmos_memory import __version__
 from agent_framework_azure_cosmos_memory._context_provider import (
@@ -71,6 +72,7 @@ def mock_memory_client() -> AsyncMock:
     mock_client.get_user_summary = AsyncMock(return_value=None)
     mock_client.upsert_memory = AsyncMock()
     mock_client.create_memory_store = AsyncMock()
+    mock_client.validate_topology = AsyncMock()
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock()
     return mock_client
@@ -349,17 +351,56 @@ class TestInit:
             _, kwargs = mock_client_class.call_args
             assert kwargs["cadence_thresholds"] is None
 
-    def test_processor_config_with_supplied_client_raises(self, mock_memory_client: AsyncMock) -> None:
-        """Cadence config cannot apply to a caller-supplied client, so combining them raises."""
-        with pytest.raises(ValueError, match="processor_config"):
-            CosmosMemoryContextProvider(
-                memory_client=mock_memory_client, processor_config={"FACT_EXTRACTION_EVERY_N": 10}
+    @pytest.mark.parametrize("auto_extract", [True, False])
+    def test_supplied_client_ignores_construction_options(
+        self, mock_memory_client: AsyncMock, auto_extract: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Injected clients bypass connection resolution and cadence configuration."""
+        for name in (
+            "COSMOS_ENDPOINT",
+            "FOUNDRY_PROJECT_ENDPOINT",
+            "FOUNDRY_ENDPOINT",
+            "EMBEDDING_MODEL",
+            "CHAT_MODEL",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        with (
+            patch("agent_framework_azure_cosmos_memory._context_provider.load_settings") as mock_load_settings,
+            patch("agent_framework_azure_cosmos_memory._context_provider.AsyncCosmosMemoryClient") as mock_client_class,
+            pytest.warns(UserWarning, match="processor_config .*ignored when memory_client is supplied"),
+        ):
+            provider = CosmosMemoryContextProvider(
+                memory_client=mock_memory_client,
+                processor_config={"FACT_EXTRACTION_EVERY_N": 2},
+                auto_extract=auto_extract,
+                top_k=7,
+                min_confidence=0.8,
+                memory_types=["episodic"],
+                context_prompt="Selected memories:",
             )
 
-    def test_auto_extract_false_with_supplied_client_raises(self, mock_memory_client: AsyncMock) -> None:
-        """auto_extract=False cannot apply to a caller-supplied client, so combining them raises."""
-        with pytest.raises(ValueError, match="processor_config"):
-            CosmosMemoryContextProvider(memory_client=mock_memory_client, auto_extract=False)
+        assert provider.memory_client is mock_memory_client
+        assert provider.top_k == 7
+        assert provider.min_confidence == 0.8
+        assert provider.memory_types == ["episodic"]
+        assert provider.context_prompt == "Selected memories:"
+        mock_load_settings.assert_not_called()
+        mock_client_class.assert_not_called()
+
+    def test_supplied_client_does_not_parse_cadence(self, mock_memory_client: AsyncMock) -> None:
+        """Construction-only cadence values are not evaluated for injected clients."""
+        with (
+            patch("agent_framework_azure_cosmos_memory._context_provider.int", create=True) as convert_to_int,
+            pytest.warns(UserWarning, match="auto_extract=False, processor_config are ignored"),
+        ):
+            provider = CosmosMemoryContextProvider(
+                memory_client=mock_memory_client,
+                auto_extract=False,
+                processor_config={"FACT_EXTRACTION_EVERY_N": 2},
+            )
+
+        assert provider.memory_client is mock_memory_client
+        convert_to_int.assert_not_called()
 
 
 # -- before_run tests ----------------------------------------------------------
@@ -955,28 +996,106 @@ class TestContextManager:
         """When client is provided externally, provider should not close it."""
         provider = CosmosMemoryContextProvider(memory_client=mock_memory_client)
 
-        async with provider:
-            pass
+        with patch.object(provider, "flush", new_callable=AsyncMock) as mock_flush:
+            async with provider:
+                pass
 
+        mock_flush.assert_awaited_once()
+        mock_memory_client.close.assert_not_awaited()
         # Should still enter the client
         mock_memory_client.__aenter__.assert_awaited_once()
         # But should NOT exit it (caller owns it)
         mock_memory_client.__aexit__.assert_not_awaited()
 
-    async def test_aenter_creates_memory_store(self, mock_memory_client: AsyncMock) -> None:
-        """Entering the provider creates/connects the Cosmos memory store.
-
-        The async client cannot create or connect Cosmos containers in __init__
-        (no running event loop), so the provider must call create_memory_store()
-        on entry. Without this, add_cosmos/search_cosmos raise CosmosNotConnectedError
-        and no containers are ever created.
-        """
-        provider = CosmosMemoryContextProvider(memory_client=mock_memory_client)
+    async def test_aenter_creates_memory_store_for_owned_client(self, mock_memory_client: AsyncMock) -> None:
+        """Entering the provider provisions and connects a client the provider created."""
+        with patch(
+            "agent_framework_azure_cosmos_memory._context_provider.AsyncCosmosMemoryClient",
+            return_value=mock_memory_client,
+        ):
+            provider = CosmosMemoryContextProvider(
+                cosmos_endpoint="https://test.documents.azure.com:443/",
+                foundry_endpoint="https://test.ai.azure.com",
+                embedding_model="text-embedding-3-large",
+                chat_model="gpt-4o-mini",
+            )
 
         async with provider:
             pass
 
         mock_memory_client.create_memory_store.assert_awaited_once()
+        mock_memory_client.validate_topology.assert_not_awaited()
+
+    async def test_aenter_validates_supplied_client_without_reinitializing(self, mock_memory_client: AsyncMock) -> None:
+        """A caller-owned client is checked read-only and never re-created or reconnected."""
+        provider = CosmosMemoryContextProvider(memory_client=mock_memory_client)
+
+        async with provider:
+            pass
+
+        mock_memory_client.validate_topology.assert_awaited_once()
+        mock_memory_client.create_memory_store.assert_not_awaited()
+        mock_memory_client.connect_cosmos.assert_not_awaited()
+
+    async def test_aenter_rejects_unvalidated_supplied_client(self, mock_memory_client: AsyncMock) -> None:
+        """A supplied client that fails validation raises with initialization guidance."""
+        error = RuntimeError("validate_topology: container 'memories' does not exist")
+        mock_memory_client.validate_topology.side_effect = error
+        provider = CosmosMemoryContextProvider(memory_client=mock_memory_client)
+
+        with pytest.raises(RuntimeError, match="create_memory_store") as exc_info:
+            await provider.__aenter__()
+
+        assert exc_info.value.__cause__ is error
+        assert "container 'memories' does not exist" in str(exc_info.value)
+        mock_memory_client.create_memory_store.assert_not_awaited()
+
+    async def test_aenter_keeps_connected_toolkit_client_connection(self) -> None:
+        """A real, caller-connected toolkit client keeps its Cosmos connection across entry and exit."""
+        from azure.cosmos.aio import ContainerProxy
+
+        client = AsyncCosmosMemoryClient(
+            cosmos_endpoint="https://test.documents.azure.com:443/",
+            cosmos_key="dGVzdC1rZXk=",
+            cosmos_database="ai_memory",
+            embeddings_client=MagicMock(),
+            chat_client=MagicMock(),
+            use_default_credential=False,
+        )
+        try:
+            await client.connect_cosmos()
+            cosmos_client = client._cosmos_client
+            with (
+                patch.object(ContainerProxy, "read", new_callable=AsyncMock, return_value={}) as read_container,
+                patch.object(cosmos_client, "close", new_callable=AsyncMock) as close_connection,
+            ):
+                async with CosmosMemoryContextProvider(memory_client=client):
+                    pass
+
+            assert read_container.await_count == 3
+            close_connection.assert_not_awaited()
+            assert client._cosmos_client is cosmos_client
+        finally:
+            await client.close()
+
+    async def test_aenter_rejects_disconnected_toolkit_client(self) -> None:
+        """A real, never-connected toolkit client fails fast instead of being initialized."""
+        client = AsyncCosmosMemoryClient(
+            cosmos_endpoint="https://test.documents.azure.com:443/",
+            cosmos_key="test-key",
+            cosmos_database="ai_memory",
+            embeddings_client=MagicMock(),
+            chat_client=MagicMock(),
+            use_default_credential=False,
+        )
+        try:
+            with patch.object(client, "create_memory_store", new_callable=AsyncMock) as create_store:
+                provider = CosmosMemoryContextProvider(memory_client=client)
+                with pytest.raises(RuntimeError, match="not connected to existing memory containers"):
+                    await provider.__aenter__()
+            create_store.assert_not_awaited()
+        finally:
+            await client.close()
 
 
 class TestFlush:
@@ -1052,12 +1171,19 @@ class TestCustomPromptsDir:
         # _get_pipeline is synchronous on the toolkit client; return our stand-in pipeline.
         mock_memory_client._get_pipeline = MagicMock(return_value=mock_pipeline)
 
-        provider = CosmosMemoryContextProvider(
-            memory_client=mock_memory_client,
-            prompts_dir="/custom/prompts",
-        )
-        async with provider:
-            pass
+        with patch(
+            "agent_framework_azure_cosmos_memory._context_provider.AsyncCosmosMemoryClient",
+            return_value=mock_memory_client,
+        ):
+            provider = CosmosMemoryContextProvider(
+                cosmos_endpoint="https://test.documents.azure.com:443/",
+                foundry_endpoint="https://test.ai.azure.com",
+                embedding_model="text-embedding-3-large",
+                chat_model="gpt-4o-mini",
+                prompts_dir="/custom/prompts",
+            )
+            async with provider:
+                pass
 
         from azure.cosmos.agent_memory.services._pipeline_helpers import PromptyLoader
 
@@ -1074,3 +1200,16 @@ class TestCustomPromptsDir:
             pass
 
         mock_memory_client._get_pipeline.assert_not_called()
+
+    async def test_supplied_client_ignores_prompts_dir(self, mock_memory_client: AsyncMock) -> None:
+        """Custom templates must not replace the caller's existing pipeline loader."""
+        mock_memory_client._get_pipeline = MagicMock()
+        with pytest.warns(UserWarning, match="prompts_dir is ignored when memory_client is supplied"):
+            provider = CosmosMemoryContextProvider(memory_client=mock_memory_client, prompts_dir="/custom/prompts")
+
+        async with provider:
+            pass
+
+        mock_memory_client._get_pipeline.assert_not_called()
+        mock_memory_client.__aexit__.assert_not_awaited()
+        mock_memory_client.close.assert_not_awaited()
