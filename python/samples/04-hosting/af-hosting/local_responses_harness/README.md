@@ -33,10 +33,12 @@ What the sample does with the harness:
 
 What the route demonstrates (identical to `local_responses/`):
 
-- Uses an explicit request-option allowlist. This sample only allows
-  `max_tokens` and `reasoning`; all other caller-supplied options, including
-  `model`, `temperature`, `store`, `tools`, and `tool_choice`, are denied by
-  default. Your app decides the exact allowed, altered, and denied options.
+- Passes an explicit request-option allowlist to
+  `responses_to_run(..., allowed_options=...)`. This sample only allows
+  `max_tokens` and `reasoning`; `responses_to_run` drops all other
+  caller-supplied options, including `model`, `temperature`, `store`, `tools`,
+  and `tool_choice`. Your app decides the exact allowed, altered, and denied
+  options.
 - Produces the AF messages, options, and session id that the route passes to
   `agent.run(...)`.
 - **Stores** each newly minted response id for response-keyed continuation, via
@@ -71,7 +73,7 @@ store by tenant/user as appropriate for your application.
 ## Run
 
 ```bash
-export FOUNDRY_PROJECT_ENDPOINT=https://<your-project>.services.ai.azure.com
+export FOUNDRY_PROJECT_ENDPOINT=https://<your-account>.services.ai.azure.com/api/projects/<your-project>
 export FOUNDRY_MODEL=gpt-5-nano
 az login
 
