@@ -8,6 +8,7 @@
   <PropertyGroup>
     <InjectSharedThrow>true</InjectSharedThrow>
     <InjectSharedHttpHeaderValidation>true</InjectSharedHttpHeaderValidation>
+    <InjectSharedMcpResponseLimit>true</InjectSharedMcpResponseLimit>
     <InjectIsExternalInitOnLegacy>true</InjectIsExternalInitOnLegacy>
     <InjectTrimAttributesOnLegacy>true</InjectTrimAttributesOnLegacy>
   </PropertyGroup>

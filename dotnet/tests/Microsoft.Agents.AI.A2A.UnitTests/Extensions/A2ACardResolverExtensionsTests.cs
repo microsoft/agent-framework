@@ -26,7 +26,7 @@ public sealed class A2ACardResolverExtensionsTests : IDisposable
     {
         this._handler = new HttpMessageHandlerStub();
         this._httpClient = new HttpClient(this._handler, false);
-        this._resolver = new A2ACardResolver(new Uri("http://test-host"), httpClient: this._httpClient);
+        this._resolver = new A2ACardResolver(new Uri("https://test-host"), httpClient: this._httpClient);
     }
 
     [Fact]
@@ -37,11 +37,11 @@ public sealed class A2ACardResolverExtensionsTests : IDisposable
         {
             Name = "Test Agent",
             Description = "A test agent for unit testing",
-            SupportedInterfaces = [new AgentInterface { Url = "http://test-endpoint/agent" }]
+            SupportedInterfaces = [new AgentInterface { Url = "https://test-endpoint/agent" }]
         });
 
         // Act
-        Task<A2AAgent> agentTask = this._resolver.GetAIAgentAsync();
+        Task<A2AAgent> agentTask = this._resolver.GetAIAgentAsync(allowedHosts: null);
         A2AAgent agent = await agentTask;
 
         // Assert
@@ -52,7 +52,7 @@ public sealed class A2ACardResolverExtensionsTests : IDisposable
 
         // Verify that there was only one request made to retrieve the agent card
         Assert.Single(this._handler.CapturedUris);
-        Assert.StartsWith("http://test-host/", this._handler.CapturedUris[0].ToString());
+        Assert.StartsWith("https://test-host/", this._handler.CapturedUris[0].ToString());
     }
 
     [Fact]
@@ -61,7 +61,7 @@ public sealed class A2ACardResolverExtensionsTests : IDisposable
         // Arrange
         this._handler.ResponsesToReturn.Enqueue(new AgentCard
         {
-            SupportedInterfaces = [new AgentInterface { Url = "http://test-endpoint/agent" }]
+            SupportedInterfaces = [new AgentInterface { Url = "https://test-endpoint/agent" }]
         });
         this._handler.ResponsesToReturn.Enqueue(new Message
         {
@@ -69,14 +69,14 @@ public sealed class A2ACardResolverExtensionsTests : IDisposable
             Parts = [Part.FromText("Response")],
         });
 
-        var agent = await this._resolver.GetAIAgentAsync(httpClient: this._httpClient);
+        var agent = await this._resolver.GetAIAgentAsync(allowedHosts: null, httpClient: this._httpClient);
 
         // Act
         await agent.RunAsync("Test input");
 
         // Assert
         Assert.Equal(2, this._handler.CapturedUris.Count); // One for getting the card, one for sending the message to the agent
-        Assert.Equal(new Uri("http://test-endpoint/agent"), this._handler.CapturedUris[1]);
+        Assert.Equal(new Uri("https://test-endpoint/agent"), this._handler.CapturedUris[1]);
     }
 
     [Fact]
@@ -89,8 +89,8 @@ public sealed class A2ACardResolverExtensionsTests : IDisposable
             Description = "Agent with multiple interfaces",
             SupportedInterfaces =
             [
-                new AgentInterface { Url = "http://httpjson/agent", ProtocolBinding = ProtocolBindingNames.HttpJson },
-                new AgentInterface { Url = "http://jsonrpc/agent", ProtocolBinding = ProtocolBindingNames.JsonRpc },
+                new AgentInterface { Url = "https://httpjson/agent", ProtocolBinding = ProtocolBindingNames.HttpJson },
+                new AgentInterface { Url = "https://jsonrpc/agent", ProtocolBinding = ProtocolBindingNames.JsonRpc },
             ]
         });
         this._handler.ResponsesToReturn.Enqueue(new Message
@@ -104,14 +104,14 @@ public sealed class A2ACardResolverExtensionsTests : IDisposable
             PreferredBindings = [ProtocolBindingNames.JsonRpc]
         };
 
-        var agent = await this._resolver.GetAIAgentAsync(httpClient: this._httpClient, options: options);
+        var agent = await this._resolver.GetAIAgentAsync(allowedHosts: null, httpClient: this._httpClient, options: options);
 
         // Act
         await agent.RunAsync("Test input");
 
         // Assert
         Assert.Equal(2, this._handler.CapturedUris.Count);
-        Assert.Equal(new Uri("http://jsonrpc/agent"), this._handler.CapturedUris[1]);
+        Assert.Equal(new Uri("https://jsonrpc/agent"), this._handler.CapturedUris[1]);
     }
 
     [Fact]
@@ -122,7 +122,7 @@ public sealed class A2ACardResolverExtensionsTests : IDisposable
         {
             Name = "Card Agent",
             Description = "Card description",
-            SupportedInterfaces = [new AgentInterface { Url = "http://test-endpoint/agent" }]
+            SupportedInterfaces = [new AgentInterface { Url = "https://test-endpoint/agent" }]
         });
 
         var agentOptions = new A2AAgentOptions
@@ -133,7 +133,7 @@ public sealed class A2ACardResolverExtensionsTests : IDisposable
         };
 
         // Act
-        Task<A2AAgent> agentTask = this._resolver.GetAIAgentAsync(agentOptions, httpClient: this._httpClient);
+        Task<A2AAgent> agentTask = this._resolver.GetAIAgentAsync(allowedHosts: null, agentOptions, httpClient: this._httpClient);
         A2AAgent agent = await agentTask;
 
         // Assert
@@ -152,7 +152,7 @@ public sealed class A2ACardResolverExtensionsTests : IDisposable
         {
             Name = "Card Agent",
             Description = "Card description",
-            SupportedInterfaces = [new AgentInterface { Url = "http://test-endpoint/agent" }]
+            SupportedInterfaces = [new AgentInterface { Url = "https://test-endpoint/agent" }]
         });
 
         var agentOptions = new A2AAgentOptions
@@ -161,13 +161,27 @@ public sealed class A2ACardResolverExtensionsTests : IDisposable
         };
 
         // Act
-        var agent = await this._resolver.GetAIAgentAsync(agentOptions, httpClient: this._httpClient);
+        var agent = await this._resolver.GetAIAgentAsync(allowedHosts: null, agentOptions, httpClient: this._httpClient);
 
         // Assert
         Assert.NotNull(agent);
         Assert.Equal("custom-id", agent.Id);
         Assert.Equal("Card Agent", agent.Name);
         Assert.Equal("Card description", agent.Description);
+    }
+
+    [Fact]
+    public async Task GetAIAgentAsync_WithHostNotInAllowedHosts_ThrowsInvalidOperationExceptionAsync()
+    {
+        // Arrange
+        this._handler.ResponsesToReturn.Enqueue(new AgentCard
+        {
+            Name = "Test Agent",
+            SupportedInterfaces = [new AgentInterface { Url = "https://other-host/agent" }]
+        });
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => this._resolver.GetAIAgentAsync(["test-host"], httpClient: this._httpClient));
     }
 
     public void Dispose()
