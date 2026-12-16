@@ -3,7 +3,7 @@ name = "agent-framework-lab"
 description = "Experimental modules for Microsoft Agent Framework"
 authors = [{ name = "Microsoft", email = "af-support@microsoft.com"}]
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 version = "1.0.0b261022"
 license-files = ["LICENSE"]
 urls.homepage = "https://aka.ms/agent-framework"
@@ -15,7 +15,6 @@ classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
@@ -33,7 +32,7 @@ gaia = [
   "opentelemetry-sdk>=1.39.0,<2",
   "tqdm>=4.60.0",
   "huggingface-hub>=0.20.0",
-  "orjson>=3.10.7,<4",
+  "orjson>=3.10.7,<4,!=3.12.0,!=3.13.0",
   "pyarrow>=18.0.0",  # For reading parquet files
 ]
 
@@ -59,19 +58,18 @@ math = [
 [dependency-groups]
 dev = [
     "agent-framework-openai>=1.14.2,<2",
-    "uv==0.13.5",
-    "ruff==0.17.1",
-    "pytest==9.1.1",
-    "pytest-asyncio==1.4.0",
+    "uv==0.13.12",
+    "ruff==0.17.6",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
-    "mypy==2.4.0",
+    "mypy==2.4.1",
     "pyright==1.1.414",
     #tasks
     "poethepoet==0.49.0",
     "rich>=13.7.1,<16.0.0",
-    "tomli==2.5.0",
     "tomli-w==1.2.0",
-    "prek==0.5.7",
+    "prek==0.6.0",
 ]
 # tau2 is an executable optional feature fetched from source because it is not available on PyPI.
 tau2 = [
@@ -80,6 +78,7 @@ tau2 = [
 
 [tool.uv]
 prerelease = "if-necessary"
+preview-features = ["index-exclude-newer"]
 # Security floors for transitive dependencies from agentlightning and Tau2.
 # litellm>=1.100.0 drops the `fastapi.dependencies.utils.get_flat_dependant` import removed in FastAPI 0.141.0.
 constraint-dependencies = ["litellm>=1.100.0,!=1.107.0", "fastapi-sso>=0.19.0"]
@@ -89,6 +88,8 @@ override-dependencies = [
     "mcp>=2.2.0,<3",
     "uvicorn[standard]>=0.34.0",
     "python-multipart>=0.0.31",
+    # orjson 3.12.0 and 3.13.0 have a serializer buffer overflow; overrides litellm[proxy] and GAIA.
+    "orjson==3.11.9",
 ]
 environments = [
     "sys_platform == 'darwin'",
@@ -96,12 +97,17 @@ environments = [
     "sys_platform == 'win32'",
 ]
 
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+exclude-newer = "7 days"
+
 [tool.uv.workspace]
 members = []
 
 [project.scripts]
 gaia_viewer = "agent_framework_lab_gaia:viewer_main"
-lightning = "agent_framework_lab_lightning:main"
 
 [build-system]
 requires = ["setuptools>=64", "wheel"]

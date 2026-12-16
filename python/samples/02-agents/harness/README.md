@@ -28,12 +28,30 @@ File memory is enabled by default and uses `FileSystemAgentFileStore` rooted at
 `{cwd}/agent-file-memory`. Pass `file_memory_store` to provide a custom store, or
 set `disable_file_memory=True` to omit the file-memory provider.
 
+## Choosing a harness style
+
+The [Freehand paper](https://arxiv.org/abs/2612.02442) reports that model capability changes
+the trade-off between a preset harness and a minimal one:
+
+| Model tier in the paper's evaluation | Reported result | Pattern to consider |
+|--------------------------------------|-----------------|---------------------|
+| Lower-tier models | First-party harnesses led Freehand by 5.1-6.7 score points. | Try an opinionated harness such as `create_harness_agent` when built-in structure and workflow help guide the model. |
+| Frontier models | Freehand led first-party harnesses by 2.5-7.6 score points. | Try the Freehand sample when the model can benefit from choosing its own shell workflow and history. |
+
+These are results from the paper's benchmarks, not a direct comparison of Agent Framework's
+`create_harness_agent` with this sample. Treat model tier as a starting hypothesis, not a rule;
+evaluate accuracy, cost, and latency on your own tasks.
+
+The Freehand sample requires Docker and a POSIX environment with UID/GID support. On Windows,
+run it in WSL with Docker.
+
 ## Samples
 
 | File | Description |
 |------|-------------|
 | `harness_research.py` | Interactive research assistant with web search, a plan/execute workflow, and an execute-mode loop that re-invokes the agent until every todo is complete |
 | `harness_data_processing.py` | Data-processing assistant over a folder of CSV files, demonstrating file-access tools and tool approval |
+| `freehand_harness.py` | Minimal *Freehand* harness ([FreeHand project](https://microsoft.github.io/FreeHand/); arXiv:2612.02442): one `bash` tool in a Docker sandbox, a model-editable `transcript.jsonl` managed by `FileHistoryProvider`, and a per-turn meter with a $1 budget and a 32K-token context limit. The demo project comes from `freehand_scenario/create_scenario.py`. It does not use `create_harness_agent` |
 | [`build_your_own_claw/`](./build_your_own_claw/README.md) | *Build your own claw* blog series — a personal finance assistant built step by step |
 
 ## Running
@@ -168,8 +186,11 @@ for vetting the external service, agent, skill source, or provider before enabli
   `ToolApprovalMiddleware`) — the built-in rules approve local tools by tool name only (e.g.
   `file_access_read`, `file_access_read_lines`, `file_access_ls`, `file_access_grep`). Auto-approval
   rules may match by name, so any other local tool registered under one of these names — for example
-  the shell tool given a caller-configurable name — may also be auto-approved, bypassing the human
-  approval boundary. Ensure no other tool collides with these reserved names.
+  the shell tool given a caller-configurable name, or a tool loaded from a directly connected MCP
+  server, which chooses its own tool names — may also be auto-approved, bypassing the human approval
+  boundary. Ensure no other tool collides with these reserved names: set `tool_name_prefix` or
+  `allowed_tools` on MCP tools, and pass a rule only to agents where its provider registers these
+  tools.
 - **Telemetry** — when observability is enabled, telemetry destinations are developer-configured.
   Default telemetry is metadata only; enabling sensitive data additionally emits raw message content,
   tool arguments, and tool results. See the [observability samples](../observability/README.md).
