@@ -1,12 +1,13 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 import asyncio
+import copy
 import json
 import logging
 import math
 import threading
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Sequence
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as datetime_time
 from decimal import Decimal
@@ -32,6 +33,7 @@ from agent_framework import (
     ResponseInvalidatedException,
     ResponseStream,
     SupportsChatGetResponse,
+    UsageDetails,
     chat_middleware,
     tool,
 )
@@ -50,6 +52,8 @@ from agent_framework._middleware import (
     MiddlewareFailure,
     MiddlewareTermination,
 )
+
+from .function_invocation_helpers import run_chat_response
 
 _EXPECTED_FUNCTION_INVOCATION_LIMIT_FALLBACK_TEXT = (
     "Function invocation limit reached before a final answer could be produced."
@@ -389,7 +393,7 @@ async def test_streaming_empty_call_id_keeps_occurrence_identity_through_approva
     def guarded_write() -> str:
         return "done"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="", name="guarded_write", arguments={})],
@@ -442,7 +446,7 @@ async def test_streaming_empty_call_id_delta_reuses_opening_call_identity(
         arguments='"done"}',
         additional_properties={"tool_call_index": 0},
     )
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(contents=[opening], role="assistant"),
             ChatResponseUpdate(contents=[continuation], role="assistant"),
@@ -486,7 +490,7 @@ async def test_streaming_named_calls_with_reused_call_id_get_distinct_occurrence
     def second_write() -> str:
         return "second"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="provider-reused", name="first_write", arguments={})],
@@ -544,7 +548,7 @@ async def test_streaming_interleaved_indexed_call_fragments_coalesce_by_occurren
             id=f"occurrence-{index}",
         )
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(contents=[fragment("provider-a", "first_write", '{"value":', 0)], role="assistant"),
             ChatResponseUpdate(contents=[fragment("provider-b", "second_write", '{"value":', 1)], role="assistant"),
@@ -606,6 +610,126 @@ def test_loading_pending_approval_requests_does_not_create_state() -> None:
 
     assert _load_pending_approval_requests(session) == {}
     assert "tool_approval" not in session.state
+
+
+def test_loading_pending_approval_ids_excludes_staged_decisions() -> None:
+    from agent_framework._tools import _load_pending_approval_ids
+
+    requests = [
+        Content.from_function_approval_request(
+            id=request_id,
+            function_call=Content.from_function_call(request_id, "tool", arguments={}, hosted=True),
+        )
+        for request_id in ("pending", "group-staged", "mixed-pending", "mixed-staged")
+    ]
+    session = AgentSession(session_id="approval-pending-ids")
+    session.state["tool_approval"] = {
+        "pending_approval_requests": [request.to_dict() for request in requests[:2]],
+        "already_approved_approval_request_groups": [
+            {
+                "approval_request_ids": ["group-staged"],
+                "approval_responses": [
+                    Content(
+                        "function_approval_response",
+                        id="group-staged",
+                        approved=True,
+                        additional_properties={"_approval_request_id": "group-staged"},
+                    ).to_dict()
+                ],
+            }
+        ],
+        "pending_mixed_pause_batch": {
+            "items": [
+                {"kind": "approval", "request": requests[2].to_dict()},
+                {
+                    "kind": "approval",
+                    "request": requests[3].to_dict(),
+                    "response": Content("function_approval_response", id="mixed-staged", approved=False).to_dict(),
+                },
+                {"kind": "host", "request": Content.from_function_call("host-call", "tool").to_dict()},
+            ]
+        },
+    }
+    original_state = copy.deepcopy(session.state)
+
+    assert _load_pending_approval_ids(session) == {"pending", "mixed-pending"}
+    assert session.state == original_state
+
+
+def test_loading_pending_approval_ids_does_not_convert_typed_state() -> None:
+    from agent_framework._harness._tool_approval import ToolApprovalState
+    from agent_framework._tools import _load_pending_approval_ids
+
+    session = AgentSession(session_id="typed-approval-read-only")
+    state = ToolApprovalState()
+    session.state["tool_approval"] = state
+
+    assert _load_pending_approval_ids(session) == set()
+    assert session.state["tool_approval"] is state
+
+
+def test_loading_mixed_pause_host_calls_reads_pending_and_answered_without_mutation() -> None:
+    from agent_framework._tools import _load_mixed_pause_host_calls
+
+    session = AgentSession(session_id="mixed-pause-read-only")
+    first = Content.from_function_call("host-a", "tool", id="occurrence-a")
+    second = Content.from_function_call("host-b", "tool", id="occurrence-b")
+    computer = Content.from_computer_tool_call(id="computer-item", call_id="computer", actions=[{"type": "screenshot"}])
+    session.state["tool_approval"] = {
+        "pending_mixed_pause_batch": {
+            "items": [
+                {"kind": "host", "request": first.to_dict()},
+                {
+                    "kind": "host",
+                    "request": second.to_dict(),
+                    "response": Content.from_function_result("host-b", result="done").to_dict(),
+                },
+                {"kind": "host", "request": computer.to_dict()},
+                {"kind": "approval", "request": first.to_dict()},
+            ]
+        }
+    }
+    original_state = copy.deepcopy(session.state)
+
+    assert _load_mixed_pause_host_calls(None) == {}
+    assert _load_mixed_pause_host_calls(session) == {
+        ("function_call", "host-a"): True,
+        ("function_call", "host-b"): False,
+        ("computer_tool_call", "computer"): True,
+    }
+    assert session.state == original_state
+
+
+def test_loading_queued_approval_ids_reads_all_middleware_states_without_mutating() -> None:
+    from agent_framework._harness._tool_approval import ToolApprovalState
+    from agent_framework._tools import _load_collected_approval_response_ids, _load_queued_approval_ids
+
+    default_request = Content.from_function_approval_request(
+        id="queued-default",
+        function_call=Content.from_function_call("queued-default", "tool", arguments={}, hosted=True),
+    )
+    custom_request = Content.from_function_approval_request(
+        id="queued-custom",
+        function_call=Content.from_function_call("queued-custom", "tool", arguments={}, hosted=True),
+    )
+    collected_response = default_request.to_function_approval_response(approved=False)
+    collected_response.additional_properties["_approval_request_id"] = "queued-default"
+    session = AgentSession(session_id="queued-approval-read-only")
+    session.state["tool_approval"] = {
+        "queued_approval_requests": [default_request.to_dict()],
+        "collected_approval_responses": [collected_response.to_dict()],
+    }
+    custom_state = ToolApprovalState(
+        queued_approval_requests=[custom_request],
+        collected_approval_responses=[collected_response],
+    )
+    session.state["custom_approval"] = custom_state
+    original_default_state = copy.deepcopy(session.state["tool_approval"])
+
+    assert _load_queued_approval_ids(session) == {"queued-default", "queued-custom"}
+    assert _load_collected_approval_response_ids(session) == {"queued-default"}
+    assert session.state["tool_approval"] == original_default_state
+    assert session.state["custom_approval"] is custom_state
 
 
 def test_occurrence_aware_approval_rejects_stale_reused_call_id_response(caplog: pytest.LogCaptureFixture) -> None:
@@ -980,7 +1104,7 @@ async def test_base_client_with_function_calling(chat_client_base: SupportsChatG
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -1020,7 +1144,7 @@ async def test_function_call_with_length_finish_reason_executes_and_continues(
         executions.append(value)
         return f"found {value}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -1037,7 +1161,7 @@ async def test_function_call_with_length_finish_reason_executes_and_continues(
     )
 
     assert executions == ["a"]
-    assert chat_client_base.call_count == 2  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 2  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert [message.role for message in response.messages] == ["assistant", "tool", "assistant"]
     assert response.messages[1].contents[0].result == "found a"
     assert response.text == "done"
@@ -1054,7 +1178,7 @@ async def test_streamed_function_call_with_length_finish_reason_executes_and_con
         executions.append(value)
         return f"found {value}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 role="assistant",
@@ -1074,7 +1198,7 @@ async def test_streamed_function_call_with_length_finish_reason_executes_and_con
     response = await stream.get_final_response()
 
     assert executions == ["a"]
-    assert chat_client_base.call_count == 2  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 2  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert [content.type for update in updates for content in update.contents] == [
         "function_call",
         "function_result",
@@ -1141,7 +1265,7 @@ async def test_response_invalidation_short_circuits_current_iteration(
 
             return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
 
-        chat_client_base._get_streaming_response = invalid_stream  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+        chat_client_base._get_streaming_response = invalid_stream  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
         response_stream = chat_client_base.get_response(
             [Message(role="user", contents=["run"])],
             options={"tools": [guarded]},
@@ -1163,7 +1287,7 @@ async def test_response_invalidation_short_circuits_current_iteration(
             provider_calls += 1
             raise invalidated
 
-        chat_client_base._get_non_streaming_response = invalid_response  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+        chat_client_base._get_non_streaming_response = invalid_response  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
         with pytest.raises(ResponseInvalidatedException) as exc_info:
             await chat_client_base.get_response(
                 [Message(role="user", contents=["run"])],
@@ -1223,7 +1347,7 @@ async def test_response_invalidation_restores_structured_continuation_snapshot(
 
             return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
 
-        chat_client_base._get_streaming_response = invalid_stream  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+        chat_client_base._get_streaming_response = invalid_stream  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
         stream = chat_client_base.get_response(
             [Message(role="user", contents=["run"])],
             options={"tools": []},
@@ -1240,7 +1364,7 @@ async def test_response_invalidation_restores_structured_continuation_snapshot(
             mutate_continuation()
             raise invalidated
 
-        chat_client_base._get_non_streaming_response = invalid_response  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+        chat_client_base._get_non_streaming_response = invalid_response  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
         with pytest.raises(ResponseInvalidatedException):
             await chat_client_base.get_response(
                 [Message(role="user", contents=["run"])],
@@ -1292,14 +1416,14 @@ async def test_invalidated_response_is_not_persisted(
 
             return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
 
-        chat_client_base._get_streaming_response = invalid_stream  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+        chat_client_base._get_streaming_response = invalid_stream  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
     else:
 
         async def invalid_response(**kwargs: Any) -> ChatResponse:
             del kwargs
             raise invalidated
 
-        chat_client_base._get_non_streaming_response = invalid_response  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+        chat_client_base._get_non_streaming_response = invalid_response  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
 
     agent = Agent(
         client=chat_client_base,
@@ -1350,7 +1474,7 @@ async def test_invalidated_final_no_tool_response_preserves_prior_continuation(
     session.service_session_id = "starting-continuation"
     budget_state: dict[str, Any] = {"attempt_count": 0}
     session.state[_FUNCTION_INVOCATION_BUDGET_STATE_KEY] = budget_state
-    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     if streaming:
 
@@ -1382,7 +1506,7 @@ async def test_invalidated_final_no_tool_response_preserves_prior_continuation(
 
             return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
 
-        chat_client_base._get_streaming_response = scripted_stream  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+        chat_client_base._get_streaming_response = scripted_stream  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
         stream = chat_client_base.get_response(
             [Message(role="user", contents=["run"])],
             options={"tools": [local_tool]},
@@ -1414,7 +1538,7 @@ async def test_invalidated_final_no_tool_response_preserves_prior_continuation(
             assert options["tool_choice"] == "none"
             raise invalidated
 
-        chat_client_base._get_non_streaming_response = scripted_response  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
+        chat_client_base._get_non_streaming_response = scripted_response  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
         with pytest.raises(ResponseInvalidatedException) as exc_info:
             await chat_client_base.get_response(
                 [Message(role="user", contents=["run"])],
@@ -1442,7 +1566,7 @@ async def test_base_client_with_function_calling_string_input(chat_client_base: 
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -1473,7 +1597,7 @@ async def test_base_client_with_function_calling_resets(chat_client_base: Suppor
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -1528,7 +1652,7 @@ async def test_function_loop_applies_compaction_projection_each_model_call(chat_
             return changed
 
     captured_roles: list[list[str]] = []
-    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def _capture(
         *,
@@ -1539,10 +1663,10 @@ async def test_function_loop_applies_compaction_projection_each_model_call(chat_
         captured_roles.append([message.role for message in messages])
         return await original(messages=messages, options=options, **kwargs)
 
-    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = _ExcludeOldestGroupAfterFirstTurn()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = _ExcludeOldestGroupAfterFirstTurn()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -1577,7 +1701,7 @@ async def test_function_loop_token_budget_strategy_caps_tokens_each_iteration(
         return f"Processed {arg1}. " + ("result " * 120)
 
     captured_token_counts: list[int] = []
-    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def _capture(
         *,
@@ -1589,15 +1713,15 @@ async def test_function_loop_token_budget_strategy_caps_tokens_each_iteration(
         captured_token_counts.append(included_token_count(messages))
         return await original(messages=messages, options=options, **kwargs)
 
-    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
-    chat_client_base.tokenizer = tokenizer  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.compaction_strategy = TokenBudgetComposedStrategy(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base._get_non_streaming_response = _capture  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
+    chat_client_base.tokenizer = tokenizer  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.compaction_strategy = TokenBudgetComposedStrategy(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         token_budget=token_budget,
         tokenizer=tokenizer,
         strategies=[SlidingWindowStrategy(keep_last_groups=2)],
     )
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -1638,7 +1762,7 @@ async def test_base_client_with_streaming_function_calling(chat_client_base: Sup
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="1", name="test_function", arguments='{"arg1":')],
@@ -1682,7 +1806,7 @@ async def test_base_client_executes_function_calls_across_multiple_response_mess
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=[
                 Message(
@@ -1739,7 +1863,7 @@ async def test_function_invocation_inside_aiohttp_server(chat_client_base: Suppo
         exec_counter += 1
         return f"Investigated {user_query}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -1770,7 +1894,7 @@ async def test_function_invocation_inside_aiohttp_server(chat_client_base: Suppo
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
     try:
-        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         async with aiohttp.ClientSession() as session, session.post(f"http://127.0.0.1:{port}/run") as response:
             assert response.status == 200
             await response.text()
@@ -1796,7 +1920,7 @@ async def test_function_invocation_in_threaded_aiohttp_app(chat_client_base: Sup
         exec_counter += 1
         return f"Threaded {user_query}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -1840,7 +1964,7 @@ async def test_function_invocation_in_threaded_aiohttp_app(chat_client_base: Sup
             await site.start()
             shutdown_event = asyncio.Event()
             shutdown_queue.put((loop, shutdown_event))
-            port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+            port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
             port_queue.put(port)
             ready_event.set()
             try:
@@ -1931,11 +2055,11 @@ async def test_function_invocation_scenarios(
         func_call = Content.from_function_call(call_id="1", name=function_name, arguments='{"arg1": "value1"}')
         completion = Message(role="assistant", contents=["done"])
 
-        chat_client_base.run_responses = [ChatResponse(messages=Message(role="assistant", contents=[func_call]))] + (  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [ChatResponse(messages=Message(role="assistant", contents=[func_call]))] + (  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [] if approval_required else [ChatResponse(messages=completion)]
         )
 
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [
                 ChatResponseUpdate(
                     contents=[Content.from_function_call(call_id="1", name=function_name, arguments='{"arg1":')],
@@ -1961,9 +2085,9 @@ async def test_function_invocation_scenarios(
             Content.from_function_call(call_id="2", name="approval_func", arguments='{"arg1": "value2"}'),
         ]
 
-        chat_client_base.run_responses = [ChatResponse(messages=Message(role="assistant", contents=func_calls))]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [ChatResponse(messages=Message(role="assistant", contents=func_calls))]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [
                 ChatResponseUpdate(contents=[func_calls[0]], role="assistant"),
                 ChatResponseUpdate(contents=[func_calls[1]], role="assistant"),
@@ -2081,7 +2205,7 @@ async def test_informational_only_function_call_is_not_invoked(chat_client_base:
         arguments='{"arg1": "value1"}',
         informational_only=True,
     )
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=[informational_call]))
     ]
 
@@ -2110,7 +2234,7 @@ async def test_hosted_function_call_is_not_invoked(chat_client_base: SupportsCha
         arguments='{"arg1": "value1"}',
         hosted=True,
     )
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=[hosted_call]))
     ]
 
@@ -2139,7 +2263,7 @@ async def test_only_actionable_function_calls_are_invoked(chat_client_base: Supp
         informational_only=True,
     )
     text_content = Content.from_text("Provider transcript text")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=[informational_call, text_content]))
     ]
 
@@ -2164,7 +2288,7 @@ async def test_informational_only_function_call_does_not_request_approval(chat_c
         arguments='{"arg1": "value1"}',
         informational_only=True,
     )
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=[informational_call]))
     ]
 
@@ -2192,7 +2316,7 @@ async def test_streaming_informational_only_function_call_is_not_invoked(chat_cl
         arguments='{"arg1": "value1"}',
         informational_only=True,
     )
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [ChatResponseUpdate(contents=[informational_call], role="assistant")]
     ]
 
@@ -2234,7 +2358,7 @@ async def test_rejected_approval(chat_client_base: SupportsChatGetResponse):
         return f"Rejected {arg1}"
 
     # Setup: two function calls that require approval
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -2341,8 +2465,8 @@ async def test_stateless_sequential_approval_replay_preserves_model_order(
         execution_order.append("second_write")
         return "second"
 
-    chat_client_base.function_invocation_configuration["allow_concurrent_invocation"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["allow_concurrent_invocation"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -2357,7 +2481,7 @@ async def test_stateless_sequential_approval_replay_preserves_model_order(
     options: ChatOptions[None] = {"tool_choice": "auto", "tools": [first_write, second_write]}
     # This scenario resumes a still-pending approval without a session, which now requires
     # the 'disable_approval_response_binding' opt-out; binding is on by default.
-    chat_client_base.function_invocation_configuration["disable_approval_response_binding"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["disable_approval_response_binding"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     first_response = await chat_client_base.get_response(
         [Message(role="user", contents=["write in order"])],
@@ -2401,7 +2525,7 @@ async def test_approval_requests_in_assistant_message(chat_client_base: Supports
         exec_counter += 1
         return f"Result {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -2437,7 +2561,7 @@ async def test_persisted_approval_messages_replay_correctly(chat_client_base: Su
         exec_counter += 1
         return f"Result {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -2519,16 +2643,16 @@ async def test_resolved_approval_response_is_inert_on_later_stateless_turn(
         *[ChatResponse(messages=Message(role="assistant", contents=["later"])) for _ in range(later_turns)],
     ]
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=message.contents) for message in response.messages]
             for response in responses
         ]
     else:
-        chat_client_base.run_responses = responses  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = responses  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     # This scenario resumes a still-pending approval without a session, which now requires
     # the 'disable_approval_response_binding' opt-out; binding is on by default.
-    chat_client_base.function_invocation_configuration["disable_approval_response_binding"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["disable_approval_response_binding"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def run(messages: list[Message]) -> ChatResponse:
         # Exercise the SDK's message/content serialization, not just object identity.
@@ -2589,11 +2713,11 @@ async def test_session_approval_executes_once_across_serialization(
 
     call = Content.from_function_call(call_id="call_session", name="guarded", arguments='{"value":"original"}')
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=[call])],
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message(role="assistant", contents=[call])),
         ]
     agent = Agent(client=chat_client_base, tools=[guarded])
@@ -2647,15 +2771,15 @@ async def test_session_approval_ignores_replayed_result_before_decision(
 
     call = Content.from_function_call(call_id="call_session", name="guarded", arguments='{"value":"original"}')
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=[call])],
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message(role="assistant", contents=[call])),
         ]
     if streaming:
-        original_stream = chat_client_base._get_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        original_stream = chat_client_base._get_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         def capture_stream(*, messages: list[Message], options: dict[str, Any], **kwargs: Any) -> Any:
             captured_model_calls.append([Message.from_dict(message.to_dict()) for message in messages])
@@ -2663,7 +2787,7 @@ async def test_session_approval_ignores_replayed_result_before_decision(
 
         monkeypatch.setattr(chat_client_base, "_get_streaming_response", capture_stream)
     else:
-        original_response = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        original_response = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         async def capture_response(*, messages: list[Message], options: dict[str, Any], **kwargs: Any) -> ChatResponse:
             captured_model_calls.append([Message.from_dict(message.to_dict()) for message in messages])
@@ -2727,7 +2851,7 @@ async def test_no_duplicate_function_calls_after_approval_processing(chat_client
     def func_with_approval(arg1: str) -> str:
         return f"Result {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -2772,7 +2896,7 @@ async def test_rejection_result_uses_function_call_id(chat_client_base: Supports
     def func_with_approval(arg1: str) -> str:
         return f"Result {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -2828,7 +2952,7 @@ async def test_max_iterations_limit(chat_client_base: SupportsChatGetResponse):
         return f"Processed {arg1}"
 
     # Set up multiple function call responses to create a loop
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -2850,7 +2974,7 @@ async def test_max_iterations_limit(chat_client_base: SupportsChatGetResponse):
     ]
 
     # Set max_iterations to 1 in additional_properties
-    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])], options={"tool_choice": "auto", "tools": [ai_func]}
@@ -2877,7 +3001,7 @@ async def test_max_iterations_no_orphaned_function_calls(chat_client_base: Suppo
         return f"Processed {arg1}"
 
     # Model keeps requesting tool calls on every iteration
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -2904,7 +3028,7 @@ async def test_max_iterations_no_orphaned_function_calls(chat_client_base: Suppo
         ),
     ]
 
-    chat_client_base.function_invocation_configuration["max_iterations"] = 2  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 2  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])],
@@ -2939,7 +3063,7 @@ async def test_max_iterations_makes_final_toolchoice_none_call(chat_client_base:
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -2960,7 +3084,7 @@ async def test_max_iterations_makes_final_toolchoice_none_call(chat_client_base:
         ChatResponse(messages=Message(role="assistant", contents=["Final answer after giving up on tools."])),
     ]
 
-    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])],
@@ -2997,7 +3121,7 @@ async def test_max_iterations_blank_final_fallback_synthesizes_message(chat_clie
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -3007,7 +3131,7 @@ async def test_max_iterations_blank_final_fallback_synthesizes_message(chat_clie
             )
         ),
     ]
-    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])],
@@ -3037,7 +3161,7 @@ async def test_max_iterations_reasoning_only_final_fallback_synthesizes_message(
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -3047,7 +3171,7 @@ async def test_max_iterations_reasoning_only_final_fallback_synthesizes_message(
             )
         ),
     ]
-    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])],
@@ -3071,7 +3195,7 @@ async def test_max_iterations_preserves_all_fcc_messages(chat_client_base: Suppo
         return f"Result {exec_counter}"
 
     # Two iterations of function calls, then failsafe
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -3091,7 +3215,7 @@ async def test_max_iterations_preserves_all_fcc_messages(chat_client_base: Suppo
         ChatResponse(messages=Message(role="assistant", contents=["Done"])),
     ]
 
-    chat_client_base.function_invocation_configuration["max_iterations"] = 2  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 2  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])],
@@ -3132,7 +3256,7 @@ async def test_max_iterations_thread_integrity_with_agent(chat_client_base: Supp
     # The failsafe call (with tool_choice="none") after the loop is handled
     # automatically by the mock client, which returns a hardcoded text response
     # when tool_choice="none" (see conftest.py ChatClientBase.get_response).
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -3155,7 +3279,7 @@ async def test_max_iterations_thread_integrity_with_agent(chat_client_base: Supp
         ),
     ]
 
-    chat_client_base.function_invocation_configuration["max_iterations"] = 2  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 2  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     agent = Agent(
         client=chat_client_base,
@@ -3196,7 +3320,7 @@ async def test_max_function_calls_limits_parallel_invocations(chat_client_base: 
         return f"Result for {query}"
 
     # Each iteration returns 3 parallel tool calls
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -3223,7 +3347,7 @@ async def test_max_function_calls_limits_parallel_invocations(chat_client_base: 
     ]
 
     # Allow many iterations but cap total function calls at 5
-    chat_client_base.function_invocation_configuration["max_function_calls"] = 5  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_function_calls"] = 5  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["search"])], options={"tool_choice": "auto", "tools": [search_func]}
@@ -3247,7 +3371,7 @@ async def test_max_function_calls_single_calls_per_iteration(chat_client_base: S
         exec_counter += 1
         return f"Value for {key}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -3276,7 +3400,7 @@ async def test_max_function_calls_single_calls_per_iteration(chat_client_base: S
         ChatResponse(messages=Message(role="assistant", contents=["all done"])),
     ]
 
-    chat_client_base.function_invocation_configuration["max_function_calls"] = 2  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_function_calls"] = 2  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["look up keys"])], options={"tool_choice": "auto", "tools": [lookup_func]}
@@ -3301,7 +3425,7 @@ async def test_max_function_calls_blank_final_fallback_synthesizes_message(
         exec_counter += 1
         return f"Value for {key}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -3311,7 +3435,7 @@ async def test_max_function_calls_blank_final_fallback_synthesizes_message(
             )
         ),
     ]
-    chat_client_base.function_invocation_configuration["max_function_calls"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_function_calls"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["look up key"])], options={"tool_choice": "auto", "tools": [lookup_func]}
@@ -3335,7 +3459,7 @@ async def test_max_function_calls_none_means_unlimited(chat_client_base: Support
         exec_counter += 1
         return f"Done {arg}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -3348,7 +3472,7 @@ async def test_max_function_calls_none_means_unlimited(chat_client_base: Support
     ] + [ChatResponse(messages=Message(role="assistant", contents=["finished"]))]
 
     # Explicitly set to None (default) — should not limit
-    chat_client_base.function_invocation_configuration["max_function_calls"] = None  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_function_calls"] = None  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["do things"])], options={"tool_choice": "auto", "tools": [do_thing_func]}
@@ -3368,12 +3492,12 @@ async def test_function_invocation_config_enabled_false(chat_client_base: Suppor
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["response without function calling"])),
     ]
 
     # Disable function invocation
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])], options={"tool_choice": "auto", "tools": [ai_func]}
@@ -3400,11 +3524,11 @@ async def test_function_invocation_config_enabled_false_preserves_invocation_kwa
         captured_kwargs.update(context.function_invocation_kwargs or {})
         await call_next()
 
-    chat_client_base.chat_middleware = [capture_middleware]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.chat_middleware = [capture_middleware]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["response without function calling"])),
     ]
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])],
@@ -3424,7 +3548,7 @@ async def test_function_invocation_config_max_consecutive_errors(chat_client_bas
         raise ValueError("Function error")
 
     # Set up multiple function call responses that will all error
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -3461,7 +3585,7 @@ async def test_function_invocation_config_max_consecutive_errors(chat_client_bas
     ]
 
     # Set max_consecutive_errors to 2
-    chat_client_base.function_invocation_configuration["max_consecutive_errors_per_request"] = 2  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_consecutive_errors_per_request"] = 2  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])], options={"tool_choice": "auto", "tools": [error_func]}
@@ -3492,7 +3616,7 @@ async def test_function_invocation_stop_clears_conversation_id_non_stream(chat_c
     def error_func(arg1: str) -> str:
         raise ValueError("Function error")
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -3503,7 +3627,7 @@ async def test_function_invocation_stop_clears_conversation_id_non_stream(chat_c
             conversation_id="resp_1",
         )
     ]
-    chat_client_base.function_invocation_configuration["max_consecutive_errors_per_request"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_consecutive_errors_per_request"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     session_stub = type("SessionStub", (), {"service_session_id": "resp_seed"})()
 
     response = await chat_client_base.get_response(
@@ -3525,7 +3649,7 @@ async def test_function_invocation_config_terminate_on_unknown_calls_false(chat_
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -3538,7 +3662,7 @@ async def test_function_invocation_config_terminate_on_unknown_calls_false(chat_
     ]
 
     # Set terminate_on_unknown_calls to False (default)
-    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])], options={"tool_choice": "auto", "tools": [known_func]}
@@ -3562,7 +3686,7 @@ async def test_function_invocation_config_terminate_on_unknown_calls_true(chat_c
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -3574,7 +3698,7 @@ async def test_function_invocation_config_terminate_on_unknown_calls_true(chat_c
     ]
 
     # Set terminate_on_unknown_calls to True
-    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     # Should raise an exception when encountering an unknown function
     with pytest.raises(KeyError, match='Error: Requested function "unknown_function" not found'):
@@ -3583,7 +3707,7 @@ async def test_function_invocation_config_terminate_on_unknown_calls_true(chat_c
         )
 
     assert exec_counter == 0
-    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 @pytest.mark.parametrize("unknown_first", [True, False], ids=["unknown-first", "unknown-last"])
@@ -3617,8 +3741,8 @@ async def test_mixed_batch_fatal_unknown_precedes_every_pause(
         Content.from_function_call(call_id="safe", name="safe_func", arguments={}),
     ]
     contents = [unknown_call, *known_calls] if unknown_first else [*known_calls, unknown_call]
-    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=contents)),
     ]
 
@@ -3664,7 +3788,7 @@ async def test_fatal_unknown_settles_service_conversation(
         conversation_id="resp_2",
     )
     if stream:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [
                 ChatResponseUpdate(
                     contents=function_calls,
@@ -3673,17 +3797,17 @@ async def test_fatal_unknown_settles_service_conversation(
                 )
             ]
         ]
-        chat_client_base.run_responses = [settlement_response]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [settlement_response]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(
                 messages=Message(role="assistant", contents=function_calls),
                 conversation_id="resp_1",
             ),
             settlement_response,
         ]
-    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     session = AgentSession()
 
     with pytest.raises(KeyError, match='Error: Requested function "unknown_function" not found'):
@@ -3731,14 +3855,14 @@ async def test_fatal_unknown_with_local_history_makes_no_settlement_request(
 
     unknown_call = Content.from_function_call(call_id="unknown", name="unknown_function", arguments={})
     if stream:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(contents=[unknown_call], role="assistant")]
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message(role="assistant", contents=[unknown_call]))
         ]
-    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     agent = Agent(
         client=chat_client_base,
         tools=[FunctionTool(name="known_function", func=lambda: "known")],
@@ -3754,7 +3878,7 @@ async def test_fatal_unknown_with_local_history_makes_no_settlement_request(
         else:
             await agent.run("hello", session=session)
 
-    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert session.service_session_id is None
 
 
@@ -3823,7 +3947,7 @@ async def test_mixed_batch_requires_complete_responses_before_execution(
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
     agent = Agent(client=chat_client_base, tools=[approval_func, host_func])
     session = AgentSession()
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -3864,7 +3988,7 @@ async def test_mixed_batch_requires_complete_responses_before_execution(
     assert host_request.call_id is not None
     host_result = Content.from_function_result(call_id=host_request.call_id, result="host result")
     host_result.id = host_request.id
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"])),
     ]
     final_response = await agent.run(
@@ -3889,9 +4013,9 @@ async def test_sequential_mixed_batch_preserves_approval_and_host_model_order(
 
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
     agent = Agent(client=chat_client_base, tools=[approval_func, host_func])
-    chat_client_base.function_invocation_configuration["allow_concurrent_invocation"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["allow_concurrent_invocation"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     continuation_result_orders: list[list[str | None]] = []
-    original_inner_get_response = chat_client_base._inner_get_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original_inner_get_response = chat_client_base._inner_get_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def capture_inner_get_response(**kwargs: Any) -> Any:
         continuation_result_orders.append([
@@ -3904,7 +4028,7 @@ async def test_sequential_mixed_batch_preserves_approval_and_host_model_order(
 
     monkeypatch.setattr(chat_client_base, "_inner_get_response", capture_inner_get_response)
     session = AgentSession()
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -4106,7 +4230,7 @@ async def test_stateless_abandoned_approval_does_not_join_later_host_request(
     host_result = Content.from_function_result(call_id="host", result="host result")
     host_result.id = "host-occurrence"
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"])),
     ]
     messages = [
@@ -4123,7 +4247,7 @@ async def test_stateless_abandoned_approval_does_not_join_later_host_request(
 
     assert response.text == "done"
     assert calls == 0
-    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 @pytest.mark.parametrize("approval_response_first", [True, False], ids=["approval-first", "host-first"])
@@ -4134,7 +4258,7 @@ async def test_stateless_separated_pauses_with_reused_call_id_are_order_independ
     """Responses for standalone pauses with a reused call ID remain occurrence-scoped."""
     # This scenario resumes a still-pending approval without a session, which now requires
     # the 'disable_approval_response_binding' opt-out; binding is on by default.
-    chat_client_base.function_invocation_configuration["disable_approval_response_binding"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["disable_approval_response_binding"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     from agent_framework import FunctionTool
 
     calls = 0
@@ -4167,7 +4291,7 @@ async def test_stateless_separated_pauses_with_reused_call_id_are_order_independ
     host_result.id = "host-occurrence"
     responses = [approval_response, host_result] if approval_response_first else [host_result, approval_response]
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"])),
     ]
     messages = [
@@ -4184,7 +4308,7 @@ async def test_stateless_separated_pauses_with_reused_call_id_are_order_independ
 
     assert response.text == "done"
     assert calls == 1
-    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 @pytest.mark.parametrize("approval_response_first", [True, False], ids=["approval-first", "host-first"])
@@ -4195,7 +4319,7 @@ async def test_exact_older_host_result_does_not_consume_newer_reused_call_approv
     """An exact Host occurrence remains authoritative over a newer call-ID-only approval candidate."""
     # This scenario resumes a still-pending approval without a session, which now requires
     # the 'disable_approval_response_binding' opt-out; binding is on by default.
-    chat_client_base.function_invocation_configuration["disable_approval_response_binding"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["disable_approval_response_binding"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     from agent_framework import FunctionTool
 
     calls = 0
@@ -4228,7 +4352,7 @@ async def test_exact_older_host_result_does_not_consume_newer_reused_call_approv
     host_result.id = "host-occurrence"
     responses = [approval_response, host_result] if approval_response_first else [host_result, approval_response]
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"])),
     ]
     messages = [
@@ -4245,7 +4369,7 @@ async def test_exact_older_host_result_does_not_consume_newer_reused_call_approv
 
     assert response.text == "done"
     assert calls == 1
-    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_later_standalone_request_does_not_hide_incomplete_stateless_mixed_batch(
@@ -4367,7 +4491,7 @@ async def test_later_idless_host_result_does_not_complete_older_stateless_mixed_
         )
 
     assert calls == 0
-    assert chat_client_base.call_count == 0  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 0  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_completed_approval_result_is_not_claimed_by_older_stateless_host_request(
@@ -4403,7 +4527,7 @@ async def test_completed_approval_result_is_not_claimed_by_older_stateless_host_
     )
     completed_approval_result = Content.from_function_result(call_id="shared", result="approved")
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["later response"])),
     ]
     messages = [
@@ -4423,7 +4547,7 @@ async def test_completed_approval_result_is_not_claimed_by_older_stateless_host_
 
     assert response.text == "later response"
     assert calls == 0
-    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 def test_historical_stateless_host_result_does_not_capture_later_reused_call_approval() -> None:
@@ -4628,7 +4752,7 @@ async def test_ambiguous_later_host_result_does_not_complete_older_stateless_mix
         )
 
     assert calls == 0
-    assert chat_client_base.call_count == 0  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 0  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_id_bearing_result_for_idless_host_request_does_not_consume_approval(
@@ -4637,7 +4761,7 @@ async def test_id_bearing_result_for_idless_host_request_does_not_consume_approv
     """A result compatible with an ID-less Host request remains Host-owned."""
     # This scenario resumes a still-pending approval without a session, which now requires
     # the 'disable_approval_response_binding' opt-out; binding is on by default.
-    chat_client_base.function_invocation_configuration["disable_approval_response_binding"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["disable_approval_response_binding"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     from agent_framework import FunctionTool
 
     calls = 0
@@ -4668,7 +4792,7 @@ async def test_id_bearing_result_for_idless_host_request_does_not_consume_approv
     host_result = Content.from_function_result(call_id="shared", result="host result")
     host_result.id = "host-result-occurrence"
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"])),
     ]
     messages = [
@@ -4685,7 +4809,7 @@ async def test_id_bearing_result_for_idless_host_request_does_not_consume_approv
 
     assert response.text == "done"
     assert calls == 1
-    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 def test_stateless_pause_response_ownership_scans_contents_linearly() -> None:
@@ -4760,7 +4884,7 @@ async def test_completed_split_stateless_mixed_batch_is_inert_on_later_turn(
     host_result.id = "host-occurrence"
     approval_result = Content.from_function_result(call_id="approval", result="approved")
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["later response"])),
     ]
     messages = [
@@ -4824,7 +4948,7 @@ async def test_completed_stateless_mixed_batch_with_reused_call_id_is_inert(
     host_result.id = "host-occurrence"
     approval_result = Content.from_function_result(call_id="shared", result="approved")
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["later response"])),
     ]
     messages = [
@@ -4848,7 +4972,7 @@ async def test_completed_stateless_mixed_batch_with_reused_call_id_is_inert(
 
     assert response.text == "later response"
     assert calls == 0
-    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_equal_idless_terminal_result_does_not_reexecute_completed_stateless_mixed_approval(
@@ -4885,7 +5009,7 @@ async def test_equal_idless_terminal_result_does_not_reexecute_completed_statele
     host_result = Content.from_function_result(call_id="shared", result="same result")
     approval_result = Content.from_function_result(call_id="shared", result="same result")
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["later response"])),
     ]
     messages = [
@@ -4909,7 +5033,7 @@ async def test_equal_idless_terminal_result_does_not_reexecute_completed_statele
 
     assert response.text == "later response"
     assert calls == 0
-    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 def test_stateful_mixed_batch_accepts_equivalent_idless_host_result_replay() -> None:
@@ -5900,7 +6024,7 @@ async def test_function_invocation_config_additional_tools(chat_client_base: Sup
         exec_counter_hidden += 1
         return f"Hidden {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -5913,7 +6037,7 @@ async def test_function_invocation_config_additional_tools(chat_client_base: Sup
     ]
 
     # Add hidden_func to additional_tools
-    chat_client_base.function_invocation_configuration["additional_tools"] = [hidden_func]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["additional_tools"] = [hidden_func]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     # Only pass visible_func in the tools parameter
     response = await chat_client_base.get_response(
@@ -5974,11 +6098,11 @@ async def test_function_invocation_result_parser_failure(
         ],
     )
     monkeypatch.setitem(
-        chat_client_base.function_invocation_configuration,  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.function_invocation_configuration,  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         "include_detailed_errors",
         include_detailed_errors,
     )
-    provider = Mock(wraps=chat_client_base._inner_get_response)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    provider = Mock(wraps=chat_client_base._inner_get_response)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     monkeypatch.setattr(chat_client_base, "_inner_get_response", provider)
     messages = [Message(role="user", contents=["hello"])]
     options: ChatOptions = {"tools": [make_result]}
@@ -6058,7 +6182,7 @@ async def test_function_execution_error_warning_recommends_detailed_errors_only_
         ],
     )
     monkeypatch.setitem(
-        chat_client_base.function_invocation_configuration,  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.function_invocation_configuration,  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         "include_detailed_errors",
         include_detailed_errors,
     )
@@ -6092,7 +6216,7 @@ async def test_function_invocation_config_include_detailed_errors_false(chat_cli
     def error_func(arg1: str) -> str:
         raise ValueError(f"Specific error message that should not appear: {_PRIVATE_ERROR_DETAIL}")
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -6105,7 +6229,7 @@ async def test_function_invocation_config_include_detailed_errors_false(chat_cli
     ]
 
     # Set include_detailed_errors to False (default)
-    chat_client_base.function_invocation_configuration["include_detailed_errors"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["include_detailed_errors"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])], options={"tool_choice": "auto", "tools": [error_func]}
@@ -6130,7 +6254,7 @@ async def test_function_invocation_config_include_detailed_errors_true(chat_clie
     def error_func(arg1: str) -> str:
         raise ValueError(f"Specific error message that should appear: {_PRIVATE_ERROR_DETAIL}")
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -6143,7 +6267,7 @@ async def test_function_invocation_config_include_detailed_errors_true(chat_clie
     ]
 
     # Set include_detailed_errors to True
-    chat_client_base.function_invocation_configuration["include_detailed_errors"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["include_detailed_errors"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])], options={"tool_choice": "auto", "tools": [error_func]}
@@ -6230,7 +6354,7 @@ async def test_argument_validation_error_with_detailed_errors(chat_client_base: 
     def typed_func(arg1: int) -> str:  # Expects int, not str
         return f"Got {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -6243,7 +6367,7 @@ async def test_argument_validation_error_with_detailed_errors(chat_client_base: 
     ]
 
     # Set include_detailed_errors to True
-    chat_client_base.function_invocation_configuration["include_detailed_errors"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["include_detailed_errors"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])], options={"tool_choice": "auto", "tools": [typed_func]}
@@ -6266,7 +6390,7 @@ async def test_argument_validation_error_without_detailed_errors(chat_client_bas
     def typed_func(arg1: int) -> str:  # Expects int, not str
         return f"Got {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -6279,7 +6403,7 @@ async def test_argument_validation_error_without_detailed_errors(chat_client_bas
     ]
 
     # Set include_detailed_errors to False (default)
-    chat_client_base.function_invocation_configuration["include_detailed_errors"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["include_detailed_errors"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     response = await chat_client_base.get_response(
         [Message(role="user", contents=["hello"])], options={"tool_choice": "auto", "tools": [typed_func]}
@@ -6319,7 +6443,7 @@ async def test_function_middleware_repairs_raw_arguments_before_validation(
         executed_arguments.append(count)
         return str(count)
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -6376,7 +6500,7 @@ async def test_function_middleware_keeps_normalized_arguments_for_valid_calls(
     def count_items(count: int) -> str:
         return str(count)
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -6938,12 +7062,12 @@ async def test_agent_runs_approved_tool_with_converted_arguments(
         arguments='{"moment": "2026-01-02T03:04:05Z", "tags": ["b", "a"]}',
     )
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=[function_call])],
             [ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])],
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message(role="assistant", contents=[function_call])),
             ChatResponse(messages=Message(role="assistant", contents=["done"])),
         ]
@@ -7009,12 +7133,12 @@ async def test_approved_repair_replacement_round_trips_through_json(
         arguments='{"when": "2026-01-02T03:04:05Z", "tags": ["window"], "seats": 6}',
     )
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=[function_call])],
             [ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])],
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message(role="assistant", contents=[function_call])),
             ChatResponse(messages=Message(role="assistant", contents=["done"])),
         ]
@@ -7088,7 +7212,7 @@ async def test_function_middleware_can_short_circuit_before_argument_validation(
         executions += 1
         return str(count)
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -7138,7 +7262,7 @@ async def test_invalid_arguments_produced_by_middleware_keep_argument_error_cont
         executions += 1
         return str(count)
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -7180,7 +7304,7 @@ async def test_middleware_type_error_remains_function_error(chat_client_base: Su
     def strict_tool(count: int) -> str:
         return str(count)
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -7237,12 +7361,12 @@ async def test_approved_argument_repair_requires_replacement_approval(
         arguments='{"count_text": "3"}',
     )
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=[function_call])],
             [ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])],
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message(role="assistant", contents=[function_call])),
             ChatResponse(messages=Message(role="assistant", contents=["done"])),
         ]
@@ -7324,7 +7448,7 @@ async def test_approved_argument_repair_short_circuit_requires_replacement_appro
         name="approved_short_circuit",
         arguments='{"count_text": "3"}',
     )
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=[function_call])),
         ChatResponse(messages=Message(role="assistant", contents=["done"])),
     ]
@@ -7448,7 +7572,7 @@ async def test_hosted_tool_approval_response(chat_client_base: SupportsChatGetRe
         approved=True,
     )
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"])),
     ]
 
@@ -7489,7 +7613,7 @@ async def test_hosted_mcp_approval_response_passthrough(chat_client_base: Suppor
     mcp_approval_response = mcp_approval_request.to_function_approval_response(approved=True)
 
     # The second call (after approval) should return a final response
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["Here are the docs results."])),
     ]
 
@@ -7958,7 +8082,7 @@ def test_replace_approval_contents_with_results_correlates_reused_call_id_pendin
 def test_replace_approval_contents_with_results_resolves_rejected_request() -> None:
     """A rejected pending call produces one terminal result."""
     from agent_framework._tools import _collect_approval_responses, _replace_approval_contents_with_results
-    from agent_framework._types import APPROVAL_REJECTION_RESULT_KEY
+    from agent_framework._types import _APPROVAL_REJECTION_RESULT_KEY
 
     function_call, request, _ = _build_approved_tool_roundtrip(
         call_id="call_rejected",
@@ -7980,7 +8104,7 @@ def test_replace_approval_contents_with_results_resolves_rejected_request() -> N
     results = [content for message in messages for content in message.contents if content.type == "function_result"]
     assert len(results) == 1
     assert results[0].result == "Error: Tool call invocation was rejected by user."
-    assert results[0].additional_properties[APPROVAL_REJECTION_RESULT_KEY] is True
+    assert results[0].additional_properties[_APPROVAL_REJECTION_RESULT_KEY] is True
     assert resolved_contents == results
 
 
@@ -8112,7 +8236,7 @@ async def test_mixed_local_and_hosted_approval_flow(chat_client_base: SupportsCh
     mcp_approval_request = Content.from_function_approval_request(id="mcpr_hosted", function_call=mcp_fc)
 
     # First response: LLM returns a local function call that needs approval
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=[local_fc])),
         # After local approval + hosted approval, the final response
         ChatResponse(messages=Message(role="assistant", contents=["Done with both tools."])),
@@ -8152,7 +8276,7 @@ async def test_unapproved_tool_execution_raises_exception(chat_client_base: Supp
     def test_func(arg1: str) -> str:
         return f"Result {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -8219,7 +8343,7 @@ async def test_approved_function_call_with_error_without_detailed_errors(chat_cl
         exec_counter += 1
         raise ValueError("Specific error from approved function")
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -8230,7 +8354,7 @@ async def test_approved_function_call_with_error_without_detailed_errors(chat_cl
     ]
 
     # Set include_detailed_errors to False (default)
-    chat_client_base.function_invocation_configuration["include_detailed_errors"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["include_detailed_errors"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     # Get approval request
     session = AgentSession(session_id="approved-function-call-with-error-without-detailed-errors")
@@ -8292,7 +8416,7 @@ async def test_approved_function_call_with_error_with_detailed_errors(chat_clien
         exec_counter += 1
         raise ValueError("Specific error from approved function")
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -8303,7 +8427,7 @@ async def test_approved_function_call_with_error_with_detailed_errors(chat_clien
     ]
 
     # Set include_detailed_errors to True
-    chat_client_base.function_invocation_configuration["include_detailed_errors"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["include_detailed_errors"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     # Get approval request
     session = AgentSession(session_id="approved-function-call-with-error-with-detailed-errors")
@@ -8363,7 +8487,7 @@ async def test_approved_function_call_with_validation_error(chat_client_base: Su
         exec_counter += 1
         return f"Got {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -8376,7 +8500,7 @@ async def test_approved_function_call_with_validation_error(chat_client_base: Su
     ]
 
     # Set include_detailed_errors to True to see validation details
-    chat_client_base.function_invocation_configuration["include_detailed_errors"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["include_detailed_errors"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     # Get approval request
     session = AgentSession(session_id="approved-function-call-with-validation-error")
@@ -8434,7 +8558,7 @@ async def test_approved_function_call_successful_execution(chat_client_base: Sup
         exec_counter += 1
         return f"Success {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -8503,7 +8627,7 @@ async def test_declaration_only_tool(chat_client_base: SupportsChatGetResponse):
     # Verify it's marked as declaration_only
     assert declaration_func.declaration_only is True
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -8567,10 +8691,10 @@ async def test_mixed_declaration_only_batch_defers_siblings_until_all_host_resul
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
     agent = Agent(client=chat_client_base, tools=[host_func, first_func, second_func])
     session = AgentSession()
-    chat_client_base.function_invocation_configuration["allow_concurrent_invocation"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 100.0  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["allow_concurrent_invocation"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 100.0  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     continuation_result_orders: list[list[str | None]] = []
-    original_inner_get_response = chat_client_base._inner_get_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original_inner_get_response = chat_client_base._inner_get_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def capture_inner_get_response(**kwargs: Any) -> Any:
         continuation_result_orders.append([
@@ -8582,7 +8706,7 @@ async def test_mixed_declaration_only_batch_defers_siblings_until_all_host_resul
         return original_inner_get_response(**kwargs)
 
     monkeypatch.setattr(chat_client_base, "_inner_get_response", capture_inner_get_response)
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -8634,7 +8758,7 @@ async def test_mixed_declaration_only_batch_defers_siblings_until_all_host_resul
     second_result = Content.from_function_result(call_id="shared-host", result="second host result")
     second_result.id = "host-occurrence-2"
     if resume_stream:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(contents=[Content.from_text("done")], role="assistant", finish_reason="stop")]
         ]
         stream = agent.run(second_result, session=session, stream=True)
@@ -8642,7 +8766,7 @@ async def test_mixed_declaration_only_batch_defers_siblings_until_all_host_resul
             pass
         final_response = await stream.get_final_response()
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message(role="assistant", contents=["done"]))
         ]
         final_response = await agent.run(second_result, session=session)
@@ -8653,7 +8777,7 @@ async def test_mixed_declaration_only_batch_defers_siblings_until_all_host_resul
     assert _FUNCTION_INVOCATION_BUDGET_STATE_KEY not in session.state
     assert _PENDING_MIXED_PAUSE_BATCH_KEY not in session.state["tool_approval"]
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["replayed"]))
     ]
     replayed_response = await agent.run(second_result, session=session)
@@ -8691,7 +8815,7 @@ async def test_mixed_declaration_only_deferred_call_keeps_ordinary_middleware_se
         middleware=[RepairArgumentsMiddleware()],
     )
     session = AgentSession()
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -8711,7 +8835,7 @@ async def test_mixed_declaration_only_deferred_call_keeps_ordinary_middleware_se
     host_request = next(content for content in first_response.user_input_requests if content.name == "host_func")
     host_result = Content.from_function_result(call_id="host", result="host result")
     host_result.id = host_request.id
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"]))
     ]
 
@@ -8739,7 +8863,7 @@ async def test_mixed_declaration_only_deferred_call_reclassifies_changed_approva
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
     session = AgentSession()
     original_agent = Agent(client=chat_client_base, tools=[host_func, old_local_func])
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -8770,7 +8894,7 @@ async def test_mixed_declaration_only_deferred_call_reclassifies_changed_approva
     assert old_calls == 0
     assert new_calls == 0
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"]))
     ]
     final_response = await upgraded_agent.run(
@@ -8802,8 +8926,8 @@ async def test_mixed_declaration_only_budget_survives_reclassification_to_approv
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
     session = AgentSession()
     original_agent = Agent(client=chat_client_base, tools=[host_func, old_local_func])
-    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 5.0  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 5.0  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -8831,7 +8955,7 @@ async def test_mixed_declaration_only_budget_survives_reclassification_to_approv
 
     upgraded_agent = Agent(client=chat_client_base, tools=[host_func, new_local_func])
     observed_tool_choices: list[str | None] = []
-    original_inner_get_response = chat_client_base._inner_get_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original_inner_get_response = chat_client_base._inner_get_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def capture_inner_get_response(**kwargs: Any) -> Any:
         observed_tool_choices.append(kwargs["options"].get("tool_choice"))
@@ -8889,7 +9013,7 @@ async def test_mixed_declaration_only_deferred_call_does_not_execute_removed_too
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
     session = AgentSession()
     original_agent = Agent(client=chat_client_base, tools=[host_func, local_func])
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -8910,7 +9034,7 @@ async def test_mixed_declaration_only_deferred_call_does_not_execute_removed_too
     agent_without_tool = Agent(client=chat_client_base, tools=[host_func, other_func])
     host_result = Content.from_function_result(call_id="host", result="host result")
     host_result.id = host_request.id
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"]))
     ]
     final_response = await agent_without_tool.run(host_result, session=session)
@@ -8949,8 +9073,8 @@ async def test_mixed_declaration_only_budget_is_process_portable_without_approva
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
     agent = Agent(client=chat_client_base, tools=[host_func, local_func])
     session = AgentSession()
-    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 5.0  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 5.0  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -8992,7 +9116,7 @@ async def test_mixed_declaration_only_budget_is_process_portable_without_approva
         host_result = Content.from_function_result(call_id="host", result="host result")
         host_result.id = host_request.id
         if resume_stream:
-            chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
                 [ChatResponseUpdate(contents=[Content.from_text("done")], role="assistant", finish_reason="stop")]
             ]
             stream = agent.run(host_result, session=session, stream=True)
@@ -9036,8 +9160,8 @@ async def test_sessionless_mixed_declaration_only_batch_executes_siblings_sequen
         return "second result"
 
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
-    chat_client_base.function_invocation_configuration["allow_concurrent_invocation"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["allow_concurrent_invocation"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -9089,7 +9213,7 @@ async def test_sessionless_mixed_declaration_only_batch_executes_siblings_concur
         return await wait_for_sibling("second")
 
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -9130,7 +9254,7 @@ async def test_streaming_sessionless_mixed_declaration_only_batch_returns_pause_
         return "local result"
 
     host_func = FunctionTool(name="host_func", func=None, description="Handled by the caller")
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -9190,7 +9314,7 @@ async def test_streaming_declaration_only_tool_preserves_metadata_without_duplic
         description="Get the weather",
         input_model={"type": "object", "properties": {"location": {"type": "string"}}, "required": ["location"]},
     )
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -9259,7 +9383,7 @@ async def test_multiple_function_calls_parallel_execution(chat_client_base: Supp
         exec_order.append("func2_end")
         return f"Result2 {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -9298,7 +9422,7 @@ async def test_callable_function_converted_to_tool(chat_client_base: SupportsCha
         exec_counter += 1
         return f"Plain {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -9329,7 +9453,7 @@ async def test_conversation_id_handling(chat_client_base: SupportsChatGetRespons
         return f"Result {arg1}"
 
     # Return a response with a conversation_id
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -9362,7 +9486,7 @@ async def test_function_result_appended_to_existing_assistant_message(chat_clien
     def test_func(arg1: str) -> str:
         return f"Result {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -9401,7 +9525,7 @@ async def test_error_recovery_resets_counter(chat_client_base: SupportsChatGetRe
             raise ValueError("First call fails")
         return f"Success {arg1}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -9458,7 +9582,7 @@ async def test_streaming_approval_request_generated(chat_client_base: SupportsCh
         return f"Result {arg1}"
 
     # Setup: function call that requires approval, streamed
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="1", name="test_func", arguments='{"arg1": "value1"}')],
@@ -9496,7 +9620,7 @@ async def test_streaming_max_iterations_limit(chat_client_base: SupportsChatGetR
         return f"Processed {arg1}"
 
     # Set up multiple function call responses to create a loop
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="1", name="test_function", arguments='{"arg1":')],
@@ -9522,7 +9646,7 @@ async def test_streaming_max_iterations_limit(chat_client_base: SupportsChatGetR
     ]
 
     # Set max_iterations to 1 in additional_properties
-    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     updates = []
     async for update in chat_client_base.get_response(  # type: ignore[call-overload]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
@@ -9552,7 +9676,7 @@ async def test_streaming_max_iterations_blank_final_fallback_synthesizes_update(
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="call_1", name="test_function", arguments='{"arg1":')],
@@ -9564,7 +9688,7 @@ async def test_streaming_max_iterations_blank_final_fallback_synthesizes_update(
             ),
         ],
     ]
-    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     updates = []
     async for update in chat_client_base.get_response(  # type: ignore[call-overload]  # pyrefly: ignore[no-matching-overload]
@@ -9593,7 +9717,7 @@ async def test_streaming_max_function_calls_blank_final_fallback_synthesizes_upd
         exec_counter += 1
         return f"Value for {key}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="call_1", name="lookup", arguments='{"key": "a"}')],
@@ -9601,7 +9725,7 @@ async def test_streaming_max_function_calls_blank_final_fallback_synthesizes_upd
             ),
         ],
     ]
-    chat_client_base.function_invocation_configuration["max_function_calls"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_function_calls"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     updates = []
     async for update in chat_client_base.get_response(  # type: ignore[call-overload]  # pyrefly: ignore[no-matching-overload]
@@ -9636,7 +9760,7 @@ async def test_function_invocation_limit_drops_unexecutable_tool_content(
         exec_counter += 1
         return f"Value for {key}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -9689,7 +9813,7 @@ async def test_streaming_function_invocation_limit_drops_unexecutable_tool_conte
         exec_counter += 1
         return f"Value for {key}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="call_1", name="lookup", arguments='{"key": "a"}')],
@@ -9743,7 +9867,7 @@ async def test_streaming_function_invocation_limit_preserves_metadata_after_tool
     def lookup_func(key: str) -> str:
         return f"Value for {key}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="call_1", name="lookup", arguments='{"key": "a"}')],
@@ -9787,7 +9911,7 @@ async def test_function_invocation_limit_preserves_provider_executed_tool_pair(
         exec_counter += 1
         return f"Value for {key}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -9824,7 +9948,7 @@ async def test_streaming_function_invocation_limit_preserves_provider_executed_t
         exec_counter += 1
         return f"Value for {key}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="call_1", name="lookup", arguments='{"key": "a"}')],
@@ -9865,7 +9989,7 @@ async def test_function_invocation_limit_appends_fallback_after_provider_execute
     def lookup_func(key: str) -> str:
         return f"Value for {key}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -9896,7 +10020,7 @@ async def test_streaming_function_invocation_limit_appends_fallback_after_provid
     def lookup_func(key: str) -> str:
         return f"Value for {key}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="call_1", name="lookup", arguments='{"key": "a"}')],
@@ -9940,7 +10064,7 @@ async def test_function_invocation_limit_preserves_hosted_approval_request(
         exec_counter += 1
         return f"Value for {key}"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -9990,7 +10114,7 @@ async def test_streaming_function_invocation_limit_preserves_hosted_approval_req
         exec_counter += 1
         return f"Value for {key}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="call_1", name="lookup", arguments='{"key": "a"}')],
@@ -10033,12 +10157,12 @@ async def test_streaming_function_invocation_config_enabled_false(chat_client_ba
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [ChatResponseUpdate(contents=[Content.from_text(text="response without function calling")], role="assistant")],
     ]
 
     # Disable function invocation
-    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["enabled"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     updates = []
     async for update in chat_client_base.get_response(  # type: ignore[call-overload]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
@@ -10062,7 +10186,7 @@ async def test_streaming_function_invocation_config_max_consecutive_errors(chat_
         raise ValueError("Function error")
 
     # Set up multiple function call responses that will all error
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -10091,7 +10215,7 @@ async def test_streaming_function_invocation_config_max_consecutive_errors(chat_
     ]
 
     # Set max_consecutive_errors to 2
-    chat_client_base.function_invocation_configuration["max_consecutive_errors_per_request"] = 2  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_consecutive_errors_per_request"] = 2  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     updates = []
     async for update in chat_client_base.get_response(  # type: ignore[call-overload]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
@@ -10123,7 +10247,7 @@ async def test_streaming_function_invocation_stop_clears_conversation_id(chat_cl
     def error_func(arg1: str) -> str:
         raise ValueError("Function error")
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -10134,7 +10258,7 @@ async def test_streaming_function_invocation_stop_clears_conversation_id(chat_cl
             )
         ]
     ]
-    chat_client_base.function_invocation_configuration["max_consecutive_errors_per_request"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_consecutive_errors_per_request"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     session_stub = type("SessionStub", (), {"service_session_id": "resp_seed"})()
 
     stream = chat_client_base.get_response(  # type: ignore[call-overload]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
@@ -10165,7 +10289,7 @@ async def test_streaming_function_invocation_config_terminate_on_unknown_calls_f
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -10178,7 +10302,7 @@ async def test_streaming_function_invocation_config_terminate_on_unknown_calls_f
     ]
 
     # Set terminate_on_unknown_calls to False (default)
-    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     updates = []
     async for update in chat_client_base.get_response(  # type: ignore[call-overload]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
@@ -10210,7 +10334,7 @@ async def test_streaming_function_invocation_config_terminate_on_unknown_calls_t
         exec_counter += 1
         return f"Processed {arg1}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -10222,7 +10346,7 @@ async def test_streaming_function_invocation_config_terminate_on_unknown_calls_t
     ]
 
     # Set terminate_on_unknown_calls to True
-    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["terminate_on_unknown_calls"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     # Should raise an exception when encountering an unknown function
     with pytest.raises(KeyError, match='Error: Requested function "unknown_function" not found'):
@@ -10234,7 +10358,7 @@ async def test_streaming_function_invocation_config_terminate_on_unknown_calls_t
             pass
 
     assert exec_counter == 0
-    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_streaming_function_invocation_config_include_detailed_errors_true(
@@ -10246,7 +10370,7 @@ async def test_streaming_function_invocation_config_include_detailed_errors_true
     def error_func(arg1: str) -> str:
         raise ValueError(f"Specific error message that should appear: {_PRIVATE_ERROR_DETAIL}")
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -10259,7 +10383,7 @@ async def test_streaming_function_invocation_config_include_detailed_errors_true
     ]
 
     # Set include_detailed_errors to True
-    chat_client_base.function_invocation_configuration["include_detailed_errors"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["include_detailed_errors"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     updates = []
     async for update in chat_client_base.get_response(  # type: ignore[call-overload]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
@@ -10289,7 +10413,7 @@ async def test_streaming_function_invocation_config_include_detailed_errors_fals
     def error_func(arg1: str) -> str:
         raise ValueError(f"Specific error message that should not appear: {_PRIVATE_ERROR_DETAIL}")
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -10302,7 +10426,7 @@ async def test_streaming_function_invocation_config_include_detailed_errors_fals
     ]
 
     # Set include_detailed_errors to False (default)
-    chat_client_base.function_invocation_configuration["include_detailed_errors"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["include_detailed_errors"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     updates = []
     async for update in chat_client_base.get_response(  # type: ignore[call-overload]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
@@ -10331,7 +10455,7 @@ async def test_streaming_argument_validation_error_with_detailed_errors(chat_cli
     def typed_func(arg1: int) -> str:  # Expects int, not str
         return f"Got {arg1}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -10344,7 +10468,7 @@ async def test_streaming_argument_validation_error_with_detailed_errors(chat_cli
     ]
 
     # Set include_detailed_errors to True
-    chat_client_base.function_invocation_configuration["include_detailed_errors"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["include_detailed_errors"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     updates = []
     async for update in chat_client_base.get_response(  # type: ignore[call-overload]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
@@ -10371,7 +10495,7 @@ async def test_streaming_argument_validation_error_without_detailed_errors(chat_
     def typed_func(arg1: int) -> str:  # Expects int, not str
         return f"Got {arg1}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -10384,7 +10508,7 @@ async def test_streaming_argument_validation_error_without_detailed_errors(chat_
     ]
 
     # Set include_detailed_errors to False (default)
-    chat_client_base.function_invocation_configuration["include_detailed_errors"] = False  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["include_detailed_errors"] = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     updates = []
     async for update in chat_client_base.get_response(  # type: ignore[call-overload]  # pyrefly: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
@@ -10423,7 +10547,7 @@ async def test_streaming_multiple_function_calls_parallel_execution(chat_client_
         exec_order.append("func2_end")
         return f"Result2 {arg1}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="1", name="func1", arguments='{"arg1": "value1"}')],
@@ -10463,7 +10587,7 @@ async def test_streaming_function_loop_sums_usage_across_provider_turns(
     def get_value() -> str:
         return "value"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="call_1", name="get_value", arguments="{}")],
@@ -10503,6 +10627,95 @@ async def test_streaming_function_loop_sums_usage_across_provider_turns(
     assert response.usage_details == {"input_token_count": 8, "output_token_count": 6}
 
 
+async def test_function_loop_sums_usage_across_provider_turns(chat_client_base: SupportsChatGetResponse) -> None:
+    @tool(name="get_value", approval_mode="never_require")
+    def get_value() -> str:
+        return "value"
+
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        ChatResponse(
+            messages=Message(
+                role="assistant",
+                contents=[Content.from_function_call(call_id="call_1", name="get_value", arguments="{}")],
+            ),
+            usage_details={"input_token_count": 3, "output_token_count": 2},
+        ),
+        ChatResponse(
+            messages=Message(role="assistant", contents=["done"]),
+            usage_details={"input_token_count": 5, "output_token_count": 4},
+        ),
+    ]
+
+    response = await chat_client_base.get_response(
+        [Message(role="user", contents=["hello"])],
+        options={"tool_choice": "auto", "tools": [get_value]},
+    )
+
+    assert response.usage_details == {"input_token_count": 8, "output_token_count": 6}
+
+
+async def test_streaming_function_loop_emits_a_usage_correction_for_usage_only_the_final_response_reports(
+    chat_client_base: SupportsChatGetResponse,
+) -> None:
+    """A provider turn can report its usage only in its final response. The outer stream must still end on the total."""
+
+    @tool(name="get_value", approval_mode="never_require")
+    def get_value() -> str:
+        return "value"
+
+    turns: Iterator[tuple[list[ChatResponseUpdate], UsageDetails | None]] = iter([
+        (
+            [
+                ChatResponseUpdate(
+                    contents=[Content.from_function_call(call_id="call_1", name="get_value", arguments="{}")],
+                    role="assistant",
+                ),
+                ChatResponseUpdate(
+                    contents=[
+                        Content.from_usage({"input_token_count": 3, "output_token_count": 2}, merge_mode="replace")
+                    ],
+                    role="assistant",
+                ),
+            ],
+            None,
+        ),
+        (
+            [ChatResponseUpdate(contents=[Content.from_text("done")], role="assistant")],
+            UsageDetails(input_token_count=5, output_token_count=4),
+        ),
+    ])
+
+    def scripted_stream(**kwargs: Any) -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+        del kwargs
+        turn_updates, final_usage = next(turns)
+
+        async def updates() -> AsyncIterable[ChatResponseUpdate]:
+            for update in turn_updates:
+                yield update
+
+        def finalize(collected: Sequence[ChatResponseUpdate]) -> ChatResponse:
+            response = ChatResponse.from_updates(collected)
+            if final_usage is not None:
+                response.usage_details = final_usage
+            return response
+
+        return ResponseStream(updates(), finalizer=finalize)
+
+    chat_client_base._get_streaming_response = scripted_stream  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
+    stream = chat_client_base.get_response(
+        [Message(role="user", contents=["hello"])],
+        options={"tool_choice": "auto", "tools": [get_value]},
+        stream=True,
+    )
+    streamed_usage = [
+        content.usage_details async for update in stream for content in update.contents if content.type == "usage"
+    ]
+    response = await stream.get_final_response()
+
+    assert streamed_usage[-1] == {"input_token_count": 8, "output_token_count": 6}
+    assert response.usage_details == {"input_token_count": 8, "output_token_count": 6}
+
+
 async def test_streaming_approval_requests_in_assistant_message(chat_client_base: SupportsChatGetResponse):
     """Approval requests should be added to assistant updates in streaming mode."""
     exec_counter = 0
@@ -10513,7 +10726,7 @@ async def test_streaming_approval_requests_in_assistant_message(chat_client_base
         exec_counter += 1
         return f"Result {arg1}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -10553,7 +10766,7 @@ async def test_streaming_error_recovery_resets_counter(chat_client_base: Support
             raise ValueError("First call fails")
         return f"Success {arg1}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -10603,7 +10816,7 @@ async def test_streaming_error_recovery_resets_counter(chat_client_base: Support
 class TerminateLoopMiddleware(FunctionMiddleware):
     """Middleware that raises MiddlewareTermination to exit the function calling loop."""
 
-    async def process(self, context: FunctionInvocationContext, next_handler: Callable[[], Awaitable[None]]) -> None:  # pyrefly: ignore[bad-override-param-name]  # ty: ignore[invalid-method-override]
+    async def process(self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]) -> None:
         # Set result to a simple value - the framework will wrap it in FunctionResultContent
         context.result = "terminated by middleware"
         raise MiddlewareTermination
@@ -10628,7 +10841,7 @@ async def test_streaming_approval_resume_yields_terminal_result_before_model_tex
         name="guarded_stream_tool",
         arguments="{}",
     )
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [ChatResponseUpdate(role="assistant", contents=[function_call])],
         [ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])],
     ]
@@ -10692,7 +10905,7 @@ async def test_approval_resume_honors_middleware_termination(
     )
     budget_state: dict[str, int] = {}
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=[function_call])],
             [ChatResponseUpdate(role="assistant", contents=[Content.from_text("unexpected model call")])],
         ]
@@ -10722,9 +10935,9 @@ async def test_approval_resume_honors_middleware_termination(
         resumed_updates = [update async for update in resumed_stream]
         resumed_response = await resumed_stream.get_final_response()
         assert [[content.type for content in update.contents] for update in resumed_updates] == [["function_result"]]
-        assert len(chat_client_base.streaming_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert len(chat_client_base.streaming_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message(role="assistant", contents=[function_call])),
             ChatResponse(messages=Message(role="assistant", contents=["unexpected model call"])),
         ]
@@ -10748,7 +10961,7 @@ async def test_approval_resume_honors_middleware_termination(
                 _FUNCTION_INVOCATION_BUDGET_STATE_KEY: budget_state,
             },
         )
-        assert len(chat_client_base.run_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert len(chat_client_base.run_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     assert [[content.type for content in message.contents] for message in resumed_response.messages] == [
         ["function_result"]
@@ -10780,7 +10993,7 @@ async def test_approval_resume_user_input_counts_toward_function_call_budget(
             ]
         )
 
-    chat_client_base.function_invocation_configuration["max_function_calls"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_function_calls"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     function_call = Content.from_function_call(
         call_id="call_user_input_budget",
         name="guarded_input_tool",
@@ -10788,7 +11001,7 @@ async def test_approval_resume_user_input_counts_toward_function_call_budget(
     )
     budget_state: dict[str, int] = {}
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=[function_call])],
             [ChatResponseUpdate(role="assistant", contents=[Content.from_text("unexpected model call")])],
         ]
@@ -10814,11 +11027,12 @@ async def test_approval_resume_user_input_counts_toward_function_call_budget(
         resumed_updates = [update async for update in resumed_stream]
         resumed_response = await resumed_stream.get_final_response()
         assert [[content.type for content in update.contents] for update in resumed_updates] == [
-            ["oauth_consent_request", "oauth_consent_request"]
+            ["function_result"],
+            ["oauth_consent_request", "oauth_consent_request"],
         ]
-        assert len(chat_client_base.streaming_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert len(chat_client_base.streaming_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message(role="assistant", contents=[function_call])),
             ChatResponse(messages=Message(role="assistant", contents=["unexpected model call"])),
         ]
@@ -10838,7 +11052,7 @@ async def test_approval_resume_user_input_counts_toward_function_call_budget(
             options={"tools": [guarded_input_tool]},
             client_kwargs={"session": session, _FUNCTION_INVOCATION_BUDGET_STATE_KEY: budget_state},
         )
-        assert len(chat_client_base.run_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert len(chat_client_base.run_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     assert calls == 1
     assert budget_state["total_function_calls"] == 1
@@ -10882,7 +11096,7 @@ async def test_approval_resume_separates_terminal_results_from_follow_up_request
         Content.from_function_call(call_id="call_paused", name="paused_tool", arguments="{}"),
     ]
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=function_calls)],
             [ChatResponseUpdate(role="assistant", contents=[Content.from_text("unexpected model call")])],
         ]
@@ -10895,7 +11109,7 @@ async def test_approval_resume_separates_terminal_results_from_follow_up_request
         _ = [update async for update in first_stream]
         first_response = await first_stream.get_final_response()
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message(role="assistant", contents=function_calls)),
             ChatResponse(messages=Message(role="assistant", contents=["unexpected model call"])),
         ]
@@ -10921,22 +11135,22 @@ async def test_approval_resume_separates_terminal_results_from_follow_up_request
         resumed_updates = [update async for update in resumed_stream]
         resumed_response = await resumed_stream.get_final_response()
         assert [(update.role, [content.type for content in update.contents]) for update in resumed_updates] == [
-            ("tool", ["function_result"]),
+            ("tool", ["function_result", "function_result"]),
             ("assistant", ["oauth_consent_request"]),
         ]
-        assert len(chat_client_base.streaming_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert len(chat_client_base.streaming_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     else:
         resumed_response = await chat_client_base.get_response(
             [Message(role="user", contents=approval_responses)],
             options={"tools": [completed_tool, paused_tool]},
             client_kwargs={"session": session},
         )
-        assert len(chat_client_base.run_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert len(chat_client_base.run_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     assert [
         (message.role, [content.type for content in message.contents]) for message in resumed_response.messages
     ] == [
-        ("tool", ["function_result"]),
+        ("tool", ["function_result", "function_result"]),
         ("assistant", ["oauth_consent_request"]),
     ]
     assert resumed_response.messages[0].contents[0].call_id == "call_completed"
@@ -10960,14 +11174,14 @@ async def test_approval_resume_error_limit_forces_final_no_tool_response(
         calls += 1
         raise ValueError("approval failure")
 
-    chat_client_base.function_invocation_configuration["max_consecutive_errors_per_request"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_consecutive_errors_per_request"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     function_call = Content.from_function_call(
         call_id="call_error",
         name="guarded_error_tool",
         arguments="{}",
     )
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=[function_call])],
             [ChatResponseUpdate(role="assistant", contents=[Content.from_text("unused")])],
         ]
@@ -10997,7 +11211,7 @@ async def test_approval_resume_error_limit_forces_final_no_tool_response(
             ["text"],
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=Message(role="assistant", contents=[function_call])),
             ChatResponse(messages=Message(role="assistant", contents=["unused"])),
         ]
@@ -11019,7 +11233,7 @@ async def test_approval_resume_error_limit_forces_final_no_tool_response(
         )
 
     assert calls == 1
-    assert chat_client_base.call_count == 2  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert chat_client_base.call_count == 2  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert [[content.type for content in message.contents] for message in resumed_response.messages] == [
         ["function_result"],
         ["text"],
@@ -11040,7 +11254,7 @@ async def test_terminate_loop_single_function_call(chat_client_base: SupportsCha
 
     # Queue up two responses: function call, then final text
     # If terminate_loop works, only the first response should be consumed
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -11072,18 +11286,18 @@ async def test_terminate_loop_single_function_call(chat_client_base: SupportsCha
     assert response.messages[1].contents[0].additional_properties == {}
 
     # Verify the second response is still in the queue (wasn't consumed)
-    assert len(chat_client_base.run_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert len(chat_client_base.run_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 class SelectiveTerminateMiddleware(FunctionMiddleware):
     """Only terminates for terminating_function."""
 
-    async def process(self, context: FunctionInvocationContext, next_handler: Callable[[], Awaitable[None]]) -> None:  # pyrefly: ignore[bad-override-param-name]  # ty: ignore[invalid-method-override]
+    async def process(self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]) -> None:
         if context.function.name == "terminating_function":
             # Set result to a simple value - the framework will wrap it in FunctionResultContent
             context.result = "terminated by middleware"
             raise MiddlewareTermination
-        await next_handler()
+        await call_next()
 
 
 async def test_terminate_loop_multiple_function_calls_one_terminates(chat_client_base: SupportsChatGetResponse):
@@ -11104,7 +11318,7 @@ async def test_terminate_loop_multiple_function_calls_one_terminates(chat_client
         return f"Terminating {arg1}"
 
     # Queue up two responses: parallel function calls, then final text
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -11145,7 +11359,7 @@ async def test_terminate_loop_multiple_function_calls_one_terminates(chat_client
     assert all(result.additional_properties == {} for result in response.messages[1].contents)
 
     # Verify the second response is still in the queue (wasn't consumed)
-    assert len(chat_client_base.run_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert len(chat_client_base.run_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_terminate_loop_streaming_single_function_call(chat_client_base: SupportsChatGetResponse):
@@ -11159,7 +11373,7 @@ async def test_terminate_loop_streaming_single_function_call(chat_client_base: S
         return f"Processed {arg1}"
 
     # Queue up two streaming responses
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[
@@ -11199,7 +11413,89 @@ async def test_terminate_loop_streaming_single_function_call(chat_client_base: S
     assert function_results[0].additional_properties == {}
 
     # Verify the second streaming response is still in the queue (wasn't consumed)
-    assert len(chat_client_base.streaming_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert len(chat_client_base.streaming_responses) == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+async def test_middleware_termination_settles_real_results_on_service_conversation(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+) -> None:
+    """Middleware termination submits completed results before returning on service-owned history."""
+    requests: list[dict[str, Any]] = []
+    tool_calls: list[str] = []
+    middleware_calls: list[str] = []
+
+    @chat_middleware
+    async def record_requests(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        requests.append({"options": dict(context.options or {}), "messages": copy.deepcopy(context.messages)})
+        await call_next()
+
+    @tool(approval_mode="never_require")
+    async def completed_tool() -> str:
+        tool_calls.append("completed")
+        return "real-tool-result"
+
+    class TerminateAfterTool(FunctionMiddleware):
+        async def process(self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]) -> None:
+            middleware_calls.append("before")
+            await call_next()
+            middleware_calls.append("after")
+            raise MiddlewareTermination
+
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [
+                ChatResponseUpdate(
+                    role="assistant",
+                    contents=[Content.from_function_call("call", "completed_tool", arguments={})],
+                    conversation_id="service-thread",
+                )
+            ]
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(
+                messages=[
+                    Message(
+                        "assistant",
+                        contents=[Content.from_function_call("call", "completed_tool", arguments={})],
+                    )
+                ],
+                conversation_id="service-thread",
+            )
+        ]
+    settlement = ChatResponse(messages=[Message("assistant", contents=["settled"])], conversation_id="settled-thread")
+    chat_client_base.run_responses.append(settlement)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    options: ChatOptions = {"store": True, "tools": [completed_tool]}
+    session = AgentSession()
+    client_kwargs = {"session": session, "middleware": [TerminateAfterTool()]}
+    if streaming:
+        response = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tool."])],
+            stream=True,
+            options=options,
+            client_kwargs=client_kwargs,
+        ).get_final_response()
+    else:
+        response = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tool."])], options=options, client_kwargs=client_kwargs
+        )
+
+    assert len(requests) == 2
+    assert tool_calls == ["completed"]
+    assert middleware_calls == ["before", "after"]
+    assert requests[1]["options"]["tool_choice"] == "none"
+    submitted_results = [
+        content
+        for message in requests[1]["messages"]
+        for content in message.contents
+        if content.type == "function_result"
+    ]
+    assert [(content.call_id, content.result) for content in submitted_results] == [("call", "real-tool-result")]
+    assert response.messages[-1].contents[0].result == "real-tool-result"
+    assert session.service_session_id == "settled-thread"
 
 
 async def test_conversation_id_updated_in_options_between_tool_iterations():
@@ -11240,7 +11536,7 @@ async def test_conversation_id_updated_in_options_between_tool_iterations():
             self.streaming_responses: list[list[ChatResponseUpdate]] = []
             self.call_count: int = 0
 
-        def _inner_get_response(  # pyrefly: ignore[bad-override]  # ty: ignore[invalid-method-override]
+        def _inner_get_response(  # pyrefly: ignore[bad-override]  # ty: ignore[incompatible-method-override]
             self,
             *,
             messages: MutableSequence[Message],  # type: ignore[override]
@@ -11375,7 +11671,7 @@ async def test_streaming_function_calling_response_includes_reasoning_and_tool_r
     def search_func(query: str) -> str:
         return f"Found results for {query}"
 
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             # First response: reasoning + function_call
             ChatResponseUpdate(
@@ -11494,6 +11790,1053 @@ class TestUpdateConversationId:
 
 
 # endregion
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize("concurrent", [False, True], ids=["sequential", "concurrent"])
+@pytest.mark.parametrize("approval_resume", [False, True], ids=["ordinary", "approved-replay"])
+@pytest.mark.parametrize("later_outcome", ["result", "consent", "error"])
+async def test_oauth_consent_preserves_all_batch_results(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+    concurrent: bool,
+    approval_resume: bool,
+    later_outcome: str,
+) -> None:
+    from agent_framework import function_middleware
+    from agent_framework._tools import _FUNCTION_INVOCATION_BUDGET_STATE_KEY
+    from agent_framework.exceptions import UserInputRequiredException
+
+    executions: list[str] = []
+    middleware_calls: list[str] = []
+
+    @function_middleware
+    async def record_functions(context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        middleware_calls.append(context.function.name)
+        await call_next()
+
+    @tool(approval_mode="always_require" if approval_resume else "never_require")
+    async def completed_tool() -> str:
+        executions.append("completed")
+        return "completed-result"
+
+    @tool(approval_mode="always_require" if approval_resume else "never_require")
+    async def consent_tool() -> str:
+        executions.append("consent")
+        raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
+
+    @tool(approval_mode="always_require" if approval_resume else "never_require")
+    async def later_tool() -> str:
+        executions.append("later")
+        if later_outcome == "consent":
+            raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/later")])
+        if later_outcome == "error":
+            raise RuntimeError("later tool failed")
+        return "later-result"
+
+    function_calls = [
+        Content.from_function_call(name, name, arguments={}, id=f"occurrence-{name}")
+        for name in ("completed_tool", "consent_tool", "later_tool")
+    ]
+    chat_client_base.function_invocation_configuration["allow_concurrent_invocation"] = concurrent  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    budget_state: dict[str, int] = {}
+    session = AgentSession()
+    options: ChatOptions = {"tools": [completed_tool, consent_tool, later_tool]}
+    client_kwargs: dict[str, Any] = {
+        "session": session,
+        "middleware": [record_functions],
+        _FUNCTION_INVOCATION_BUDGET_STATE_KEY: budget_state,
+    }
+    updates: list[ChatResponseUpdate] = []
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=function_calls)]
+        ]
+        stream = chat_client_base.get_response(
+            [Message("user", contents=["run all"])],
+            stream=True,
+            options=options,
+            client_kwargs=client_kwargs,
+        )
+        updates = [update async for update in stream]
+        response = await stream.get_final_response()
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=function_calls)])
+        ]
+        response = await chat_client_base.get_response(
+            [Message("user", contents=["run all"])],
+            options=options,
+            client_kwargs=client_kwargs,
+        )
+
+    if approval_resume:
+        decisions = [
+            content.to_function_approval_response(approved=True)
+            for message in response.messages
+            for content in message.contents
+            if content.type == "function_approval_request"
+        ]
+        assert len(decisions) == 3
+        assert not executions
+        if streaming:
+            stream = chat_client_base.get_response(
+                [Message("user", contents=decisions)],
+                stream=True,
+                options=options,
+                client_kwargs=client_kwargs,
+            )
+            updates = [update async for update in stream]
+            response = await stream.get_final_response()
+        else:
+            response = await chat_client_base.get_response(
+                [Message("user", contents=decisions)],
+                options=options,
+                client_kwargs=client_kwargs,
+            )
+    if streaming:
+        streamed_results = [
+            content for update in updates for content in update.contents if content.type == "function_result"
+        ]
+        assert [content.call_id for content in streamed_results] == [call.call_id for call in function_calls]
+    results = [
+        content for message in response.messages for content in message.contents if content.type == "function_result"
+    ]
+    assert executions == ["completed", "consent", "later"]
+    assert middleware_calls == ["completed_tool", "consent_tool", "later_tool"]
+    assert [(result.call_id, result.id) for result in results] == [(call.call_id, call.id) for call in function_calls]
+    assert results[0].result == "completed-result"
+    assert "OAuth consent is required" in results[1].result
+    if later_outcome == "consent":
+        assert "OAuth consent is required" in results[2].result
+    elif later_outcome == "error":
+        assert results[2].exception is not None
+    else:
+        assert results[2].result == "later-result"
+    assert all("https://" not in result.result for result in results)
+    assert budget_state["total_function_calls"] == 3
+    assert [
+        content.consent_link
+        for message in response.messages
+        for content in message.contents
+        if content.type == "oauth_consent_request"
+    ] == (
+        ["https://consent.example.com/authorize", "https://consent.example.com/later"]
+        if later_outcome == "consent"
+        else ["https://consent.example.com/authorize"]
+    )
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+async def test_oauth_mixed_pause_retains_partial_input_and_budget(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+) -> None:
+    from agent_framework.exceptions import UserInputRequiredException
+
+    executions: list[str] = []
+    requests: list[dict[str, Any]] = []
+
+    @chat_middleware
+    async def record_requests(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        requests.append({"options": dict(context.options or {}), "messages": copy.deepcopy(context.messages)})
+        await call_next()
+
+    @tool
+    async def completed_tool() -> str:
+        executions.append("completed")
+        return "preserved-result"
+
+    @tool
+    async def consent_tool() -> str:
+        executions.append("consent")
+        raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
+
+    @tool
+    async def input_tool() -> str:
+        executions.append("input")
+        raise UserInputRequiredException([Content("text", text="Supply input.", user_input_request=True)])
+
+    calls = [
+        Content.from_function_call(call_id, name, arguments={}, id=f"occurrence-{call_id}")
+        for call_id, name in (
+            ("completed", "completed_tool"),
+            ("consent", "consent_tool"),
+            ("input-1", "input_tool"),
+            ("input-2", "input_tool"),
+        )
+    ]
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.function_invocation_configuration["max_function_calls"] = 4  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=calls, conversation_id="service-calls")],
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=calls)], conversation_id="service-calls"),
+        ]
+    options: ChatOptions = {"tools": [completed_tool, consent_tool, input_tool]}
+    session = AgentSession()
+    if streaming:
+        first = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])],
+            stream=True,
+            options=options,
+            client_kwargs={"session": session},
+        ).get_final_response()
+    else:
+        first = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])], options=options, client_kwargs={"session": session}
+        )
+    assert any(content.type == "oauth_consent_request" for message in first.messages for content in message.contents)
+    assert len(requests) == 1
+    options["conversation_id"] = "service-calls"
+    partial_input = Message(
+        "user",
+        contents=[
+            Content.from_text("Keep the first instruction."),
+            Content.from_function_result("input-1", result="first-input"),
+        ],
+    )
+    original_input = partial_input.to_dict()
+    if streaming:
+        await chat_client_base.get_response(
+            [partial_input], stream=True, options=options, client_kwargs={"session": session}
+        ).get_final_response()
+    else:
+        await chat_client_base.get_response([partial_input], options=options, client_kwargs={"session": session})
+    assert len(requests) == 1
+    assert partial_input.to_dict() == original_input
+    session = AgentSession.from_dict(session.to_dict())
+    final_input = Message(
+        "user",
+        contents=[
+            Content.from_text("Keep the last instruction."),
+            Content.from_function_result("input-2", result="last-input"),
+        ],
+    )
+    if streaming:
+        final = await chat_client_base.get_response(
+            [final_input], stream=True, options=options, client_kwargs={"session": session}
+        ).get_final_response()
+    else:
+        final = await chat_client_base.get_response([final_input], options=options, client_kwargs={"session": session})
+    assert not any(content.user_input_request for message in final.messages for content in message.contents)
+    assert len(requests) == 2
+    assert requests[1]["options"]["tool_choice"] == "none"
+    model_messages = requests[1]["messages"]
+    results = [
+        content for message in model_messages for content in message.contents if content.type == "function_result"
+    ]
+    assert [content.call_id for content in results] == [call.call_id for call in calls]
+    assert results[0].result == "preserved-result"
+    assert [content.result for content in results[2:]] == ["first-input", "last-input"]
+    assert all(
+        message.role == "tool"
+        for message in model_messages
+        if any(c.type == "function_result" for c in message.contents)
+    )
+    assert "Keep the first instruction." in " ".join(message.text for message in model_messages)
+    assert "Keep the last instruction." in " ".join(message.text for message in model_messages)
+    assert not any(
+        content.type == "oauth_consent_request" for message in model_messages for content in message.contents
+    )
+    assert executions == ["completed", "consent", "input", "input"]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize(
+    ("pending_kind", "with_session"),
+    [("host", False), ("computer", False), ("computer", True)],
+    ids=["host-no-session", "computer-no-session", "computer-session"],
+)
+async def test_oauth_consent_is_not_settled_beside_pending_host_or_computer_call(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+    pending_kind: str,
+    with_session: bool,
+) -> None:
+    """A Host-owned or computer call in the same model turn keeps the batch out of consent reconciliation."""
+    from agent_framework._tools import _PENDING_MIXED_PAUSE_BATCH_KEY
+    from agent_framework.exceptions import UserInputRequiredException
+
+    executions: list[str] = []
+    requests: list[dict[str, Any]] = []
+
+    @chat_middleware
+    async def record_requests(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        requests.append({"options": dict(context.options or {}), "messages": copy.deepcopy(context.messages)})
+        await call_next()
+
+    @tool
+    async def completed_tool() -> str:
+        executions.append("completed")
+        return "preserved-result"
+
+    @tool
+    async def consent_tool() -> str:
+        executions.append("consent")
+        raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
+
+    host_tool = FunctionTool(name="host_tool", func=None, description="Handled by the caller")
+    pending_call = (
+        Content.from_function_call("pending", "host_tool", arguments={}, id="occurrence-pending")
+        if pending_kind == "host"
+        else Content.from_computer_tool_call(id="computer-item", call_id="pending", actions=[{"type": "screenshot"}])
+    )
+    calls = [
+        pending_call,
+        Content.from_function_call("completed", "completed_tool", arguments={}, id="occurrence-completed"),
+        Content.from_function_call("consent", "consent_tool", arguments={}, id="occurrence-consent"),
+    ]
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=calls, conversation_id="service-calls")],
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=calls)], conversation_id="service-calls"),
+        ]
+    options: ChatOptions = {"tools": [host_tool, completed_tool, consent_tool]}
+    session = AgentSession() if with_session else None
+    client_kwargs: dict[str, Any] = {"session": session} if session is not None else {}
+    updates: list[ChatResponseUpdate] = []
+    if streaming:
+        stream = chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])],
+            stream=True,
+            options=options,
+            client_kwargs=client_kwargs,
+        )
+        updates = [update async for update in stream]
+        response = await stream.get_final_response()
+    else:
+        response = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])], options=options, client_kwargs=client_kwargs
+        )
+
+    assert len(requests) == 1
+    assert executions == ["completed", "consent"]
+    contents = [content for message in response.messages for content in message.contents]
+    assert [
+        content.call_id
+        for content in contents
+        if content.type in ("function_call", "computer_tool_call") and content.user_input_request
+    ] == ["pending"]
+    results = [content for content in contents if content.type == "function_result"]
+    assert [(result.call_id, result.id) for result in results] == [
+        ("completed", "occurrence-completed"),
+        ("consent", "occurrence-consent"),
+    ]
+    assert results[0].result == "preserved-result"
+    assert "OAuth consent is required" in results[1].result
+    assert [content.consent_link for content in contents if content.type == "oauth_consent_request"] == [
+        "https://consent.example.com/authorize"
+    ]
+    assert response.conversation_id == "service-calls"
+    if streaming:
+        streamed = [content for update in updates for content in update.contents]
+        assert [content.call_id for content in streamed if content.type == "function_result"] == [
+            "completed",
+            "consent",
+        ]
+        assert sum(content.type == "oauth_consent_request" for content in streamed) == 1
+        assert {update.conversation_id for update in updates if update.conversation_id is not None} == {"service-calls"}
+    if session is not None:
+        assert session.service_session_id == "service-calls"
+        assert _PENDING_MIXED_PAUSE_BATCH_KEY not in (session.state.get("tool_approval") or {})
+
+    # The returned response is the pending transcript: the caller submits its results with the pending result.
+    options["conversation_id"] = "service-calls"
+    pending_result = (
+        Content.from_function_result("pending", result="host-result")
+        if pending_kind == "host"
+        else Content.from_computer_tool_result(call_id="pending", screenshot=Content.from_data(b"png", "image/png"))
+    )
+    resume = Message("tool", contents=[pending_result, *results])
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])],
+        ]
+        final = await chat_client_base.get_response(
+            [resume], stream=True, options=options, client_kwargs=client_kwargs
+        ).get_final_response()
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=["done"])]),
+        ]
+        final = await chat_client_base.get_response([resume], options=options, client_kwargs=client_kwargs)
+    assert final.messages[-1].text == "done"
+    assert len(requests) == 2
+    assert requests[1]["options"].get("tool_choice") != "none"
+    submitted = [
+        content
+        for message in requests[1]["messages"]
+        for content in message.contents
+        if content.type in ("function_result", "computer_tool_result")
+    ]
+    assert [(content.type, content.call_id) for content in submitted] == [
+        ("function_result" if pending_kind == "host" else "computer_tool_result", "pending"),
+        ("function_result", "completed"),
+        ("function_result", "consent"),
+    ]
+    assert executions == ["completed", "consent"]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+async def test_oauth_consent_settles_beside_service_issued_approval_request(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+) -> None:
+    """A service-issued approval request keeps its provider protocol and does not hold back reconciliation."""
+    from agent_framework.exceptions import UserInputRequiredException
+
+    requests: list[dict[str, Any]] = []
+
+    @chat_middleware
+    async def record_requests(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        requests.append({"options": dict(context.options or {}), "messages": copy.deepcopy(context.messages)})
+        await call_next()
+        if len(requests) == 2:
+            context.result = settlement
+
+    @tool
+    async def completed_tool() -> str:
+        return "preserved-result"
+
+    @tool
+    async def consent_tool() -> str:
+        raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
+
+    calls = [
+        Content.from_function_approval_request(
+            id="service-approval",
+            function_call=Content.from_function_call("service-approval", "hosted_search", arguments={}, hosted=True),
+        ),
+        Content.from_function_call("completed", "completed_tool", arguments={}),
+        Content.from_function_call("consent", "consent_tool", arguments={}),
+    ]
+    settlement = ChatResponse(
+        messages=[Message("assistant", contents=["hidden settlement reply"])],
+        response_id="resp_settled",
+        conversation_id="resp_settled",
+    )
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=calls, conversation_id="resp_calls")],
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=calls)], conversation_id="resp_calls"),
+        ]
+    options: ChatOptions = {"tools": [completed_tool, consent_tool]}
+    session = AgentSession()
+    if streaming:
+        response = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])],
+            stream=True,
+            options=options,
+            client_kwargs={"session": session},
+        ).get_final_response()
+    else:
+        response = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])], options=options, client_kwargs={"session": session}
+        )
+
+    assert len(requests) == 2
+    assert requests[1]["options"]["tool_choice"] == "none"
+    submitted = [content for message in requests[1]["messages"] for content in message.contents]
+    assert [(content.type, content.call_id) for content in submitted] == [
+        ("function_result", "completed"),
+        ("function_result", "consent"),
+    ]
+    contents = [content for message in response.messages for content in message.contents]
+    assert [content.id for content in contents if content.type == "function_approval_request"] == ["service-approval"]
+    assert sum(content.type == "oauth_consent_request" for content in contents) == 1
+    assert response.conversation_id == session.service_session_id == "resp_settled"
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+async def test_oauth_consent_with_host_call_and_session_settles_complete_batch_after_host_result(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+) -> None:
+    """A caller session defers the consent tool until the Host result arrives, then one complete batch settles."""
+    from agent_framework.exceptions import UserInputRequiredException
+
+    executions = 0
+    requests: list[dict[str, Any]] = []
+
+    @chat_middleware
+    async def record_requests(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        requests.append({"options": dict(context.options or {}), "messages": copy.deepcopy(context.messages)})
+        await call_next()
+        if len(requests) == 2:
+            context.result = settlement
+
+    @tool
+    async def consent_tool() -> str:
+        nonlocal executions
+        executions += 1
+        raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
+
+    host_tool = FunctionTool(name="host_tool", func=None, description="Handled by the caller")
+    calls = [
+        Content.from_function_call("host", "host_tool", arguments={}, id="occurrence-host"),
+        Content.from_function_call("consent", "consent_tool", arguments={}, id="occurrence-consent"),
+    ]
+    settlement = ChatResponse(
+        messages=[Message("assistant", contents=["hidden settlement reply"])],
+        response_id="resp_settled",
+        conversation_id="resp_settled",
+    )
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=calls, conversation_id="resp_calls")],
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=calls)], conversation_id="resp_calls"),
+        ]
+    options: ChatOptions = {"tools": [host_tool, consent_tool]}
+    session = AgentSession()
+    if streaming:
+        first = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])],
+            stream=True,
+            options=options,
+            client_kwargs={"session": session},
+        ).get_final_response()
+    else:
+        first = await chat_client_base.get_response(
+            [Message("user", contents=["Run the tools."])], options=options, client_kwargs={"session": session}
+        )
+
+    assert len(requests) == 1
+    assert executions == 0
+    first_contents = [content for message in first.messages for content in message.contents]
+    assert [
+        content.call_id for content in first_contents if content.type == "function_call" and content.user_input_request
+    ] == ["host"]
+    assert not any(content.type in ("function_result", "oauth_consent_request") for content in first_contents)
+
+    session = AgentSession.from_dict(session.to_dict())
+    options["conversation_id"] = "resp_calls"
+    host_result = Message("tool", contents=[Content.from_function_result("host", result="host-result")])
+    updates: list[ChatResponseUpdate] = []
+    if streaming:
+        stream = chat_client_base.get_response(
+            [host_result], stream=True, options=options, client_kwargs={"session": session}
+        )
+        updates = [update async for update in stream]
+        second = await stream.get_final_response()
+    else:
+        second = await chat_client_base.get_response([host_result], options=options, client_kwargs={"session": session})
+
+    assert executions == 1
+    assert len(requests) == 2
+    assert requests[1]["options"]["conversation_id"] == "resp_calls"
+    assert requests[1]["options"]["tool_choice"] == "none"
+    submitted = [content for message in requests[1]["messages"] for content in message.contents]
+    assert [(content.type, content.call_id) for content in submitted] == [
+        ("function_result", "host"),
+        ("function_result", "consent"),
+    ]
+    assert submitted[0].result == "host-result"
+    assert [
+        content.consent_link
+        for message in second.messages
+        for content in message.contents
+        if content.type == "oauth_consent_request"
+    ] == ["https://consent.example.com/authorize"]
+    if streaming:
+        assert any(content.type == "oauth_consent_request" for update in updates for content in update.contents)
+    assert second.conversation_id == session.service_session_id == "resp_settled"
+    assert "hidden settlement reply" not in second.text
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize("with_context_provider", [False, True], ids=["no-provider", "context-provider"])
+async def test_agent_run_without_session_returns_oauth_consent_beside_host_call(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+    with_context_provider: bool,
+) -> None:
+    """Agent.run without a caller session pauses once, also when Agent creates its own session for providers."""
+    from agent_framework import ContextProvider
+    from agent_framework.exceptions import UserInputRequiredException
+
+    @tool
+    async def consent_tool() -> str:
+        raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
+
+    host_tool = FunctionTool(name="host_tool", func=None, description="Handled by the caller")
+    calls = [
+        Content.from_function_call("host", "host_tool", arguments={}, id="occurrence-host"),
+        Content.from_function_call("consent", "consent_tool", arguments={}, id="occurrence-consent"),
+    ]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=calls, conversation_id="service-calls")],
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=calls)], conversation_id="service-calls"),
+        ]
+    agent = Agent(
+        client=chat_client_base,
+        tools=[host_tool, consent_tool],
+        context_providers=[ContextProvider(source_id="test-provider")] if with_context_provider else None,
+    )
+    if streaming:
+        stream = agent.run("Run the tools.", stream=True)
+        async for _ in stream:
+            pass
+        response = await stream.get_final_response()
+    else:
+        response = await agent.run("Run the tools.")
+
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    contents = [content for message in response.messages for content in message.contents]
+    assert [
+        content.call_id for content in contents if content.type == "function_call" and content.user_input_request
+    ] == ["host"]
+    assert [content.call_id for content in contents if content.type == "function_result"] == ["consent"]
+    assert [content.consent_link for content in contents if content.type == "oauth_consent_request"] == [
+        "https://consent.example.com/authorize"
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize("approval_resume", [False, True], ids=["ordinary", "approved-replay"])
+async def test_oauth_consent_reconciles_real_results_and_advances_service_history(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+    approval_resume: bool,
+) -> None:
+    from agent_framework.exceptions import UserInputRequiredException
+
+    requests: list[dict[str, Any]] = []
+
+    @chat_middleware
+    async def record_requests(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        requests.append({
+            "conversation_id": (context.options or {}).get("conversation_id"),
+            "tool_choice": (context.options or {}).get("tool_choice"),
+            "contents": [content for message in context.messages for content in message.contents],
+        })
+        await call_next()
+        if len(requests) == 2:
+            context.result = settlement
+
+    @tool(approval_mode="always_require" if approval_resume else "never_require")
+    async def completed_tool() -> str:
+        return "preserved-result"
+
+    @tool(approval_mode="always_require" if approval_resume else "never_require")
+    async def consent_tool() -> str:
+        raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
+
+    function_calls = [
+        Content.from_function_call("completed", "completed_tool", arguments={}),
+        Content.from_function_call("consent", "consent_tool", arguments={}),
+    ]
+    settlement = ChatResponse(
+        messages=[Message("assistant", contents=["hidden settlement reply"])],
+        response_id="resp_settled",
+        conversation_id="resp_settled",
+        usage_details={"input_token_count": 3, "output_token_count": 2},
+    )
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [
+                ChatResponseUpdate(
+                    role="assistant",
+                    contents=function_calls,
+                    response_id="resp_calls",
+                    conversation_id="resp_calls",
+                )
+            ]
+        ]
+        chat_client_base.run_responses = [settlement]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(
+                messages=[Message("assistant", contents=function_calls)],
+                response_id="resp_calls",
+                conversation_id="resp_calls",
+            ),
+            settlement,
+        ]
+    session = AgentSession()
+    options: ChatOptions = {"tools": [completed_tool, consent_tool]}
+    updates: list[ChatResponseUpdate] = []
+    if streaming:
+        stream = chat_client_base.get_response(
+            [Message("user", contents=["run both"])],
+            stream=True,
+            options=options,
+            client_kwargs={"session": session},
+        )
+        updates = [update async for update in stream]
+        response = await stream.get_final_response()
+    else:
+        response = await chat_client_base.get_response(
+            [Message("user", contents=["run both"])], options=options, client_kwargs={"session": session}
+        )
+
+    if approval_resume:
+        decisions = [
+            content.to_function_approval_response(approved=True)
+            for message in response.messages
+            for content in message.contents
+            if content.type == "function_approval_request"
+        ]
+        assert len(decisions) == 2
+        assert len(requests) == 1
+        assert session.service_session_id == "resp_calls"
+        options["conversation_id"] = "resp_calls"
+        resume_message = Message("user", contents=[Content.from_text("Keep this instruction."), *decisions])
+        if streaming:
+            stream = chat_client_base.get_response(
+                [resume_message],
+                stream=True,
+                options=options,
+                client_kwargs={"session": session},
+            )
+            updates = [update async for update in stream]
+            response = await stream.get_final_response()
+        else:
+            response = await chat_client_base.get_response(
+                [resume_message],
+                options=options,
+                client_kwargs={"session": session},
+            )
+    if streaming:
+        assert any(content.type == "oauth_consent_request" for update in updates for content in update.contents)
+    assert len(requests) == 2
+    assert requests[1]["conversation_id"] == "resp_calls"
+    assert requests[1]["tool_choice"] == "none"
+    settled_results = [content for content in requests[1]["contents"] if content.type == "function_result"]
+    assert settled_results[0].result == "preserved-result"
+    assert [content.call_id for content in settled_results] == ["completed", "consent"]
+    assert not any(content.type == "oauth_consent_request" for content in requests[1]["contents"])
+    if approval_resume:
+        assert any(content.text == "Keep this instruction." for content in requests[1]["contents"])
+    else:
+        assert [content.type for content in requests[1]["contents"]] == ["function_result", "function_result"]
+    assert response.conversation_id == session.service_session_id == "resp_settled"
+    assert response.response_id == "resp_settled"
+    assert "hidden settlement reply" not in response.text
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize("outcome", ["failure", "cancellation", "unexpected-call", "unfinished"])
+async def test_oauth_consent_settlement_failure_withholds_user_input(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+    outcome: str,
+) -> None:
+    from agent_framework.exceptions import UserInputRequiredException
+
+    requests = 0
+    executions = 0
+
+    @chat_middleware
+    async def settlement_outcome(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        nonlocal requests
+        requests += 1
+        if requests == 2:
+            if outcome == "failure":
+                raise RuntimeError("settlement refused")
+            if outcome == "cancellation":
+                raise asyncio.CancelledError
+            context.result = ChatResponse(
+                messages=(
+                    [
+                        Message(
+                            "assistant", contents=[Content.from_function_call("new-call", "consent_tool", arguments={})]
+                        )
+                    ]
+                    if outcome == "unexpected-call"
+                    else []
+                ),
+                conversation_id="resp_accepted",
+                continuation_token={} if outcome == "unfinished" else None,
+            )
+            return
+        await call_next()
+
+    @tool(approval_mode="never_require")
+    async def consent_tool() -> str:
+        nonlocal executions
+        executions += 1
+        raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
+
+    function_call = Content.from_function_call("consent", "consent_tool", arguments={})
+    chat_client_base.chat_middleware = [settlement_outcome]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=[function_call], conversation_id="resp_calls")]
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=[function_call])], conversation_id="resp_calls")
+        ]
+    session = AgentSession()
+    updates: list[ChatResponseUpdate] = []
+    expected_error = asyncio.CancelledError if outcome == "cancellation" else RuntimeError
+    with pytest.raises(expected_error):
+        if streaming:
+            async for update in chat_client_base.get_response(
+                [Message("user", contents=["run"])],
+                stream=True,
+                options={"tools": [consent_tool]},
+                client_kwargs={"session": session},
+            ):
+                updates.append(update)
+        else:
+            await chat_client_base.get_response(
+                [Message("user", contents=["run"])],
+                options={"tools": [consent_tool]},
+                client_kwargs={"session": session},
+            )
+
+    assert requests == 2
+    assert executions == 1
+    assert not any(content.type == "oauth_consent_request" for update in updates for content in update.contents)
+    assert session.service_session_id == (
+        "resp_accepted" if outcome in ("unexpected-call", "unfinished") else "resp_calls"
+    )
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+async def test_oauth_consent_preserves_already_dispatched_sibling(
+    chat_client_base: SupportsChatGetResponse, streaming: bool
+) -> None:
+    from agent_framework.exceptions import UserInputRequiredException
+
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    completed = False
+
+    @tool(approval_mode="never_require")
+    async def inflight_tool() -> str:
+        nonlocal completed
+        started.set()
+        await finish.wait()
+        completed = True
+        return "settled sibling"
+
+    @tool(approval_mode="never_require")
+    async def consent_tool() -> str:
+        await started.wait()
+        finish.set()
+        raise UserInputRequiredException([Content.from_oauth_consent_request("https://consent.example.com/authorize")])
+
+    function_calls = [
+        Content.from_function_call("inflight", "inflight_tool", arguments={}),
+        Content.from_function_call("consent", "consent_tool", arguments={}),
+    ]
+    options: ChatOptions = {"tools": [inflight_tool, consent_tool]}
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=function_calls)]
+        ]
+        stream = chat_client_base.get_response([Message("user", contents=["run"])], stream=True, options=options)
+        _ = [update async for update in stream]
+        response = await stream.get_final_response()
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=function_calls)])
+        ]
+        response = await chat_client_base.get_response([Message("user", contents=["run"])], options=options)
+
+    results = [
+        content for message in response.messages for content in message.contents if content.type == "function_result"
+    ]
+    assert completed
+    assert [content.call_id for content in results] == ["inflight", "consent"]
+    assert results[0].result == "settled sibling"
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+async def test_provider_oauth_consent_is_not_locally_settled(
+    chat_client_base: SupportsChatGetResponse, streaming: bool
+) -> None:
+    @tool(approval_mode="never_require")
+    async def unused_tool() -> str:
+        pytest.fail("A provider-owned consent request must not execute a local tool.")
+
+    contents = [Content.from_oauth_consent_request("https://consent.example.com/provider")]
+    session = AgentSession()
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=contents, conversation_id="resp_provider_consent")]
+        ]
+        stream = chat_client_base.get_response(
+            [Message("user", contents=["run"])],
+            stream=True,
+            options={"tools": [unused_tool]},
+            client_kwargs={"session": session},
+        )
+        _ = [update async for update in stream]
+        response = await stream.get_final_response()
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=contents)], conversation_id="resp_provider_consent")
+        ]
+        response = await chat_client_base.get_response(
+            [Message("user", contents=["run"])],
+            options={"tools": [unused_tool]},
+            client_kwargs={"session": session},
+        )
+    assert chat_client_base.call_count == 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert session.service_session_id == "resp_provider_consent"
+    assert [content.type for message in response.messages for content in message.contents] == ["oauth_consent_request"]
+
+
+async def test_oauth_consent_supplied_terminal_result_stays_single_and_immutable(
+    chat_client_base: SupportsChatGetResponse,
+) -> None:
+    from agent_framework.exceptions import UserInputRequiredException
+
+    contents = [
+        Content.from_function_result("unbound", result="custom consent result", id="caller-result"),
+        Content.from_oauth_consent_request("https://consent.example.com/authorize"),
+    ]
+    original = [content.to_dict() for content in contents]
+
+    @tool(approval_mode="never_require")
+    async def request_consent() -> str:
+        raise UserInputRequiredException(contents)
+
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        ChatResponse(
+            messages=[
+                Message(
+                    "assistant",
+                    contents=[Content.from_function_call("bound", "request_consent", arguments={}, id="occurrence")],
+                )
+            ]
+        )
+    ]
+    response = await chat_client_base.get_response(
+        [Message("user", contents=["run"])], options={"tools": [request_consent]}
+    )
+    results = [
+        content for message in response.messages for content in message.contents if content.type == "function_result"
+    ]
+    assert [(result.call_id, result.id, result.result) for result in results] == [
+        ("bound", "occurrence", "custom consent result")
+    ]
+    assert [content.to_dict() for content in contents] == original
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize("approval_resume", [False, True], ids=["ordinary", "approved-replay"])
+async def test_oauth_consent_with_multiple_terminal_results_is_a_tool_failure(
+    chat_client_base: SupportsChatGetResponse,
+    streaming: bool,
+    approval_resume: bool,
+) -> None:
+    """A consent interruption with more than one terminal result fails its own call and nothing else."""
+    from agent_framework.exceptions import UserInputRequiredException
+
+    requests: list[dict[str, Any]] = []
+    supplied = [
+        Content.from_function_result("unbound", result="first"),
+        Content.from_function_result("unbound", result="second"),
+        Content.from_oauth_consent_request("https://consent.example.com/authorize"),
+    ]
+    original = [content.to_dict() for content in supplied]
+
+    @chat_middleware
+    async def record_requests(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        requests.append({"options": dict(context.options or {}), "messages": copy.deepcopy(context.messages)})
+        await call_next()
+
+    @tool(approval_mode="always_require" if approval_resume else "never_require")
+    async def completed_tool() -> str:
+        return "preserved-result"
+
+    @tool(approval_mode="always_require" if approval_resume else "never_require")
+    async def malformed_tool() -> str:
+        raise UserInputRequiredException(supplied)
+
+    calls = [
+        Content.from_function_call("completed", "completed_tool", arguments={}),
+        Content.from_function_call("malformed", "malformed_tool", arguments={}),
+    ]
+    chat_client_base.chat_middleware = [record_requests]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    if streaming:
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            [ChatResponseUpdate(role="assistant", contents=calls, conversation_id="service-calls")],
+            [
+                ChatResponseUpdate(
+                    role="assistant", contents=[Content.from_text("done")], conversation_id="service-done"
+                )
+            ],
+        ]
+    else:
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            ChatResponse(messages=[Message("assistant", contents=calls)], conversation_id="service-calls"),
+            ChatResponse(messages=[Message("assistant", contents=["done"])], conversation_id="service-done"),
+        ]
+    options: ChatOptions = {"tools": [completed_tool, malformed_tool]}
+    session = AgentSession()
+    updates: list[ChatResponseUpdate] = []
+
+    response = await run_chat_response(
+        chat_client_base,
+        [Message("user", contents=["Run the tools."])],
+        streaming=streaming,
+        options=options,
+        session=session,
+        updates=updates,
+    )
+    if approval_resume:
+        decisions = [
+            content.to_function_approval_response(approved=True)
+            for message in response.messages
+            for content in message.contents
+            if content.type == "function_approval_request"
+        ]
+        assert len(decisions) == 2
+        assert len(requests) == 1
+        options["conversation_id"] = "service-calls"
+        response = await run_chat_response(
+            chat_client_base,
+            [Message("user", contents=decisions)],
+            streaming=streaming,
+            options=options,
+            session=session,
+            updates=updates,
+        )
+
+    assert response.messages[-1].text == "done"
+    assert len(requests) == 2
+    assert requests[1]["options"].get("tool_choice") != "none"
+    submitted = [
+        content
+        for message in requests[1]["messages"]
+        for content in message.contents
+        if content.type == "function_result"
+    ]
+    assert [(content.call_id, content.result) for content in submitted] == [
+        ("completed", "preserved-result"),
+        ("malformed", "Error: Function failed."),
+    ]
+    assert submitted[1].exception == "An OAuth consent interruption must contain at most one terminal function result."
+    returned = [content for message in response.messages for content in message.contents]
+    streamed = [content for update in updates for content in update.contents]
+    assert not any(content.type == "oauth_consent_request" for content in (*returned, *streamed))
+    assert [content.to_dict() for content in supplied] == original
+
+
 async def test_user_input_request_propagates_through_as_tool(chat_client_base: SupportsChatGetResponse):
     """Test that user_input_request content from a sub-agent wrapped as a tool propagates to the parent response."""
     from agent_framework.exceptions import UserInputRequiredException
@@ -11509,7 +12852,7 @@ async def test_user_input_request_propagates_through_as_tool(chat_client_base: S
             ]
         )
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -11559,7 +12902,7 @@ async def test_user_input_request_multiple_contents_propagate(chat_client_base: 
             ]
         )
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -11569,7 +12912,7 @@ async def test_user_input_request_multiple_contents_propagate(chat_client_base: 
             )
         )
     ]
-    chat_client_base.function_invocation_configuration["max_function_calls"] = 1  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_function_calls"] = 1  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     budget_state: dict[str, int] = {}
 
     response = await chat_client_base.get_response(
@@ -11603,7 +12946,7 @@ async def test_user_input_request_empty_contents_returns_fallback(chat_client_ba
         del task
         raise UserInputRequiredException(contents=[])
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -11647,7 +12990,7 @@ def _pte_text_response(text: str = "done") -> ChatResponse:
 
 def _pte_set_responses(client: SupportsChatGetResponse, responses: list[ChatResponse], *, streaming: bool) -> None:
     if streaming:
-        client.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        client.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [
                 ChatResponseUpdate(
                     role="assistant", contents=message.contents, conversation_id=response.conversation_id
@@ -11657,7 +13000,7 @@ def _pte_set_responses(client: SupportsChatGetResponse, responses: list[ChatResp
             for response in responses
         ]
     else:
-        client.run_responses = responses  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        client.run_responses = responses  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 @tool(name="factorial", approval_mode="never_require")
@@ -11680,7 +13023,7 @@ async def test_context_exposes_live_tools(chat_client_base: SupportsChatGetRespo
         seen_names.extend(t.name for t in ctx.tools if isinstance(t, FunctionTool))
         return "inspected"
 
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _pte_function_call_response("1", "inspect_tools"),
         _pte_text_response(),
     ]
@@ -11705,8 +13048,8 @@ async def test_add_tools_available_next_iteration(chat_client_base: SupportsChat
         ctx.add_tools(factorial)
         return "math tools loaded"
 
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _pte_function_call_response("1", "load_math"),
         _pte_function_call_response("2", "factorial", '{"n": 5}'),
         _pte_text_response(),
@@ -11724,7 +13067,7 @@ async def test_add_tools_model_sees_added_tools_in_options(chat_client_base: Sup
 
     recorded: list[list[str]] = []
     client_cls = type(chat_client_base)
-    original = client_cls._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = client_cls._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def recording(self: Any, *, messages: Any, options: dict[str, Any], **kwargs: Any) -> ChatResponse:
         tools = options.get("tools") or []  # type: ignore[var-annotated]
@@ -11736,8 +13079,8 @@ async def test_add_tools_model_sees_added_tools_in_options(chat_client_base: Sup
         ctx.add_tools(_pte_factorial)
         return "loaded"
 
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _pte_function_call_response("1", "load_math"),
         _pte_function_call_response("2", "factorial", '{"n": 5}'),
         _pte_text_response(),
@@ -11761,7 +13104,7 @@ async def test_remove_tools_next_iteration(chat_client_base: SupportsChatGetResp
 
     recorded: list[list[str]] = []
     client_cls = type(chat_client_base)
-    original = client_cls._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = client_cls._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def recording(self: Any, *, messages: Any, options: dict[str, Any], **kwargs: Any) -> ChatResponse:
         tools = options.get("tools") or []  # type: ignore[var-annotated]
@@ -11777,8 +13120,8 @@ async def test_remove_tools_next_iteration(chat_client_base: SupportsChatGetResp
         ctx.remove_tools("get_weather")
         return "removed"
 
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _pte_function_call_response("1", "drop_weather"),
         _pte_text_response(),
     ]
@@ -11803,8 +13146,8 @@ async def test_add_tools_does_not_mutate_caller_tools_list(chat_client_base: Sup
         return "loaded"
 
     original_tools: list[Any] = [load_math]
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _pte_function_call_response("1", "load_math"),
         _pte_text_response(),
     ]
@@ -11820,7 +13163,7 @@ async def test_add_tools_persists_across_iterations(chat_client_base: SupportsCh
 
     recorded: list[list[str]] = []
     client_cls = type(chat_client_base)
-    original = client_cls._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = client_cls._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def recording(self: Any, *, messages: Any, options: dict[str, Any], **kwargs: Any) -> ChatResponse:
         tools = options.get("tools") or []  # type: ignore[var-annotated]
@@ -11832,8 +13175,8 @@ async def test_add_tools_persists_across_iterations(chat_client_base: SupportsCh
         ctx.add_tools(_pte_factorial)
         return "loaded"
 
-    chat_client_base.function_invocation_configuration["max_iterations"] = 4  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 4  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _pte_function_call_response("1", "load_math"),
         _pte_function_call_response("2", "factorial", '{"n": 5}'),
         _pte_function_call_response("3", "factorial", '{"n": 3}'),
@@ -11871,8 +13214,8 @@ async def test_add_tools_through_function_middleware(chat_client_base: SupportsC
         ctx.add_tools(factorial)
         return "loaded"
 
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _pte_function_call_response("1", "load_math"),
         _pte_function_call_response("2", "factorial", '{"n": 5}'),
         _pte_text_response(),
@@ -11921,12 +13264,12 @@ async def test_add_tools_respects_function_middleware(
         _pte_text_response(),
     ]
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=message.contents) for message in response.messages]
             for response in responses
         ]
     else:
-        chat_client_base.run_responses = responses  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = responses  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     agent = Agent(client=chat_client_base, tools=[load_tool], middleware=[PolicyMiddleware()])
     expected_results = [("1", "target loaded"), ("2", "target completed" if allowed else "blocked by policy")]
@@ -12270,8 +13613,8 @@ async def test_add_tools_with_approval_required_tool(chat_client_base: SupportsC
         ctx.add_tools(secure_tool)
         return "loaded"
 
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _pte_function_call_response("1", "load_secure"),
         _pte_function_call_response("2", "secure_tool", '{"value": "x"}'),
         _pte_text_response(),
@@ -12297,8 +13640,8 @@ async def test_add_tools_accepts_plain_callable(chat_client_base: SupportsChatGe
         ctx.add_tools(plain_factorial)
         return "loaded"
 
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         _pte_function_call_response("1", "load_math"),
         _pte_function_call_response("2", "plain_factorial", '{"n": 5}'),
         _pte_text_response(),
@@ -12324,8 +13667,8 @@ async def test_add_tools_streaming(chat_client_base: SupportsChatGetResponse):
         ctx.add_tools(factorial)
         return "loaded"
 
-    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_iterations"] = 3  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="1", name="load_math", arguments="{}")],
@@ -12409,7 +13752,7 @@ def test_remove_tools_by_name_and_object():
     ctx = FunctionInvocationContext(function=a, arguments={}, tools=[a, b])
     ctx.remove_tools("a")
     assert ctx.tools is not None
-    assert [t.name for t in ctx.tools] == ["b"]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [t.name for t in ctx.tools] == ["b"]  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
     ctx.remove_tools(b)
     assert ctx.tools == []
 
@@ -12422,7 +13765,7 @@ def test_remove_tools_unknown_name_is_noop():
     ctx = FunctionInvocationContext(function=a, arguments={}, tools=[a])
     ctx.remove_tools("nonexistent")
     assert ctx.tools is not None
-    assert [t.name for t in ctx.tools] == ["a"]  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert [t.name for t in ctx.tools] == ["a"]  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
 
 
 def test_progressive_tools_helpers_raise_without_live_tools():
@@ -12459,8 +13802,8 @@ async def test_max_duration_seconds_non_streaming_triggers_graceful_degradation(
         current_time[0] = 10.0  # Advance time so the next check triggers expiration
         return "done"
 
-    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 5.0  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 5.0  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -12507,8 +13850,8 @@ async def test_max_duration_seconds_streaming_triggers_graceful_degradation(
         current_time[0] = 10.0  # Advance time so the next check triggers expiration
         return "done"
 
-    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 5.0  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 5.0  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [
             ChatResponseUpdate(
                 contents=[Content.from_function_call(call_id="s1", name="step", arguments="{}")],
@@ -12586,10 +13929,10 @@ async def test_phase1_duration_expiry_prevents_approval_execution(chat_client_ba
         tool_executed = True
         return "done"
 
-    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 1.0  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 1.0  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     call = Content.from_function_call(call_id="op1", name="op", arguments="{}")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=[Message(role="assistant", contents=[call])], finish_reason="tool_calls"),
         ChatResponse(
             messages=[Message(role="assistant", contents=[Content.from_text("fallback")])], finish_reason="stop"
@@ -12636,17 +13979,17 @@ async def test_duration_expiry_drops_unexecutable_provider_call(
     def op() -> str:
         return "done"
 
-    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 1.0  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 1.0  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     call = Content.from_function_call(call_id="op1", name="op", arguments="{}")
     if streaming:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(contents=[call], role="assistant", finish_reason="tool_calls")],
             [ChatResponseUpdate(contents=[call], role="assistant", finish_reason="tool_calls")],
             [ChatResponseUpdate(contents=[Content.from_text("fallback")], role="assistant", finish_reason="stop")],
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=[Message(role="assistant", contents=[call])], finish_reason="tool_calls"),
             ChatResponse(messages=[Message(role="assistant", contents=[call])], finish_reason="tool_calls"),
             ChatResponse(
@@ -12699,9 +14042,9 @@ async def test_session_budget_state_persists_during_approval_and_cleans_up_on_co
         observed_payload_budget_states.append(dict(payload_budget_state))
         return "done"
 
-    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 100.0  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 100.0  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     call = Content.from_function_call(call_id="op1", name="op", arguments="{}")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=[Message(role="assistant", contents=[call])], finish_reason="tool_calls"),
         ChatResponse(
             messages=[Message(role="assistant", contents=[Content.from_text("fallback")])], finish_reason="stop"
@@ -12758,8 +14101,8 @@ async def test_plain_session_multiturn_has_isolated_budget_state_per_invocation(
     def op() -> str:
         return "done"
 
-    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 100.0  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 100.0  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=[Message(role="assistant", contents=[Content.from_text("first")])], finish_reason="stop"),
         ChatResponse(
             messages=[Message(role="assistant", contents=[Content.from_text("second")])], finish_reason="stop"
@@ -12794,9 +14137,9 @@ async def test_streaming_pending_approval_survives_budget_state_pop(chat_client_
         observed_payload_budget_states.append(dict(payload_budget_state))
         return "done"
 
-    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 100.0  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["max_duration_seconds"] = 100.0  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     call = Content.from_function_call(call_id="op1", name="op", arguments="{}")
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [ChatResponseUpdate(contents=[call], role="assistant", finish_reason="tool_calls")],
         [ChatResponseUpdate(contents=[Content.from_text("fallback")], role="assistant", finish_reason="stop")],
     ]
@@ -12950,11 +14293,11 @@ async def test_local_approval_response_without_authoritative_session_does_not_ex
     # The model never requests the tool, so any execution must originate from the inbound response.
     final_message = Message(role="assistant", contents=["done"])
     if stream:
-        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             [ChatResponseUpdate(role="assistant", contents=final_message.contents)],
         ]
     else:
-        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             ChatResponse(messages=final_message),
         ]
 
@@ -12983,7 +14326,7 @@ async def test_local_approval_response_executes_with_authoritative_session(
     """The session-backed approval round trip still authorizes execution."""
     guarded_tool, executed = _guarded_approval_fixture()
     session = AgentSession(session_id="authoritative-approval-binding")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(
             messages=Message(
                 role="assistant",
@@ -13045,14 +14388,14 @@ async def test_hosted_approval_response_passes_through_without_session(
     )
     observed: list[list[Message]] = []
 
-    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    original = chat_client_base._get_non_streaming_response  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     async def _record(*, messages: Any, **kwargs: Any) -> ChatResponse:
         observed.append(list(messages))
         return await original(messages=messages, **kwargs)
 
-    chat_client_base._get_non_streaming_response = _record  # type: ignore[attr-defined, method-assign]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base._get_non_streaming_response = _record  # type: ignore[attr-defined, method-assign]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"])),
     ]
 
@@ -13070,8 +14413,8 @@ async def test_disable_approval_response_binding_restores_unbound_behavior(
 ) -> None:
     """The opt-out keeps the previous unbound approval pass-through available."""
     guarded_tool, executed = _guarded_approval_fixture()
-    chat_client_base.function_invocation_configuration["disable_approval_response_binding"] = True  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.function_invocation_configuration["disable_approval_response_binding"] = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"])),
     ]
 
@@ -13098,7 +14441,7 @@ async def test_settled_approval_response_replays_without_session_or_warning(
     approval_request = Content.from_function_approval_request(id="settled-occurrence", function_call=call)
     terminal_result = Content.from_function_result(call_id="settled-call", result="executed")
     terminal_result.id = "settled-occurrence"
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"])),
     ]
 
@@ -13135,7 +14478,7 @@ async def test_unbound_local_approval_response_is_filtered_before_mixed_batch_va
 
     guarded_tool, executed = _guarded_approval_fixture()
     host_tool = FunctionTool(name="host_tool", func=None, description="caller handled")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"])),
     ]
 
@@ -13187,8 +14530,8 @@ async def test_duplicate_approval_id_reclassification_does_not_execute_without_s
     guarded_tool, executed = _guarded_approval_fixture()
     host_tool = FunctionTool(name="host_tool", func=None, description="caller handled")
     final_message = Message(role="assistant", contents=["done"])
-    chat_client_base.run_responses = [ChatResponse(messages=final_message)]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [ChatResponse(messages=final_message)]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    chat_client_base.streaming_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         [ChatResponseUpdate(role="assistant", contents=final_message.contents)],
     ]
 
@@ -13245,7 +14588,7 @@ async def test_completed_mixed_batch_with_stale_duplicate_approval_replays_witho
 
     guarded_tool, executed = _guarded_approval_fixture()
     host_tool = FunctionTool(name="host_tool", func=None, description="caller handled")
-    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    chat_client_base.run_responses = [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         ChatResponse(messages=Message(role="assistant", contents=["done"]))
     ]
 
@@ -13543,7 +14886,7 @@ class TestPublicFunctionInvocationStreamLifecycle:
         self, chat_client_base: SupportsChatGetResponse, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The final no-tools provider stream is released when a zero-turn loop is stopped early."""
-        chat_client_base.function_invocation_configuration["max_iterations"] = 0  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.function_invocation_configuration["max_iterations"] = 0  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         (
             provider_streams,
             provider_sources,
@@ -13867,7 +15210,7 @@ class TestPublicFunctionInvocationStreamLifecycle:
         )
         provider_streams: list[ResponseStream[ChatResponseUpdate, ChatResponse[Any]]] = []
         requested_tool_choices: list[str | None] = []
-        chat_client_base.function_invocation_configuration["max_iterations"] = iteration_limit  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.function_invocation_configuration["max_iterations"] = iteration_limit  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         def get_streaming_response(
             *,
@@ -13950,7 +15293,7 @@ class TestPublicFunctionInvocationStreamLifecycle:
         )
         provider_streams: list[ResponseStream[ChatResponseUpdate, ChatResponse[Any]]] = []
         requested_tool_choices: list[str | None] = []
-        chat_client_base.function_invocation_configuration["max_iterations"] = iteration_limit  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        chat_client_base.function_invocation_configuration["max_iterations"] = iteration_limit  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         def get_streaming_response(
             *,
@@ -13983,3 +15326,79 @@ class TestPublicFunctionInvocationStreamLifecycle:
         assert source.aclose_calls >= 1
         assert source.aclose_completed == source.aclose_calls
         assert source.closed
+
+
+async def test_whole_loop_finalization_preserves_per_turn_metadata_and_response_format(client: Any) -> None:
+    """Whole-loop aggregation keeps token metadata local and supports clients without BaseChatClient."""
+    from agent_framework import ContinuationToken, UsageDetails
+
+    class CursorToken(ContinuationToken):
+        cursor: str
+
+    class Answer(BaseModel):
+        reply: str
+
+    token = CursorToken(cursor="next")
+    executed: list[str] = []
+
+    @tool(approval_mode="never_require")
+    def echo(value: str) -> str:
+        """Return the requested value."""
+        executed.append(value)
+        return value
+
+    first_logprobs = [{"token": "First", "logprob": -0.1}]
+    last_logprobs = [{"token": "Second", "logprob": -0.2}]
+    client.streaming_responses = [
+        [
+            ChatResponseUpdate(
+                role="assistant",
+                message_id="first-message",
+                contents=[Content.from_text("First", additional_properties={"logprobs": first_logprobs})],
+            ),
+            ChatResponseUpdate(
+                role="assistant",
+                message_id="first-message",
+                contents=[Content.from_function_call(call_id="call-1", name="echo", arguments='{"value":"done"}')],
+            ),
+            ChatResponseUpdate(contents=[Content.from_usage(UsageDetails(input_token_count=3, output_token_count=1))]),
+        ],
+        [
+            ChatResponseUpdate(
+                role="assistant",
+                message_id="last-message",
+                response_id="response-2",
+                model="test-model",
+                contents=[
+                    Content.from_text('{"reply":"Second"}', additional_properties={"logprobs": last_logprobs}),
+                    Content.from_usage(UsageDetails(input_token_count=5, output_token_count=2)),
+                ],
+                continuation_token=token,
+                finish_reason="stop",
+                additional_properties={"custom": "kept"},
+            ),
+        ],
+    ]
+    messages = [Message(role="user", contents=["Question"])]
+    response_stream = client.get_response(messages, stream=True, options={"tools": [echo], "response_format": Answer})
+    assert isinstance(response_stream, ResponseStream)
+    updates = [update async for update in response_stream]
+    response = await response_stream.get_final_response()
+
+    assert executed == ["done"]
+    assert client.call_count == 2
+    assert messages[0].text == "Question"
+    assert len(messages) == 1
+    texts = [content for message in response.messages for content in message.contents if content.type == "text"]
+    assert [content.additional_properties["logprobs"] for content in texts] == [first_logprobs, last_logprobs]
+    assert sum(content.type == "function_call" for message in response.messages for content in message.contents) == 1
+    assert sum(content.type == "function_result" for message in response.messages for content in message.contents) == 1
+    assert response.response_id == "response-2"
+    assert response.model == "test-model"
+    assert response.finish_reason == "stop"
+    assert response.continuation_token == token
+    assert response.additional_properties["custom"] == "kept"
+    assert response.usage_details == {"input_token_count": 8, "output_token_count": 3}
+    assert isinstance(response.value, Answer)
+    assert response.value.reply == "Second"
+    assert len(updates) > 0

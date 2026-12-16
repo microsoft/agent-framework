@@ -17,7 +17,7 @@ import pytest
 def test_state_root_is_isolated_and_cleaned_per_attempt(
     tmp_path: Path, original_root: str | None, failures: int
 ) -> None:
-    fixture_source = (Path(__file__).parents[1] / "conftest.py").read_text(encoding="utf-8")
+    fixture_source = (Path(__file__).parent / "hosting_test_fixtures.py").read_text(encoding="utf-8")
     (tmp_path / "conftest.py").write_text(
         fixture_source
         + textwrap.dedent(

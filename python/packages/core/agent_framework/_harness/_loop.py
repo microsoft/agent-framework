@@ -30,10 +30,9 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Self, TypeAlias
 
 from pydantic import BaseModel, Field
-from typing_extensions import Self
 
 from .._agents import (
     _LOOP_ITERATION_TOKEN_KEY,  # pyright: ignore[reportPrivateUsage] -- shared loop-turn marker, see _agents.py
@@ -49,6 +48,7 @@ from .._types import (
     Message,
     ResponseStream,
     UsageDetails,
+    _CumulativeUsageProjector,  # pyright: ignore[reportPrivateUsage]
     add_usage_details,
     merge_additional_properties,
     normalize_messages,
@@ -501,7 +501,14 @@ class AgentLoopMiddleware(AgentMiddleware):
 
         restored = AgentSession.from_dict(snapshot)
         session.service_session_id = restored.service_session_id
+        from .._tools import _PENDING_FUNCTION_SETTLEMENT_STATE_KEY  # pyright: ignore[reportPrivateUsage]
+
+        pending_settlement = session.state.get(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY)
         session.state = restored.state
+        if pending_settlement is None:
+            session.state.pop(_PENDING_FUNCTION_SETTLEMENT_STATE_KEY, None)
+        else:
+            session.state[_PENDING_FUNCTION_SETTLEMENT_STATE_KEY] = pending_settlement
 
     async def _fire_turn_scoped_after_providers(
         self,
@@ -653,6 +660,9 @@ class AgentLoopMiddleware(AgentMiddleware):
             stamped_options = dict(context.options) if context.options is not None else {}
             stamped_options[_LOOP_ITERATION_TOKEN_KEY] = object()
             context.options = stamped_options
+            # Each iteration restarts its replace usage snapshots; keep earlier iterations' usage, as non-streaming
+            # runs do.
+            usage_projector = _CumulativeUsageProjector()
             try:
                 while True:
                     try:
@@ -666,9 +676,10 @@ class AgentLoopMiddleware(AgentMiddleware):
 
                         async with inner:
                             async for update in inner:
-                                yield update
+                                yield usage_projector.project(update)
 
                             holder["final"] = await inner.get_final_response()
+                        usage_projector.complete_inner_stream()
                     except MiddlewareTermination:
                         # The pipeline's MiddlewareTermination suppression is no longer active once
                         # process() has returned (the stream is consumed lazily), so a termination
