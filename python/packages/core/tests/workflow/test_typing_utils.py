@@ -132,20 +132,20 @@ def test_resolve_type_annotation_string_custom_type() -> None:
     assert result is MyCustomType
 
     result = resolve_type_annotation("MyCustomType | str", {"MyCustomType": MyCustomType, "str": str})
-    assert set(result.__args__) == {MyCustomType, str}  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert set(result.__args__) == {MyCustomType, str}  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_resolve_type_annotation_string_typing_union() -> None:
     """Test resolve_type_annotation resolves Union[] syntax in strings."""
     result = resolve_type_annotation("Union[str, int]", {"str": str, "int": int})
-    assert set(result.__args__) == {str, int}  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert set(result.__args__) == {str, int}  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_resolve_type_annotation_string_optional() -> None:
     """Test resolve_type_annotation resolves Optional[] syntax in strings."""
     result = resolve_type_annotation("Optional[str]", {"str": str})
-    assert str in result.__args__  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
-    assert type(None) in result.__args__  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+    assert str in result.__args__  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+    assert type(None) in result.__args__  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
 
 def test_resolve_type_annotation_unresolvable_raises() -> None:
@@ -385,6 +385,34 @@ def test_deserialize_type_does_not_import_unknown_module(monkeypatch: pytest.Mon
         deserialize_type("untrusted_request_info_payload.Attack")
 
     assert imported_modules == []
+
+
+def test_deserialize_type_does_not_subscript_untrusted_generic_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    subscriptions: list[Any] = []
+
+    class SpoofedOriginMeta(type):
+        def __hash__(cls) -> int:
+            return hash(list)
+
+        def __eq__(cls, other: object) -> bool:
+            return other is list
+
+        def __getitem__(cls, item: Any) -> Any:
+            subscriptions.append(item)
+            return item
+
+    class SpoofedOrigin(metaclass=SpoofedOriginMeta):
+        pass
+
+    module = ModuleType("_spoofed_generic_origin")
+    SpoofedOrigin.__module__ = module.__name__
+    module.__dict__["SpoofedOrigin"] = SpoofedOrigin
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    with pytest.raises(ModuleNotFoundError):
+        deserialize_type(f"{module.__name__}.SpoofedOrigin[builtins.int]")
+
+    assert subscriptions == []
 
 
 def test_deserialize_type_accepts_explicit_allowed_type() -> None:

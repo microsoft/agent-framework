@@ -686,7 +686,7 @@ public sealed class AIProjectClientExtensionsTests
         // Add tools to the definition
         definition.Tools.Add(ResponseTool.CreateFunctionTool("create_tool", BinaryData.FromString("{}"), strictModeEnabled: false));
         definition.Tools.Add(new BingCustomSearchPreviewTool(new BingCustomSearchToolOptions([new BingCustomSearchOptions("connection-id", "instance-name")])));
-        definition.Tools.Add(new BrowserAutomationPreviewTool(new BrowserAutomationToolOptions(new BrowserAutomationToolConnectionOptions("id"))));
+        definition.Tools.Add(new BrowserAutomationTool(new BrowserAutomationToolOptions(new BrowserAutomationToolConnectionOptions("id"))));
         definition.Tools.Add(new A2APreviewTool { BaseUri = new Uri("https://test-uri.microsoft.com") });
         definition.Tools.Add(new BingGroundingTool(new BingGroundingSearchToolOptions([new BingGroundingSearchOptions("connection-id")])));
         definition.Tools.Add(new MicrosoftFabricPreviewTool(fabricToolOptions));
@@ -750,6 +750,31 @@ public sealed class AIProjectClientExtensionsTests
         // Assert
         Assert.NotNull(agent);
         Assert.IsType<FoundryAgent>(agent);
+    }
+
+    /// <summary>A partially supplied tool set reports all missing invocable functions from the agent definition.</summary>
+    [Fact]
+    public async Task AsAIAgent_WithPartialToolSet_ReportsAllMissingFunctionsAsync()
+    {
+        // Arrange
+        var definition = new DeclarativeAgentDefinition("test-model") { Instructions = "Test" };
+        foreach (string name in new[] { "lookup", "reserve", "cancel" })
+        {
+            definition.Tools.Add(ResponseTool.CreateFunctionTool(name, BinaryData.FromString("{}"), strictModeEnabled: false));
+        }
+
+        using var testClient = CreateTestAgentClientWithHandler(agentName: "test-agent", agentDefinitionResponse: definition);
+        var version = (await testClient.Client.AgentAdministrationClient.CreateAgentVersionAsync(
+            "test-agent", new ProjectsAgentVersionCreationOptions(definition))).Value;
+        var lookup = AIFunctionFactory.Create(() => "available", name: "lookup");
+
+        // Act
+        var exception = Assert.Throws<InvalidOperationException>(() => testClient.Client.AsAIAgent(version, tools: [lookup]));
+
+        // Assert
+        Assert.Contains("Function tool: reserve", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("Function tool: cancel", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("Function tool: lookup", exception.Message, StringComparison.Ordinal);
     }
 
     /// <summary>

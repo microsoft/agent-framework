@@ -69,7 +69,7 @@ internal sealed class ShellSession : IAsyncDisposable
 
     private readonly ResolvedShell _shell;
     private readonly string? _workingDirectory;
-    private readonly bool _confineWorkingDirectory;
+    private readonly bool _resetWorkingDirectoryEachCall;
     private readonly IReadOnlyDictionary<string, string?>? _environment;
     private readonly bool _cleanEnvironment;
     private readonly int _maxOutputBytes;
@@ -95,14 +95,14 @@ internal sealed class ShellSession : IAsyncDisposable
     public ShellSession(
         ResolvedShell shell,
         string? workingDirectory,
-        bool confineWorkingDirectory,
+        bool resetWorkingDirectoryEachCall,
         IReadOnlyDictionary<string, string?>? environment,
         bool cleanEnvironment,
         int maxOutputBytes)
     {
         this._shell = shell;
         this._workingDirectory = workingDirectory;
-        this._confineWorkingDirectory = confineWorkingDirectory;
+        this._resetWorkingDirectoryEachCall = resetWorkingDirectoryEachCall;
         this._environment = environment;
         this._cleanEnvironment = cleanEnvironment;
         this._maxOutputBytes = maxOutputBytes;
@@ -563,10 +563,11 @@ internal sealed class ShellSession : IAsyncDisposable
 
     private string BuildScript(string command, string sentinel)
     {
-        // Idempotent re-anchor: in confined mode every command is prefixed
-        // with a `cd` back to the configured workdir so a `cd` inside one
-        // command doesn't leak to the next.
-        var effective = this.MaybeReanchor(command);
+        // Idempotent reset: when enabled, every command is prefixed with a
+        // `cd` back to the configured workdir so a `cd` inside one command
+        // doesn't leak to the next. This only sets the starting directory;
+        // it does not restrict what the command can reach.
+        var effective = this.MaybeResetWorkingDirectory(command);
 
         if (this._shell.Kind == ShellKind.PowerShell)
         {
@@ -619,9 +620,9 @@ internal sealed class ShellSession : IAsyncDisposable
                $"printf '\\n{sentinel}_%s\\n' \"$__af_rc\"\n";
     }
 
-    private string MaybeReanchor(string command)
+    private string MaybeResetWorkingDirectory(string command)
     {
-        if (!this._confineWorkingDirectory || string.IsNullOrEmpty(this._workingDirectory))
+        if (!this._resetWorkingDirectoryEachCall || string.IsNullOrEmpty(this._workingDirectory))
         {
             return command;
         }

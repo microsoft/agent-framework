@@ -1,4 +1,4 @@
-# A2A Agent Protocol Selection
+﻿# A2A Agent Protocol Selection
 
 This sample demonstrates how to select the A2A protocol binding when creating an `AIAgent` from an A2A agent card.
 
@@ -28,7 +28,7 @@ The linked echo-agent does not expose gRPC. To select `GRPC`, use a server whose
 Set the following environment variable:
 
 ```powershell
-$env:A2A_AGENT_HOST="http://localhost:5000"  # Replace with your A2A agent server host
+$env:A2A_AGENT_HOST="https://your-a2a-agent-host"  # Replace with your A2A agent server host
 ```
 
 Optionally select a binding:
@@ -62,7 +62,9 @@ A2AGrpcClientRegistration.Register();
 
 var resolver = new A2ACardResolver(new Uri("https://agent.example.com/"));
 
+// Only allow the agent card to point to the same host we fetched it from.
 AIAgent agent = await resolver.GetAIAgentAsync(
+    allowedHosts: ["agent.example.com"],
     options: new A2AClientOptions
     {
         PreferredBindings = [ProtocolBindingNames.Grpc]
