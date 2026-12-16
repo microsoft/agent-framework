@@ -11,7 +11,7 @@ using Microsoft.Shared.Diagnostics;
 namespace Microsoft.Agents.AI.Hosting;
 
 /// <summary>
-/// An <see cref="AgentIsolationKeyProvider"/> that extracts an isolation key for agent-owned resources
+/// An <see cref="IsolationKeyProvider"/> that extracts an isolation key for agent-owned resources
 /// from a claim in the current user's identity, as provided by ASP.NET Core's <see cref="IHttpContextAccessor"/>.
 /// </summary>
 /// <remarks>
@@ -45,9 +45,9 @@ namespace Microsoft.Agents.AI.Hosting;
 /// to provide access to the current <see cref="HttpContext"/>.
 /// </para>
 /// </remarks>
-public class ClaimsIdentityAgentIsolationKeyProvider : AgentIsolationKeyProvider
+public sealed class ClaimsIdentityAgentIsolationKeyProvider : IsolationKeyProvider
 {
-    private readonly IHttpContextAccessor? _httpContextAccessor;
+    private readonly IHttpContextAccessor _httpContextAccessor;
     private readonly string _claimType;
 
     /// <summary>
@@ -57,15 +57,16 @@ public class ClaimsIdentityAgentIsolationKeyProvider : AgentIsolationKeyProvider
     /// The <see cref="IHttpContextAccessor"/> used to retrieve the current HTTP context and user claims.
     /// </param>
     /// <param name="options">The options for configuring the provider. If null, defaults are used.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="httpContextAccessor"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">
     /// <see cref="ClaimsIdentityAgentIsolationKeyProviderOptions.ClaimType"/> is null, empty, or whitespace.
     /// </exception>
     public ClaimsIdentityAgentIsolationKeyProvider(
-        IHttpContextAccessor? httpContextAccessor,
+        IHttpContextAccessor httpContextAccessor,
         ClaimsIdentityAgentIsolationKeyProviderOptions? options = null)
     {
+        this._httpContextAccessor = Throw.IfNull(httpContextAccessor);
         options ??= new ClaimsIdentityAgentIsolationKeyProviderOptions();
-        this._httpContextAccessor = httpContextAccessor;
         this._claimType = Throw.IfNullOrWhitespace(options.ClaimType);
     }
 
@@ -88,7 +89,7 @@ public class ClaimsIdentityAgentIsolationKeyProvider : AgentIsolationKeyProvider
     /// </remarks>
     public override ValueTask<string?> GetIsolationKeyAsync(CancellationToken cancellationToken = default)
     {
-        ClaimsPrincipal? user = this._httpContextAccessor?.HttpContext?.User;
+        ClaimsPrincipal? user = this._httpContextAccessor.HttpContext?.User;
         if (user?.Identity?.IsAuthenticated != true)
         {
             return new ValueTask<string?>((string?)null);

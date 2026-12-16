@@ -41,12 +41,46 @@ public sealed class FoundryFeatureUsageActivationTests : IDisposable
             testClient.Client,
             "memory-store",
             _ => new(new FoundryMemoryProviderScope("scope")));
-#if NET8_0_OR_GREATER
+#if NET10_0_OR_GREATER
         _ = new FoundryEvals(testClient.Client, "gpt-4o-mini");
 #endif
 
         // Assert
         Assert.Null(GetFeatureToken());
+    }
+
+    [Fact]
+    public async Task HostedEndpoint_ResponseClientsUseSameRouteAsync()
+    {
+        // Arrange
+        List<Uri?> requestUris = [];
+        using HttpHandlerAssert handler = new(request =>
+        {
+            requestUris.Add(request.RequestUri);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(TestDataUtil.GetOpenAIDefaultResponseJson(), Encoding.UTF8, "application/json"),
+            };
+        });
+        using HttpClient httpClient = CreateHttpClient(handler);
+        var options = new ProjectOpenAIClientOptions
+        {
+            AgentName = "test-agent",
+            Transport = new HttpClientPipelineTransport(httpClient),
+        };
+        var client = new ProjectOpenAIClient(
+            new Uri("https://test.services.ai.azure.com/api/projects/test"),
+            new FakeAuthenticationTokenProvider(),
+            options);
+
+        // Act
+        await client.GetProjectResponsesClient().CreateResponseAsync("model", "Hello");
+        await client.GetResponsesClient().CreateResponseAsync("model", "Hello");
+
+        // Assert
+        Assert.Equal(2, requestUris.Count);
+        Assert.Equal(requestUris[0], requestUris[1]);
+        Assert.Contains("/agents/test-agent/endpoint/protocols/openai/responses", requestUris[1]!.AbsolutePath, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -134,7 +168,7 @@ public sealed class FoundryFeatureUsageActivationTests : IDisposable
         AssertFeatureUsed(FeatureIndex.FoundryMemory);
     }
 
-#if NET8_0_OR_GREATER
+#if NET10_0_OR_GREATER
     [Fact]
     public async Task FoundryEvals_FirstEvaluationMarksFeatureAsync()
     {

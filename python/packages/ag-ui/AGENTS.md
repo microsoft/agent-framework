@@ -37,6 +37,8 @@ AG-UI protocol integration for building agent UIs with the AG-UI standard.
   `MESSAGES_SNAPSHOT`.
 - Inbound custom event aliases are accepted: `CUSTOM`, `CUSTOM_EVENT`, and `custom_event`.
 - Multimodal user inputs support both legacy (`text`, `binary`) and draft-style (`image`, `audio`, `video`, `document`) shapes.
+- Persisted multimodal snapshots use the legacy binary shape. With `ag-ui-protocol` 1.x, project them to media parts
+  for emitted events and normalize event messages back to the persisted shape.
 - Interrupted runs complete with `RUN_FINISHED.outcome.type == "interrupt"` and canonical `outcome.interrupts`; do not document or add new flows that depend on the legacy top-level `RUN_FINISHED.interrupt` field.
 - `Interrupt` and `ResumeEntry` come from the `ag-ui-protocol` package (`ag_ui.core`), not from an Agent Framework-specific interrupt model.
 - Tool approval interrupts, including approvals surfaced through workflow `request_info`, advertise standard
@@ -49,6 +51,10 @@ AG-UI protocol integration for building agent UIs with the AG-UI standard.
   `Agent.run` path, including Agent middleware, provider `before_run` preparation, and function middleware.
   `_approval_execution.py` tracks execution through existing function/chat middleware interfaces; it does not
   prepare providers or invoke the tools itself. `MiddlewareFailure` remains fatal.
+- `_approval_execution.py` does not predict the result group of a call that pauses for user input. Outer function
+  middleware and the function loop build that group after the approval middleware returns. The call settles when
+  the run stream delivers its terminal result (for example, the result paired with an OAuth consent request) and
+  returns to pending when the stream ends without one.
 - Programmatic `AgentFrameworkAgent.run(...)` and `run_agent_stream(...)` calls accept
   `function_invocation_kwargs` and preserve that tool-runtime context across approval resume. Adapter-local execution
   merges only that mapping, the wrapped agent's default `additional_function_arguments`, and the current run options
