@@ -889,3 +889,29 @@ class TestSerializationMixin:
         restored = DerivedWithDict.from_dict(data)
         assert restored.base_id == "b1"
         assert restored.derived_name == "d1"
+
+    def test_slot_overridden_by_raising_property_is_not_invoked(self):
+        """Test that reading slot descriptors does not invoke subclass property getters."""
+
+        class BaseSlot(SerializationMixin):
+            __slots__ = ("secret", "name")
+
+            def __init__(self, name: str):
+                self.name = name
+
+        class DerivedWithProperty(BaseSlot):
+            DEFAULT_EXCLUDE = {"secret"}
+            getter_called = False
+
+            @property
+            def secret(self) -> str:
+                DerivedWithProperty.getter_called = True
+                raise RuntimeError("property getter should not be called")
+
+        obj = DerivedWithProperty(name="ok")
+        assert obj.to_dict() == {"type": "derived_with_property", "name": "ok"}
+        assert DerivedWithProperty.getter_called is False
+
+        BaseSlot.__dict__["secret"].__set__(obj, "hidden")
+        assert obj.to_dict() == {"type": "derived_with_property", "name": "ok"}
+        assert DerivedWithProperty.getter_called is False

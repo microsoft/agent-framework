@@ -231,15 +231,29 @@ def _serialize_value(
 
 
 def _iter_instance_fields(instance: Any) -> dict[str, Any]:
-    """Return attributes stored in ``__dict__`` or slots."""
+    """Return attributes stored in ``__dict__`` or slot descriptors."""
     fields = dict(getattr(instance, "__dict__", {}))
-    for cls in type(instance).__mro__:
+    instance_type = type(instance)
+    for cls in instance_type.__mro__:
         slots = cls.__dict__.get("__slots__", ())
         if isinstance(slots, str):
             slots = (slots,)
         for field_name in slots:
-            if field_name not in {"__dict__", "__weakref__"} and hasattr(instance, field_name):
-                fields[field_name] = getattr(instance, field_name)
+            if field_name in {"__dict__", "__weakref__"}:
+                continue
+            attr_name = (
+                f"_{cls.__name__.lstrip('_')}{field_name}"
+                if field_name.startswith("__") and not field_name.endswith("__")
+                else field_name
+            )
+            descriptor = cls.__dict__.get(attr_name)
+            if descriptor is None or not hasattr(descriptor, "__get__"):
+                continue
+            try:
+                value = descriptor.__get__(instance, instance_type)
+            except AttributeError:
+                continue
+            fields.setdefault(attr_name, value)
     return fields
 
 
