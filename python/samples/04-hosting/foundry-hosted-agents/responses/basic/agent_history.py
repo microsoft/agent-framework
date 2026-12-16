@@ -1,12 +1,11 @@
 # Copyright (c) Microsoft. All rights reserved.
 
-"""Use MAF history in AgentSession instead of replaying Responses history."""
+"""Use Microsoft Agent Framework history in AgentSession instead of replaying Responses history."""
 
 import os
 
 from agent_framework import Agent, InMemoryHistoryProvider
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_foundry_hosting import ResponsesHostServer
+from agent_framework.foundry import FoundryChatClient, ResponsesHostServer
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
 
@@ -24,7 +23,7 @@ def main() -> None:
         context_providers=[InMemoryHistoryProvider()],
         default_options={"store": False},
     )
-    ResponsesHostServer(agent=agent, history_source="agent").run()
+    ResponsesHostServer(agent=agent, history_source="agent_managed").run()
 
 
 if __name__ == "__main__":

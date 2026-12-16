@@ -631,7 +631,9 @@ async def test_responses_agent_rejects_per_call_transport_arguments(stream: bool
     responses = pytest.importorskip(
         "agent_framework_hosting_responses", reason="Requires the Responses hosting package"
     )
-    run = responses.responses_to_run({"input": "hi", "stream": stream, argument: value})
+    run = responses.responses_to_run(
+        {"input": "hi", "stream": stream, argument: value}, allowed_options=responses.ALL_RESPONSES_OPTIONS
+    )
     assert run["options"][argument] == value
     client, server = make_client()
     agent = Agent(client=client)
@@ -663,7 +665,7 @@ async def test_responses_agent_preserves_normal_options_and_configured_endpoint(
     }
     if include_nulls:
         body.update(dict.fromkeys(["http_headers", "retries", "server_url", "timeout_ms"]))
-    run = responses.responses_to_run(body)
+    run = responses.responses_to_run(body, allowed_options=responses.ALL_RESPONSES_OPTIONS)
     assert run["options"] == {"max_tokens": 32, "temperature": 0.5, "safe_prompt": True}
     server = MockMistral(
         [

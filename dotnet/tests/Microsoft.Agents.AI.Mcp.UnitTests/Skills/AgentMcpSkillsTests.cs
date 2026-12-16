@@ -14,6 +14,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
 using Moq;
 
 namespace Microsoft.Agents.AI.Skills.Mcp.UnitTests;
@@ -2003,9 +2004,9 @@ public sealed partial class AgentMcpSkillsTests
     /// </summary>
 #pragma warning disable MCPEXP002 // Custom extension methods require raw server request handlers.
     private static InMemoryMcpServer CreateServer(
-        Func<JsonRpcRequest, CancellationToken, ValueTask<JsonNode?>> listHandler,
+        McpRequestHandler<JsonNode?, JsonNode?> listHandler,
         Func<string, CancellationToken, ValueTask<ReadResourceResult>>? readHandler = null,
-        Func<JsonRpcRequest, CancellationToken, ValueTask<JsonNode?>>? getHandler = null) =>
+        McpRequestHandler<JsonNode?, JsonNode?>? getHandler = null) =>
         new(builder => builder.WithReadResourceHandler(async (request, token) =>
         {
             ReadResourceResult result = readHandler is not null

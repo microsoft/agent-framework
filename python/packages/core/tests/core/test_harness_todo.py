@@ -257,14 +257,14 @@ async def test_todo_provider_runs_with_file_store(tmp_path: Path, chat_client_ba
     add_todos = _tool_by_name(tools, "todos_add")
     get_all_todos = _tool_by_name(tools, "todos_get_all")
 
-    await add_todos.invoke(arguments={"todos": [{"title": "Persist me"}]})  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    await add_todos.invoke(arguments={"todos": [{"title": "Persist me"}]})  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     state_path = tmp_path / "session-1" / "todos.todo.json"
     assert state_path.exists()
     persisted = json.loads(state_path.read_text(encoding="utf-8"))
     assert persisted["items"] == [{"id": 1, "title": "Persist me", "description": None, "is_complete": False}]
     assert persisted["next_id"] == 2
 
-    get_all_result = await get_all_todos.invoke()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    get_all_result = await get_all_todos.invoke()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert json.loads(get_all_result[0].text) == [
         {"id": 1, "title": "Persist me", "description": None, "is_complete": False}
     ]
@@ -291,7 +291,7 @@ async def test_todo_provider_tools_manage_session_state(
     get_remaining_todos = _tool_by_name(tools, "todos_get_remaining")
     get_all_todos = _tool_by_name(tools, "todos_get_all")
 
-    add_result = await add_todos.invoke(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    add_result = await add_todos.invoke(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         arguments={
             "todos": [
                 {"title": "  Write tests  ", "description": "  Cover stores  "},
@@ -304,18 +304,18 @@ async def test_todo_provider_tools_manage_session_state(
         {"id": 2, "title": "Ship feature", "description": None, "is_complete": False},
     ]
 
-    complete_result = await complete_todos.invoke(arguments={"items": [{"id": 1, "reason": "Tests written"}]})  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    complete_result = await complete_todos.invoke(arguments={"items": [{"id": 1, "reason": "Tests written"}]})  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert json.loads(complete_result[0].text) == {"completed": 1}
 
-    remaining_result = await get_remaining_todos.invoke()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    remaining_result = await get_remaining_todos.invoke()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert json.loads(remaining_result[0].text) == [
         {"id": 2, "title": "Ship feature", "description": None, "is_complete": False}
     ]
 
-    remove_result = await remove_todos.invoke(arguments={"ids": [2]})  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    remove_result = await remove_todos.invoke(arguments={"ids": [2]})  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert json.loads(remove_result[0].text) == {"removed": 1}
 
-    get_all_result = await get_all_todos.invoke()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    get_all_result = await get_all_todos.invoke()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert json.loads(get_all_result[0].text) == [
         {"id": 1, "title": "Write tests", "description": "Cover stores", "is_complete": True}
     ]
@@ -340,15 +340,15 @@ async def test_todo_provider_serializes_concurrent_mutations(
     complete_todos = _tool_by_name(tools, "todos_complete")
     get_all_todos = _tool_by_name(tools, "todos_get_all")
 
-    await add_todos.invoke(arguments={"todos": [{"title": f"Existing {index}"} for index in range(1, 6)]})  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    await add_todos.invoke(arguments={"todos": [{"title": f"Existing {index}"} for index in range(1, 6)]})  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     await asyncio.gather(
-        add_todos.invoke(arguments={"todos": [{"title": "Add A1"}, {"title": "Add A2"}]}),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        add_todos.invoke(arguments={"todos": [{"title": "Add B1"}, {"title": "Add B2"}]}),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        complete_todos.invoke(arguments={"items": [{"id": i, "reason": "Done"} for i in range(1, 6)]}),  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        add_todos.invoke(arguments={"todos": [{"title": "Add A1"}, {"title": "Add A2"}]}),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        add_todos.invoke(arguments={"todos": [{"title": "Add B1"}, {"title": "Add B2"}]}),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        complete_todos.invoke(arguments={"items": [{"id": i, "reason": "Done"} for i in range(1, 6)]}),  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     )
 
-    get_all_result = await get_all_todos.invoke()  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    get_all_result = await get_all_todos.invoke()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     payload = json.loads(get_all_result[0].text)
     ids = [item["id"] for item in payload]
 
@@ -376,7 +376,7 @@ def test_todo_harness_graduated_classes_are_not_experimental() -> None:
     assert ".. warning:: Experimental" not in TodoProvider.__doc__
 
     # TodoFileStore remains opt-in and experimental.
-    assert TodoFileStore.__feature_id__ == ExperimentalFeature.HARNESS.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert TodoFileStore.__feature_id__ == ExperimentalFeature.HARNESS.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert TodoFileStore.__doc__ is not None
     assert ".. warning:: Experimental" in TodoFileStore.__doc__
 

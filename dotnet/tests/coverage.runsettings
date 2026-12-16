@@ -6,6 +6,11 @@
       <DataCollector friendlyName="Code Coverage">
         <Configuration>
           <CodeCoverage>
+            <Sources>
+              <Exclude>
+                <Source>(^|[\\/])dotnet[\\/]samples[\\/]</Source>
+              </Exclude>
+            </Sources>
             <Attributes>
               <Exclude>
                 <Attribute>^System\.CodeDom\.Compiler\.GeneratedCodeAttribute$</Attribute>
