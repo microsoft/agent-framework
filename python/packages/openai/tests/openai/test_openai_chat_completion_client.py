@@ -29,7 +29,7 @@ from agent_framework import (
 from agent_framework._telemetry import FeatureIndex as CoreFeatureIndex
 from agent_framework._telemetry import mark_feature_used
 from agent_framework.exceptions import ChatClientException, SettingNotFoundError
-from openai import AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient
+from openai import AsyncAzureOpenAI, AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient
 from openai.types.chat.chat_completion import ChatCompletion, Choice
 from openai.types.chat.chat_completion_message import ChatCompletionMessage
 from pydantic import BaseModel
@@ -1991,10 +1991,20 @@ def test_tool_choice_required_with_function_name(
 
 @pytest.mark.parametrize("mode", ["auto", "required"])
 @pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("allowed_tools", [["lookup_order"], ["lookup_order", "issue_refund"], []])
+@pytest.mark.parametrize(
+    ("route", "allowed_tools"),
+    [
+        ("openai", ["lookup_order"]),
+        ("openai", ["lookup_order", "issue_refund"]),
+        ("openai", []),
+        ("azure_deployment", ["lookup_order"]),
+        ("azure_v1", ["lookup_order"]),
+    ],
+)
 async def test_tool_choice_allowed_tools(
     mode: Literal["auto", "required"],
     streaming: bool,
+    route: str,
     allowed_tools: list[str],
     openai_unit_test_env: dict[str, str],
 ) -> None:
@@ -2013,6 +2023,10 @@ async def test_tool_choice_allowed_tools(
         return "refunded"
 
     def respond(request: Any) -> Any:
+        if route == "azure_deployment":
+            assert request.url.path == "/openai/deployments/test-model/chat/completions"
+        elif route == "azure_v1":
+            assert request.url.path == "/openai/v1/chat/completions"
         requests.append(json.loads(request.content))
         response = {
             "id": "chatcmpl-test",
@@ -2035,9 +2049,19 @@ async def test_tool_choice_allowed_tools(
             )
         return httpx.Response(200, json=response)
 
-    async with AsyncOpenAI(
-        api_key="test-key", http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    ) as sdk_client:
+    endpoint = "https://test.openai.azure.com"
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    if route == "azure_deployment":
+        sdk_client = AsyncAzureOpenAI(
+            api_key="test-key", azure_endpoint=endpoint, api_version="2024-12-01-preview", http_client=http_client
+        )
+    else:
+        sdk_client = AsyncOpenAI(
+            api_key="test-key",
+            base_url=f"{endpoint}/openai/v1/" if route == "azure_v1" else None,
+            http_client=http_client,
+        )
+    async with sdk_client:
         client = OpenAIChatCompletionClient(model="test-model", async_client=sdk_client)
         messages = [Message(role="user", contents=["Check order ORD-123456"])]
         options: ChatOptions = {
@@ -2051,6 +2075,10 @@ async def test_tool_choice_allowed_tools(
 
     assert response.text == "delivered"
     assert len(requests) == 1
+    if route == "azure_deployment":
+        assert [declared_tool["function"]["name"] for declared_tool in requests[0]["tools"]] == allowed_tools
+        assert requests[0]["tool_choice"] == mode
+        return
     assert [declared_tool["function"]["name"] for declared_tool in requests[0]["tools"]] == [
         "lookup_order",
         "issue_refund",
@@ -2062,6 +2090,29 @@ async def test_tool_choice_allowed_tools(
             "tools": [{"type": "function", "function": {"name": name}} for name in allowed_tools],
         },
     }
+
+
+@pytest.mark.parametrize("allowed_tools", [[], ["unknown"]])
+async def test_azure_deployment_rejects_unmatched_allowed_tools(
+    allowed_tools: list[str], openai_unit_test_env: dict[str, str]
+) -> None:
+    """Never widen a restriction when no declared function is allowed."""
+    from agent_framework.exceptions import ChatClientInvalidRequestException
+
+    client = OpenAIChatCompletionClient(
+        model="test-model", azure_endpoint="https://test.openai.azure.com", api_key="test-key"
+    )
+    try:
+        with pytest.raises(ChatClientInvalidRequestException, match="allowed_tools"):
+            client._prepare_options(
+                [Message(role="user", contents=["Check order"])],
+                {
+                    "tools": [{"type": "function", "function": {"name": "lookup_order"}}],
+                    "tool_choice": {"mode": "required", "allowed_tools": allowed_tools},
+                },
+            )
+    finally:
+        await client.close()
 
 
 def test_tool_choice_auto_dict_without_allowed_tools(

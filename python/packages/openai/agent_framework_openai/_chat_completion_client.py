@@ -860,13 +860,28 @@ class RawOpenAIChatCompletionClient(
                         "function": {"name": func_name},
                     }
                 elif mode in ("auto", "required") and (allowed := tool_mode.get("allowed_tools")) is not None:
-                    run_options["tool_choice"] = {
-                        "type": "allowed_tools",
-                        "allowed_tools": {
-                            "mode": mode,
-                            "tools": [{"type": "function", "function": {"name": name}} for name in allowed],
-                        },
-                    }
+                    # Azure deployment routes lack allowed_tools. Azure /openai/v1 uses AsyncOpenAI.
+                    if isinstance(self.client, AsyncAzureOpenAI):
+                        run_options["tools"] = [
+                            tool
+                            for tool in run_options["tools"]
+                            if isinstance(tool, Mapping)
+                            and tool.get("type") == "function"
+                            and tool.get("function", {}).get("name") in allowed
+                        ]
+                        if not run_options["tools"]:
+                            raise ChatClientInvalidRequestException(
+                                "Azure Chat Completions requires allowed_tools to match at least one declared function."
+                            )
+                        run_options["tool_choice"] = mode
+                    else:
+                        run_options["tool_choice"] = {
+                            "type": "allowed_tools",
+                            "allowed_tools": {
+                                "mode": mode,
+                                "tools": [{"type": "function", "function": {"name": name}} for name in allowed],
+                            },
+                        }
                 else:
                     run_options["tool_choice"] = mode
 
