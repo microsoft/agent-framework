@@ -1,5 +1,7 @@
 ﻿// Copyright (c) Microsoft. All rights reserved.
 
+#pragma warning disable MEAI001 // HostedMcpServerTool is experimental
+
 using System.ComponentModel;
 using Azure;
 using Azure.AI.Extensions.OpenAI;
@@ -40,6 +42,7 @@ AIAgent agent = scenario switch
     "tool-calling" => CreateToolCallingAgent(projectClient, deployment),
     "tool-calling-approval" => CreateToolCallingApprovalAgent(projectClient, deployment),
     "mcp-toolbox" => CreateMcpToolboxAgent(projectClient, deployment),
+    "mcp-hosted" => CreateHostedMcpAgent(projectClient, deployment),
     "toolbox-oauth-consent" => CreateToolboxOAuthConsentAgent(projectClient, deployment),
     "custom-storage" => CreateCustomStorageAgent(projectClient, deployment),
     "memory" => await CreateMemoryAgentAsync(projectClient, deployment).ConfigureAwait(false),
@@ -73,11 +76,10 @@ if (!string.IsNullOrEmpty(port))
     builder.WebHost.UseUrls($"http://+:{port}");
 }
 
-builder.AddFoundryResponses(agent, configure: options =>
+builder.AddFoundryResponses(agent, options: new FoundryResponsesServerOptions
 {
-    options.ResilientBackground =
-        scenario is "resilient-workflow" or "steerable-long-running";
-    options.SteerableConversations = scenario == "steerable-long-running";
+    ResilientBackground = scenario is "resilient-workflow" or "steerable-long-running",
+    SteerableConversations = scenario == "steerable-long-running",
 });
 
 // Scenarios that consume a project toolbox set IT_TOOLBOX_NAME through their fixture.
@@ -85,7 +87,7 @@ builder.AddFoundryResponses(agent, configure: options =>
 var toolboxName = Environment.GetEnvironmentVariable("IT_TOOLBOX_NAME");
 if (!string.IsNullOrEmpty(toolboxName))
 {
-    builder.Services.AddFoundryToolboxes(credential, toolboxName);
+    builder.Services.AddFoundryToolboxService(credential, toolboxName);
 }
 
 var app = builder.Build();
@@ -147,15 +149,33 @@ static AIAgent CreateToolCallingApprovalAgent(AIProjectClient client, string dep
         ]);
 
 static AIAgent CreateMcpToolboxAgent(AIProjectClient client, string deployment) =>
-    // TODO: wire MCP toolbox client to https://learn.microsoft.com/api/mcp.
+    // FoundryToolboxService injects the tools from IT_TOOLBOX_NAME at request time.
     client.AsAIAgent(
         model: deployment,
-        instructions: "You are an assistant with access to Microsoft Learn documentation via MCP.",
+        instructions: "You have GitHub tools through a Foundry Toolbox. Use get_me for the current GitHub user.",
         name: "mcp-toolbox-agent",
-        description: "MCP toolbox test agent (placeholder).");
+        description: "Container-local Foundry Toolbox MCP contract test agent.");
+
+static AIAgent CreateHostedMcpAgent(AIProjectClient client, string deployment)
+{
+    AITool hostedMcp = new HostedMcpServerTool(
+        serverName: "microsoft_learn_hosted",
+        serverAddress: "https://learn.microsoft.com/api/mcp")
+    {
+        AllowedTools = ["microsoft_docs_search"],
+        ApprovalMode = HostedMcpServerToolApprovalMode.NeverRequire
+    };
+
+    return client.AsAIAgent(
+        model: deployment,
+        instructions: "Use microsoft_docs_search for Microsoft documentation.",
+        name: "mcp-hosted-agent",
+        description: "Inference-hosted MCP contract test agent.",
+        tools: [hostedMcp]);
+}
 
 // toolbox-oauth-consent scenario: a plain agent whose tools come from a pre-registered Foundry
-// toolbox (wired via AddFoundryToolboxes from IT_TOOLBOX_NAME). The toolbox's tool source requires
+// toolbox (wired via AddFoundryToolboxService from IT_TOOLBOX_NAME). The toolbox's tool source requires
 // per-user OAuth consent, so the first request that needs the tool surfaces an oauth_consent_request
 // instead of running the tool.
 static AIAgent CreateToolboxOAuthConsentAgent(AIProjectClient client, string deployment) =>
@@ -285,7 +305,7 @@ static Func<string, CancellationToken, Task<IEnumerable<TextSearchProvider.TextS
     };
 // user-identity scenario: returns USER-ID:<platform-user-key> without calling a model so the
 // assertion works even when the subscription has no OpenAI chat deployment. The hosting layer
-// writes HostedSessionContext from x-agent-user-id before RunCoreAsync.
+// associates x-agent-user-id with the AgentSession before RunCoreAsync.
 static AIAgent CreateUserIdentityAgent(AIProjectClient _, string __) =>
     new UserIdentityEchoAgent();
 
@@ -313,10 +333,10 @@ static AIAgent CreateSessionFilesAgent(AIProjectClient client, string deployment
             AIFunctionFactory.Create(ReadFile)
         ]);
 
-// Memory scenario. The agent uses FoundryMemoryProvider scoped per user via the
-// HostedSessionContext that the hosting layer applies from the platform isolation headers.
-// In production the platform sets the headers; here we rely on the default
-// PlatformHostedSessionIsolationKeyProvider that AgentFrameworkResponseHandler resolves.
+// Memory scenario. The agent uses FoundryMemoryProvider scoped by the trusted user id that the
+// hosting layer associates with the AgentSession from the platform isolation headers.
+// In production the platform sets the headers; the hosting layer resolves the same platform context
+// in this integration container.
 static async Task<AIAgent> CreateMemoryAgentAsync(AIProjectClient client, string deployment)
 {
     var embedding = Environment.GetEnvironmentVariable("AZURE_AI_EMBEDDING_DEPLOYMENT_NAME") ?? "text-embedding-ada-002";
@@ -325,7 +345,7 @@ static async Task<AIAgent> CreateMemoryAgentAsync(AIProjectClient client, string
     var memoryProvider = new FoundryMemoryProvider(
         client,
         memoryStoreName,
-        stateInitializer: HostedFoundryMemoryProviderScopes.PerUser());
+        stateInitializer: CreatePerUserMemoryState);
 
     await memoryProvider.EnsureMemoryStoreCreatedAsync(deployment, embedding, "Memory store for hosted-memory IT scenario.").ConfigureAwait(false);
 
@@ -339,6 +359,17 @@ static async Task<AIAgent> CreateMemoryAgentAsync(AIProjectClient client, string
         },
         AIContextProviders = [memoryProvider]
     });
+}
+
+static FoundryMemoryProvider.State CreatePerUserMemoryState(AgentSession? session)
+{
+    string userId =
+        session?.GetFoundryHostedUserId()
+        ?? throw new InvalidOperationException(
+            "Foundry hosted user identity is required to scope memories.");
+
+    return new FoundryMemoryProvider.State(
+        new FoundryMemoryProviderScope(userId));
 }
 
 // Agent skills scenario. Uses AgentSkillsProvider with two bundled Contoso Outdoors skills

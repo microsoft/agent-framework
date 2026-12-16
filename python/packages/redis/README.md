@@ -18,9 +18,8 @@ records. Import them from `agent_framework.redis` or `agent_framework_redis`.
 
 ## Install
 
-Supports Python 3.11–3.14. Python 3.10 installation remains permitted, but
-compatibility is not guaranteed. RedisVL currently declares `Requires-Python <3.15`,
-so pip cannot install this connector on Python 3.15 yet:
+Supports Python 3.11–3.15. Python 3.15 requires RedisVL 0.31; earlier Python
+versions can use older compatible RedisVL releases:
 
 ```bash
 pip install agent-framework-redis --pre
@@ -73,13 +72,15 @@ with `SecretString`; use `rediss://` when your server requires TLS.
 `RedisHistoryProvider` can create its own client from a URL or credential
 provider, or borrow a standalone `redis.asyncio.Redis` client configured with
 `decode_responses=True`. A borrowed client lets the application configure
-connection policy such as bounded timeouts and health checks. It remains
-caller-owned and must not be combined with `redis_url` or `credential_provider`.
+connection policy such as bounded timeouts and health checks. It takes
+precedence over `redis_url`, `credential_provider`, and the individual
+connection settings, which are ignored, and remains caller-owned.
 Retry behavior also remains caller-controlled; transcript appends are not
 idempotent if a client replays a write after an ambiguous connection loss.
 
 For vector storage, you may supply a standalone `redis.asyncio.Redis` client using
-`decode_responses=False` and RESP2. Both URL-created and supplied clients must use
+`decode_responses=False` and `protocol=2`. Redis 8 defaults to RESP3, so set
+`protocol=2` explicitly on supplied clients. Both URL-created and supplied clients must use
 strict UTF-8 encoding (`encoding="utf-8"`, `encoding_errors="strict"`, the defaults)
 so Unicode keys and string fields round-trip without lossy conversions.
 Incompatible encoding or database settings are rejected before connecting.

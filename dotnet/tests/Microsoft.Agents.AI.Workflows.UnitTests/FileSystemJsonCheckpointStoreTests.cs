@@ -82,6 +82,48 @@ public sealed class FileSystemJsonCheckpointStoreTests
 {
     public static JsonElement TestData => JsonSerializer.SerializeToElement(new { test = "data" });
 
+    /// <summary>A new store creates its directory and releases its exclusive index lock on disposal.</summary>
+    [Fact]
+    public async Task Store_CreatesDirectoryAndAllowsReopeningAfterDisposeAsync()
+    {
+        // Arrange
+        using TempDirectory tempDirectory = new();
+        DirectoryInfo checkpointDirectory = new(Path.Combine(tempDirectory.FullName, "checkpoints"));
+        Assert.False(checkpointDirectory.Exists);
+        const string SessionId = "durable-session";
+
+        // Act
+        CheckpointInfo checkpoint;
+        using (var store = new FileSystemJsonCheckpointStore(checkpointDirectory))
+        {
+            var conflict = Assert.Throws<InvalidOperationException>(() =>
+            {
+                using var overlapping = new FileSystemJsonCheckpointStore(checkpointDirectory);
+            });
+            Assert.Contains("already in use", conflict.Message, StringComparison.Ordinal);
+            checkpoint = await store.CreateCheckpointAsync(SessionId, TestData);
+        }
+
+        using var reopened = new FileSystemJsonCheckpointStore(checkpointDirectory);
+        var saved = await reopened.RetrieveCheckpointAsync(SessionId, checkpoint);
+
+        // Assert
+        Assert.Equal("data", saved.GetProperty("test").GetString());
+    }
+
+    /// <summary>Closing a checkpoint store prevents further writes through the old instance.</summary>
+    [Fact]
+    public async Task CreateCheckpointAsync_AfterDispose_RejectsWriteAsync()
+    {
+        // Arrange
+        using TempDirectory tempDirectory = new();
+        using var store = new FileSystemJsonCheckpointStore(tempDirectory);
+        store.Dispose();
+
+        // Act and Assert
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await store.CreateCheckpointAsync("closed", TestData));
+    }
+
     [Fact]
     public async Task CreateCheckpointAsync_ShouldPersistIndexToDiskBeforeDisposeAsync()
     {

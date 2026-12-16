@@ -80,35 +80,41 @@ static async Task RunScenarioAsync(
         ContinuationToken = responseToken,
     };
 
-    try
+    // Exit and dispose the follow SSE stream before interrupting the hosted process.
+    // System.ClientModel automatically reconnects idempotent GET SSE streams until cancellation;
+    // stopping the server while still inside the loop stalls on reconnect because the replacement
+    // server is not started until step 5. Closing the stream first also matches the /shutdown contract.
+    bool reachedInterruptPoint = false;
+    await foreach (AgentResponseUpdate update in agent.RunStreamingAsync(session, followOptions, cancellationToken))
     {
-        await foreach (AgentResponseUpdate update in agent.RunStreamingAsync(session, followOptions, cancellationToken))
+        if (!string.IsNullOrEmpty(update.Text))
         {
-            if (!string.IsNullOrEmpty(update.Text))
-            {
-                Console.WriteLine($"      {update.Text}");
-            }
+            Console.WriteLine($"      {update.Text}");
+        }
 
-            if (update.Text.Contains(interruptNumberMessage, StringComparison.OrdinalIgnoreCase))
-            {
-                if (interruptionKind == InterruptionKind.Crash)
-                {
-                    Console.WriteLine("      Killing / crashing the server ...");
-                    await serverManager.CrashServerAsync();
-                    serverManager.DeleteStaleStreamLocks();
-                }
-                else
-                {
-                    Console.WriteLine("      Shutting down the server ...");
-                    await serverManager.RequestShutdownAsync(cancellationToken);
-                    await serverManager.WaitForServerExitAsync(cancellationToken);
-                }
-            }
+        if (update.Text.Contains(interruptNumberMessage, StringComparison.OrdinalIgnoreCase))
+        {
+            reachedInterruptPoint = true;
+            break;
         }
     }
-    catch
+
+    if (!reachedInterruptPoint)
     {
-        Console.WriteLine("      The connection was interrupted.");
+        throw new InvalidOperationException(
+            $"The response stream ended before emitting operation {interruptNumberMessage}.");
+    }
+
+    if (interruptionKind == InterruptionKind.Crash)
+    {
+        Console.WriteLine("      Killing / crashing the server ...");
+        await serverManager.CrashServerAsync();
+    }
+    else
+    {
+        Console.WriteLine("      Shutting down the server ...");
+        await serverManager.RequestShutdownAsync(cancellationToken);
+        await serverManager.WaitForServerExitAsync(cancellationToken);
     }
 
     Console.WriteLine($"[{interruptionKind} 5/6] Starting the replacement server...");

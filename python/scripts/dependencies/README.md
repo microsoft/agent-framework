@@ -40,7 +40,10 @@ Run the commands below from the `python/` directory.
 
 - `upgrade_dev_dependencies.py`
   - Refreshes exact dev dependency pins across the root `pyproject.toml` and package `pyproject.toml` files.
-  - Reuses the same version-selection logic as the upper-bound tooling so direct dev-tooling refreshes and dependency-range expansion stay consistent.
+  - Uses the same uv-based candidate selection as the upper-bound tooling and validates proposed workspace and tool
+    pins in a temporary copy before writing changes.
+  - Leaves a pin unchanged when uv needs different versions across supported environments.
+  - Universal resolution validates lockability, not installation on every Python version and platform.
 
 - `_dependency_bounds_lower_impl.py`
   - Package-scoped lower-bound optimizer.
