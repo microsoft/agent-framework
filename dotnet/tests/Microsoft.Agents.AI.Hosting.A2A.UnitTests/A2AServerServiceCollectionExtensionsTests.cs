@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using A2A;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Moq;
 using Moq.Protected;
 
@@ -61,6 +62,47 @@ public sealed class A2AServerServiceCollectionExtensionsTests
     }
 
     /// <summary>
+    /// Verifies that an agent registered through the host builder replies in the requested conversation
+    /// when the request contains an empty list of task references.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AddA2AServer_WithHostBuilder_UsesRequestedContextWithoutTaskAsync(bool registerByName)
+    {
+        // Arrange
+        const string AgentName = "host-builder-agent";
+        const string ContextId = "test-conversation";
+        HostApplicationBuilder builder = Host.CreateApplicationBuilder();
+        AIAgent agent = CreateAgentMockForRequests(AgentName).Object;
+        if (registerByName)
+        {
+            builder.Services.AddKeyedSingleton(AgentName, agent);
+            builder.AddA2AServer(AgentName);
+        }
+        else
+        {
+            builder.AddA2AServer(agent);
+        }
+
+        await using var provider = builder.Services.BuildServiceProvider();
+        var server = provider.GetRequiredKeyedService<A2AServer>(AgentName);
+        SendMessageRequest request = CreateTestSendMessageRequest();
+        request.Message.ContextId = ContextId;
+        request.Message.ReferenceTaskIds = [];
+
+        // Act
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        SendMessageResponse response = await server.SendMessageAsync(request, requestContext: null, cts.Token);
+
+        // Assert
+        Assert.Equal(SendMessageResponseCase.Message, response.PayloadCase);
+        Message message = Assert.IsType<Message>(response.Message);
+        Assert.Equal(ContextId, message.ContextId);
+        Assert.Equal("Test response", Assert.Single(message.Parts).Text);
+    }
+
+    /// <summary>
     /// Verifies that when no ITaskStore or AgentSessionStore are registered,
     /// AddA2AServer falls back to noop session store default and resolves successfully.
     /// </summary>
@@ -82,19 +124,18 @@ public sealed class A2AServerServiceCollectionExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that when a custom ITaskStore is registered, AddA2AServer uses it
-    /// instead of the default InMemoryTaskStore.
+    /// Verifies that the default handler does not resolve a registered task store.
     /// </summary>
     [Fact]
-    public async Task AddA2AServer_WithCustomTaskStore_ResolvesSuccessfullyAsync()
+    public async Task AddA2AServer_WithDefaultHandler_DoesNotResolveTaskStoreAsync()
     {
         // Arrange
-        const string AgentName = "custom-taskstore-agent";
+        const string AgentName = "default-handler-agent";
         var services = new ServiceCollection();
         services.AddKeyedSingleton(AgentName, (_, _) => CreateAgentMock(AgentName).Object);
 
-        var mockTaskStore = new Mock<ITaskStore>();
-        services.AddKeyedSingleton(AgentName, mockTaskStore.Object);
+        services.AddKeyedSingleton<ITaskStore>(AgentName, (_, _) =>
+            throw new InvalidOperationException("The default handler must not resolve the task store."));
 
         // Act
         services.AddA2AServer(AgentName);
@@ -106,7 +147,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that when an AgentIsolationKeyProvider is registered, task operations
+    /// Verifies that when an IsolationKeyProvider is registered, task operations
     /// use scoped identifiers (DI wiring test).
     /// </summary>
     [Fact]
@@ -119,6 +160,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
 
         var services = new ServiceCollection();
         services.AddKeyedSingleton(AgentName, (_, _) => CreateAgentMock(AgentName).Object);
+        services.AddKeyedSingleton(AgentName, Mock.Of<IAgentHandler>());
 
         var mockTaskStore = new Mock<ITaskStore>();
         mockTaskStore
@@ -126,7 +168,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
             .ReturnsAsync(new AgentTask { Id = TaskId, ContextId = $"{IsolationKey}::ctx-1", Status = new global::A2A.TaskStatus { State = TaskState.Completed } });
         services.AddKeyedSingleton(AgentName, mockTaskStore.Object);
 
-        var mockKeyProvider = new Mock<AgentIsolationKeyProvider>();
+        var mockKeyProvider = new Mock<IsolationKeyProvider>();
         mockKeyProvider
             .Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(IsolationKey);
@@ -137,7 +179,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         var server = provider.GetRequiredKeyedService<A2AServer>(AgentName);
 
         // Act
-        var result = await server.GetTaskAsync(new GetTaskRequest { Id = TaskId });
+        var result = await server.GetTaskAsync(new GetTaskRequest { Id = TaskId }, requestContext: null);
 
         // Assert - the inner store received the scoped task ID
         mockTaskStore.Verify(s => s.GetTaskAsync($"{IsolationKey}::{TaskId}", It.IsAny<CancellationToken>()), Times.Once);
@@ -157,13 +199,14 @@ public sealed class A2AServerServiceCollectionExtensionsTests
 
         var services = new ServiceCollection();
         services.AddKeyedSingleton(AgentName, (_, _) => CreateAgentMock(AgentName).Object);
+        services.AddKeyedSingleton(AgentName, Mock.Of<IAgentHandler>());
 
         var mockInnerStore = new Mock<ITaskStore>();
         mockInnerStore
             .Setup(s => s.GetTaskAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new AgentTask { Id = TaskId, ContextId = $"{IsolationKey}::ctx-1", Status = new global::A2A.TaskStatus { State = TaskState.Completed } });
 
-        var mockKeyProvider = new Mock<AgentIsolationKeyProvider>();
+        var mockKeyProvider = new Mock<IsolationKeyProvider>();
         mockKeyProvider
             .Setup(p => p.GetIsolationKeyAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(IsolationKey);
@@ -178,7 +221,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         var server = provider.GetRequiredKeyedService<A2AServer>(AgentName);
 
         // Act
-        var result = await server.GetTaskAsync(new GetTaskRequest { Id = TaskId });
+        var result = await server.GetTaskAsync(new GetTaskRequest { Id = TaskId }, requestContext: null);
 
         // Assert - only single scoping occurred (not alice::alice::task-1)
         mockInnerStore.Verify(s => s.GetTaskAsync($"{IsolationKey}::{TaskId}", It.IsAny<CancellationToken>()), Times.Once);
@@ -206,7 +249,6 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         await using var provider = services.BuildServiceProvider();
         var server = provider.GetKeyedService<A2AServer>(AgentName);
         Assert.NotNull(server);
-        mockSessionStore.Verify(s => s.GetService(typeof(IsolationKeyScopedAgentSessionStore), null), Times.Once);
     }
 
     /// <summary>
@@ -250,7 +292,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         services.AddA2AServer(AgentName, options =>
         {
             callbackInvoked = true;
-            options.AgentRunMode = AgentRunMode.ReturnTask;
+            options.ServerOptions = new A2AServerOptions { SupportsStreaming = false };
         });
 
         // Assert - callback is invoked during resolution
@@ -314,12 +356,12 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         // Act
         var streamingException = await Assert.ThrowsAsync<A2AException>(async () =>
         {
-            await foreach (var _ in server.SendStreamingMessageAsync(CreateTestSendMessageRequest(), cts.Token))
+            await foreach (var _ in server.SendStreamingMessageAsync(CreateTestSendMessageRequest(), requestContext: null, cts.Token))
             {
                 Assert.Fail("A server with streaming disabled must not return stream events.");
             }
         });
-        var inputException = await Assert.ThrowsAsync<A2AException>(() => server.SendMessageAsync(imageRequest, cts.Token));
+        var inputException = await Assert.ThrowsAsync<A2AException>(() => server.SendMessageAsync(imageRequest, requestContext: null, cts.Token));
 
         // Assert
         Assert.Equal(A2AErrorCode.UnsupportedOperation, streamingException.ErrorCode);
@@ -350,9 +392,9 @@ public sealed class A2AServerServiceCollectionExtensionsTests
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
         // Act
-        var textResponse = await textOnlyServer.SendMessageAsync(CreateTestSendMessageRequest(), cts.Token);
+        var textResponse = await textOnlyServer.SendMessageAsync(CreateTestSendMessageRequest(), requestContext: null, cts.Token);
         var imageResponses = new List<StreamResponse>();
-        await foreach (var response in defaultServer.SendStreamingMessageAsync(imageRequest, cts.Token))
+        await foreach (var response in defaultServer.SendStreamingMessageAsync(imageRequest, requestContext: null, cts.Token))
         {
             imageResponses.Add(response);
         }
@@ -480,7 +522,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
 
         // Act
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var response = await server.SendMessageAsync(CreateTestSendMessageRequest(), cts.Token);
+        var response = await server.SendMessageAsync(CreateTestSendMessageRequest(), requestContext: null, cts.Token);
 
         // Assert - the custom handler was invoked, not the default A2AAgentHandler
         mockHandler.Verify(
@@ -529,7 +571,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
 
         // Act
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var response = await server.SendMessageAsync(CreateTestSendMessageRequest(), cts.Token);
+        var response = await server.SendMessageAsync(CreateTestSendMessageRequest(), requestContext: null, cts.Token);
 
         // Assert - the custom session store was used, not InMemoryAgentSessionStore
         mockSessionStore.Verify(
@@ -560,7 +602,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
 
         // Act
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var response = await server.SendMessageAsync(CreateTestSendMessageRequest(), cts.Token);
+        var response = await server.SendMessageAsync(CreateTestSendMessageRequest(), requestContext: null, cts.Token);
 
         // Assert - request was processed successfully with default noop session store
         Assert.NotNull(response);
@@ -569,13 +611,22 @@ public sealed class A2AServerServiceCollectionExtensionsTests
     }
 
     /// <summary>
-    /// Verifies that a non-immediate request waits for all streaming updates and returns a completed task.
+    /// Verifies that new requests return one aggregated message regardless of registration,
+    /// streaming, or the caller's ReturnImmediately setting.
     /// </summary>
-    [Fact]
-    public async Task AddA2AServer_WithBackgroundResponsesAndNonImmediateRequest_ReturnsCompletedTaskAsync()
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task AddA2AServer_WithNewRequest_ReturnsAggregatedMessageAsync(bool registerByName, bool streaming, bool returnImmediately)
     {
         // Arrange
-        const string AgentName = "completed-task-request";
+        const string AgentName = "message-only-request";
         var services = new ServiceCollection();
         Mock<AIAgent> agentMock = CreateAgentMockForRequests(AgentName);
         agentMock
@@ -590,23 +641,42 @@ public sealed class A2AServerServiceCollectionExtensionsTests
                 new AgentResponseUpdate(ChatRole.Assistant, "chunk 1") { ResponseId = "r1", MessageId = "m1" },
                 new AgentResponseUpdate(ChatRole.Assistant, "chunk 2") { ResponseId = "r1", MessageId = "m1" }
             ]));
-        services.AddKeyedSingleton(AgentName, (_, _) => agentMock.Object);
-        services.AddA2AServer(
-            AgentName,
-            options => options.AgentRunMode = AgentRunMode.ReturnTask);
+        if (registerByName)
+        {
+            services.AddKeyedSingleton(AgentName, (_, _) => agentMock.Object);
+            services.AddA2AServer(AgentName);
+        }
+        else
+        {
+            services.AddA2AServer(agentMock.Object);
+        }
         await using var provider = services.BuildServiceProvider();
         var server = provider.GetRequiredKeyedService<A2AServer>(AgentName);
         SendMessageRequest request = CreateTestSendMessageRequest();
-        request.Configuration = new SendMessageConfiguration { ReturnImmediately = false };
+        request.Configuration = new SendMessageConfiguration { ReturnImmediately = returnImmediately };
 
         // Act
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        SendMessageResponse response = await server.SendMessageAsync(request, cts.Token);
+        if (streaming)
+        {
+            var responses = new List<StreamResponse>();
+            await foreach (var response in server.SendStreamingMessageAsync(request, requestContext: null, cts.Token))
+            {
+                responses.Add(response);
+            }
 
-        // Assert
-        Assert.Equal(SendMessageResponseCase.Task, response.PayloadCase);
-        Assert.Equal(TaskState.Completed, response.Task!.Status.State);
-        Assert.Equal("chunk 1chunk 2", Assert.Single(Assert.Single(response.Task.Artifacts!).Parts!).Text);
+            // Assert
+            Message message = Assert.IsType<Message>(Assert.Single(responses).Message);
+            Assert.Equal("chunk 1chunk 2", Assert.Single(message.Parts).Text);
+        }
+        else
+        {
+            SendMessageResponse response = await server.SendMessageAsync(request, requestContext: null, cts.Token);
+
+            // Assert
+            Assert.Equal(SendMessageResponseCase.Message, response.PayloadCase);
+            Assert.Equal("chunk 1chunk 2", Assert.Single(response.Message!.Parts).Text);
+        }
     }
 
     /// <summary>
@@ -634,7 +704,7 @@ public sealed class A2AServerServiceCollectionExtensionsTests
 
         // Act
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        SendMessageResponse response = await server.SendMessageAsync(CreateTestSendMessageRequest(), cts.Token);
+        SendMessageResponse response = await server.SendMessageAsync(CreateTestSendMessageRequest(), requestContext: null, cts.Token);
 
         // Assert
         Assert.Equal(SendMessageResponseCase.Message, response.PayloadCase);

@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
-import contextlib
+import asyncio
+import contextvars
 import inspect
 import logging
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeAlias, cast, overload, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Generic,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    cast,
+    overload,
+    runtime_checkable,
+)
 
 from ._clients import SupportsChatGetResponse
 from ._feature_stage import ExperimentalFeature, experimental
@@ -28,14 +40,14 @@ from .exceptions import MiddlewareException
 
 logger = logging.getLogger(__name__)
 
+_ACTIVE_FUNCTION_MIDDLEWARE_CONTEXT: contextvars.ContextVar[tuple[Any, asyncio.Task[Any] | None] | None] = (
+    contextvars.ContextVar("agent_framework_core_active_function_middleware_context", default=None)
+)
+
 if sys.version_info >= (3, 13):
     from typing import TypeVar  # pragma: no cover
 else:
     from typing_extensions import TypeVar  # pragma: no cover
-if sys.version_info >= (3, 11):
-    from typing import TypedDict  # pragma: no cover
-else:
-    from typing_extensions import TypedDict  # pragma: no cover
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -74,7 +86,21 @@ def _empty_async_iterable() -> AsyncIterable[Any]:
 
 
 class MiddlewareTermination(MiddlewareException):
-    """Control-flow exception to terminate middleware execution early."""
+    """Stop the current middleware pipeline gracefully and return its available result.
+
+    Agent and chat middleware keep a result already set on their context, or use
+    ``result`` when no context result exists. Function middleware ends the accepted
+    function batch without another model turn and returns its terminal result. A tool
+    body that raises this exception ends the loop the same way, with or without
+    function middleware. When a service-managed conversation must retain that result,
+    the function loop submits it in one extra request with tool calling disabled.
+
+    This is a successful stop, not a cancellation signal. To stop a run from outside,
+    let middleware watch an event and raise this exception, or raise
+    :class:`MiddlewareFailure` to abort with an error. Cancelling the task instead is
+    a stop signal: it can leave the session or the service conversation in a failed
+    state, and the loop does not try to repair it.
+    """
 
     result: Any = None  # Optional result to return when terminating
 
@@ -86,33 +112,43 @@ class MiddlewareTermination(MiddlewareException):
 class MiddlewareFailure(MiddlewareException):
     """Fatal middleware signal that aborts the run instead of being absorbed.
 
-    Ordinary exceptions raised by **function** middleware (or by the tool it wraps) are
+    ordinary exceptions raised by **function** middleware (or by the tool it wraps) are
     converted into tool-error results by the function-invocation loop, which then keeps
     running — appropriate for recoverable tool failures, but fail-open for enforcement
     layers and guardrails. ``MiddlewareFailure`` is the loop's explicit fail-closed
     escape: it is never converted into a tool result, the current batch of concurrent
     tool calls is cancelled, no further tool call starts, and the exception propagates
     to the caller of :meth:`Agent.run` (for streaming runs, it is raised when the
-    stream is consumed). Cancellation is cooperative: an async sibling stops at its
+    stream is consumed). Completed calls with an available terminal result keep that
+    real result. Function middleware that rejects an output must clear ``context.result``
+    before raising this exception so recovery cannot send the rejected output. Calls
+    without a result receive a terminal error during recovery or service settlement.
+    Cancellation is cooperative: an async sibling stops at its
     next suspension point, while a synchronous tool body already executing in a worker
-    thread cannot be interrupted and may still complete its side effects — its result
-    is discarded either way and never reaches the transcript, the model, or history.
-    On a service-managed conversation (a persisted conversation id), the loop first
-    settles the aborted batch by submitting one error ``function_result`` per dangling
-    call — one extra request — so the hosted thread is not left with unresolved tool
-    calls that would make the session's next request fail; the persisted continuation
-    advances to the settlement response (the new handle for response-ID continuations)
-    and the settlement response is otherwise discarded. This also covers a failure
-    raised while an approved tool is replayed after an approval pause.
+    thread cannot be interrupted. It may complete a side effect after its result has
+    become unavailable to the loop.
+    On a service-managed conversation (for example a run with ``store=True``), the loop
+    makes one extra request to settle the aborted batch before propagating: it submits
+    real results that are available and one error ``function_result`` for each remaining
+    dangling call. The
+    persisted continuation advances to the settlement response (the new handle for
+    response-ID continuations), and the settlement response is otherwise discarded.
+    This keeps the stored conversation valid, because a service rejects a conversation
+    that ends in calls without results.
+    This also covers a failure raised while an approved tool is replayed after an
+    approval pause. With a caller-owned session and local history, the pending
+    settlement transcript retains completed results and prevents their tools from
+    running again on retry.
 
     Agent and chat middleware do not need a dedicated signal — every exception they
     raise already propagates to the caller — and ``MiddlewareFailure`` behaves the same
     there, so one exception type gives uniform fail-loud semantics across all three
     middleware categories.
 
-    Contrast with :class:`MiddlewareTermination`, which stops the loop *gracefully*
-    (optionally substituting a result that still flows back to the caller):
-    ``MiddlewareFailure`` produces no result at all.
+    Contrast with :class:`MiddlewareTermination`, which stops the pipeline
+    successfully and returns its available result without another model turn.
+    ``MiddlewareFailure`` still propagates as a failure, even when completed results
+    are retained for history recovery or service settlement.
 
     Middleware must not catch ``MiddlewareFailure`` (let it propagate through
     ``call_next()``): swallowing it converts a fail-closed abort back into a running —
@@ -139,6 +175,7 @@ class MiddlewareFailure(MiddlewareException):
 
     def __init__(self, message: str = "Middleware failed.") -> None:
         super().__init__(message, log_level=None)
+        self._completed_function_results: list[tuple[Any, Sequence[Any]]] = []
 
 
 class MiddlewareType(str, Enum):
@@ -1499,8 +1536,13 @@ class AgentMiddlewarePipeline(BaseMiddlewarePipeline):
             return current_handler
 
         first_handler = create_next_handler(0)
-        with contextlib.suppress(MiddlewareTermination):
+        try:
             await first_handler()
+        except MiddlewareTermination as termination:
+            if context.result is None:
+                context.result = cast(
+                    AgentResponse | ResponseStream[AgentResponseUpdate, AgentResponse] | None, termination.result
+                )
 
         if context.result and isinstance(context.result, ResponseStream):
             if context.stream_buffer_updates:
@@ -1606,9 +1648,24 @@ class FunctionMiddlewarePipeline(BaseMiddlewarePipeline):
             if index >= len(self._middleware):
 
                 async def final_wrapper() -> None:
-                    context.result = final_handler(context)
-                    if inspect.isawaitable(context.result):
-                        context.result = await context.result
+                    from ._tools import (
+                        _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT,  # pyright: ignore[reportPrivateUsage]
+                        _suspend_security_argument_materialization,  # pyright: ignore[reportPrivateUsage]
+                    )
+
+                    security_materialization = _SECURITY_ARGUMENT_MATERIALIZATION_CONTEXT.get()
+                    if security_materialization is not None:
+                        active_context, materialize, origin_task = security_materialization
+                        if context is active_context and asyncio.current_task() is origin_task:
+                            materialize(context)
+                    with _suspend_security_argument_materialization():
+                        # Publish the result only once the handler completes. A handler that raises must not leave
+                        # its un-awaited coroutine in context.result, where an outer middleware that swallows the
+                        # error (or the loop's failure recording) would mistake it for a successful result.
+                        result = final_handler(context)
+                        if inspect.isawaitable(result):
+                            result = await result
+                        context.result = result
 
                 return final_wrapper
 
@@ -1620,7 +1677,11 @@ class FunctionMiddlewarePipeline(BaseMiddlewarePipeline):
 
         first_handler = create_next_handler(0)
         # Don't suppress MiddlewareTermination - let it propagate to signal loop termination
-        await first_handler()
+        pipeline_token = _ACTIVE_FUNCTION_MIDDLEWARE_CONTEXT.set((context, asyncio.current_task()))
+        try:
+            await first_handler()
+        finally:
+            _ACTIVE_FUNCTION_MIDDLEWARE_CONTEXT.reset(pipeline_token)
 
         return context.result
 
@@ -1710,8 +1771,13 @@ class ChatMiddlewarePipeline(BaseMiddlewarePipeline):
             return current_handler
 
         first_handler = create_next_handler(0)
-        with contextlib.suppress(MiddlewareTermination):
+        try:
             await first_handler()
+        except MiddlewareTermination as termination:
+            if context.result is None:
+                context.result = cast(
+                    ChatResponse | ResponseStream[ChatResponseUpdate, ChatResponse] | None, termination.result
+                )
 
         if context.result and isinstance(context.result, ResponseStream):
             if context.stream_buffer_updates:

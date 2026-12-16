@@ -131,7 +131,7 @@ public sealed class SessionPersistenceTests : IAsyncDisposable
 
         // Register agent using hosting DI pattern with InMemorySessionStore
         builder.Services.AddAIAgent("session-test-agent", (_, name) => new FakeSessionAgent(name))
-            .WithInMemorySessionStore(withIsolation: false);
+            .WithInMemorySessionStore(configureIsolation: o => o.DisableIsolationKeyProvider = true);
 
         this._app = builder.Build();
 

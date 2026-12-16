@@ -15,11 +15,12 @@ request bodies, response objects, and server startup.
 
 What the route demonstrates:
 
-- Uses an explicit request-option allowlist. This sample only allows
-  `max_tokens` and then overrides `reasoning`; all other caller-supplied
-  options, including `model`, `temperature`, `store`, `tools`, and
-  `tool_choice`, are denied by default. Your app decides the exact allowed,
-  altered, and denied options.
+- Passes an explicit request-option allowlist to
+  `responses_to_run(..., allowed_options=...)`. This sample only allows
+  `max_tokens` and then overrides `reasoning`; `responses_to_run` drops all
+  other caller-supplied options, including `model`, `temperature`, `store`,
+  `tools`, and `tool_choice`. Your app decides the exact allowed, altered, and
+  denied options.
 - **Forces** a `reasoning` preset (`effort=medium`, `summary=auto`) on every
   turn.
 - Produces the AF messages, options, and session id that the route passes to

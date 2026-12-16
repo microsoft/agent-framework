@@ -22,7 +22,7 @@ public static class AGUIServerServiceCollectionExtensions
     /// <remarks>
     /// This method configures AG-UI JSON serialization, not authentication, authorization, or caller isolation.
     /// Multi-user hosts must configure ASP.NET Core authentication and authorization, require authorization
-    /// on their <c>MapAGUIServer</c> endpoints, and register an <c>AgentIsolationKeyProvider</c> to isolate
+    /// on their <c>MapAGUIServer</c> endpoints, and register an <c>IsolationKeyProvider</c> to isolate
     /// persisted sessions. For claims-based isolation, register <c>AddHttpContextAccessor()</c> and
     /// <c>UseClaimsBasedAgentIsolation(...)</c> from <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>.
     /// </remarks>

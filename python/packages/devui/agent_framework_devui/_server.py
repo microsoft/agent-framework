@@ -32,6 +32,8 @@ from .models._discovery_models import Deployment, DeploymentConfig, DiscoveryRes
 
 logger = logging.getLogger(__name__)
 
+_FRAME_ANCESTORS_NONE_POLICY = "frame-ancestors 'none'"
+
 
 def _extract_error_details(body: object) -> tuple[str | None, str | None, str | None]:
     """Extract typed OpenAI-style error payload fields."""
@@ -137,6 +139,32 @@ class DevServer:
         if host not in self._LOOPBACK_HOSTS:
             return None
         return self._LOOPBACK_HOSTS
+
+    @staticmethod
+    def _hostname_from_host_header(host_header: str) -> str:
+        """Return the host name part of a Host header, lowercased and without any port.
+
+        IPv6 literals keep their brackets, so "[::1]:8080" and "[::1]" both yield "[::1]".
+        Splitting on the first colon instead would turn both into "[", which no allowlist
+        member matches.
+        """
+        host = host_header.strip().lower()
+        if host.startswith("["):
+            # IPv6 literal, optionally followed by ":port". Anything other than an
+            # empty suffix or a numeric port after the closing bracket is a malformed
+            # Host value (e.g. "[::1]evil.example"), so return it unchanged so it fails
+            # the allowlist check instead of being silently accepted as the bracketed host.
+            end = host.find("]")
+            if end == -1:
+                return host
+            suffix = host[end + 1 :]
+            if suffix == "" or (suffix.startswith(":") and suffix[1:].isdigit()):
+                return host[: end + 1]
+            return host
+        if host.count(":") == 1:
+            # "example.com:8080". A bare IPv6 literal holds more than one colon and has no port.
+            return host.rsplit(":", 1)[0]
+        return host
 
     @classmethod
     def _resolve_auth_token(cls, host: str, auth_enabled: bool, auth_token: str | None) -> str | None:
@@ -396,7 +424,9 @@ class DevServer:
         # Middleware registration order matters: Starlette wraps later-added
         # middleware around earlier-added ones, so the LAST registered runs
         # outermost (sees the request first). We want Host-header enforcement
-        # to run before CORS/auth, so it is registered last below.
+        # to run before CORS/auth, so it is registered after them below; the
+        # anti-framing middleware is registered after that so it also covers
+        # Host-header rejections.
 
         # Add CORS middleware
         # Note: allow_credentials cannot be True when allow_origins is ["*"]
@@ -463,8 +493,8 @@ class DevServer:
             _ = auth_middleware
 
         # Host-header allowlist for loopback binds: on a loopback interface, only
-        # accept requests whose Host header names a loopback address. Registered LAST
-        # so it runs outermost, rejecting non-loopback Host values before CORS/auth
+        # accept requests whose Host header names a loopback address. Registered after
+        # CORS/auth so it runs before them, rejecting non-loopback Host values first
         # (and before CORS can short-circuit a preflight on a rebound request).
         allowed_hosts = self._loopback_allowed_hosts()
         if allowed_hosts is not None:
@@ -473,7 +503,7 @@ class DevServer:
             @app.middleware("http")
             async def host_header_middleware(request: Request, call_next: Callable[[Request], Awaitable[Any]]) -> Any:
                 host_header = request.headers.get("host", "")
-                hostname = host_header.split(":", 1)[0].lower()
+                hostname = self._hostname_from_host_header(host_header)
                 if hostname and hostname not in expected_hosts:
                     return JSONResponse(
                         status_code=400,
@@ -491,6 +521,21 @@ class DevServer:
                 return await call_next(request)
 
             _ = host_header_middleware
+
+        # Anti-framing headers stop other sites from embedding DevUI in an iframe
+        # (clickjacking). Registered LAST so it runs outermost and also covers
+        # responses rejected by the Host, auth, and CORS middleware.
+        @app.middleware("http")
+        async def anti_framing_middleware(request: Request, call_next: Callable[[Request], Awaitable[Any]]) -> Any:
+            response = await call_next(request)
+            # Append rather than overwrite so any CSP set by a route stays enforced;
+            # browsers apply every Content-Security-Policy header.
+            if _FRAME_ANCESTORS_NONE_POLICY not in response.headers.getlist("Content-Security-Policy"):
+                response.headers.append("Content-Security-Policy", _FRAME_ANCESTORS_NONE_POLICY)
+            response.headers["X-Frame-Options"] = "DENY"
+            return response
+
+        _ = anti_framing_middleware
 
         self._register_routes(app)
         self._mount_ui(app)
@@ -832,7 +877,6 @@ class DevServer:
                             media_type="text/event-stream",
                             headers={
                                 "Cache-Control": "no-cache",
-                                "Connection": "keep-alive",
                             },
                         )
                     return await openai_executor.execute_sync(request)
@@ -872,7 +916,6 @@ class DevServer:
                         media_type="text/event-stream",
                         headers={
                             "Cache-Control": "no-cache",
-                            "Connection": "keep-alive",
                             "X-Response-ID": response_id,  # Include ID for debugging/tracking
                         },
                     )
@@ -899,7 +942,7 @@ class DevServer:
                     # Wait briefly for cancellation to propagate
                     try:  # ruff:ignore[suppressible-exception]
                         await asyncio.wait_for(task, timeout=0.5)
-                    except (asyncio.CancelledError, asyncio.TimeoutError):
+                    except (asyncio.CancelledError, TimeoutError):
                         pass
                     return {"status": "cancelled", "response_id": response_id}
                 logger.warning(f"[CANCELLATION] Task already completed for {response_id}")
@@ -1404,7 +1447,7 @@ class DevServer:
                 # Note: We should NOT use asyncio.shield here as it prevents cancellation
                 try:
                     await asyncio.wait_for(task, timeout=1.0)
-                except (asyncio.CancelledError, asyncio.TimeoutError):
+                except (asyncio.CancelledError, TimeoutError):
                     logger.debug(f"[CANCELLATION] Task cancelled successfully for {response_id}")
                 except Exception as e:
                     logger.warning(f"[CANCELLATION] Error during task cancellation for {response_id}: {e}")
