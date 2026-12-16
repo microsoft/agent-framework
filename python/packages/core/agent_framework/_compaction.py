@@ -2716,6 +2716,51 @@ async def apply_compaction(
 COMPACTION_STATE_KEY: Final[str] = "_compaction_messages"
 
 
+def _set_attribution_source_id(message: Message, source_id: str) -> None:
+    attribution = message.additional_properties.get("_attribution")
+    merged: dict[str, Any] = dict(cast(Mapping[str, Any], attribution)) if isinstance(attribution, Mapping) else {}
+    merged["source_id"] = source_id
+    message.additional_properties["_attribution"] = merged
+
+
+def _resolve_synthetic_message_sources(
+    messages: Sequence[Message], source_by_id: Mapping[int, str]
+) -> dict[str, frozenset[str] | None]:
+    """Map synthetic summary ids to the sources of the messages they replace, or None when unknown."""
+    replaced_by_summary: dict[str, list[Message]] = {}
+    for message in messages:
+        annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY)
+        if isinstance(annotation, Mapping):
+            summary_id = cast(Mapping[str, Any], annotation).get(SUMMARIZED_BY_SUMMARY_ID_KEY)
+            if isinstance(summary_id, str):
+                replaced_by_summary.setdefault(summary_id, []).append(message)
+
+    resolved: dict[str, frozenset[str] | None] = {}
+
+    def resolve(summary_id: str, visiting: frozenset[str]) -> frozenset[str] | None:
+        if summary_id in resolved:
+            return resolved[summary_id]
+        if summary_id in visiting or not replaced_by_summary.get(summary_id):
+            return None
+        sources: set[str] = set()
+        for replaced in replaced_by_summary[summary_id]:
+            source = source_by_id.get(id(replaced))
+            if source is not None:
+                sources.add(source)
+                continue
+            nested = resolve(replaced.message_id, visiting | {summary_id}) if replaced.message_id else None
+            if nested is None:
+                resolved[summary_id] = None
+                return None
+            sources.update(nested)
+        resolved[summary_id] = frozenset(sources)
+        return resolved[summary_id]
+
+    for summary_id in replaced_by_summary:
+        resolve(summary_id, frozenset())
+    return resolved
+
+
 class CompactionProvider(ContextProvider):
     """Context provider that compacts messages before and after agent runs.
 
@@ -2818,22 +2863,30 @@ class CompactionProvider(ContextProvider):
 
         projected = project_included_messages(all_messages)
 
-        # Rebuild provider message lists from the projected list, preserving source attribution
-        # and including new synthetic messages created by compaction strategies
-        rebuilt: dict[str, list[Message]] = {sid: [] for sid in context.context_messages}
-        fallback_sid = next(iter(rebuilt), self.source_id)
-        last_sid = fallback_sid
-        for message in projected:
-            # For new synthetic messages, use the last known source; for original messages, use their tracked source
-            sid = source_by_id.get(id(message), last_sid)
-            if sid not in rebuilt:
-                # If the source was somehow removed during compaction, fall back to the last known source
-                sid = last_sid
+        # Synthetic messages inherit a source only when everything they replace came from that one
+        # source; otherwise they go to this provider's own bucket so source-filtered history
+        # providers never persist content derived from other sources.
+        synthetic_sources = _resolve_synthetic_message_sources(all_messages, source_by_id)
+        bucket_order: list[str] = list(context.context_messages)
+        rebuilt: dict[str, list[Message]] = {sid: [] for sid in bucket_order}
+        for index, message in enumerate(projected):
+            sid = source_by_id.get(id(message))
+            if sid is None:
+                sources = synthetic_sources.get(message.message_id) if message.message_id else None
+                sid = next(iter(sources)) if sources is not None and len(sources) == 1 else self.source_id
+                _set_attribution_source_id(message, sid)
+                if sid not in rebuilt:
+                    next_sid = next(
+                        (source_by_id[id(later)] for later in projected[index + 1 :] if id(later) in source_by_id),
+                        None,
+                    )
+                    position = bucket_order.index(next_sid) if next_sid is not None else len(bucket_order)
+                    bucket_order.insert(position, sid)
+                    rebuilt[sid] = []
             rebuilt[sid].append(message)
-            last_sid = sid
 
         context.context_messages.clear()
-        context.context_messages.update(rebuilt)
+        context.context_messages.update((sid, rebuilt[sid]) for sid in bucket_order)
 
     async def after_run(
         self,

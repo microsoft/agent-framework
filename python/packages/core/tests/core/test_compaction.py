@@ -4424,3 +4424,77 @@ async def test_compaction_provider_synthetic_summary_retention_after_fix() -> No
     summary = summary_messages[0]
     origin_session_ids = summary.additional_properties.get("_attribution", {}).get("origin_session_ids")
     assert origin_session_ids == ["session-prior"], f"Expected origin_session_ids preserved, got {origin_session_ids}"
+
+
+async def test_compaction_provider_before_run_keeps_summary_in_summarized_source() -> None:
+    """A summary of one source's messages stays with that source, not with the preceding source."""
+    from agent_framework._sessions import SessionContext
+
+    ctx = SessionContext(input_messages=[])
+    ctx.extend_messages(
+        "public",
+        [Message(role="user", contents=["hello"]), Message(role="assistant", contents=["hi"])],
+    )
+    ctx.extend_messages(
+        "private",
+        [_assistant_function_call("c1"), _tool_result("c1", "secret"), Message(role="assistant", contents=["done"])],
+    )
+    provider = CompactionProvider(before_strategy=ToolResultCompactionStrategy(keep_last_tool_call_groups=0))
+
+    await provider.before_run(agent=None, session=None, context=ctx, state={})
+
+    assert list(ctx.context_messages) == ["public", "private"]
+    assert [m.text for m in ctx.context_messages["public"]] == ["hello", "hi"]
+    summary, final = ctx.context_messages["private"]
+    assert "secret" in summary.text
+    assert summary.additional_properties["_attribution"]["source_id"] == "private"
+    assert final.text == "done"
+
+
+async def test_compaction_provider_before_run_isolates_multi_source_summary() -> None:
+    """A summary of several sources goes to the provider's own source, keeping its position."""
+    from agent_framework._sessions import SessionContext
+
+    ctx = SessionContext(input_messages=[])
+    ctx.extend_messages("public", [Message(role="user", contents=[f"public {i}"]) for i in range(2)])
+    ctx.extend_messages(
+        "private",
+        [
+            Message(role="user", contents=["private question"]),
+            Message(role="assistant", contents=["private answer"]),
+            Message(role="user", contents=["recent question"]),
+            Message(role="assistant", contents=["recent answer"]),
+        ],
+    )
+    provider = CompactionProvider(
+        before_strategy=SummarizationStrategy(client=_FakeSummarizer(), target_count=2, threshold=0)
+    )
+
+    await provider.before_run(agent=None, session=None, context=ctx, state={})
+
+    assert list(ctx.context_messages) == ["public", "compaction", "private"]
+    assert ctx.context_messages["public"] == []
+    (summary,) = ctx.context_messages["compaction"]
+    assert summary.text == "summarized context"
+    assert summary.additional_properties["_attribution"]["source_id"] == "compaction"
+    assert [m.text for m in ctx.context_messages["private"]] == ["recent question", "recent answer"]
+
+
+async def test_compaction_provider_before_run_isolates_synthetic_message_without_provenance() -> None:
+    """A synthetic message that does not link to the messages it replaces gets the provider's own source."""
+    from agent_framework._sessions import SessionContext
+
+    class _InsertNote:
+        async def __call__(self, messages: list[Message]) -> bool:
+            messages.insert(0, Message(role="assistant", contents=["note"], message_id="note"))
+            return True
+
+    ctx = SessionContext(input_messages=[])
+    ctx.extend_messages("history", [Message(role="user", contents=["hello"])])
+    provider = CompactionProvider(before_strategy=_InsertNote())
+
+    await provider.before_run(agent=None, session=None, context=ctx, state={})
+
+    assert list(ctx.context_messages) == ["compaction", "history"]
+    assert [m.text for m in ctx.context_messages["compaction"]] == ["note"]
+    assert [m.text for m in ctx.context_messages["history"]] == ["hello"]
