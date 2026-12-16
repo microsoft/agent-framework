@@ -16,7 +16,7 @@ from collections.abc import (
 )
 from datetime import datetime, timezone
 from itertools import chain
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeAlias, TypedDict, cast, overload
 from uuid import uuid4
 
 from agent_framework._clients import BaseChatClient
@@ -83,10 +83,6 @@ if sys.version_info >= (3, 12):
     from typing import override  # pragma: no cover
 else:
     from typing_extensions import override  # pragma: no cover
-if sys.version_info >= (3, 11):
-    from typing import TypedDict  # pragma: no cover
-else:
-    from typing_extensions import TypedDict  # pragma: no cover
 
 _prompt_cache_options_supported = hasattr(completion_create_params, "PromptCacheOptions")
 
@@ -418,9 +414,12 @@ class RawOpenAIChatCompletionClient(
         """Initialize a raw OpenAI Chat completion client.
 
         Keyword Args:
-            model: Model identifier to use for the request. When not provided, the constructor
-                reads ``OPENAI_CHAT_COMPLETION_MODEL`` and then ``OPENAI_MODEL`` for OpenAI routing,
-                or ``AZURE_OPENAI_CHAT_COMPLETION_MODEL`` and then ``AZURE_OPENAI_MODEL`` for Azure routing.
+            model: Model identifier to use for the request. An explicit value wins over an
+                injected ``AsyncAzureOpenAI`` deployment, which wins over environment variables.
+                Otherwise the constructor reads ``OPENAI_CHAT_COMPLETION_MODEL`` and then
+                ``OPENAI_MODEL`` for OpenAI routing, or ``AZURE_OPENAI_CHAT_COMPLETION_MODEL``
+                and then ``AZURE_OPENAI_MODEL`` for Azure routing. An injected ``AsyncOpenAI``
+                client has no deployment, so the OpenAI variables still apply.
             api_key: API key override. For OpenAI routing this maps to ``OPENAI_API_KEY``.
                 For Azure routing this can be used instead of ``AZURE_OPENAI_API_KEY`` for key
                 auth. A callable token provider is also accepted for backwards compatibility,
@@ -527,7 +526,7 @@ class RawOpenAIChatCompletionClient(
 
         Note: For the Chat Completions API, web search is passed via the `web_search_options`
         parameter rather than in the `tools` array. This method returns a dict that can be
-        passed as a tool to ChatAgent, which will handle it appropriately.
+        passed as a tool to an Agent, which will handle it appropriately.
 
         Keyword Args:
             web_search_options: The full WebSearchOptions configuration. This TypedDict includes:
@@ -536,11 +535,18 @@ class RawOpenAIChatCompletionClient(
                 - search_context_size: One of "low", "medium", "high".
 
         Returns:
-            A dict configuration that enables web search when passed to ChatAgent.
+            A dict configuration that enables web search when passed to an Agent.
 
         Examples:
+            This example requires the OpenAI API. Set ``OPENAI_API_KEY`` and set
+            ``OPENAI_CHAT_COMPLETION_MODEL`` to a model that supports web search.
+            For Azure OpenAI, use the Responses API with ``OpenAIChatClient.get_web_search_tool()``.
+
             .. code-block:: python
 
+                import os
+
+                from agent_framework import Agent
                 from agent_framework.openai import OpenAIChatCompletionClient
 
                 # Basic web search
@@ -557,7 +563,12 @@ class RawOpenAIChatCompletionClient(
                     }
                 )
 
-                agent = ChatAgent(client, tools=[tool])
+                client = OpenAIChatCompletionClient(
+                    api_key=os.environ["OPENAI_API_KEY"],
+                    model=os.environ["OPENAI_CHAT_COMPLETION_MODEL"],
+                    base_url="https://api.openai.com/v1",
+                )
+                agent = Agent(client=client, tools=[tool])
         """
         tool: dict[str, Any] = {"type": "web_search"}
 
@@ -1568,10 +1579,12 @@ class OpenAIChatCompletionClient(
         """Initialize an OpenAI Chat completion client.
 
         Keyword Args:
-            model: Model identifier to use for the request. When not provided, the constructor
-                reads ``OPENAI_CHAT_COMPLETION_MODEL`` and then ``OPENAI_MODEL`` for OpenAI routing,
-                or ``AZURE_OPENAI_CHAT_COMPLETION_MODEL`` and then
-                ``AZURE_OPENAI_MODEL`` for Azure routing.
+            model: Model identifier to use for the request. An explicit value wins over an
+                injected ``AsyncAzureOpenAI`` deployment, which wins over environment variables.
+                Otherwise the constructor reads ``OPENAI_CHAT_COMPLETION_MODEL`` and then
+                ``OPENAI_MODEL`` for OpenAI routing, or ``AZURE_OPENAI_CHAT_COMPLETION_MODEL``
+                and then ``AZURE_OPENAI_MODEL`` for Azure routing. An injected ``AsyncOpenAI``
+                client has no deployment, so the OpenAI variables still apply.
             api_key: API key override. For OpenAI routing this maps to ``OPENAI_API_KEY``.
                 For Azure routing this can be used instead of ``AZURE_OPENAI_API_KEY`` for key
                 auth. A callable token provider is also accepted for backwards compatibility,

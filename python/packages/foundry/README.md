@@ -69,11 +69,15 @@ credential.
 
 The client uses the project for authentication and converts a
 `https://<resource>.services.ai.azure.com/api/projects/<project>` endpoint to the documented resource-scoped
-`https://<resource>.openai.azure.com/openai/v1/` model route. The existing `FOUNDRY_MODELS_ENDPOINT` and
-`FOUNDRY_MODELS_API_KEY` configuration remains available for Foundry Models inference endpoints. A Models endpoint is
-required for image embedding models. If both project and Models endpoints are configured only through environment
-variables, the Models endpoint is retained for backward compatibility; pass `project_endpoint` explicitly to select
-the project OpenAI deployment.
+`https://<resource>.openai.azure.com/openai/v1/` model route. The `FOUNDRY_MODELS_ENDPOINT` and
+`FOUNDRY_MODELS_API_KEY` configuration remains available for Foundry Models endpoints, which are called through the
+same OpenAI-compatible `/openai/v1/` route. If both project and Models endpoints are configured only through
+environment variables, the Models endpoint is retained for backward compatibility; pass `project_endpoint` explicitly
+to select the project OpenAI deployment.
+
+`FoundryEmbeddingClient` embeds text only. For image or combined text-and-image embeddings with Cohere models
+deployed in Foundry, use `CohereFoundryEmbeddingClient` from the
+[`agent-framework-cohere`](../cohere/README.md) package.
 
 ## Evaluations
 

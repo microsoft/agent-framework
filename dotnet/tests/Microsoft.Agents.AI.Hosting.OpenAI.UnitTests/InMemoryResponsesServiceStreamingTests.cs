@@ -6,6 +6,9 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Sources;
+using Microsoft.Agents.AI.Hosting.OpenAI.Conversations;
+using Microsoft.Agents.AI.Hosting.OpenAI.Conversations.Models;
+using Microsoft.Agents.AI.Hosting.OpenAI.Models;
 using Microsoft.Agents.AI.Hosting.OpenAI.Responses;
 using Microsoft.Agents.AI.Hosting.OpenAI.Responses.Models;
 using Microsoft.Extensions.AI;
@@ -290,6 +293,95 @@ public sealed class InMemoryResponsesServiceStreamingTests
         Assert.Same(terminal.Response, await service.GetResponseAsync(initialResponse.Id, timeout.Token));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CreateResponseStreamingAsync_WaitsForConversationWriteBeforePublishingCompletionAsync(bool writeFails)
+    {
+        // Arrange
+        const string ConversationId = "conv_test";
+        var output = new ResponsesAssistantMessageItemResource
+        {
+            Id = "msg_output",
+            Status = ResponsesMessageItemResourceStatus.Completed,
+            Content = [new ItemContentOutputText { Text = "hello back", Annotations = [] }]
+        };
+        var outputEvent = new StreamingOutputItemDone { SequenceNumber = 1, OutputIndex = 0, Item = output };
+        StreamingResponseCompleted? completion = null;
+        var executor = new ControlledResponseExecutor((context, _) =>
+        {
+            completion = new StreamingResponseCompleted
+            {
+                SequenceNumber = 2,
+                Response = new Response
+                {
+                    Id = context.ResponseId,
+                    CreatedAt = 123,
+                    Status = ResponseStatus.Completed,
+                    Output = [output],
+                    Usage = ResponseUsage.Zero,
+                    Tools = []
+                }
+            };
+            return [outputEvent, completion];
+        });
+        using var timeout = new CancellationTokenSource(s_timeout);
+        var storage = new GatedConversationStorage();
+        using var service = new InMemoryResponsesService(executor, new InMemoryStorageOptions(), storage);
+        await using IAsyncEnumerator<StreamingResponseEvent> reader = service.CreateResponseStreamingAsync(new CreateResponse
+        {
+            Input = ResponseInput.FromText("hello"),
+            Conversation = ConversationReference.FromId(ConversationId),
+            Stream = true
+        }).GetAsyncEnumerator(timeout.Token);
+
+        // Act
+        Task<bool> next;
+        bool completedBeforeWrite;
+        Response? responseDuringWrite;
+        try
+        {
+            Assert.True(await reader.MoveNextAsync());
+            Assert.Same(outputEvent, reader.Current);
+            await executor.ContinuationRegistered.Task.WaitAsync(timeout.Token);
+            executor.Complete("completed");
+            await storage.WriteStarted.Task.WaitAsync(timeout.Token);
+            responseDuringWrite = await service.GetResponseAsync(executor.ResponseId, timeout.Token);
+            next = reader.MoveNextAsync().AsTask();
+            completedBeforeWrite = next.IsCompleted;
+        }
+        finally
+        {
+            if (writeFails)
+            {
+                storage.FinishWrite.SetException(new InvalidOperationException("Test conversation write failure."));
+            }
+            else
+            {
+                storage.FinishWrite.SetResult();
+            }
+        }
+
+        // Assert
+        Assert.True(await next);
+        Assert.NotNull(responseDuringWrite);
+        Assert.False(responseDuringWrite.IsTerminal);
+        Assert.False(completedBeforeWrite);
+        if (writeFails)
+        {
+            var failure = Assert.IsType<StreamingResponseFailed>(reader.Current);
+            Assert.NotNull(failure.Response.Error);
+            Assert.Equal("Test conversation write failure.", failure.Response.Error.Message);
+        }
+        else
+        {
+            Assert.NotNull(completion);
+            Assert.Same(completion, reader.Current);
+            Assert.Collection(storage.Items, item => Assert.NotSame(output, item), item => Assert.Same(output, item));
+        }
+        Assert.False(await reader.MoveNextAsync());
+    }
+
     private static async Task<List<StreamingResponseEvent>> ReadEventsAsync(
         IAsyncEnumerable<StreamingResponseEvent> events, CancellationToken cancellationToken)
     {
@@ -300,6 +392,37 @@ public sealed class InMemoryResponsesServiceStreamingTests
         }
 
         return result;
+    }
+
+    private sealed class GatedConversationStorage : IConversationStorage
+    {
+        public TaskCompletionSource WriteStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource FinishWrite { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public List<ItemResource> Items { get; } = [];
+
+        public async Task AddItemsAsync(string conversationId, IEnumerable<ItemResource> items, CancellationToken cancellationToken)
+        {
+            this.WriteStarted.SetResult();
+            await this.FinishWrite.Task.WaitAsync(cancellationToken);
+            this.Items.AddRange(items);
+        }
+
+        public Task<ListResponse<ItemResource>> ListItemsAsync(string conversationId, int? limit, SortOrder? order, string? after, CancellationToken cancellationToken)
+            => Task.FromResult(new ListResponse<ItemResource> { Data = [.. this.Items], HasMore = false });
+
+        public Task<Conversation> CreateConversationAsync(Conversation conversation, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<Conversation?> GetConversationAsync(string conversationId, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<Conversation?> UpdateConversationAsync(Conversation conversation, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<bool> DeleteConversationAsync(string conversationId, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<ItemResource?> GetItemAsync(string conversationId, string itemId, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<bool> DeleteItemAsync(string conversationId, string itemId, CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 
     private sealed class ControlledResponseExecutor(
