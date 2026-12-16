@@ -451,11 +451,29 @@ class TestFlowState:
             {"id": "call_2", "function": {"name": "tool2"}},
             {"id": "call_3", "function": {"name": "tool3"}},
         ]
+        flow.tool_calls_by_id = {tc["id"]: tc for tc in flow.pending_tool_calls}
         flow.tool_calls_ended = {"call_1", "call_3"}
 
         result = flow.get_pending_without_end()
         assert len(result) == 1
         assert result[0]["id"] == "call_2"
+
+    def test_get_pending_without_end_counts_a_reused_id_once(self):
+        """An earlier, ended occurrence must not become endable again when its id is reused."""
+        flow = FlowState()
+        flow.pending_tool_calls = [
+            {"id": "call_x", "function": {"name": "tool"}},
+            {"id": "call_x", "function": {"name": "tool"}},
+        ]
+        flow.tool_calls_by_id = {"call_x": flow.pending_tool_calls[-1]}
+        flow.tool_calls_ended = {"call_x"}
+
+        assert flow.get_pending_without_end() == []
+
+        flow.tool_calls_ended.discard("call_x")
+        result = flow.get_pending_without_end()
+        assert len(result) == 1
+        assert result[0]["id"] == "call_x"
 
 
 class TestNormalizeResponseStream:
@@ -656,16 +674,32 @@ def test_emit_text_continues_existing_message():
 
 
 def test_emit_text_skips_duplicate_full_message_delta():
-    """Test _emit_text skips replayed full-message chunks on an open message."""
+    """Test _emit_text skips a replay of the full text after multi-chunk streaming."""
     flow = FlowState()
-    flow.message_id = "existing-id"
-    flow.accumulated_text = "Case complete."
+    _emit_text(Content.from_text("Case"), flow)
+    _emit_text(Content.from_text(" complete."), flow)
     content = Content.from_text("Case complete.")
 
     events = _emit_text(content, flow)
 
     assert events == []
     assert flow.accumulated_text == "Case complete."
+
+
+def test_emit_text_keeps_repeated_single_chunk_delta():
+    """A repeated token equal to the whole short text streams as a real delta (#9336)."""
+    flow = FlowState()
+    first = _emit_text(Content.from_text("2"), flow)
+    second = _emit_text(Content.from_text("2"), flow)
+    assert len(first) == 2  # message start + first delta
+    assert len(second) == 1
+    assert flow.accumulated_text == "22"
+
+    fresh_flow = FlowState()
+    _emit_text(Content.from_text("ha"), fresh_flow)
+    repeated = _emit_text(Content.from_text("ha"), fresh_flow)
+    assert len(repeated) == 1
+    assert fresh_flow.accumulated_text == "haha"
 
 
 def test_emit_text_skips_when_waiting_for_approval():
@@ -742,6 +776,23 @@ def test_emit_text_rebases_delta_annotation_spans_and_deduplicates_full_replay()
     assert replay_events == []
 
 
+def test_emit_text_does_not_rebase_source_coordinate_annotation_spans() -> None:
+    """Source-document locations remain independent of accumulated response text."""
+    flow = FlowState()
+    annotation = Annotation(
+        type="citation",
+        url="https://example.com/source",
+        annotated_regions=[{"type": "text_span", "start_index": 2, "end_index": 5}],
+        annotated_regions_coordinate_space="source",
+    )
+    _emit_text(Content.from_text("Prefix "), flow)
+
+    events = _emit_text(Content.from_text("target", annotations=[annotation]), flow)
+
+    citation_event = next(event for event in events if isinstance(event, CustomEvent))
+    assert citation_event.value["annotations"][0] == annotation
+
+
 def test_emit_text_preserves_annotation_only_spans() -> None:
     """Annotation-only updates already use complete-message span indices."""
     flow = FlowState()
@@ -777,7 +828,12 @@ def test_emit_text_annotation_only_update_starts_a_message_without_an_empty_delt
 
 
 def test_emit_text_replay_emits_only_new_annotations() -> None:
-    """Suppress repeated text and citations without dropping final-only citations."""
+    """A one-chunk duplicate keeps its text and emits only new citation occurrences.
+
+    After a single streamed chunk a duplicate equal to the whole text is treated as a
+    genuine delta, matching the unannotated policy from issue #9336. The annotation
+    emission still reconciles occurrences, so a re-sent citation is not duplicated.
+    """
     flow = FlowState()
     first = Annotation(type="citation", url="https://example.com/first")
     second = Annotation(type="citation", url="https://example.com/second")
@@ -786,11 +842,15 @@ def test_emit_text_replay_emits_only_new_annotations() -> None:
     events = _emit_text(Content.from_text("Answer", annotations=[first, second]), flow)
     replay_events = _emit_text(Content.from_text("Answer", annotations=[first, second]), flow)
 
-    assert len(events) == 1
-    assert isinstance(events[0], CustomEvent)
-    assert events[0].value == {"messageId": flow.message_id, "annotations": [second]}
-    assert replay_events == []
-    assert flow.accumulated_text == "Answer"
+    text_events = [event for event in events if isinstance(event, TextMessageContentEvent)]
+    citation_events = [event for event in events if isinstance(event, CustomEvent)]
+    assert [event.delta for event in text_events] == ["Answer"]
+    assert [event.value["annotations"] for event in citation_events] == [[first, second]]
+    replay_text_events = [event for event in replay_events if isinstance(event, TextMessageContentEvent)]
+    assert [event.delta for event in replay_text_events] == ["Answer"]
+    replay_citation_events = [event for event in replay_events if isinstance(event, CustomEvent)]
+    assert [event.value["annotations"] for event in replay_citation_events] == [[first, second]]
+    assert flow.accumulated_text == "AnswerAnswerAnswer"
 
 
 def test_emit_text_preserves_identical_annotation_occurrences() -> None:
@@ -805,7 +865,11 @@ def test_emit_text_preserves_identical_annotation_occurrences() -> None:
 
     assert len(first_events) == len(second_events) == 1
     assert all(isinstance(event, CustomEvent) for event in [*first_events, *second_events])
-    assert replay_events == []
+    # One prior text chunk: the duplicate streams as genuine text with its annotations.
+    replay_text_events = [event for event in replay_events if isinstance(event, TextMessageContentEvent)]
+    assert [event.delta for event in replay_text_events] == ["Answer"]
+    replay_citation_events = [event for event in replay_events if isinstance(event, CustomEvent)]
+    assert [event.value["annotations"] for event in replay_citation_events] == [[annotation, annotation]]
 
 
 @pytest.mark.parametrize("suppression", ["skip_text", "waiting_for_approval"])
@@ -1197,9 +1261,9 @@ def test_emit_tool_result_serializes_non_string_result():
     events = _emit_tool_result(content, flow, predictive_handler=None)
     result_event = next(event for event in events if getattr(event, "type", None) == "TOOL_CALL_RESULT")
 
-    assert isinstance(result_event.content, str)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert '"ok": true' in result_event.content  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert flow.tool_results[0]["content"] == result_event.content  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert isinstance(result_event.content, str)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert '"ok": true' in result_event.content  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert flow.tool_results[0]["content"] == result_event.content  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 def test_emit_content_usage_emits_custom_usage_event():
@@ -1211,8 +1275,8 @@ def test_emit_content_usage_emits_custom_usage_event():
 
     assert len(events) == 1
     assert events[0].type == "CUSTOM"
-    assert events[0].name == "usage"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert events[0].value["total_token_count"] == 5  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert events[0].name == "usage"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert events[0].value["total_token_count"] == 5  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 def test_emit_approval_request_populates_interrupt_metadata():
@@ -1281,7 +1345,7 @@ def test_emit_approval_request_normalizes_empty_server_label_for_identity() -> N
     events = _emit_approval_request(approval_content, flow)
 
     custom_event = next(event for event in events if getattr(event, "name", None) == "function_approval_request")
-    assert custom_event.value["id"] == "af-call-occurrence"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert custom_event.value["id"] == "af-call-occurrence"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert flow.interrupts[0]["id"] == "af-call-occurrence"
 
 
@@ -2227,17 +2291,17 @@ class TestEmitMcpToolCall:
 
         assert len(events) == 2
         assert events[0].type == "TOOL_CALL_START"
-        assert events[0].tool_call_id == "mcp_call_1"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert events[0].tool_call_name == "search"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events[0].tool_call_id == "mcp_call_1"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert events[0].tool_call_name == "search"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert events[1].type == "TOOL_CALL_ARGS"
-        assert events[1].tool_call_id == "mcp_call_1"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert "weather" in events[1].delta  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events[1].tool_call_id == "mcp_call_1"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert "weather" in events[1].delta  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         snapshot = _build_messages_snapshot(flow, [])
         kinds = _snapshot_kinds(snapshot)
         assert [kind for kind, _ in kinds] == ["text", "tool_calls"]
-        assert events[0].parent_message_id == kinds[1][1]["id"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert events[0].parent_message_id != text_message_id  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events[0].parent_message_id == kinds[1][1]["id"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert events[0].parent_message_id != text_message_id  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def test_tracks_in_flow_state(self):
         """MCP tool call is tracked in flow.pending_tool_calls and tool_calls_by_id."""
@@ -2266,7 +2330,7 @@ class TestEmitMcpToolCall:
 
         events = _emit_mcp_tool_call(content, flow)
 
-        assert events[0].tool_call_name == "list_files"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events[0].tool_call_name == "list_files"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def test_no_arguments_skips_args_event(self):
         """No arguments produces only ToolCallStart, no ToolCallArgs."""
@@ -2289,9 +2353,9 @@ class TestEmitMcpToolCall:
         events = _emit_mcp_tool_call(content, flow)
 
         assert len(events) >= 1
-        assert events[0].tool_call_id is not None  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert events[0].tool_call_id != ""  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert events[0].tool_call_name == "test_tool"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events[0].tool_call_id is not None  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert events[0].tool_call_id != ""  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert events[0].tool_call_name == "test_tool"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def test_missing_tool_name_falls_back_to_mcp_tool(self):
         """When tool_name is None, the fallback 'mcp_tool' is used."""
@@ -2301,7 +2365,7 @@ class TestEmitMcpToolCall:
         events = _emit_mcp_tool_call(content, flow)
 
         assert len(events) >= 1
-        assert events[0].tool_call_name == "mcp_tool"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events[0].tool_call_name == "mcp_tool"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 class TestEmitMcpToolResult:
@@ -2320,10 +2384,10 @@ class TestEmitMcpToolResult:
 
         assert len(events) == 2
         assert events[0].type == "TOOL_CALL_END"
-        assert events[0].tool_call_id == "mcp_call_1"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events[0].tool_call_id == "mcp_call_1"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert events[1].type == "TOOL_CALL_RESULT"
-        assert events[1].tool_call_id == "mcp_call_1"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert "Weather" in events[1].content  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events[1].tool_call_id == "mcp_call_1"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert "Weather" in events[1].content  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def test_tracks_in_flow_state(self):
         """MCP tool result is tracked in flow.tool_results and tool_calls_ended."""
@@ -2361,8 +2425,8 @@ class TestEmitMcpToolResult:
         events = _emit_mcp_tool_result(content, flow)
 
         result_event = events[1]
-        assert isinstance(result_event.content, str)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert '"key": "value"' in result_event.content  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert isinstance(result_event.content, str)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert '"key": "value"' in result_event.content  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def test_output_none_falls_back_to_empty_string(self):
         """When output is None (default), the result content is an empty string."""
@@ -2374,7 +2438,7 @@ class TestEmitMcpToolResult:
 
         assert len(events) == 2
         assert events[1].type == "TOOL_CALL_RESULT"
-        assert events[1].content == ""  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events[1].content == ""  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def test_resets_flow_state_like_emit_tool_result(self):
         """MCP tool result performs same FlowState cleanup as _emit_tool_result."""
@@ -2511,10 +2575,10 @@ class TestEmitTextReasoning:
         events = _emit_text_reasoning(content)
 
         assert len(events) == 5
-        assert events[0].message_id is not None  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert events[0].message_id != ""  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events[0].message_id is not None  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert events[0].message_id != ""  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         # All events share the same message_id
-        assert events[1].message_id == events[0].message_id  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events[1].message_id == events[0].message_id  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 class TestEmitContentMcpRouting:
@@ -2533,7 +2597,7 @@ class TestEmitContentMcpRouting:
 
         assert len(events) >= 1
         assert events[0].type == "TOOL_CALL_START"
-        assert events[0].tool_call_name == "test_tool"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events[0].tool_call_name == "test_tool"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     def test_routes_mcp_server_tool_result(self):
         """_emit_content dispatches mcp_server_tool_result to _emit_mcp_tool_result."""
@@ -2836,7 +2900,7 @@ class TestReasoningInSnapshot:
         close = _close_reasoning_block(flow)
 
         # events1: Start(block1) + MsgStart(block1) + Content(block1)
-        assert events1[0].message_id == "block1"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert events1[0].message_id == "block1"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         # events2: MsgEnd(block1) + End(block1) + Start(block2) + MsgStart(block2) + Content(block2)
         assert isinstance(events2[0], ReasoningMessageEndEvent)
         assert events2[0].message_id == "block1"
@@ -2974,8 +3038,8 @@ async def test_scoped_session_id_preserves_service_session_id_thread_compatibili
     assert stub.last_session is not None
     assert stub.last_session.session_id != "service-thread-789"
     assert stub.last_session.service_session_id == "service-thread-789"
-    assert events[0].thread_id == "service-thread-789"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert events[-1].thread_id == "service-thread-789"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert events[0].thread_id == "service-thread-789"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert events[-1].thread_id == "service-thread-789"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_scoped_session_id_supports_deprecated_legacy_mapping():
@@ -3964,3 +4028,75 @@ async def test_request_state_cannot_assign_service_session_id():
         ]
 
         assert observed == [None], f"client state selected a conversation (use_service_session={use_service_session})"
+
+
+def test_emit_text_keeps_repeated_annotated_single_chunk_delta() -> None:
+    """A genuine repeated token with NEW annotations is kept (#9336 review round).
+
+    An equal delta after one chunk is only a replay when its annotations re-send the
+    recorded ones. A second identical token carrying a fresh citation streams normally.
+    """
+    flow = FlowState()
+    first = _emit_text(
+        Content.from_text("ha", annotations=[Annotation(type="citation", url="https://example.com/a")]), flow
+    )
+    second = _emit_text(
+        Content.from_text("ha", annotations=[Annotation(type="citation", url="https://example.com/b")]), flow
+    )
+
+    assert flow.accumulated_text == "haha"
+    text_events = [event for event in [*first, *second] if isinstance(event, TextMessageContentEvent)]
+    assert [event.delta for event in text_events] == ["ha", "ha"]
+    citation_events = [event for event in [*first, *second] if isinstance(event, CustomEvent)]
+    assert len(citation_events) == 2
+
+
+def test_emit_text_suppresses_cumulative_annotated_replay_after_one_chunk() -> None:
+    """A one-chunk cumulative duplicate keeps its text and emits only the new citation.
+
+    Suppression of an equal duplicate needs more than one prior chunk; with one chunk
+    the policy matches the unannotated path and the text streams as a genuine delta.
+    """
+    flow = FlowState()
+    first_citation = Annotation(type="citation", url="https://example.com/first")
+    _emit_text(Content.from_text("Answer", annotations=[first_citation]), flow)
+
+    replay = _emit_text(
+        Content.from_text(
+            "Answer",
+            annotations=[
+                first_citation,
+                Annotation(type="citation", url="https://example.com/second"),
+            ],
+        ),
+        flow,
+    )
+
+    assert flow.accumulated_text == "AnswerAnswer"
+    text_events = [event for event in replay if isinstance(event, TextMessageContentEvent)]
+    assert [event.delta for event in text_events] == ["Answer"]
+    citation_events = [event for event in replay if isinstance(event, CustomEvent)]
+    assert len(citation_events) == 1
+    assert [a["url"] for a in citation_events[0].value["annotations"]] == [
+        "https://example.com/first",
+        "https://example.com/second",
+    ]
+
+    # A later multi-chunk message still suppresses full-text replays.
+    multi_flow = FlowState()
+    _emit_text(Content.from_text("Pre "), multi_flow)
+    _emit_text(Content.from_text("fix"), multi_flow)
+    replay_events = _emit_text(Content.from_text("Pre fix"), multi_flow)
+    assert replay_events == []
+    assert multi_flow.accumulated_text == "Pre fix"
+
+    # The exact case from the review: two genuine identical annotated tokens.
+    same_flow = FlowState()
+    same = Annotation(type="citation", url="https://example.com/same")
+    _emit_text(Content.from_text("ha", annotations=[same]), same_flow)
+    repeat = _emit_text(Content.from_text("ha", annotations=[same]), same_flow)
+    assert same_flow.accumulated_text == "haha"
+    text_events = [event for event in repeat if isinstance(event, TextMessageContentEvent)]
+    assert [event.delta for event in text_events] == ["ha"]
+    repeat_citations = [event for event in repeat if isinstance(event, CustomEvent)]
+    assert [event.value["annotations"] for event in repeat_citations] == [[same]]

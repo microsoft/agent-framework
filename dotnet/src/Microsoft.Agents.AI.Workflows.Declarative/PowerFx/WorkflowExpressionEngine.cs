@@ -3,6 +3,8 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
 using Microsoft.Agents.ObjectModel;
@@ -17,13 +19,19 @@ namespace Microsoft.Agents.AI.Workflows.Declarative.PowerFx;
 
 internal sealed class WorkflowExpressionEngine
 {
+    private const int MaximumExpressionDepth = 500;
+
     private readonly WorkflowFormulaState _state;
     private readonly ParserOptions? _parserOptions;
 
     public WorkflowExpressionEngine(WorkflowFormulaState state)
     {
         this._state = state;
-        this._parserOptions = state.AllowsSideEffects ? new ParserOptions { AllowsSideEffects = true } : null;
+        this._parserOptions = new ParserOptions
+        {
+            Culture = CultureInfo.InvariantCulture,
+            AllowsSideEffects = state.AllowsSideEffects,
+        };
     }
 
     public EvaluationResult<bool> GetValue(BoolExpression boolean) => this.Evaluate(boolean);
@@ -107,7 +115,7 @@ internal sealed class WorkflowExpressionEngine
 
         if (expressionResult.Value is BlankValue)
         {
-            return new EvaluationResult<bool>(default, SensitivityLevel.None);
+            return new EvaluationResult<bool>(default, expressionResult.Sensitivity);
         }
 
         if (expressionResult.Value is not BooleanValue formulaValue)
@@ -168,7 +176,15 @@ internal sealed class WorkflowExpressionEngine
             throw new InvalidExpressionOutputTypeException(expressionResult.Value.GetDataType(), DataType.Number);
         }
 
-        return new EvaluationResult<long>(Convert.ToInt64(formulaValue.Value), expressionResult.Sensitivity);
+        try
+        {
+            return new EvaluationResult<long>(Convert.ToInt64(formulaValue.Value), expressionResult.Sensitivity);
+        }
+        catch (OverflowException) when (expressionResult.Sensitivity == SensitivityLevel.Sensitive)
+        {
+            Trace.TraceWarning("Integer expression evaluation returned a default result for a labeled value.");
+            return new EvaluationResult<long>(default, expressionResult.Sensitivity);
+        }
     }
 
     private EvaluationResult<double> Evaluate(NumberExpression expression)
@@ -322,44 +338,167 @@ internal sealed class WorkflowExpressionEngine
 
     private EvaluationResult<FormulaValue> EvaluateScope(ExpressionBase expression)
     {
-        string? expressionText =
-            expression.IsVariableReference ?
-            expression.VariableReference?.ToString() :
-            expression.ExpressionText;
+        string? expressionText = GetExpressionText(expression);
+
+        this.ValidateExpression(expressionText);
+        (ImmutableArray<string> sensitiveReferences, bool isBound) = this.GetSensitiveReferences(expression);
+        SensitivityLevel sensitivity = sensitiveReferences.IsEmpty ? SensitivityLevel.None : SensitivityLevel.Sensitive;
+        if (!isBound)
+        {
+            return BlankResult(FormulaType.Blank);
+        }
 
         FormulaValue result = this._state.Engine.Eval(expressionText, options: this._parserOptions);
+
+        if (sensitivity == SensitivityLevel.Sensitive && ContainsError(result))
+        {
+            return BlankResult(result.Type);
+        }
 
         if (result is ErrorValue errorValue)
         {
             throw new DeclarativeActionException(errorValue.Format());
         }
 
-        return new(result, this.GetSensitivity(expression));
+        return new(result, sensitivity);
+
+        EvaluationResult<FormulaValue> BlankResult(FormulaType type)
+        {
+            Trace.TraceWarning(
+                "Expression evaluation returned a blank result for references: {0}.",
+                string.Join(", ", sensitiveReferences));
+            return new(FormulaValue.NewBlank(type), sensitivity);
+        }
     }
 
-    private SensitivityLevel GetSensitivity(ExpressionBase expression)
+    public void Validate(BotElement element)
+    {
+        foreach (ExpressionBase expression in element.DescendantsAndSelf().OfType<ExpressionBase>().Where(expression => expression.IsExpressionOrVariableReference))
+        {
+            this.ValidateExpression(GetExpressionText(expression));
+        }
+    }
+
+    private static string? GetExpressionText(ExpressionBase expression) =>
+        expression.IsVariableReference ?
+        expression.VariableReference?.ToString() :
+        expression.ExpressionText;
+
+
+    private void ValidateExpression(string? expressionText)
+    {
+        if (string.IsNullOrEmpty(expressionText))
+        {
+            return;
+        }
+
+        int maximumLength = this._state.Engine.Config.MaximumExpressionLength;
+        if (expressionText.Length > maximumLength)
+        {
+            throw new DeclarativeActionException($"Expression can't be more than {maximumLength} characters.");
+        }
+
+        ValidateExpressionDepth(this._state.Engine.Parse(expressionText, this._parserOptions).Root);
+    }
+
+    // Walk iteratively to avoid recursion on an unvalidated tree.
+    private static void ValidateExpressionDepth(TexlNode root)
+    {
+        Stack<(TexlNode Node, int Depth)> pending = new();
+        pending.Push((root, 1));
+
+        while (pending.Count > 0)
+        {
+            (TexlNode node, int depth) = pending.Pop();
+            if (depth > MaximumExpressionDepth)
+            {
+                throw new DeclarativeActionException($"Expression can't be nested more than {MaximumExpressionDepth} levels.");
+            }
+
+            switch (node)
+            {
+                case BinaryOpNode binaryOpNode:
+                    pending.Push((binaryOpNode.Left, depth + 1));
+                    pending.Push((binaryOpNode.Right, depth + 1));
+                    break;
+
+                case UnaryOpNode unaryOpNode:
+                    pending.Push((unaryOpNode.Child, depth + 1));
+                    break;
+
+                case DottedNameNode dottedNameNode:
+                    pending.Push((dottedNameNode.Left, depth + 1));
+                    break;
+
+                case AsNode asNode:
+                    pending.Push((asNode.Left, depth + 1));
+                    break;
+
+                case CallNode callNode:
+                    pending.Push((callNode.Args, depth + 1));
+                    break;
+
+                case VariadicBase variadicBase:
+                    foreach (TexlNode childNode in variadicBase.ChildNodes)
+                    {
+                        pending.Push((childNode, depth + 1));
+                    }
+                    break;
+            }
+        }
+    }
+
+    private static bool ContainsError(FormulaValue value) =>
+        value switch
+        {
+            ErrorValue => true,
+            RecordValue recordValue => recordValue.OriginalFields.Any(field => ContainsError(field.Value)),
+            TableValue tableValue => tableValue.Rows.Any(row => row.IsError || (row.IsValue && ContainsError(row.Value))),
+            _ => false,
+        };
+
+    private (ImmutableArray<string> SensitiveReferences, bool IsBound) GetSensitiveReferences(ExpressionBase expression)
     {
         if (expression.VariableReference is { VariableName: string variableName })
         {
-            return GetReferenceSensitivity(expression.VariableReference.NamespaceAlias, variableName);
+            ImmutableArray<string> references = GetReferenceSensitivity(expression.VariableReference.NamespaceAlias, variableName) == SensitivityLevel.Sensitive
+                ? [expression.VariableReference.ToString()]
+                : [];
+            return (references, true);
         }
 
         string? expressionText = expression.ExpressionText;
         if (string.IsNullOrWhiteSpace(expressionText))
         {
-            return SensitivityLevel.None;
+            return ([], true);
         }
 
         CheckResult checkResult = this._state.Engine.Check(expressionText, options: this._parserOptions);
-        checkResult.ThrowOnErrors();
-
-        SensitivityLevel sensitivity = SensitivityLevel.None;
-        foreach ((string? ScopeName, string VariableName) reference in GetVariableReferences(checkResult.Parse.Root))
+        if (!checkResult.Parse.IsSuccess)
         {
-            sensitivity = MaxSensitivity(sensitivity, GetReferenceSensitivity(reference.ScopeName, reference.VariableName));
+            checkResult.ThrowOnErrors();
         }
 
-        return sensitivity;
+        HashSet<string> sensitiveReferences = new(StringComparer.Ordinal);
+        foreach ((string? ScopeName, string VariableName) reference in GetVariableReferences(checkResult.Parse.Root))
+        {
+            if (GetReferenceSensitivity(reference.ScopeName, reference.VariableName) == SensitivityLevel.Sensitive)
+            {
+                sensitiveReferences.Add(reference.ScopeName is null
+                    ? reference.VariableName
+                    : $"{reference.ScopeName}.{reference.VariableName}");
+            }
+        }
+
+        // The type of a labeled variable follows its value, so a binding failure is
+        // reported the same way as an evaluation failure rather than ending the action.
+        bool isBound = checkResult.IsSuccess;
+        if (!isBound && sensitiveReferences.Count == 0)
+        {
+            checkResult.ThrowOnErrors();
+        }
+
+        return ([.. sensitiveReferences], isBound);
 
         SensitivityLevel GetReferenceSensitivity(string? scopeName, string variableName) =>
             scopeName is null && VariableScopeNames.IsValidName(variableName)

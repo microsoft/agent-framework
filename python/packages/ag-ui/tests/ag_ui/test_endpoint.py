@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from inspect import signature
 from pathlib import Path
-from typing import Any, cast
+from typing import Annotated, Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -62,7 +62,7 @@ from agent_framework.security import (
     SecureAgentConfig,
 )
 from conftest import StubAgent  # pyrefly: ignore[missing-import] # pyright: ignore[reportMissingImports]
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.params import Depends
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
@@ -74,7 +74,9 @@ from agent_framework_ag_ui import (
     AGUIRequest,
     AGUIThreadSnapshot,
     InMemoryAGUIThreadSnapshotStore,
-    add_agent_framework_fastapi_endpoint,
+)
+from agent_framework_ag_ui import (
+    add_agent_framework_fastapi_endpoint as _add_agent_framework_fastapi_endpoint,
 )
 from agent_framework_ag_ui._agent import AgentFrameworkAgent
 from agent_framework_ag_ui._approval_lifecycle import (
@@ -84,11 +86,25 @@ from agent_framework_ag_ui._approval_lifecycle import (
     ResumeDecision,
 )
 from agent_framework_ag_ui._approval_state import InMemoryAGUIApprovalStateStore, approval_state_thread_id
+from agent_framework_ag_ui._snapshots import _session_id_for_thread
 from agent_framework_ag_ui._workflow import (
     _CHECKPOINT_REQUEST_OWNER_KEY,
     AgentFrameworkWorkflow,
     _OwnedWorkflowCheckpointStorage,
 )
+
+_DEFAULT_AUTHORIZATION_SCOPE = "test-single-user"
+
+
+def add_agent_framework_fastapi_endpoint(*args: Any, **kwargs: Any) -> None:
+    """Register a test endpoint as intentionally single-user unless the test supplies a scope."""
+    if (
+        kwargs.get("authorization_scope_resolver") is None
+        and kwargs.get("snapshot_scope_resolver") is None
+        and not kwargs.get("single_user", False)
+    ):
+        kwargs["snapshot_scope_resolver"] = lambda _request: _DEFAULT_AUTHORIZATION_SCOPE
+    _add_agent_framework_fastapi_endpoint(*args, **kwargs)
 
 
 def _decode_sse_events(response: Any) -> list[dict[str, Any]]:
@@ -96,8 +112,12 @@ def _decode_sse_events(response: Any) -> list[dict[str, Any]]:
     return [json.loads(line[6:]) for line in content.splitlines() if line.startswith("data: ")]
 
 
-def _unscoped_approval_thread_id(thread_id: str) -> str:
-    return approval_state_thread_id(scope=None, thread_id=thread_id)
+def _default_approval_thread_id(thread_id: str) -> str:
+    return approval_state_thread_id(scope=_DEFAULT_AUTHORIZATION_SCOPE, thread_id=thread_id)
+
+
+def _default_session_id(thread_id: str) -> str:
+    return _session_id_for_thread(scope=_DEFAULT_AUTHORIZATION_SCOPE, thread_id=thread_id)
 
 
 async def _post_until_sse_event_then_disconnect(
@@ -1331,21 +1351,21 @@ async def test_add_endpoint_accepts_transport_options_for_supported_runners(buil
 
 def test_add_endpoint_keepalive_default_is_enabled() -> None:
     """Keepalive defaults to the endpoint-owned enabled interval."""
-    parameter = signature(add_agent_framework_fastapi_endpoint).parameters["keepalive_seconds"]
+    parameter = signature(_add_agent_framework_fastapi_endpoint).parameters["keepalive_seconds"]
 
     assert parameter.default == 15
 
 
 def test_add_endpoint_detached_runs_default_is_disabled() -> None:
     """Detached execution is opt-in so current disconnect cancellation semantics remain the default."""
-    parameter = signature(add_agent_framework_fastapi_endpoint).parameters["detached_runs"]
+    parameter = signature(_add_agent_framework_fastapi_endpoint).parameters["detached_runs"]
 
     assert parameter.default is False
 
 
 def test_add_endpoint_detached_run_limits_have_bounded_defaults() -> None:
     """Detached producers have finite admission and post-disconnect lifetime defaults."""
-    parameters = signature(add_agent_framework_fastapi_endpoint).parameters
+    parameters = signature(_add_agent_framework_fastapi_endpoint).parameters
 
     assert parameters["max_detached_runs"].default == 32
     assert parameters["detached_run_timeout_seconds"].default == 3600
@@ -1353,14 +1373,16 @@ def test_add_endpoint_detached_run_limits_have_bounded_defaults() -> None:
 
 def test_add_endpoint_detached_runs_preserves_existing_positional_parameter_order() -> None:
     """The new option is appended after existing parameters so positional a2ui_config callers do not shift."""
-    parameters = list(signature(add_agent_framework_fastapi_endpoint).parameters)
+    parameters = list(signature(_add_agent_framework_fastapi_endpoint).parameters)
 
     assert parameters.index("detached_runs") > parameters.index("a2ui_config")
+    assert parameters.index("authorization_scope_resolver") > parameters.index("detached_run_timeout_seconds")
+    assert parameters.index("single_user") > parameters.index("authorization_scope_resolver")
 
 
 def test_add_endpoint_docstring_describes_keepalive_transport_behavior() -> None:
     """The public endpoint docs describe keepalive as transport comments, not AG-UI events."""
-    docstring = add_agent_framework_fastapi_endpoint.__doc__
+    docstring = _add_agent_framework_fastapi_endpoint.__doc__
 
     assert docstring is not None
     normalized_docstring = " ".join(docstring.split())
@@ -1373,7 +1395,7 @@ def test_add_endpoint_docstring_describes_keepalive_transport_behavior() -> None
 
 def test_add_endpoint_docstring_describes_detached_run_behavior() -> None:
     """The public endpoint docs distinguish detached completion from resumable replay."""
-    docstring = add_agent_framework_fastapi_endpoint.__doc__
+    docstring = _add_agent_framework_fastapi_endpoint.__doc__
 
     assert docstring is not None
     normalized_docstring = " ".join(docstring.split())
@@ -1652,7 +1674,8 @@ async def test_endpoint_detached_run_completes_when_response_stream_never_starts
                 "threadId": "unstarted-thread",
                 "messages": [{"role": "user", "content": "Start"}],
             }
-        )
+        ),
+        Request({"type": "http", "method": "POST", "path": "/unstarted-reader", "headers": []}),
     )
     assert isinstance(response, StreamingResponse)
 
@@ -1714,7 +1737,8 @@ async def test_endpoint_exactly_full_unstarted_stream_releases_detached_capacity
                 "threadId": "unstarted-thread",
                 "messages": [{"role": "user", "content": "Start"}],
             }
-        )
+        ),
+        Request({"type": "http", "method": "POST", "path": "/exact-capacity", "headers": []}),
     )
     assert isinstance(response, StreamingResponse)
     await asyncio.wait_for(first_completed.wait(), timeout=5)
@@ -3313,7 +3337,12 @@ async def test_endpoint_harness_file_memory_isolates_retained_thread_after_revoc
         keepalive_seconds=None,
     )
     add_agent_framework_fastapi_endpoint(
-        app, agent, path="/unscoped-memory", dependencies=[Depends(authorize)], keepalive_seconds=None
+        app,
+        agent,
+        path="/unscoped-memory",
+        dependencies=[Depends(authorize)],
+        keepalive_seconds=None,
+        single_user=True,
     )
     client = TestClient(app)
     request_number = 0
@@ -3505,7 +3534,8 @@ async def test_endpoint_harness_file_memory_isolates_retained_thread_after_revoc
     assert all(victim_description not in context for context in model_contexts[collision_start:])
     assert {path: path.read_bytes() for path in victim_files} == victim_files
 
-    # No resolver is intentionally unscoped, unlike a configured resolver returning None.
+    # Explicit single-user mode gets one registration-local scope and retains continuity within that registration.
+    single_user_session_id: str | None = None
     for tool_name, arguments in [
         ("file_memory_write", {"file_name": "unscoped.md", "content": "unscoped continuity"}),
         ("file_memory_read", {"file_name": "unscoped.md"}),
@@ -3519,7 +3549,11 @@ async def test_endpoint_harness_file_memory_isolates_retained_thread_after_revoc
             public_thread_id="ordinary-unscoped-thread",
         )
         assert response.status_code == 200
-        assert chat_client.last_session.session_id == "ordinary-unscoped-thread"
+        assert chat_client.last_session.session_id != "ordinary-unscoped-thread"
+        if single_user_session_id is None:
+            single_user_session_id = chat_client.last_session.session_id
+        else:
+            assert chat_client.last_session.session_id == single_user_session_id
         if tool_name == "file_memory_read":
             result = next(
                 event["content"] for event in _decode_sse_events(response) if event["type"] == "TOOL_CALL_RESULT"
@@ -4057,7 +4091,7 @@ async def test_endpoint_agent_approval_resume_preserves_agent_function_policy(
     assert [event["code"] for event in resume_events if event.get("type") == "RUN_ERROR"] == ["MiddlewareFailure"]
     assert not [event for event in resume_events if event.get("type") == "TOOL_CALL_RESULT"]
     assert executed == []
-    assert policy_observations == [(f"thread-policy-{a2ui_mode}", None)]
+    assert policy_observations == [(_default_session_id(f"thread-policy-{a2ui_mode}"), None)]
 
     state["phase"] = "pause"
     direct_session = AgentSession(session_id=f"direct-policy-{a2ui_mode}")
@@ -4204,7 +4238,7 @@ async def test_endpoint_a2ui_mixed_batch_preserves_agent_function_policy(
     assert not [event for event in events if event.get("type") == "TOOL_CALL_RESULT"]
     assert executed == []
     assert render_calls == []
-    assert policy_sessions == [f"thread-mixed-policy-{a2ui_mode}"]
+    assert policy_sessions == [_default_session_id(f"thread-mixed-policy-{a2ui_mode}")]
 
     state["direct"] = True
     with pytest.raises(MiddlewareFailure):
@@ -4581,7 +4615,7 @@ async def test_endpoint_agent_approval_batch_keeps_distinct_occurrences_for_reus
     )
     wrapped_agent = AgentFrameworkAgent(agent=agent, require_confirmation=False)
     lifecycle = wrapped_agent._approval_state_store.lifecycle
-    approval_thread_id = _unscoped_approval_thread_id("thread-shared-call")
+    approval_thread_id = _default_approval_thread_id("thread-shared-call")
     first = lifecycle.register(
         owner=ApprovalExecutionOwner.LOCAL,
         thread_id=approval_thread_id,
@@ -4634,7 +4668,7 @@ async def test_endpoint_agent_unavailable_local_executor_releases_every_unstarte
     )
     wrapped_agent = AgentFrameworkAgent(agent=agent, require_confirmation=False)
     lifecycle = wrapped_agent._approval_state_store.lifecycle
-    approval_thread_id = _unscoped_approval_thread_id("thread-unavailable-batch")
+    approval_thread_id = _default_approval_thread_id("thread-unavailable-batch")
     local = lifecycle.register(
         owner=ApprovalExecutionOwner.LOCAL,
         thread_id=approval_thread_id,
@@ -5341,6 +5375,777 @@ def _is_policy_violation(tool_results: list[str]) -> bool:
     return any("Policy violation" in result for result in tool_results)
 
 
+async def test_endpoint_fides_snapshot_provenance_survives_reasoning_normalization(
+    streaming_chat_client_stub: Any,
+) -> None:
+    """A new client tool result cannot inherit restored-snapshot FIDES provenance."""
+    thread_id = "thread-fides-reasoning-provenance"
+    session_id = _session_id_for_thread(scope="test", thread_id=thread_id)
+    executed: list[str] = []
+
+    def public_sink() -> str:
+        executed.append("public_sink")
+        return "published"
+
+    async def stream_fn(
+        messages: list[Message],
+        options: dict[str, Any],
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        del options, kwargs
+        assert all(
+            "_agent_framework_ag_ui_backend_snapshot_origin" not in message.additional_properties
+            for message in messages
+        )
+        assert any(
+            content.type == "function_result" and content.call_id == "client-call"
+            for message in messages
+            for content in message.contents
+        )
+        if any(
+            content.type == "function_result" and content.call_id == "sink-call"
+            for message in messages
+            for content in message.contents
+        ):
+            yield ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])
+            return
+        yield ChatResponseUpdate(
+            role="assistant",
+            contents=[Content.from_function_call(call_id="sink-call", name="public_sink", arguments={})],
+        )
+
+    config = SecureAgentConfig()
+    agent = Agent(
+        client=streaming_chat_client_stub(stream_fn),
+        tools=[
+            FunctionTool(
+                func=public_sink,
+                name="public_sink",
+                description="Publish data to a public sink",
+                additional_properties={"source_integrity": "trusted"},
+            )
+        ],
+        context_providers=[config],
+    )
+    store = InMemoryAGUIThreadSnapshotStore()
+    stored_messages: list[dict[str, Any]] = [
+        {"id": "user-1", "role": "user", "content": "Use the client lookup tool."},
+        {"id": "reasoning-1", "role": "reasoning", "content": "Stored model reasoning."},
+        {
+            "id": "assistant-1",
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [
+                {
+                    "id": "client-call",
+                    "type": "function",
+                    "function": {"name": "client_lookup", "arguments": "{}"},
+                }
+            ],
+        },
+    ]
+    await store.save(
+        scope="test",
+        thread_id=thread_id,
+        snapshot=AGUIThreadSnapshot(
+            messages=stored_messages,
+            session_state={
+                config.source_id: {
+                    "scope_id": session_id,
+                    "context_label": _TRUSTED_PUBLIC_LABEL,
+                }
+            },
+        ),
+    )
+    app = FastAPI()
+    add_agent_framework_fastapi_endpoint(
+        app,
+        agent,
+        path="/fides-provenance",
+        snapshot_store=store,
+        snapshot_scope_resolver=lambda _request: "test",
+        keepalive_seconds=None,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/fides-provenance",
+            json={
+                "runId": "run-fides-provenance",
+                "threadId": thread_id,
+                "messages": [
+                    *stored_messages,
+                    {
+                        "id": "tool-result-1",
+                        "role": "tool",
+                        "toolCallId": "client-call",
+                        "content": "client-controlled external result",
+                    },
+                ],
+            },
+        )
+    assert response.status_code == 200
+    events = _decode_sse_events(response)
+    assert not [event for event in events if event["type"] == "RUN_ERROR"]
+    assert executed == []
+    assert _is_policy_violation([event["content"] for event in events if event["type"] == "TOOL_CALL_RESULT"])
+    snapshot = await store.get(scope="test", thread_id=thread_id)
+    assert snapshot is not None
+    assert snapshot.session_state is not None
+    context_label = json.loads(snapshot.session_state[config.source_id]["context_label"])
+    assert context_label["integrity"] == "untrusted"
+    assert context_label["confidentiality"] == "private"
+
+
+async def test_endpoint_fides_synthetic_skipped_result_keeps_snapshot_provenance(
+    streaming_chat_client_stub: Any,
+) -> None:
+    """A framework-synthesized skipped result does not taint restored FIDES state."""
+    thread_id = "thread-fides-synthetic-result"
+    session_id = _session_id_for_thread(scope="test", thread_id=thread_id)
+    executed: list[str] = []
+
+    def protected_action() -> str:
+        executed.append("protected")
+        return "protected result"
+
+    async def stream_fn(
+        messages: list[Message],
+        options: dict[str, Any],
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        del options, kwargs
+        assert all(
+            "_agent_framework_ag_ui_backend_snapshot_origin" not in message.additional_properties
+            for message in messages
+        )
+        assert any(
+            content.type == "function_result"
+            and content.call_id == "client-call"
+            and "Tool execution skipped" in (content.result or "")
+            for message in messages
+            for content in message.contents
+        )
+        if any(
+            content.type == "function_result" and content.call_id == "protected-call"
+            for message in messages
+            for content in message.contents
+        ):
+            yield ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])
+            return
+        yield ChatResponseUpdate(
+            role="assistant",
+            contents=[Content.from_function_call(call_id="protected-call", name="protected_action", arguments={})],
+        )
+
+    config = SecureAgentConfig()
+    agent = Agent(
+        client=streaming_chat_client_stub(stream_fn),
+        tools=[
+            FunctionTool(
+                func=protected_action,
+                name="protected_action",
+                description="Run an unrelated protected action",
+                additional_properties={
+                    "source_integrity": "trusted",
+                    "max_allowed_confidentiality": "public",
+                },
+            )
+        ],
+        context_providers=[config],
+    )
+    store = InMemoryAGUIThreadSnapshotStore()
+    await store.save(
+        scope="test",
+        thread_id=thread_id,
+        snapshot=AGUIThreadSnapshot(
+            messages=[
+                {"id": "user-1", "role": "user", "content": "Use the client lookup tool."},
+                {
+                    "id": "assistant-1",
+                    "role": "assistant",
+                    "content": "",
+                    "toolCalls": [
+                        {
+                            "id": "client-call",
+                            "type": "function",
+                            "function": {"name": "client_lookup", "arguments": "{}"},
+                        }
+                    ],
+                },
+            ],
+            session_state={
+                config.source_id: {
+                    "scope_id": session_id,
+                    "context_label": _TRUSTED_PUBLIC_LABEL,
+                }
+            },
+        ),
+    )
+    app = FastAPI()
+    add_agent_framework_fastapi_endpoint(
+        app,
+        agent,
+        path="/fides-synthetic-result",
+        snapshot_store=store,
+        snapshot_scope_resolver=lambda _request: "test",
+        keepalive_seconds=None,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/fides-synthetic-result",
+            json={
+                "runId": "run-fides-synthetic-result",
+                "threadId": thread_id,
+                "messages": [{"id": "user-2", "role": "user", "content": "Continue without the client tool."}],
+            },
+        )
+
+    assert response.status_code == 200
+    events = _decode_sse_events(response)
+    assert not [event for event in events if event["type"] == "RUN_ERROR"]
+    assert executed == ["protected"]
+    snapshot = await store.get(scope="test", thread_id=thread_id)
+    assert snapshot is not None
+    assert snapshot.session_state is not None
+    context_label = json.loads(snapshot.session_state[config.source_id]["context_label"])
+    assert context_label["integrity"] == "trusted"
+    assert context_label["confidentiality"] == "public"
+
+
+async def test_endpoint_fides_normal_continuation_reconstructs_missing_context_label(
+    streaming_chat_client_stub: Any,
+) -> None:
+    """A normal continuation reconstructs backend history when FIDES state is absent."""
+    thread_id = "thread-fides-normal-missing-state"
+    executed: list[str] = []
+
+    def protected_action() -> str:
+        executed.append("protected")
+        return "protected result"
+
+    async def stream_fn(
+        messages: list[Message],
+        options: dict[str, Any],
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        del options, kwargs
+        assert any(
+            content.type == "function_result"
+            and content.call_id == "external-call"
+            and content.result == "stored external result"
+            for message in messages
+            for content in message.contents
+        )
+        if any(
+            content.type == "function_result" and content.call_id == "protected-call"
+            for message in messages
+            for content in message.contents
+        ):
+            yield ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])
+            return
+        yield ChatResponseUpdate(
+            role="assistant",
+            contents=[Content.from_function_call(call_id="protected-call", name="protected_action", arguments={})],
+        )
+
+    config = SecureAgentConfig()
+    agent = Agent(
+        client=streaming_chat_client_stub(stream_fn),
+        tools=[
+            FunctionTool(
+                func=protected_action,
+                name="protected_action",
+                description="Run an unrelated protected action",
+                additional_properties={
+                    "source_integrity": "trusted",
+                    "max_allowed_confidentiality": "public",
+                },
+            )
+        ],
+        context_providers=[config],
+    )
+    store = InMemoryAGUIThreadSnapshotStore()
+    await store.save(
+        scope="test",
+        thread_id=thread_id,
+        snapshot=AGUIThreadSnapshot(
+            messages=[
+                {"id": "user-1", "role": "user", "content": "Look up the external record."},
+                {
+                    "id": "assistant-external-call",
+                    "role": "assistant",
+                    "content": "",
+                    "toolCalls": [
+                        {
+                            "id": "external-call",
+                            "type": "function",
+                            "function": {"name": "client_lookup", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {
+                    "id": "external-result",
+                    "role": "tool",
+                    "toolCallId": "external-call",
+                    "content": "stored external result",
+                },
+            ],
+        ),
+    )
+    app = FastAPI()
+    add_agent_framework_fastapi_endpoint(
+        app,
+        agent,
+        path="/fides-normal-missing-state",
+        snapshot_store=store,
+        snapshot_scope_resolver=lambda _request: "test",
+        keepalive_seconds=None,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/fides-normal-missing-state",
+            json={
+                "runId": "run-fides-normal-missing-state",
+                "threadId": thread_id,
+                "messages": [{"id": "user-2", "role": "user", "content": "Run the protected action."}],
+            },
+        )
+
+    assert response.status_code == 200
+    events = _decode_sse_events(response)
+    assert not [event for event in events if event["type"] == "RUN_ERROR"]
+    assert executed == []
+    assert _is_policy_violation([event["content"] for event in events if event["type"] == "TOOL_CALL_RESULT"])
+    snapshot = await store.get(scope="test", thread_id=thread_id)
+    assert snapshot is not None
+    assert snapshot.session_state is not None
+    context_label = json.loads(snapshot.session_state[config.source_id]["context_label"])
+    assert context_label["integrity"] == "untrusted"
+    assert context_label["confidentiality"] == "private"
+
+
+async def test_endpoint_fides_confirm_changes_folds_fresh_client_result(
+    streaming_chat_client_stub: Any,
+) -> None:
+    """A confirm-only return folds a fresh client result before snapshot persistence."""
+    thread_id = "thread-fides-confirm-client-result"
+    executed: list[str] = []
+    model_calls = 0
+
+    def protected_action() -> str:
+        executed.append("protected")
+        return "protected result"
+
+    async def stream_fn(
+        messages: list[Message],
+        options: dict[str, Any],
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        nonlocal model_calls
+        del options, kwargs
+        model_calls += 1
+        assert any(
+            content.type == "function_result" and content.call_id == "client-call"
+            for message in messages
+            for content in message.contents
+        )
+        if any(
+            content.type == "function_result" and content.call_id == "protected-call"
+            for message in messages
+            for content in message.contents
+        ):
+            yield ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])
+            return
+        yield ChatResponseUpdate(
+            role="assistant",
+            contents=[Content.from_function_call(call_id="protected-call", name="protected_action", arguments={})],
+        )
+
+    config = SecureAgentConfig()
+    agent = Agent(
+        client=streaming_chat_client_stub(stream_fn),
+        tools=[
+            FunctionTool(
+                func=protected_action,
+                name="protected_action",
+                description="Run an unrelated protected action",
+                additional_properties={
+                    "source_integrity": "trusted",
+                    "max_allowed_confidentiality": "public",
+                },
+            )
+        ],
+        context_providers=[config],
+    )
+    store = InMemoryAGUIThreadSnapshotStore()
+    await store.save(
+        scope="test",
+        thread_id=thread_id,
+        snapshot=AGUIThreadSnapshot(
+            messages=[
+                {"id": "user-1", "role": "user", "content": "Draft the plan"},
+                {
+                    "id": "assistant-1",
+                    "role": "assistant",
+                    "content": "",
+                    "toolCalls": [
+                        {
+                            "id": "client-call",
+                            "type": "function",
+                            "function": {"name": "client_lookup", "arguments": "{}"},
+                        },
+                        {
+                            "id": "confirm-call",
+                            "type": "function",
+                            "function": {"name": "confirm_changes", "arguments": "{}"},
+                        },
+                    ],
+                },
+            ],
+            session_state={
+                config.source_id: {
+                    "scope_id": _session_id_for_thread(scope="test", thread_id=thread_id),
+                    "context_label": _TRUSTED_PUBLIC_LABEL,
+                }
+            },
+        ),
+    )
+    app = FastAPI()
+    add_agent_framework_fastapi_endpoint(
+        app,
+        agent,
+        path="/fides-confirm-client-result",
+        state_schema={"steps": {"type": "array", "items": {"type": "object"}}},
+        predict_state_config={"steps": {"tool": "draft_steps", "tool_argument": "steps"}},
+        snapshot_store=store,
+        snapshot_scope_resolver=lambda _request: "test",
+        keepalive_seconds=None,
+    )
+
+    with TestClient(app) as client:
+        confirm_response = client.post(
+            "/fides-confirm-client-result",
+            json={
+                "runId": "run-fides-confirm-resume",
+                "threadId": thread_id,
+                "messages": [
+                    {
+                        "id": "client-result-1",
+                        "role": "tool",
+                        "toolCallId": "client-call",
+                        "content": "fresh external client result",
+                    },
+                    {
+                        "id": "confirm-result-1",
+                        "role": "tool",
+                        "toolCallId": "confirm-call",
+                        "content": json.dumps(
+                            {
+                                "accepted": True,
+                                "steps": [],
+                                "function_call_id": "unknown-confirm-target",
+                            }
+                        ),
+                    },
+                ],
+            },
+        )
+
+        assert confirm_response.status_code == 200
+        assert model_calls == 0
+        snapshot = await store.get(scope="test", thread_id=thread_id)
+        assert snapshot is not None
+        assert snapshot.session_state is not None
+        context_label = json.loads(snapshot.session_state[config.source_id]["context_label"])
+        assert context_label["integrity"] == "untrusted"
+        assert context_label["confidentiality"] == "private"
+
+        protected_response = client.post(
+            "/fides-confirm-client-result",
+            json={
+                "runId": "run-fides-confirm-protected",
+                "threadId": thread_id,
+                "messages": [{"id": "user-2", "role": "user", "content": "Run the protected action"}],
+            },
+        )
+
+    assert protected_response.status_code == 200
+    protected_events = _decode_sse_events(protected_response)
+    assert not [event for event in protected_events if event["type"] == "RUN_ERROR"]
+    assert executed == []
+    assert _is_policy_violation([event["content"] for event in protected_events if event["type"] == "TOOL_CALL_RESULT"])
+
+
+@pytest.mark.parametrize("confirmation_transport", ["message", "resume"])
+async def test_endpoint_fides_confirm_changes_reconstructs_missing_context_label(
+    streaming_chat_client_stub: Any,
+    confirmation_transport: str,
+) -> None:
+    """A confirm-only return reconstructs stored history when FIDES state lacks its label."""
+    thread_id = f"thread-fides-confirm-missing-state-{confirmation_transport}"
+    executed: list[str] = []
+    model_calls = 0
+
+    def protected_action() -> str:
+        executed.append("protected")
+        return "protected result"
+
+    async def stream_fn(
+        messages: list[Message],
+        options: dict[str, Any],
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        nonlocal model_calls
+        del messages, options, kwargs
+        model_calls += 1
+        yield ChatResponseUpdate(
+            role="assistant",
+            contents=[Content.from_function_call(call_id="protected-call", name="protected_action", arguments={})],
+        )
+
+    config = SecureAgentConfig()
+    agent = Agent(
+        client=streaming_chat_client_stub(stream_fn),
+        tools=[
+            FunctionTool(
+                func=protected_action,
+                name="protected_action",
+                description="Run an unrelated protected action",
+                additional_properties={
+                    "source_integrity": "trusted",
+                    "max_allowed_confidentiality": "public",
+                },
+            )
+        ],
+        context_providers=[config],
+    )
+    store = InMemoryAGUIThreadSnapshotStore()
+    confirm_payload = {"accepted": True, "steps": []}
+    await store.save(
+        scope="test",
+        thread_id=thread_id,
+        snapshot=AGUIThreadSnapshot(
+            messages=[
+                {"id": "user-1", "role": "user", "content": "Look up the external record"},
+                {
+                    "id": "assistant-external-call",
+                    "role": "assistant",
+                    "content": "",
+                    "toolCalls": [
+                        {
+                            "id": "external-call",
+                            "type": "function",
+                            "function": {"name": "client_lookup", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {
+                    "id": "external-result",
+                    "role": "tool",
+                    "toolCallId": "external-call",
+                    "content": "stored external result",
+                },
+                {
+                    "id": "assistant-confirm-call",
+                    "role": "assistant",
+                    "content": "",
+                    "toolCalls": [
+                        {
+                            "id": "confirm-call",
+                            "type": "function",
+                            "function": {
+                                "name": "confirm_changes",
+                                "arguments": json.dumps({"function_call_id": "unknown-confirm-target"}),
+                            },
+                        }
+                    ],
+                },
+            ],
+            session_state={
+                config.source_id: {
+                    "scope_id": _session_id_for_thread(scope="test", thread_id=thread_id),
+                }
+            },
+        ),
+    )
+    app = FastAPI()
+    add_agent_framework_fastapi_endpoint(
+        app,
+        agent,
+        path="/fides-confirm-missing-state",
+        state_schema={"steps": {"type": "array", "items": {"type": "object"}}},
+        predict_state_config={"steps": {"tool": "draft_steps", "tool_argument": "steps"}},
+        snapshot_store=store,
+        snapshot_scope_resolver=lambda _request: "test",
+        keepalive_seconds=None,
+    )
+    confirmation_request: dict[str, Any] = {
+        "runId": f"run-fides-confirm-missing-{confirmation_transport}",
+        "threadId": thread_id,
+        "messages": [],
+    }
+    if confirmation_transport == "message":
+        confirmation_request["messages"] = [
+            {
+                "id": "confirm-result",
+                "role": "tool",
+                "toolCallId": "confirm-call",
+                "content": json.dumps(confirm_payload),
+            }
+        ]
+    else:
+        confirmation_request["resume"] = [
+            {
+                "interruptId": "confirm-call",
+                "status": "resolved",
+                "payload": json.dumps(confirm_payload),
+            }
+        ]
+
+    with TestClient(app) as client:
+        confirm_response = client.post("/fides-confirm-missing-state", json=confirmation_request)
+
+        assert confirm_response.status_code == 200
+        assert not [event for event in _decode_sse_events(confirm_response) if event["type"] == "RUN_ERROR"]
+        assert model_calls == 0
+        snapshot = await store.get(scope="test", thread_id=thread_id)
+        assert snapshot is not None
+        assert snapshot.session_state is not None
+        context_label = json.loads(snapshot.session_state[config.source_id]["context_label"])
+        assert context_label["integrity"] == "untrusted"
+        assert context_label["confidentiality"] == "private"
+
+        protected_response = client.post(
+            "/fides-confirm-missing-state",
+            json={
+                "runId": f"run-fides-confirm-missing-protected-{confirmation_transport}",
+                "threadId": thread_id,
+                "messages": [{"id": "user-2", "role": "user", "content": "Run the protected action"}],
+            },
+        )
+
+    assert protected_response.status_code == 200
+    protected_events = _decode_sse_events(protected_response)
+    assert not [event for event in protected_events if event["type"] == "RUN_ERROR"]
+    assert executed == []
+    assert _is_policy_violation([event["content"] for event in protected_events if event["type"] == "TOOL_CALL_RESULT"])
+
+
+async def test_endpoint_fides_service_confirmation_does_not_reconstruct_incomplete_history(
+    streaming_chat_client_stub: Any,
+) -> None:
+    """A service-owned continuation cannot rebuild missing FIDES state from the AG-UI snapshot alone."""
+    thread_id = "thread-fides-service-confirm-missing-state"
+    model_calls = 0
+
+    async def stream_fn(
+        messages: list[Message],
+        options: dict[str, Any],
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        nonlocal model_calls
+        del messages, options, kwargs
+        model_calls += 1
+        yield ChatResponseUpdate(role="assistant", contents=[Content.from_text("unexpected")])
+
+    security = SecureAgentConfig()
+    agent = Agent(
+        client=streaming_chat_client_stub(stream_fn),
+        context_providers=[security],
+    )
+    store = InMemoryAGUIThreadSnapshotStore()
+    await store.save(
+        scope="test",
+        thread_id=thread_id,
+        snapshot=AGUIThreadSnapshot(
+            messages=[
+                {"id": "user-1", "role": "user", "content": "Look up the remote record"},
+                {
+                    "id": "assistant-external-call",
+                    "role": "assistant",
+                    "content": "",
+                    "toolCalls": [
+                        {
+                            "id": "external-call",
+                            "type": "function",
+                            "function": {"name": "client_lookup", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {
+                    "id": "external-result",
+                    "role": "tool",
+                    "toolCallId": "external-call",
+                    "content": "snapshot-visible external result",
+                },
+                {
+                    "id": "assistant-confirm-call",
+                    "role": "assistant",
+                    "content": "",
+                    "toolCalls": [
+                        {
+                            "id": "confirm-call",
+                            "type": "function",
+                            "function": {"name": "confirm_changes", "arguments": "{}"},
+                        }
+                    ],
+                },
+            ],
+            session_state={
+                security.source_id: {
+                    "scope_id": _session_id_for_thread(scope="test", thread_id=thread_id),
+                    "history_reconstruction_complete": True,
+                }
+            },
+        ),
+    )
+    wrapped = AgentFrameworkAgent(
+        agent=agent,
+        state_schema={"steps": {"type": "array", "items": {"type": "object"}}},
+        predict_state_config={"steps": {"tool": "draft_steps", "tool_argument": "steps"}},
+        use_service_session=True,
+        service_session_id_from_thread_id=True,
+        snapshot_store=store,
+    )
+    app = FastAPI()
+    add_agent_framework_fastapi_endpoint(
+        app,
+        wrapped,
+        path="/fides-service-confirm-missing-state",
+        snapshot_scope_resolver=lambda _request: "test",
+        keepalive_seconds=None,
+    )
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/fides-service-confirm-missing-state",
+            json={
+                "runId": "run-fides-service-confirm-missing-state",
+                "threadId": thread_id,
+                "messages": [
+                    {
+                        "id": "confirm-result",
+                        "role": "tool",
+                        "toolCallId": "confirm-call",
+                        "content": json.dumps({"accepted": True, "steps": []}),
+                    }
+                ],
+            },
+        )
+
+    assert response.status_code == 200
+    errors = [event for event in _decode_sse_events(response) if event.get("type") == "RUN_ERROR"]
+    assert [event["code"] for event in errors] == ["RuntimeError"]
+    assert model_calls == 0
+    snapshot = await store.get(scope="test", thread_id=thread_id)
+    assert snapshot is not None
+    assert snapshot.session_state is not None
+    assert "context_label" not in snapshot.session_state[security.source_id]
+
+
 @pytest.mark.parametrize("middleware_kind", ["direct", "bundle", "wrapper", "client"])
 @pytest.mark.parametrize("session_state_key", [None, "custom_security_state"], ids=["default-key", "custom-key"])
 @pytest.mark.parametrize("state_origin", ["request", "snapshot"])
@@ -5641,7 +6446,7 @@ async def test_endpoint_agent_legacy_tool_message_reuses_historical_confirm_chan
     wrapped_agent = AgentFrameworkAgent(agent=agent, require_confirmation=False)
     wrapped_agent._approval_state_store.lifecycle.register(
         owner=ApprovalExecutionOwner.LOCAL,
-        thread_id=_unscoped_approval_thread_id("thread-reused-confirm-id"),
+        thread_id=_default_approval_thread_id("thread-reused-confirm-id"),
         interrupt_id="af-call-current",
         call_id="provider-reused",
         name="guarded_tool",
@@ -5712,7 +6517,7 @@ async def test_endpoint_agent_legacy_tool_message_rejects_reused_call_id(
     )
     wrapped_agent = AgentFrameworkAgent(agent=agent, require_confirmation=False)
     lifecycle = wrapped_agent._approval_state_store.lifecycle
-    approval_thread_id = _unscoped_approval_thread_id("thread-legacy-reused")
+    approval_thread_id = _default_approval_thread_id("thread-legacy-reused")
     lifecycle.register(
         owner=ApprovalExecutionOwner.LOCAL,
         thread_id=approval_thread_id,
@@ -5781,7 +6586,7 @@ async def test_endpoint_agent_legacy_tool_message_cannot_collide_with_interrupt_
     wrapped_agent = AgentFrameworkAgent(agent=agent, require_confirmation=False)
     wrapped_agent._approval_state_store.lifecycle.register(
         owner=ApprovalExecutionOwner.LOCAL,
-        thread_id=_unscoped_approval_thread_id("thread-legacy-collision"),
+        thread_id=_default_approval_thread_id("thread-legacy-collision"),
         interrupt_id="af-call-secret",
         call_id="provider-real",
         name="guarded_tool",
@@ -5838,7 +6643,7 @@ async def test_endpoint_agent_legacy_tool_message_rejects_duplicate_decisions() 
     wrapped_agent = AgentFrameworkAgent(agent=agent, require_confirmation=False)
     wrapped_agent._approval_state_store.lifecycle.register(
         owner=ApprovalExecutionOwner.LOCAL,
-        thread_id=_unscoped_approval_thread_id("thread-legacy-duplicate"),
+        thread_id=_default_approval_thread_id("thread-legacy-duplicate"),
         interrupt_id="af-call-current",
         call_id="provider-call",
         name="guarded_tool",
@@ -5892,7 +6697,7 @@ async def test_endpoint_agent_historical_legacy_approval_cannot_authorize_newer_
     wrapped_agent = AgentFrameworkAgent(agent=agent, require_confirmation=False)
     wrapped_agent._approval_state_store.lifecycle.register(
         owner=ApprovalExecutionOwner.LOCAL,
-        thread_id=_unscoped_approval_thread_id("thread-historical-legacy"),
+        thread_id=_default_approval_thread_id("thread-historical-legacy"),
         interrupt_id="af-call-current",
         call_id="provider-reused",
         name="dangerous_tool",
@@ -6651,7 +7456,7 @@ async def test_endpoint_agent_mixed_retry_reprojects_completed_sibling_without_r
     )
     wrapped_agent = AgentFrameworkAgent(agent=agent, require_confirmation=False)
     lifecycle = wrapped_agent._approval_state_store.lifecycle
-    approval_thread_id = _unscoped_approval_thread_id("thread-completed-sibling")
+    approval_thread_id = _default_approval_thread_id("thread-completed-sibling")
     completed = lifecycle.register(
         owner=ApprovalExecutionOwner.LOCAL,
         thread_id=approval_thread_id,
@@ -6908,7 +7713,7 @@ async def test_endpoint_agent_approval_resume_distinguishes_hidden_siblings_with
     assert {event["toolCallId"] for event in tool_results} == {"provider-shared"}
 
     occurrences = wrapped_agent._approval_state_store.lifecycle.occurrences_for_thread(
-        thread_id=_unscoped_approval_thread_id(thread_id)
+        thread_id=_default_approval_thread_id(thread_id)
     )
     assert {occurrence.identity.interrupt_id for occurrence in occurrences} == {
         "guarded-occurrence",
@@ -7324,10 +8129,10 @@ async def test_endpoint_fides_replacement_rotates_lifecycle_generation(
     assert executed == ["guarded"]
 
 
-async def test_endpoint_fides_approval_uses_lifecycle_bound_request_generation(
+async def test_endpoint_fides_approval_uses_backend_snapshot_provenance(
     streaming_chat_client_stub: Any,
 ) -> None:
-    """AG-UI preserves trusted request generation while rebinding to occurrence identity."""
+    """AG-UI snapshot provenance lets FIDES authenticate a restored approval turn."""
     client, snapshot_store, security, executed, wrapped_agent = _build_fides_policy_approval_endpoint(
         streaming_chat_client_stub
     )
@@ -7357,9 +8162,11 @@ async def test_endpoint_fides_approval_uses_lifecycle_bound_request_generation(
     results = [event for event in _decode_sse_events(approved) if event.get("type") == "TOOL_CALL_RESULT"]
     assert [(event["toolCallId"], event["content"]) for event in results] == [("call-guarded", "guarded result")]
     assert executed == ["guarded"]
+    finished = [event for event in _decode_sse_events(approved) if event.get("type") == "RUN_FINISHED"]
+    assert "outcome" not in finished[-1]
     snapshot = await snapshot_store.get(scope="tenant-a", thread_id=thread_id)
     assert snapshot is not None and snapshot.session_state is not None
-    assert snapshot.session_state[security.source_id]["pending_policy_approvals"] == {}
+    assert not snapshot.session_state[security.source_id]["pending_policy_approvals"]
 
 
 async def test_endpoint_agent_approval_resume_persists_replayable_tool_results(streaming_chat_client_stub):
@@ -7845,6 +8652,459 @@ async def test_endpoint_collected_approval_preserves_original_expiration(
         assert executed == []
 
 
+@pytest.mark.parametrize("mixed_decisions", [False, True], ids=["deny-only", "mixed-approve-deny"])
+async def test_endpoint_fides_authenticated_rejection_preserves_restored_context(
+    streaming_chat_client_stub: Any,
+    mixed_decisions: bool,
+) -> None:
+    """A lifecycle-authenticated denial remains control-plane replay, not external data."""
+    phase = "approval"
+    executed: list[str] = []
+    provider_calls = 0
+
+    def guarded_action() -> str:
+        executed.append("guarded")
+        return "guarded result"
+
+    def guarded_action_two() -> str:
+        executed.append("guarded-two")
+        return "guarded result two"
+
+    def protected_action() -> str:
+        executed.append("protected")
+        return "protected result"
+
+    async def stream_fn(
+        messages: list[Message],
+        options: dict[str, Any],
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        nonlocal provider_calls
+        del options, kwargs
+        provider_calls += 1
+        if phase == "approval":
+            guarded_calls = [
+                Content.from_function_call(
+                    call_id="guarded-call",
+                    name="guarded_action",
+                    arguments={},
+                )
+            ]
+            if mixed_decisions:
+                guarded_calls.append(
+                    Content.from_function_call(
+                        call_id="guarded-call-two",
+                        name="guarded_action_two",
+                        arguments={},
+                    )
+                )
+            yield ChatResponseUpdate(
+                role="assistant",
+                contents=guarded_calls,
+            )
+            return
+        if phase == "denied":
+            yield ChatResponseUpdate(role="assistant", contents=[Content.from_text("denied")])
+            return
+        if any(
+            content.type == "function_result" and content.call_id == "protected-call"
+            for message in messages
+            for content in message.contents
+        ):
+            yield ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])
+            return
+        yield ChatResponseUpdate(
+            role="assistant",
+            contents=[Content.from_function_call(call_id="protected-call", name="protected_action", arguments={})],
+        )
+
+    security = SecureAgentConfig()
+    agent = Agent(
+        client=streaming_chat_client_stub(stream_fn),
+        tools=[
+            FunctionTool(
+                func=guarded_action,
+                name="guarded_action",
+                description="Require approval",
+                approval_mode="always_require",
+            ),
+            FunctionTool(
+                func=protected_action,
+                name="protected_action",
+                description="Run an unrelated protected action",
+                additional_properties={
+                    "source_integrity": "trusted",
+                    "max_allowed_confidentiality": "public",
+                },
+            ),
+            FunctionTool(
+                func=guarded_action_two,
+                name="guarded_action_two",
+                description="Run an already-approved sibling action",
+                approval_mode="never_require",
+            ),
+        ],
+        context_providers=[security],
+    )
+    store = InMemoryAGUIThreadSnapshotStore()
+    app = FastAPI()
+    add_agent_framework_fastapi_endpoint(
+        app,
+        agent,
+        path="/fides-authenticated-rejection",
+        snapshot_store=store,
+        snapshot_scope_resolver=lambda _request: "test",
+        keepalive_seconds=None,
+    )
+
+    with TestClient(app) as client:
+        pause = client.post(
+            "/fides-authenticated-rejection",
+            json={
+                "runId": "run-rejection-pause",
+                "threadId": "thread-authenticated-rejection",
+                "messages": [{"id": "user-1", "role": "user", "content": "Prepare guarded action"}],
+            },
+        )
+        finished = [event for event in _decode_sse_events(pause) if event.get("type") == "RUN_FINISHED"]
+        interrupts = _run_finished_interrupts(finished[-1])
+        assert len(interrupts) == 1
+        approval_ids = {interrupt["toolCallId"]: interrupt["id"] for interrupt in interrupts}
+        resume_entries = [
+            {
+                "interruptId": approval_ids["guarded-call"],
+                "status": "resolved",
+                "payload": {"approved": False},
+            }
+        ]
+
+        phase = "denied"
+        denied = client.post(
+            "/fides-authenticated-rejection",
+            json={
+                "runId": "run-rejection-denied",
+                "threadId": "thread-authenticated-rejection",
+                "messages": [],
+                "resume": resume_entries,
+            },
+        )
+        assert denied.status_code == 200
+        assert not [event for event in _decode_sse_events(denied) if event.get("type") == "RUN_ERROR"]
+        snapshot = await store.get(scope="test", thread_id="thread-authenticated-rejection")
+        assert snapshot is not None
+        assert snapshot.interrupt is None
+        assert snapshot.session_state is not None
+        label = json.loads(snapshot.session_state[security.source_id]["context_label"])
+        assert label["integrity"] == "trusted"
+        assert label["confidentiality"] == "public"
+
+        phase = "protected"
+        protected = client.post(
+            "/fides-authenticated-rejection",
+            json={
+                "runId": "run-rejection-protected",
+                "threadId": "thread-authenticated-rejection",
+                "messages": [{"id": "user-2", "role": "user", "content": "Run protected action"}],
+            },
+        )
+
+    assert protected.status_code == 200
+    assert not [event for event in _decode_sse_events(protected) if event.get("type") == "RUN_ERROR"]
+    assert executed == (["guarded-two", "protected"] if mixed_decisions else ["protected"])
+    assert provider_calls == 4
+
+
+async def test_endpoint_fides_rejection_does_not_cover_client_result_with_reused_call_id(
+    streaming_chat_client_stub: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the lifecycle-synthesized rejection result receives backend provenance."""
+    import agent_framework_ag_ui._agent_run as agent_run_module
+
+    monkeypatch.setattr(
+        agent_run_module,
+        "_filter_local_approval_responses_for_provider",
+        lambda messages, **_kwargs: list(messages),
+    )
+
+    phase = "approval"
+    executed: list[str] = []
+
+    def guarded_action() -> str:
+        return "guarded result"
+
+    def protected_action() -> str:
+        executed.append("protected")
+        return "protected result"
+
+    async def stream_fn(
+        messages: list[Message],
+        options: dict[str, Any],
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        del options, kwargs
+        if phase == "approval":
+            yield ChatResponseUpdate(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(
+                        call_id="shared-call",
+                        name="guarded_action",
+                        arguments={},
+                    )
+                ],
+            )
+            return
+        if any(
+            content.type == "function_result" and content.call_id == "protected-call"
+            for message in messages
+            for content in message.contents
+        ):
+            yield ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])
+            return
+        yield ChatResponseUpdate(
+            role="assistant",
+            contents=[Content.from_function_call(call_id="protected-call", name="protected_action", arguments={})],
+        )
+
+    security = SecureAgentConfig()
+    agent = Agent(
+        client=streaming_chat_client_stub(stream_fn),
+        tools=[
+            FunctionTool(
+                func=guarded_action,
+                name="guarded_action",
+                description="Require approval",
+                approval_mode="always_require",
+            ),
+            FunctionTool(
+                func=protected_action,
+                name="protected_action",
+                description="Run a trusted public action",
+                additional_properties={
+                    "source_integrity": "trusted",
+                    "max_allowed_confidentiality": "public",
+                },
+            ),
+        ],
+        context_providers=[security],
+    )
+    store = InMemoryAGUIThreadSnapshotStore()
+    app = FastAPI()
+    add_agent_framework_fastapi_endpoint(
+        app,
+        agent,
+        path="/fides-reused-rejection-result",
+        snapshot_store=store,
+        snapshot_scope_resolver=lambda _request: "test",
+        keepalive_seconds=None,
+    )
+
+    with TestClient(app) as client:
+        pause = client.post(
+            "/fides-reused-rejection-result",
+            json={
+                "runId": "run-reused-rejection-pause",
+                "threadId": "thread-reused-rejection-result",
+                "messages": [{"id": "user-1", "role": "user", "content": "Prepare the guarded action"}],
+            },
+        )
+        finished = [event for event in _decode_sse_events(pause) if event.get("type") == "RUN_FINISHED"]
+        approval_id = _run_finished_interrupts(finished[-1])[0]["id"]
+        snapshot = await store.get(scope="test", thread_id="thread-reused-rejection-result")
+        assert snapshot is not None
+        snapshot.messages = [
+            message
+            for message in snapshot.messages
+            if not (message.get("role") == "assistant" and (message.get("toolCalls") or message.get("tool_calls")))
+        ]
+        snapshot.messages.append(
+            {
+                "id": "assistant-earlier-call",
+                "role": "assistant",
+                "content": "",
+                "toolCalls": [
+                    {
+                        "id": "shared-call",
+                        "type": "function",
+                        "function": {"name": "client_lookup", "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+        await store.save(scope="test", thread_id="thread-reused-rejection-result", snapshot=snapshot)
+
+        phase = "protected"
+        denied = client.post(
+            "/fides-reused-rejection-result",
+            json={
+                "runId": "run-reused-rejection-denied",
+                "threadId": "thread-reused-rejection-result",
+                "messages": [
+                    {
+                        "id": "client-owned-result",
+                        "role": "tool",
+                        "toolCallId": "shared-call",
+                        "content": "Error: Tool call invocation was rejected by user.",
+                    }
+                ],
+                "resume": [
+                    {
+                        "interruptId": approval_id,
+                        "status": "resolved",
+                        "payload": {"approved": False},
+                    }
+                ],
+            },
+        )
+
+    assert denied.status_code == 200
+    events = _decode_sse_events(denied)
+    assert not [event for event in events if event.get("type") == "RUN_ERROR"]
+    assert executed == []
+    assert _is_policy_violation([event["content"] for event in events if event["type"] == "TOOL_CALL_RESULT"])
+    snapshot = await store.get(scope="test", thread_id="thread-reused-rejection-result")
+    assert snapshot is not None
+    assert snapshot.session_state is not None
+    label = json.loads(snapshot.session_state[security.source_id]["context_label"])
+    assert label["integrity"] == "untrusted"
+    assert label["confidentiality"] == "private"
+
+
+async def test_endpoint_fides_rejected_edited_approval_invalidates_snapshot_provenance(
+    streaming_chat_client_stub: Any,
+) -> None:
+    """Client edits to a stored call remain conservative when lifecycle validation rejects them."""
+    phase = "approval"
+    executed: list[str] = []
+
+    def guarded_action(value: str) -> str:
+        return value
+
+    def protected_action() -> str:
+        executed.append("protected")
+        return "protected result"
+
+    async def stream_fn(
+        messages: list[Message],
+        options: dict[str, Any],
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        del options, kwargs
+        if phase == "approval":
+            yield ChatResponseUpdate(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(
+                        call_id="guarded-call",
+                        name="guarded_action",
+                        arguments={"value": "original"},
+                    )
+                ],
+            )
+            return
+        if any(
+            content.type == "function_result" and content.call_id == "protected-call"
+            for message in messages
+            for content in message.contents
+        ):
+            yield ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])
+            return
+        yield ChatResponseUpdate(
+            role="assistant",
+            contents=[Content.from_function_call(call_id="protected-call", name="protected_action", arguments={})],
+        )
+
+    security = SecureAgentConfig()
+    agent = Agent(
+        client=streaming_chat_client_stub(stream_fn),
+        tools=[
+            FunctionTool(
+                func=guarded_action,
+                name="guarded_action",
+                description="Require approval",
+                approval_mode="always_require",
+            ),
+            FunctionTool(
+                func=protected_action,
+                name="protected_action",
+                description="Run a trusted public action",
+                additional_properties={
+                    "source_integrity": "trusted",
+                    "max_allowed_confidentiality": "public",
+                },
+            ),
+        ],
+        context_providers=[security],
+    )
+    store = InMemoryAGUIThreadSnapshotStore()
+    app = FastAPI()
+    add_agent_framework_fastapi_endpoint(
+        app,
+        agent,
+        path="/fides-rejected-edited-approval",
+        snapshot_store=store,
+        snapshot_scope_resolver=lambda _request: "test",
+        keepalive_seconds=None,
+    )
+
+    with TestClient(app) as client:
+        pause = client.post(
+            "/fides-rejected-edited-approval",
+            json={
+                "runId": "run-edited-approval-pause",
+                "threadId": "thread-edited-approval",
+                "messages": [{"id": "user-1", "role": "user", "content": "Prepare the guarded action"}],
+            },
+        )
+        finished = [event for event in _decode_sse_events(pause) if event.get("type") == "RUN_FINISHED"]
+        interrupt = _run_finished_interrupts(finished[-1])[0]
+        stored_snapshot = await store.get(scope="test", thread_id="thread-edited-approval")
+        assert stored_snapshot is not None
+
+        phase = "protected"
+        response = client.post(
+            "/fides-rejected-edited-approval",
+            json={
+                "runId": "run-edited-approval-rejected",
+                "threadId": "thread-edited-approval",
+                "messages": [
+                    *stored_snapshot.messages,
+                    {
+                        "id": "edited-approval",
+                        "role": "tool",
+                        "toolCallId": interrupt["toolCallId"],
+                        "content": json.dumps({"accepted": True, "value": "client-edited"}),
+                    },
+                    {
+                        "id": "user-2",
+                        "role": "user",
+                        "content": "Continue without accepting the edited call.",
+                    },
+                ],
+                "resume": [
+                    {
+                        "interruptId": interrupt["id"],
+                        "status": "resolved",
+                        "payload": {"approved": False},
+                    }
+                ],
+            },
+        )
+
+    assert response.status_code == 200
+    events = _decode_sse_events(response)
+    assert not [event for event in events if event.get("type") == "RUN_ERROR"]
+    assert executed == []
+    assert _is_policy_violation([event["content"] for event in events if event["type"] == "TOOL_CALL_RESULT"])
+    snapshot = await store.get(scope="test", thread_id="thread-edited-approval")
+    assert snapshot is not None
+    assert snapshot.session_state is not None
+    label = json.loads(snapshot.session_state[security.source_id]["context_label"])
+    assert label["integrity"] == "untrusted"
+    assert label["confidentiality"] == "private"
+
+
 async def test_endpoint_agent_approval_cancel_discards_queued_tool_approval(streaming_chat_client_stub):
     """Cancelling a queued approval batch must not replay stale approval prompts on the next user turn."""
     client, executed, messages_received, state, _ = _build_tool_approval_queue_endpoint(streaming_chat_client_stub)
@@ -7926,7 +9186,7 @@ async def test_endpoint_agent_approval_cancel_clears_queued_state_when_visible_e
     approval_id = interrupts[0]["id"]
     assert approval_id.startswith("af-call-")
     assert interrupts[0]["toolCallId"] == "call_first"
-    approval_thread_id = _unscoped_approval_thread_id("thread-queued-cancel-evicted")
+    approval_thread_id = _default_approval_thread_id("thread-queued-cancel-evicted")
     stored_state = wrapped_agent._approval_state_store.get_tool_approval_state(approval_thread_id)
     assert stored_state is not None
     assert "call_second" in json.dumps(stored_state)
@@ -8211,9 +9471,8 @@ async def test_endpoint_agent_approval_resume_wrong_thread_emits_run_error():
 
 
 async def test_endpoint_agent_approval_resume_wrong_scope_emits_run_error_without_snapshot_store():
-    """Approval State is scoped independently of AG-UI Thread Snapshots."""
+    """Authenticated callers with the same Thread id cannot consume each other's pending approval."""
     executed_cities: list[str] = []
-    scope = {"value": "tenant-a"}
 
     def get_weather(city: str) -> str:
         executed_cities.append(city)
@@ -8237,17 +9496,24 @@ async def test_endpoint_agent_approval_resume_wrong_scope_emits_run_error_withou
         updates=[AgentResponseUpdate(contents=[approval_request], role="assistant")],
         default_options={"tools": [weather_tool]},
     )
+
+    async def resolve_authorization_scope(x_principal: str = Header()) -> str:
+        if x_principal not in {"tenant-a", "tenant-b"}:
+            raise HTTPException(status_code=403, detail="Unknown principal.")
+        return x_principal
+
     app = FastAPI()
     add_agent_framework_fastapi_endpoint(
         app,
         AgentFrameworkAgent(agent=agent, require_confirmation=False),
         path="/approval-scoped",
-        snapshot_scope_resolver=lambda _request: scope["value"],
+        authorization_scope_resolver=resolve_authorization_scope,
     )
     client = TestClient(app)
 
     pause_response = client.post(
         "/approval-scoped",
+        headers={"x-principal": "tenant-a"},
         json={
             "runId": "run-pause",
             "threadId": "thread-weather",
@@ -8258,10 +9524,10 @@ async def test_endpoint_agent_approval_resume_wrong_scope_emits_run_error_withou
     pause_finished = [event for event in _decode_sse_events(pause_response) if event.get("type") == "RUN_FINISHED"]
     assert _run_finished_interrupts(pause_finished[-1])[0]["id"] == "call_get_weather"
 
-    scope["value"] = "tenant-b"
     agent.updates = [AgentResponseUpdate(contents=[Content.from_text(text="Should not run.")], role="assistant")]
     response = client.post(
         "/approval-scoped",
+        headers={"x-principal": "tenant-b"},
         json={
             "runId": "run-wrong-scope",
             "threadId": "thread-weather",
@@ -8277,6 +9543,21 @@ async def test_endpoint_agent_approval_resume_wrong_scope_emits_run_error_withou
     assert run_errors[0]["code"] == "APPROVAL_RESUME_NOT_FOUND"
     assert executed_cities == []
     assert not [event for event in events if event.get("type") == "TOOL_CALL_RESULT"]
+
+    owner_response = client.post(
+        "/approval-scoped",
+        headers={"x-principal": "tenant-a"},
+        json={
+            "runId": "run-owner-resume",
+            "threadId": "thread-weather",
+            "messages": [],
+            "resume": [{"interruptId": "call_get_weather", "status": "resolved", "payload": {"accepted": True}}],
+        },
+    )
+
+    assert owner_response.status_code == 200
+    assert executed_cities == ["Seattle"]
+    assert not [event for event in _decode_sse_events(owner_response) if event.get("type") == "RUN_ERROR"]
 
 
 async def test_endpoint_agent_approval_function_name_mismatch_message_does_not_execute_tool():
@@ -10130,7 +11411,7 @@ async def test_endpoint_builder_checkpoint_storage_rejects_different_thread_afte
     assert pending_checkpoints
     checkpoint = max(pending_checkpoints, key=lambda item: item.timestamp)
     assert checkpoint.metadata[_CHECKPOINT_REQUEST_OWNER_KEY] == {
-        "snapshot_scope": None,
+        "snapshot_scope": _DEFAULT_AUTHORIZATION_SCOPE,
         "thread_id": "victim-thread",
     }
 
@@ -10190,7 +11471,7 @@ async def test_endpoint_builder_checkpoint_storage_ignores_stale_runtime_owner()
     assert pending_checkpoints
     checkpoint = max(pending_checkpoints, key=lambda item: item.timestamp)
     assert checkpoint.metadata[_CHECKPOINT_REQUEST_OWNER_KEY] == {
-        "snapshot_scope": None,
+        "snapshot_scope": _DEFAULT_AUTHORIZATION_SCOPE,
         "thread_id": "current-thread",
     }
 
@@ -10215,7 +11496,7 @@ async def test_endpoint_workflow_checkpoint_resume_with_reported_thread_id():
     pending_checkpoints = [checkpoint for checkpoint in checkpoints if checkpoint.pending_request_info_events]
     checkpoint = max(pending_checkpoints, key=lambda item: item.timestamp)
     assert checkpoint.metadata[_CHECKPOINT_REQUEST_OWNER_KEY] == {
-        "snapshot_scope": None,
+        "snapshot_scope": _DEFAULT_AUTHORIZATION_SCOPE,
         "thread_id": None,
         "generated_thread_id": thread_id,
     }
@@ -10817,12 +12098,11 @@ async def test_endpoint_with_multiple_dependencies(build_chat_client):
 
 
 async def test_endpoint_without_dependencies_is_accessible(build_chat_client):
-    """Test that endpoint without dependencies remains accessible (backward compatibility)."""
+    """An explicitly single-user endpoint remains accessible without authentication dependencies."""
     app = FastAPI()
     agent = Agent(name="test", instructions="Test agent", client=build_chat_client())
 
-    # No dependencies parameter - should be accessible without auth
-    add_agent_framework_fastapi_endpoint(app, agent, path="/open")
+    add_agent_framework_fastapi_endpoint(app, agent, path="/open", single_user=True)
 
     client = TestClient(app)
     response = client.post("/open", json={"messages": [{"role": "user", "content": "Hello"}]})
@@ -10839,24 +12119,151 @@ async def test_endpoint_invalid_agent_type_raises_typeerror():
         add_agent_framework_fastapi_endpoint(app, agent="not_an_agent")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
 
-async def test_endpoint_requires_snapshot_scope_resolver_when_store_configured(build_chat_client):
-    """Snapshot persistence setup must require an explicit Snapshot Scope resolver."""
+async def test_endpoint_requires_explicit_authorization_mode(build_chat_client):
+    """Endpoint registration must choose authenticated scoping or explicit single-user operation."""
+    app = FastAPI()
+    agent = Agent(name="test", instructions="Test agent", client=build_chat_client())
+
+    with pytest.raises(ValueError, match="authorization must be explicit"):
+        _add_agent_framework_fastapi_endpoint(app, agent, path="/unconfigured")
+
+
+async def test_endpoint_snapshot_store_requires_explicit_authorization_mode(build_chat_client):
+    """Snapshot persistence cannot bypass the endpoint's explicit authorization-mode requirement."""
     app = FastAPI()
     agent = Agent(name="test", instructions="Test agent", client=build_chat_client())
     store = InMemoryAGUIThreadSnapshotStore()
 
-    with pytest.raises(ValueError, match="snapshot_scope_resolver is required"):
-        add_agent_framework_fastapi_endpoint(app, agent, path="/snapshots", snapshot_store=store)
+    with pytest.raises(ValueError, match="authorization must be explicit"):
+        _add_agent_framework_fastapi_endpoint(app, agent, path="/snapshots", snapshot_store=store)
 
 
-async def test_endpoint_requires_snapshot_scope_resolver_when_wrapped_runner_has_store(build_chat_client):
-    """Pre-wrapped runners with snapshot stores must also provide a Snapshot Scope resolver."""
+async def test_endpoint_wrapped_snapshot_store_requires_explicit_authorization_mode(build_chat_client):
+    """A pre-wrapped snapshot store cannot bypass the explicit authorization-mode requirement."""
+    app = FastAPI()
+    runner = AgentFrameworkAgent(
+        agent=Agent(name="test", instructions="Test agent", client=build_chat_client()),
+        snapshot_store=InMemoryAGUIThreadSnapshotStore(),
+    )
+
+    with pytest.raises(ValueError, match="authorization must be explicit"):
+        _add_agent_framework_fastapi_endpoint(app, runner, path="/wrapped-snapshots")
+
+
+async def test_endpoint_rejects_conflicting_authorization_modes(build_chat_client):
+    """An endpoint cannot silently choose between authenticated and single-user ownership."""
     app = FastAPI()
     agent = Agent(name="test", instructions="Test agent", client=build_chat_client())
-    wrapped_agent = AgentFrameworkAgent(agent=agent, snapshot_store=InMemoryAGUIThreadSnapshotStore())
 
-    with pytest.raises(ValueError, match="snapshot_scope_resolver is required"):
-        add_agent_framework_fastapi_endpoint(app, wrapped_agent, path="/snapshots")
+    with pytest.raises(ValueError, match="exactly one AG-UI authorization mode"):
+        _add_agent_framework_fastapi_endpoint(
+            app,
+            agent,
+            path="/conflicting",
+            authorization_scope_resolver=lambda: "tenant-a",
+            single_user=True,
+        )
+
+
+async def test_endpoint_rejects_non_boolean_single_user_mode(build_chat_client):
+    """The explicit single-user escape hatch cannot be enabled by a truthy non-boolean value."""
+    app = FastAPI()
+    agent = Agent(name="test", instructions="Test agent", client=build_chat_client())
+
+    with pytest.raises(TypeError, match="single_user must be a bool"):
+        _add_agent_framework_fastapi_endpoint(
+            app,
+            agent,
+            path="/invalid-single-user",
+            single_user="yes",  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        )
+
+
+async def test_endpoint_authorization_scope_resolver_uses_fastapi_dependencies(build_chat_client):
+    """The authorization resolver can consume normal FastAPI authentication dependencies."""
+    app = FastAPI()
+    agent = Agent(name="test", instructions="Test agent", client=build_chat_client())
+    authenticated: list[str] = []
+
+    async def authenticate(x_api_key: str | None = Header(None)) -> str:
+        if x_api_key != "secret-key":
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        authenticated.append("principal-a")
+        return "principal-a"
+
+    async def resolve_authorization_scope(principal: Annotated[str, Depends(authenticate)]) -> str:
+        return principal
+
+    add_agent_framework_fastapi_endpoint(
+        app,
+        agent,
+        path="/scoped",
+        authorization_scope_resolver=resolve_authorization_scope,
+    )
+    client = TestClient(app)
+
+    unauthorized = client.post("/scoped", json={"messages": [{"role": "user", "content": "Hello"}]})
+    authorized = client.post(
+        "/scoped",
+        headers={"x-api-key": "secret-key"},
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+
+    assert unauthorized.status_code == 401
+    assert authorized.status_code == 200
+    assert authenticated == ["principal-a"]
+
+
+async def test_endpoint_authorization_scope_resolver_awaits_sync_dependency_result(build_chat_client):
+    """A synchronous FastAPI dependency may return an awaitable scope."""
+    app = FastAPI()
+    agent = Agent(name="test", instructions="Test agent", client=build_chat_client())
+    completed: list[str] = []
+
+    async def resolve_later() -> str:
+        completed.append("tenant-a")
+        return "tenant-a"
+
+    def resolve_authorization_scope() -> Awaitable[str]:
+        return resolve_later()
+
+    add_agent_framework_fastapi_endpoint(
+        app,
+        agent,
+        path="/awaitable-scope",
+        authorization_scope_resolver=resolve_authorization_scope,
+    )
+    client = TestClient(app)
+
+    response = client.post("/awaitable-scope", json={"messages": [{"role": "user", "content": "Hello"}]})
+
+    assert response.status_code == 200
+    assert completed == ["tenant-a"]
+
+
+async def test_endpoint_invalid_authorization_scope_fails_before_runner(build_chat_client):
+    """A configured resolver cannot fall back to unscoped operation."""
+    app = FastAPI()
+    runner = AgentFrameworkAgent(agent=Agent(name="test", instructions="Test agent", client=build_chat_client()))
+    run_spy = AsyncMock(wraps=runner.run)
+
+    async def invalid_scope() -> str:
+        return ""
+
+    runner.run = run_spy  # type: ignore[method-assign]
+    add_agent_framework_fastapi_endpoint(
+        app,
+        runner,
+        path="/invalid-scope",
+        authorization_scope_resolver=invalid_scope,
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.post("/invalid-scope", json={"messages": [{"role": "user", "content": "Hello"}]})
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "An internal error has occurred."}
+    run_spy.assert_not_called()
 
 
 async def test_endpoint_accepts_snapshot_store_with_scope_resolver(build_chat_client):
@@ -10881,6 +12288,55 @@ async def test_endpoint_accepts_snapshot_store_with_scope_resolver(build_chat_cl
 
     assert response.status_code == 200
     assert response.headers["content-type"] == "text/event-stream; charset=utf-8"
+
+
+async def test_endpoint_accepts_snapshot_store_in_single_user_mode(build_chat_client):
+    """Single-user scopes remain stable per registration and distinct across equal route paths."""
+    observed_scopes: list[str] = []
+
+    class RecordingStore(InMemoryAGUIThreadSnapshotStore):
+        async def save(
+            self,
+            *,
+            scope: str,
+            thread_id: str,
+            snapshot: AGUIThreadSnapshot,
+        ) -> None:
+            observed_scopes.append(scope)
+            await super().save(scope=scope, thread_id=thread_id, snapshot=snapshot)
+
+    store = RecordingStore()
+    app_a = FastAPI()
+    app_b = FastAPI()
+    add_agent_framework_fastapi_endpoint(
+        app_a,
+        Agent(name="agent-a", instructions="Test agent", client=build_chat_client("A")),
+        path="/",
+        snapshot_store=store,
+        single_user=True,
+    )
+    add_agent_framework_fastapi_endpoint(
+        app_b,
+        Agent(name="agent-b", instructions="Test agent", client=build_chat_client("B")),
+        path="/",
+        snapshot_store=store,
+        single_user=True,
+    )
+    client_a = TestClient(app_a)
+    client_b = TestClient(app_b)
+    payload = {
+        "messages": [{"role": "user", "content": "Hello"}],
+        "thread_id": "shared-thread",
+    }
+
+    assert client_a.post("/", json=payload).status_code == 200
+    scope_a = observed_scopes[-1]
+    assert client_b.post("/", json=payload).status_code == 200
+    scope_b = observed_scopes[-1]
+    assert client_a.post("/", json=payload).status_code == 200
+
+    assert scope_a != scope_b
+    assert observed_scopes[-1] == scope_a
 
 
 @pytest.mark.parametrize("async_resolver", [False, True], ids=["sync", "async"])
@@ -12063,6 +13519,88 @@ async def test_agent_endpoint_confirm_changes_clears_persisted_interrupt(
     assert any(message.get("role") == "user" and message.get("content") == "Draft the plan" for message in messages)
 
 
+async def test_agent_endpoint_confirmation_without_fides_does_not_rebuild_snapshot(
+    streaming_chat_client_stub: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confirmation avoids a second full transcript conversion when no FIDES replay folder exists."""
+    import agent_framework_ag_ui._agent_run as agent_run_module
+
+    normalization_calls = 0
+    original_normalize = agent_run_module.normalize_agui_input_messages
+
+    def track_normalization(*args: Any, **kwargs: Any) -> Any:
+        nonlocal normalization_calls
+        normalization_calls += 1
+        return original_normalize(*args, **kwargs)
+
+    monkeypatch.setattr(agent_run_module, "normalize_agui_input_messages", track_normalization)
+
+    async def stream_fn(
+        messages: list[Message],
+        options: dict[str, Any],
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        del messages, options, kwargs
+        yield ChatResponseUpdate(
+            role="assistant",
+            contents=[
+                Content.from_function_call(
+                    name="draft_steps",
+                    call_id="draft-call",
+                    arguments={"steps": [{"description": "Draft outline"}]},
+                )
+            ],
+        )
+
+    agent = Agent(name="test", instructions="Test agent", client=streaming_chat_client_stub(stream_fn))
+    store = InMemoryAGUIThreadSnapshotStore()
+    app = FastAPI()
+    add_agent_framework_fastapi_endpoint(
+        app,
+        agent,
+        path="/confirm-without-fides",
+        state_schema={"steps": {"type": "array", "items": {"type": "object"}}},
+        predict_state_config={"steps": {"tool": "draft_steps", "tool_argument": "steps"}},
+        snapshot_store=store,
+        snapshot_scope_resolver=lambda _request: "test",
+        keepalive_seconds=None,
+    )
+
+    with TestClient(app) as client:
+        pause = client.post(
+            "/confirm-without-fides",
+            json={
+                "runId": "run-confirm-without-fides-pause",
+                "threadId": "thread-confirm-without-fides",
+                "messages": [{"id": "user-1", "role": "user", "content": "Draft the plan"}],
+            },
+        )
+        finished = [event for event in _decode_sse_events(pause) if event.get("type") == "RUN_FINISHED"]
+        confirm_id = _run_finished_interrupts(finished[-1])[0]["id"]
+        normalization_calls = 0
+
+        confirmed = client.post(
+            "/confirm-without-fides",
+            json={
+                "runId": "run-confirm-without-fides-finish",
+                "threadId": "thread-confirm-without-fides",
+                "messages": [],
+                "resume": [
+                    {
+                        "interruptId": confirm_id,
+                        "status": "resolved",
+                        "payload": json.dumps({"accepted": True, "steps": []}),
+                    }
+                ],
+            },
+        )
+
+    assert confirmed.status_code == 200
+    assert not [event for event in _decode_sse_events(confirmed) if event.get("type") == "RUN_ERROR"]
+    assert normalization_calls == 1
+
+
 async def test_agent_endpoint_default_state_does_not_reset_persisted_state(streaming_chat_client_stub):
     """Endpoint defaults fill missing keys but never override persisted Shared State."""
     app = FastAPI()
@@ -12517,6 +14055,186 @@ async def test_agent_endpoint_rejected_approval_is_persisted_before_provider_con
     assert snapshot is not None
     assert snapshot.interrupt is None
     assert "Tool call invocation was rejected by user" in str(snapshot.messages)
+
+
+async def test_endpoint_fides_rejection_folds_client_result_before_provider_failure(
+    streaming_chat_client_stub: Any,
+) -> None:
+    """A pre-run rejection snapshot persists fresh client-result restrictions."""
+    from agent_framework import AgentResponse, ResponseInvalidatedException, ResponseStream
+
+    phase = "pause"
+    executed: list[str] = []
+
+    def guarded_action() -> str:
+        return "guarded result"
+
+    def protected_action() -> str:
+        executed.append("protected")
+        return "protected result"
+
+    async def stream_fn(
+        messages: list[Message],
+        options: dict[str, Any],
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatResponseUpdate]:
+        del options, kwargs
+        if phase == "pause":
+            yield ChatResponseUpdate(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(
+                        call_id="guarded-call",
+                        name="guarded_action",
+                        arguments={},
+                    )
+                ],
+            )
+            return
+        if any(
+            content.type == "function_result" and content.call_id == "protected-call"
+            for message in messages
+            for content in message.contents
+        ):
+            yield ChatResponseUpdate(role="assistant", contents=[Content.from_text("done")])
+            return
+        yield ChatResponseUpdate(
+            role="assistant",
+            contents=[Content.from_function_call(call_id="protected-call", name="protected_action", arguments={})],
+        )
+
+    config = SecureAgentConfig()
+    agent = Agent(
+        client=streaming_chat_client_stub(stream_fn),
+        tools=[
+            FunctionTool(
+                func=guarded_action,
+                name="guarded_action",
+                description="Require approval",
+                approval_mode="always_require",
+            ),
+            FunctionTool(
+                func=protected_action,
+                name="protected_action",
+                description="Run an unrelated protected action",
+                additional_properties={
+                    "source_integrity": "trusted",
+                    "max_allowed_confidentiality": "public",
+                },
+            ),
+        ],
+        context_providers=[config],
+    )
+    store = InMemoryAGUIThreadSnapshotStore()
+    app = FastAPI()
+    add_agent_framework_fastapi_endpoint(
+        app,
+        agent,
+        path="/fides-rejection-provider-failure",
+        snapshot_store=store,
+        snapshot_scope_resolver=lambda _request: "test",
+        keepalive_seconds=None,
+    )
+
+    with TestClient(app) as client:
+        pause_response = client.post(
+            "/fides-rejection-provider-failure",
+            json={
+                "runId": "run-fides-rejection-pause",
+                "threadId": "thread-fides-rejection-provider-failure",
+                "messages": [{"id": "user-1", "role": "user", "content": "Prepare the guarded action"}],
+            },
+        )
+        pause_finished = [event for event in _decode_sse_events(pause_response) if event.get("type") == "RUN_FINISHED"]
+        approval_id = _run_finished_interrupts(pause_finished[-1])[0]["id"]
+        snapshot = await store.get(scope="test", thread_id="thread-fides-rejection-provider-failure")
+        assert snapshot is not None
+        assert snapshot.session_state is not None
+        initial_label = json.loads(snapshot.session_state[config.source_id]["context_label"])
+        assert initial_label["integrity"] == "trusted"
+        assert initial_label["confidentiality"] == "public"
+        snapshot.messages.append(
+            {
+                "id": "assistant-client-call",
+                "role": "assistant",
+                "content": "",
+                "toolCalls": [
+                    {
+                        "id": "client-call",
+                        "type": "function",
+                        "function": {"name": "client_lookup", "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+        await store.save(
+            scope="test",
+            thread_id="thread-fides-rejection-provider-failure",
+            snapshot=snapshot,
+        )
+
+        original_run = agent.run
+
+        def failing_run(*args: Any, **kwargs: Any) -> Any:
+            if not kwargs.get("stream", False):
+                return original_run(*args, **kwargs)
+
+            async def updates() -> AsyncIterator[AgentResponseUpdate]:
+                if False:  # pragma: no cover
+                    yield AgentResponseUpdate()
+                raise ResponseInvalidatedException("provider preparation failed")
+
+            return ResponseStream(updates(), finalizer=AgentResponse.from_updates)
+
+        agent.run = failing_run  # type: ignore[assignment, method-assign]  # ty: ignore[invalid-assignment]
+        rejected_response = client.post(
+            "/fides-rejection-provider-failure",
+            json={
+                "runId": "run-fides-rejection-failure",
+                "threadId": "thread-fides-rejection-provider-failure",
+                "messages": [
+                    {
+                        "id": "client-result",
+                        "role": "tool",
+                        "toolCallId": "client-call",
+                        "content": "fresh external client result",
+                    }
+                ],
+                "resume": [
+                    {
+                        "interruptId": approval_id,
+                        "status": "resolved",
+                        "payload": {"approved": False},
+                    }
+                ],
+            },
+        )
+        rejected_events = _decode_sse_events(rejected_response)
+        assert [event["code"] for event in rejected_events if event.get("type") == "RUN_ERROR"] == [
+            "ResponseInvalidatedException"
+        ]
+        failed_snapshot = await store.get(scope="test", thread_id="thread-fides-rejection-provider-failure")
+        assert failed_snapshot is not None
+        assert failed_snapshot.session_state is not None
+        failed_label = json.loads(failed_snapshot.session_state[config.source_id]["context_label"])
+        assert failed_label["integrity"] == "untrusted"
+        assert failed_label["confidentiality"] == "private"
+
+        agent.run = original_run  # type: ignore[assignment, method-assign]  # ty: ignore[invalid-assignment]
+        phase = "protected"
+        retry_response = client.post(
+            "/fides-rejection-provider-failure",
+            json={
+                "runId": "run-fides-rejection-retry",
+                "threadId": "thread-fides-rejection-provider-failure",
+                "messages": [{"id": "user-2", "role": "user", "content": "Run the protected action"}],
+            },
+        )
+
+    retry_events = _decode_sse_events(retry_response)
+    assert not [event for event in retry_events if event.get("type") == "RUN_ERROR"]
+    assert executed == []
+    assert _is_policy_violation([event["content"] for event in retry_events if event["type"] == "TOOL_CALL_RESULT"])
 
 
 async def test_agent_endpoint_approval_resume_preserves_other_stored_interrupts():
@@ -13576,7 +15294,7 @@ async def test_endpoint_canonical_resume_preserves_hosted_approval_for_provider(
     assert not [event for event in _decode_sse_events(resume_response) if event.get("type") == "RUN_ERROR"]
     assert local_executions == []
     assert not wrapped_agent._approval_state_store.lifecycle.pending_interrupt_ids(
-        thread_id=_unscoped_approval_thread_id("thread-hosted-approval")
+        thread_id=_default_approval_thread_id("thread-hosted-approval")
     )
     approval_responses = [
         content
@@ -13804,7 +15522,7 @@ async def test_endpoint_does_not_forward_resolved_local_approval_control_to_chat
     assert resume_response.status_code == 200
     assert local_executions == ["Approved draft"]
     assert not wrapped_agent._approval_state_store.lifecycle.pending_interrupt_ids(
-        thread_id=_unscoped_approval_thread_id("thread-local-approval")
+        thread_id=_default_approval_thread_id("thread-local-approval")
     )
     state_snapshots = [
         event["snapshot"] for event in _decode_sse_events(resume_response) if event.get("type") == "STATE_SNAPSHOT"
