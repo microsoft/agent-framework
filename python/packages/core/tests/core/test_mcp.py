@@ -37,8 +37,6 @@ from agent_framework import (
     FunctionMiddleware,
     FunctionTool,
     InMemoryHistoryProvider,
-    MCPExtension,
-    MCPSkillsExtension,
     MCPStdioTool,
     MCPStreamableHTTPTool,
     MCPTaskOptions,  # ty: ignore[deprecated]
@@ -7902,7 +7900,7 @@ async def test_connect_maps_skills_extension_on_framework_created_client(transpo
             command="test-command",
             load_tools=False,
             load_prompts=False,
-            extensions=[MCPSkillsExtension()],
+            extensions=["skills"],
         )
     else:
         tool = MCPStreamableHTTPTool(
@@ -7910,7 +7908,7 @@ async def test_connect_maps_skills_extension_on_framework_created_client(transpo
             url="https://example.com/mcp",
             load_tools=False,
             load_prompts=False,
-            extensions=[MCPSkillsExtension()],
+            extensions=["skills"],
         )
 
     with patch("mcp.Client", side_effect=lambda **_: _mock_sdk_client()) as client_class:
@@ -7933,11 +7931,11 @@ def test_extensions_reject_caller_owned_connection(connection: str) -> None:
     )
 
     with pytest.raises(ValueError, match="cannot be combined"):
-        MCPStreamableHTTPTool(name="test", extensions=[MCPSkillsExtension()], **connection_kwargs)
+        MCPStreamableHTTPTool(name="test", extensions=["skills"], **connection_kwargs)
 
 
 def test_extensions_reject_assigned_caller_session() -> None:
-    tool = MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", extensions=[MCPSkillsExtension()])
+    tool = MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", extensions=["skills"])
 
     with pytest.raises(ValueError, match="cannot be combined"):
         tool.session = Mock(spec=ClientSession)
@@ -7948,18 +7946,29 @@ def test_extensions_reject_assigned_caller_session() -> None:
     assert tool.session is None
 
 
-def test_extensions_reject_duplicate_extension_types() -> None:
+def test_extensions_reject_duplicate_extensions() -> None:
     with pytest.raises(ValueError, match="only be configured once"):
         MCPStreamableHTTPTool(
             name="test",
             url="https://example.com/mcp",
-            extensions=[MCPSkillsExtension(), MCPSkillsExtension()],
+            extensions=["skills", "skills"],
         )
 
 
 def test_extensions_reject_unsupported_extension() -> None:
-    with pytest.raises(TypeError, match="Only `MCPSkillsExtension`"):
-        MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", extensions=[MCPExtension()])
+    with pytest.raises(ValueError, match="Unsupported MCP extensions"):
+        MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", extensions=["tasks"])  # type: ignore[list-item]
+
+
+def test_extensions_reject_bare_string() -> None:
+    with pytest.raises(TypeError, match="sequence of extension names"):
+        MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", extensions="skills")  # type: ignore[arg-type]
+
+
+def test_skills_extension_emits_experimental_warning() -> None:
+    _WARNED_FEATURES.discard((ExperimentalWarning, ExperimentalFeature.MCP_SKILLS.value))
+    with pytest.warns(ExperimentalWarning, match=ExperimentalFeature.MCP_SKILLS.value):
+        MCPStreamableHTTPTool(name="test", url="https://example.com/mcp", extensions=["skills"])
 
 
 async def test_connect_sampling_capabilities_with_client():

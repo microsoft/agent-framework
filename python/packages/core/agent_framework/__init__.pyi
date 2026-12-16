@@ -137,8 +137,6 @@ from ._harness._tool_approval import (
 )
 from ._in_memory import InMemoryCollection, InMemoryStore
 from ._mcp import (
-    MCPExtension,
-    MCPSkillsExtension,
     MCPStdioTool,
     MCPStreamableHTTPTool,
     MCPTaskOptions,
@@ -529,10 +527,8 @@ __all__ = [
     "InlineSkillScript",
     "JudgeVerdict",
     "LocalEvaluator",
-    "MCPExtension",
     "MCPSkill",
     "MCPSkillResource",
-    "MCPSkillsExtension",
     "MCPSkillsSource",
     "MCPStdioTool",
     "MCPStreamableHTTPTool",
