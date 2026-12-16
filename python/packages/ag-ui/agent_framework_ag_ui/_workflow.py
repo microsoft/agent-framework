@@ -840,7 +840,7 @@ class AgentFrameworkWorkflow:
                 "checkpoint storage on the workflow instance."
             )
         live_pending_events = await _pending_request_events(workflow)
-        if self.workflow is not None and checkpoint_id is None:
+        if checkpoint_id is None:
             for request_event in live_pending_events.values():
                 owner = getattr(request_event, _REQUEST_OWNER_ATTRIBUTE, None)
                 if owner != live_owner and (owner is not None or request_owner != (None, None)):
@@ -874,7 +874,7 @@ class AgentFrameworkWorkflow:
         # restore reach the core so it can re-emit its pending interrupt cards.
         if checkpoint_id is not None and resume_payload is not None:
             effective_pending_events = dict(checkpoint.pending_request_info_events or {})
-        if self.workflow is not None and checkpoint_id is None:
+        if checkpoint_id is None:
             for interrupt_id in resume_interrupt_ids:
                 request_event = live_pending_events.get(interrupt_id)
                 owner = getattr(request_event, _REQUEST_OWNER_ATTRIBUTE, None)
@@ -974,11 +974,7 @@ class AgentFrameworkWorkflow:
         ):
             if snapshot_builder is not None:
                 snapshot_builder.observe(event)
-            if (
-                self.workflow is not None
-                and isinstance(event, ToolCallStartEvent)
-                and event.tool_call_name == "request_info"
-            ):
+            if isinstance(event, ToolCallStartEvent) and event.tool_call_name == "request_info":
                 interrupt_id = str(event.tool_call_id)
                 pending_event = (await _pending_request_events(workflow)).get(interrupt_id)
                 if pending_event is not None and getattr(pending_event, _REQUEST_OWNER_ATTRIBUTE, None) is None:

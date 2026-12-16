@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, cast
@@ -337,6 +338,140 @@ async def test_workflow_wrapper_factory_runs_requests_without_responses_when_thr
     assert factory_thread_ids == first + second
     assert first != second
     assert handled == []
+
+
+_RUN_OWNER = {"thread_id": "thread-a", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-a"}
+_START_RUN = {"messages": [{"role": "user", "content": "start"}], **_RUN_OWNER}
+
+
+def _same_workflow_factory_agent(handled: list[str]) -> AgentFrameworkWorkflow:
+    """Build a wrapper whose factory returns the same workflow for every call."""
+    shared = WorkflowBuilder(start_executor=_ChoiceRecorder(handled)).build()
+    return AgentFrameworkWorkflow(workflow_factory=lambda _thread_id: shared)
+
+
+_NON_OWNING_CALLERS: dict[str, dict[str, Any]] = {
+    "scope-b-thread-a": {"thread_id": "thread-a", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"},
+    "scope-b-thread-b": {"thread_id": "thread-b", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"},
+    "scope-a-thread-b": {"thread_id": "thread-b", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-a"},
+}
+
+_NON_OWNING_CONTINUATIONS: dict[str, dict[str, Any]] = {
+    "resume-entry": _choice_resume(),
+    "tool-message": _FACTORY_CONTINUATIONS["tool-message"],
+    "cancelled-entry": {"messages": [], "resume": [{"interruptId": "choice", "status": "cancelled"}]},
+}
+
+
+@pytest.mark.parametrize("continuation", list(_NON_OWNING_CONTINUATIONS.values()), ids=list(_NON_OWNING_CONTINUATIONS))
+@pytest.mark.parametrize("caller", list(_NON_OWNING_CALLERS.values()), ids=list(_NON_OWNING_CALLERS))
+async def test_workflow_wrapper_factory_resume_requires_owning_thread(
+    caller: dict[str, Any], continuation: dict[str, Any]
+) -> None:
+    """A pending interrupt is answered only by the scope and thread that raised it."""
+    handled: list[str] = []
+    agent = _same_workflow_factory_agent(handled)
+
+    first = await _run(agent, deepcopy(_START_RUN))
+    assert _interrupts_from_finished([event for event in first if event.type == "RUN_FINISHED"][0])[0]["id"] == "choice"
+
+    refused = await _run(agent, {**deepcopy(continuation), **caller})
+    assert [event.code for event in refused if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+    assert not [event for event in refused if event.type.startswith("TEXT_MESSAGE")]
+    assert handled == []
+
+    resumed = await _run(agent, {**_choice_resume(), **_RUN_OWNER})
+    assert "RUN_ERROR" not in [event.type for event in resumed]
+    assert handled == ["a"]
+
+
+@pytest.mark.parametrize("caller", list(_NON_OWNING_CALLERS.values()), ids=list(_NON_OWNING_CALLERS))
+async def test_workflow_wrapper_factory_new_run_leaves_pending_interrupt_unchanged(
+    caller: dict[str, Any],
+) -> None:
+    """A new run on another scope or thread does not change the pending interrupt."""
+    handled: list[str] = []
+    agent = _same_workflow_factory_agent(handled)
+    await _run(agent, deepcopy(_START_RUN))
+
+    events = await _run(agent, {"messages": [{"role": "user", "content": "start"}], **caller})
+    assert not [event for event in events if event.type == "RUN_FINISHED" and "outcome" in event.model_dump()]
+    assert [event.code for event in events if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+
+    resumed = await _run(agent, {**_choice_resume(), **_RUN_OWNER})
+    assert "RUN_ERROR" not in [event.type for event in resumed]
+    assert handled == ["a"]
+
+
+class _GatedRequester(Executor):
+    """Holds a run open until released, then pauses on the stable request id."""
+
+    def __init__(self, started: asyncio.Event, release: asyncio.Event, handled: list[str]) -> None:
+        super().__init__(id="gated_requester")
+        self._started = started
+        self._release = release
+        self._handled = handled
+
+    @handler
+    async def start(self, message: Any, ctx: WorkflowContext[Any, str]) -> None:
+        del message
+        self._started.set()
+        await self._release.wait()
+        await ctx.request_info({"message": "Choose an option"}, dict, request_id="choice")
+
+    @response_handler
+    async def handle_choice(
+        self, original_request: dict[str, Any], response: dict[str, Any], ctx: WorkflowContext[Any, str]
+    ) -> None:
+        del original_request
+        self._handled.append(response["selection"])
+        await ctx.yield_output(f"Chose {response['selection']}")
+
+
+async def test_workflow_wrapper_factory_concurrent_run_is_refused() -> None:
+    """A second request while a run is in progress ends in an error and leaves the pending interrupt unchanged."""
+    handled: list[str] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+    shared = WorkflowBuilder(start_executor=_GatedRequester(started, release, handled)).build()
+    agent = AgentFrameworkWorkflow(workflow_factory=lambda _thread_id: shared)
+
+    first_task = asyncio.create_task(_run(agent, deepcopy(_START_RUN)))
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    second = {"thread_id": "thread-b", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"}
+    for payload in ({**_choice_resume(), **second}, {"messages": [{"role": "user", "content": "start"}], **second}):
+        concurrent = await _run(agent, payload)
+        assert "RUN_ERROR" in [event.type for event in concurrent]
+        assert not [event for event in concurrent if event.type == "RUN_FINISHED"]
+    assert handled == []
+
+    release.set()
+    first = await asyncio.wait_for(first_task, timeout=5)
+    assert _interrupts_from_finished([event for event in first if event.type == "RUN_FINISHED"][0])[0]["id"] == "choice"
+
+    refused = await _run(agent, {**_choice_resume(), **second})
+    assert [event.code for event in refused if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+    resumed = await _run(agent, {**_choice_resume(), **_RUN_OWNER})
+    assert "RUN_ERROR" not in [event.type for event in resumed]
+    assert handled == ["a"]
+
+
+async def test_workflow_wrapper_factory_new_workflows_pause_and_resume_per_thread() -> None:
+    """A factory that builds a new workflow per call pauses and resumes for each scope and thread."""
+    handled: list[str] = []
+    agent = AgentFrameworkWorkflow(
+        workflow_factory=lambda _thread_id: WorkflowBuilder(start_executor=_ChoiceRecorder(handled)).build()
+    )
+    run_owners = [_RUN_OWNER, {"thread_id": "thread-b", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"}]
+
+    for run_owner in run_owners:
+        first = await _run(agent, {"messages": [{"role": "user", "content": "start"}], **run_owner})
+        assert "RUN_ERROR" not in [event.type for event in first]
+    for run_owner in run_owners:
+        resumed = await _run(agent, {**_choice_resume(), **run_owner})
+        assert "RUN_ERROR" not in [event.type for event in resumed]
+    assert handled == ["a", "a"]
 
 
 async def test_workflow_wrapper_checkpoint_resumes_with_reported_or_omitted_thread_id() -> None:
