@@ -261,8 +261,8 @@ class Workflow(DictConvertible):
     - Can emit custom events via ctx.add_event()
 
     Messages between executors are delivered at the end of each superstep. The executor
-    lifecycle events (``executor_invoked`` and ``executor_completed``) carry the executor's
-    input and the messages it sent, so those messages do appear in the event stream.
+    lifecycle events carry data: ``executor_invoked`` carries the executor's input, and
+    ``executor_completed`` carries the messages it sent and the outputs it yielded.
     Workflow outputs, custom events, and status events are also observable to callers.
 
     ## Input/Output Types
