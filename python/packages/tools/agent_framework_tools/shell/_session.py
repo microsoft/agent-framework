@@ -59,6 +59,10 @@ from ._truncate import (
 from ._types import ShellResult
 
 _SHUTDOWN_GRACE = 2.0
+# Covers shell startup files, which run before the type probe.
+_DETECT_TIMEOUT = 30.0
+# Stderr tail included in the detection error so unsupported shells are explained.
+_DETECT_STDERR_CHARS = 200
 # Extra grace window after the sentinel arrives to let late stderr drain.
 _STDERR_QUIESCENCE = 0.05
 
@@ -150,6 +154,9 @@ class ShellSession:
         self._close_generation = 0
         self._sentinel_tag = secrets.token_hex(8)
         self._is_pwsh = is_powershell(argv)
+        # Whether the running POSIX shell is zsh. Probed once per shell
+        # process so the per-command wrapper does not need to fork.
+        self._posix_is_zsh: bool | None = None
 
         self._output: _CommandOutput | None = None
         self._reader_error: Exception | None = None
@@ -186,6 +193,7 @@ class ShellSession:
                 **popen_kwargs,  # type: ignore[arg-type]
             )
 
+            self._posix_is_zsh = None
             self._output = None
             self._reader_error = None
             self._stdout_event = asyncio.Event()
@@ -203,6 +211,62 @@ class ShellSession:
                     "[System.Text.UTF8Encoding]::new($false);"
                     "$ErrorActionPreference = 'Stop'\n"
                 )
+            else:
+                await self._detect_posix_shell()
+
+    async def _detect_posix_shell(self) -> None:
+        """Probe the new shell once, before any command; the caller holds ``_lifecycle_lock``."""
+        proc = self._proc
+        if proc is None:
+            raise RuntimeError("ShellSession is not running; call start() first")
+        sentinel = f"__AF_END_{self._sentinel_tag}_{secrets.token_hex(4)}__"
+        output = _CommandOutput(
+            sentinel.encode("utf-8"),
+            max_stdout_bytes=self._max_stdout_bytes,
+            max_stderr_bytes=self._max_stderr_bytes,
+        )
+
+        async def _wait_for_status() -> int:
+            while output.exit_code is None:
+                if self._reader_error is not None:
+                    raise RuntimeError("failed to read persistent shell output") from self._reader_error
+                if self._stdout_closed:
+                    raise RuntimeError("shell exited while detecting its type")
+                self._stdout_event.clear()
+                try:
+                    await asyncio.wait_for(self._stdout_event.wait(), timeout=0.1)
+                except TimeoutError:
+                    pass
+            return output.exit_code
+
+        self._output = output
+        try:
+            try:
+                await self._write_raw(self._build_probe_script(sentinel))
+            except (ConnectionResetError, BrokenPipeError) as exc:
+                raise RuntimeError("shell exited while detecting its type") from exc
+            status = await asyncio.wait_for(_wait_for_status(), timeout=_DETECT_TIMEOUT)
+            if status not in (0, 1):
+                raise RuntimeError(f"shell type probe reported status {status}")
+            self._posix_is_zsh = status == 1
+        except BaseException as exc:
+            # ``_close_process`` needs the lifecycle lock, which the caller holds.
+            self._proc = None
+            await kill_process_tree(proc, grace=_SHUTDOWN_GRACE)
+            await asyncio.sleep(_STDERR_QUIESCENCE)
+            await self._cancel_readers()
+            if isinstance(exc, (RuntimeError, TimeoutError)):
+                message = "could not detect the persistent shell type"
+                # Explain unsupported shells, which report a syntax error here.
+                output.stderr.append(b"", final=True)
+                stderr_text, _ = output.stderr.format()
+                detail = " ".join(stderr_text.split())[-_DETECT_STDERR_CHARS:]
+                if detail:
+                    message = f"{message}; shell stderr: {detail}"
+                raise RuntimeError(message) from exc
+            raise
+        finally:
+            self._output = None
 
     async def close(self) -> None:
         """Terminate the shell cleanly, falling back to SIGKILL."""
@@ -418,31 +482,52 @@ class ShellSession:
         # own ``set +x`` still hides what follows it. If the command fails to
         # parse before that prefix runs, the trailer restores tracing instead.
         # Detect zsh by its expansion syntax, not the value of ZSH_VERSION.
+        # The probe forks, so ``start`` runs it once per shell process, before
+        # any command (see ``_build_probe_script``). The per-command wrapper
+        # uses only builtins and keeps working when no process can be created.
         # Native zsh needs POSIX_BUILTINS for ``command eval`` to reach the
         # builtin instead of searching PATH. Restore the option before the
         # payload executes (it has already been parsed), or after a parse error.
-        # Make sure each command runs through the builtin ``command``. The
-        # payload prefix sets ``__af_xr``, so a zero status without it means
+        # Detect a shell function named ``command`` that skipped the payload.
+        # The payload prefix sets ``__af_xr``, so a zero status without it means
         # the builtin did not run the command. Report that as a failure and
         # run ``unset -f command`` so later commands use the builtin again.
+        # This is best effort against accidental shadowing: code already running
+        # in the session can set ``__af_xr`` or forge the trailer itself.
         payload = f"__af_xr=1; case $__af_e in *x*) set -x;; esac; {command}"
-        quoted = shlex.quote(payload)
-        quoted_zsh = shlex.quote(f'case "$__af_restore_pb" in 1) set +o POSIX_BUILTINS;; esac; {payload}')
+        if self._posix_is_zsh:
+            quoted = shlex.quote(f'case "$__af_restore_pb" in 1) set +o POSIX_BUILTINS;; esac; {payload}')
+            dispatch = (
+                " __af_restore_pb=;"
+                " if ! [[ -o POSIX_BUILTINS ]]; then set -o POSIX_BUILTINS; __af_restore_pb=1; fi;"
+                f" command eval {quoted}; __af_rc=$?;"
+                ' case "${__af_xr:-n}$__af_restore_pb" in n1) set +o POSIX_BUILTINS;; esac;'
+            )
+        else:
+            dispatch = f" command eval {shlex.quote(payload)}; __af_rc=$?;"
         return (
             "__af_e=$-; set +ex; __af_xr=;"
-            " if ( __af_zsh=${+ZSH_VERSION} ) 2>/dev/null; then"
-            "   __af_restore_pb=;"
-            "   if ! [[ -o POSIX_BUILTINS ]]; then set -o POSIX_BUILTINS; __af_restore_pb=1; fi;"
-            f"   command eval {quoted_zsh}; __af_rc=$?;"
-            '   case "${__af_xr:-n}$__af_restore_pb" in n1) set +o POSIX_BUILTINS;; esac;'
-            f" else command eval {quoted}; __af_rc=$?;"
-            " fi;"
+            f"{dispatch}"
             ' case "${__af_xr:-n}$__af_rc" in n0) unset -f command; __af_rc=1;'
             "   printf '%s\\n' 'agent-framework: removed shell function \"command\""
             " because it prevented the builtin command from running' >&2;; esac;"
             ' case "${__af_xr:-n}$__af_e" in n*x*) set -x;; esac;'
             f' case "$__af_e" in *e*) set -e;; esac;'
             f" printf '\\n{sentinel}_%s\\n' \"$__af_rc\"\n"
+        )
+
+    @staticmethod
+    def _build_probe_script(sentinel: str) -> str:
+        # Report status 1 for zsh and 0 for other shells. ``${+name}`` is
+        # zsh-only syntax, so other shells fail inside the subshell, whatever
+        # ZSH_VERSION contains. Shells usually exit when a fork fails. If one
+        # survives, a second subshell checks that it can fork, so a failed fork
+        # in zsh reports status 2 instead of being mistaken for another shell.
+        return (
+            "( __af_zsh=${+ZSH_VERSION}; exit 7 ) 2>/dev/null; __af_rc=$?;"
+            " case $__af_rc in 7) __af_rc=1;;"
+            " *) if ( exit 0 ) 2>/dev/null; then __af_rc=0; else __af_rc=2; fi;; esac;"
+            f" printf '\\n{sentinel}_%s\\n' \"$__af_rc\"; unset __af_rc\n"
         )
 
     async def _write_raw(self, text: str) -> None:

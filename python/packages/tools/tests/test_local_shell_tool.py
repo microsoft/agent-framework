@@ -1337,6 +1337,59 @@ async def test_posix_user_defined_command_function_is_reported_and_removed(shell
         assert session._proc is original_process
 
 
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or os.geteuid() == 0,
+    reason="RLIMIT_NPROC is set with prlimit on Linux and does not apply to root",
+)
+@pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+async def test_posix_wrapper_runs_builtins_when_shell_cannot_fork(shell: str) -> None:
+    import resource
+
+    from agent_framework_tools.shell._session import ShellSession
+
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} is not available")
+
+    async with ShellSession([shell]) as session:
+        original_process = session._proc
+        assert original_process is not None
+
+        # As at a container's PID limit, the shell can no longer create
+        # processes, starting with the session's first command.
+        resource.prlimit(original_process.pid, resource.RLIMIT_NPROC, (0, 0))
+        first = await session.run('retained=kept; printf "%s" "$retained"', timeout=5)
+        assert first.stdout == "kept"
+        assert first.exit_code == 0
+        assert not first.timed_out
+        result = await session.run('printf "%s" "$retained"', timeout=5)
+        assert result.stdout == "kept"
+        assert result.exit_code == 0
+        failed = await session.run("false", timeout=5)
+        assert failed.exit_code == 1
+        assert session._proc is original_process
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or os.geteuid() == 0,
+    reason="RLIMIT_NPROC is set with prlimit on Linux and does not apply to root",
+)
+async def test_zsh_type_probe_fails_closed_when_shell_cannot_fork() -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    zsh = shutil.which("zsh")
+    prlimit = shutil.which("prlimit")
+    if zsh is None or prlimit is None:
+        pytest.skip("zsh and prlimit are required")
+
+    # A failed fork must not be mistaken for a non-zsh shell, which would
+    # dispatch without POSIX_BUILTINS.
+    session = ShellSession([prlimit, "--nproc=0", zsh, "-f"])
+    with pytest.raises(RuntimeError, match="detect the persistent shell type"):
+        await session.start()
+    assert session._proc is None
+    await session.close()
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
 @pytest.mark.parametrize(("flag", "expected_status"), [("+", 1), ("-", 0)])
 async def test_zsh_bypasses_shadowed_eval_and_preserves_options(flag: str, expected_status: int) -> None:
