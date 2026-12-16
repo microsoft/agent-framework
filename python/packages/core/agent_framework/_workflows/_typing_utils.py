@@ -1,15 +1,18 @@
 # Copyright (c) Microsoft. All rights reserved.
 
+from __future__ import annotations
+
 import sys
 import typing
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import InitVar, is_dataclass
-from types import ModuleType, UnionType
+from types import GenericAlias, ModuleType, UnionType
 from typing import Any, Literal, TypeGuard, Union, cast, get_args, get_origin, get_type_hints
 
 import typing_extensions
 
 from .._agents import Agent
+from .._types import Content
 
 # Pre-compute the TypeVar types for runtime-safe detection.
 # isinstance(x, TypeVar) can fail if TypeVar is a factory/callable
@@ -399,13 +402,25 @@ def _coerce_dict_to_dataclass(data: dict[str, Any], target_cls: type[Any]) -> An
         return data
 
 
-def serialize_type(t: type) -> str:
+# ``type(None)`` reports ``builtins`` as its module and ``NoneType`` as its qualified name, but
+# ``builtins`` never binds that name: the class is only reachable as ``types.NoneType`` (3.10+)
+# or ``type(None)``. The name that ``serialize_type`` produces therefore has to come from this
+# table instead of from the module namespace.
+_SERIALIZED_TYPE_ALIASES: Mapping[str, type[Any]] = {"builtins.NoneType": type(None)}
+_SERIALIZED_CONTENT_LIST = f"builtins.list[{Content.__module__}.{Content.__qualname__}]"
+
+
+def serialize_type(t: Any) -> str:
     """Serialize a type to a string.
 
     For example,
 
     serialize_type(int) => "builtins.int"
     """
+    if isinstance(t, GenericAlias) and get_origin(t) is list:
+        args = get_args(t)
+        if len(args) == 1 and args[0] is Content:
+            return _SERIALIZED_CONTENT_LIST
     return f"{t.__module__}.{t.__qualname__}"
 
 
@@ -413,12 +428,12 @@ def deserialize_type(
     serialized_type_string: str,
     *,
     allowed_types: Mapping[str, type[Any]] | None = None,
-) -> type:
+) -> Any:
     """Deserialize a serialized type string.
 
-    Resolution is limited to exact caller-supplied types or types already present
-    in loaded module namespaces. This function never imports a module selected by
-    the serialized value.
+    Resolution is limited to exact caller-supplied types, fixed aliases for
+    ``builtins.NoneType`` and ``list[Content]``, or types already present in loaded
+    module namespaces. This function never imports a module selected by the serialized value.
 
     Args:
         serialized_type_string: Fully qualified serialized type name.
@@ -427,7 +442,11 @@ def deserialize_type(
     For example,
 
     deserialize_type("builtins.int") => int
+    deserialize_type("builtins.NoneType") => type(None)
     """
+    if serialized_type_string == _SERIALIZED_CONTENT_LIST:
+        return list[Content]
+
     if allowed_types is not None and serialized_type_string in allowed_types:
         resolved = allowed_types[serialized_type_string]
         if not _is_runtime_type(resolved):
@@ -435,6 +454,11 @@ def deserialize_type(
         if serialize_type(resolved) != serialized_type_string:
             raise ValueError(f"allowed_types entry {serialized_type_string!r} does not match the supplied type.")
         return resolved
+
+    # Types whose serialized name is not an attribute of their module.
+    alias = _SERIALIZED_TYPE_ALIASES.get(serialized_type_string)
+    if alias is not None:
+        return alias
 
     module_name, _, type_name = serialized_type_string.rpartition(".")
     module = sys.modules.get(module_name)
@@ -492,6 +516,21 @@ def is_type_compatible(source_type: type | UnionType | Any, target_type: type | 
         source_type, source_origin = source_origin, None
     if target_origin is not None and not target_args and isinstance(target_origin, type):
         target_type, target_origin = target_origin, None
+
+    # Case 1b: source is Literal[...] - it only holds its listed values, so it is compatible when every value fits
+    # the target or one of its union members: a Literal member by value (is_instance_of), any other member through
+    # the value's own type.
+    if source_origin is Literal:
+        targets = target_args if target_origin is Union or target_origin is UnionType else (target_type,)
+        return all(
+            any(
+                is_instance_of(value, target)
+                if get_origin(target) is Literal
+                else is_type_compatible(type(value), target)
+                for target in targets
+            )
+            for value in cast(tuple[object, ...], source_args)
+        )
 
     # Case 2: target is Union/Optional - source is compatible if it matches any target member
     if target_origin is Union or target_origin is UnionType:

@@ -1,8 +1,19 @@
 # Contributing to Agent Framework
 
-You can contribute to Agent Framework with issues and pull requests (PRs). Simply
-filing issues for problems you encounter is a great way to contribute. Contributing
-code is greatly appreciated.
+> [!IMPORTANT]
+> Opening pull requests is temporarily disabled in this repository for
+> contributors without write access. Issues are open, and you can still
+> contribute by filing issues and sharing proposed changes from a personal
+> fork. See [Contributing While Pull Requests Are Disabled](#contributing-while-pull-requests-are-disabled)
+> for the current workflow, and the
+> [Microsoft Agent Framework repository update](https://devblogs.microsoft.com/agent-framework/microsoft-agent-framework-repository-update/)
+> for background. Reopening direct pull request submissions is currently TBD.
+
+You can contribute to Agent Framework through issues, design proposals, and code
+changes. Filing clear issues for bugs or missing capabilities is one of the most
+valuable ways to contribute, and code contributions are greatly appreciated. While
+direct pull request submissions are disabled, follow the
+[fork-and-issue workflow](#contributing-while-pull-requests-are-disabled) below.
 
 This repository is dedicated to the canonical .NET and Python implementations of
 Microsoft Agent Framework. Microsoft contributors outside the product team should
@@ -13,6 +24,74 @@ language.
 Contributors outside Microsoft are welcome to start their own repositories to
 implement Microsoft Agent Framework in other languages, as long as they make it
 clear that the effort is not owned or maintained directly by Microsoft.
+
+## Contributing While Pull Requests Are Disabled
+
+Direct pull request (PR) submissions are currently restricted to repository
+maintainers, and the timeline for reopening PR submissions is TBD. You can still
+contribute bug reports, feature proposals, and code changes through GitHub
+issues and your own fork.
+
+### Finding Where to Contribute
+
+1. **Check existing capabilities first.** Review the
+   [Microsoft Learn documentation](https://learn.microsoft.com/en-us/agent-framework/),
+   the repository [samples](./README.md#more-examples--samples), and existing
+   issues to confirm whether a capability or pattern is already supported.
+2. **Browse open issues.** Look through the
+   [open issues](https://github.com/microsoft/agent-framework/issues) for bugs
+   or enhancements you can help reproduce, investigate, or fix.
+3. **Propose missing SDK capabilities.** If you identify a real bug or a gap
+   that applies to the Agent Framework SDK, open an issue describing the
+   problem, real-world scenario, and expected behavior (with a minimal
+   reproduction for bugs).
+
+### Submitting a Code Change via a Fork
+
+You are welcome to work on an existing open issue or propose a fix for a newly
+filed issue:
+
+1. **Start on the issue first.** Comment on an existing issue to let maintainers
+   know you plan to work on it, or open a new issue using the appropriate
+   template. For non-trivial changes, wait for the `ready-for-implementation`
+   label or an explicit maintainer comment agreeing with the direction before
+   investing in implementation (see
+   [Before Opening a Pull Request](#before-opening-a-pull-request)).
+2. **Fork and develop on a branch.** Create a personal fork of this repository
+   and create a descriptive branch off `main` (for example, `fix-issue-123`).
+3. **Implement, test, and verify locally.** Follow the language coding
+   standards, add tests covering your change, and run the build, test, and
+   formatting checks listed in [Development Setup](#development-setup). Review
+   the [AI-Assisted Contributions Policy](./AI_CONTRIBUTIONS.md) if you used AI
+   tools to prepare your change.
+4. **Share your solution on the issue.** Post a comment on the GitHub issue
+   with:
+   - A link to your fork branch or compare view (for example,
+     `https://github.com/<your-handle>/agent-framework/compare/main...<your-branch>`).
+   - A concise summary of what changed and why.
+   - Confirmation of the local build, test, and formatting checks you ran.
+   - Your AI assistance disclosure, if applicable.
+5. **Maintainer review and co-author credit.** Maintainers will review the
+   proposed solution in the issue. If accepted, a maintainer will incorporate
+   the change in a pull request and credit you as a co-author
+   (`Co-authored-by`) on the commit.
+
+> [!NOTE]
+> Sharing a branch from a fork does not guarantee acceptance or immediate
+> review. Maintainers prioritize review capacity across open issues and
+> contributions, and may request adjustments before incorporating a change.
+
+### Questions and Community Channels
+
+If you have questions about how Agent Framework works, want feedback on a
+scenario, or need guidance on getting started, please use our public channels so
+maintainers and the wider community can help:
+
+- [GitHub Discussions](https://github.com/microsoft/agent-framework/discussions)
+  for usage questions, architecture topics, and ideas.
+- [Discord](https://discord.gg/b5zjErwbQM) for community chat.
+- [Public Community Office Hours](./COMMUNITY.md#public-community-office-hours)
+  for live Q&A with the team.
 
 ## Reporting Issues
 
@@ -63,6 +142,12 @@ reviews.
 
 ### Before Opening a Pull Request
 
+Changes to GitHub Actions workflows under `.github/workflows/` are reserved for
+the repository's maintainer team. Pull requests from external contributors that
+add, modify, delete, or move files in this directory will be closed, even when
+they also include other changes. If you want to suggest a workflow improvement,
+open an issue instead.
+
 Except for trivial changes, create or reuse an issue before starting
 implementation. A trivial change is an obvious correction whose desired result
 is not reasonably in dispute, such as fixing a typo or broken documentation
@@ -93,6 +178,54 @@ in the pull request's **Related Issue** section.
 Note that your pull request may receive automated review comments from a bot; addressing or
 at least replying to those comments will help fast track the eventual human review.
 
+### Pull Request Titles
+
+Pull request titles follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/).
+Pull requests are squash-merged, so the title becomes the commit message on `main`. Release
+notes and future release tooling read it from there.
+
+```text
+<type>(<language>:<target>)[!]: <description>
+```
+
+- **type**: one of `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`,
+  or `revert`.
+- **language**: `python` or `dotnet`.
+- **target**: the package, optionally followed by a feature with dashes. Use the package
+  name without the common prefix: `core` for `agent-framework-core`, `abstractions` for
+  `Microsoft.Agents.AI.Abstractions`, and `ai` for `Microsoft.Agents.AI`. For example,
+  `python:core-mcp`, `python:declarative-workflows`, or `dotnet:workflows-declarative`.
+  Use `samples`, `tests`, `tooling`, or `docs` for changes outside a package.
+- **`!`**: marks a breaking change, see [Breaking Changes](#breaking-changes).
+- **description**: a short, imperative summary in lowercase, without a trailing period.
+
+Examples:
+
+```text
+feat(python:core-mcp): add tool filtering
+fix(dotnet:workflows-declarative): handle empty input
+feat(python:core)!: remove deprecated chat options
+docs(python:samples): fix broken links
+ci: update pinned actions
+```
+
+Prefer one language per pull request. If a change must touch both, list both sides with
+commas: `feat(python,dotnet:core,abstractions): add agent metadata`. Several targets in one
+language use the same form: `fix(python:core,openai): ...`. Leave out the scope only for
+changes outside `python/` and `dotnet/`, such as `ci: ...` or `docs: ...`. A repository-wide
+change that also edits files under `python/` or `dotnet/` names those languages, for example
+`ci(python,dotnet:docs,tooling): ...`.
+
+The **Conventional PR title** check validates the title against the changed files. A
+workflow adds the language label, a `type: <type>` label, and the `breaking change` label
+from the title. It never edits the title.
+
+For a breaking revert, use a title such as `revert(python:core)!: remove added API`.
+GitHub's generated `Revert "..."` title does not mark the revert itself as breaking.
+
+Issue titles are plain descriptions without prefixes. The issue template sets the issue
+type and language label.
+
 ### DOs and DON'Ts
 
 DO's:
@@ -100,11 +233,12 @@ DO's:
 - **DO** follow the standard coding conventions
 
   - [.NET](https://learn.microsoft.com/dotnet/csharp/fundamentals/coding-style/coding-conventions)
-  - [Python](https://pypi.org/project/black/)
+  - [Python](./python/CODING_STANDARD.md)
 
-- **DO** give priority to the current style of the project or file you're changing
-  if it diverges from the general guidelines.
-- **DO** use the pre-commit hooks for python to ensure proper formatting.
+- **DO** follow the repository's language-specific standards when local file style
+  diverges. Do not copy non-conforming legacy patterns.
+- **DO** follow the [Python code-quality guidance](./python/.github/skills/python-code-quality/SKILL.md)
+  for formatting, linting, and repository hooks.
 - **DO** include tests when adding new features. When fixing bugs, start with
   adding a test that highlights how the current behavior is broken.
 - **DO** keep the discussions focused. When a new or related topic comes up
@@ -128,8 +262,13 @@ DON'Ts:
 ### Breaking Changes
 
 Contributions must maintain API signature and behavioral compatibility. Contributions
-that include breaking changes will be rejected. Please file an issue to discuss
-your idea or change if you believe that a breaking change is warranted.
+that include breaking changes require explicit maintainer approval and documentation.
+Please file an issue and agree on the direction before implementing a breaking change.
+Mark a breaking change with `!` before the colon in the pull request title, for example
+`feat(python:core)!: remove deprecated chat options`. A workflow then adds the `breaking change`
+label. Use `!` for every breaking change, including in alpha, beta, and release-candidate
+packages: release tooling decides the version bump from the package stage, not from `!`.
+The `!` declares intent; it does not grant design approval.
 
 #### Python Public API Compatibility
 
@@ -148,15 +287,15 @@ Only APIs from packages marked `released` in `python/PACKAGE_STATUS.md` are chec
 Prerelease packages and APIs marked with `@experimental` or `@release_candidate`—including
 members of a staged class—are excluded. Package state and feature-stage markers are read
 from the base commit, so changing either in the same pull request cannot suppress a
-compatibility finding. The Griffe version is pinned with the other Python development
-dependencies in `python/pyproject.toml`; the workflow reads that pin from the trusted base
-commit. Instance-attribute initializer values are excluded because Griffe derives them from
+compatibility finding. The Griffe version is pinned in
+`python/tooling/requirements-api-compatibility.txt`; the workflow reads that pin from the
+trusted base commit. Instance-attribute initializer values are excluded because Griffe derives them from
 constructor control flow and can report implementation-only assignment changes; other
 Griffe-detected attribute value changes remain checked.
 
-If a breaking change is intentional, add the `breaking change` label to the pull request
-or add `[BREAKING]` to its title. Existing title/label automation keeps those signals
-synchronized. The label declares that the detected break is intentional; normal repository
+If a breaking change is intentional, add `!` to the pull request title (see
+[Pull Request Titles](#pull-request-titles)); a workflow adds the `breaking change` label.
+The label declares that the detected break is intentional; normal repository
 review and merge policies determine whether the change is approved. The compatibility
 workflow still reports acknowledged changes but succeeds. Without the label, the comparison
 step fails; the job is configured as non-blocking so it cannot prevent a merge while the
@@ -230,11 +369,17 @@ We use and recommend the following workflow:
 4. Make and commit your changes to your branch.
 5. Add new tests corresponding to your change, if applicable.
 6. Run the relevant scripts in [the section below](#development-setup) to ensure that your build is clean and all tests are passing.
-7. Create a PR against the repository's **main** branch.
-   - Link the agreed issue with a closing keyword, or explain why the change is a
-     trivial exception.
-   - Complete the AI assistance disclosure in the pull request template.
-   - Verify that all the Continuous Integration checks are passing.
+7. Submit your changes:
+   - **While pull requests are disabled** for contributors without write access,
+     post a link to your fork branch or compare view on the GitHub issue as
+     described in
+     [Submitting a Code Change via a Fork](#submitting-a-code-change-via-a-fork).
+   - **When opening a PR directly** against the repository's **main** branch:
+     - Give it a [Conventional Commits title](#pull-request-titles).
+     - Link the agreed issue with a closing keyword, or explain why the change
+       is a trivial exception.
+     - Complete the AI assistance disclosure in the pull request template.
+     - Verify that all the Continuous Integration checks are passing.
 8. Address feedback from the code maintainers. Reply to every review comment with
    the outcome and resolve each completed review conversation yourself before
    requesting another review.
