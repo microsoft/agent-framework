@@ -1,6 +1,6 @@
 # Copyright (c) Microsoft. All rights reserved.
 
-"""Unit tests for the head/tail truncation helper and the reanchor quoter."""
+"""Unit tests for the head/tail truncation helper and the workdir-reset quoter."""
 
 from __future__ import annotations
 

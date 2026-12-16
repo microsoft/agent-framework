@@ -308,6 +308,12 @@ memory_provider = CosmosMemoryContextProvider(
 )
 ```
 
+`prompts_dir` applies only when the provider builds the client. It is ignored, with a `UserWarning`, when you
+pass a pre-built `memory_client`: the provider no longer changes the prompt templates of a caller-owned client. The
+Agent Memory Toolkit has no public option for a custom prompts directory on `AsyncCosmosMemoryClient`, so there is no
+direct replacement for an injected client; to use custom templates, omit `memory_client` and let the provider build
+the client.
+
 The directory must contain the complete template set, since the loader resolves each template by name with no fallback to the bundled copies. The simplest way to customize just the extraction rubric is to copy the toolkit's bundled templates and edit `extract_memories.prompty` (keeping its inputs and JSON output schema intact). See `samples/interactive_chat_custom_extraction.py` for a working example that builds this directory at runtime, so the custom prompt stays compatible with the installed toolkit's schema.
 
 ### Configuration
@@ -420,8 +426,10 @@ For fine-grained control over memory processing:
 from azure.cosmos.agent_memory.aio import AsyncCosmosMemoryClient
 
 # Create a custom memory client. To disable automatic extraction, zero the cadence thresholds
-# on the client you build - the provider cannot reconfigure a client you pass in, so supplying
-# a memory_client together with auto_extract=False or processor_config raises ValueError.
+# on the client you build. When memory_client is supplied, the provider ignores its connection,
+# credential, auto_extract, processor_config and prompts_dir options (warning when auto_extract=False,
+# processor_config or prompts_dir is set) and preserves the client's configuration. Retrieval options (top_k, min_confidence, memory_types and context_prompt) still apply.
+# The caller owns the supplied client: initialize it before entering the provider and close it afterwards.
 memory_client = AsyncCosmosMemoryClient(
     cosmos_endpoint=cosmos_endpoint,
     cosmos_database="ai_memory",
@@ -434,7 +442,13 @@ memory_client = AsyncCosmosMemoryClient(
     },
 )
 
-# Pass to the provider
+# Provision the database and containers and connect the client. If the containers already exist
+# (for example, deployed with infrastructure as code), call `await memory_client.connect_cosmos()` instead.
+await memory_client.create_memory_store()
+
+# Pass to the provider. On entry, the provider checks the client with the read-only
+# `validate_topology()` and raises a RuntimeError if it is not connected to existing containers.
+# It never calls create_memory_store() on a supplied client, which would replace its Cosmos connection.
 memory_provider = CosmosMemoryContextProvider(
     memory_client=memory_client,
 )

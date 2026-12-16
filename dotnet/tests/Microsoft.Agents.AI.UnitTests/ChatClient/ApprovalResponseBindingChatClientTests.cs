@@ -1060,6 +1060,78 @@ public class ApprovalResponseBindingChatClientTests
         await RunAsync(decorator, session, [new ChatMessage(ChatRole.User, "Hi")]);
     }
 
+    /// <summary>A duplicate approval request retains one pending snapshot even when its arguments arrive in another order.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetResponseAsync_EquivalentRequestsRetainOnePendingSnapshotAsync(bool hasArguments)
+    {
+        // Arrange
+        var session = new ChatClientAgentSession();
+        IDictionary<string, object?>? args = hasArguments ? new Dictionary<string, object?> { ["city"] = "Paris", ["days"] = 3 } : null;
+        IDictionary<string, object?>? reordered = hasArguments ? new Dictionary<string, object?> { ["days"] = 3, ["city"] = "Paris" } : null;
+        var first = new ToolApprovalRequestContent(RequestId, new FunctionCallContent("call1", "forecast", args));
+        var duplicate = new ToolApprovalRequestContent(RequestId, new FunctionCallContent("call1", "forecast", reordered));
+
+        // Act
+        await RecordRequestsAsync(session, [first, duplicate]);
+
+        // Assert
+        Assert.True(session.StateBag.TryGetValue<List<ToolApprovalRequestContent>>(ApprovalResponseBindingChatClient.StateBagKey, out var pending));
+        Assert.NotNull(pending);
+        ToolApprovalRequestContent saved = Assert.Single(pending);
+        Assert.NotSame(first, saved);
+        Assert.Equal(RequestId, saved.RequestId);
+        var call = Assert.IsType<FunctionCallContent>(saved.ToolCall);
+        Assert.Equal("forecast", call.Name);
+        if (hasArguments)
+        {
+            Assert.NotNull(call.Arguments);
+            Assert.Equal("Paris", call.Arguments["city"]);
+            Assert.Equal(3, call.Arguments["days"]);
+        }
+        else
+        {
+            Assert.Null(call.Arguments);
+        }
+    }
+
+    [Fact]
+    public async Task RemoveSettledPendingApprovalRequests_RemovesOnlySettledRequestsAsync()
+    {
+        // Arrange
+        var session = new ChatClientAgentSession();
+        await RecordRequestsAsync(session,
+        [
+            new ToolApprovalRequestContent("req1", new FunctionCallContent("call1", "toolA")),
+            new ToolApprovalRequestContent("req2", new FunctionCallContent("call2", "toolB")),
+        ]);
+
+        // Act
+        ApprovalResponseBindingChatClient.RemoveSettledPendingApprovalRequests(session, new HashSet<string>(StringComparer.Ordinal) { "call1" });
+
+        // Assert
+        Assert.True(session.StateBag.TryGetValue<List<ToolApprovalRequestContent>>(
+            ApprovalResponseBindingChatClient.StateBagKey, out var pending));
+        var remaining = Assert.Single(pending!);
+        Assert.Equal("req2", remaining.RequestId);
+    }
+
+    [Fact]
+    public async Task RemoveSettledPendingApprovalRequests_AllSettled_RemovesStateAsync()
+    {
+        // Arrange
+        var session = new ChatClientAgentSession();
+        await RecordRequestsAsync(session, [new ToolApprovalRequestContent("req1", new FunctionCallContent("call1", "toolA"))]);
+
+        // Act
+        ApprovalResponseBindingChatClient.RemoveSettledPendingApprovalRequests(session, new HashSet<string>(StringComparer.Ordinal) { "call1" });
+
+        // Assert
+        Assert.False(session.StateBag.TryGetValue<List<ToolApprovalRequestContent>>(
+            ApprovalResponseBindingChatClient.StateBagKey, out _));
+    }
+
     private static async Task RecordRequestsAsync(ChatClientAgentSession session, IList<ToolApprovalRequestContent> requests)
     {
         var inner = CreateMockChatClient((_, _, _) =>

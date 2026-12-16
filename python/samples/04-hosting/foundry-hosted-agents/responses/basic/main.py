@@ -5,8 +5,7 @@
 import os
 
 from agent_framework import Agent
-from agent_framework.foundry import FoundryChatClient
-from agent_framework_foundry_hosting import ResponsesHostServer
+from agent_framework.foundry import FoundryChatClient, ResponsesHostServer
 from azure.identity import DefaultAzureCredential
 from dotenv import load_dotenv
 
@@ -25,7 +24,7 @@ def main() -> None:
         instructions="You are a friendly assistant. Keep your answers brief.",
     )
 
-    server = ResponsesHostServer(agent=agent, history_source="agent_server")
+    server = ResponsesHostServer(agent=agent, history_source="host_managed")
     server.run()
 
 

@@ -19,7 +19,7 @@ namespace Microsoft.AspNetCore.Builder;
 public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExtensions
 {
     /// <summary>
-    /// Maps OpenAI Responses API endpoints to the specified <see cref="IEndpointRouteBuilder"/> for the given <see cref="IHostedAgentBuilder"/>.
+    /// Maps OpenAI Responses API endpoints to the specified <see cref="IEndpointRouteBuilder"/> for the given <see cref="IAgentHostBuilder"/>.
     /// </summary>
     /// <param name="endpoints">The <see cref="IEndpointRouteBuilder"/> to add the OpenAI Responses endpoints to.</param>
     /// <param name="agentBuilder">The builder for <see cref="AIAgent"/> to map the OpenAI Responses endpoints for.</param>
@@ -27,11 +27,11 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
     /// See <see cref="MapOpenAIResponses(IEndpointRouteBuilder, string)"/> for endpoint authorization
     /// and caller isolation requirements.
     /// </remarks>
-    public static IEndpointConventionBuilder MapOpenAIResponses(this IEndpointRouteBuilder endpoints, IHostedAgentBuilder agentBuilder)
+    public static IEndpointConventionBuilder MapOpenAIResponses(this IEndpointRouteBuilder endpoints, IAgentHostBuilder agentBuilder)
         => MapOpenAIResponses(endpoints, agentBuilder, path: null);
 
     /// <summary>
-    /// Maps OpenAI Responses API endpoints to the specified <see cref="IEndpointRouteBuilder"/> for the given <see cref="IHostedAgentBuilder"/>.
+    /// Maps OpenAI Responses API endpoints to the specified <see cref="IEndpointRouteBuilder"/> for the given <see cref="IAgentHostBuilder"/>.
     /// </summary>
     /// <param name="endpoints">The <see cref="IEndpointRouteBuilder"/> to add the OpenAI Responses endpoints to.</param>
     /// <param name="agentBuilder">The builder for <see cref="AIAgent"/> to map the OpenAI Responses endpoints for.</param>
@@ -41,7 +41,7 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
     /// See <see cref="MapOpenAIResponses(IEndpointRouteBuilder, string)"/> for endpoint authorization
     /// and caller isolation requirements.
     /// </remarks>
-    public static IEndpointConventionBuilder MapOpenAIResponses(this IEndpointRouteBuilder endpoints, IHostedAgentBuilder agentBuilder, string? path, OpenAIResponsesMapOptions? mapOptions = null)
+    public static IEndpointConventionBuilder MapOpenAIResponses(this IEndpointRouteBuilder endpoints, IAgentHostBuilder agentBuilder, string? path, OpenAIResponsesMapOptions? mapOptions = null)
     {
         ArgumentNullException.ThrowIfNull(endpoints);
         ArgumentNullException.ThrowIfNull(agentBuilder);
@@ -55,6 +55,7 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
         var executor = new AIAgentResponseExecutor(
             agentBuilder.Name,
             scopeFactory,
+            IsolationKeyScopedAgentSessionStoreFactory.Create(endpoints.ServiceProvider, agentBuilder.Name),
             mapOptions);
         return MapOpenAIResponses(
             endpoints,
@@ -106,6 +107,7 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
             agent,
             agent.Name,
             scopeFactory,
+            IsolationKeyScopedAgentSessionStoreFactory.Create(endpoints.ServiceProvider, agent.Name),
             mapOptions);
         return MapOpenAIResponses(
             endpoints,
@@ -125,7 +127,7 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
         var conversationStorage = endpoints.ServiceProvider.GetService<IConversationStorage>();
 
         // Resolve the optional caller isolation provider.
-        var isolationKeyProvider = endpoints.ServiceProvider.GetService<AgentIsolationKeyProvider>();
+        var isolationKeyProvider = endpoints.ServiceProvider.GetService<IsolationKeyProvider>();
 
         // Require a key whenever isolation is configured.
         var isolationKeyResolver = new IsolationKeyResolver(isolationKeyProvider, strict: isolationKeyProvider is not null);
@@ -187,12 +189,10 @@ public static partial class MicrosoftAgentAIHostingOpenAIEndpointRouteBuilderExt
     /// Protect separately mapped Conversations endpoints as well.
     /// </para>
     /// <para>
-    /// Multi-user hosts must register an <see cref="AgentIsolationKeyProvider"/> to scope stored responses
+    /// Multi-user hosts must register an <see cref="IsolationKeyProvider"/> to scope stored responses
     /// and conversations. Response and conversation storage can retain data even without an
-    /// <see cref="AgentSessionStore"/>. This method does not add an isolation decorator to a configured agent
-    /// session store; register it with an isolation-enabled helper such as <c>WithSessionStore(...)</c> or
-    /// <c>WithInMemorySessionStore()</c>, or wrap it in <see cref="IsolationKeyScopedAgentSessionStore"/>, so that
-    /// session and approval state is also scoped to the caller. For claims-based isolation, register
+    /// <see cref="AgentSessionStore"/>. Session and approval state in a configured agent session store is also
+    /// scoped to the caller unless the store was registered with <c>WithSessionStore(..., o => o.DisableIsolationKeyProvider = true)</c>. For claims-based isolation, register
     /// <c>AddHttpContextAccessor()</c> and <c>UseClaimsBasedAgentIsolation(...)</c> from
     /// <c>Microsoft.Agents.AI.Hosting.AspNetCore</c>, using a claim that uniquely identifies the caller.
     /// Response and conversation identifiers are not authorization tokens. Clients must authenticate

@@ -156,22 +156,33 @@ while (true)
 
             List<ChatMessage> decisions = approvals.ConvertAll(approval =>
             {
-                string name = (approval.ToolCall as FunctionCallContent)?.Name ?? "tool";
+                string name = approval.ToolCall switch
+                {
+                    FunctionCallContent functionCall => functionCall.Name,
+                    McpServerToolCallContent mcpCall => mcpCall.Name,
+                    _ => "tool",
+                };
                 Console.ForegroundColor = ConsoleColor.Yellow;
                 Console.Write($"Approve tool call '{name}'? [Y/N] ");
                 Console.ResetColor();
                 bool approved = Console.ReadLine()?.Trim().Equals("Y", StringComparison.OrdinalIgnoreCase) ?? false;
                 // Hosted MCP approval IDs use the mcpr_ wire prefix. They need the native OpenAI
                 // response item; CreateResponse produces the Agent Framework function-tool shape.
+                // When rejecting a function tool, tell the model not to retry the call.
                 AIContent decision = approval.RequestId.StartsWith("mcpr_", StringComparison.Ordinal)
                     ? new AIContent
                     {
                         RawRepresentation = new McpToolCallApprovalResponseItem(approval.RequestId, approved),
                     }
-                    : approval.CreateResponse(approved);
+                    : approved
+                        ? approval.CreateResponse(approved: true)
+                        : approval.CreateResponse(approved: false, reason: "The user rejected this tool call. Do not retry it.");
                 return new ChatMessage(ChatRole.User, [decision]);
             });
 
+            // Reuse the AgentSession so the client sends the same conversation id. An approval
+            // response belongs to that explicit conversation; previous_response_id alone selects
+            // the separate implicit-chain path, and the Responses API rejects sending both.
             response = await agent.RunAsync(decisions, session);
         }
 
