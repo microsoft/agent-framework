@@ -13,12 +13,6 @@ the Agent Framework Python SDK. Entries are reviewed against the
 > repository and issue tracker.
 > For security concerns, follow the maintainer's security reporting guidance.
 
-## Tools
-
-| Name | Brief description | Scenarios | Project | Issues |
-| --- | --- | --- | --- | --- |
-| Engram | Durable memory tools with optional middleware for Agent Framework agents. | Explicit cross-session memory recall and persistence; automatic recall and capture | [agent-framework-engram](https://github.com/lumetra-io/engram-agent-framework) | [Open an issue](https://github.com/lumetra-io/engram-agent-framework/issues/new/choose) |
-
 ## Context providers
 
 | Name | Brief description | Scenarios | Project | Issues |

@@ -171,6 +171,22 @@ public sealed class Mem0ClientTests : IDisposable
         Assert.Equal(["likes tea", "likes coffee"], results);
     }
 
+    /// <summary>
+    /// Verifies that an absent result list is treated as zero matching memories.
+    /// </summary>
+    [Fact]
+    public async Task SearchAsync_WhenResponseIsJsonNull_ReturnsNoMemoriesAsync()
+    {
+        // Arrange
+        this._handler.EnqueueJsonResponse("null");
+
+        // Act
+        var results = await this._client.SearchAsync("myapp", null, null, null, "beverages", TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.Empty(results);
+    }
+
     [Fact]
     public async Task SearchAsync_Throws_WhenServerReturnsErrorStatusAsync()
     {

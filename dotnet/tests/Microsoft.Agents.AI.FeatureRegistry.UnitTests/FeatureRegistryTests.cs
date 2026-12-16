@@ -22,6 +22,8 @@ public sealed class FeatureRegistryTests
     private static readonly Dictionary<int, string> s_externalRegistryEntries =
         new()
         {
+            // Legacy Microsoft.Agents.AI.GitHub.Copilot shipped bit 57 before being replaced by Microsoft.Agents.AI.Copilot (bit 75).
+            [57] = "github_copilot",
             [67] = "durabletask",
             [68] = "azurefunctions",
         };
@@ -59,11 +61,11 @@ public sealed class FeatureRegistryTests
             ["foundry.memory"] = "Microsoft.Agents.AI.Foundry",
             ["foundry.evals"] = "Microsoft.Agents.AI.Foundry",
             ["foundry.toolbox"] = "Microsoft.Agents.AI.Foundry.Hosting",
-            ["foundry_hosting"] = "Microsoft.Agents.AI.Foundry.Hosting",
+            ["foundry_hosting"] = "Microsoft.Agents.AI.Foundry.Hosting.Responses",
             ["openai"] = "Microsoft.Agents.AI.OpenAI",
             ["anthropic"] = "Microsoft.Agents.AI.Anthropic",
             ["copilotstudio"] = "Microsoft.Agents.AI.CopilotStudio",
-            ["github_copilot"] = "Microsoft.Agents.AI.GitHub.Copilot",
+            ["microsoft_copilot"] = "Microsoft.Agents.AI.Copilot",
             ["azure_cosmos"] = "Microsoft.Agents.AI.CosmosNoSql",
             ["valkey"] = "Microsoft.Agents.AI.Valkey",
             ["mem0"] = "Microsoft.Agents.AI.Mem0",
@@ -75,10 +77,21 @@ public sealed class FeatureRegistryTests
             ["declarative.workflow"] = "Microsoft.Agents.AI.Workflows.Declarative",
             ["tools.shell"] = "Microsoft.Agents.AI.Tools.Shell",
             ["hyperlight"] = "Microsoft.Agents.AI.Hyperlight",
-            ["hosting.agent"] = "Microsoft.Agents.AI.Hosting",
             ["local_codeact"] = "Microsoft.Agents.AI.LocalCodeAct",
             ["hosting.a2a"] = "Microsoft.Agents.AI.Hosting.A2A.AspNetCore",
             ["hosting.openai"] = "Microsoft.Agents.AI.Hosting.OpenAI",
+        };
+
+    // Features that several packages mark independently. Each listed package declares the same index in its own FeatureIndex.
+    private static readonly Dictionary<string, string[]> s_sharedOwnersById =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["hosting.agent"] =
+            [
+                "Microsoft.Agents.AI.Hosting.A2A",
+                "Microsoft.Agents.AI.Hosting.AGUI.AspNetCore",
+                "Microsoft.Agents.AI.Hosting.OpenAI",
+            ],
         };
 
     /// <summary>
@@ -200,18 +213,21 @@ public sealed class FeatureRegistryTests
                     $"but the registry id is '{registryEntry.Id}'.");
             }
 
-            if (s_expectedOwnersById.TryGetValue(registryEntry.Id, out string? expectedOwner) &&
-                !StringComparer.Ordinal.Equals(declaration.Owner, expectedOwner))
+            string[] expectedOwners = GetExpectedOwners(registryEntry.Id);
+            if (expectedOwners.Length > 0 && !expectedOwners.Contains(declaration.Owner, StringComparer.Ordinal))
             {
                 errors.Add(
                     $"Registry id '{registryEntry.Id}' ({declaration.Index}) is declared by '{declaration.Owner}', " +
-                    $"but ownership is assigned to '{expectedOwner}'.");
+                    $"but ownership is assigned to '{string.Join(", ", expectedOwners)}'.");
             }
         }
 
         foreach (IGrouping<int, FeatureDeclaration> overlap in declarations
             .GroupBy(declaration => declaration.Index)
-            .Where(group => group.Count() > 1))
+            .Where(group => group.Count() > 1)
+            .Where(group => !registryByIndex.TryGetValue(group.Key, out RegistryEntry? entry) ||
+                !s_sharedOwnersById.ContainsKey(entry.Id) ||
+                group.Select(declaration => declaration.Owner).Distinct(StringComparer.Ordinal).Count() != group.Count()))
         {
             errors.Add(
                 $"Feature index {overlap.Key} overlaps across declarations: " +
@@ -228,9 +244,10 @@ public sealed class FeatureRegistryTests
                         NormalizeRegistryKey(entry.Id)))
                 .ToArray();
 
-            if (matches.Length != 1)
+            int expectedMatches = s_sharedOwnersById.TryGetValue(entry.Id, out string[]? sharedOwners) ? sharedOwners.Length : 1;
+            if (matches.Length != expectedMatches)
             {
-                errors.Add($"Registry id '{entry.Id}' ({entry.Index}) has {matches.Length} matching in-repository declarations; expected 1.");
+                errors.Add($"Registry id '{entry.Id}' ({entry.Index}) has {matches.Length} matching in-repository declarations; expected {expectedMatches}.");
             }
         }
 
@@ -263,17 +280,22 @@ public sealed class FeatureRegistryTests
             .Where(entry => !s_externalRegistryEntries.ContainsKey(entry.Index))
             .ToArray();
 
-        foreach (RegistryEntry entry in localEntries.Where(entry => !s_expectedOwnersById.ContainsKey(entry.Id)))
+        foreach (RegistryEntry entry in localEntries.Where(entry => GetExpectedOwners(entry.Id).Length == 0))
         {
             errors.Add($"Registry id '{entry.Id}' ({entry.Index}) does not have an in-repository owner assignment.");
         }
 
         HashSet<string> localIds = localEntries.Select(entry => entry.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (string extraId in s_expectedOwnersById.Keys.Where(id => !localIds.Contains(id)))
+        foreach (string extraId in s_expectedOwnersById.Keys.Concat(s_sharedOwnersById.Keys).Where(id => !localIds.Contains(id)))
         {
             errors.Add($"Ownership map contains '{extraId}', which is not a local .NET v1 registry id.");
         }
     }
+
+    private static string[] GetExpectedOwners(string registryId)
+        => s_sharedOwnersById.TryGetValue(registryId, out string[]? sharedOwners) ? sharedOwners
+            : s_expectedOwnersById.TryGetValue(registryId, out string? owner) ? [owner]
+            : [];
 
     private static List<RegistryEntry> ReadDotNetV1Registry(string repositoryRoot)
     {
