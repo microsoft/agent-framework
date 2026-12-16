@@ -3,10 +3,11 @@
 import asyncio
 import os
 from dataclasses import dataclass
+from typing import Never
 
 from agent_framework import (
     Agent,
-    AgentExecutor,  # Wraps a ChatAgent as an Executor for use in workflows
+    AgentExecutor,  # Wraps an Agent as an Executor for use in workflows
     AgentExecutorRequest,  # The message bundle sent to an AgentExecutor
     AgentExecutorResponse,  # The structured result returned by an AgentExecutor
     AgentResponseUpdate,
@@ -19,7 +20,6 @@ from agent_framework import (
 from agent_framework.foundry import FoundryChatClient
 from azure.identity import AzureCliCredential  # Uses your az CLI login for credentials
 from dotenv import load_dotenv
-from typing_extensions import Never
 
 # Load environment variables from .env file
 load_dotenv()

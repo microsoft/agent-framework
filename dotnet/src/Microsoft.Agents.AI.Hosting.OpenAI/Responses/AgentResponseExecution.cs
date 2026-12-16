@@ -46,8 +46,16 @@ internal static class AgentResponseExecution
     /// <summary>
     /// Validates that every incoming approval response matches a request emitted for the restored session.
     /// </summary>
+    /// <param name="agent">The selected agent.</param>
+    /// <param name="createSessionStorage">
+    /// Creates the session storage for the request, or returns <see langword="null"/> when no session store is configured.
+    /// It is called only when the request contains approval responses.
+    /// </param>
+    /// <param name="request">The request.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
     public static async ValueTask<ResponseError?> ValidatePendingApprovalResponsesAsync(
         AIAgent agent,
+        Func<CancellationToken, ValueTask<ResponseSessionStorage?>> createSessionStorage,
         CreateResponse request,
         CancellationToken cancellationToken)
     {
@@ -57,15 +65,21 @@ internal static class AgentResponseExecution
             return null;
         }
 
-        // ValidateSessionRequirements ensures approval responses reach this point only through an AIHostAgent.
-        var hostAgent = (AIHostAgent)agent;
+        // ValidateSessionRequirements ensures approval responses reach this point only with session storage.
         string? sessionId = request.Conversation?.Id ?? request.PreviousResponseId;
         if (sessionId is null)
         {
             return InvalidApprovalRequest(approvalResponses[0].RequestId);
         }
 
-        AgentSession session = await hostAgent.GetOrCreateSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        ResponseSessionStorage? sessionStorage = await createSessionStorage(cancellationToken).ConfigureAwait(false);
+        if (sessionStorage is null)
+        {
+            return InvalidApprovalRequest(approvalResponses[0].RequestId);
+        }
+
+        AgentSession session = await sessionStorage.GetOrCreateSessionAsync(
+            agent, sessionId, cancellationToken).ConfigureAwait(false);
         session.StateBag.TryGetValue<List<string>>(PendingApprovalRequestIdsStateKey, out var pendingRequestIds);
 
         foreach (ItemContentFunctionApprovalResponse approvalResponse in approvalResponses)
@@ -85,35 +99,31 @@ internal static class AgentResponseExecution
     /// </summary>
     public static async IAsyncEnumerable<StreamingResponseEvent> ExecuteAsync(
         AIAgent agent,
+        ResponseSessionStorage? sessionStorage,
         OpenAIResponsesMapOptions mapOptions,
         AgentInvocationContext context,
         CreateResponse request,
         IReadOnlyList<ChatMessage>? conversationHistory = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+#pragma warning disable MAAI001
+        FeatureUsage.MarkUsed((int)FeatureIndex.HostingAgent);
+#pragma warning restore MAAI001
+
         // The hosting developer controls, via OpenAIResponsesMapOptions.RunOptionsFactory, which request
         // settings are mapped onto the agent run. By default no request setting is mapped.
         AgentRunOptions? options = mapOptions.RunOptionsFactory(request.ToRequestInfo());
 
         // A response ID identifies an immutable continuation snapshot. A conversation ID identifies the
         // mutable conversation head. A new response without either starts under its generated response ID.
-        AIHostAgent? hostAgent = agent as AIHostAgent;
-        if (hostAgent is not null && context.IsolationKey is not null)
-        {
-            // Background work cannot safely query IHttpContextAccessor after the request has ended. Bind the
-            // session store to the trusted key captured by InMemoryResponsesService before detaching.
-            hostAgent = hostAgent.BindIsolationKey(context.IsolationKey);
-            agent = hostAgent;
-        }
-
         AgentSession? session = null;
         bool includeConversationHistory = true;
-        if (hostAgent is not null)
+        if (sessionStorage is not null)
         {
             string sessionId = request.Conversation?.Id
                 ?? request.PreviousResponseId
                 ?? context.ResponseId;
-            session = await hostAgent.GetOrCreateSessionAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            session = await sessionStorage.GetOrCreateSessionAsync(agent, sessionId, cancellationToken).ConfigureAwait(false);
 
             // A new agent session must be seeded from an existing conversation transcript. Once initialized,
             // the session owns both history and pending approvals, so replaying the transcript would duplicate
@@ -140,16 +150,24 @@ internal static class AgentResponseExecution
         // continue the response before the approval checkpoint is available.
         StreamingResponseCompleted? completedEvent = null;
         List<string>? emittedApprovalRequestIds = null;
+        List<string>? emittedApprovalResponseIds = null;
         await foreach (StreamingResponseEvent streamingEvent in agent.RunStreamingAsync(messages, session, options, cancellationToken)
             .ToStreamingResponseAsync(request, context, cancellationToken)
             .ConfigureAwait(false))
         {
-            if (session is not null && streamingEvent is StreamingFunctionApprovalRequested approvalRequested)
+            if (session is not null)
             {
-                (emittedApprovalRequestIds ??= []).Add(approvalRequested.RequestId);
+                if (streamingEvent is StreamingFunctionApprovalRequested approvalRequested)
+                {
+                    (emittedApprovalRequestIds ??= []).Add(approvalRequested.RequestId);
+                }
+                else if (streamingEvent is StreamingFunctionApprovalResponded approvalResponded)
+                {
+                    (emittedApprovalResponseIds ??= []).Add(approvalResponded.RequestId);
+                }
             }
 
-            if (hostAgent is not null && streamingEvent is StreamingResponseCompleted completed)
+            if (sessionStorage is not null && streamingEvent is StreamingResponseCompleted completed)
             {
                 completedEvent = completed;
                 continue;
@@ -158,20 +176,20 @@ internal static class AgentResponseExecution
             yield return streamingEvent;
         }
 
-        if (hostAgent is not null && session is not null)
+        if (sessionStorage is not null && session is not null)
         {
-            UpdatePendingApprovalRequests(session, request, emittedApprovalRequestIds);
+            UpdatePendingApprovalRequests(session, request, emittedApprovalRequestIds, emittedApprovalResponseIds);
 
             // Response IDs are immutable snapshots and honor store=false. A conversation ID is a mutable
             // head and always advances after a successful turn.
             if (request.Store is not false)
             {
-                await hostAgent.SaveSessionAsync(context.ResponseId, session, cancellationToken).ConfigureAwait(false);
+                await sessionStorage.SaveSessionAsync(agent, context.ResponseId, session, cancellationToken).ConfigureAwait(false);
             }
 
             if (request.Conversation?.Id is { } conversationId)
             {
-                await hostAgent.SaveSessionAsync(conversationId, session, cancellationToken).ConfigureAwait(false);
+                await sessionStorage.SaveSessionAsync(agent, conversationId, session, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -207,16 +225,27 @@ internal static class AgentResponseExecution
     private static void UpdatePendingApprovalRequests(
         AgentSession session,
         CreateResponse request,
-        List<string>? emittedRequestIds)
+        List<string>? emittedRequestIds,
+        List<string>? emittedResponseIds)
     {
         session.StateBag.TryGetValue<List<string>>(PendingApprovalRequestIdsStateKey, out var pendingRequestIds);
         pendingRequestIds ??= [];
 
-        // A successfully processed response consumes its matching request ID. New approval events are then
-        // added so the saved session represents exactly the approvals the client can answer next.
+        // A successfully processed response consumes its matching request ID, including requests
+        // settled automatically (for example, auto-rejected when the caller sends a new message).
+        // New approval events are then added so the saved session represents exactly the approvals
+        // the client can answer next.
         foreach (ItemContentFunctionApprovalResponse approvalResponse in GetFunctionApprovalResponses(request))
         {
             pendingRequestIds.RemoveAll(id => string.Equals(id, approvalResponse.RequestId, StringComparison.Ordinal));
+        }
+
+        if (emittedResponseIds is not null)
+        {
+            foreach (string requestId in emittedResponseIds)
+            {
+                pendingRequestIds.RemoveAll(id => string.Equals(id, requestId, StringComparison.Ordinal));
+            }
         }
 
         if (emittedRequestIds is not null)
