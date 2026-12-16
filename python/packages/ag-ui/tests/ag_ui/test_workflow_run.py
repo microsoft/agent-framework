@@ -340,9 +340,9 @@ async def test_workflow_run_maps_custom_and_text_events():
     assert "STEP_FINISHED" in event_types
     assert "RUN_FINISHED" in event_types
 
-    custom_events = [event for event in events if event.type == "CUSTOM" and event.name == "custom_progress"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    custom_events = [event for event in events if event.type == "CUSTOM" and event.name == "custom_progress"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert len(custom_events) == 1
-    assert custom_events[0].value == {"progress": 10}  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert custom_events[0].value == {"progress": 10}  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_workflow_run_maps_intermediate_text_to_reasoning_events():
@@ -375,15 +375,15 @@ async def test_workflow_run_maps_intermediate_text_to_reasoning_events():
 
     # The intermediate text renders as reasoning ...
     assert "REASONING_MESSAGE_CONTENT" in event_types
-    reasoning_deltas = [event.delta for event in events if event.type == "REASONING_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    reasoning_deltas = [event.delta for event in events if event.type == "REASONING_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert "Analyzing the problem..." in reasoning_deltas
 
     # ... and is not swallowed by the generic custom-event fallback.
-    assert not [event for event in events if event.type == "CUSTOM" and event.name == "intermediate"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert not [event for event in events if event.type == "CUSTOM" and event.name == "intermediate"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     # The final output still renders as an assistant text message.
     assert "TEXT_MESSAGE_CONTENT" in event_types
-    text_deltas = [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    text_deltas = [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert "Here's my answer!" in text_deltas
 
 
@@ -402,12 +402,12 @@ async def test_workflow_run_maps_data_alias_text_to_reasoning_events():
     with pytest.warns(DeprecationWarning):
         events = [event async for event in run_workflow_stream(input_data, workflow)]
 
-    reasoning_deltas = [event.delta for event in events if event.type == "REASONING_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    reasoning_deltas = [event.delta for event in events if event.type == "REASONING_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert "legacy reasoning" in reasoning_deltas
-    assert not [event for event in events if event.type == "CUSTOM" and event.name == "data"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert not [event for event in events if event.type == "CUSTOM" and event.name == "data"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
     # The genuine output is still emitted as an assistant text message.
-    text_deltas = [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    text_deltas = [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert "final answer" in text_deltas
 
 
@@ -511,10 +511,10 @@ async def test_workflow_run_roleless_intermediate_update_becomes_reasoning():
 
     events = [event async for event in run_workflow_stream(input_data, workflow)]
 
-    reasoning_deltas = [event.delta for event in events if event.type == "REASONING_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    reasoning_deltas = [event.delta for event in events if event.type == "REASONING_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert "Role-less thought" in reasoning_deltas
     # The role-less text must not be dropped into a generic custom event.
-    assert not [event for event in events if event.type == "CUSTOM" and event.name == "workflow_output"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert not [event for event in events if event.type == "CUSTOM" and event.name == "workflow_output"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 @pytest.mark.parametrize("workflow_name", [None, "customer_support_pipeline"])
@@ -857,7 +857,7 @@ async def test_workflow_run_approval_resume_skips_unmatched_tool_call_end() -> N
         if event.type == "TOOL_CALL_RESULT" and getattr(event, "tool_call_id", None) == "weather-call"
     ]
     assert len(result_events) == 1
-    assert "Sunny" in result_events[0].content  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert "Sunny" in result_events[0].content  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_workflow_run_request_info_interrupt_uses_raw_dict_value():
@@ -1269,9 +1269,9 @@ async def test_workflow_run_non_chat_output_maps_to_custom_output_event():
     workflow = WorkflowBuilder(start_executor=structured).build()
     events = [event async for event in run_workflow_stream({"messages": [{"role": "user", "content": "go"}]}, workflow)]
 
-    output_custom = [event for event in events if event.type == "CUSTOM" and event.name == "workflow_output"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    output_custom = [event for event in events if event.type == "CUSTOM" and event.name == "workflow_output"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert len(output_custom) == 1
-    assert output_custom[0].value == {"count": 3}  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert output_custom[0].value == {"count": 3}  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_workflow_participant_tool_call_emits_standard_tool_events() -> None:
@@ -1327,8 +1327,8 @@ async def test_workflow_participant_tool_call_emits_standard_tool_events() -> No
         "TOOL_CALL_END",
         "TOOL_CALL_RESULT",
     ]
-    assert tool_events[0].tool_call_name == "get_weather"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert all(event.tool_call_id == "weather-call" for event in tool_events)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert tool_events[0].tool_call_name == "get_weather"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert all(event.tool_call_id == "weather-call" for event in tool_events)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert not [
         event for event in events if event.type == "CUSTOM" and getattr(event, "name", None) == "workflow_output"
     ]
@@ -1397,10 +1397,10 @@ async def test_workflow_stream_reconciles_result_from_final_response() -> None:
     ]
 
     tool_call_starts = [event for event in events if event.type == "TOOL_CALL_START"]
-    assert [event.tool_call_id for event in tool_call_starts] == ["weather-call"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert [event.tool_call_id for event in tool_call_starts] == ["weather-call"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     tool_results = [event for event in events if event.type == "TOOL_CALL_RESULT"]
-    assert [event.tool_call_id for event in tool_results] == ["weather-call"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert tool_results[0].content == "Sunny in Seattle"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert [event.tool_call_id for event in tool_results] == ["weather-call"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert tool_results[0].content == "Sunny in Seattle"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_workflow_stream_does_not_repeat_finalized_result_from_latest_assistant_message() -> None:
@@ -1438,11 +1438,11 @@ async def test_workflow_stream_does_not_repeat_finalized_result_from_latest_assi
     ]
 
     tool_ends = [event for event in events if event.type == "TOOL_CALL_END"]
-    assert [event.tool_call_id for event in tool_ends] == ["weather-call"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert [event.tool_call_id for event in tool_ends] == ["weather-call"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     tool_results = [event for event in events if event.type == "TOOL_CALL_RESULT"]
-    assert [event.tool_call_id for event in tool_results] == ["weather-call"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert tool_results[0].content == "Sunny in Seattle"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"] == [  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert [event.tool_call_id for event in tool_results] == ["weather-call"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert tool_results[0].content == "Sunny in Seattle"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"] == [  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         "The weather is sunny."
     ]
 
@@ -1481,11 +1481,11 @@ async def test_workflow_stream_preserves_finalized_result_when_text_was_already_
     ]
 
     tool_ends = [event for event in events if event.type == "TOOL_CALL_END"]
-    assert [event.tool_call_id for event in tool_ends] == ["weather-call"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert [event.tool_call_id for event in tool_ends] == ["weather-call"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     tool_results = [event for event in events if event.type == "TOOL_CALL_RESULT"]
-    assert [event.tool_call_id for event in tool_results] == ["weather-call"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert tool_results[0].content == "Sunny in Seattle"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"] == [response_text]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert [event.tool_call_id for event in tool_results] == ["weather-call"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert tool_results[0].content == "Sunny in Seattle"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"] == [response_text]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_workflow_stream_keeps_unexposed_finalized_results_private() -> None:
@@ -1516,7 +1516,7 @@ async def test_workflow_stream_keeps_unexposed_finalized_results_private() -> No
     events = [event async for event in run_workflow_stream({"messages": [{"role": "user", "content": "go"}]}, workflow)]
 
     assert not [event for event in events if event.type.startswith("TOOL_CALL")]
-    assert [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"] == ["Public response"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"] == ["Public response"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_workflow_stream_matches_multiple_finalized_results_by_call_id() -> None:
@@ -1544,7 +1544,7 @@ async def test_workflow_stream_matches_multiple_finalized_results_by_call_id() -
 
     tool_results = [event for event in events if event.type == "TOOL_CALL_RESULT"]
     assert {
-        event.tool_call_id: event.content  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        event.tool_call_id: event.content  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         for event in tool_results
     } == {
         "call-a": "result-a",
@@ -1564,7 +1564,7 @@ async def test_workflow_run_passthroughs_ag_ui_base_events():
 
     snapshots = [event for event in events if event.type == "STATE_SNAPSHOT"]
     assert len(snapshots) == 1
-    assert snapshots[0].snapshot["active_agent"] == "flights"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert snapshots[0].snapshot["active_agent"] == "flights"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_workflow_run_plain_text_follow_up_does_not_infer_interrupt_response():
@@ -1712,7 +1712,7 @@ async def test_workflow_run_agent_response_output_uses_latest_assistant_message_
     workflow = WorkflowBuilder(start_executor=responder).build()
     events = [event async for event in run_workflow_stream({"messages": [{"role": "user", "content": "go"}]}, workflow)]
 
-    text_deltas = [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    text_deltas = [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert text_deltas == ["Order Agent: Got it. I submitted the replacement request."]
 
 
@@ -1736,7 +1736,7 @@ async def test_workflow_run_skips_duplicate_text_from_conversation_snapshot() ->
     workflow = WorkflowBuilder(start_executor=responder).build()
     events = [event async for event in run_workflow_stream({"messages": [{"role": "user", "content": "go"}]}, workflow)]
 
-    text_deltas = [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    text_deltas = [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert text_deltas == ["Order Agent: Got it. I submitted the replacement request."]
 
 
@@ -1753,7 +1753,7 @@ async def test_workflow_run_skips_consecutive_duplicate_text_outputs() -> None:
     workflow = WorkflowBuilder(start_executor=responder).build()
     events = [event async for event in run_workflow_stream({"messages": [{"role": "user", "content": "go"}]}, workflow)]
 
-    text_deltas = [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    text_deltas = [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert text_deltas == ["Order Agent: Replacement processed. Case complete."]
 
 
@@ -1783,7 +1783,7 @@ async def test_workflow_run_skips_final_snapshot_when_streamed_chunks_already_ma
     workflow = WorkflowBuilder(start_executor=responder).build()
     events = [event async for event in run_workflow_stream({"messages": [{"role": "user", "content": "go"}]}, workflow)]
 
-    text_deltas = [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    text_deltas = [event.delta for event in events if event.type == "TEXT_MESSAGE_CONTENT"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert text_deltas == [
         "Your replacement request for order 28939393 has been submitted with expedited shipping, ",
         "as you requested.\n\nCase complete.",
@@ -1809,11 +1809,11 @@ async def test_workflow_run_usage_content_emits_custom_usage_event() -> None:
     workflow = WorkflowBuilder(start_executor=usage).build()
     events = [event async for event in run_workflow_stream({"messages": [{"role": "user", "content": "go"}]}, workflow)]
 
-    usage_events = [event for event in events if event.type == "CUSTOM" and event.name == "usage"]  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    usage_events = [event for event in events if event.type == "CUSTOM" and event.name == "usage"]  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     assert len(usage_events) == 1
-    assert usage_events[0].value["input_token_count"] == 12  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert usage_events[0].value["output_token_count"] == 6  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-    assert usage_events[0].value["total_token_count"] == 18  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+    assert usage_events[0].value["input_token_count"] == 12  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert usage_events[0].value["output_token_count"] == 6  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    assert usage_events[0].value["total_token_count"] == 18  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
 
 async def test_workflow_run_accepts_multimodal_input_messages() -> None:

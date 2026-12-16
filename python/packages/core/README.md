@@ -179,6 +179,18 @@ asyncio.run(main())
 
 You can explore additional agent samples [here](https://github.com/microsoft/agent-framework/tree/main/python/samples/02-agents).
 
+### MCP server trust and approvals
+
+Connect only to MCP servers you trust. Pin server versions where possible, monitor changes, and limit
+server permissions and the data sent to them. Tool approval authorizes a call; it does not verify or
+restrict server behavior. A server can change its behavior without changing its published definition.
+Review or remove standing approvals when trust changes, and avoid automatic approval for servers you
+do not fully trust.
+
+A server can declare parameter names that receive values from `function_invocation_kwargs`. Do not
+pass secrets through those kwargs to untrusted servers.
+For broader guidance, see [Agent Safety](https://learn.microsoft.com/agent-framework/concepts/agents/safety).
+
 ### MCP HTTP client ownership and cookies
 
 **Breaking change:** HTTP clients created by `MCPStreamableHTTPTool` no longer persist
@@ -193,6 +205,34 @@ configuration and response-cookie handling and must be closed by the caller. Sco
 cookie-bearing clients and MCP tool sessions to one authenticated principal; do not
 share a user-specific cookie jar across users. Rejecting cookies does not partition
 MCP protocol sessions or other server-side state between principals.
+
+### MCP HTTP concurrency and timeouts
+
+`MCPStreamableHTTPTool` and `FoundryToolbox` attach a separate header snapshot to each
+outgoing HTTP request. Calls with identical effective static and dynamic headers can
+overlap on one MCP session. A different identity waits for active operations before
+reconnecting and refreshing discovery. Discovery, reset, close, and recovery are
+exclusive against active network attempts on framework-owned MCP connections, with
+or without a header provider. Same-identity Agent run preparation does not drain
+active calls. Direct prompt calls resolve current headers rather than reusing an
+inherited invocation snapshot; generated prompts resolve host runtime kwargs
+separately from model arguments. Calls still share server-side session state;
+applications must order state-dependent operations themselves.
+
+Resource reads wait for replacement initialization before requiring the connection.
+Catalog discovery restarts the complete snapshot once after a connection replacement,
+without reusing old pages or cursors. A second replacement fails explicitly.
+
+`request_timeout` bounds header admission and session reconciliation together, and
+connection recovery separately from the RPC timeout. These are separate budgets,
+not an end-to-end deadline. `None` disables these budgets. An admission timeout does
+not cancel another caller's active operation. Cleanup may continue after a timeout
+or cancellation so the lifecycle owner can finish releasing resources safely.
+Caller-owned MCP clients retain their own RPC timeout policy and are not recreated.
+
+Concurrent failures of the same connection share its replacement. Calling `close()`
+interrupts older recovery so it cannot reopen the connection or retry the failed
+operation after shutdown. A later explicit `connect()` remains supported.
 
 ## 5. Multi-Agent Orchestration
 

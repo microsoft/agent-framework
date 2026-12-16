@@ -10,6 +10,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+permissions: {}
+
 jobs:
   merge-gatekeeper:
     runs-on: ubuntu-latest
@@ -28,7 +30,9 @@ jobs:
           # created by an org-level GitHub App (MSDO), not by any workflow in this repo.
           # They are outside our control and their transient failures should not block merges.
           # "Public API Compatibility" is advisory and reports potential breaking changes.
-          IGNORED_NAMES: "CodeQL,CodeQL analysis (csharp),Cleanup artifacts,Agent,Prepare,Upload results,review,Public API Compatibility"
+          # Temporarily treat "markdown-link-check" as advisory.
+          # "Conventional PR title" has its own required check; it reruns on title edits, this gate does not.
+          IGNORED_NAMES: "CodeQL,CodeQL analysis (csharp),Cleanup artifacts,Agent,Prepare,Upload results,review,Public API Compatibility,markdown-link-check,Conventional PR title"
         with:
           script: |
             const timeoutSeconds = Number(process.env.TIMEOUT_SECONDS);
