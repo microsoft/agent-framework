@@ -1,0 +1,7 @@
+{"kind":"routing","input":"electronics","expected":["Department: Electronics"]}
+{"kind":"routing","input":"clothing","expected":["Department: Retail"]}
+{"kind":"routing","input":"other","expected":["Department: Support"]}
+{"kind":"loop","items":[],"expected":["Done"]}
+{"kind":"loop","items":[-3,2,2,-1,5],"expected":["Item 1: 2","Item 2: 2","Item 4: 5","Done"]}
+{"kind":"loop","items":[4,-2,0,9],"expected":["Item 0: 4","Done"]}
+{"kind":"loop","items":[0,3],"expected":["Done"]}

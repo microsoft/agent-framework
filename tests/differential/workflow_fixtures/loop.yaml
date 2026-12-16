@@ -1,0 +1,28 @@
+kind: Workflow
+trigger:
+  kind: OnConversationStart
+  id: process_items
+  actions:
+    - kind: Foreach
+      id: visit_items
+      # FOREACH_BINDINGS
+      actions:
+        - kind: ConditionGroup
+          id: decide_iteration
+          conditions:
+            - id: stop_branch
+              condition: =Local.LoopValue = 0
+              actions:
+                - kind: BreakLoop
+                  id: stop_iteration
+            - id: skip_branch
+              condition: =Local.LoopValue < 0
+              actions:
+                - kind: ContinueLoop
+                  id: skip_iteration
+        - kind: SendActivity
+          id: announce_item
+          activity: "Item {Local.LoopIndex}: {Local.LoopValue}"
+    - kind: SendActivity
+      id: announce_completion
+      activity: Done

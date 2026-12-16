@@ -1,0 +1,34 @@
+kind: Workflow
+trigger:
+  kind: OnConversationStart
+  id: route_category
+  actions:
+    - kind: SetVariable
+      id: store_category
+      variable: Local.Category
+      value: =System.LastMessageText
+    - kind: ConditionGroup
+      id: choose_department
+      conditions:
+        - id: electronics_branch
+          condition: '=Local.Category = "electronics"'
+          actions:
+            - kind: SetVariable
+              id: assign_electronics
+              variable: Local.Department
+              value: Electronics
+        - id: retail_branch
+          condition: '=Or(Local.Category = "electronics", Local.Category = "clothing")'
+          actions:
+            - kind: SetVariable
+              id: assign_retail
+              variable: Local.Department
+              value: Retail
+      elseActions:
+        - kind: SetVariable
+          id: assign_support
+          variable: Local.Department
+          value: Support
+    - kind: SendActivity
+      id: announce_department
+      activity: "Department: {Local.Department}"
