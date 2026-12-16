@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Workflows.InProc;
 using Microsoft.Agents.AI.Workflows.Specialized.Magentic;
@@ -50,6 +51,69 @@ public class MagenticOrchestrationTests
         Assert.Single(runResult.Result);
         Assert.Contains("Task completed successfully!", runResult.Result![0].Text);
         Assert.Empty(runResult.PendingRequests ?? []);
+    }
+
+    [Fact]
+    public async Task InitialPlan_IncludesStructuredTaskContentAsync()
+    {
+        // Arrange
+        Uri reference = new("https://example.test/reference");
+        List<ChatMessage> task =
+        [
+            new(ChatRole.User, "Summarize the collected data"),
+            new(ChatRole.Assistant,
+            [
+                new FunctionCallContent("lookup", "lookup_records"),
+                new McpServerToolCallContent("search", "search_records", "test-server"),
+                new TextReasoningContent("Use the reference first"),
+                new TextReasoningContent("   "),
+                new UriContent(reference, "text/plain"),
+            ]),
+            new(ChatRole.Tool,
+            [
+                new FunctionResultContent("lookup", "record 1"),
+                new FunctionResultContent("missing-function", null),
+                new McpServerToolResultContent("search")
+                {
+                    Outputs = [new TextContent("record 2"), new ErrorContent("Partial result") { ErrorCode = "partial", Details = "One record was skipped" }],
+                },
+                new McpServerToolResultContent("missing-tool") { Outputs = [new ErrorContent("Search unavailable")] },
+                new McpServerToolResultContent("empty-tool") { Outputs = [] },
+            ]),
+        ];
+        RecordingManagerAgent manager = new([CreatePlanResponse("Facts"), CreatePlanResponse("Plan")]);
+        Workflow workflow = new MagenticWorkflowBuilder(manager)
+            .AddParticipants(new TestEchoAgent(name: "Worker"))
+            .RequirePlanSignoff(true)
+            .Build();
+
+        // Act
+        WorkflowRunResult result = await RunMagenticWorkflowAsync(workflow, task);
+
+        // Assert
+        Assert.Single(result.PendingRequests);
+        Assert.NotNull(manager.FirstPrompt);
+        Assert.Contains(string.Join(Environment.NewLine,
+        [
+            "Summarize the collected data",
+            "[Reasoning] Use the reference first",
+            reference.ToString(),
+            "[Tool Call 'lookup_records' Result]",
+            "record 1",
+            "[Tool Call 'missing-function' Result]",
+            "",
+            "[Start MCP Server Tool Call 'search_records' Results]",
+            "record 2",
+            "[ERROR(Code=partial)]",
+            "Partial result",
+            "Details:One record was skipped",
+            "[End MCP Server Tool Call 'search_records']",
+            "[Start MCP Server Tool Call 'missing-tool' Results]",
+            "[ERROR]",
+            "Search unavailable",
+            "[End MCP Server Tool Call 'missing-tool']",
+        ]), manager.FirstPrompt);
+        Assert.DoesNotContain("empty-tool", manager.FirstPrompt);
     }
 
     [Fact]
@@ -996,8 +1060,10 @@ public class MagenticOrchestrationTests
         Assert.Contains("maximum reset count limit", runResult.Result![0].Text);
     }
 
-    [Fact]
-    public async Task ProgressLedger_Retry_On_Parse_FailureAsync()
+    [Theory]
+    [InlineData("This has no JSON object", "No JSON object found.", true)]
+    [InlineData("The ledger is {\"answer\": true", "Unbalanced JSON braces.", false)]
+    public async Task ProgressLedger_Retry_On_Parse_FailureAsync(string invalidLedger, string expectedWarning, bool fenced)
     {
         // Arrange: First progress ledger attempt returns invalid JSON (triggers parse failure + warning),
         // second attempt returns valid JSON (satisfied=true).
@@ -1005,13 +1071,17 @@ public class MagenticOrchestrationTests
         // MagenticManager.UpdateProgressLedgerAsync retries internally: attempt 0 fails, attempt 1 succeeds.
         List<ChatMessage> factsResponse = CreatePlanResponse("Facts about the task");
         List<ChatMessage> planResponse = CreatePlanResponse("Step 1: Execute");
-        List<ChatMessage> invalidLedgerResponse = CreatePlanResponse("This is not valid JSON for a progress ledger");
+        List<ChatMessage> invalidLedgerResponse = CreatePlanResponse(invalidLedger);
         List<ChatMessage> validLedgerResponse = CreateProgressLedgerResponse(
             isRequestSatisfied: true,
             isInLoop: false,
             isProgressBeingMade: true,
             nextSpeaker: "Worker",
-            instructionOrQuestion: "Done after retry");
+            instructionOrQuestion: "Done after retry, even with quoted braces \"}\" and a backslash \\");
+        string ledgerJson = validLedgerResponse[0].Text;
+        validLedgerResponse = CreatePlanResponse(fenced
+            ? $"The ledger follows:\n```JSON\n{ledgerJson}\n```\n"
+            : $"The ledger follows: {ledgerJson}\nTrailing note: {{not part of the ledger}}");
         List<ChatMessage> finalAnswerResponse = CreateFinalAnswerResponse("Completed after ledger retry");
 
         TestReplayAgent manager = new(
@@ -1033,7 +1103,8 @@ public class MagenticOrchestrationTests
             eventCollector: collectedEvents);
 
         // Assert: Warning emitted for parse failure, but workflow completes successfully
-        Assert.Contains(collectedEvents.OfType<WorkflowWarningEvent>(), e => e.Data?.ToString()?.Contains("Progress ledger JSON parse failed") == true);
+        WorkflowWarningEvent warning = Assert.Single(collectedEvents.OfType<WorkflowWarningEvent>());
+        Assert.Contains(expectedWarning, warning.Data?.ToString());
         Assert.NotNull(runResult.Result);
         Assert.Contains("Completed after ledger retry", runResult.Result![0].Text);
     }
@@ -1531,6 +1602,18 @@ public class MagenticOrchestrationTests
         List<ChatMessage>? Result,
         CheckpointInfo? LastCheckpoint,
         List<RequestInfoEvent> PendingRequests);
+
+    private sealed class RecordingManagerAgent(List<List<ChatMessage>> responses) : TestReplayAgent(responses, name: "Manager")
+    {
+        public string? FirstPrompt { get; private set; }
+
+        protected override Task<AgentResponse> RunCoreAsync(IEnumerable<ChatMessage> messages, AgentSession? session = null, AgentRunOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            List<ChatMessage> input = messages.ToList();
+            this.FirstPrompt ??= input[^1].Text;
+            return base.RunCoreAsync(input, session, options, cancellationToken);
+        }
+    }
 
     private static List<ChatMessage> CreatePlanResponse(string plan)
     {
