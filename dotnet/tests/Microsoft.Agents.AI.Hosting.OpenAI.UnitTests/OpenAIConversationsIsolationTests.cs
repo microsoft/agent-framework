@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Agents.AI.Hosting.OpenAI.Conversations;
+using Microsoft.Agents.AI.Hosting.OpenAI.Conversations.Models;
 using Microsoft.Agents.AI.Hosting.OpenAI.Models;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
@@ -335,6 +336,43 @@ public sealed class OpenAIConversationsIsolationTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, bobGet.StatusCode);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" \t")]
+    public async Task ConversationStorage_StrictMode_MissingKey_ThrowsAsync(string? key)
+    {
+        // Arrange
+        using var innerStorage = new InMemoryConversationStorage();
+        var resolver = new IsolationKeyResolver(new StaticAgentIsolationKeyProvider(key), strict: true);
+        var storage = new IsolationKeyScopedConversationStorage(innerStorage, resolver);
+        var conversation = new Conversation { Id = "conversation", CreatedAt = 0 };
+
+        // Act & Assert
+        await Assert.ThrowsAsync<InvalidOperationException>(() => storage.CreateConversationAsync(conversation));
+        Assert.Null(await innerStorage.GetConversationAsync(conversation.Id));
+        Assert.Null(await innerStorage.GetConversationAsync(IsolationKeyResolver.ScopeId(conversation.Id, key)));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" \t")]
+    public async Task ConversationStorage_NonStrictMode_MissingKey_PassesThroughAsync(string? key)
+    {
+        // Arrange
+        using var innerStorage = new InMemoryConversationStorage();
+        var resolver = new IsolationKeyResolver(new StaticAgentIsolationKeyProvider(key), strict: false);
+        var storage = new IsolationKeyScopedConversationStorage(innerStorage, resolver);
+        var conversation = new Conversation { Id = "conversation", CreatedAt = 0 };
+
+        // Act
+        await storage.CreateConversationAsync(conversation);
+
+        // Assert
+        Assert.NotNull(await innerStorage.GetConversationAsync(conversation.Id));
+    }
+
     [Fact]
     public async Task WhenIsolationIsConfiguredButCallerIsUnauthenticated_TheRequestFailsAsync()
     {
@@ -499,9 +537,9 @@ public sealed class OpenAIConversationsIsolationTests : IAsyncDisposable
 
     private sealed class StaticAgentIsolationKeyProvider : IsolationKeyProvider
     {
-        private readonly string _key;
+        private readonly string? _key;
 
-        public StaticAgentIsolationKeyProvider(string key)
+        public StaticAgentIsolationKeyProvider(string? key)
         {
             this._key = key;
         }

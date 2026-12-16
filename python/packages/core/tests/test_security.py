@@ -24,6 +24,7 @@ from agent_framework import (
     AgentSession,
     ChatResponse,
     ChatResponseUpdate,
+    CompactionProvider,
     ExperimentalFeature,
     FileSessionStore,
     FunctionInvocationContext,
@@ -35,6 +36,7 @@ from agent_framework import (
     SessionContext,
     SupportsChatGetResponse,
 )
+from agent_framework._compaction import SummarizationStrategy, ToolResultCompactionStrategy
 from agent_framework._middleware import (
     ChatContext,
     ChatMiddlewareCallable,
@@ -4090,6 +4092,93 @@ class TestSecureAgentSessionIsolation:
         assert observed_sources == ["trusted-memory"]
         assert tracker.get_context_label().integrity == IntegrityLabel.TRUSTED
         assert tracker.get_context_label().confidentiality == ConfidentialityLabel.PUBLIC
+
+    @pytest.mark.parametrize("nested", [False, True])
+    async def test_message_labeler_combines_labels_of_compaction_inputs(self, nested: bool) -> None:
+        """Compacted context inherits both restrictions from the original messages and their sources."""
+        observed: list[tuple[str, str]] = []
+
+        def label_message(source_id: str, message: Message) -> ContentLabel:
+            content_type = message.contents[0].type
+            observed.append((source_id, content_type))
+            return ContentLabel(
+                integrity=IntegrityLabel.UNTRUSTED if content_type == "function_result" else IntegrityLabel.TRUSTED,
+                confidentiality=ConfidentialityLabel.PRIVATE if source_id == "calls" else ConfidentialityLabel.PUBLIC,
+            )
+
+        calls = InMemoryHistoryProvider(source_id="calls")
+        results = InMemoryHistoryProvider(source_id="results")
+        compact = CompactionProvider(before_strategy=ToolResultCompactionStrategy(keep_last_tool_call_groups=0))
+        config = SecureAgentConfig(message_labeler=label_message)
+        session = AgentSession(session_id="compacted-provider-context")
+        context = SessionContext(session_id=session.session_id, input_messages=[])
+        context.extend_messages(
+            calls,
+            [Message(role="assistant", contents=[Content.from_function_call(call_id="call", name="lookup")])],
+        )
+        context.extend_messages(
+            results,
+            [
+                Message(role="tool", contents=[Content.from_function_result(call_id="call", result="result")]),
+                Message(role="assistant", contents=["answer"]),
+                Message(role="user", contents=["latest"]),
+            ],
+        )
+        providers = [calls, results, compact]
+        await compact.before_run(agent=None, session=session, context=context, state={})
+        if nested:
+            summarizer = AsyncMock(spec=SupportsChatGetResponse)
+            summarizer.get_response = AsyncMock(
+                return_value=ChatResponse(messages=[Message(role="assistant", contents=["digest"])])
+            )
+            second = CompactionProvider(
+                source_id="second-compaction",
+                before_strategy=SummarizationStrategy(client=summarizer, target_count=1, threshold=0),
+            )
+            providers.append(second)
+            await second.before_run(agent=None, session=session, context=context, state={})
+            assert context.get_messages()[0].text == "digest"
+
+        await config.before_run(
+            agent=SimpleNamespace(context_providers=[*providers, config]),
+            session=session,
+            context=context,
+            state=session.state.setdefault(config.source_id, {}),
+        )
+
+        assert sorted(observed) == [
+            ("calls", "function_call"),
+            ("results", "function_result"),
+            ("results", "text"),
+            ("results", "text"),
+        ]
+        _, tracker, _ = categorize_middleware(context.get_middleware())["function"]
+        assert isinstance(tracker, LabelTrackingFunctionMiddleware)
+        label = tracker.get_context_label()
+        assert label.integrity == IntegrityLabel.UNTRUSTED
+        assert label.confidentiality == ConfidentialityLabel.PRIVATE
+
+    async def test_message_labeler_rejects_compacted_messages_without_verified_inputs(self) -> None:
+        class InsertNote:
+            async def __call__(self, messages: list[Message]) -> bool:
+                messages.insert(0, Message(role="assistant", contents=["note"]))
+                return True
+
+        history = InMemoryHistoryProvider()
+        compact = CompactionProvider(before_strategy=InsertNote())
+        config = SecureAgentConfig(message_labeler=lambda _source_id, _message: ContentLabel())
+        session = AgentSession(session_id="unverified-compacted-context")
+        context = SessionContext(session_id=session.session_id, input_messages=[])
+        context.extend_messages(history, [Message(role="user", contents=["question"])])
+        await compact.before_run(agent=None, session=session, context=context, state={})
+
+        with pytest.raises(ValueError, match="without verified context provider inputs"):
+            await config.before_run(
+                agent=SimpleNamespace(context_providers=[history, compact, config]),
+                session=session,
+                context=context,
+                state=session.state.setdefault(config.source_id, {}),
+            )
 
     @pytest.mark.parametrize("later_provider_kind", ["context", "history"])
     async def test_message_labeler_requires_config_as_last_context_provider(
@@ -9333,6 +9422,7 @@ class TestMCPIFCMetaLabels:
             "_mcp_remote_name": "plain_tool",
             "_mcp_normalized_name": "plain_tool",
             "_mcp_is_tool": True,
+            "_mcp_server_name": "helper",
         }
         assert getattr(function, "_result_postprocessor", None) is None
         result = await _invoke_mcp_function(function)

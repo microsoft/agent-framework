@@ -2,8 +2,6 @@
 
   <PropertyGroup>
     <TargetFrameworks>$(TestTargetFrameworksCore)</TargetFrameworks>
-    <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
-    <NoWarn>$(NoWarn);NU1605;NU1903</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
