@@ -137,8 +137,8 @@ def test_foundry_feature_usage_policy_removes_token_on_cross_origin_redirect() -
     assert "(feat=v1." not in transport.sent_headers[1]["User-Agent"]
 
 
-def test_foundry_feature_index_does_not_own_toolbox() -> None:
-    assert not hasattr(FeatureIndex, "FOUNDRY_TOOLBOX")
+def test_foundry_feature_index_owns_toolbox_bit() -> None:
+    assert FeatureIndex.FOUNDRY_TOOLBOX == 53
 
 
 def test_raw_foundry_chat_client_owns_foundry_feature_bit() -> None:
