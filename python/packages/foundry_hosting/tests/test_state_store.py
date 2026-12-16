@@ -12,7 +12,11 @@ from agent_framework._workflows._checkpoint_encoding import encode_checkpoint_va
 from azure.ai.agentserver.core import AgentConfig, FoundryAgentRequestContext
 from azure.ai.agentserver.core.storage import FoundryStateStore
 
-from agent_framework_foundry_hosting import AgentSessionConflictError, ContextScopedStoreProvider, StoreProvider
+from agent_framework_foundry_hosting import (
+    AgentSessionConflictError,
+    ContextScopedStoreProvider,
+    StoreProvider,
+)
 from agent_framework_foundry_hosting._agents_shared import (
     AgentSessionStoreProvider,
     FoundryAgentSessionStore,

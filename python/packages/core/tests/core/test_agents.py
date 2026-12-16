@@ -29,6 +29,7 @@ from agent_framework import (
     ChatOptions,
     ChatResponse,
     ChatResponseUpdate,
+    CompactionProvider,
     Content,
     ContextProvider,
     ContinuationToken,
@@ -1087,7 +1088,7 @@ async def test_service_storage_updates_session_handle_per_service_call_before_no
         response_id="resp_call_1",
     )
     mock_get_non_streaming_response = AsyncMock(
-        side_effect=[first_response, RuntimeError("service down")],
+        side_effect=[first_response, RuntimeError("service down"), RuntimeError("settlement down")],
     )
 
     agent = Agent(
@@ -1099,11 +1100,13 @@ async def test_service_storage_updates_session_handle_per_service_call_before_no
 
     with (
         patch.object(chat_client_base, "_get_non_streaming_response", new=mock_get_non_streaming_response),
-        pytest.raises(RuntimeError, match="service down"),
+        pytest.raises(RuntimeError, match=r"^service down$"),
     ):
         await agent.run("What's the weather in Seattle?", session=session)
 
-    assert mock_get_non_streaming_response.await_count == 2
+    # The third request is the best-effort settlement of the tool result that the failed request never carried.
+    # It fails too, so the handle stays on the last accepted response and the original error reaches the caller.
+    assert mock_get_non_streaming_response.await_count == 3
     assert session.service_session_id == "resp_call_1"
 
 
@@ -5401,6 +5404,55 @@ async def test_psc_flag_on_store_false_persists_after_each_service_call(stream: 
 
 
 @_psc_stream_params
+async def test_psc_retry_does_not_duplicate_history_saved_before_failure(stream: bool) -> None:
+    """Recovery appends the missing result to a per-call history snapshot without replaying its prefix."""
+    provider = _PscSpyHistoryProvider()
+    client = _PscSpyChatClient(provider=provider, stores_by_default=False, script=_psc_function_call_script())
+    middleware_calls = 0
+
+    @chat_middleware
+    async def fail_after_tool_call(context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+        nonlocal middleware_calls
+        middleware_calls += 1
+        if middleware_calls == 2:
+            raise MiddlewareFailure("model failed after tool execution")
+        await call_next()
+
+    agent = Agent(
+        client=client,
+        tools=[_psc_lookup_weather],
+        context_providers=[provider],
+        require_per_service_call_history_persistence=True,
+    )
+    session = agent.create_session()
+    client_kwargs = {"middleware": [fail_after_tool_call]}
+
+    async def run(prompt: str | None) -> str:
+        if stream:
+            chunks: list[str] = []
+            async for update in agent.run(prompt, session=session, stream=True, client_kwargs=client_kwargs):
+                chunks.append(update.text or "")
+            return "".join(chunks)
+        response = await agent.run(prompt, session=session, client_kwargs=client_kwargs)
+        return response.text
+
+    with pytest.raises(MiddlewareFailure, match="model failed after tool execution"):
+        await run("What's the weather in Seattle?")
+
+    persisted_before_retry = provider.stored_messages
+    assert [message.role for message in persisted_before_retry] == ["user", "assistant"]
+    assert persisted_before_retry[-1].contents[0].call_id == "call_1"
+
+    assert await run(None) == "It is sunny in Seattle."
+
+    retry_messages = client.received_messages[-1]
+    assert [message.role for message in retry_messages] == ["user", "assistant", "tool"]
+    assert retry_messages[0].text == "What's the weather in Seattle?"
+    assert retry_messages[1].contents[0].call_id == "call_1"
+    assert retry_messages[2].contents[0].result == "Weather in Seattle: sunny"
+
+
+@_psc_stream_params
 async def test_psc_history_load_precedes_fides_replay_reconstruction(stream: bool) -> None:
     """FIDES sees locally loaded per-service-call history before model dispatch."""
     provider = _PscSpyHistoryProvider()
@@ -5477,6 +5529,26 @@ async def test_psc_reuses_fides_prepared_history_for_first_service_call(stream: 
     assert provider.get_calls == 1
     assert any(message.text == "history-snapshot-1" for message in client.received_messages[0])
     assert all(message.text != "history-snapshot-2" for message in client.received_messages[0])
+
+
+@_psc_stream_params
+async def test_psc_prepared_history_preserves_interleaved_compaction_order(stream: bool) -> None:
+    class InsertNote:
+        async def __call__(self, messages: list[Message]) -> bool:
+            messages.insert(1, Message(role="assistant", contents=["note"]))
+            return True
+
+    provider = _PscSpyHistoryProvider()
+    provider._messages.extend([Message(role="user", contents=["first"]), Message(role="assistant", contents=["last"])])
+    client = _PscSpyChatClient(provider=provider, stores_by_default=False, script=[("text", "done")])
+    agent = Agent(
+        client=cast(SupportsChatGetResponse, client),
+        context_providers=[provider, CompactionProvider(before_strategy=InsertNote())],
+        require_per_service_call_history_persistence=True,
+    )
+
+    assert await _psc_run(agent, "Continue", agent.create_session(), stream=stream) == "done"
+    assert [message.text for message in client.received_messages[0]] == ["first", "note", "last", "Continue"]
 
 
 @_psc_stream_params
