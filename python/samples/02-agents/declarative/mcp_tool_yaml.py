@@ -30,6 +30,7 @@ Prerequisites:
 
 import asyncio
 import os
+import sys
 
 from agent_framework.declarative import AgentFactory
 from dotenv import load_dotenv
@@ -106,6 +107,38 @@ tools:
 """
 
 
+async def wait_for_enter(prompt: str) -> None:
+    """Wait for Enter without leaving a blocked read behind when cancelled (Ctrl-C).
+
+    ``asyncio.to_thread(input)`` cannot be interrupted: its thread keeps the process alive until Enter is pressed.
+
+    Raises:
+        EOFError: If standard input is closed or is not interactive.
+    """
+    if not sys.stdin.isatty():
+        raise EOFError
+    print(prompt, end="", flush=True)
+    if sys.platform == "win32":
+        import msvcrt
+
+        # The Windows event loop cannot watch the console, so poll for key presses.
+        while True:
+            while msvcrt.kbhit():
+                if msvcrt.getwch() in "\r\n":
+                    print()
+                    return
+            await asyncio.sleep(0.1)
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+    loop.add_reader(sys.stdin, ready.set)
+    try:
+        await ready.wait()
+    finally:
+        loop.remove_reader(sys.stdin)
+    if not sys.stdin.readline():
+        raise EOFError
+
+
 async def run_openai_example():
     """Run the OpenAI.Responses example with API key auth."""
     print("=" * 60)
@@ -176,7 +209,7 @@ async def run_azure_ai_example():
                 if request.consent_link:
                     print(f"Open this URL in your browser to authorize access:\n{request.consent_link}")
             try:
-                await asyncio.to_thread(input, "\nComplete consent in your browser, then press Enter to continue...")
+                await wait_for_enter("\nComplete consent in your browser, then press Enter to continue...")
             except EOFError:
                 print("\nNo interactive input available; re-run this sample after completing OAuth consent.")
                 return
