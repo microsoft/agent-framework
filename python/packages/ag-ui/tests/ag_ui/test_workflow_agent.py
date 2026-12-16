@@ -474,6 +474,91 @@ async def test_workflow_wrapper_factory_new_workflows_pause_and_resume_per_threa
     assert handled == ["a", "a"]
 
 
+async def test_workflow_wrapper_factory_restore_then_continue_with_reported_thread_id() -> None:
+    """A continuation that echoes the id reported by a restore without threadId is answered."""
+    storage = InMemoryCheckpointStorage()
+    handled: list[str] = []
+    workflows: list[Workflow] = []
+
+    def build(_thread_id: str) -> Workflow:
+        workflows.append(WorkflowBuilder(start_executor=_ChoiceRecorder(handled)).build())
+        return workflows[-1]
+
+    agent = AgentFrameworkWorkflow(workflow_factory=build, checkpoint_storage=storage)
+    scope = {_SNAPSHOT_SCOPE_INPUT_KEY: "scope-a"}
+    await _run(agent, {"messages": [{"role": "user", "content": "start"}], **scope})
+    checkpoint = await _newest_pending_checkpoint(storage, workflows[0])
+    forwarded = {"forwarded_props": {"checkpoint_id": checkpoint.checkpoint_id}}
+
+    restored = await _run(agent, {"messages": [], **forwarded, **scope})
+    reported = _reported_thread_ids(restored)[0]
+
+    refused = await _run(agent, {**_choice_resume(reported), _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"})
+    assert [event.code for event in refused if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+    refused = await _run(agent, {**_choice_resume("thread-b"), **scope})
+    assert [event.code for event in refused if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+    assert handled == []
+
+    resumed = await _run(agent, {**_choice_resume(reported), **scope})
+    assert "RUN_ERROR" not in [event.type for event in resumed]
+    assert handled == ["a"]
+
+
+async def test_workflow_wrapper_workflow_restore_then_continue_with_reported_thread_id() -> None:
+    """The same restore-then-continue sequence works with workflow=."""
+    storage = InMemoryCheckpointStorage()
+    handled: list[str] = []
+
+    def restart() -> AgentFrameworkWorkflow:
+        workflow = WorkflowBuilder(start_executor=_ChoiceRecorder(handled)).build()
+        return AgentFrameworkWorkflow(workflow=workflow, checkpoint_storage=storage)
+
+    first = restart()
+    scope = {_SNAPSHOT_SCOPE_INPUT_KEY: "scope-a"}
+    await _run(first, {"messages": [{"role": "user", "content": "start"}], **scope})
+    assert first.workflow is not None
+    checkpoint = await _newest_pending_checkpoint(storage, first.workflow)
+
+    second = restart()
+    restored = await _run(
+        second, {"messages": [], "forwarded_props": {"checkpoint_id": checkpoint.checkpoint_id}, **scope}
+    )
+    reported = _reported_thread_ids(restored)[0]
+
+    refused = await _run(second, {**_choice_resume(reported), _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"})
+    assert [event.code for event in refused if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+    assert handled == []
+
+    resumed = await _run(second, {**_choice_resume(reported), **scope})
+    assert "RUN_ERROR" not in [event.type for event in resumed]
+    assert handled == ["a"]
+
+
+async def test_workflow_wrapper_factory_restore_and_continuation_require_owning_thread() -> None:
+    """With one workflow for every call, a continuation or a restore without a resume entry needs the owner."""
+    storage = InMemoryCheckpointStorage()
+    handled: list[str] = []
+    shared = WorkflowBuilder(start_executor=_ChoiceRecorder(handled)).build()
+    agent = AgentFrameworkWorkflow(workflow_factory=lambda _thread_id: shared, checkpoint_storage=storage)
+    other_run = {"thread_id": "thread-b", _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"}
+
+    other_workflow = WorkflowBuilder(start_executor=_ChoiceRecorder(handled)).build()
+    await _run(
+        AgentFrameworkWorkflow(workflow=other_workflow, checkpoint_storage=storage),
+        {"messages": [{"role": "user", "content": "start"}], **other_run},
+    )
+    other_checkpoint = await _newest_pending_checkpoint(storage, other_workflow)
+    await _run(agent, deepcopy(_START_RUN))
+
+    continued = await _run(agent, {**_choice_resume("thread-b"), _SNAPSHOT_SCOPE_INPUT_KEY: "scope-b"})
+    assert [event.code for event in continued if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_NOT_FOUND"]
+    restored = await _run(
+        agent, {"messages": [], "forwarded_props": {"checkpoint_id": other_checkpoint.checkpoint_id}, **other_run}
+    )
+    assert [event.code for event in restored if event.type == "RUN_ERROR"] == ["WORKFLOW_RESUME_REQUIRED"]
+    assert handled == []
+
+
 async def test_workflow_wrapper_checkpoint_resumes_with_reported_or_omitted_thread_id() -> None:
     """A checkpoint of a run without threadId resumes with the reported id or, as before, with no id."""
     storage = InMemoryCheckpointStorage()

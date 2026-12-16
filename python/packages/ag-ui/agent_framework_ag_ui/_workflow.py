@@ -962,6 +962,9 @@ class AgentFrameworkWorkflow:
             state_snapshot = make_json_safe(effective_state)
             if isinstance(state_snapshot, dict):
                 snapshot_builder.state = cast(dict[str, Any], state_snapshot)
+        checkpoint_pending_ids = (
+            set(checkpoint.pending_request_info_events or {}) if checkpoint_id is not None else set()
+        )
         run_error_emitted = False
         async for event in run_workflow_stream(
             input_data,
@@ -977,7 +980,10 @@ class AgentFrameworkWorkflow:
             if isinstance(event, ToolCallStartEvent) and event.tool_call_name == "request_info":
                 interrupt_id = str(event.tool_call_id)
                 pending_event = (await _pending_request_events(workflow)).get(interrupt_id)
-                if pending_event is not None and getattr(pending_event, _REQUEST_OWNER_ATTRIBUTE, None) is None:
+                if pending_event is not None and (
+                    getattr(pending_event, _REQUEST_OWNER_ATTRIBUTE, None) is None
+                    or interrupt_id in checkpoint_pending_ids
+                ):
                     setattr(pending_event, _REQUEST_OWNER_ATTRIBUTE, live_owner)
             if isinstance(event, RunErrorEvent):
                 run_error_emitted = True
