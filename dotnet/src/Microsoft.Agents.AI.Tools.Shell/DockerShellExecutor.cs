@@ -187,7 +187,7 @@ public sealed class DockerShellExecutor : ShellExecutor
                 this._session = new ShellSession(
                     inner,
                     workingDirectory: null, // workdir is set on the container itself
-                    confineWorkingDirectory: false,
+                    resetWorkingDirectoryEachCall: false,
                     environment: null,
                     cleanEnvironment: false,
                     maxOutputBytes: this._maxOutputBytes);

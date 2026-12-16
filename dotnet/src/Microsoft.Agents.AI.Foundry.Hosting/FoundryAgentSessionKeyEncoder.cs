@@ -16,17 +16,45 @@ internal static class FoundryAgentSessionKeyEncoder
     private static readonly UTF8Encoding s_strictUtf8 =
         new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
-    internal static string BuildLogicalKey(string agentIdentity, AgentSessionStoreKey key)
+    /// <summary>
+    /// Gets the agent identity carried by the <see cref="AgentSessionStoreKey.AgentIdPartitionName"/> partition.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The key has no agent identity partition.</exception>
+    internal static string GetAgentIdentity(AgentSessionStoreKey key)
     {
         _ = Throw.IfNull(key);
 
+        if (key.Partitions is not null
+            && key.Partitions.TryGetValue(AgentSessionStoreKey.AgentIdPartitionName, out string? agentIdentity))
+        {
+            return agentIdentity;
+        }
+
+        throw new InvalidOperationException(
+            $"Persistent session storage requires the '{AgentSessionStoreKey.AgentIdPartitionName}' partition on the session key.");
+    }
+
+    /// <summary>
+    /// Builds the readable logical key of a session. The agent identity from the
+    /// <see cref="AgentSessionStoreKey.AgentIdPartitionName"/> partition is written first as its own component and
+    /// is not repeated among the partitions, so the encoding matches the one used before the identity moved onto
+    /// the key.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The key has no agent identity partition.</exception>
+    internal static string BuildLogicalKey(AgentSessionStoreKey key)
+    {
         StringBuilder builder = new();
-        AppendComponent(builder, 'a', Throw.IfNullOrWhitespace(agentIdentity));
+        AppendComponent(builder, 'a', GetAgentIdentity(key));
         AppendComponent(builder, 's', key.SessionId);
         if (key.Partitions is not null)
         {
             foreach (KeyValuePair<string, string> partition in key.Partitions)
             {
+                if (string.Equals(partition.Key, AgentSessionStoreKey.AgentIdPartitionName, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
                 AppendComponent(builder, 'n', partition.Key);
                 AppendComponent(builder, 'v', partition.Value);
             }
@@ -51,12 +79,6 @@ internal static class FoundryAgentSessionKeyEncoder
         }
 
         return $"s-{Convert.ToBase64String(hash).TrimEnd('=').Replace('+', '-').Replace('/', '_')}";
-    }
-
-    internal static string BuildAgentStorageKey(string agentIdentity)
-    {
-        _ = Throw.IfNullOrWhitespace(agentIdentity);
-        return BuildStorageKey($"a{agentIdentity.Length}:{agentIdentity}");
     }
 
     private static void AppendComponent(StringBuilder builder, char prefix, string value)
