@@ -258,6 +258,8 @@ Share your perspective authentically. Feel free to:
     pending_updates: list[AgentResponseUpdate] = []
     last_response_id: str | None = None
     active_author: str | None = None
+    active_executor_id: str | None = None
+    shown_text = ""
     printed_any = False
 
     def flush_pending_turn() -> None:
@@ -295,9 +297,21 @@ Share your perspective authentically. Feel free to:
                 printed_any = True
                 last_response_id = rid
                 active_author = author
-            print(data.text, end="", flush=True)
+                active_executor_id = event.executor_id
+                shown_text = ""
             pending_updates.append(data)
-        elif event.type == "executor_completed":
+            # Providers can follow the deltas with a snapshot of the full message. Merge the updates
+            # received so far and print only the text that is not on screen yet.
+            merged_text = AgentResponse.from_updates(pending_updates).text
+            if merged_text.startswith(shown_text):
+                print(merged_text[len(shown_text) :], end="", flush=True)
+            else:
+                # The snapshot changed text that was already printed, so show the corrected reply.
+                print(f"\n{author} (revised): {merged_text}", end="", flush=True)
+            shown_text = merged_text
+        elif event.type == "executor_completed" and event.executor_id == active_executor_id:
+            # Other participants also complete while they record the conversation, so only the
+            # speaker's own completion ends the turn.
             flush_pending_turn()
         elif event.type == "output":
             flush_pending_turn()
