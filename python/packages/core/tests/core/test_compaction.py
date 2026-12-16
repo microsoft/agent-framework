@@ -4498,3 +4498,73 @@ async def test_compaction_provider_before_run_isolates_synthetic_message_without
     assert list(ctx.context_messages) == ["compaction", "history"]
     assert [m.text for m in ctx.context_messages["compaction"]] == ["note"]
     assert [m.text for m in ctx.context_messages["history"]] == ["hello"]
+
+
+async def test_compaction_provider_keeps_interleaved_projection_and_source_filters() -> None:
+    from agent_framework._sessions import SessionContext
+
+    class InsertNotes:
+        async def __call__(self, messages: list[Message]) -> bool:
+            messages.insert(1, Message(role="assistant", contents=["note 1"]))
+            messages.insert(3, Message(role="assistant", contents=["note 2"]))
+            return True
+
+    ctx = SessionContext(input_messages=[])
+    ctx.extend_messages("history", [Message(role="user", contents=[text]) for text in ("first", "middle", "last")])
+    provider = CompactionProvider(before_strategy=InsertNotes())
+
+    await provider.before_run(agent=None, session=None, context=ctx, state={})
+
+    assert [m.text for m in ctx.get_messages()] == ["first", "note 1", "middle", "note 2", "last"]
+    assert [m.text for m in ctx.get_messages(sources={"history"})] == ["first", "middle", "last"]
+    assert [m.text for m in ctx.get_messages(exclude_sources={"history"})] == ["note 1", "note 2"]
+
+    ctx.context_messages["history"].pop(1)
+    ctx.extend_messages("history", [Message(role="user", contents=["later"])])
+    assert [m.text for m in ctx.get_messages()] == ["first", "note 1", "note 2", "last", "later"]
+
+
+@pytest.mark.parametrize(
+    ("second_source", "cycle", "expected_source"),
+    [("first", False, "first"), ("second", False, "compaction"), ("first", True, "compaction")],
+)
+async def test_compaction_provider_resolves_nested_summary_sources(
+    second_source: str, cycle: bool, expected_source: str
+) -> None:
+    from agent_framework._sessions import SessionContext
+
+    class Summarize:
+        async def __call__(self, messages: list[Message]) -> bool:
+            for original, summary_id in zip(messages, ("inner", "outer"), strict=True):
+                original.additional_properties[GROUP_ANNOTATION_KEY][SUMMARIZED_BY_SUMMARY_ID_KEY] = summary_id
+                original.additional_properties[EXCLUDED_KEY] = True
+            messages.extend([
+                Message(
+                    role="assistant",
+                    contents=["inner"],
+                    message_id="inner",
+                    additional_properties={
+                        GROUP_ANNOTATION_KEY: {SUMMARIZED_BY_SUMMARY_ID_KEY: "outer"},
+                        EXCLUDED_KEY: True,
+                    },
+                ),
+                Message(
+                    role="assistant",
+                    contents=["outer"],
+                    message_id="outer",
+                    additional_properties={
+                        GROUP_ANNOTATION_KEY: {SUMMARIZED_BY_SUMMARY_ID_KEY: "inner"} if cycle else {},
+                    },
+                ),
+            ])
+            return True
+
+    ctx = SessionContext(input_messages=[])
+    ctx.extend_messages("first", [Message(role="user", contents=["one"])])
+    ctx.extend_messages(second_source, [Message(role="user", contents=["two"])])
+    provider = CompactionProvider(before_strategy=Summarize())
+
+    await provider.before_run(agent=None, session=None, context=ctx, state={})
+
+    assert [m.text for m in ctx.get_messages(sources={expected_source})] == ["outer"]
+    assert ctx.get_messages(exclude_sources={expected_source}) == []

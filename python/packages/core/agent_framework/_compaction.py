@@ -2909,6 +2909,7 @@ class CompactionProvider(ContextProvider):
         synthetic_sources = _resolve_synthetic_message_sources(all_messages, source_by_id)
         bucket_order: list[str] = list(context.context_messages)
         rebuilt: dict[str, list[Message]] = {sid: [] for sid in bucket_order}
+        projected_order: list[tuple[str, Message]] = []
         for index, message in enumerate(projected):
             sid = source_by_id.get(id(message))
             if sid is None:
@@ -2924,9 +2925,17 @@ class CompactionProvider(ContextProvider):
                     bucket_order.insert(position, sid)
                     rebuilt[sid] = []
             rebuilt[sid].append(message)
+            projected_order.append((sid, message))
 
         context.context_messages.clear()
         context.context_messages.update((sid, rebuilt[sid]) for sid in bucket_order)
+        if isinstance(context, SessionContext):
+            bucket_sources = (sid for sid in bucket_order for _ in rebuilt[sid])
+            context._compacted_message_order = (  # pyright: ignore[reportPrivateUsage]
+                tuple(projected_order)
+                if any(source != bucket for (source, _), bucket in zip(projected_order, bucket_sources, strict=True))
+                else ()
+            )
 
     async def after_run(
         self,
