@@ -901,7 +901,8 @@ class AgentMiddleware(ABC):
         the ``process()`` method to create custom agent middleware.
 
         Calling ``call_next()`` again repeats the agent run, including any completed
-        tool calls. For per-request retries, see :class:`ChatMiddleware`.
+        tool calls. For model request retries, see the provider-level example in
+        :class:`ChatMiddleware`.
 
     Examples:
         Given a configured chat client named ``client``, log each agent invocation.
@@ -1088,47 +1089,22 @@ class ChatMiddleware(ABC):
                 middleware=[SystemPromptMiddleware("You are a helpful assistant.")],
             )
 
-        With a configured OpenAI chat client named ``client``, retry only a model
-        request rejected for a temporary rate limit. The function-calling loop
-        keeps earlier tool results. Place this middleware last so a retry
-        does not repeat other chat middleware. ``max_retries`` counts additional
-        calls after the initial attempt. The provider SDK may also retry requests.
+        To retry rate-limited model requests, configure retries on the provider client
+        instead of calling ``call_next()`` more than once. Each ``call_next()`` call repeats
+        the downstream chat middleware on messages it may already have changed. That includes
+        the history middleware that ``Agent`` adds after yours when
+        ``require_per_service_call_history_persistence`` is enabled. Provider retries resend
+        only the HTTP request. This example requires ``OPENAI_API_KEY`` and ``OPENAI_MODEL``.
 
         .. code-block:: python
 
-            import asyncio
+            from agent_framework import Agent
+            from agent_framework.openai import OpenAIChatClient
+            from openai import AsyncOpenAI
 
-            from agent_framework import Agent, ChatContext, ChatMiddleware
-            from agent_framework.exceptions import ChatClientException
-            from openai import RateLimitError
-
-
-            class RetryMiddleware(ChatMiddleware):
-                def __init__(self, max_retries: int = 2):
-                    if max_retries < 0:
-                        raise ValueError("max_retries must be non-negative")
-                    self.max_retries = max_retries
-
-                async def process(self, context: ChatContext, call_next):
-                    if context.stream:
-                        # Iteration can fail after part of the response has been delivered.
-                        await call_next()
-                        return
-
-                    for attempt in range(self.max_retries + 1):
-                        try:
-                            await call_next()
-                            return
-                        except ChatClientException as exc:
-                            cause = exc.__cause__
-                            if not isinstance(cause, RateLimitError) or cause.code != "rate_limit_exceeded":
-                                raise
-                            if attempt == self.max_retries:
-                                raise
-                            await asyncio.sleep(2**attempt)
-
-
-            agent = Agent(client=client, middleware=[RetryMiddleware()])
+            # max_retries counts additional attempts after the first request.
+            client = OpenAIChatClient(async_client=AsyncOpenAI(max_retries=4))
+            agent = Agent(client=client)
     """
 
     @abstractmethod
