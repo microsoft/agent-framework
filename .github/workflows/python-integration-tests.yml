@@ -442,6 +442,9 @@ jobs:
         run: >
           uv run pytest --import-mode=importlib
           packages/foundry_hosting/tests
+          packages/foundry_hosting_responses/tests
+          packages/foundry_hosting_invocations/tests
+          packages/foundry_hosting_a2a/tests
           -m integration
           -n logical --dist worksteal
           --timeout=120 --session-timeout=900 --timeout_method thread

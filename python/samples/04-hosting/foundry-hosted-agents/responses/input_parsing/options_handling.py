@@ -4,7 +4,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "agent-framework-foundry",
-#     "agent-framework-foundry-hosting",
+#     "agent-framework-foundry-hosting-responses",
 #     "azure-identity",
 #     "python-dotenv",
 # ]

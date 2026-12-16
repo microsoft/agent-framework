@@ -1,13 +1,19 @@
 # Contributing to Agent Framework
 
 > [!IMPORTANT]
-> We've temporarily disabled opening pull requests and issues in this repository
-> for contributors outside Microsoft. We're working to restore both. For more
-> information, see the [Microsoft Agent Framework repository update](https://devblogs.microsoft.com/agent-framework/microsoft-agent-framework-repository-update/).
+> Opening pull requests is temporarily disabled in this repository for
+> contributors without write access. Issues are open, and you can still
+> contribute by filing issues and sharing proposed changes from a personal
+> fork. See [Contributing While Pull Requests Are Disabled](#contributing-while-pull-requests-are-disabled)
+> for the current workflow, and the
+> [Microsoft Agent Framework repository update](https://devblogs.microsoft.com/agent-framework/microsoft-agent-framework-repository-update/)
+> for background. Reopening direct pull request submissions is currently TBD.
 
-You can contribute to Agent Framework with issues and pull requests (PRs). Simply
-filing issues for problems you encounter is a great way to contribute. Contributing
-code is greatly appreciated.
+You can contribute to Agent Framework through issues, design proposals, and code
+changes. Filing clear issues for bugs or missing capabilities is one of the most
+valuable ways to contribute, and code contributions are greatly appreciated. While
+direct pull request submissions are disabled, follow the
+[fork-and-issue workflow](#contributing-while-pull-requests-are-disabled) below.
 
 This repository is dedicated to the canonical .NET and Python implementations of
 Microsoft Agent Framework. Microsoft contributors outside the product team should
@@ -18,6 +24,74 @@ language.
 Contributors outside Microsoft are welcome to start their own repositories to
 implement Microsoft Agent Framework in other languages, as long as they make it
 clear that the effort is not owned or maintained directly by Microsoft.
+
+## Contributing While Pull Requests Are Disabled
+
+Direct pull request (PR) submissions are currently restricted to repository
+maintainers, and the timeline for reopening PR submissions is TBD. You can still
+contribute bug reports, feature proposals, and code changes through GitHub
+issues and your own fork.
+
+### Finding Where to Contribute
+
+1. **Check existing capabilities first.** Review the
+   [Microsoft Learn documentation](https://learn.microsoft.com/en-us/agent-framework/),
+   the repository [samples](./README.md#more-examples--samples), and existing
+   issues to confirm whether a capability or pattern is already supported.
+2. **Browse open issues.** Look through the
+   [open issues](https://github.com/microsoft/agent-framework/issues) for bugs
+   or enhancements you can help reproduce, investigate, or fix.
+3. **Propose missing SDK capabilities.** If you identify a real bug or a gap
+   that applies to the Agent Framework SDK, open an issue describing the
+   problem, real-world scenario, and expected behavior (with a minimal
+   reproduction for bugs).
+
+### Submitting a Code Change via a Fork
+
+You are welcome to work on an existing open issue or propose a fix for a newly
+filed issue:
+
+1. **Start on the issue first.** Comment on an existing issue to let maintainers
+   know you plan to work on it, or open a new issue using the appropriate
+   template. For non-trivial changes, wait for the `ready-for-implementation`
+   label or an explicit maintainer comment agreeing with the direction before
+   investing in implementation (see
+   [Before Opening a Pull Request](#before-opening-a-pull-request)).
+2. **Fork and develop on a branch.** Create a personal fork of this repository
+   and create a descriptive branch off `main` (for example, `fix-issue-123`).
+3. **Implement, test, and verify locally.** Follow the language coding
+   standards, add tests covering your change, and run the build, test, and
+   formatting checks listed in [Development Setup](#development-setup). Review
+   the [AI-Assisted Contributions Policy](./AI_CONTRIBUTIONS.md) if you used AI
+   tools to prepare your change.
+4. **Share your solution on the issue.** Post a comment on the GitHub issue
+   with:
+   - A link to your fork branch or compare view (for example,
+     `https://github.com/<your-handle>/agent-framework/compare/main...<your-branch>`).
+   - A concise summary of what changed and why.
+   - Confirmation of the local build, test, and formatting checks you ran.
+   - Your AI assistance disclosure, if applicable.
+5. **Maintainer review and co-author credit.** Maintainers will review the
+   proposed solution in the issue. If accepted, a maintainer will incorporate
+   the change in a pull request and credit you as a co-author
+   (`Co-authored-by`) on the commit.
+
+> [!NOTE]
+> Sharing a branch from a fork does not guarantee acceptance or immediate
+> review. Maintainers prioritize review capacity across open issues and
+> contributions, and may request adjustments before incorporating a change.
+
+### Questions and Community Channels
+
+If you have questions about how Agent Framework works, want feedback on a
+scenario, or need guidance on getting started, please use our public channels so
+maintainers and the wider community can help:
+
+- [GitHub Discussions](https://github.com/microsoft/agent-framework/discussions)
+  for usage questions, architecture topics, and ideas.
+- [Discord](https://discord.gg/b5zjErwbQM) for community chat.
+- [Public Community Office Hours](./COMMUNITY.md#public-community-office-hours)
+  for live Q&A with the team.
 
 ## Reporting Issues
 
@@ -295,12 +369,17 @@ We use and recommend the following workflow:
 4. Make and commit your changes to your branch.
 5. Add new tests corresponding to your change, if applicable.
 6. Run the relevant scripts in [the section below](#development-setup) to ensure that your build is clean and all tests are passing.
-7. Create a PR against the repository's **main** branch.
-   - Give it a [Conventional Commits title](#pull-request-titles).
-   - Link the agreed issue with a closing keyword, or explain why the change is a
-     trivial exception.
-   - Complete the AI assistance disclosure in the pull request template.
-   - Verify that all the Continuous Integration checks are passing.
+7. Submit your changes:
+   - **While pull requests are disabled** for contributors without write access,
+     post a link to your fork branch or compare view on the GitHub issue as
+     described in
+     [Submitting a Code Change via a Fork](#submitting-a-code-change-via-a-fork).
+   - **When opening a PR directly** against the repository's **main** branch:
+     - Give it a [Conventional Commits title](#pull-request-titles).
+     - Link the agreed issue with a closing keyword, or explain why the change
+       is a trivial exception.
+     - Complete the AI assistance disclosure in the pull request template.
+     - Verify that all the Continuous Integration checks are passing.
 8. Address feedback from the code maintainers. Reply to every review comment with
    the outcome and resolve each completed review conversation yourself before
    requesting another review.

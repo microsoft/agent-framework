@@ -1,7 +1,7 @@
 # /// script
 # dependencies = [
 #   "agent-framework-declarative",
-#   "agent-framework-foundry-hosting",
+#   "agent-framework-foundry-hosting-responses",
 #   "agent-framework-foundry",
 #   "agent-framework-openai",
 #   "azure-identity",
