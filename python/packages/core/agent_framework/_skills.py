@@ -5504,7 +5504,7 @@ class MCPSkillsSource(SkillsSource):
         Caller-created Clients must register ``mcp.client.extensions.skills.Skills()``
         at construction to opt into the Skills extension; this source never modifies
         their extension registration. MCP tools register it when created with
-        ``extensions=[MCPSkillsExtension()]``.
+        ``extensions=["skills"]``.
         Caller-owned ``ClientSession`` connections remain legacy-only
         (``skill://index.json``). Discovery in this source currently uses that legacy
         resource for all connections; extension-based discovery is not yet implemented.

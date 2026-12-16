@@ -37,7 +37,6 @@ from ._feature_stage import (
     ExperimentalFeature,
     ExperimentalWarning,
     _warn_on_feature_use,  # pyright: ignore[reportPrivateUsage]
-    experimental,
 )
 from ._serialization import make_json_safe
 from ._telemetry import FeatureIndex, mark_feature_used
@@ -1122,14 +1121,7 @@ class MCPTaskOptions:
         del args, kwargs
 
 
-@experimental(feature_id=ExperimentalFeature.MCP_SKILLS)
-class MCPExtension:
-    """Base type for MCP extensions enabled on framework-created MCP Clients."""
-
-
-@experimental(feature_id=ExperimentalFeature.MCP_SKILLS)
-class MCPSkillsExtension(MCPExtension):
-    """Enables the MCP SDK ``Skills`` extension on framework-created MCP Clients."""
+_SUPPORTED_MCP_EXTENSIONS: frozenset[str] = frozenset({"skills"})
 
 
 def _normalize_additional_tool_argument_names(
@@ -1472,7 +1464,7 @@ class MCPTool:
         ``function_invocation_kwargs``, so do not pass secrets there to untrusted servers.
 
     Extensions:
-        None are enabled by default; pass e.g. ``extensions=[MCPSkillsExtension()]``. Callers supplying
+        None are enabled by default; pass e.g. ``extensions=["skills"]``. Callers supplying
         their own ``mcp_client`` must register the MCP SDK extensions on it themselves.
 
     Examples:
@@ -1515,7 +1507,7 @@ class MCPTool:
         max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
         max_host_payload_size_bytes: int | None = _DEFAULT_MCP_HOST_PAYLOAD_SIZE_BYTES,
         tool_result_content: MCPToolResultContentMode = "structured_first",
-        extensions: Sequence[MCPExtension] = (),
+        extensions: Sequence[Literal["skills"]] = (),
     ) -> None:
         """Initialize the MCP Tool base.
 
@@ -1590,11 +1582,23 @@ class MCPTool:
             raise ValueError("`mcp_client` and `session` are mutually exclusive. If possible, prefer `mcp_client`.")
         if extensions and (mcp_client is not None or session is not None):
             raise ValueError("`extensions` cannot be combined with `mcp_client` or `session`.")
-        if any(type(extension) is not MCPSkillsExtension for extension in extensions):
-            raise TypeError("Only `MCPSkillsExtension` is currently supported in `extensions`.")
-        if len({type(extension) for extension in extensions}) != len(extensions):
-            raise ValueError("Each MCP extension type can only be configured once.")
-        self._extensions = tuple(extensions)
+        if isinstance(extensions, str):
+            raise TypeError('`extensions` must be a sequence of extension names, e.g. `["skills"]`.')
+        unsupported = [extension for extension in extensions if extension not in _SUPPORTED_MCP_EXTENSIONS]
+        if unsupported:
+            raise ValueError(
+                f"Unsupported MCP extensions {unsupported!r}; supported values are {sorted(_SUPPORTED_MCP_EXTENSIONS)}."
+            )
+        if len(set(extensions)) != len(extensions):
+            raise ValueError("Each MCP extension can only be configured once.")
+        if extensions:
+            _warn_on_feature_use(
+                stage="experimental",
+                feature_id=ExperimentalFeature.MCP_SKILLS,
+                object_name="MCP Skills extension",
+                category=ExperimentalWarning,
+            )
+        self._extensions: tuple[Literal["skills"], ...] = tuple(extensions)
         if mcp_client is not None:
             self._connection = _ClientMCPConnection(mcp_client, is_framework_owned=False)
         elif session is not None:
@@ -2878,10 +2882,10 @@ class MCPTool:
                     from mcp import Client, types
 
                     sdk_extensions: list[Any] = []
-                    if self._extensions:
+                    if "skills" in self._extensions:
                         from mcp.client.extensions.skills import Skills
 
-                        sdk_extensions = [Skills() for _ in self._extensions]
+                        sdk_extensions.append(Skills())
                 except ModuleNotFoundError as ex:
                     await self._safe_close_exit_stack()
                     raise _mcp_tool_exception(
@@ -4403,7 +4407,7 @@ class MCPStdioTool(MCPTool):
         max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
         max_host_payload_size_bytes: int | None = _DEFAULT_MCP_HOST_PAYLOAD_SIZE_BYTES,
         tool_result_content: MCPToolResultContentMode = "structured_first",
-        extensions: Sequence[MCPExtension] = (),
+        extensions: Sequence[Literal["skills"]] = (),
         **kwargs: Any,
     ) -> None:
         """Initialize the MCP stdio tool.
@@ -4529,7 +4533,7 @@ class MCPStdioTool(MCPTool):
                 transports. ``None`` disables the limit.
             tool_result_content: How to choose model-visible text when both ``content`` and
                 ``structuredContent`` are present. See :data:`MCPToolResultContentMode`.
-            extensions: MCP extensions, such as :class:`MCPSkillsExtension`, to enable on framework-created Clients.
+            extensions: Names of MCP extensions to enable on framework-created Clients, such as ``["skills"]``.
             kwargs: Additional arguments for framework-owned ``StdioServerParameters`` construction.
         """
         if mcp_client is not None and session is not None:
@@ -4691,7 +4695,7 @@ class MCPStreamableHTTPTool(MCPTool):
         max_discovery_items: int | None = _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,
         max_host_payload_size_bytes: int | None = _DEFAULT_MCP_HOST_PAYLOAD_SIZE_BYTES,
         tool_result_content: MCPToolResultContentMode = "structured_first",
-        extensions: Sequence[MCPExtension] = (),
+        extensions: Sequence[Literal["skills"]] = (),
         **kwargs: Any,
     ) -> None:
         """Initialize the MCP streamable HTTP tool.
@@ -4891,7 +4895,7 @@ class MCPStreamableHTTPTool(MCPTool):
                 transports. ``None`` disables the limit.
             tool_result_content: How to choose model-visible text when both ``content`` and
                 ``structuredContent`` are present. See :data:`MCPToolResultContentMode`.
-            extensions: MCP extensions, such as :class:`MCPSkillsExtension`, to enable on framework-created Clients.
+            extensions: Names of MCP extensions to enable on framework-created Clients, such as ``["skills"]``.
             kwargs: Additional keyword arguments (accepted for backward compatibility but not used).
         """
         if mcp_client is not None and session is not None:
