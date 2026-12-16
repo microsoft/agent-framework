@@ -22,13 +22,13 @@ namespace DevUI_Step01_BasicUsage;
 /// 1. Set up Azure OpenAI as the chat client
 /// 2. Create function tools for agents to use
 /// 3. Register agents and workflows using the hosting packages with tools
-/// 4. Map the DevUI endpoint which automatically configures the middleware
+/// 4. Register DevUI services and map the DevUI endpoint
 /// 5. Map the dynamic OpenAI Responses API for Python DevUI compatibility
 /// 6. Access the DevUI in a web browser
 ///
 /// The DevUI provides an interactive web interface for testing and debugging AI agents.
 /// DevUI assets are served from embedded resources within the assembly.
-/// Simply call MapDevUI() to set up everything needed.
+/// Call AddDevUI() before building the app, then MapDevUI() to expose the interface.
 ///
 /// The parameterless MapOpenAIResponses() overload creates a Python DevUI-compatible endpoint
 /// that dynamically routes requests to agents based on the 'model' field in the request.
@@ -72,28 +72,36 @@ internal static class Program
             => DateTime.Now.ToString("HH:mm:ss");
 
         // Register sample agents with tools
-        builder.AddAIAgent("assistant", "You are a helpful assistant. Answer questions concisely and accurately.")
-            .WithAITools(
+        builder.AddChatClientAgent("assistant",
+            instructions: "You are a helpful assistant. Answer questions concisely and accurately.",
+            tools:
+            [
                 AIFunctionFactory.Create(GetWeather, name: "get_weather"),
-                AIFunctionFactory.Create(GetCurrentTime, name: "get_current_time")
-            );
+                AIFunctionFactory.Create(GetCurrentTime, name: "get_current_time"),
+            ]);
 
-        builder.AddAIAgent("poet", "You are a creative poet. Respond to all requests with beautiful poetry.");
+        builder.AddChatClientAgent("poet", "You are a creative poet. Respond to all requests with beautiful poetry.");
 
-        builder.AddAIAgent("coder", "You are an expert programmer. Help users with coding questions and provide code examples.")
-            .WithAITool(AIFunctionFactory.Create(Add, name: "add"));
+        builder.AddChatClientAgent("coder",
+            instructions: "You are an expert programmer. Help users with coding questions and provide code examples.",
+            tools: [AIFunctionFactory.Create(Add, name: "add")]);
 
         // Register sample workflows
-        var assistantBuilder = builder.AddAIAgent("workflow-assistant", "You are a helpful assistant in a workflow.");
-        var reviewerBuilder = builder.AddAIAgent("workflow-reviewer", "You are a reviewer. Review and critique the previous response.");
+        var assistantBuilder = builder.AddChatClientAgent("workflow-assistant", "You are a helpful assistant in a workflow.");
+        var reviewerBuilder = builder.AddChatClientAgent("workflow-reviewer", "You are a reviewer. Review and critique the previous response.");
         builder.AddWorkflow("review-workflow", (sp, key) =>
         {
-            var agents = new List<IHostedAgentBuilder>() { assistantBuilder, reviewerBuilder }.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
+            var agents = new List<IAgentHostBuilder>() { assistantBuilder, reviewerBuilder }.Select(ab => sp.GetRequiredKeyedService<AIAgent>(ab.Name));
             return AgentWorkflowBuilder.BuildSequential(workflowName: key, agents: agents);
-        }).AddAsAIAgent(includeWorkflowOutputsInResponse: true);
+        }).AddAsAIAgent(new WorkflowAgentOptions { IncludeWorkflowOutputsInResponse = true });
 
         builder.Services.AddOpenAIResponses();
         builder.Services.AddOpenAIConversations();
+
+        if (builder.Environment.IsDevelopment())
+        {
+            builder.AddDevUI();
+        }
 
         var app = builder.Build();
 

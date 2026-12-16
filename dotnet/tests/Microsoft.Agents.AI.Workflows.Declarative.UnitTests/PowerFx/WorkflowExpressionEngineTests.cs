@@ -2,6 +2,10 @@
 
 using System;
 using System.Collections.Immutable;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
 using Microsoft.Agents.AI.Workflows.Declarative.Extensions;
 using Microsoft.Agents.AI.Workflows.Declarative.PowerFx;
 using Microsoft.Agents.ObjectModel;
@@ -44,6 +48,212 @@ public class WorkflowExpressionEngineTests : RecalcEngineTest
         this.State.Bind();
     }
 
+    /// <summary>Rendering multiple lines keeps their order and the sensitivity of an interpolated value.</summary>
+    [Fact]
+    public void TemplateFormatPreservesLineOrderAndSensitivity()
+    {
+        // Arrange
+        this.State.Set("OrderCode", FormulaValue.New("R-17"), VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        this.State.Bind();
+        TemplateLine[] template =
+        [
+            new([TemplateSegment.FromText("Order "), new ExpressionSegment(ValueExpression.Expression("Env.OrderCode"))]),
+            TemplateLine.Parse(" is ready."),
+        ];
+
+        // Act
+        var result = this.State.Evaluator.Format(template);
+
+        // Assert
+        Assert.Equal("Order R-17 is ready.", result.Value);
+        Assert.Equal(SensitivityLevel.Sensitive, result.Sensitivity);
+    }
+
+    /// <summary>An omitted line or text value renders no text and adds no sensitivity.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TemplateFormatTreatsMissingTextAsEmpty(bool omitLine)
+    {
+        // Arrange
+        TemplateLine? line = omitLine ? null : new([new TextSegment.Builder { Value = null }.Build()]);
+
+        // Act
+        var result = this.State.Evaluator.Format(line);
+
+        // Assert
+        Assert.Empty(result.Value);
+        Assert.Equal(SensitivityLevel.None, result.Sensitivity);
+    }
+
+    /// <summary>A malformed expression segment is diagnosed instead of being silently dropped.</summary>
+    [Fact]
+    public void TemplateFormatReportsExpressionSegmentWithoutExpression()
+    {
+        // Arrange
+        TemplateLine line = new([new ExpressionSegment()]);
+
+        // Act
+        var exception = Assert.Throws<DeclarativeModelException>(() => this.State.Evaluator.Format(line));
+
+        // Assert
+        Assert.Contains(nameof(ExpressionSegment), exception.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Value(Env.Setting)", VariableScopeNames.Environment)]
+    [InlineData("Error(Env.Setting)", VariableScopeNames.Environment)]
+    [InlineData("Error({Kind: ErrorKind.Custom, Message: Local.Setting})", VariableScopeNames.Local)]
+    public void ExpressionErrorReturnsLabelledBlankForSensitiveInput(string expression, string scope)
+    {
+        // Arrange
+        const string Value = "sample-setting";
+        this.State.Set("Setting", FormulaValue.New(Value), scope, SensitivityLevel.Sensitive);
+        this.State.Bind();
+
+        // Act
+        EvaluationResult<DataValue> result = this.State.Evaluator.GetValue(ValueExpression.Expression(expression));
+
+        // Assert
+        Assert.Equal(DataValue.Blank(), result.Value);
+        Assert.Equal(SensitivityLevel.Sensitive, result.Sensitivity);
+    }
+
+    [Theory]
+    [InlineData("Value(Local.Setting)")]
+    [InlineData("Error(Local.Setting)")]
+    public void ExpressionErrorPreservesNonSensitiveInput(string expression)
+    {
+        // Arrange
+        const string Value = "sample-setting";
+        this.State.Set("Setting", FormulaValue.New(Value), VariableScopeNames.Local);
+        this.State.Bind();
+
+        // Act
+        DeclarativeActionException exception = Assert.Throws<DeclarativeActionException>(
+            () => this.State.Evaluator.GetValue(ValueExpression.Expression(expression)));
+
+        // Assert
+        Assert.Contains(Value, exception.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("\t\r\n")]
+    public void EmptyExpressionReturnsBlankWithoutSensitivity(string expressionText)
+    {
+        // Arrange
+        ValueExpression expression = ValueExpression.Expression(expressionText);
+
+        // Act
+        EvaluationResult<DataValue> result = this.State.Evaluator.GetValue(expression);
+
+        // Assert
+        Assert.Equal(DataValue.Blank(), result.Value);
+        Assert.Equal(SensitivityLevel.None, result.Sensitivity);
+    }
+
+    #region Expression Length Tests
+
+    [Fact]
+    public void ValueExpressionGetValueForExpressionOverMaximumLengthThrows()
+    {
+        // Arrange
+        const string Expression = "1 + 1 + 1 + 1 + 1 + 1";
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: Expression.Length - 1));
+
+        // Act & Assert
+        Assert.Throws<DeclarativeActionException>(() => state.Evaluator.GetValue(ValueExpression.Expression(Expression)));
+    }
+
+    [Fact]
+    public void TemplateFormatForExpressionOverMaximumLengthThrows()
+    {
+        // Arrange
+        const string Expression = "1 + 1 + 1 + 1 + 1 + 1";
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: Expression.Length - 1));
+
+        // Act & Assert
+        Assert.Throws<DeclarativeActionException>(() => state.Evaluator.Format(TemplateLine.Parse($"{{{Expression}}}")));
+    }
+
+    [Fact]
+    public void ValueExpressionGetValueForExpressionAtMaximumLengthEvaluates()
+    {
+        // Arrange
+        const string Expression = "1 + 1 + 1 + 1 + 1 + 1";
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: Expression.Length));
+
+        // Act
+        EvaluationResult<DataValue> result = state.Evaluator.GetValue(ValueExpression.Expression(Expression));
+
+        // Assert
+        Assert.Equal(NumberDataValue.Create(6), result.Value);
+    }
+
+    [Fact]
+    public void ValueExpressionGetValueForExpressionOverMaximumDepthThrows()
+    {
+        // Arrange
+        string expression = string.Join("+", Enumerable.Repeat("1", 501));
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: 10000));
+
+        // Act & Assert
+        Assert.Throws<DeclarativeActionException>(() => state.Evaluator.GetValue(ValueExpression.Expression(expression)));
+    }
+
+    [Fact]
+    public void ValueExpressionGetValueForExpressionAtMaximumDepthEvaluates()
+    {
+        // Arrange
+        string expression = string.Join("+", Enumerable.Repeat("1", 500));
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: 10000));
+
+        // Act
+        EvaluationResult<DataValue> result = state.Evaluator.GetValue(ValueExpression.Expression(expression));
+
+        // Assert
+        Assert.Equal(NumberDataValue.Create(500), result.Value);
+    }
+
+    [Fact]
+    public void ValidateForVariableReferenceOverMaximumLengthThrows()
+    {
+        // Arrange
+        ValueExpression expression = ValueExpression.Variable(PropertyPath.TopicVariable(Variables.StringValue));
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: Variables.StringValue.Length));
+
+        // Act & Assert
+        Assert.Throws<DeclarativeActionException>(() => state.Evaluator.Validate(expression));
+    }
+
+    [Fact]
+    public void ValueExpressionGetValueForNestedGroupsOverParserLimitThrows()
+    {
+        // Arrange
+        string expression = $"{new string('(', 60)}1{new string(')', 60)}";
+
+        // Act & Assert
+        Assert.Throws<InvalidOperationException>(() => this.State.Evaluator.GetValue(ValueExpression.Expression(expression)));
+    }
+
+    [Fact]
+    public void ValueExpressionGetValueForWideExpressionEvaluates()
+    {
+        // Arrange
+        string expression = $"Max({string.Join(",", Enumerable.Repeat("1", 1000))})";
+        WorkflowFormulaState state = new(RecalcEngineFactory.Create(maximumExpressionLength: 10000));
+
+        // Act
+        EvaluationResult<DataValue> result = state.Evaluator.GetValue(ValueExpression.Expression(expression));
+
+        // Assert
+        Assert.Equal(NumberDataValue.Create(1), result.Value);
+    }
+
+    #endregion
+
     #region BoolExpression Tests
 
     [Fact]
@@ -69,6 +279,113 @@ public class WorkflowExpressionEngineTests : RecalcEngineTest
         this.EvaluateExpression(
             BoolExpression.Variable(PropertyPath.TopicVariable(Variables.BlankValue)),
             expectedValue: false);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BoolExpressionGetValueForConditionalBlankPreservesSensitivity(bool value)
+    {
+        // Arrange
+        this.State.Set("Setting", FormulaValue.New(value), VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        this.State.Bind();
+
+        // Act & Assert
+        this.EvaluateExpression(
+            BoolExpression.Expression("If(Env.Setting, false)"),
+            expectedValue: false,
+            expectedSensitivity: SensitivityLevel.Sensitive);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ValueExpressionGetValueForConditionalErrorPreservesSensitivity(bool value)
+    {
+        // Arrange
+        this.State.Set("Setting", FormulaValue.New(value), VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        this.State.Bind();
+
+        // Act
+        EvaluationResult<DataValue> result =
+            this.State.Evaluator.GetValue(ValueExpression.Expression("If(Env.Setting, 1 / 0, 1)"));
+
+        // Assert
+        Assert.Equal(SensitivityLevel.Sensitive, result.Sensitivity);
+        Assert.Equal(value ? DataValue.Blank() : NumberDataValue.Create(1), result.Value);
+    }
+
+    [Theory]
+    [InlineData(VariableScopeNames.Environment, "Env")]
+    [InlineData(VariableScopeNames.Local, "Local")]
+    public void StringExpressionGetValueForConversionErrorPreservesSensitivity(string scope, string alias)
+    {
+        // Arrange
+        this.State.Set("Setting", FormulaValue.New("not-a-number"), scope, SensitivityLevel.Sensitive);
+        this.State.Bind();
+
+        // Act & Assert
+        this.EvaluateExpression(
+            StringExpression.Expression($"Text(Value({alias}.Setting))"),
+            expectedValue: string.Empty,
+            expectedSensitivity: SensitivityLevel.Sensitive);
+    }
+
+    [Fact]
+    public void ValueExpressionGetValueForNonSensitiveErrorStillThrows()
+    {
+        // Arrange
+        ValueExpression expression = ValueExpression.Expression("1 / 0");
+
+        // Act & Assert
+        Assert.Throws<DeclarativeActionException>(() => this.State.Evaluator.GetValue(expression));
+    }
+
+    [Theory]
+    [InlineData("{ Item: Value(Env.Setting) }")]
+    [InlineData("[Value(Env.Setting)]")]
+    [InlineData("Table({ Item: Value(Env.Setting) })")]
+    [InlineData("{ Nested: Table({ Item: Value(Env.Setting) }) }")]
+    public void ValueExpressionGetValueForNestedErrorPreservesSensitivity(string expression)
+    {
+        // Arrange
+        this.State.Set("Setting", FormulaValue.New("not-a-number"), VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        this.State.Bind();
+
+        // Act & Assert
+        this.EvaluateExpression(
+            ValueExpression.Expression(expression),
+            expectedValue: DataValue.Blank(),
+            expectedSensitivity: SensitivityLevel.Sensitive);
+    }
+
+    [Theory]
+    [InlineData("Value(Env.Setting)", VariableScopeNames.Environment)]
+    [InlineData("Error(Env.Setting)", VariableScopeNames.Environment)]
+    [InlineData("Error({Kind: ErrorKind.Custom, Message: Local.Setting})", VariableScopeNames.Local)]
+    public void ExpressionErrorDiagnosticUsesReferenceName(string expression, string scope)
+    {
+        // Arrange
+        this.State.Set("Setting", FormulaValue.New("not-a-number"), scope, SensitivityLevel.Sensitive);
+        this.State.Bind();
+        using StringWriter output = new();
+        using TextWriterTraceListener listener = new(output);
+        Trace.Listeners.Add(listener);
+
+        try
+        {
+            // Act
+            this.State.Evaluator.GetValue(ValueExpression.Expression(expression));
+            listener.Flush();
+
+            // Assert
+            Assert.Contains($"{scope}.Setting", output.ToString());
+            Assert.DoesNotContain("not-a-number", output.ToString());
+        }
+        finally
+        {
+            Trace.Listeners.Remove(listener);
+        }
+    }
 
     [Fact]
     public void BoolExpressionGetValueForVariable()
@@ -227,6 +544,36 @@ public class WorkflowExpressionEngineTests : RecalcEngineTest
 
     #region IntExpression Tests
 
+    [Theory]
+    [InlineData("9223372036854775808")]
+    [InlineData("-9223372036854775809")]
+    public void IntExpressionGetValueForOutOfRangePreservesSensitivity(string value)
+    {
+        // Arrange
+        this.State.Set("Setting", FormulaValue.New(decimal.Parse(value, CultureInfo.InvariantCulture)),
+            VariableScopeNames.Environment, SensitivityLevel.Sensitive);
+        this.State.Bind();
+
+        // Act
+        EvaluationResult<long> result = this.State.Evaluator.GetValue(IntExpression.Expression("Env.Setting"));
+
+        // Assert
+        Assert.Equal(0, result.Value);
+        Assert.Equal(SensitivityLevel.Sensitive, result.Sensitivity);
+    }
+
+    [Theory]
+    [InlineData("9223372036854775808")]
+    [InlineData("-9223372036854775809")]
+    public void IntExpressionGetValueForNonSensitiveOutOfRangeStillThrows(string value)
+    {
+        // Arrange
+        IntExpression expression = IntExpression.Expression(value);
+
+        // Act & Assert
+        Assert.Throws<OverflowException>(() => this.State.Evaluator.GetValue(expression));
+    }
+
     [Fact]
     public void IntExpressionGetValueForNull() =>
         // Arrange, Act & Assert
@@ -308,6 +655,28 @@ public class WorkflowExpressionEngineTests : RecalcEngineTest
         this.EvaluateExpression(
             NumberExpression.Expression("31.1 + 2.2"),
             expectedValue: 33.3);
+
+    [Theory]
+    [InlineData("de-DE")]
+    [InlineData("fr-FR")]
+    public void NumberExpressionGetValueFormulaUsesInvariantCulture(string cultureName)
+    {
+        CultureInfo originalCulture = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = new CultureInfo(cultureName);
+            this.EvaluateExpression(
+                NumberExpression.Expression("Max(1, 2)"),
+                expectedValue: 2);
+            this.EvaluateExpression(
+                NumberExpression.Expression("31.1 + 2.2"),
+                expectedValue: 33.3);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+        }
+    }
 
     #endregion
 
@@ -391,6 +760,22 @@ public class WorkflowExpressionEngineTests : RecalcEngineTest
         this.EvaluateExpression(
             EnumExpression<VariablesToClearWrapper>.Expression(@"""ConversationScoped"" & ""Variables"""),
             expectedValue: VariablesToClear.ConversationScopedVariables);
+
+    /// <summary>
+    /// Verifies that a numeric enum value supplied by workflow state resolves to the corresponding option.
+    /// </summary>
+    [Fact]
+    public void EnumExpressionGetValueForNumericVariable()
+    {
+        // Arrange
+        const VariablesToClear Expected = VariablesToClear.ConversationScopedVariables;
+        this.State.Set(Variables.EnumValue, FormulaValue.New((double)Expected));
+        this.State.Bind();
+        var expression = EnumExpression<VariablesToClearWrapper>.Variable(PropertyPath.TopicVariable(Variables.EnumValue));
+
+        // Act & Assert
+        this.EvaluateExpression(expression, VariablesToClearWrapper.Get(Expected));
+    }
 
     #endregion
 

@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 from collections.abc import AsyncIterable, Awaitable
-from typing import Any, Literal, overload
+from typing import Any, Literal, cast, overload
 
 import pytest
 
@@ -15,10 +15,13 @@ from agent_framework import (
     Content,
     Message,
     ResponseStream,
+    SupportsAgentRun,
+    UsageDetails,
     WorkflowBuilder,
     WorkflowEvent,
     WorkflowRunState,
 )
+from agent_framework._types import _get_operation_state, _set_operation_state
 from agent_framework._workflows._agent_executor import AgentExecutorResponse
 from agent_framework._workflows._agent_utils import prepare_executor_run_kwargs
 from agent_framework._workflows._checkpoint import InMemoryCheckpointStorage
@@ -150,6 +153,193 @@ async def test_agent_executor_streaming_finalizes_stream_and_runs_result_hooks()
 
     assert output_events
     assert agent.result_hook_called
+
+
+async def test_agent_executor_preserves_terminal_state_for_deferred_computer_request() -> None:
+    class PausedComputerAgent(BaseAgent):
+        def run(  # type: ignore[override]
+            self,
+            messages: AgentRunInputs | None = None,
+            *,
+            stream: bool = False,
+            session: AgentSession | None = None,
+            **kwargs: Any,
+        ) -> ResponseStream[AgentResponseUpdate, AgentResponse[Any]]:
+            request = Content.from_computer_tool_call(
+                id="computer-item",
+                call_id="computer-call",
+                actions=[{"type": "click", "x": 1, "y": 2}],
+                pending_safety_checks=[{"id": "safety-check", "message": "Review before clicking."}],
+            )
+
+            async def updates() -> AsyncIterable[AgentResponseUpdate]:
+                completed_round = AgentResponseUpdate(
+                    contents=[Content.from_text("Tool round completed.")],
+                    role="assistant",
+                    response_id="tool-response",
+                )
+                _set_operation_state(completed_round, "terminal")
+                yield completed_round
+                progress = AgentResponseUpdate(
+                    contents=[request],
+                    role="assistant",
+                    response_id="computer-response",
+                    continuation_token=cast(Any, {"resume": "token"}),
+                )
+                _set_operation_state(progress, "in_progress")
+                yield progress
+                terminal = AgentResponseUpdate(response_id="computer-response")
+                _set_operation_state(terminal, "terminal")
+                yield terminal
+
+            return ResponseStream(updates(), finalizer=AgentResponse.from_updates)
+
+    workflow = WorkflowBuilder(start_executor=AgentExecutor(PausedComputerAgent(), id="computer")).build()
+    events = [event async for event in workflow.run("Use the computer", stream=True)]
+
+    terminal_markers = [
+        event.data
+        for event in events
+        if event.type == "intermediate"
+        and isinstance(event.data, AgentResponseUpdate)
+        and _get_operation_state(event.data) == "terminal"
+    ]
+    assert len(terminal_markers) == 1
+    assert terminal_markers[0].response_id == "computer-response"
+    assert not terminal_markers[0].contents
+    assert any(event.type == "request_info" for event in events)
+    assert not any(
+        event.type == "output" and isinstance(event.data, AgentResponseUpdate) and not event.data.contents
+        for event in events
+    )
+
+
+async def test_agent_executor_preserves_terminal_state_after_computer_call_completes() -> None:
+    class CompletedComputerAgent(BaseAgent):
+        def run(  # type: ignore[override]
+            self,
+            messages: AgentRunInputs | None = None,
+            *,
+            stream: bool = False,
+            session: AgentSession | None = None,
+            **kwargs: Any,
+        ) -> ResponseStream[AgentResponseUpdate, AgentResponse[Any]]:
+            request = Content.from_computer_tool_call(
+                id="computer-item",
+                call_id="computer-call",
+                actions=[{"type": "click", "x": 1, "y": 2}],
+            )
+            completed_call = Content.from_computer_tool_call(
+                id="computer-item",
+                call_id="computer-call",
+                actions=[{"type": "click", "x": 1, "y": 2}],
+            )
+            completed_call.user_input_request = False
+
+            async def updates() -> AsyncIterable[AgentResponseUpdate]:
+                progress = AgentResponseUpdate(
+                    contents=[request],
+                    role="assistant",
+                    response_id="computer-response",
+                    continuation_token=cast(Any, {"resume": "token"}),
+                )
+                _set_operation_state(progress, "in_progress")
+                yield progress
+                terminal = AgentResponseUpdate(response_id=None)
+                _set_operation_state(terminal, "terminal")
+                yield terminal
+
+            def finalize(_updates: Any) -> AgentResponse[Any]:
+                response = AgentResponse(messages=[Message("assistant", [completed_call])])
+                _set_operation_state(response, "terminal")
+                return response
+
+            return ResponseStream(updates(), finalizer=finalize)
+
+    workflow = WorkflowBuilder(start_executor=AgentExecutor(CompletedComputerAgent(), id="computer")).build()
+    events = [event async for event in workflow.run("Use the computer", stream=True)]
+
+    terminal_markers = [
+        event.data
+        for event in events
+        if event.type == "intermediate"
+        and isinstance(event.data, AgentResponseUpdate)
+        and _get_operation_state(event.data) == "terminal"
+    ]
+    assert len(terminal_markers) == 1
+    assert terminal_markers[0].response_id == "computer-response"
+    assert not any(event.type == "request_info" for event in events)
+    assert not any(
+        event.type == "output" and isinstance(event.data, AgentResponseUpdate) and not event.data.contents
+        for event in events
+    )
+
+
+class _ReplaceUsageAgent(BaseAgent):
+    """Agent that streams each run's usage as one ``replace`` snapshot, which restarts per run."""
+
+    def __init__(self, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.call_count = 0
+
+    def run(  # type: ignore[override]
+        self,
+        messages: AgentRunInputs | None = None,
+        *,
+        stream: bool = False,
+        session: AgentSession | None = None,
+        **kwargs: Any,
+    ) -> ResponseStream[AgentResponseUpdate, AgentResponse[Any]]:
+        self.call_count += 1
+        usage: UsageDetails = {"input_token_count": 10 * self.call_count, "output_token_count": self.call_count}
+
+        async def _stream() -> AsyncIterable[AgentResponseUpdate]:
+            yield AgentResponseUpdate(contents=[Content.from_text(text=f"run {self.call_count}")], role="assistant")
+            yield AgentResponseUpdate(contents=[Content.from_usage(usage, merge_mode="replace")])
+
+        return ResponseStream(_stream(), finalizer=AgentResponse.from_updates)
+
+
+class _RunsAgentTwiceExecutor(AgentExecutor):
+    """Runs its agent twice per invocation, like handoff autonomous mode."""
+
+    def __init__(self, agent: SupportsAgentRun, **kwargs: Any) -> None:
+        super().__init__(agent, **kwargs)
+        self.response_usage: list[Any] = []
+
+    async def _run_agent_streaming(self, ctx: Any, *, messages: list[Message] | None = None) -> AgentResponse | None:
+        responses: list[AgentResponse | None] = []
+        for _ in range(2):
+            responses.append(await super()._run_agent_streaming(ctx, messages=messages))
+        self.response_usage.extend(response.usage_details for response in responses if response is not None)
+        return responses[-1]
+
+
+async def test_agent_executor_streaming_keeps_earlier_run_usage_within_one_invocation() -> None:
+    executor = _RunsAgentTwiceExecutor(_ReplaceUsageAgent(id="usage_agent", name="UsageAgent"), id="usage_exec")
+    workflow = WorkflowBuilder(start_executor=executor).build()
+
+    usage: list[Any] = []
+    for _ in range(2):
+        async for event in workflow.run("go", stream=True):
+            if event.type == "output" and isinstance(event.data, AgentResponseUpdate):
+                usage.extend(c.usage_details for c in event.data.contents if c.type == "usage")
+
+    assert usage == [
+        {"input_token_count": 10, "output_token_count": 1},
+        # The second run's snapshot includes the first run of the same invocation.
+        {"input_token_count": 30, "output_token_count": 3},
+        # A new invocation starts again from its own first run.
+        {"input_token_count": 30, "output_token_count": 3},
+        {"input_token_count": 70, "output_token_count": 7},
+    ]
+    # Responses sent downstream keep each run's own usage.
+    assert executor.response_usage == [
+        {"input_token_count": 10, "output_token_count": 1},
+        {"input_token_count": 20, "output_token_count": 2},
+        {"input_token_count": 30, "output_token_count": 3},
+        {"input_token_count": 40, "output_token_count": 4},
+    ]
 
 
 async def test_agent_executor_checkpoint_stores_and_restores_state() -> None:
@@ -574,6 +764,130 @@ async def test_from_response_context_mode_custom_uses_filter() -> None:
     seen = second.last_messages
     assert len(seen) == 1
     assert seen[0].role == "user" and "hello" in (seen[0].text or "")
+
+
+def test_ensure_trailing_user_turn_defaults_to_false() -> None:
+    """ensure_trailing_user_turn should default to False, preserving existing behavior."""
+    agent = _CountingAgent(id="a", name="A")
+    executor = AgentExecutor(agent)
+    assert executor._ensure_trailing_user_turn is False  # pyright: ignore[reportPrivateUsage]
+
+
+def test_build_invocation_messages_noop_when_flag_disabled() -> None:
+    """When the flag is off, the returned messages match the cache without modification."""
+    agent = _CountingAgent(id="a", name="A")
+    executor = AgentExecutor(agent, ensure_trailing_user_turn=False)
+    executor._cache = [
+        Message(role="user", contents=["go"]),
+        Message(role="assistant", contents=["W-OK"]),
+    ]
+    messages = executor._build_invocation_messages()
+    assert len(messages) == 2
+    assert messages[-1].role == "assistant"
+    assert len(executor._cache) == 2
+
+
+def test_build_invocation_messages_noop_when_cache_not_assistant_ending() -> None:
+    """When the flag is on but the cache already ends on user/tool, nothing is appended."""
+    agent = _CountingAgent(id="a", name="A")
+    executor = AgentExecutor(agent, ensure_trailing_user_turn=True)
+    executor._cache = [
+        Message(role="user", contents=["go"]),
+        Message(role="assistant", contents=["W-OK"]),
+        Message(role="user", contents=["continue"]),
+    ]
+    messages = executor._build_invocation_messages()
+    assert len(messages) == 3
+    assert messages[-1].role == "user"
+    assert len(executor._cache) == 3
+
+
+def test_build_invocation_messages_appends_synthetic_user_turn_when_enabled() -> None:
+    """When the flag is on and cache ends on assistant, a synthetic user turn is
+    appended to the returned copy — but the original cache is not mutated."""
+    agent = _CountingAgent(id="a", name="A")
+    executor = AgentExecutor(agent, ensure_trailing_user_turn=True)
+    executor._cache = [
+        Message(role="user", contents=["go"]),
+        Message(role="assistant", contents=["W-OK"]),
+    ]
+    messages = executor._build_invocation_messages()
+    assert len(messages) == 3
+    assert messages[-1].role == "user"
+    assert "please continue" in (messages[-1].text or "")
+    assert len(executor._cache) == 2
+    assert executor._cache[-1].role == "assistant"
+
+
+def test_build_invocation_messages_noop_when_cache_empty() -> None:
+    """An empty cache must not raise or append anything, even with the flag enabled."""
+    agent = _CountingAgent(id="a", name="A")
+    executor = AgentExecutor(agent, ensure_trailing_user_turn=True)
+    assert executor._cache == []
+    messages = executor._build_invocation_messages()
+    assert messages == []
+    assert executor._cache == []
+
+
+async def test_synthetic_turn_does_not_leak_to_third_agent() -> None:
+    """The synthetic 'please continue.' must not appear in the third agent's
+    context — it is invocation-only and must not persist in full_conversation."""
+    a1 = _MessageCapturingAgent(id="first", name="First", reply_text="first reply")
+    a2 = _MessageCapturingAgent(id="second", name="Second", reply_text="second reply")
+    a3 = _MessageCapturingAgent(id="third", name="Third", reply_text="third reply")
+    exec_a = AgentExecutor(a1, id="exec_a")
+    exec_b = AgentExecutor(a2, id="exec_b", context_mode="full", ensure_trailing_user_turn=True)
+    exec_c = AgentExecutor(a3, id="exec_c", context_mode="full")
+    wf = WorkflowBuilder(start_executor=exec_a).add_edge(exec_a, exec_b).add_edge(exec_b, exec_c).build()
+    async for ev in wf.run("hello", stream=True):
+        if ev.type == "status" and ev.state == WorkflowRunState.IDLE:
+            break
+    seen = a3.last_messages
+    assert len(seen) == 3
+    for msg in seen:
+        assert "please continue" not in (msg.text or "")
+
+
+async def test_from_response_ensure_trailing_user_turn_end_to_end_full_mode() -> None:
+    """chained full mode context should get a synthetic  trailing user turn before the second agent runs,
+    when the flag is enabled."""
+
+    first = _MessageCapturingAgent(id="first", name="First", reply_text="first reply")
+    second = _MessageCapturingAgent(id="second", name="Second", reply_text="second reply")
+
+    exec_a = AgentExecutor(first, id="exec_a")
+    exec_b = AgentExecutor(second, id="exec_b", context_mode="full", ensure_trailing_user_turn=True)
+
+    wf = WorkflowBuilder(start_executor=exec_a).add_edge(exec_a, exec_b).build()
+
+    async for ev in wf.run("hello", stream=True):
+        if ev.type == "status" and ev.state == WorkflowRunState.IDLE:
+            break
+
+    seen = second.last_messages
+    assert len(seen) == 3
+    assert seen[0].role == "user" and "hello" in (seen[0].text or "")
+    assert seen[1].role == "assistant" and "first reply" in (seen[1].text or "")
+    assert seen[2].role == "user"
+
+
+async def test_from_response_without_ensure_trailing_user_turn_still_ends_on_assistant() -> None:
+    """Default (flag off) behavior is unchanged: chained context still ends on assistant."""
+    first = _MessageCapturingAgent(id="first", name="First", reply_text="first reply")
+    second = _MessageCapturingAgent(id="second", name="Second", reply_text="second reply")
+
+    exec_a = AgentExecutor(first, id="exec_a")
+    exec_b = AgentExecutor(second, id="exec_b", context_mode="full")
+
+    wf = WorkflowBuilder(start_executor=exec_a).add_edge(exec_a, exec_b).build()
+
+    async for ev in wf.run("hello", stream=True):
+        if ev.type == "status" and ev.state == WorkflowRunState.IDLE:
+            break
+
+    seen = second.last_messages
+    assert len(seen) == 2
+    assert seen[-1].role == "assistant"
 
 
 async def test_checkpoint_save_does_not_include_context_mode() -> None:

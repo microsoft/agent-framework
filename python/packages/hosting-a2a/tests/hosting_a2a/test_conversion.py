@@ -70,7 +70,10 @@ def test_a2a_to_run_converts_supported_parts() -> None:
     assert run["stream"] is True
     assert run["options"] == {}
     assert converted.message_id == "message-1"
-    assert converted.additional_properties == {"a2a_metadata": {"tenant_value": "kept"}}
+    assert converted.additional_properties == {
+        "a2a": {"tenant_value": "kept"},
+        "a2a_metadata": {"tenant_value": "kept"},
+    }
     assert [content.type for content in converted.contents] == ["text", "uri", "data", "text"]
     assert converted.contents[0].additional_properties == {"source": "text"}
     assert converted.contents[1].uri == "https://example.com/image.png"
@@ -143,6 +146,30 @@ def test_a2a_to_run_validates_advertised_input_modes() -> None:
         a2a_to_run(message, input_modes=["text"])
 
     assert a2a_to_run(message, input_modes=[" audio/* "])["messages"]
+
+
+def test_a2a_to_run_validates_url_part_input_modes() -> None:
+    def url_message(url: str, media_type: str = "") -> A2AMessage:
+        return A2AMessage(
+            message_id="message-1",
+            role=Role.ROLE_USER,
+            parts=[Part(url=url, media_type=media_type)],
+        )
+
+    untyped = url_message("https://example.com/file")
+    with raises(ValueError, match="application/octet-stream"):
+        a2a_to_run(untyped, input_modes=["text"])
+    assert a2a_to_run(untyped)["messages"]
+
+    assert a2a_to_run(url_message("https://example.com/a.png", "image/png"), input_modes=["image/*"])["messages"]
+
+    data_uri = url_message("data:image/png;base64,iVBORw0KGgo=")
+    assert a2a_to_run(data_uri, input_modes=["image/*"])["messages"]
+    with raises(ValueError, match="image/png"):
+        a2a_to_run(data_uri, input_modes=["text"])
+
+    with raises(ValueError, match="application/octet-stream"):
+        a2a_to_run(url_message("data:not-a-media-type"), input_modes=["image/*"])
 
 
 def test_a2a_from_run_converts_final_response() -> None:
