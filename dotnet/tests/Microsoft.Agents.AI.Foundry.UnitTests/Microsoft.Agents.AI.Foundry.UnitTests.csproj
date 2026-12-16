@@ -1,8 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
-    <NoWarn>$(NoWarn);AAIP001;AAIP002;NU1605;NU1903</NoWarn>
+    <NoWarn>$(NoWarn);AAIP001;AAIP002</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
