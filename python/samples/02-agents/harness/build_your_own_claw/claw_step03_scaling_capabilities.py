@@ -26,9 +26,9 @@ It builds on Post 2's personal finance assistant and makes it *more capable* in 
                    files the agent loads on demand. Optionally fold in centrally-managed Foundry
                    skills served from a Foundry Toolbox MCP endpoint (opt-in via
                    FOUNDRY_TOOLBOX_MCP_SERVER_URL).
-2. Shell         — a sandboxed shell, confined to the trade-confirmation vault, that the agent uses
-                   to reorganize the accumulated confirmation files (year/month, rename, archive).
-                   Guarded by an allow/deny-list policy and a confined working directory.
+2. Shell         — a local shell that starts each command in the trade-confirmation vault, which the
+                   agent uses to reorganize the accumulated confirmation files (year/month, rename,
+                   archive). Every command needs approval; the shell is not sandboxed.
 3. CodeAct       — the agent writes and runs Python to crunch portfolio numbers, using the
                    cross-platform Monty interpreter.
 4. Background agents — fan out a per-ticker research sub-agent so several tickers are researched
@@ -258,17 +258,17 @@ def _build_research_agent(client: FoundryChatClient) -> Any:
 
 # <shell>
 def _build_shell() -> LocalShellTool:
-    """A sandboxed shell, confined to the trade-confirmation vault.
+    """A local shell that starts each command in the trade-confirmation vault.
 
-    ``confine_workdir`` re-anchors every command to the vault, and the deny-list pre-filters
-    obviously destructive command shapes. (Patterns are a UX guardrail, not a security boundary —
-    for hard isolation use DockerShellTool.) Left at the default ``approval_mode="always_require"``
-    so each command is surfaced for approval.
+    By default the tool moves every command back to the vault before it runs, and the
+    deny-list pre-filters obviously destructive command shapes. Neither is a security boundary:
+    a command can still reach files outside the vault (for example with ``cd ..`` or an absolute
+    path). Left at the default ``approval_mode="always_require"`` so each command is surfaced for
+    approval, which is the actual check. For hard isolation use DockerShellTool.
     """
     return LocalShellTool(
         mode="persistent",
         workdir=str(_VAULT_DIR),
-        confine_workdir=True,
         policy=ShellPolicy(
             denylist=[
                 r"\brm\s+-rf\b",
@@ -310,7 +310,7 @@ async def main() -> None:
         # <create_agent>
         # Turn the chat client into a harness agent. On top of Post 2's file access and approvals we
         # add the four "scaling" capabilities: skills (our own provider), background agents, a
-        # confined shell, and optional CodeAct. Read-only file tools are auto-approved so reading the
+        # an approval-gated shell, and optional CodeAct. Read-only file tools are auto-approved so reading the
         # portfolio is frictionless while writes, trades, and shell commands still prompt.
         agent = create_harness_agent(
             client=client,

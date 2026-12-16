@@ -45,6 +45,7 @@ internal static class WorkflowDiagnostics
         bool allowProcessEnvironmentVariableFallback) where TElement : BotElement, IDialogBase
     {
         scopes.InitializeSystem();
+        scopes.Evaluator.Validate(workflowElement);
 
         SemanticModel semanticModel = workflowElement.GetSemanticModel(new PowerFxExpressionChecker(s_semanticFeatureConfig), s_semanticFeatureConfig);
         scopes.InitializeEnvironment(semanticModel, configuration, allowedEnvironmentVariables, allowProcessEnvironmentVariableFallback);
