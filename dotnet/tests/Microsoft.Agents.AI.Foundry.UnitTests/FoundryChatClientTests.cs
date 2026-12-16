@@ -6,11 +6,13 @@ using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Azure.AI.Extensions.OpenAI;
 using Azure.AI.Projects;
 using Azure.AI.Projects.Agents;
 using Microsoft.Extensions.AI;
+using OpenAI.Responses;
 using AgentReference = Azure.AI.Extensions.OpenAI.AgentReference;
 
 #pragma warning disable OPENAI001, CS0618
@@ -219,6 +221,57 @@ public sealed class FoundryChatClientTests
         Assert.Equal(2, responsesRequestCount);
         var chatClientSession = Assert.IsType<ChatClientAgentSession>(session);
         Assert.Equal("resp_0888a46cbf2b1ff3006914596e05d08195a77c3f5187b769a7", chatClientSession.ConversationId);
+    }
+
+    /// <summary>
+    /// Request-specific wire options survive while the client supplies the configured agent reference.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EndToEnd_AgentReference_PreservesCompatibleRawOptionsAsync(bool compatible)
+    {
+        // Arrange
+        string? payload = null;
+        using var handler = new HttpHandlerAssert(async request =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.NotNull(request.Content);
+            payload = await request.Content.ReadAsStringAsync();
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(TestDataUtil.GetOpenAIDefaultResponseJson(), Encoding.UTF8, "application/json")
+            };
+        });
+#pragma warning disable CA5399
+        using var httpClient = new HttpClient(handler);
+#pragma warning restore CA5399
+        AIProjectClient project = new(
+            new Uri("https://test.openai.azure.com/"),
+            new FakeAuthenticationTokenProvider(),
+            new AIProjectClientOptions { Transport = new HttpClientPipelineTransport(httpClient) });
+        var client = new FoundryChatClient(project, new AgentReference("inventory-agent"), defaultModelId: null, baseChatOptions: null);
+        var rawOptions = new CreateResponseOptions { IncludedProperties = { IncludedResponseProperty.WebSearchCallActionSources } };
+        ChatOptions options = new() { RawRepresentationFactory = _ => compatible ? rawOptions : new object() };
+
+        // Act
+        await client.GetResponseAsync([new ChatMessage(ChatRole.User, "Check availability")], options);
+
+        // Assert
+        Assert.NotNull(payload);
+        using var document = JsonDocument.Parse(payload);
+        var body = document.RootElement;
+        Assert.True(body.TryGetProperty("agent_reference", out var agent), $"No agent reference in {body}");
+        Assert.Equal("inventory-agent", agent.GetProperty("name").GetString());
+        Assert.False(body.TryGetProperty("model", out _));
+        if (compatible)
+        {
+            Assert.Equal("web_search_call.action.sources", Assert.Single(body.GetProperty("include").EnumerateArray()).GetString());
+        }
+        else
+        {
+            Assert.False(body.TryGetProperty("include", out _));
+        }
     }
 
     /// <summary>

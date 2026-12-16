@@ -5,10 +5,9 @@
     <TargetFrameworks>net10.0</TargetFrameworks>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <CentralPackageTransitivePinningEnabled>false</CentralPackageTransitivePinningEnabled>
     <RootNamespace>SimpleAgentClient</RootNamespace>
     <AssemblyName>simple-agent-client</AssemblyName>
-    <NoWarn>$(NoWarn);NU1605;OPENAI001</NoWarn>
+    <NoWarn>$(NoWarn);OPENAI001</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>

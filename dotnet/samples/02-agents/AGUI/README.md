@@ -235,11 +235,11 @@ The AG-UI `threadId` identifies a conversation to resume; it does not prove that
 Multi-user hosts need both controls:
 
 - **Authentication and authorization:** Validate the caller's credentials and require authorization on the AG-UI endpoint. `AddAGUIServer()` and `MapAGUIServer()` do not configure these controls. Protect endpoints even without session persistence, because callers can consume model resources and invoke the agent's exposed tools.
-- **Session isolation:** Register an `AgentIsolationKeyProvider` so persisted sessions are partitioned by a trusted caller identity. Authentication alone does not prevent one authenticated caller from supplying another caller's `threadId`.
+- **Session isolation:** Register an `IsolationKeyProvider` so persisted sessions are partitioned by a trusted caller identity. Authentication alone does not prevent one authenticated caller from supplying another caller's `threadId`.
 
-`MapAGUIServer` automatically wraps a keyed `AgentSessionStore` in `IsolationKeyScopedAgentSessionStore` unless the decorator is already present. Both session lookups and saves use the isolation partition. Two users presenting the same `threadId` therefore access different sessions when their isolation keys differ. This applies to directly registered stores, including the Step04 sample; using `WithSessionStore(...)` or `WithInMemorySessionStore(...)` is not required for the endpoint to add the wrapper.
+`MapAGUIServer` adds the caller's isolation partition to the key of every session lookup and save. Two users presenting the same `threadId` therefore access different sessions when their isolation keys differ. This applies to directly registered stores too, including the Step04 sample; using `WithSessionStore(...)` or `WithInMemorySessionStore(...)` is not required.
 
-Without a provider, the endpoint-added wrapper leaves storage keys unchanged. Any caller who knows a persisted thread's ID can then resume that session. With a provider, that wrapper rejects missing or blank isolation keys instead of falling back to shared storage. A preconfigured isolation decorator retains its own options; the `WithSessionStore(...)` and `WithInMemorySessionStore(...)` helpers use strict isolation by default, requiring a key even if no provider was registered.
+Without a provider, storage keys carry no isolation partition. Any caller who knows a persisted thread's ID can then resume that session. With a provider, missing or blank isolation keys are rejected instead of falling back to shared storage. The `WithSessionStore(...)` and `WithInMemorySessionStore(...)` helpers require an isolation key by default, even if no provider was registered. `configureIsolation: o => o.DisableIsolationKeyProvider = true` turns caller isolation off for that agent, and `o => o.AllowMissingIsolationKey = true` allows requests without a key.
 
 If no session store is registered, sessions are not persisted across requests. Step04 explicitly enables persistence because approval continuations require server-recorded state. Approval matching does not replace caller isolation or endpoint authorization.
 
@@ -275,7 +275,7 @@ Use the sample's actual route and agent variable (`baseAgent` in Step04), or app
 builder.Services.UseClaimsBasedAgentIsolation(new() { ClaimType = "sub" });
 ```
 
-Use this instead of the default registration, not in addition to it. A subject or object ID may only be unique within one issuer or tenant. Hosts accepting multiple issuers or tenants may need a custom `AgentIsolationKeyProvider` that combines validated issuer/tenant and subject values. Do not use display names, client-submitted user IDs, or `threadId` as caller identity. A tenant-only key intentionally shares sessions within that tenant; use a per-user key when users within a tenant must be isolated.
+Use this instead of the default registration, not in addition to it. A subject or object ID may only be unique within one issuer or tenant. Hosts accepting multiple issuers or tenants may need a custom `IsolationKeyProvider` that combines validated issuer/tenant and subject values. Do not use display names, client-submitted user IDs, or `threadId` as caller identity. A tenant-only key intentionally shares sessions within that tenant; use a per-user key when users within a tenant must be isolated.
 
 ### Authenticate every client request
 
