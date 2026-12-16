@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from datetime import date
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -30,6 +31,7 @@ from agent_framework import (
     SelectiveToolCallCompactionStrategy,
     SlidingWindowStrategy,
     SummarizationStrategy,
+    SupportsChatGetResponse,
     TokenBudgetComposedStrategy,
     ToolResultCompactionStrategy,
     TruncationStrategy,
@@ -4466,9 +4468,11 @@ async def test_compaction_provider_before_run_isolates_multi_source_summary() ->
             Message(role="assistant", contents=["recent answer"]),
         ],
     )
-    provider = CompactionProvider(
-        before_strategy=SummarizationStrategy(client=_FakeSummarizer(), target_count=2, threshold=0)
+    summarizer = Mock(spec=SupportsChatGetResponse)
+    summarizer.get_response = AsyncMock(
+        return_value=ChatResponse(messages=[Message(role="assistant", contents=["summarized context"])])
     )
+    provider = CompactionProvider(before_strategy=SummarizationStrategy(client=summarizer, target_count=2, threshold=0))
 
     await provider.before_run(agent=None, session=None, context=ctx, state={})
 
