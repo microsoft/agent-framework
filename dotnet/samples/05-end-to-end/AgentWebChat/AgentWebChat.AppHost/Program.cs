@@ -8,12 +8,12 @@ var azOpenAiResource = builder.AddParameterFromConfiguration("AzureOpenAIName", 
 var azOpenAiResourceGroup = builder.AddParameterFromConfiguration("AzureOpenAIResourceGroup", "AzureOpenAI:ResourceGroup");
 var chatModel = builder.AddAIModel("chat-model").AsAzureOpenAI("gpt-5.4-mini", o => o.AsExisting(azOpenAiResource, azOpenAiResourceGroup));
 
-var agentHost = builder.AddProject<Projects.AgentWebChat_AgentHost>("agenthost")
+var agentHost = builder.AddDotnetProject("agenthost", "../AgentWebChat.AgentHost/AgentWebChat.AgentHost.csproj")
     .WithHttpEndpoint(name: "devui")
     .WithUrlForEndpoint("devui", (url) => new() { Url = "/devui", DisplayText = "Dev UI" })
     .WithReference(chatModel);
 
-builder.AddProject<Projects.AgentWebChat_Web>("webfrontend")
+builder.AddDotnetProject("webfrontend", "../AgentWebChat.Web/AgentWebChat.Web.csproj")
     .WithExternalHttpEndpoints()
     .WithReference(agentHost)
     .WaitFor(agentHost);

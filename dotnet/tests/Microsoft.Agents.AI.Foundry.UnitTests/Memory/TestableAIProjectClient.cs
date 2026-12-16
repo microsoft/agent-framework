@@ -2,6 +2,7 @@
 
 using System;
 using System.ClientModel.Primitives;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -98,6 +99,7 @@ internal sealed class MockHttpMessageHandler : HttpMessageHandler
     public string? LastRequestBody { get; private set; }
     public HttpMethod? LastRequestMethod { get; private set; }
     public Action<CancellationToken>? OnSend { get; set; }
+    public Queue<string> UpdateResultResponses { get; } = new();
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
@@ -135,6 +137,13 @@ internal sealed class MockHttpMessageHandler : HttpMessageHandler
         if (path.EndsWith("/memory_stores", StringComparison.Ordinal) && request.Method == HttpMethod.Post)
         {
             return CreateResponse(this._createStoreStatusCode, """{"name":"test-store","status":"active"}""");
+        }
+
+        if (path.Contains("/memory_stores/") && path.Contains("/updates/") && request.Method == HttpMethod.Get)
+        {
+            return this.UpdateResultResponses.Count > 0
+                ? CreateResponse(HttpStatusCode.OK, this.UpdateResultResponses.Dequeue())
+                : CreateResponse(HttpStatusCode.NotFound, "{}");
         }
 
         if (path.Contains("/memory_stores/") && request.Method == HttpMethod.Get)

@@ -24,6 +24,11 @@ contract. Define it once and use the same value in both the native tool schema
 and `mcp_to_run(...)`:
 
 ```python
+from jsonschema import validate
+from mcp.types import Tool
+
+from agent_framework_hosting_mcp import mcp_to_run
+
 agent_input_argument = "task"
 chat_option_arguments = {
     "reasoning_effort": {
@@ -34,7 +39,7 @@ chat_option_arguments = {
 
 tool = Tool(
     name="run_agent",
-    inputSchema={
+    input_schema={
         "type": "object",
         "properties": {
             agent_input_argument: {"type": "string"},
@@ -43,6 +48,7 @@ tool = Tool(
         "required": [agent_input_argument],
     },
 )
+validate(instance=arguments, schema=tool.input_schema)
 run = mcp_to_run(
     arguments,
     argument_name=agent_input_argument,
@@ -52,13 +58,19 @@ run = mcp_to_run(
 
 Only names listed in `chat_option_arguments` are copied to `run["options"]`;
 other MCP arguments remain available in the message's raw representation but
-are not forwarded to the model client. The native MCP schema remains
-responsible for validating exposed option types and ranges.
+are not forwarded to the model client. Applications using the conversion
+helper directly must validate arguments against their tool schema before
+conversion. Declaring a schema does not enforce it in the low-level MCP server.
 
 For an agent exposed as one MCP tool, use the adapter so the schema and
 conversion cannot drift:
 
 ```python
+from mcp import types
+from mcp.server import Server, ServerRequestContext
+
+from agent_framework_hosting_mcp import AgentMCPTool
+
 agent_tool = AgentMCPTool(
     agent,
     name="run_agent",
@@ -72,19 +84,58 @@ agent_tool = AgentMCPTool(
     },
 )
 
-@server.list_tools()
-async def list_tools():
+
+async def list_tools(
+    _ctx: ServerRequestContext[dict[str, object]],
+    _params: types.PaginatedRequestParams | None,
+) -> types.ListToolsResult:
     return await agent_tool.list_tools()
 
-@server.call_tool()
-async def call_tool(name, arguments):
-    return await agent_tool.call_tool(name, arguments)
+
+async def call_tool(
+    _ctx: ServerRequestContext[dict[str, object]],
+    params: types.CallToolRequestParams,
+) -> types.CallToolResult:
+    return await agent_tool.call_tool(params.name, params.arguments)
+
+
+server = Server("agent-server", on_list_tools=list_tools, on_call_tool=call_tool)
 ```
 
 `AgentMCPTool` uses the agent's name and description unless overridden.
 `parameters` adds app-owned JSON Schema properties that remain available in the
 raw MCP arguments. `chat_option_parameters` adds properties and explicitly
 copies their values into Agent Framework chat options.
+
+`call_tool(...)` validates the complete generated input schema, including
+nested constraints, before conversion, agent execution, or session-store
+access. Invalid arguments raise `MCPError` with `INVALID_PARAMS`. The error
+names the failing JSON path and schema keyword, not the submitted value. Valid
+exposed chat options still override the agent's defaults. The adapter's
+`mcp_to_run(...)` method remains a conversion helper, not a schema validator.
+
+If the agent output contains content marked as requiring user input,
+`mcp_from_run(...)` raises `ValueError`, and `AgentMCPTool.call_tool(...)`
+returns an error result (`is_error=True`) instead of a successful MCP result.
+This includes function approvals,
+caller-executed function calls, and consent requests, even when the output also
+contains text. Applications own the continuation contract and protocol error
+translation. Conversion expects current-run output, not replayed conversation
+history. With a configured session parameter, the adapter stores the updated
+session before conversion fails; the error does not roll back the run or any
+side effects that preceded the input request.
+
+Treat `parameters` and `chat_option_parameters` as trusted application
+configuration, not client-supplied schemas. Validation runs synchronously on
+the server event loop and has no execution timeout. JSON Schema `pattern` and
+`patternProperties` use Python's backtracking regular-expression engine.
+Unsafe configured patterns can let caller-controlled values or property names
+stall unrelated requests. Choose and test patterns with predictable matching
+time for untrusted inputs; request-size limits alone do not make a
+backtracking pattern safe. Applications requiring a hard validation deadline
+must use an execution boundary that can be terminated, such as a separate
+process. An asyncio timeout or worker thread cannot interrupt a running
+standard-library regex match.
 
 For a workflow exposed as one MCP tool, use `WorkflowMCPTool`:
 
@@ -103,10 +154,25 @@ validates MCP arguments against that derived type before calling
 
 Workflow instances preserve execution state, so applications that need
 independent calls should supply a `WorkflowState` factory with
-`cache_target=False`, as above. Checkpoint restoration, human-in-the-loop
+`cache_target=False`, as above. See
+[When caching a workflow is safe](../hosting/README.md#when-caching-a-workflow-is-safe).
+`AgentMCPTool` does not accept `workflow.as_agent()` targets; use
+`WorkflowMCPTool` for workflows. Checkpoint restoration, human-in-the-loop
 responses, and continuation identifiers remain application-owned contracts.
-If a workflow requests external input, the adapter raises instead of returning
-an empty successful tool result.
+If a workflow requests external input, `call_tool(...)` returns an error result
+(`is_error=True`) instead of an empty successful tool result.
+
+When target resolution (for example a state factory), input conversion, the
+session store, or the agent or workflow run fails, `call_tool(...)` returns a
+`CallToolResult` with `is_error=True` and the text `Error executing tool <name>`.
+This matches the high-level `MCPServer`. The exception text can contain provider
+error bodies, endpoints, deployment names, or file paths, so the adapter does
+not send it to the client. It logs the failure on the `agent_framework.hosting.mcp`
+logger: the error type always, and the exception with its traceback only when
+sensitive-data logging is enabled. An `MCPError` raised by the run still
+propagates, so your app can send a specific protocol error. To handle raw
+exceptions yourself, call `mcp_to_run(...)`, run the target, and call
+`mcp_from_run(...)` in your own handler.
 
 Pass an existing `AgentState` plus `session_id_parameter` to persist an
 `AgentSession`:
@@ -125,6 +191,21 @@ The application must authenticate or authorize that session identifier and
 serialize concurrent calls for the same session. The adapter only performs the
 `AgentState` session-store get/run/set sequence. A configured session parameter
 is always marked required in the generated MCP schema.
+
+The session id is a tool argument, so the client chooses it. Two clients that
+send the same id share one conversation. When more than one user reaches the
+server, pass the authenticated principal as `session_owner`:
+
+```python
+result = await agent_tool.call_tool(name, arguments, session_owner=authenticated_user_id)
+```
+
+The adapter then stores the session under
+`scoped_session_key(session_owner, session_id)` (from `agent-framework-hosting`),
+so the same id under another owner is a different conversation. Derive the
+owner from your server's authentication, not from tool arguments. Pass
+`session_owner` on every call that uses this `AgentState`; a call without it
+uses the raw id and could address a scoped session by its key.
 
 The session identifier is an opaque, application-defined key. Neither MCP nor
 Agent Framework prescribes its format. `AgentMCPTool` treats it as the key for

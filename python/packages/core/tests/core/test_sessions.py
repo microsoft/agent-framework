@@ -3,18 +3,18 @@
 import asyncio
 import json
 import math
+import os
 import threading
 import time
 import tracemalloc
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 from unittest.mock import patch
 
 import msgspec
 import pytest
-from typing_extensions import Self
 
 from agent_framework import (
     AgentContext,
@@ -38,6 +38,7 @@ from agent_framework import (
 from agent_framework._sessions import (
     LOCAL_HISTORY_CONVERSATION_ID,
     _adopt_run_persistence_gate_claim,
+    _approval_controls_to_keep,
     _defer_run_persistence,
     _filter_approval_control_messages,
     _offer_run_persistence_gate_claim,
@@ -56,6 +57,18 @@ if TYPE_CHECKING:
     from agent_framework._agents import SupportsAgentRun
 
 
+def test_filter_new_messages_does_not_serialize_history_outside_possible_overlap() -> None:
+    earlier = Content.from_text("earlier")
+    existing = [Message("user", [earlier])] * 64
+    incoming = [Message("assistant", ["last answer"]), Message("user", ["next question"])]
+
+    with patch.object(earlier, "to_dict", wraps=earlier.to_dict) as serialize:
+        assert filter_new_messages(existing, []) == []
+        existing.extend([Message("user", ["last question"]), Message("assistant", ["last answer"])])
+        assert filter_new_messages(existing, incoming) == incoming[1:]
+        serialize.assert_not_called()
+
+
 def test_filter_new_messages_preserves_repeated_user_turn() -> None:
     existing = [Message(role="user", contents=["yes"]), Message(role="assistant", contents=["first reply"])]
     incoming = [Message(role="user", contents=["yes"]), Message(role="assistant", contents=["second reply"])]
@@ -70,9 +83,11 @@ def test_filter_new_messages_preserves_repeated_user_after_unanswered_input() ->
 
     assert filter_new_messages([previous_input], [repeated_input]) == [repeated_input]
     assert filter_new_messages([previous_input], [repeated_input, reply]) == [repeated_input, reply]
+    assert filter_new_messages([reply, previous_input], [repeated_input]) == [repeated_input]
 
     identified_input = Message(role="user", contents=["yes"], message_id="turn-1")
     assert filter_new_messages([identified_input], [identified_input]) == []
+    assert filter_new_messages([reply, identified_input], [Message("user", ["edited"], message_id="turn-1")]) == []
 
 
 def test_filter_new_messages_aligns_partial_replay_with_repeated_content() -> None:
@@ -97,6 +112,7 @@ def test_filter_new_messages_keeps_tool_call_result_pairs_on_replay() -> None:
     new_messages = [Message(role="user", contents=["lookup"]), Message(role="assistant", contents=["again"])]
 
     assert filter_new_messages(existing, [*existing, *new_messages]) == new_messages
+    assert filter_new_messages(existing, [Message("system", ["context"]), *existing, *new_messages]) == new_messages
     assert filter_new_messages(existing, [result, *new_messages]) == new_messages
 
 
@@ -161,14 +177,15 @@ class TestSessionContext:
 
     def test_extend_messages_copies_messages(self) -> None:
         ctx = SessionContext(input_messages=[])
-        msg = Message(role="user", contents=["hello"])
-        ctx.extend_messages("src", [msg])
-        stored = ctx.context_messages["src"][0]
+        msg = Message(role="user", contents=["hello"], additional_properties={"tag": "original"})
+        ctx.extend_messages("src", [msg, msg])
+        stored, other = ctx.context_messages["src"]
         assert stored is not msg
         assert stored.text == "hello"
-        # Mutating stored copy does not affect original
-        stored.additional_properties["extra"] = True
-        assert "extra" not in msg.additional_properties
+        stored.additional_properties["tag"] = "changed"
+        stored.additional_properties["_attribution"]["source_id"] = "changed"
+        assert msg.additional_properties == {"tag": "original"}
+        assert other.additional_properties == {"tag": "original", "_attribution": {"source_id": "src"}}
 
     def test_extend_messages_sender_sets_source_type(self) -> None:
         class MyProvider:
@@ -236,6 +253,11 @@ class TestSessionContext:
                 "source_id": "memory_provider",
                 "origin_session_ids": ["session-a", "session-b"],
             },
+        ]
+        stored_messages[0].additional_properties["_attribution"]["origin_session_ids"].append("session-c")
+        assert stored_messages[1].additional_properties["_attribution"]["origin_session_ids"] == [
+            "session-a",
+            "session-b",
         ]
 
     def test_extend_messages_adds_origin_to_existing_attribution(self) -> None:
@@ -419,6 +441,27 @@ class ConcreteHistoryProvider(HistoryProvider):
 
     async def save_messages(self, session_id: str | None, messages: Sequence[Message], *, state=None, **kwargs) -> None:
         self.stored.extend(messages)
+
+
+def test_filter_approval_controls_resolves_history_once_only_when_needed() -> None:
+    ordinary = Message("assistant", ["first", "second"])
+    history = [ordinary, Message("user", [])]
+    call = Content.from_function_call(call_id="call", name="lookup", arguments={}, id="occurrence")
+    request = Content.from_function_approval_request(id="occurrence", function_call=call)
+    mixed = Message("assistant", [call, request])
+    response = Message("user", [request.to_function_approval_response(approved=True)])
+    result = Message("tool", [Content.from_function_result(call_id="call", result="done")])
+
+    with patch("agent_framework._sessions._approval_controls_to_keep", wraps=_approval_controls_to_keep) as resolve:
+        assert _filter_approval_control_messages(history) == [ordinary]
+        resolve.assert_not_called()
+
+        history.extend([mixed, response, result])
+        filtered = _filter_approval_control_messages(history)
+        resolve.assert_called_once_with(history)
+
+    assert [message.contents for message in filtered] == [ordinary.contents, [call], result.contents]
+    assert mixed.contents == [call, request]
 
 
 def test_filter_approval_controls_preserves_only_unresolved_occurrences() -> None:
@@ -838,6 +881,13 @@ register_state_type(_RegisteredSessionState)
 
 
 class TestStateTypeRegistry:
+    @pytest.fixture(autouse=True)
+    def isolate_state_registry(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from agent_framework import _sessions
+
+        monkeypatch.setattr(_sessions, "_STATE_TYPE_REGISTRY", _sessions._STATE_TYPE_REGISTRY.copy())
+        monkeypatch.setattr(_sessions, "_STATE_CLASS_REGISTRY", _sessions._STATE_CLASS_REGISTRY.copy())
+
     def test_same_registration_is_idempotent(self) -> None:
         register_state_type(_RegisteredSessionState)
 
@@ -970,6 +1020,8 @@ class TestStateTypeRegistry:
         }
 
     def test_registered_child_tag_does_not_hijack_message_payload(self) -> None:
+        from agent_framework import _sessions
+
         @dataclass
         class TextState:
             value: str
@@ -980,13 +1032,17 @@ class TestStateTypeRegistry:
             encoder=lambda value: {"value": value.value},
             decoder=lambda value: TextState(str(value["value"])),
         )
-        session = AgentSession(session_id="message")
-        session.state["message"] = Message(role="user", contents=["hello"])
+        try:
+            session = AgentSession(session_id="message")
+            session.state["message"] = Message(role="user", contents=["hello"])
 
-        restored = AgentSession.from_dict(session.to_dict())
+            restored = AgentSession.from_dict(session.to_dict())
 
-        assert isinstance(restored.state["message"], Message)
-        assert restored.state["message"].text == "hello"
+            assert isinstance(restored.state["message"], Message)
+            assert restored.state["message"].text == "hello"
+        finally:
+            _sessions._STATE_TYPE_REGISTRY.pop("text", None)
+            _sessions._STATE_CLASS_REGISTRY.pop(TextState, None)
 
     @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
     def test_non_finite_float_preserves_legacy_dictionary_serialization(self, value: float) -> None:
@@ -1005,8 +1061,8 @@ class TestStateTypeRegistry:
 class TestSessionStore:
     def test_is_marked_experimental(self) -> None:
         for store_type in (SessionStore, FileSessionStore):
-            assert store_type.__feature_stage__ == "experimental"  # type: ignore[attr-defined, union-attr]  # ty: ignore[unresolved-attribute]
-            assert store_type.__feature_id__ == ExperimentalFeature.SESSION_STORE.value  # type: ignore[attr-defined, union-attr]  # ty: ignore[unresolved-attribute]
+            assert store_type.__feature_stage__ == "experimental"  # type: ignore[attr-defined, union-attr]  # ty: ignore[missing-attribute]
+            assert store_type.__feature_id__ == ExperimentalFeature.SESSION_STORE.value  # type: ignore[attr-defined, union-attr]  # ty: ignore[missing-attribute]
             assert store_type.__doc__ is not None
             assert ".. warning:: Experimental" in store_type.__doc__
 
@@ -1244,6 +1300,95 @@ class TestFileSessionStore:
         assert stored.session_id == "second"
         temp_files = await asyncio.to_thread(lambda: [*tmp_path.glob("*.tmp"), *tmp_path.glob(".*.tmp")])
         assert not temp_files
+
+    async def test_set_retries_transient_permission_error_during_atomic_replace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The retry is Windows-only, so pin the platform flag to exercise it on every CI OS.
+        monkeypatch.setattr("agent_framework._sessions._RETRY_REPLACE_ON_THIS_PLATFORM", True)
+        store = FileSessionStore(tmp_path)
+        await store.set("session-1", AgentSession(session_id="first"))
+
+        real_replace = os.replace
+        attempts = 0
+
+        def flaky_replace(source: Any, target: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise PermissionError(13, "Access is denied")
+            real_replace(source, target)
+
+        monkeypatch.setattr(os, "replace", flaky_replace)
+
+        await store.set("session-1", AgentSession(session_id="second"))
+
+        assert attempts >= 2
+        stored = await store.get("session-1")
+        assert stored is not None
+        assert stored.session_id == "second"
+        temp_files = await asyncio.to_thread(lambda: [*tmp_path.glob("*.tmp"), *tmp_path.glob(".*.tmp")])
+        assert not temp_files
+
+    async def test_set_retries_three_times_then_preserves_snapshot_on_persistent_permission_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Pin the Windows-only retry path so every CI OS exercises the same code.
+        monkeypatch.setattr("agent_framework._sessions._RETRY_REPLACE_ON_THIS_PLATFORM", True)
+        store = FileSessionStore(tmp_path)
+        await store.set("session-1", AgentSession(session_id="first"))
+
+        attempts = 0
+        delays: list[float] = []
+
+        def denied_replace(source: Any, target: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            raise PermissionError(13, "Access is denied")
+
+        def recording_sleep(seconds: float) -> None:
+            delays.append(seconds)
+
+        monkeypatch.setattr(os, "replace", denied_replace)
+        monkeypatch.setattr("agent_framework._sessions.time.sleep", recording_sleep)
+
+        with pytest.raises(PermissionError):
+            await store.set("session-1", AgentSession(session_id="second"))
+
+        assert attempts == 3
+        assert delays == [pytest.approx(0.01), pytest.approx(0.02)]
+        temp_files = await asyncio.to_thread(lambda: [*tmp_path.glob("*.tmp"), *tmp_path.glob(".*.tmp")])
+        assert not temp_files
+        stored = await store.get("session-1")
+        assert stored is not None
+        assert stored.session_id == "first"
+
+    async def test_set_reports_permission_error_without_retrying_off_windows(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # On POSIX a PermissionError is a real one: retrying only delays the same failure.
+        monkeypatch.setattr("agent_framework._sessions._RETRY_REPLACE_ON_THIS_PLATFORM", False)
+        store = FileSessionStore(tmp_path)
+        await store.set("session-1", AgentSession(session_id="first"))
+
+        real_replace = os.replace
+        attempts = 0
+
+        def denied_replace(source: Any, target: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            raise PermissionError(13, "Access is denied")
+
+        monkeypatch.setattr(os, "replace", denied_replace)
+
+        with pytest.raises(PermissionError):
+            await store.set("session-1", AgentSession(session_id="second"))
+
+        assert attempts == 1
+        monkeypatch.setattr(os, "replace", real_replace)
+        stored = await store.get("session-1")
+        assert stored is not None
+        assert stored.session_id == "first"
 
     async def test_corrupt_session_file_is_quarantined_and_retry_returns_none(self, tmp_path: Path) -> None:
         store = FileSessionStore(tmp_path)
@@ -1732,8 +1877,8 @@ def _damage_last_history_record(
 
 class TestFileHistoryProvider:
     def test_is_marked_experimental(self) -> None:
-        assert FileHistoryProvider.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
-        assert FileHistoryProvider.__feature_id__ == ExperimentalFeature.FILE_HISTORY.value  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        assert FileHistoryProvider.__feature_stage__ == "experimental"  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+        assert FileHistoryProvider.__feature_id__ == ExperimentalFeature.FILE_HISTORY.value  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         assert FileHistoryProvider.__doc__ is not None
         assert ".. warning:: Experimental" in FileHistoryProvider.__doc__
 
